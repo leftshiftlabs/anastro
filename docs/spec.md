@@ -1,0 +1,2380 @@
+# Anastro — Specification
+
+**Status:** Draft  
+**Scope:** Anastro end to end on the control-plane side: the node OS and services, configuration, management API, built-in Postgres, object storage (R2) for backups and workspace filesystems, the workspace filesystem (DWFS) including its runner engine `dwfsd`, Pi Durable runs with steering and rollback, the web UI, Cloudflare ingress, secrets, and testing. Worker hosts (Linux microVM hosts, Mac hosts) are specified separately and are referenced here only where they interact with the control plane.
+
+---
+
+## 1. Goals and non-goals
+
+### Goals
+
+1. **Appliance, not a server.** A control-plane node is an immutable, Nix-built image. Operators never install packages, edit files on the box, or SSH in.
+2. **One config language for operators: TOML.** Nix builds the image; operators write `anastro.toml`. Nobody needs to know Nix to run a cluster.
+3. **API-only management over iroh.** Every operation — apply config, upgrade, reboot, logs, Postgres status — goes through an authenticated API dialed by key.
+4. **Postgres is part of the OS.** No separate database install. One node = single Postgres; three nodes = HA Postgres with automatic failover. Major-version upgrades are online, with no downtime (§6.5).
+5. **Backups are a config switch.** `[backup] enabled = true` with R2 credentials gives continuous WAL archiving, scheduled base backups, point-in-time restore, and restore verification.
+6. **Ingress via Cloudflare Tunnel.** No public IPs or inbound ports required for the API/UI.
+7. **Secrets that are hard to leak and easy to use.** No secret values in TOML or git; one CLI for set/rotate; automatic unseal on boot; a recoverable operator bundle for disaster recovery.
+8. **Workspace filesystems out of the box.** `[filesystem] enabled = true` plus an R2 bucket turns on DWFS: the control plane hosts the catalog, leases, branch heads, location index, GC and repacking, and runners store encrypted packfiles directly in R2.
+9. **Durable threads with steering and rollback.** A thread is a Pi Durable conversation that starts with no machines and creates, attaches, spins down and detaches them as needed; you can steer it mid-flight, and roll back or fork the conversation and its machines' files together (§14).
+10. **A modern web UI ships in the image.** A Vite + React app with T3 Code-style threads, diffs, approvals and terminals, plus the ops views (§15).
+11. **One well-tested Rust project, OpenAPI-driven.** One Cargo workspace, one binary; every API defined by a committed OpenAPI document with Scalar docs and generated clients (§5.3, §16).
+12. **Inference brokered by the control plane.** Link a Codex (ChatGPT) subscription or API keys once, from the UI or CLI; every control-plane node serves a model API to authenticated Pi sessions, and raw credentials never leave the control plane (§17).
+13. **Real users and permissions.** Passkeys or OIDC for people, approved device keys for the CLI, project-level sharing, agents that act strictly on someone's behalf, and an audit trail, enforced by one policy engine (§18).
+14. **GitHub and secrets without long-lived credentials in machines.** Orgs connect a GitHub App and 1Password once; machines get repository-scoped, hour-long git tokens and per-machine secrets just in time, and agents can save new secrets to 1Password without the model ever seeing them (§19).
+
+### Non-goals (v1)
+
+- Multi-region control plane (one cluster = one site/region).
+- Managing Cloudflare Access policies or DNS through Anastro (configured in Cloudflare directly).
+
+---
+
+## 2. Architecture
+
+```mermaid
+flowchart TB
+    subgraph Clients
+      CTL["anastroctl<br/>device key"]
+      WEB["Web UI · MCP clients"]
+    end
+
+    subgraph Cloudflare
+      EDGE["Edge: TLS, WAF, Access"]
+    end
+
+    subgraph CP["Control-plane node (x1 or x3)"]
+      MD["machined<br/>node API · config · upgrades"]
+      API["apid<br/>cluster API · dwfs/1 · inference gateway · UI"]
+      SCH["schedd<br/>scheduler · reconcilers · GC<br/>(leader)"]
+      AGT["anastro-agents<br/>Pi Durable sidecar"]
+      OPD["opd<br/>1Password resolver"]
+      SEC["secretd<br/>internal secrets"]
+      KEYD["keyd<br/>built-in key provider"]
+      PG[("PostgreSQL + Patroni")]
+      ETCD[("etcd<br/>Patroni only")]
+      WALG["WAL-G"]
+      CFD["cloudflared"]
+    end
+
+    AG["Worker hosts<br/>host agent · dwfsd · machines"]
+    R2B[("R2: backups")]
+    R2W[("R2: workspaces")]
+    EXT["GitHub · 1Password · model providers"]
+
+    CTL -- "iroh" --> MD
+    CTL -- "iroh" --> API
+    WEB --> EDGE -. tunnel .- CFD --> API
+    AG -- "iroh: agent, dwfs/1, git and secret requests" --> API
+    AG -- "lease-scoped temp creds" --> R2W
+    AG -- "unwrap with lease token" --> KEYD
+    API <--> AGT
+    API --> OPD
+    API --> PG
+    AGT --> PG
+    SCH --> PG
+    SCH --> R2W
+    PG <--> ETCD
+    PG --> WALG --> R2B
+    SEC --> API
+    API --> EXT
+    OPD --> EXT
+```
+
+### 2.1 Services on every control-plane node
+
+Every service we write is a role of one Rust binary, `anastrod`, run as its own systemd unit (§16.1). The rest are pinned third-party components.
+
+| Service | Role | Leader-only? |
+|---|---|---|
+| `machined` | Applies config, manages services, A/B upgrades, exposes the **node API** (`anastro/node/1`). PID-1-adjacent supervisor (runs under systemd). | No |
+| `apid` | **Cluster API** (`anastro/api/1`) over iroh and HTTPS; agent gateway (`anastro/agent/1`); **DWFS control API** (`dwfs/1`: leases, head CAS, location index, retain sets, temp credentials); **inference gateway** (§17); event streaming. Stateless. | No (active-active) |
+| `schedd` | Scheduler, reconcilers (machines, pools, leases, host health), **DWFS GC, repacking and usage accounting** (keyless). | **Yes** — `pg_try_advisory_lock` |
+| `keyd` | Built-in DWFS key provider (§13.13). Runs only when `[filesystem.keys] provider = "builtin"`. | No |
+| `anastro-agents` | Pi Durable sidecar (TypeScript): hosts threads (§14.9). Threads are claimed via Postgres leases. | No (active-active) |
+| `opd` | 1Password resolver: reads and saves project secrets with the org's service account tokens (§19.4). Sandboxed; only `apid` talks to it. | No |
+| `postgresql` + `patroni` | Built-in database, replication, failover. | Primary is elected |
+| `etcd` | Distributed config store used **only** by Patroni for leader election. Not used by application code. | Raft leader |
+| `wal-g` | WAL archiving (on primary) and scheduled base backups to R2. | Primary only |
+| `cloudflared` | Tunnel connector replica. Stopped by watchdog when local `/healthz` fails. | No |
+| `secretd` | Holds the cluster key-encryption key (KEK) in memory; decrypts secrets for local consumers. | No |
+| `anastrod relay` (optional) | Self-hosted iroh relay, only if the node has public reachability. | No |
+
+### 2.2 Cluster sizes
+
+| Nodes | Postgres | etcd | Tolerates |
+|---|---|---|---|
+| 1 | Single instance, no Patroni | Not started | Nothing (rely on backups) |
+| 3 | Patroni: 1 primary + 2 replicas, quorum-synchronous | 3 members | 1 node failure |
+| 5 | As above, 4 replicas | 5 members | 2 node failures |
+
+Even numbers are rejected by config validation.
+
+### 2.3 Converged mode (control plane + worker on the same node)
+
+A node may run both roles: `roles = ["controlplane", "worker"]`. The same Anastro image contains the Linux worker stack (host agent, Cloud Hypervisor, microvm.nix closures, virtiofsd), so converged mode is a config choice, not a different image. This is the intended setup for a **single-node test cluster** and for small 3-node clusters where separate worker hardware isn't justified.
+
+```mermaid
+flowchart TB
+    subgraph Node["Converged node"]
+      subgraph SYS["system.slice (reserved)"]
+        MD[machined] --- API[apid] --- SCH[schedd]
+        PG[(PostgreSQL)] --- SEC[secretd] --- CFD[cloudflared]
+      end
+      subgraph WL["workloads.slice (capped)"]
+        HA[hostagent] --> CH1[Cloud Hypervisor microVM]
+        HA --> CH2[Cloud Hypervisor microVM]
+      end
+    end
+    D1[(Disk 1: OS + Postgres)] --- SYS
+    D2[(Disk 2: VM rootfs, layers, snapshots)] --- WL
+```
+
+**What changes on a converged node**
+
+| Area | Behavior |
+|---|---|
+| Services | `hostagent` runs alongside CP services and registers with the local `apid` over iroh (`anastro/agent/1`, loopback path) exactly like a remote worker. The scheduler treats it as a normal host. |
+| Resource isolation | CP services run in `system.slice` with guaranteed `CPUWeight`/`MemoryMin`; VMs run in `workloads.slice` capped by `max_cpu`/`max_memory`. Postgres and etcd I/O get higher `IOWeight`. |
+| Storage | VM rootfs, `fs` layer cache, and microVM snapshots go on `node.worker.vm_disk`. If unset (allowed only in single-node mode), they use a capped directory on `EPHEMERAL` with a disk quota. |
+| Scheduling | Converged nodes carry the taint `controlplane:trusted-only` by default and are scored **last**, so multi-node clusters prefer dedicated workers. Single-node clusters drop the taint automatically. |
+| Devices | No GPU/USB passthrough on converged nodes in v1. |
+| Upgrades | Draining a converged node also drains its machines: running machines are stopped after their current `Bash` completes (or a timeout) and can be recreated elsewhere from their last `fs_head`. On a single-node cluster, upgrades interrupt all machines. |
+
+**Security note:** a VM escape on a converged node reaches the database, the in-memory KEK, and the cluster CA. Use converged mode for trusted workloads and testing; run untrusted workloads on dedicated workers.
+
+**Validation rules**
+
+- `worker` role requires `/dev/kvm` (checked in maintenance mode preflight).
+- `max_memory` + Postgres `memory` reservation must leave ≥ 2 GiB for the OS.
+- Multi-node clusters with converged nodes must set `vm_disk` (separate from Postgres storage).
+
+---
+
+## 3. The OS image
+
+### 3.1 Build
+
+- Built from a single flake: `nix build .#anastro-image` produces:
+  - `anastro-<ver>.iso` (installer + maintenance mode)
+  - `anastro-<ver>.raw` (direct disk image)
+  - `anastro-<ver>-pxe/` (kernel, initrd)
+  - `anastro-<ver>.efi` (signed Unified Kernel Image used for A/B updates)
+- All service versions (Postgres major/minor, etcd, Patroni, WAL-G, cloudflared, iroh) are pinned by the flake and change only with an image release.
+- Release artifacts are published to an OCI registry (`ghcr.io/<org>/anastro:<ver>`) and signed (cosign). `machined` verifies signatures before staging an upgrade.
+
+### 3.2 Disk layout
+
+| Partition | Size | Mount | Contents | Encryption |
+|---|---|---|---|---|
+| `EFI` | 512 MiB | `/boot` | systemd-boot, UKIs | — |
+| `A` | 2 GiB | `/` (read-only, erofs) | OS image slot A | dm-verity |
+| `B` | 2 GiB | `/` (read-only, erofs) | OS image slot B | dm-verity |
+| `STATE` | 128 MiB | `/state` | Applied config, node iroh key, sealed KEK, cluster membership | LUKS2, TPM2-sealed |
+| `EPHEMERAL` | rest (or separate disk) | `/var` | Postgres data, etcd data, WAL spool, logs, caches | LUKS2, TPM2-sealed |
+
+- Postgres data may live on a dedicated disk: `[node.storage] postgres_disk = "/dev/nvme1n1"`.
+- `anastroctl reset --ephemeral` wipes `EPHEMERAL` (node rejoins and re-replicates). `anastroctl reset --full` wipes `STATE` too (node returns to maintenance mode).
+
+### 3.3 Hardening
+
+- No SSH daemon, no interactive shell, no package manager in the image.
+- Secure Boot with signed UKIs (optional, `[node.boot] secure_boot = true`); TPM2 PCR policy binds disk unlock to the signed image.
+- Inbound ports: only the private-network ports in §11. No public ports (ingress is via outbound tunnel; iroh is outbound/hole-punched).
+- Kernel lockdown, read-only root, `/var` mounted `nodev,nosuid`.
+
+### 3.4 Boot modes
+
+| Mode | When | Behavior |
+|---|---|---|
+| **Maintenance** | First boot from ISO with no config, or after full reset | Generates node iroh key, prints its endpoint ticket on console and as a QR code, accepts `anastroctl apply --insecure-maintenance` from anyone with the ticket and a config signed by an operator key |
+| **Installing** | Config received | Partitions `install_disk`, writes image to slot A, writes config to `STATE`, reboots |
+| **Running** | Normal | Starts services per role and config |
+| **Recovery** | Health checks fail after an upgrade | systemd boot counting falls back to the previous slot (§9) |
+
+---
+
+## 4. Configuration
+
+### 4.1 Principles
+
+- **TOML only.** One cluster file plus one small file per node. Both live in git.
+- **No secret values.** Any field that is a secret takes a reference: `"secret:<path>"`. Validation fails on anything that looks like a literal credential in a secret-typed field.
+- **Declarative and validated.** `anastroctl validate` checks schema, cross-field rules (odd node counts, every `store =` reference resolves to a defined `[storage.<name>]`, backups and workspaces don't share a bucket, `pitr_window ≤ filesystem.gc.delete_after`), and that every referenced secret exists.
+- **Merge model:** effective node config = `anastro.toml` ⊕ `nodes/<name>.toml` (node file wins on conflicts). `anastroctl config render -n cp1` shows the result.
+
+### 4.2 `anastro.toml` (cluster)
+
+```toml
+# anastro.toml — committed to git. Contains NO secret values.
+
+[cluster]
+name = "prod"
+id   = "c_01JC8Q4M0Z"            # generated by `anastroctl gen config`; never edit
+control_plane = ["cp1", "cp2", "cp3"]
+
+[api]
+public_hostname = "anastro.example.com"   # served via Cloudflare Tunnel
+ui_hostname     = "ui.anastro.example.com"
+
+[cloudflare]
+enabled      = true
+tunnel_token = "secret:cloudflare/tunnel_token"
+routes = [
+  { hostname = "anastro.example.com",    service = "api" },
+  { hostname = "ui.anastro.example.com", service = "ui"  },
+]
+healthz_watchdog = true          # stop cloudflared when local /healthz fails
+
+[iroh]
+relays    = ["https://relay-1.anastro.example.com", "https://relay-2.anastro.example.com"]
+run_relay = true                 # serve a relay behind this node's tunnel (§11.3)
+
+[network.private]
+cidr = "10.10.0.0/24"            # Postgres, etcd, Patroni traffic stays here
+
+[network.wireguard]
+enabled = false                  # true to auto-mesh CP nodes across sites (§11.2)
+
+[postgres]
+mode            = "auto"         # "single" | "ha" | "auto" (by control_plane count)
+synchronous     = "quorum"       # "off" | "quorum" | "all"
+max_connections = 200
+memory          = "auto"         # derives shared_buffers etc. from node RAM
+extensions      = ["pg_stat_statements"]
+
+[postgres.upgrade]                # online major upgrades (§6.5)
+max_write_pause = "5s"            # abort cutover and stay on the old version if exceeded
+rollback_window = "24h"           # reverse replication keeps the old version current this long
+auto_cutover    = false
+
+# ---- Object storage: named stores, referenced by backup and filesystem (§12) ----
+
+[storage.backups]
+provider          = "r2"         # "r2" | "s3" | "local" (single-node testing only)
+account_id        = "a1b2c3d4e5f6"
+bucket            = "anastro-prod-backups"
+prefix            = "pg/"
+access_key_id     = "secret:storage/backups/access_key_id"
+secret_access_key = "secret:storage/backups/secret_access_key"
+
+[storage.workspaces]
+provider          = "r2"
+account_id        = "a1b2c3d4e5f6"
+bucket            = "anastro-prod-workspaces"   # must differ from the backups bucket (§12.1)
+access_key_id     = "secret:storage/workspaces/access_key_id"       # control-plane only
+secret_access_key = "secret:storage/workspaces/secret_access_key"   # control-plane only
+temp_credentials  = { api_token = "secret:storage/workspaces/cf_api_token", max_ttl = "1h" }
+
+# ---- Backups (§7) ----
+
+[backup]
+enabled = true
+store   = "backups"
+
+[backup.policy]
+base_backup    = "daily 03:15"   # systemd calendar syntax also accepted
+retain_full    = 7               # number of base backups kept
+pitr_window    = "7d"            # WAL retained for point-in-time restore; must be ≤ filesystem.gc.delete_after
+encryption_key = "secret:backup/encryption_key"   # client-side, R2 never sees plaintext
+
+[backup.verify]
+enabled  = true
+schedule = "weekly sun 05:00"    # restore latest backup into a scratch instance and check it
+
+# ---- Workspace filesystem / DWFS (§13) ----
+
+[filesystem]
+enabled   = true
+store     = "workspaces"
+pack_size = { target = "12MiB", max = "16MiB" }
+
+[filesystem.keys]
+provider = "builtin"             # the only provider in v1 (§13.13)
+
+[filesystem.leases]
+ttl         = "60s"
+renew_every = "15s"
+pause_after = "30s"              # runner pauses the machine + goes RO if it can't renew (§13.7)
+
+[filesystem.gc]
+schedule         = "daily 04:30"
+grace            = "24h"         # protects uploaded-but-uncommitted packs
+delete_after     = "7d"          # deletion guarantee; also the minimum pack tombstone age (§13.14)
+orphan_retention = "30d"
+
+[filesystem.repack]
+min_live_ratio = 0.5
+small_pack     = { below = "1MiB", older_than = "1d" }
+
+[filesystem.peers]
+enabled     = true               # iroh peer transport between runners (§13.8)
+hedge_after = "50ms"
+
+# ---- Threads and machines (§6.6, §14, §15) ----
+
+[pidurable]
+enabled                   = true
+database                  = "builtin"   # or "external" with dsn = "secret:pidurable/dsn"
+inline_payload_max        = "8KiB"      # larger payloads go to the payload store
+payload_store             = "workspaces"
+compacted_event_retention = "30d"
+rolled_back_retention     = "7d"        # abandoned branches stay restorable this long
+steer_grace               = "5s"        # SIGINT → SIGKILL for interrupt-mode steering
+
+[threads]
+default_access = "supervised"           # or "full"
+
+[machines]                              # §14.2
+idle_spin_down        = "15m"           # checkpoint and stop a machine with no activity
+destroy_after_archive = "7d"            # machines a thread created, after the thread is archived
+
+[machines.history]                      # snapshots every machine keeps regardless of threads (§13.11)
+keep_last = 50
+keep_age  = "30d"
+
+# ---- Inference (§17). Accounts themselves are linked at runtime (UI / anastroctl), not here. ----
+
+[inference]
+enabled        = true
+account_kinds  = ["codex-oauth", "openai-api-key", "anthropic-api-key"]
+token_ttl      = { thread = "lease", machine = "lease", personal_max = "24h" }
+
+[inference.policy]
+on_limit            = "pause"           # or "fallback" (to a paid account the owner chose)
+allow_machine_tokens = false            # opt-in per project to let agents inside machines use the gateway
+default_daily_budget = { tokens = "unlimited" }
+
+[ui]
+enabled = true                          # sign-in methods are configured under [auth] (§18.9)
+
+[auth]
+passkeys = true
+
+[[auth.oidc]]                           # optional; any number of providers
+name            = "google"
+issuer          = "https://accounts.google.com"
+client_id       = "1234.apps.googleusercontent.com"
+client_secret   = "secret:auth/oidc/google"
+allowed_domains = ["example.com"]
+
+# ---- Integrations (§19). Installations, connections and bindings are managed in the UI / CLI. ----
+
+[integrations.github]
+enabled = true
+require_user_access = false
+
+[integrations.onepassword]
+enabled     = true
+connect_url = ""                        # optional 1Password Connect server instead of the op CLI
+
+[secrets]
+unseal     = ["tpm2", "quorum"]  # see §8.4
+recipients = [                   # who can decrypt the operator bundle (secrets.age)
+  "age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgp5x9a7s",
+  "age1yubikey1q2w3e4r5t6y7u8i9o0p",
+]
+
+[observability]
+otlp_endpoint = "https://otel.example.com:4318"
+otlp_headers  = { authorization = "secret:observability/otlp_token" }
+
+[upgrade]
+image   = "ghcr.io/example/anastro"
+channel = "stable"
+auto    = false                  # true = rolling auto-upgrade within maintenance window
+window  = "sun 02:00-04:00"
+```
+
+### 4.3 `nodes/<name>.toml` (per node)
+
+```toml
+# nodes/cp1.toml
+[node]
+name         = "cp1"
+roles        = ["controlplane"]           # or ["controlplane", "worker"] for converged mode (§2.3)
+install_disk = "/dev/disk/by-id/nvme-Samsung_SSD_990_PRO_S6Z1NJ0W123456"
+
+[node.storage]
+postgres_disk = "/dev/disk/by-id/nvme-Samsung_SSD_990_PRO_S6Z1NJ0W654321"   # optional
+
+[[node.network.interfaces]]
+match     = { mac = "a8:a1:59:12:34:56" }
+dhcp      = false
+addresses = ["10.10.0.11/24"]
+gateway   = "10.10.0.1"
+dns       = ["1.1.1.1", "9.9.9.9"]
+
+[node.boot]
+secure_boot = true
+
+# Only when roles includes "worker"
+[node.worker]
+max_cpu    = "50%"                        # cap for workloads.slice
+max_memory = "60%"
+vm_disk    = "/dev/disk/by-id/nvme-…"     # VM rootfs, layer cache, snapshots
+taints     = ["controlplane:trusted-only"] # default for converged nodes in multi-node clusters
+warm_pools = [{ env = "github:you/envs#python", count = 2 }]
+```
+
+### 4.4 Delivering config to a node
+
+| Method | Use |
+|---|---|
+| `anastroctl apply -n cp1` | Normal path; node in maintenance or running mode |
+| ISO with config baked in: `anastroctl image iso --node cp1` | Zero-touch install of a known machine |
+| USB stick labeled `ANASTROCFG` containing `config.toml` | Air-gapped or no network yet |
+| Kernel cmdline `anastro.config=https://…` | PXE fleets |
+
+All delivered configs are **signed by an operator key**; nodes reject unsigned or unknown-signer configs outside first-boot maintenance mode.
+
+### 4.5 Apply semantics
+
+`anastroctl apply` computes a diff and reports, per changed field, how it will take effect:
+
+| Mode | Example fields | Effect |
+|---|---|---|
+| `live` | `cloudflare.routes`, `backup.policy`, `observability`, `upgrade.*`, `filesystem.gc`, `filesystem.repack`, `filesystem.peers`, `filesystem.retention` | Service reload, no disruption |
+| `restart` | `postgres.max_connections`, `postgres.memory` | Rolling restart, replicas first, then switchover |
+| `reboot` | `node.network`, `node.boot`, disk layout | Requires `--reboot` or next upgrade |
+| `immutable` | `cluster.id`, `node.install_disk`, `filesystem.store` / `filesystem.keys.provider` once workspaces exist | Rejected; requires reset, or `anastroctl storage migrate` / key-provider migration |
+
+`--dry-run` shows the plan without applying. Applies across nodes are rolling by default (`--max-unavailable 1`).
+
+---
+
+## 5. Management API over iroh
+
+### 5.1 Identities
+
+| Principal | Key | Where it lives | Registered by |
+|---|---|---|---|
+| Control-plane node | iroh ed25519 key, generated on first boot | `STATE` (TPM-sealed) | Bootstrap / join |
+| Worker host agent | iroh key, generated on first boot | Host's own `STATE` / Keychain | Join token exchange |
+| User device (anastroctl, local MCP) | iroh key, generated by `anastroctl login` | OS keychain or YubiKey | Approved by the user from the UI or another device (§18.3) |
+| User (web UI, remote MCP) | Passkey, OIDC identity or Cloudflare Access | Browser / IdP | Invite or auto-provisioning (§18.3) |
+
+Iroh (or the web session) authenticates *who*; `apid` and `machined` decide *what*, using cluster, org and project roles plus Cedar policies (§18.5). Machine principals (`node`, `agent`, `runner`) never map to users.
+
+### 5.2 Protocols (ALPNs)
+
+| ALPN | Served by | Purpose |
+|---|---|---|
+| `anastro/node/1` | `machined` on each node | Node operations (§5.4). Dialed per node. |
+| `anastro/api/1` | `apid` on each node | Cluster API over HTTP-on-iroh: machines, filesystems, hosts, capabilities, exec, threads, secrets, events. Any node serves it. |
+| `anastro/agent/1` | `apid` | Worker agent stream: heartbeats, inventory, assignments, results. |
+| `dwfs/1` | `apid` | DWFS control API for runners: leases, head CAS, locations, retain sets, temp credentials (§13.10). |
+| `dwfs-key/1` | `keyd` | Lease-bound key unwrap, only with the built-in key provider (§13.13). |
+| `iroh-blobs` | Runners (not CP) | DWFS pack sharing between runners (§13.8). Listed for completeness. |
+
+### 5.3 API definition: OpenAPI is the contract
+
+Every API Anastro serves (cluster, node, `dwfs/1`, threads and machines) is defined by an **OpenAPI 3.1 document checked into git**, and nothing ships that the document doesn't describe.
+
+- **Server:** Rust, `axum` + `utoipa`. Handlers and request/response types carry `utoipa` annotations, and the documents are generated from them at build time into `api/openapi/{cluster,node,dwfs}.json`.
+- **Spec drift is a build failure.** CI regenerates the documents and fails if they differ from the committed ones, so every API change appears as a spec diff in review. `oasdiff` compares against the last release and fails on breaking changes unless they go under a new version prefix (`/v2/...`).
+- **Docs:** the Scalar API reference (`utoipa-scalar`) is served at `/api/docs` on every node, behind the same auth. `anastroctl api docs` opens it for any node over iroh.
+- **Clients are generated, never hand-written:**
+  - TypeScript for the web UI: `openapi-typescript` types plus `openapi-fetch`.
+  - Rust for `anastroctl`, host agents and `dwfsd`'s control-plane client: generated from the documents by an in-repo build step that reuses the server's shared type crate. This keeps the server on OpenAPI 3.1 (`utoipa`); generators that only accept 3.0, such as `progenitor`, aren't used.
+  - MCP tools: generated from operations tagged `x-mcp: true` (operation ID → tool name, request schema → tool input schema).
+- **Authorization is declared in the spec.** Each operation carries `x-roles` (the minimum role at the resource's scope); they compile into Cedar policies (§18.5), enforced by one middleware layer on both transports. An operation without `x-roles` fails the build.
+- **Errors** use RFC 9457 `application/problem+json`.
+- **Streaming:** logs, events, exec output and thread events are Server-Sent Events (`text/event-stream`) with event schemas in the spec. Interactive terminals are a WebSocket endpoint documented with an `x-websocket` extension and message schemas, since OpenAPI cannot fully describe WebSockets.
+- **Two transports, one router:**
+  - **HTTPS** through cloudflared, for the UI, MCP clients and browsers.
+  - **iroh:** each QUIC bidirectional stream carries an HTTP/1.1 connection served by `hyper` with the same `axum` router; the peer's iroh endpoint ID is injected as the authenticated principal. The ALPN selects the router (node, cluster or `dwfs`).
+
+### 5.4 Node API (`anastro/node/1`)
+
+The `talosctl` equivalent:
+
+```
+Version            Health             Services / ServiceRestart
+ApplyConfig        GetConfig          ConfigDiff
+Upgrade            Rollback           Reboot / Shutdown
+Reset(ephemeral|full)
+Logs(service, follow)  Dmesg(follow)  Processes  Mounts  Netstat
+PacketCapture(iface, filter, duration)
+Disks / DiskUsage
+PostgresStatus     PostgresSwitchover(target)   PostgresReinit
+EtcdMembers        EtcdRemoveMember
+BackupStatus       BackupNow          BackupVerifyNow
+Bootstrap          Join               Leave
+```
+
+### 5.5 Discovering nodes: `anastroconfig`
+
+`anastroctl` keeps a client file (like `talosconfig`) at `~/.config/anastro/config.toml`:
+
+```toml
+current = "prod"
+
+[contexts.prod]
+cluster_id = "c_01JC8Q4M0Z"
+nodes = [
+  { name = "cp1", node_id = "k51qzi5uqu5dl…a1", addrs = ["10.10.0.11:7444"] },
+  { name = "cp2", node_id = "k51qzi5uqu5dl…b2", addrs = ["10.10.0.12:7444"] },
+  { name = "cp3", node_id = "k51qzi5uqu5dl…c3", addrs = ["10.10.0.13:7444"] },
+]
+relays      = ["https://relay-1.anastro.example.com"]
+https_api   = "https://anastro.example.com"     # fallback transport
+operator_key = "keychain:anastro/prod"
+```
+
+Direct addresses are hints; iroh dials by `node_id` and hole-punches or relays as needed.
+
+---
+
+## 6. Built-in Postgres
+
+### 6.1 Layout
+
+- Pinned major version per image release (e.g. PostgreSQL 17). Data in `/var/lib/postgresql/<major>` on `EPHEMERAL` or `postgres_disk`.
+- **Single mode (1 node):** plain Postgres managed by `machined`; WAL-G archives if backups are enabled.
+- **HA mode (3/5 nodes):** Patroni manages Postgres; etcd (on the same CP nodes, private network only) is Patroni's consensus store.
+  - `synchronous = "quorum"`: commit waits for at least one replica (`synchronous_mode: true`, `synchronous_node_count: 1`). No acknowledged write is lost on single-node failure.
+  - Automatic failover on primary loss; `machined` exposes switchover for planned maintenance.
+
+### 6.2 How the application connects
+
+- `apid` and `schedd` connect with a libpq multi-host string over the private network:
+  `host=cp1,cp2,cp3 port=5432 target_session_attrs=read-write`
+  — the driver finds the current primary; no VIP or proxy needed.
+- Read-only queries for the UI may use `target_session_attrs=prefer-standby`.
+- **Pause/repoint protocol.** Every database client Anastro ships (the Rust `db` crate used by all `anastrod` roles, and the Pi Durable Postgres adapter) obeys control messages from `machined`: *pause writes* (finish in-flight transactions, queue new writes, keep serving reads), *repoint* (reconnect to a new DSN and re-`LISTEN`), and *resume*. Major upgrades (§6.5) use it; so can any future online database move.
+- Credentials come from `secretd` via systemd credentials (§8.6), never environment variables or files on disk.
+
+### 6.3 Tuning
+
+`memory = "auto"` derives `shared_buffers` (25% RAM), `effective_cache_size` (70%), `work_mem`, `maintenance_work_mem` and `max_wal_size` from node RAM and disk. Advanced overrides are allowed under `[postgres.settings]` but validated against an allowlist.
+
+### 6.4 Schema migrations
+
+`apid` owns the schema. Migrations run at startup by whichever instance acquires the migration advisory lock; incompatible migrations require an image release that supports both N and N+1 during rolling upgrades. A migration lint (run in CI and at startup) keeps the schema logical-replication-ready at all times: every table has a primary key, no large objects, no unlogged tables. Entity IDs are **UUIDv7** (time-ordered, generated anywhere); the only sequence is the events table's `bigserial`, which consumer cursors depend on (§6.7).
+
+### 6.5 Major-version upgrades without downtime
+
+Postgres major upgrades are **online**: the API, UI, threads and machines stay up throughout, reads never stop, and writes pause only for a short, bounded cutover window (target under 5 s). If anything goes wrong before cutover, the upgrade aborts and nothing changes; after cutover, a rollback window lets you return to the old version without losing writes.
+
+The method is **blue/green with logical replication**, run by `machined` on the existing control-plane nodes. "Blue" is the running major version N, "green" the new major N+1. An image release that offers a major upgrade ships both versions' binaries (Nix makes this cheap), and keeps the old binaries until the old version's backups age out of `pitr_window`.
+
+```mermaid
+sequenceDiagram
+    participant Op as anastroctl
+    participant MD as machined (all CP nodes)
+    participant B as Blue (PG N, Patroni)
+    participant G as Green (PG N+1, Patroni)
+    participant C as DB clients (apid, schedd, secretd, keyd, agents)
+    Op->>MD: postgres upgrade start --to N+1
+    MD->>MD: preflight (disk, extensions, schema rules)
+    MD->>G: create green cluster on each node (port 5433, own Patroni scope)
+    MD->>B: publication for all Anastro schemas
+    G->>B: subscribe: initial copy, then stream changes
+    MD->>G: build green replicas, base backup to new WAL-G prefix
+    Note over B,G: green catches up, per-table verification
+    Op->>MD: postgres upgrade cutover (or --auto-cutover)
+    MD->>C: pause writes at transaction boundaries
+    MD->>B: default_transaction_read_only = on, end stragglers
+    MD->>G: wait until applied LSN = blue's final LSN, sync sequences
+    MD->>C: repoint to green (multi-host DSN on 5433 → standard port)
+    MD->>G: start reverse publication to blue (rollback window)
+    MD->>C: resume writes
+```
+
+**Phases**
+
+1. **Preflight** (`anastroctl postgres upgrade plan --to 18`):
+   - free disk ≥ database size plus headroom on every node (green runs beside blue for a while);
+   - every extension in `[postgres] extensions` is available for N+1;
+   - schema rules hold: every table has a primary key (logical replication needs a replica identity), no large objects, no unlogged tables. Anastro's migration lint enforces these continuously, so preflight rarely fails;
+   - no other cluster operation in progress (OS upgrade, failover, restore).
+2. **Build green.** Schema migrations are frozen (the migration advisory lock is held for the duration). Green is created on every control-plane node with its own data directory, port and Patroni scope, from blue's schema. A publication on blue covers all Anastro schemas (`publish_via_partition_root = true` for partitioned tables such as Pi's log); green's initial data comes from the **fast path** where the versions support it: a physical standby is converted into a logical subscriber with `pg_createsubscriber` and upgraded in place with `pg_upgrade`, so nothing is copied twice. Otherwise green's subscription does a full initial copy. Either way it then streams changes. Green's replicas and its first base backup (to a new WAL-G prefix, `pg/<cluster_id>/pg<N+1>/`) are built **before** cutover, so green is fully HA and backed up from its first second as primary.
+3. **Verify.** When lag is near zero, `machined` compares row counts per table and checksums of sampled key ranges. `anastroctl postgres upgrade status` shows lag, verification results and the estimated pause.
+4. **Cutover.** All database clients are Anastro's own (the Rust `db` crate and the Pi Durable adapter), and all implement a **pause/repoint protocol** (§6.2):
+   1. clients finish in-flight transactions and queue new writes; reads continue;
+   2. blue is set read-only and any remaining write sessions are ended, so nothing can commit on blue after its final LSN is recorded;
+   3. green applies up to that LSN; the events sequence is set on green from blue's value plus a margin (logical replication doesn't carry sequence state, and it's the only sequence);
+   4. clients reconnect to green; `LISTEN` consumers re-subscribe and catch up from their event cursors (§6.7), so nothing is missed;
+   5. writes resume.
+
+   If green hasn't caught up within `max_write_pause`, cutover **aborts**: blue goes back to read-write, clients resume on blue, and you can retry later. Clients see added latency during the pause, not errors.
+5. **Rollback window.** Right after cutover, a reverse publication streams green's changes back into blue. For `rollback_window` (default 24 h), `anastroctl postgres upgrade rollback` runs the same cutover in reverse, with nothing written since lost.
+6. **Finish.** `anastroctl postgres upgrade finish` (or automatically after the rollback window) drops the reverse replication, stops blue and reclaims its disk. Point-in-time restores to before the cutover use blue's backups and the old binaries, which the image keeps until those backups expire.
+
+**Correctness.** No acknowledged write is lost: every write committed on blue happened before its final LSN, green applies up to that LSN before any client writes to it, and the DWFS head CAS and checkpoint links (§13.9, §14.3) are ordinary rows carried by replication. Fencing doesn't need to change, because no writer can commit on both sides.
+
+**Single-node clusters** use the same procedure on one node (green runs beside blue on the same disk); the API stays up there too.
+
+**Commands**
+
+```
+anastroctl postgres upgrade plan --to 18       # preflight report, estimated duration and pause
+anastroctl postgres upgrade start --to 18      # build green, replicate, verify
+anastroctl postgres upgrade status
+anastroctl postgres upgrade cutover            # or: start --auto-cutover
+anastroctl postgres upgrade rollback           # within rollback_window
+anastroctl postgres upgrade finish
+anastroctl postgres upgrade abort              # any time before cutover
+```
+
+
+### 6.6 Threads, machines and Pi Durable data
+
+Pi Durable (§14) keeps its conversations in the built-in Postgres. Three schemas sit next to `dwfs`:
+
+| Schema | Written by | Holds |
+|---|---|---|
+| `pi` | The Pi Durable sidecar, through a Postgres storage adapter | Pi's own tables (transcripts, inbox, tasks, session tree), in Pi's format |
+| `threads` | `apid` | Thread metadata (project, acting-as user, status) and **checkpoint links**: `(thread, entry, machine) → snapshot_id`, where `snapshot_id` is a foreign key to `dwfs.snapshots` |
+| `machines` | `apid`, `schedd` | Machines: project, owner, creator, attached thread, state, host, environment, branch, history policy |
+
+`apid` never writes Pi's tables, so Pi's invariants stay Pi's. It reads them (for the UI and for retention) and owns the link table that ties Pi's log to DWFS.
+
+**Why the same database:**
+- A checkpoint link and the DWFS branch-head CAS commit in **one transaction**, so a thread's log and its machines' files can never disagree (§14.5).
+- Retention is a query, not a publication protocol (§13.11), and the foreign key makes it impossible for a live link to reference a deleted snapshot.
+- One backup: point-in-time restore rewinds Pi's log, the links, machines and the filesystem catalog to the same instant.
+- The UI reads threads, machines and diffs from one place.
+
+**Keeping it lean:**
+- Large payloads (model transcripts, tool and command output over `inline_payload_max`) go to the workspaces store under `o/<org>/pd/` as content-addressed blobs, encrypted with a per-org data key from `secretd`. Rows keep the digest and size. Blob GC is two-phase like pack GC.
+- Pi gets its own Postgres role, connection pool and statement timeouts.
+- `[pidurable] database = "external"` moves Pi to a separate Postgres later; retention then falls back to retain-set publication (§13.11).
+
+### 6.7 Events and notifications
+
+Every state change is also an event row, written in the same transaction as the change:
+
+- `events (id bigserial, type, subject, payload jsonb, created_at)`: the durable record behind the audit log, the UI's live updates and alerting.
+- `consumer_offsets (consumer, last_id)`: each consumer (scheduler, alerter, UI stream, …) keeps a cursor.
+- `pg_notify` is only a doorbell. Consumers wake on it, or on a few-second fallback timer, and read `WHERE id > last_id` up to a safe watermark (so a slower transaction's lower ID isn't skipped). On reconnect, after a failover or a major-upgrade cutover (§6.5), they simply catch up from their cursor.
+- Delivery is at-least-once, so handlers are idempotent.
+- Host failure is detected from silence, not from messages: hosts renew a lease with each heartbeat, and a level-triggered reconciler on the `schedd` leader turns expired leases into `HostUnreachable` / `HostLost` events in the same transaction that changes host state.
+
+---
+
+## 7. Backups to R2
+
+### 7.1 What is backed up
+
+| Data | Mechanism | Frequency |
+|---|---|---|
+| Postgres (all cluster state) | WAL-G continuous WAL archive + base backups | WAL: continuous (≤60 s `archive_timeout`); base: per `base_backup` |
+| Effective configs (rendered, secret refs only) | Uploaded alongside each base backup | Per base backup |
+| etcd | **Not backed up** — it only holds Patroni leader state and is rebuilt on restore | — |
+| Secrets | **Not in R2 in plaintext.** Encrypted secret rows are inside Postgres; the KEK is not (§8) | — |
+| DWFS catalog (leases, heads, snapshots, location index, retain sets) | Part of Postgres, so covered by WAL-G | As above |
+| DWFS packs and snapshot objects | **Not copied** — they live in the workspaces store, which is itself the durable source of truth (§13) | — |
+
+Restoring Postgres to time *T* restores the DWFS catalog to *T*. The interplay with GC and runners is specified in §13.14.
+
+### 7.2 Behavior
+
+- Enabled by `[backup] enabled = true`. On the Patroni primary, `machined` configures `archive_command` to WAL-G; on failover the new primary takes over archiving automatically.
+- Destination: the store named by `backup.store` (§12). For R2 the endpoint is `https://<account_id>.r2.cloudflarestorage.com`; WAL-G is configured with path-style S3.
+- **Client-side encryption** with `backup.encryption_key` (libsodium). R2 holds ciphertext only.
+- Retention: keep `retain_full` base backups and all WAL needed for `pitr_window`; WAL-G `delete retain` runs after each base backup.
+- The backups store's credentials should be a bucket-scoped token (object read/write on the backups bucket only). They are never given to runners.
+- Backups are optional, including on single-node clusters, but a cluster without them shows a persistent `BackupsDisabled` warning in `anastroctl health` and the UI: with one node, a lost disk loses all cluster state.
+
+### 7.3 Verification
+
+When `[backup.verify]` is enabled, on schedule a CP node (preferring a replica):
+1. Restores the latest base backup + WAL into a scratch Postgres on `EPHEMERAL` (resource-limited).
+2. Runs consistency checks: starts cleanly, `amcheck` on core tables, row counts within tolerance of the live cluster, latest event timestamp within `archive_timeout` of the backup point.
+3. Emits `BackupVerified` or `BackupVerifyFailed` events; failure alerts.
+4. Destroys the scratch instance.
+
+### 7.4 Restore
+
+```
+# New or wiped cluster, point-in-time
+anastroctl bootstrap -n cp1 \
+  --secrets secrets.age \
+  --restore-from r2 \
+  --target-time "2026-11-02T13:55:00Z"     # omit for latest
+```
+
+`cp1` restores from R2, starts as primary, then `cp2`/`cp3` join and replicate from it. Restore requires only: the git repo, `secrets.age`, and access to the backups bucket. Workspace packs never move; they stay in the workspaces bucket. Restoring with DWFS enabled triggers the fencing and reindex steps in §13.14.
+
+---
+
+## 8. Secrets
+
+### 8.1 Goals
+
+- No plaintext secrets in TOML, git, environment variables, logs, process args, or R2.
+- Normal day-to-day use is three commands: `anastroctl secret set|ls|rotate`.
+- Nodes unseal themselves on reboot without a human.
+- Losing every node is recoverable from one encrypted file you keep.
+
+### 8.2 Layers
+
+```mermaid
+flowchart TB
+    subgraph Operator["Operator side (offline)"]
+      BUNDLE["secrets.age<br/>encrypted to age / YubiKey recipients<br/>contains: cluster CA, KEK recovery share,<br/>bootstrap secrets (backups-store creds, backup key, tunnel token)"]
+    end
+    subgraph Node["Each control-plane node"]
+      TPM["TPM2-sealed KEK copy<br/>(STATE partition)"]
+      SECD["secretd<br/>KEK in memory only"]
+      CREDS["systemd credentials<br/>per service, in tmpfs"]
+    end
+    subgraph DB["Postgres"]
+      ROWS["secrets table<br/>value encrypted with per-secret DEK<br/>DEK wrapped by KEK"]
+    end
+    BUNDLE -- "bootstrap / recovery" --> SECD
+    TPM -- "auto-unseal on boot" --> SECD
+    SECD -- "unwrap DEK, decrypt" --> ROWS
+    SECD --> CREDS
+    CREDS --> SVC["cloudflared · wal-g · postgres · apid"]
+```
+
+1. **Operator bundle (`secrets.age`)** — produced by `anastroctl gen config`. Encrypted with [age](https://age-encryption.org) to the recipients in `[secrets] recipients` (age keys, SSH keys, or YubiKeys via `age-plugin-yubikey`). Safe to commit to git. Contains:
+   - Cluster root CA (for any internal TLS, e.g. etcd peer certs) and config-signing trust roots
+   - KEK recovery material
+   - **Bootstrap secrets**: backups-store credentials, backup encryption key, Cloudflare tunnel token — everything needed *before* Postgres exists (see §8.5)
+   - **DWFS root key recovery material** (§13.13). Losing it makes every workspace unreadable.
+2. **Cluster secret store** — a `secrets` table in Postgres. Each value is encrypted with its own random data key (DEK, XChaCha20-Poly1305); each DEK is wrapped by the cluster **KEK**. Postgres and its backups only ever contain ciphertext.
+3. **KEK** — 256-bit key. Held in memory by `secretd`; at rest only as (a) a TPM2-sealed copy on each node's `STATE` partition and (b) recovery material in `secrets.age`.
+4. **Consumers** receive decrypted values just-in-time as systemd credentials.
+
+### 8.3 Operator workflow
+
+```
+anastroctl gen config --cluster prod            # writes anastro.toml, nodes/*.toml, secrets.age
+anastroctl secret set storage/backups/access_key_id          # prompts (no echo) or reads stdin
+anastroctl secret set cloudflare/tunnel_token < token.txt
+anastroctl secret ls                            # names, versions, last-rotated, consumers — never values
+anastroctl secret get storage/backups/access_key_id --reveal # cluster:admin or org admin, with recent passkey/OIDC auth; audited
+anastroctl secret rotate backup/encryption_key  # new version; consumers reloaded; old kept until unused
+anastroctl secret rm old/thing
+anastroctl secret import --sops secrets.sops.toml   # optional: bulk-load from an existing sops file
+anastroctl secrets rekey --kek                  # rotate KEK: re-wrap all DEKs, reseal TPM copies, update bundle
+anastroctl secrets bundle update                # refresh secrets.age after changing bootstrap secrets or recipients
+```
+
+Rules:
+- Secret paths are hierarchical (`storage/backups/access_key_id`); `anastro.toml` references them as `"secret:storage/backups/access_key_id"`.
+- `anastroctl validate` fails if a referenced secret doesn't exist.
+- Every read, write, reveal, and rotate is an audit event.
+- Bootstrap-class secrets (`storage/backups/*`, `backup/*`, `cloudflare/*`, `dwfs/root_key`) are automatically mirrored into `secrets.age` by `anastroctl secret set` (with a reminder to commit the updated bundle).
+
+### 8.4 Unseal on boot
+
+`[secrets] unseal` lists methods tried in order:
+
+| Method | How | When it works |
+|---|---|---|
+| `tpm2` | `secretd` unseals its local KEK copy with the TPM, bound to Secure Boot PCRs | Normal reboots on unmodified hardware/image |
+| `quorum` | Node asks peer CP nodes (over iroh, mutually authenticated) for the KEK; peers release it only to enrolled CP node keys | TPM unavailable or PCRs changed (e.g. firmware update) while ≥1 peer is unsealed |
+| `operator` | `anastroctl unseal -n cp1 --secrets secrets.age` | Full-cluster cold start without TPM, or disaster recovery |
+
+A node that cannot unseal stays in a degraded `sealed` state: Postgres may run (replication only), but no secret-consuming service starts, and the node reports `Sealed` in health.
+
+### 8.5 The bootstrap chicken-and-egg
+
+Restoring from R2 needs the backups store's credentials and the backup key, but the cluster secret store lives in the Postgres you're restoring. Resolution: those secrets are **bootstrap-class** and always exist in `secrets.age`.
+
+```mermaid
+sequenceDiagram
+    actor Op as Operator
+    participant N as cp1 (fresh)
+    participant R2
+    Op->>N: anastroctl bootstrap --secrets secrets.age [--restore-from r2]
+    Note over Op: age decrypts locally (YubiKey touch)
+    Op->>N: KEK + bootstrap secrets (over iroh, operator-authenticated)
+    N->>N: seal KEK to TPM, start secretd
+    alt restore
+        N->>R2: fetch base backup + WAL (backups-store creds, backup key)
+        N->>N: restore Postgres, secrets table back (still KEK-encrypted)
+    else new cluster
+        N->>N: initdb, create schema, write bootstrap secrets into store
+    end
+    N->>N: start apid, schedd, cloudflared
+    N-->>Op: cluster ready, join cp2 and cp3
+```
+
+### 8.6 Delivery to services
+
+- `secretd` writes per-service credentials into systemd's encrypted credential mechanism; services read them from `$CREDENTIALS_DIRECTORY` (tmpfs, readable only by that service).
+- `cloudflared` gets only the tunnel token; `wal-g` only the backups-store credentials and the backup key; `schedd` only DB credentials and the workspaces-store root credentials (for GC and repacking); `apid` only DB credentials, API and lease signing keys, and the token used to mint runner temp credentials (§12.3).
+- On rotation, `secretd` updates the credential and triggers the consuming unit's reload/restart; rolling across nodes.
+
+### 8.7 Workload secrets are not stored here
+
+The internal store holds only the cluster's own credentials and integration tokens: storage keys, the tunnel token, signing keys, the GitHub App private key, inference account credentials, and 1Password service account tokens. Secrets for projects and agents always come from 1Password (§19.4), resolved per run and never persisted on workers beyond the machine's lifetime.
+---
+
+## 9. Lifecycle
+
+### 9.1 Bootstrap a 3-node cluster
+
+```
+anastroctl gen config --cluster prod --nodes cp1,cp2,cp3   # 1. generate config + secrets.age
+$EDITOR anastro.toml nodes/*.toml                         # 2. fill in hostnames, disks, R2 buckets
+anastroctl secret set storage/backups/access_key_id                    # 3. set bootstrap secrets (stored in secrets.age
+anastroctl secret set storage/backups/secret_access_key                #    until the cluster store exists)
+anastroctl secret set cloudflare/tunnel_token
+anastroctl secret set storage/workspaces/access_key_id    #    workspaces-store secrets are not bootstrap-class;
+anastroctl secret set storage/workspaces/secret_access_key #   they move into the cluster store at bootstrap
+anastroctl secret set storage/workspaces/cf_api_token
+anastroctl storage test backups && anastroctl storage test workspaces
+anastroctl validate                                        # 4. check everything
+anastroctl image iso --out anastro.iso                      # 5. boot all three nodes from the ISO
+anastroctl apply -n cp1 -n cp2 -n cp3 --maintenance        # 6. install (scan console QR / use tickets)
+anastroctl bootstrap -n cp1 --secrets secrets.age          # 7. initialize cluster on cp1
+                                                        # 8. cp2, cp3 join automatically (same cluster.id,
+                                                        #    authorized by cp1), replicate, unseal via quorum
+anastroctl health                                          # 9. all green
+```
+
+### 9.2 Single-node converged test cluster
+
+The smallest useful deployment: one machine running the control plane, Postgres, and microVMs.
+
+```toml
+# anastro.toml (relevant parts)
+[cluster]
+name          = "test"
+control_plane = ["node1"]
+
+[postgres]
+mode = "single"
+
+[backup]
+enabled = false          # recommended true even for test once R2 is set up
+
+[cloudflare]
+enabled = false          # optional; iroh API works without it
+
+[storage.workspaces]
+provider = "local"       # packs on this node's disk; swap to R2 later with `anastroctl storage migrate`
+path     = "/var/lib/anastro/objects/workspaces"
+
+[filesystem]
+enabled = true
+store   = "workspaces"
+
+[filesystem.keys]
+provider = "builtin"
+```
+
+```toml
+# nodes/node1.toml
+[node]
+name         = "node1"
+roles        = ["controlplane", "worker"]
+install_disk = "/dev/disk/by-id/nvme-…"
+
+[node.worker]
+max_cpu    = "75%"
+max_memory = "70%"
+# vm_disk optional in single-node mode; defaults to a quota'd directory on EPHEMERAL
+```
+
+```
+anastroctl gen config --cluster test --nodes node1 --converged
+anastroctl image iso --node node1 --out node1.iso   # config baked in
+# boot node1 from the ISO (or a VM with nested virtualization for a first try)
+anastroctl bootstrap -n node1 --secrets secrets.age
+anastroctl health
+anastroctl machine create --os linux --nix github:you/envs#python
+anastroctl bash <m_id> "python3 --version"        # returns output + fs_after (a DWFS snapshot id)
+anastroctl fs mount <fs_after> ~/Workspaces/test --ro  # optional: browse it from your own Mac
+```
+
+Growing it later: add two more control-plane nodes (Postgres switches to HA via `mode = "auto"`), then either keep all three converged or add dedicated workers and drop `worker` from the CP nodes' roles with a rolling `anastroctl apply`.
+
+### 9.3 Upgrades (A/B with automatic rollback)
+
+```mermaid
+sequenceDiagram
+    participant Op as anastroctl
+    participant N as Node (replica first)
+    Op->>N: Upgrade(image v1.5.0)
+    N->>N: verify cosign signature
+    N->>N: write UKI to inactive slot, set boot-once + boot counter (3 tries)
+    N->>N: drain: if Postgres primary → switchover to a replica
+    N->>N: reboot into new slot
+    N->>N: health: services up, Postgres replicating, etcd member healthy, unsealed
+    alt healthy within 10 min
+        N->>N: mark slot good (bless boot entry)
+        N-->>Op: done → next node
+    else unhealthy / boot fails
+        N->>N: boot counter exhausted → previous slot
+        N-->>Op: rolled back, rollout halted
+    end
+```
+
+`anastroctl upgrade --all` upgrades replicas first and the current Postgres primary last (after a switchover), one node at a time, halting on the first failure.
+
+### 9.4 Replace a dead node
+
+```
+anastroctl etcd remove-member cp2        # if it won't come back
+anastroctl reset -n cp2 --full           # or: boot fresh hardware from the ISO
+anastroctl apply -n cp2 --maintenance    # same nodes/cp2.toml (update disk IDs/MAC if new hardware)
+```
+
+The node rejoins, Patroni re-seeds it from the primary, and it unseals via quorum.
+
+### 9.5 Lose everything
+
+Boot new hardware from the ISO, then `anastroctl bootstrap --restore-from r2 --secrets secrets.age` (§7.4). Workers reconnect automatically: their configs point at CP iroh node IDs — if new hardware has new node IDs, re-issue the cluster endpoint list via `anastroctl hosts reconfigure --all` (workers accept it because it's signed by the cluster CA in `secrets.age`).
+
+---
+
+## 10. Observability of the control plane itself
+
+- `anastrod` exports OTLP directly from every role (no collector process): node metrics, service health, Postgres (via `postgres_exporter` metrics), Patroni role/lag, etcd health, WAL-G archive lag and last base backup time, cloudflared connection state, iroh connection stats, `secretd` sealed/unsealed.
+- DWFS metrics: active leases (RW/RO), CAS conflicts and fenced writers, `portability_lag_seconds` reported by runners (p50/p95), temp credentials minted, key unwraps, GC bytes reclaimed, repack backlog, tombstoned bytes awaiting deletion, location-index size, per-org referenced/exclusive bytes.
+- Thread and machine metrics: active threads, running and stopped machines, steering and rollback counts, approval wait time, sidecar restarts, model-call latency and errors per provider.
+- Built-in alerts (emitted as events and OTLP): `PostgresNoPrimary`, `ReplicationLagHigh`, `WalArchiveStalled` (> 5 min), `BaseBackupMissed`, `BackupVerifyFailed`, `NodeSealed`, `TunnelDown`, `EtcdQuorumAtRisk`, `CertExpiringSoon`, `PortabilityLagHigh`, `GcStalled`, `KeyProviderUnavailable`, `StoreUnreachable`.
+- `anastroctl health` aggregates all of the above into a single pass/fail view per node.
+
+---
+
+## 11. Networking
+
+### 11.1 Ports
+
+| Port | Proto | Scope | Service |
+|---|---|---|---|
+| 7444 | UDP (QUIC) | Any (outbound + hole-punched) | iroh endpoint (`anastro/node/1`, `anastro/api/1`, `anastro/agent/1`, `dwfs/1`, `dwfs-key/1`) |
+| 5432 | TCP | Private CIDR only | Postgres |
+| 8008 | TCP | Private CIDR only | Patroni REST (health/leader) |
+| 2379 / 2380 | TCP | Private CIDR only | etcd client / peer (mTLS from cluster CA) |
+| 51820 | UDP | Between CP nodes | WireGuard (only if enabled) |
+| 443 | TCP | Public | iroh-relay (only if `run_relay = true`) |
+| — | outbound | — | cloudflared → Cloudflare edge; WAL-G → backups bucket; `schedd` → workspaces bucket (GC, repack); `apid` → Cloudflare API (temp credentials) |
+
+A host firewall (nftables, generated from config) drops everything else.
+
+### 11.2 CP nodes in different sites
+
+If CP nodes don't share a private network, set `[network.wireguard] enabled = true`. `machined` generates WireGuard keys on `STATE`, exchanges public keys over iroh during join, and builds a full mesh; `network.private.cidr` is then assigned on the `wg0` interface. Postgres/etcd see ordinary IPs. Synchronous replication across sites adds WAN latency to every commit — keep CP nodes within low-latency reach of each other.
+
+### 11.3 Relays
+
+iroh relays must be reachable over HTTPS from every host. Two deployments are supported:
+
+- **Through Cloudflare Tunnel (first choice).** Each control-plane node runs `anastrod relay` behind its tunnel, on its own hostname (`relay-1.anastro.example.com`, …). This keeps the "no public addresses" property. Whether the tunnel carries relay traffic well (its HTTP upgrade, and how address discovery behaves without direct UDP) has to be proven before v1; it is the first networking milestone.
+- **Public relay hosts (fallback).** If the tunnel path doesn't hold up, one or two small public VPSes run the same Anastro image with `roles = ["relay"]`.
+
+Public default relays are never used in production.
+
+---
+
+## 12. Object storage
+
+### 12.1 Named stores
+
+Object storage is configured once as named stores under `[storage.<name>]`. Features point at a store by name: `backup.store` and `filesystem.store`. There are two stores, `backups` and `workspaces`.
+
+| Provider | Fields | Use |
+|---|---|---|
+| `r2` | `account_id`, `bucket`, `prefix`, credentials, `temp_credentials` | Default. No egress fees, which matters because runners roam and re-read packs. |
+| `s3` | `endpoint`, `region`, `bucket`, `prefix`, `path_style`, credentials, optional `sts_role_arn` | Any S3-compatible store (AWS, Garage, SeaweedFS). |
+| `local` | `path` | A directory on `EPHEMERAL`. **Single-node clusters only**: not durable, and only runners on the same node can use it. |
+
+**Backups and workspaces must use different buckets.** Validation rejects two stores that resolve to the same bucket with overlapping prefixes. The two stores differ on every axis that matters:
+
+| | `backups` | `workspaces` |
+|---|---|---|
+| Contents | WAL-G base backups and WAL, rendered configs | DWFS packfiles, ref manifests, snapshot objects |
+| Writers | `wal-g` on the Postgres primary | Runners (`dwfsd`) with lease-scoped credentials; `schedd` for repacking |
+| Who deletes | WAL-G retention only | DWFS GC and repacking only |
+| Credentials | Bucket-scoped token, control plane only | Root token on the control plane; runners get temporary credentials |
+| Needed to bring the cluster back? | Yes (bootstrap-class) | No; needed to read workspaces afterwards |
+| Encryption | WAL-G client-side (`backup.encryption_key`) | DWFS client-side (OCK/LMK, §13.13) |
+| Size profile | Grows with Postgres | Grows with every workspace in every org |
+
+Separate buckets mean a GC bug can never delete a backup, a leaked runner credential can never reach backups, and each bucket can have its own lifecycle and lock rules.
+
+### 12.2 Object layout
+
+```
+backups bucket
+└── pg/<cluster_id>/
+    ├── wal-g/basebackups_005/…
+    ├── wal-g/wal_005/…
+    └── configs/<backup_name>/<node>.toml        # rendered, secret refs only
+
+workspaces bucket                                 # DWFS objects (§13.3, §13.8)
+└── o/<org_id>/
+    ├── packs/<pack_id>                           # pack_id = BLAKE3(pack bytes), immutable
+    ├── snap/<snapshot_id>                        # ref manifest + snapshot object
+    └── pd/<blob_digest>                          # large Pi Durable payloads (§6.6), encrypted
+```
+
+The control plane writes nothing else into the workspaces bucket. DWFS GC only touches `packs/` and `snap/`; `pd/` blobs have their own two-phase GC. Every org has its own prefix.
+
+### 12.3 Credentials
+
+```mermaid
+flowchart LR
+    SEC[secretd] -->|backups root creds| WALG[wal-g]
+    SEC -->|workspaces root creds| SCH[schedd<br/>GC · repack]
+    SEC -->|Cloudflare API token| API[apid]
+    API -->|"temp creds: bucket=workspaces, prefix=o/ORG/,<br/>read-only, TTL ≤ lease"| RUN[dwfsd runner]
+    API -->|"presigned PUT URL per pack"| RUN
+    RUN -->|"get / range-get (temp creds)"| R2W[(workspaces bucket)]
+    RUN -->|"put (presigned URL)"| R2W
+```
+
+- **Root credentials** never leave the control plane. `wal-g` gets the backups store's; `schedd` gets the workspaces store's (GC, repacking, reindexing).
+- **Runners read with lease-scoped temporary credentials**, as the key model requires (§13.13): read-only, scoped to the workspaces bucket and the prefix `o/<org>/`, valid until the lease's expiry plus one renewal interval (capped by `temp_credentials.max_ttl`), minted at `AcquireLease` and refreshed at `RenewLease`. For `r2` this uses R2's temporary access credential API with the configured Cloudflare API token; for `s3`, STS `AssumeRole` with a session policy.
+- **Runners write through presigned PUT URLs.** R2's writable temporary credentials also allow deletes, so writers never get them. Instead, an RW lease holder asks `apid` for a presigned PUT URL per pack (`PresignPuts([pack_id])`), valid for that one object key for a few minutes. Because pack IDs are content hashes, the URL can only ever store that exact pack. **Runners can never delete or overwrite anything**; only GC removes data.
+
+### 12.4 Setup and operations
+
+Recommended R2 setup: two buckets in the same account, and three tokens:
+
+| Token | Permission | Secret path |
+|---|---|---|
+| Backups | Object read/write on the backups bucket | `storage/backups/{access_key_id,secret_access_key}` |
+| Workspaces | Object read/write/delete on the workspaces bucket | `storage/workspaces/{access_key_id,secret_access_key}` |
+| Temp-credential minting | Cloudflare API token allowed to create R2 temporary credentials for the workspaces bucket | `storage/workspaces/cf_api_token` |
+
+Optionally, add an R2 bucket lock rule on the backups bucket, shorter than `retain_full` × base-backup interval, so a compromised control plane can't delete recent backups.
+
+```
+anastroctl storage test backups        # put, get, range-get, list, delete on a probe object; clock skew check
+anastroctl storage test workspaces     # same, plus mint read-only temp creds and a presigned PUT, and prove neither can delete or escape its prefix
+anastroctl storage usage workspaces    # per org: referenced, exclusive, tombstoned bytes
+anastroctl storage migrate workspaces --to workspaces-r2
+                                    # copy all objects to another store (content-addressed: a straight copy,
+                                    # verified by BLAKE3), switch filesystem.store, keep the old one read-only
+```
+
+`migrate` is how a single-node test cluster on `provider = "local"` moves to R2 without touching any snapshot IDs.
+
+---
+
+## 13. Workspace filesystem (DWFS)
+
+DWFS, the durable workspace filesystem, is how every Anastro machine gets its files. Locally it behaves like a fast disk. Behind the scenes, every checkpoint becomes an immutable, encrypted, content-addressed snapshot that any authorized runner can mount, so a machine can be resumed, moved, rolled back or forked with its files exactly as they were.
+
+### 13.1 Goals and non-goals
+
+**Goals**
+
+- **Native-speed local use.** Reads and writes are served from local disk. The network is never on the write path.
+- **Exact resumability.** Every Pi Durable checkpoint references a whole-workspace, atomic snapshot (§14.5). Resuming anywhere restores the disk that matches the thread's log.
+- **Near-instant moves.** A new runner mounts a snapshot from metadata alone and fetches file data lazily.
+- **Cross-platform.** The same snapshot mounts on macOS (NFSv3 loopback) and Linux (FUSE, exported into microVMs over virtiofs).
+- **Real-workload compatibility.** git, pnpm, node, python, Xcode, SQLite and database servers work on the mount.
+- **Zero plaintext in storage.** Data and metadata are encrypted client-side, and keys are released only to lease holders.
+
+**Non-goals (v1)**
+
+- Multi-writer access across runners. There is exactly one writer per branch, enforced by leases.
+- Merging divergent branches.
+- Cross-platform portability of regenerable dirs (`node_modules`, `.venv`, `target/`). They are excluded and rebuilt on resume; the format reserves per-platform layers for later (§13.16).
+- Live process or memory migration. Pi Durable owns logical state, and services restart on resume.
+- Per-workspace crypto-shredding. Shredding is org-level only (§13.13).
+
+**Terminology**
+
+| Term | Meaning |
+| --- | --- |
+| **Org** | Billing and security boundary that owns workspaces; the dedup and chunk-key domain. |
+| **Workspace** | A named file tree a machine works in. |
+| **Lineage** | A workspace and all its forks. They share metadata nodes and one metadata key. |
+| **Branch** | A mutable pointer to the latest snapshot on a line of history. Each machine works on one branch. |
+| **Snapshot** | An immutable root of the metadata tree, atomic across the whole workspace. The API calls its ID `fs_id`. |
+| **Runner** | A `dwfsd` instance that mounts workspaces: a Linux host (for its microVMs), a macOS VM on a Mac host, or an operator's Mac. |
+| **Lease** | A time-limited, epoch-numbered grant to mount a branch read-write (RW) or a snapshot read-only (RO). |
+| **Portable** | A snapshot whose packs, manifest and snapshot object are uploaded, so it can be resumed anywhere. |
+| **Checkpoint link** | A row tying a thread's log entry to the snapshot a machine's tool call produced (§14.5). |
+
+### 13.2 What runs where
+
+`dwfsd` is a role of the `anastrod` binary (§16.1). It runs on runners, never on control-plane nodes unless a node is converged (§2.3). The control plane's catalog, lease and GC services are keyless; workspace keys are held only by `keyd` (§13.13) and released to runners with a valid lease.
+
+```mermaid
+flowchart LR
+    subgraph CP["Control plane"]
+      API["apid · dwfs/1"]
+      SCH["schedd · GC, repack, usage"]
+      KEYD["keyd<br/>key provider"]
+      PG[("Postgres catalog")]
+    end
+    subgraph LX["Linux worker or converged node"]
+      D1["dwfsd on host"] -->|FUSE mount per machine| VFS["virtiofsd"] --> VM["microVM guest<br/>sees files only"]
+    end
+    subgraph MAC["Mac host · Tart VM"]
+      D2["dwfsd in VM"] -->|NFSv3 loopback mount per machine| SB["Seatbelt sandbox"]
+    end
+    R2W[("workspaces bucket")]
+    D1 & D2 -->|leases, CAS, locations| API
+    D1 & D2 -->|packs via temp creds| R2W
+    D1 & D2 -->|unwrap with lease token| KEYD
+    D1 <-.->|iroh-blobs| D2
+    API --> PG
+    SCH --> PG
+    SCH --> R2W
+```
+
+| Runner | Where `dwfsd` runs | Frontend | Notes |
+| --- | --- | --- | --- |
+| Linux worker / converged node | On the host, one per host | FUSE mount per machine, exported into the microVM with virtiofs (§13.15) | **Keys never enter the guest.** A compromised guest can read and write its own files but never sees the OCK or LMK. |
+| Mac host | Inside each Tart VM | NFSv3 loopback per machine (§13.15) | Each Seatbelt sandbox's profile allows only its own mount path. |
+| Operator's Mac | Locally | NFSv3 loopback | `anastroctl fs mount <fs_id> <dir>` to browse (RO) or take over (RW) any workspace. |
+
+All runners authenticate with the iroh key they enrolled with; on Anastro hosts that is the host agent's key.
+
+### 13.3 Data model
+
+**Blocks (file data)**
+
+- File contents are split into **fixed 64 KiB blocks**, aligned to file offsets. Fixed blocks suit in-place page writes from databases and mmap users; content-defined chunking was rejected for v1 because it forces re-chunking on random writes and its dedup advantage applies mostly to small text files.
+- Files of 4 KiB or less are **inlined** in the inode record. Sparse regions are holes and use no blocks.
+- Blocks are packed into packfiles for upload and transfer (§13.8), never stored as individual objects.
+- **Block ID** = `BLAKE3-keyed(K_id, plaintext)`, where `K_id` is derived from the Org Chunk Key (§13.13). This gives org-wide dedup without revealing content equality to anyone without the key.
+- **Block key** = `HKDF(K_enc, block_id)`. Each block is encrypted with AES-256-GCM under its own key; because each key encrypts exactly one plaintext, a fixed nonce is safe.
+
+**Metadata tree**
+
+Metadata lives in a **prolly tree**: a content-defined, persistent B-tree. Snapshots are O(1), diffs between snapshots are O(changes), and unchanged subtrees are shared across snapshots and forks.
+
+| Key | Value |
+| --- | --- |
+| `I/<ino>` | Inode record: type, mode, nlink, size, mtime/ctime/btime (ns), generation, layer tag, inline data or block-map pointer |
+| `D/<dir_ino>/<name-bytes>` | Directory entry → `ino` |
+| `N/<dir_ino>/<nfc(name)>` | Normalization index → canonical name bytes; only for non-ASCII names (§13.4) |
+| `X/<ino>/<xattr-name>` | xattr value (≤ 64 KiB) |
+| `B/<ino>/<block_index>` | Block reference `{block_id, block_key, len, pack_hint}` for files with more than a few blocks. `pack_hint` is `{pack_id, offset}` at write time; readers fall back to the location index if a repack moved the block. |
+
+- Tree nodes are encrypted with the **Lineage Metadata Key** (§13.13) and addressed by the hash of their ciphertext.
+- Block keys stored in the tree let a reader decrypt file data **without the Org Chunk Key**, so a read-only runner only needs the lineage key.
+- Inode numbers are 64-bit, allocated monotonically per branch. Branches never merge in v1, so separate branches may reuse numbers safely.
+- **Hardlinks** are second `D/` entries pointing at the same `ino`, with `nlink` incremented. Copy-on-write is per inode, so every link sees the same contents. An inode is captured in a snapshot if at least one of its links lies on a path in the shared layer (§13.5).
+
+**Snapshot objects and ref manifests**
+
+- The **snapshot object** is encrypted with the lineage key, except for `snapshot_id`, `parent`, `epoch`, `state` and `format_version`, which the control plane needs.
+- The **ref manifest** lists the IDs of nodes and blocks added or removed relative to the parent snapshot. These IDs are keyed hashes and reveal nothing about content; they let the control plane run GC and usage accounting without keys (§13.12).
+
+**Format versioning.** Every snapshot carries `format_version`. Readers refuse unknown major versions; minor versions add only optional fields. The layer tag reserves `platform:<key>` values (§13.16).
+
+### 13.4 Namespace semantics
+
+| Area | Rule |
+| --- | --- |
+| **Case** | Case-sensitive and byte-exact on every platform. On macOS, NFS presents a case-sensitive volume. `anastroctl fs export <fs_id> <dir>` checks for case collisions when the target is case-insensitive and fails unless `--rename-collisions` is passed. |
+| **Unicode** | Names are stored exactly as given. On create, link or rename of a non-ASCII name, the engine checks `N/<dir>/<nfc(name)>` and fails with `EEXIST` if another byte form exists. Lookups stay byte-exact, then retry through the normalization index, so a Mac app sending NFD finds a file created as NFC. ASCII names skip the index. |
+| **Ownership** | No uid/gid stored; every file reports the mounting user. Mode keeps the `0777` bits; setuid, setgid and sticky are cleared. `chown` to the mounting user succeeds, to anyone else fails with `EPERM`. ACLs and `chflags` fail with `ENOTSUP`. |
+| **Timestamps** | mtime, ctime, birthtime at nanosecond precision. atime is not tracked (reports mtime). ctime is engine-set. |
+| **xattrs** | Canonical storage uses macOS-style names; Linux exposes them as `user.<name>` and rejects other namespaces with `ENOTSUP`. Values are capped at **64 KiB** (`E2BIG`). `com.apple.quarantine` and `com.apple.provenance` are stripped from snapshots; the live mount keeps them until remount. |
+| **Special files** | Unix sockets and FIFOs live in the ephemeral layer: usable live, never persisted. Device nodes: `mknod` fails with `EPERM`. Symlinks are stored as bytes and never resolved by the engine. |
+| **Locking** | macOS: locks are local to the client kernel, coherent on that host. Linux: FUSE delegates to the kernel's local lock manager. Cross-runner coherence is unnecessary with a single writer. |
+
+**AppleDouble translation (macOS / NFSv3).** NFSv3 has no xattr operations, so macOS writes `._<name>` sidecar files. `dwfsd` intercepts them:
+
+| Client operation | Engine behavior |
+| --- | --- |
+| CREATE/WRITE `._X` | Buffered; on close, COMMIT or 1 s idle, parsed as AppleDouble. FinderInfo and embedded attributes become `X/<ino(X)>/…`; the resource fork becomes `com.apple.ResourceFork`. Nothing is stored as a file. |
+| LOOKUP/READ `._X` | An AppleDouble blob is synthesized from X's xattrs; `ENOENT` if X has none. |
+| READDIR | `._*` entries are never listed. |
+| REMOVE `._X` | All of X's xattrs are cleared. |
+| RENAME `._X` | Follows X; xattrs move with renames of X. |
+| `._X` without X | Treated as junk in the local layer. |
+
+Linux mounts never see `._*` files.
+
+### 13.5 Layers, exclusions and `.dwfs.toml`
+
+Every inode carries a layer tag:
+
+| Layer | Persisted locally | In snapshots | Used for |
+| --- | --- | --- | --- |
+| `shared` | ✅ | ✅ | Normal workspace files |
+| `local` | ✅ (survives daemon restart) | ❌ | Junk, regenerable dirs, secrets |
+| `ephemeral` | ❌ | ❌ | Sockets, FIFOs |
+| `platform:<key>` | ✅ | ✅, selected per platform | **Reserved** (§13.16) |
+
+**Rule precedence**
+
+1. **Platform junk** (local, cannot be overridden): `.DS_Store`, `.Spotlight-V100/`, `.Trashes/`, `.fseventsd/`, `.TemporaryItems/`, `.nfsXXXX` silly-rename files, orphan `._*` files.
+2. **Workspace config** `.dwfs.toml`: may add exclusions or re-include platform defaults.
+3. **Platform defaults** (local, overridable): `node_modules/`, `.venv/`, `venv/`, `__pycache__/`, `target/`, `.next/`, `.turbo/`, `dist/`, `build/`, `.gradle/`, `DerivedData/`.
+4. **Secrets** listed in `.dwfs.toml`: always local, cannot be re-included.
+
+Exclusion is evaluated by path at create and rename time: renaming into an excluded path moves the inode to `local`, renaming out moves it to `shared`. `.dwfs.toml` itself is always shared and versioned.
+
+```toml
+# .dwfs.toml — lives in the workspace root
+format = 1
+
+[exclude]
+add     = ["coverage/", "*.log"]
+include = ["dist/"]                                # re-include a platform default
+
+[[rebuild]]                                       # runs on resume and after rollback if `when` files changed
+name    = "deps"
+when    = ["package-lock.json", "pnpm-lock.yaml"]
+run     = "pnpm install --frozen-lockfile"
+timeout = "10m"
+
+[[secret]]                                        # declares what the code needs; the project
+name = "STRIPE_KEY"                               # binds it to a 1Password item (§19.5)
+env  = "STRIPE_KEY"
+
+[[secret]]
+name = "app-env"
+path = ".env"                                     # written to the local layer, never snapshotted
+mode = "0600"
+
+[[service]]                                       # restarted on resume, move and rollback
+name  = "web"
+run   = "pnpm dev"
+ready = { tcp = 3000 }
+```
+
+**Rebuild cache.** Each runner caches the directories a `[[rebuild]]` hook produced, keyed by project, the hash of the hook's `when` files (lockfiles) and the platform, and evicts them LRU. On resume, rollback or move to a host that has a matching entry, the cached directories are cloned into the local layer instead of re-running the hook.
+
+**Secret injection.** `[[secret]]` entries only declare names and how they're delivered; the project binds each name to a 1Password item. On every start and resume, the host agent receives the machine's resolved values from the control plane and delivers them before handing control to the machine: env secrets to the processes started on the machine, file secrets into the local layer with their mode (§19.6). On an operator's Mac, `anastroctl fs mount` can resolve the same bindings through the local 1Password app instead.
+
+### 13.6 Local I/O
+
+- **`fsync` means locally durable.** NFS `COMMIT` and FUSE `fsync` call `fsync` (`F_FULLFSYNC` on macOS) on the journal before acknowledging. NFS `UNSTABLE` writes are acknowledged once in the journal buffer; `FILE_SYNC` waits for durability.
+- **Reads** come from the dirty tree, then the block cache, then a remote fetch of the needed block plus up to 1 MiB of read-ahead for sequential access, verified against the BLAKE3 ID after decryption. Linux uses FUSE passthrough for clean, fully cached files where the kernel supports it.
+- **Cache:** LRU by block, capped at 20% of free disk (at least 10 GiB) by default. Dirty, not-yet-uploaded and working-set blocks are pinned. Cache blocks are encrypted at rest with a key from the OS keychain (macOS) or the host's TPM-sealed `STATE` partition (Anastro hosts).
+- **Runner state** lives outside any mount: `/var/lib/anastro/dwfs/` on Anastro hosts (on the worker's VM disk), `~/Library/Application Support/anastro/dwfs/` on macOS, excluded from Time Machine and Spotlight.
+
+### 13.7 Snapshots, checkpoints, leases and moves
+
+**Lifecycle**
+
+```mermaid
+stateDiagram-v2
+    [*] --> Open: branch head mounted RW
+    Open --> Sealed: checkpoint (flush barrier + seal)
+    Sealed --> Portable: uploaded + head CAS + checkpoint link
+    Sealed --> Orphaned: CAS fails (writer fenced)
+    Orphaned --> Portable: adopted onto a branch
+    Orphaned --> Collected: orphan retention expires
+    Portable --> Unreferenced: no retention root (§13.11)
+    Unreferenced --> Collected: exclusive packs tombstoned, deleted after delete_after
+    Collected --> [*]
+```
+
+- **Open** is the live writable tree. **Sealed** snapshots exist only on the runner that sealed them (and peers that fetched them). **Portable** snapshots are durable in R2.
+
+**Checkpoint protocol (flush barrier)**
+
+1. **microVM machines only:** the host agent asks the guest agent (over vsock) to `syncfs()` the virtiofs mount and waits; a guest that doesn't answer within the timeout fails the checkpoint rather than producing an inconsistent snapshot.
+2. `dwfsd` flushes the mount (`syncfs()` on Linux, `sync(2)` on macOS) and the journal.
+3. The tree is sealed: a new root, a ref manifest, a snapshot object.
+
+- **Latency budget:** p50 ≤ 20 ms and p99 ≤ 250 ms for flush plus seal (upload excluded). A slow flush still waits, because correctness comes before latency; slow checkpoints are recorded as `checkpoint.flush_ms` with the top dirty inodes.
+- **Crash consistency:** a sealed snapshot is equivalent to a power cut at that instant. Background writers (dev servers, databases) get crash-consistent state.
+- `sync(2)` on macOS flushes every filesystem on the host; acceptable for v1.
+
+**Replication**
+
+1. Pack the blocks and nodes in the ref manifest that the store lacks (found through the location index) and upload the packs, each through a presigned PUT URL from `apid` (§12.3). The final pack is closed at seal time even if small.
+2. Register the new locations.
+3. Upload the ref manifest and the snapshot object.
+4. **One Postgres transaction:** compare-and-swap the branch head `CAS(branch, expected_parent, epoch) → snapshot_id`, and, for a call from a thread, write its checkpoint link (§14.5).
+5. Mark the snapshot **Portable**.
+
+Uploads are idempotent and resumable because objects are content-addressed. Snapshots upload in order: a child never becomes Portable before its parent.
+
+**Leases and fencing**
+
+- Every head CAS includes the epoch, so **a fenced writer's CAS always fails**. Its unuploaded sealed snapshots become **Orphaned**: a recoverable side branch, never silently lost.
+- Lease timing comes from `[filesystem.leases]` (§4.2). A runner that can't renew for `pause_after` pauses the machine and makes the mount read-only until it renews or learns it has been fenced.
+- **Read-only leases** can be granted on any Portable snapshot to any number of runners. An RO mount rejects writes with `EROFS`.
+- **Time travel:** mounting an older snapshot read-write creates a new branch from it, under a new epoch, and the frontend remounts so no stale kernel caches survive. Thread rollback and fork, and `Machine.Restore`, use exactly this (§14.7).
+
+**Moves**
+
+A move is `Machine.Move(m_id, selector)`; the scheduler picks the target host and the two runners' `dwfsd` instances hand off.
+
+- **Graceful move:** the old runner checkpoints and releases; the new runner acquires and mounts. The handoff completes when **either** the snapshot is Portable **or** the new runner has verified it holds every referenced pack, fetched directly from the old runner over iroh. In the second case, **upload duty transfers with the lease**: the new writer finishes uploading before any of its own snapshots can become Portable. The old runner keeps serving packs until the handoff is confirmed.
+- **Prefetch hints:** each snapshot records the inodes read or written since its parent; the new runner fetches those first, then the rest in the background at lower priority than demand reads.
+- **Forced move** (old host `Lost`, §17): the new runner waits for the lease to expire and acquires at the last Portable snapshot. Pi Durable resumes from the latest checkpoint whose snapshot is Portable.
+- **Portability lag:** after large writes from a slow uplink (a Mac at home), Portable can lag by minutes. Runners report `portability_lag_seconds`, and the UI shows how far back a forced move would resume ("if this host dies, auth-repro resumes 6 min back"). Planned moves never lose work: they always use the graceful handoff above, pulling unuploaded packs straight from the old host.
+
+### 13.8 Packfiles, repacking and peer transport
+
+**Packfiles**
+
+- **Pack ID** = `BLAKE3(pack bytes)`; the same ID is the object key and the iroh transfer hash.
+- **Verified range reads:** BLAKE3's tree structure lets a reader verify any byte range against the pack ID, so a single 64 KiB block can be fetched from R2 or an untrusted peer and checked before decryption.
+- **The pack index is plaintext** but holds only keyed-hash IDs, kinds, offsets and lengths, so the control plane can repack without keys. The pack ID protects its integrity.
+- **Locality:** the replicator writes entries roughly in the order files were touched, so the prefetch working set sits in few packs.
+- **Size:** `[filesystem] pack_size` (target ~12 MiB, max 16 MiB) balances request count against repack churn.
+
+**Repacking** (by `schedd`, keyless): a pack is repacked when live bytes fall below `min_live_ratio` (50%) or when it is small and old (below 1 MiB, older than 1 day). Live entries' ciphertext is copied into a new pack, the location index is updated in one transaction, and the old pack becomes **superseded**. Superseded packs are deleted after `delete_after`, like tombstoned ones (§13.12), so a catalog restored to before the repack still finds them. Readers with a stale `pack_hint` succeed until then, and fall back to the location index after.
+
+**Peer transport (iroh)**
+
+- Runners serve packs (whole or ranges) from their block cache with BLAKE3-verified transfer (`iroh-blobs`), only to endpoints presenting a valid lease token for the same org. Packs are ciphertext either way.
+- **Provider hints:** the control plane records which runners recently sealed or mounted each snapshot and returns them with the snapshot. It never carries pack data.
+- **Source selection** for every pack read: (1) LAN peer, (2) R2, (3) WAN peer, only for packs not yet in R2. Requests are hedged: if the first source hasn't answered within `hedge_after` (~50 ms), the next starts, and the first verified response wins.
+- When hole-punching fails, the cluster's relays (§11.3) carry the traffic; they see only QUIC-encrypted ciphertext.
+- **Portable still means durable in R2.** Peers are a cache and never count toward durability.
+- **Connectivity:** leases need the control plane and key unwrap needs the key provider, so every runner needs a path to the control plane (direct or relayed), even for a LAN move. Only data transfer goes direct.
+
+### 13.9 Catalog in Postgres
+
+All DWFS control state lives in the built-in Postgres, in a `dwfs` schema owned by `apid`:
+
+| Table | Holds |
+|---|---|
+| `orgs` | Org ID, key provider reference, wrapped OCK |
+| `lineages` | Lineage ID, org, wrapped LMK |
+| `workspaces`, `branches` | Branch head, **epoch**, parent lineage |
+| `snapshots` | ID, parent, epoch, state (`sealed` / `portable` / `orphaned`), `format_version`, ref-manifest key, prefetch hints |
+| `leases` | Mode, epoch, runner iroh endpoint ID, expiry |
+| `locations` | `block_or_node_id → {pack_id, offset, len}` per org |
+| `packs` | Pack ID, size, live bytes, state (`live` / `superseded` / `tombstoned`), state changed at |
+| `pins`, `retain_sets` | User pins; retain sets published by Pi Durable deployments outside Anastro (§13.11) |
+| `provider_hints` | Which runners recently sealed or mounted each snapshot |
+
+The head CAS is a single statement, run in the same transaction as the lease check and the checkpoint link:
+
+```sql
+UPDATE dwfs.branches
+   SET head = $new_snapshot, updated_at = now()
+ WHERE id = $branch AND head = $expected_parent AND epoch = $lease_epoch
+RETURNING id;          -- zero rows = conflict or fenced writer
+```
+
+**Validation:** with `filesystem.enabled` on an HA cluster, `postgres.synchronous` may not be `"off"`. An asynchronous failover could lose an acknowledged CAS, and fencing depends on CAS results never being rolled back.
+
+### 13.10 The `dwfs/1` API
+
+Served by `apid` on every control-plane node over iroh, described in `api/openapi/dwfs.json` (§5.3). Callers are runners, authenticated by the iroh key their host agent enrolled with.
+
+```
+AcquireLease(branch | snapshot, mode)  -> lease token, epoch, read-only temp credentials, provider hints
+PresignPuts([pack_id])                 -> one presigned PUT URL per pack (RW leases only)
+RenewLease(lease)                      -> new expiry, refreshed temp credentials
+ReleaseLease(lease)
+CreateBranch(from_snapshot)            -> branch            # time travel / fork
+CommitSnapshot(branch, expected_parent, epoch, snapshot_id, manifest_key, checkpoint_link?) -> ok | conflict | fenced
+AdoptOrphan(snapshot_id, branch)       -> ok | missing_packs
+RegisterLocations([{id, pack_id, offset, len}])
+LookupLocations([id])                  -> locations         # dedup + stale pack_hint fallback
+MarkPortable(snapshot_id)
+GetSnapshot(snapshot_id)               -> public fields, state, provider hints
+ReportProvider(snapshot_id)            # "I hold these packs" for peer fetches
+PutRetainSet(workspace, publisher, seq, [snapshot_id])   # only for Pi Durable deployments outside Anastro
+Pin / Unpin
+Usage(workspace | org)              -> referenced, exclusive, tombstoned bytes
+```
+
+**Lease tokens** are signed with the cluster lease-signing key (secret `dwfs/lease_signing_key`) and bound to `{org, workspace, lineage, mode, epoch, runner endpoint ID, expiry}`. The key provider verifies the token and checks that the caller's iroh endpoint ID matches before unwrapping anything.
+
+### 13.11 Mapping to machines and threads; retention
+
+Machines are the unit DWFS serves: each machine works on one branch through one mount (§14).
+
+| API call | DWFS operation |
+|---|---|
+| `Machine.Create({fs_id?})` | `CreateBranch(fs_id)` (or a new lineage when empty), then an RW lease for the host the scheduler picked |
+| `Bash(machine, cmd, commit = true)` | Run the command; on exit, checkpoint. `fs_after` is returned; when the call comes from a thread, the checkpoint link is written in the same transaction as the head CAS (§14.5). Portability arrives later as a `SnapshotPortable` event. |
+| `Bash(…, commit = false)` | No checkpoint; changes accumulate until the next committing call |
+| `Machine.Checkpoint(machine)` | Checkpoint without running a command |
+| `Machine.SpinDown(machine)` | Checkpoint, release the lease and the host slot; the head snapshot stays |
+| `Machine.Resume(machine)` | RW lease on the same branch for the host the scheduler picks; mount from the head |
+| `Machine.Restore(machine, fs_id)`, thread rollback or fork | Checkpoint the current branch, release its lease, `CreateBranch(fs_id)`, acquire RW (new epoch), frontend remounts, `[[service]]`s restart and `[[rebuild]]` hooks run if their lockfiles changed |
+| `Machine.Move(machine, selector)` | Graceful or forced move (§13.7) |
+| `Machine.Destroy(machine)` | Final checkpoint, release lease; its snapshots follow the retention rules below |
+| `Fs.Diff(a, b)`, UI file browser | Need the lineage key, so they run on a worker host under an RO lease (the machine's own host if it's running, otherwise any host), never on the keyless control plane. Results are cached per `(a, b)`, encrypted. |
+
+**Retention.** A snapshot is alive if **any** of these references it:
+
+1. **A thread checkpoint link whose entry is still reachable** in Pi Durable's log (not compacted away). Pi Durable decides a thread's history: when it compacts or prunes entries, `schedd` drops their links on its next pass, and that alone releases those snapshots. Entries abandoned by a rollback stay reachable as a side branch for `rolled_back_retention`, so a rollback can be undone.
+2. **The machine's own history policy** (`[machines.history]`: the last 50 snapshots and the last 30 days by default), for every machine that hasn't been destroyed.
+3. **A machine's head**, including stopped machines.
+4. **A user pin.**
+5. **An active lease** (RW or RO).
+6. **The Orphaned state**, for `orphan_retention` (30 days), unless discarded or adopted sooner.
+
+Because the checkpoint link commits in the same transaction as the head CAS, there is no window in which a sealed, committed snapshot is unreferenced; packs uploaded for a snapshot that never commits are protected by GC's `grace` (§13.12).
+
+A Pi Durable deployment with its own database instead publishes retain sets with `PutRetainSet` and a monotonically increasing `seq`; a publication at or below the stored `seq` is rejected.
+
+### 13.12 GC and accounting
+
+Run by the `schedd` leader with no keys, on `[filesystem.gc] schedule`:
+
+1. **Mark** live node and block IDs incrementally from the ref manifests of live snapshots (§13.11).
+2. **Repack** sparse and small packs (§13.8).
+3. **Tombstone** packs with no live entries last written more than `grace` (24 h) ago. The grace period protects packs uploaded for a snapshot whose CAS hasn't committed yet; every upload refreshes the object's timestamp; a tombstoned pack that becomes live again (a late commit or an adopted orphan) is un-tombstoned.
+4. **Delete** packs superseded or tombstoned for at least `delete_after` (7 days, never shorter than the Postgres PITR window; §13.14).
+5. **Usage:** refresh per workspace and org:
+   - **referenced bytes**: logical size of blocks reachable from live snapshots;
+   - **exclusive bytes**: bytes freed if the workspace were deleted;
+   - **tombstoned bytes**: bytes waiting out `delete_after`.
+
+GC uses the workspaces store's root credentials, never touches the backups store, and only deletes under `o/<org>/packs/` and `o/<org>/snap/`. Runners never delete.
+
+**Deletion guarantee:** objects exclusive to a deleted workspace or released snapshot are removed within `grace` + `delete_after` + one sweep interval (about 8 days with defaults). The only cryptographic guarantee is org-level, by KEK revocation.
+
+### 13.13 Keys
+
+**Hierarchy**
+
+| Key | Scope | Released to | Used for |
+| --- | --- | --- | --- |
+| Org KEK | Org | Never released; held by the key provider | Wraps OCKs and LMKs |
+| OCK (Org Chunk Key) | Org | **RW** lease holders | Computing block IDs and block keys for new writes (dedup) |
+| LMK (Lineage Metadata Key) | Lineage | RW and RO lease holders | Encrypting and decrypting tree nodes and snapshot objects; block keys inside the tree allow data reads |
+
+- **RO runners never receive the OCK.** They can read only blocks referenced by trees they can decrypt.
+- **Accepted risk:** an RW runner holding the OCK could decrypt any org block it manages to fetch. Mitigations: lease-scoped object-store credentials (§12.3: org prefix only, read-only, expiring with the lease; writes only through per-pack presigned URLs), `dwfsd` running on the host rather than in microVM guests (§13.2), and, in a later iteration, attestation-gated key release (§21).
+
+**Lease-bound release.** The key provider unwraps only for a caller presenting a valid lease token whose bound runner endpoint ID matches the authenticated iroh connection. Every unwrap is logged with lease and runner identity. Unwrapped keys exist only in `dwfsd` memory and are zeroized on lease release or expiry.
+
+**Key provider: `keyd`.** Each org gets its own KEK when the org is created, generated by `keyd` on the control-plane nodes. Org KEKs are wrapped by a **DWFS root key**, separate from the `secretd` KEK, sealed to each node's TPM, with recovery material in `secrets.age`. `keyd` enforces the lease-bound policy above and logs every unwrap. The trade-off: it shares hardware with the control plane, so a fully compromised control-plane node could release keys. External key providers (cloud KMS, OpenBao, attestation-gated release) are deferred (§21); the provider interface is kept so they can be added without format changes.
+
+**Losing the DWFS root key loses every workspace.** Its recovery material is bootstrap-class: run `anastroctl secrets bundle update` after any rotation.
+
+**Shredding.** Org shred revokes or deletes the KEK, making every OCK and LMK unrecoverable. `anastroctl fs org shred <id>` destroys the org's wrapped KEK; copies in Postgres backups remain until those backups expire, so the shred completes after the backup retention period. Workspace deletion is a GC guarantee (§13.12), not a cryptographic one, because blocks are deduplicated org-wide.
+
+### 13.14 Restores and GC safety
+
+Restoring Postgres to time *T* rewinds the catalog, Pi Durable's log and the checkpoint links to *T* together, while the workspaces bucket keeps everything written since. Two rules keep that safe:
+
+1. **No pack referenced at any restorable point is ever missing.** Packs are physically deleted only after being superseded or tombstoned for `delete_after`, and validation requires `backup.policy.pitr_window ≤ filesystem.gc.delete_after`.
+2. **Nothing written after *T* is silently destroyed.** On restore, `apid` starts in `fs-restore` mode:
+   - every branch epoch is bumped and every lease expired, so all runners are fenced;
+   - runners' snapshots sealed after *T* fail their CAS and become **Orphaned**, recoverable for `orphan_retention` with `AdoptOrphan`;
+   - GC is paused, because packs uploaded after *T* are unknown to the restored catalog and would look like garbage;
+   - `anastroctl fs reindex --since <T>` rebuilds `locations` and `packs` from the plaintext pack indexes in the bucket. GC resumes when reindexing finishes.
+
+A Pi Durable log stored outside the restored database may still reference post-*T* snapshots; it reattaches them with `AdoptOrphan`, which verifies every referenced pack exists before re-running the head CAS.
+
+### 13.15 Frontends
+
+**macOS: NFSv3 loopback**
+
+- `dwfsd` runs an NFSv3 and MOUNT server on `127.0.0.1` with an ephemeral port and mounts it with `/sbin/mount_nfs`.
+- Starting options (validated by benchmarks, §16.4): `vers=3,tcp,port=<p>,mountport=<p>,locallocks,rdirplus,nobrowse,actimeo=…`. `locallocks` keeps locks in the client kernel; `rdirplus` cuts `stat` round trips; `nobrowse` hides the mount from Finder. Attribute caches can be long because the engine is the only writer behind one client; any engine-side change (rollback, remount) remounts the volume.
+- **File handles** encode `{lineage_hash, ino, generation}`, stable across daemon restarts; stale handles return `NFS3ERR_STALE`.
+- `.nfsXXXX` silly-rename files go to the local layer and are deleted with their last reference.
+- **Hygiene at mount:** `mdutil -i off`, and `DSDontWriteNetworkStores`, with the local layer as a backstop.
+- **FSEvents** must work for changes made through the mount; this is a release gate because Xcode and file watchers depend on it.
+- Mount points: per machine inside a Tart VM (`/Users/<sandbox>/workspace`), or user-chosen on an operator's Mac (`~/Workspaces/<name>`), never under `/Volumes`.
+
+**Linux: FUSE, exported into microVMs**
+
+- libfuse3 through the `fuser` crate, with `writeback_cache`, `default_permissions` and `parallel_dirops` where available; long entry and attribute timeouts (single writer; rollbacks remount); passthrough for clean cached files.
+- The flush barrier uses `syncfs()` on an fd opened on the mount root.
+- **microVMs:** the FUSE mount lives on the host and is exported into the guest by one `virtiofsd` per machine, with `cache=auto` and DAX off, so guest dirty pages reach the host only through `syncfs()` (§13.7). The guest sees ordinary files; xattrs pass through as `user.*`.
+
+**FSKit (future).** A third macOS frontend once FSKit supports byte-range locks, flock, xattrs and change notifications with competitive per-operation overhead. The engine API needs no changes.
+
+### 13.16 Future: per-platform layers
+
+The reserved `platform:<key>` tag (for example `platform:darwin-arm64`, `platform:linux-x64`) will let regenerable dirs travel with snapshots:
+
+- `.dwfs.toml` `[platform_layers] paths = ["node_modules/", ".venv/"]` moves those paths from `local` to `platform:<current>`.
+- At mount, the engine shows the subtree for the current platform; if none exists, the directory appears empty and the `[[rebuild]]` hook runs.
+- A snapshot carries several platform subtrees, and dedup works across them.
+
+No format change is needed beyond using the reserved tag values.
+
+---
+
+## 14. Threads and machines
+
+### 14.1 The model
+
+A **thread** is a conversation. It lives on the control plane: Pi Durable runs the agent loop there, calls models, keeps the history, and handles steering and rollback. A thread has no compute of its own and **starts with no machines**.
+
+A **machine** is a sandbox (a microVM, or a Seatbelt sandbox in a Mac VM) with its own workspace (§13). Machines are standalone resources in a project. A thread gets compute by creating machines, or attaching existing ones, through tools; people do the same from the UI, CLI, MCP or API.
+
+```mermaid
+flowchart LR
+    subgraph CP["Control plane"]
+      T1["Thread: Fix flaky auth test<br/>(Pi Durable)"]
+      T2["Thread: Write release notes<br/>(no machines)"]
+    end
+    subgraph P["Project: api-server"]
+      M1["Machine: auth-repro<br/>running on cp1"]
+      M2["Machine: bench<br/>stopped"]
+      M3["Machine: scratch<br/>created from CLI"]
+    end
+    T1 -- attached --> M1
+    T1 -- attached --> M2
+    M3 -. "not attached" .- P
+```
+
+| | Thread | Machine |
+|---|---|---|
+| Lives on | Control plane (Pi Durable sidecar, Postgres) | A worker host (or a converged node) while running; only its snapshots while stopped |
+| Belongs to | A project; started by a user (its acting-as user, §18.6) | A project; has an owner (who created it, or the starting user of the thread that created it) |
+| History | Pi Durable's log: messages, tool calls, steering, approvals, and the snapshot each committing tool call produced | Its own list of snapshots (§13.7) |
+| Relationship | Has zero or more attached machines | Attached to **at most one** thread at a time, or to none |
+
+### 14.2 Machine lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> Running: create (from a snapshot or empty)
+    Running --> Stopped: spin down (checkpoint, release compute)
+    Stopped --> Running: resume (any suitable host, from its head snapshot)
+    Running --> Destroyed: destroy (final checkpoint)
+    Stopped --> Destroyed: destroy
+    Destroyed --> [*]
+```
+
+- **Running** machines hold a host slot, an RW lease and a mount. **Stopped** machines hold nothing but their head snapshot, so they cost only storage. Resuming may land on a different host; prefetch hints (§13.7) keep the first commands fast.
+- **Attach and detach** are independent of the state: a detached machine keeps running until it's spun down, and a stopped machine can be attached and resumed later.
+- **Idle spin-down:** any running machine with no command, terminal or service activity for `[machines] idle_spin_down` (default 15 min) is checkpointed and stopped automatically, attached or not.
+- **Archived threads** detach all their machines and stop them. Machines a thread created are destroyed `[machines] destroy_after_archive` (default 7 days) after the thread is archived, unless someone kept or pinned them. Machines created outside a thread are never destroyed automatically.
+
+### 14.3 What a thread can do with machines
+
+The agent works through these tools (all calls into the same machine API the CLI uses):
+
+| Tool | What it does |
+|---|---|
+| `machine.create` | Create a machine in the thread's project (environment, capabilities, optional starting `fs_id`) and attach it to this thread |
+| `machine.list` | Machines attached to this thread, and unattached machines in the project it may attach |
+| `machine.attach` / `machine.detach` | Take over an unattached machine / let go of one (it keeps running until idle spin-down) |
+| `machine.spin_down` | Checkpoint and stop an attached machine; it stays attached and resumes on next use |
+| `machine.destroy` | Destroy an attached machine (approval required in supervised mode) |
+| `machine.move` | Move an attached machine to another host or a Mac with a capability (§13.7) |
+| `bash(machine, cmd)` | Run a command; committing calls return `{exit_code, output, fs_before, fs_after}` |
+| `fs.checkpoint`, `fs.diff`, `fs.restore` | Snapshot, compare, or remount an earlier snapshot of an attached machine |
+
+- The agent is told to spin down or detach machines when it's finished with them; idle spin-down is the backstop.
+- A machine can be attached to only one thread, because it has a single writer (§13.7). Attaching a machine that another thread holds requires that thread to detach it first, or a project owner to force it.
+- People can attach, detach, spin down and destroy machines from the UI or CLI too; those actions appear in the thread's log as entries, so the agent sees them.
+
+### 14.4 Seeing what exists
+
+- **Machines page** (UI) and `anastroctl machines list`: every machine in the org or project with its name, state, host, environment, attached thread (with a link), owner, created by (thread, user or service account), head snapshot, last activity, and running time.
+- **Thread header:** a chip per attached machine showing its state and host, with spin down, detach and open-terminal actions.
+- **Filters:** attached / unattached, running / stopped, created by a thread / created directly, by owner.
+- Every create, attach, detach, spin-down, resume, move and destroy is an event (§6.7) and an audit record (§18.7).
+
+### 14.5 How the filesystem is recorded in a thread
+
+A committing tool call on an attached machine runs this inside `apid`:
+
+1. Run the command (or skip it, for a bare checkpoint).
+2. Checkpoint the machine: guest `syncfs()`, flush barrier, seal → `snapshot_id` (§13.7).
+3. **One Postgres transaction:** DWFS head CAS on the machine's branch, and a **checkpoint link** `(thread, entry, machine) → snapshot_id`.
+4. Return `{exit_code, output, fs_before, fs_after}` as the tool result, which Pi appends to the thread's log.
+
+So the thread's log records, for every step, the snapshot of every machine it changed. A machine's current files are its head snapshot; a thread's view of a machine at any past entry is the latest link for that machine at or before that entry. If step 3 fails (a fenced lease), the tool result says so and the sealed snapshot becomes Orphaned, never silently attached.
+
+Changes made outside the thread (a person's terminal session, a CLI command) are captured at the machine's next checkpoint and recorded as an entry in the thread's log, so the agent and rollbacks see them.
+
+### 14.6 Steering
+
+`POST /v1/threads/{id}/steer` with `{message, mode}`:
+
+| Mode | Behavior |
+|---|---|
+| `next_round` (default) | Pi Durable's steer: the message joins the running work after the current tool round. |
+| `interrupt` | A running `bash` gets SIGINT, then SIGKILL after `steer_grace`. The step is recorded as interrupted **with a checkpoint of whatever the command left on disk**, so the log still matches the machine. Then the message is delivered. |
+| `queue` | Runs after the current work finishes. |
+
+Steering messages are entries in the log, so forks and replays see them. Approvals in supervised mode use the same path: the thread pauses on an approval entry and resumes when `POST /v1/threads/{id}/approvals/{approval_id}` records a decision.
+
+### 14.7 Rollback and fork
+
+`POST /v1/threads/{id}/rollback` with `{to_entry}` rewinds the conversation **and** every machine it used:
+
+1. Pause the thread at the next step boundary (or interrupt).
+2. Checkpoint every attached machine first, so the rollback itself can be undone.
+3. Roll Pi Durable's log back to `to_entry`. Later entries stay as a side branch for `rolled_back_retention`.
+4. Restore each machine's attachment and files as of `to_entry`:
+
+| Machine at `to_entry` | Now | Result |
+|---|---|---|
+| Attached, had changes linked | Still attached | Remounted on a new branch from its linked snapshot (DWFS time travel, new epoch); services restart, `[[rebuild]]` hooks run if lockfiles changed |
+| Attached | Detached, unattached elsewhere | Re-attached and restored as above |
+| Attached | Attached to another thread, or destroyed | A new machine is created from the linked snapshot and attached; the other thread's machine is untouched |
+| Not yet created | Exists, created after `to_entry` | Detached and stopped (not destroyed), so rolling forward can bring it back |
+
+5. Resume the thread from `to_entry`.
+
+- **Fork** (`POST /v1/threads/{id}/fork` with `{at_entry}`) creates a new thread from the log up to `at_entry`. The machines that were attached at that point are recreated as new, **stopped** machines from their linked snapshots and attached to the new thread; they start only when the new thread uses them. The original thread and its machines are untouched.
+- **Undo a rollback:** the abandoned entries and the checkpoints from step 2 form a side branch; rolling forward to one of them is just another rollback.
+- **External side effects can't be undone.** Steps that pushed to git, opened a PR, saved a secret or called external services are flagged `side_effect: external`; rolling back past one shows what remains in the world and asks for confirmation.
+
+### 14.8 Machines without a thread
+
+Machines created from the CLI, MCP or API are plain machines: no conversation is involved.
+
+```
+anastroctl machine create --project api --nix github:acme/envs#node [--from <fs_id>] [--name scratch]
+anastroctl bash <machine> "pnpm test"            # committing by default; prints output and fs_after
+anastroctl machine history <machine>             # its snapshots, newest first
+anastroctl machine restore <machine> <fs_id>     # remount an earlier snapshot (new branch)
+anastroctl machine spin-down | resume | destroy | move <machine>
+anastroctl machine attach <machine> --thread <id>   # hand it to a thread
+```
+
+Their history is their own snapshot list, kept by `[machines.history]` (default: the last 50 snapshots and everything from the last 30 days), plus pins.
+
+### 14.9 Running Pi Durable from Rust
+
+Pi Durable is TypeScript, so it runs as a **sidecar** next to `anastrod` rather than inside it:
+
+```mermaid
+flowchart LR
+    UI["Web UI"] -->|"OpenAPI: threads, steer, rollback"| API["anastrod apid (Rust)"]
+    CLI["anastroctl / MCP"] -->|OpenAPI| API
+    API -->|"internal OpenAPI: submit, steer, rollback, fork, events"| PD["anastro-agents<br/>Pi Durable sidecar (TypeScript, Bun)"]
+    PD -->|"tools: machine.*, bash, fs.* via generated TS client"| API
+    PD -->|"Postgres storage adapter (schema pi)"| PG[("Postgres")]
+    API -->|"threads, machines, dwfs schemas"| PG
+    PD -->|"model calls with thread token"| GWY["apid inference gateway (§17)"]
+```
+
+- **`anastro-agents`** is a small TypeScript package in the repository. It hosts Pi Durable, implements a **Postgres storage adapter** for Pi's tables (schema `pi`), and exposes an internal API described by its own OpenAPI document (`api/openapi/agents.json`): submit, steer, rollback, fork, abort, retry, and an SSE event stream.
+- **Rust calls it through a generated client.** `anastrod` never embeds a JavaScript runtime.
+- **Machine tools call `anastrod`** through the generated TypeScript client. Every call carries Pi's `(thread, entry)` as its idempotency key, so a retried call after a crash never runs a command twice.
+- Tool replay follows Pi Durable's model: `fs.checkpoint`, `fs.diff`, `machine.list` are `replay: "safe"`; `bash` and anything with external side effects are not replayed, and the model receives an interrupted result instead.
+- Nix builds the sidecar with a pinned Bun into the image; `machined` runs it as the `anastro-agents` unit on every control-plane (and converged) node. The sidecar runs in its own slice with CPU and memory limits, so busy threads can't starve Postgres. Threads are claimed through Postgres leases, so any node can resume any thread, and an `agents` role on worker hosts can be added later without other changes.
+
+### 14.10 Crash recovery
+
+| What dies | What happens |
+|---|---|
+| `anastro-agents` process or node | Another node claims the thread; Pi resumes from its last checkpoint; streaming model calls retry. |
+| Machine host mid-`bash` | The step has `fs_before` but no result. Pi records an interrupted result; the machine is resumed on another host from its last committed snapshot; the agent decides what to do next. Commands are never re-run automatically. |
+| Machine host while idle | The machine is resumed elsewhere from its head snapshot on next use. |
+| A tool call reached `anastrod` but the response was lost | The retry carries the same idempotency key; `anastrod` returns the recorded result. |
+
+---
+
+## 15. Web UI
+
+### 15.1 Shipping
+
+- The UI is a **Vite + React** single-page app in `web/`, built by Nix and **embedded in `anastrod`**, served by `apid` at `/`. UI and API versions therefore always match, and the UI is same-origin with the API (no CORS).
+- Reachable through Cloudflare Tunnel (`[api] ui_hostname`) with passkey, OIDC or Cloudflare Access sign-in (§18.2), or locally with `anastroctl ui`, which forwards the node's API over iroh to `localhost`.
+- **Stack:**
+  - React 19, TypeScript, Vite.
+  - TanStack Router and TanStack Query; the API client is generated from the OpenAPI documents (§5.3), with no hand-written fetch calls.
+  - Tailwind CSS v4 and shadcn/ui (Radix primitives) for components; `cmdk` for the command palette; Motion for transitions.
+  - xterm.js for terminals; Shiki for syntax highlighting in a unified/split diff viewer.
+  - Live updates over SSE; Zustand only for local UI state such as composer drafts.
+- **Design direction:** modern and sleek in the T3 Code / Linear mould. Dark-first with a polished light mode, one accent color on a neutral palette, a geometric sans plus a mono, dense but calm layouts, keyboard-first (`⌘K` palette, `j`/`k` navigation, `⌘↵` send), optimistic updates, skeletons instead of spinners, and streaming text that never jumps the layout.
+
+### 15.2 Layout
+
+Like T3 Code, a three-panel layout: projects, threads and machines on the left, the conversation in the middle, and a tabbed inspector on the right.
+
+```
+┌─────────────────┬──────────────────────────────────────────┬──────────────────────┐
+│ ⌘K  Search      │ Fix flaky auth test           [Fork] [⟲] │ Diff │ Files │ Term  │
+│                 │ ⬢ auth-repro · cp1 ●  ⬢ bench · stopped  │ Plan │ Machine       │
+│ ▾ api-server    │                                          │                      │
+│   ● Fix flaky…  │  you    The auth test fails ~1 in 10…    │  turn 4 · auth-repro │
+│   ○ Release no… │  agent  Plan: 1. reproduce 2. …          │  src/auth.ts  +12 −4 │
+│ ▸ ios-app       │         ▸ machine.create auth-repro  ✓   │  ┌────────────────┐  │
+│                 │         ▸ bash auth-repro  pnpm test ✓   │  │ split diff …   │  │
+│ Machines (3)    │  ⏸ approve  git push origin fix-auth     │  └────────────────┘  │
+│   ⬢ auth-repro  │         [Approve] [Deny] [Always allow]  │                      │
+│   ⬢ bench       │  ── turn 4 · auth-repro a91c… ✓ ──       │                      │
+│   ⬢ scratch     │                                          │                      │
+│ Ops             │ ┌──────────────────────────────────────┐ │                      │
+│   Fleet · Audit │ │ Steer or reply…                      │ │                      │
+│                 │ │ gpt-5 ▾ · plan ▾ · supervised ▾   ⌘↵ │ │                      │
+│                 │ └──────────────────────────────────────┘ │                      │
+└─────────────────┴──────────────────────────────────────────┴──────────────────────┘
+```
+
+A new thread has no machine chips; they appear when the agent (or you) creates or attaches one.
+
+### 15.3 Concepts
+
+| UI concept | Backed by |
+|---|---|
+| **Project** | A unit of sharing: members, default environment (Nix config or macOS profile) and capabilities for new machines, repositories from the org's GitHub installations, secret bindings to 1Password (§19), quick actions |
+| **Thread** | A conversation (§14). Starts with no machines; shows chips for the machines attached to it |
+| **Machine** | A sandbox with its own workspace (§14.1), attached to at most one thread. Chips and the Machines page show state, host, attached thread, owner and creator, with spin down, detach, attach-to-thread, open terminal and destroy actions |
+| **Turn** | One user message and the agent's work; every committing step shows the machine it changed and its new snapshot |
+| **Turn diff** | `Fs.Diff(fs_before, fs_after)` for each machine the turn changed, computed on a worker host (§13.11) |
+| **Steer** | Typing while the agent is busy steers it (`next_round`); `⌥↵` interrupts and steers (§14.6) |
+| **Rollback to here** / **Fork from here** | On any turn; restores the conversation and its machines together (§14.7); abandoned turns appear as a collapsible side branch |
+| **Approvals** | Supervised mode pauses on tool calls and commands that need approval; full access skips them; per-project allowlists ("always allow `pnpm test`") |
+| **Plan mode** | The agent proposes a plan entry first; executing it is an explicit action |
+| **Terminal** | A WebSocket PTY into a machine; changes are captured at the machine's next checkpoint and recorded in the attached thread's log |
+| **Quick actions** | Named project commands (`pnpm dev`) you can run on any machine in the project |
+| **Commit / PR** | Verified commits and PRs through the org's GitHub App, or `git push` from a machine with a repository-scoped token (§19.1–§19.3); PR and CI status show on the thread |
+| **Move** | Move a machine to another host or a Mac with a capability (§13.7) |
+| **Inference** | Org settings → Inference: the org's linked accounts with status, plan, usage windows, Re-authenticate / Test / Set default / Remove; the composer's model picker shows account + model and usage (§17) |
+| **Org settings** | Integrations (GitHub installations, 1Password connections and write vault), git identity and branch policy, members, inference defaults |
+| **Secret approvals** | Cards for first-use secret access and for agent saves, showing names, vaults and the producing command, never values (§19.5, §19.7) |
+| **Members and access** | Settings → Members (invites, roles), project member lists, Settings → Devices, Sessions, API tokens and service accounts (§18) |
+| **Ops** | Fleet, storage and lineage graph, leases, scheduler decisions, audit log |
+
+### 15.4 Idle machines
+
+Machines spin down after `[machines] idle_spin_down` without activity (§14.2), whether or not a thread is open. The next command on a stopped machine resumes it from its head snapshot, possibly on another host, and the UI shows "resuming auth-repro on cp2…" for the second or two this takes.
+
+### 15.5 Thread and machine API
+
+All described in `api/openapi/cluster.json`, all usable from the CLI and MCP too:
+
+```
+POST   /v1/projects                          GET /v1/projects
+POST   /v1/threads                           GET /v1/threads?project=…
+GET    /v1/threads/{id}                      POST /v1/threads/{id}/archive
+POST   /v1/threads/{id}/messages             # send a message (starts work if idle)
+POST   /v1/threads/{id}/steer                # {message, mode}
+POST   /v1/threads/{id}/approvals/{aid}      # {decision, remember?}
+POST   /v1/threads/{id}/rollback             # {to_entry}
+POST   /v1/threads/{id}/fork                 # {at_entry} → new thread
+POST   /v1/threads/{id}/abort | /retry
+POST   /v1/threads/{id}/takeover             # another editor takes over; the thread then acts as them (§18.6)
+GET    /v1/threads/{id}/entries              # paged log, including side branches
+GET    /v1/threads/{id}/events               # SSE: entries, tool output, status, checkpoints
+GET    /v1/threads/{id}/turns/{n}/diff       # per machine, computed on a worker host
+
+POST   /v1/machines                          GET /v1/machines?project=…&attached=…&state=…
+GET    /v1/machines/{id}                     DELETE /v1/machines/{id}
+POST   /v1/machines/{id}/attach              # {thread}
+POST   /v1/machines/{id}/detach
+POST   /v1/machines/{id}/spin-down | /resume | /move
+POST   /v1/machines/{id}/bash                # {cmd, commit}
+GET    /v1/machines/{id}/history             # snapshots
+POST   /v1/machines/{id}/restore             # {fs_id}
+GET    /v1/machines/{id}/terminal            # WebSocket (x-websocket)
+POST   /v1/projects/{id}/commit | /pr        # through the GitHub App
+```
+
+---
+
+## 16. Software architecture and testing
+
+### 16.1 One Rust project
+
+- **Everything in the control plane that we write in Rust is one Cargo workspace producing one multi-call binary, `anastrod`**, plus the `anastroctl` CLI. Each service in §2.1 is a role of that binary: `anastrod machined | apid | schedd | secretd | keyd | opd | relay | hostagent | dwfsd`. The same binary is built for macOS so `dwfsd` runs in Tart VMs and on operator Macs.
+- Each role still runs as **its own systemd unit with its own sandboxing**. `secretd` and `keyd` have locked memory, no network except loopback and iroh, and nothing else in their address space, so one build and one version doesn't mean one blast radius.
+- Shared crates: `config` (types → JSON Schema), `api` (axum handlers + utoipa, the source of the OpenAPI documents), `api-types` (shared request/response types, also used by generated clients), `db` (`sqlx` with compile-time-checked queries and migrations), `dwfs-control`, `scheduler`, `runs` (checkpoint links, rollback orchestration), `secrets`, `iroh-transport`, `telemetry` (OTLP exported directly; no collector process).
+- **Two non-Rust parts we write**, both thin and separately tested: the web UI (`web/`, TypeScript) and the Pi Durable sidecar (`agents/`, TypeScript), because Pi Durable is TypeScript.
+- **Third-party components we pin rather than write:** PostgreSQL, Patroni, etcd, WAL-G, cloudflared, Cloud Hypervisor, virtiofsd. These are battle-tested; replacing Patroni and etcd with Rust is an open question, not a goal.
+
+### 16.2 Repository layout
+
+```
+anastro/
+├── flake.nix
+├── Cargo.toml                    # one workspace
+├── crates/
+│   ├── anastrod/                    # the multi-call binary: role dispatch only
+│   ├── anastroctl/
+│   ├── api/                      # axum routers + utoipa annotations
+│   ├── api-types/                # shared types (server + generated Rust clients)
+│   ├── api-client/               # generated from api/openapi/*.json at build time
+│   ├── config/  db/  scheduler/  threads/  machines/  secrets/  iroh-transport/  telemetry/  inference/  auth/  integrations/ (github, onepassword)
+│   ├── dwfs-control/             # catalog, leases, CAS, locations, GC, repack (keyless)
+│   ├── dwfs-engine/              # prolly tree, blocks, packs, crypto, journal, replication
+│   ├── dwfs-frontends/           # NFSv3 loopback server, FUSE
+│   ├── keyd/  machined/  hostagent/
+│   └── sim/                      # deterministic simulation harness (§16.3)
+├── agents/                       # Pi Durable sidecar (TypeScript, Bun)
+├── web/                          # Vite + React UI
+├── api/openapi/                  # cluster.json, node.json, dwfs.json, agents.json (committed, CI-checked)
+├── schema/anastro.config.schema.json
+├── nix/
+│   ├── modules/                  # NixOS modules per role + Postgres HA, WAL-G, cloudflared
+│   ├── image/                    # repart, UKI, verity, ISO/PXE/raw
+│   └── tests/                    # NixOS VM tests (§16.3, §16.4)
+└── docs/
+```
+
+The TOML schema is generated from the Rust config types and published as JSON Schema so editors (Taplo / Even Better TOML) give autocompletion and inline validation for `anastro.toml`.
+
+### 16.3 Testing
+
+| Layer | Tooling | What it proves |
+|---|---|---|
+| Unit and property tests | `cargo test`, `proptest` | State machines (machine states, lease epochs, retention union, GC marking) hold their invariants for arbitrary inputs |
+| Deterministic simulation | `crates/sim` on `madsim` or `turmoil`: `apid`, `schedd`, agents and fake hosts in one process with simulated network, clock and disk faults; every failure reproducible from a seed | Scheduling, failover, fencing, rollback and GC-after-restore never break the invariants below |
+| Database | `sqlx` compile-time query checks; tests on real Postgres from Nix, one template database per test | Migrations, the CAS statement, link-table foreign keys |
+| API contract | Committed-spec drift check; `oasdiff` against the last release; Schemathesis property-based fuzzing of a running `anastrod` against the spec | The spec is exactly what ships, and no change breaks clients by accident |
+| Authorization | Cedar schema validation in CI; a policy test suite (allow and deny cases for every role × operation, generated from `x-roles` plus hand-written cases); every API test runs as several principals | No privilege escalation, deny-by-default holds, runs never exceed their acting-as user |
+| Integrations | Recorded GitHub and 1Password API fixtures; a live nightly test against a sandbox GitHub org and a test vault (mint, push, PR, resolve, save, revoke) | Tokens are scoped to one repository and expire; revocation stops the next mint or resolve; agent saves never expose values |
+| Sidecar | Vitest; a fake `anastrod` generated from the spec; crash-and-resume tests against real Postgres | Pi adapter correctness, idempotency keys, replay flags |
+| UI | Vitest + Testing Library; Playwright end-to-end against a VM test cluster; visual snapshots | Threads, steering, approvals, rollback, diff and terminal flows |
+| Integration | NixOS VM tests: bootstrap, 3-node failover, upgrade and rollback, PITR restore with DWFS, converged node, thread rollback across a host move | The appliance behaves as specified |
+| Online major upgrade | NixOS VM test: `postgres upgrade` under pgbench plus a live Anastro workload (threads running, runners checkpointing); forced aborts at each phase; rollback after cutover | No acknowledged write lost (linearizability check), write pause stays under `max_write_pause` or the cutover aborts cleanly, rollback loses nothing |
+| Fault injection | Process kills, partitions, disk full, clock skew in VM tests; a Jepsen-style linearizability check of leases and head CAS | No acknowledged write is lost under faults |
+
+**Invariants checked in simulation and VM tests:**
+- never two RW leases on one branch with the same epoch;
+- an acknowledged head CAS is never lost, including across failover;
+- after a rollback, every machine attached to the thread has mounted the snapshot of its latest reachable checkpoint link;
+- no pack referenced by a restorable catalog is ever deleted;
+- a `bash` step is never executed twice for the same idempotency key;
+- a Postgres major upgrade never loses an acknowledged write, and never pauses writes past `max_write_pause` without aborting;
+- secret values never appear in logs, events or traces (log-scrubbing test);
+- no token issued before a principal's `revoked_before` is ever accepted, and a thread's permissions never exceed its acting-as user's;
+- no git token or secret value is ever written into a workspace snapshot, Pi's log, or command output reaching the model (scrubbing test with known values in env, files and generated output).
+
+A release ships only when all layers pass, along with the DWFS release gates.
+
+### 16.4 Filesystem release gates and benchmarks
+
+DWFS ships only when every gate passes on **NFS loopback, FUSE, and FUSE-over-virtiofs into an Anastro microVM**:
+
+| Gate | Pass criteria |
+| --- | --- |
+| **SQLite torture** | WAL and rollback-journal modes; concurrent readers and writers; `kill -9` during transactions; checkpoints mid-transaction; restore on the other OS. `PRAGMA integrity_check` is clean every time and no committed transaction is lost. |
+| **Postgres crash consistency** | pgbench under load, checkpoint, restore on the same OS and architecture. Recovery succeeds and `amcheck` is clean. |
+| **Xcode** | A multi-target project builds, incremental rebuild and indexing work, xattrs and Finder tags round-trip, FSEvents-driven rebuilds trigger. |
+| **git** | clone, status, gc, worktrees, rebase, and concurrent `git status` on a 100k-file repo with no corruption. |
+| **pnpm** | Install with a hardlinked store, link counts correct, survives snapshot and restore. |
+| **File watchers** | Vite, `tsc --watch` and jest watch react to edits (FSEvents on macOS, inotify on Linux and in guests). |
+| **Names** | Case-collision export check, NFC/NFD collision rejection, NFD lookup of an NFC file. |
+| **AppleDouble** | `xattr -w`, Finder tags and resource forks round-trip; no `._*` files visible on Linux. |
+| **Fault injection** | Daemon killed mid-write, network cut mid-upload, lease stolen during upload (orphan created, no data loss), disk full, clock skew of ±5 min, microVM guest killed mid-checkpoint. |
+| **Control-plane PITR** | Restore the catalog to *T* mid-workload: every snapshot retained at *T* mounts; post-*T* snapshots become Orphaned and `AdoptOrphan` restores them; GC after reindex deletes nothing still referenced. |
+| **Pi Durable retention and rollback** | Compaction releases exactly the snapshots no reachable entry links to; a rollback mounts the right snapshot and can be undone; snapshots sealed during a Pi Durable outage longer than one GC cycle survive. |
+
+**Benchmarks** (compared with native APFS or ext4): `git status` on 100k files (warm and cold), `pnpm install` on a large monorepo, `tsc -b` and an Xcode clean build, SQLite WAL insert throughput, checkpoint latency (p50/p99) with an idle tree, a 1 GB dirty tree and Postgres under pgbench, **microVM checkpoint latency including the guest `syncfs()`**, and time to resume on a new runner with and without prefetch hints. **Targets:** within 1.5× native for metadata-heavy workloads and 1.1× for warm-cache sequential I/O.
+
+**Release-blocking benchmark: pack size.** The 12 MiB target / 16 MiB maximum is validated against real checkpoint frequencies (request counts, repack churn, resume time) before v1, and the default adjusted if needed.
+
+**Tuning rule for microVMs:** keep guest `syncfs()` plus the host barrier, and add a write-through cache mode for database-heavy machines only if the checkpoint benchmark misses the §13.7 budget.
+
+**First DWFS milestone:** an FSEvents-over-NFS-loopback proof of concept on macOS (Xcode and file watchers depend on it), before the rest of the Mac frontend. Whole-VM `sync(2)` in the checkpoint barrier is accepted, because each Tart VM is dedicated to Anastro machines.
+
+## 17. Inference
+
+Anastro brokers model access for everything that runs in it. Subscriptions and API keys are linked once, as **inference accounts**, and every control-plane node exposes a model API that authenticated Pi sessions use. Raw credentials never leave the control plane.
+
+### 17.1 Inference accounts
+
+Accounts are runtime state (created by interactive login), not config: rows in Postgres, with credentials in the secret store (§8), envelope-encrypted per org.
+
+| Field | Example |
+|---|---|
+| `kind` | `codex-oauth` (now) · `openai-api-key` · `anthropic-api-key` · `bedrock` · `vertex` · `chatgpt-siwc` (when available) |
+| `org` | The org it's linked to; every thread and machine in that org can use it. Org owners and admins link, re-authenticate and remove accounts; members choose among them in the model picker |
+| `linked_by` | The user who linked it, shown for audit |
+| `label` | "Frank's Pro" |
+| `status` | `active` · `needs_reauth` · `limited` (until a reset time) · `not_eligible` · `revoked` |
+| `plan`, `account_id`, `email` | From the ID token, shown in UI and CLI |
+| `limits` | Last observed usage windows and reset times, when the provider reports them |
+| `credential_version` | Bumped on every refresh (§17.3) |
+
+**`codex-oauth`** links a ChatGPT plan the same way the Codex CLI does, which is also how CLIProxyAPI and the OpenCode Codex plugin do it:
+
+- OAuth **device-code** login against `auth.openai.com`, the same flow as `codex login --device-auth`, using the Codex CLI's public OAuth client configuration (taken from the Apache-2.0 Codex source and pinned in the image, updated with releases). The user opens `auth.openai.com/codex/device` on any signed-in device and enters a one-time code; codes expire after 15 minutes and are single-use.
+- **Prerequisite:** device-code authorization must be turned on in ChatGPT → Settings → Security (managed workspaces may need an admin to allow it). If it's off, the code is never redeemed, so Anastro explains the setting when a code times out.
+- The token response gives an access token, a rotating refresh token and an ID token. The ChatGPT account ID and plan are read from the ID token's claims.
+- Inference goes to the Codex backend's Responses endpoint, the one the Codex CLI calls, with the headers it sends (bearer token, account ID, session ID, originator). The backend requires `stream: true` and `store: false`, and supports only a subset of Responses parameters.
+
+> **Status and caveats.** This path is unofficial. OpenAI tolerates it in practice and many tools use it, but it relies on a private backend that has changed without notice. Community tools using it describe it as personal-use only, not for reselling access or serving other people's workloads from one person's plan. Anastro links accounts at the org level, where threads live: in a personal org that is exactly personal use; in a shared org, everyone in the org draws on that plan, which is the organization's call to make. When "Sign in with ChatGPT" access arrives, `chatgpt-siwc` replaces it as a separate account kind with the same gateway behavior (OAuth with the `chatgpt.tokens.use.direct` scope, then the public Responses API), and threads move over by switching the account.
+
+**Not supported:** Claude consumer subscriptions (Free/Pro/Max). Anthropic's Consumer Terms prohibit using their OAuth tokens in third-party tools, explicitly including the Agent SDK. Claude models come in through `anthropic-api-key`, `bedrock` or `vertex`. If Anthropic ships an official third-party sign-in, it becomes another account kind.
+
+### 17.2 Linking, re-authenticating and removing accounts
+
+Linking is the same everywhere, because it uses a device code rather than a browser redirect:
+
+| Path | How it works |
+|---|---|
+| **Web UI** | Org settings → Inference → **Add account → ChatGPT (Codex)** shows the link and a one-time code (and a QR code for phones). Once the code is approved on any device, the card turns active. |
+| **CLI** | `anastroctl inference add codex [--org acme]` prints the link and code and waits for approval; works the same on a laptop, a server or over SSH. |
+| **Import** | `anastroctl inference import codex ~/.codex/auth.json` imports an existing Codex CLI login. Because refresh tokens rotate, an imported login is **moved, not shared**: the local Codex CLI must log in again afterwards, or the first refresh on either side breaks the other. The CLI says so and offers to clear the local file. |
+
+The control plane polls for approval, receives the tokens directly, and stores them; nothing is written to the user's disk.
+
+Day to day:
+
+```
+anastroctl inference list                    # accounts, status, plan, usage windows, last refresh
+anastroctl inference reauth <id>             # new device code; replaces credentials, keeps the account ID and the threads using it
+anastroctl inference test <id>               # tiny streamed request; checks token, plan and limits
+anastroctl inference default <id>           # default account for new threads in the org
+anastroctl inference remove <id>             # deletes credentials (and revokes them where the provider supports it)
+anastroctl inference token [--ttl 12h]       # personal gateway token for my own Pi sessions (§17.4)
+anastroctl inference proxy                   # local OpenAI-compatible endpoint on 127.0.0.1, forwarded over iroh
+```
+
+In the UI, each account is a card with a status badge, plan, usage bars for the reported windows, last refresh, and **Re-authenticate** (prominent when `needs_reauth`), **Test**, **Set default** and **Remove**. Accounts that need attention also raise a banner on threads that use them.
+
+### 17.3 The gateway
+
+Every control-plane node serves the gateway from `apid`, on the same router as the rest of the API (both transports, §5.3). Any node can serve any request.
+
+```mermaid
+flowchart LR
+    PD["Pi Durable sidecar<br/>(threads)"] -->|"thread token"| GW
+    LOC["Pi on your laptop<br/>via anastroctl inference proxy"] -->|"personal token, over iroh"| GW
+    VM["Agents inside a machine<br/>(opt-in)"] -->|"machine-scoped token"| GW
+    subgraph CP["Any control-plane node"]
+      GW["apid gateway<br/>/v1/inference/*"]
+      CRED["credential cache<br/>(per node, in memory)"]
+    end
+    GW --> CRED
+    CRED -->|"refresh: one node at a time"| PG[("Postgres + secret store")]
+    GW -->|"codex-oauth"| CX["Codex backend"]
+    GW -->|"api keys"| API2["OpenAI / Anthropic / Bedrock / Vertex"]
+```
+
+**Endpoints** (in `api/openapi/cluster.json`, tagged `inference`):
+
+```
+POST /v1/inference/responses          # OpenAI Responses API (streaming); native shape for codex-oauth and OpenAI
+POST /v1/inference/chat/completions   # OpenAI Chat Completions, translated per provider
+POST /v1/inference/messages           # Anthropic Messages shape, for Claude via API key / Bedrock / Vertex
+GET  /v1/inference/models             # models available to the caller, per account
+GET  /v1/inference/usage              # caller's usage per account, thread, machine and day
+```
+
+**Credentials and refresh**
+
+- Each node keeps decrypted access tokens in memory only, keyed by `(account, credential_version)`.
+- Refresh happens shortly before expiry, or after a 401, under a Postgres advisory lock **per account**, so only one node refreshes at a time. Refresh tokens rotate, so two concurrent refreshes would invalidate the account. The new access and refresh tokens and the bumped `credential_version` are saved in one transaction, and other nodes pick up the new version through the events doorbell (§6.7).
+- A refresh rejected by the provider marks the account `needs_reauth`, fails its in-flight requests with a clear error, pauses threads using it, and notifies the owner (UI banner, event, optional push).
+
+**Request handling for `codex-oauth`**
+
+- Forces `stream: true` and `store: false`; strips unsupported parameters; maps `system` messages to `instructions`.
+- Because `store: false` means no server-side conversation state, multi-turn context travels in the request, including encrypted reasoning items returned by the backend. Pi already sends full context each turn.
+- A stream counts as successful only on `response.completed`; a stream cut off by a limit is reported as an error, never as a truncated answer.
+- Chat Completions and Messages requests are translated to and from Responses events by the gateway, the way CLIProxyAPI does, so tools that only speak one dialect still work.
+
+**Limits and failover**
+
+- Usage windows reported by the backend (when present in response headers) update the account's `limits`. A limit error marks the account `limited` until its reset time and pauses threads using it with "limit reached, resets at 14:20".
+- Optional per-thread fallback to a **paid** account (`openai-api-key`, `anthropic-api-key`, …) configured by the owner. The gateway never rotates across several subscription accounts to get around limits.
+- Owners can set per-account budgets (requests or tokens per day) and per-thread budgets; exceeding one pauses the thread rather than failing it.
+
+**Accounting.** Token usage from each `response.completed` is recorded per account, thread, machine, user and model, shown in the UI (thread header, account card, usage page) and exported as metrics.
+
+### 17.4 How Pi sessions authenticate
+
+The gateway never accepts provider credentials from callers. Callers present an Anastro **gateway token**: a short-lived, signed token bound to a principal, the accounts it may use, a model allowlist and budgets.
+
+| Caller | Token | How it's delivered |
+|---|---|---|
+| Pi Durable sidecar, for a thread | **Thread token**: bound to the thread, its acting-as user and their chosen account(s); expires with the thread's lease, renewed with it | Passed to the sidecar when it claims the thread; Pi's provider is configured with `baseURL` = the local node's gateway and `apiKey` = the thread token |
+| An agent the user runs **inside a machine** (opt-in per project) | **Machine token**: bound to the machine and its acting-as user (§18.6); revoked when the machine is destroyed, restored or reassigned | Injected as `OPENAI_BASE_URL` / `OPENAI_API_KEY` (and Anthropic equivalents) through the secret-injection path (§13.5), reaching the gateway via the host agent's iroh connection |
+| You, running Pi on your own computer | **Personal token** (`anastroctl inference token`) or the local proxy (`anastroctl inference proxy`) | The proxy listens on `127.0.0.1` and forwards over iroh with your operator identity, so no long-lived token is stored |
+
+Tokens are checked against the `x-roles` and account ownership rules on every request (§5.3), and every request is attributed to a principal and thread or machine for usage and audit.
+
+### 17.5 Implementation
+
+- One crate, `inference`, in the Rust workspace (§16.1): a `Provider` trait (login flow, refresh, request adaptation, stream translation, limit parsing) with one adapter per account kind. `codex-oauth` and `openai-api-key` ship first; Anthropic, Bedrock and Vertex adapters follow; `chatgpt-siwc` slots in when access arrives.
+- The Codex client configuration (client ID, endpoints, headers, model list) is data pinned in the image, not code, so a backend change is fixed by an image release without code changes where possible.
+- **Tests:** recorded-stream contract tests per adapter (including limit errors and mid-stream cut-offs), refresh-race tests in simulation (two nodes, rotating refresh tokens, crashes between refresh and save), translation round-trip property tests, and a nightly live smoke test against a real linked account (`anastroctl inference test`).
+- **Secrets hygiene:** tokens never appear in logs, traces or events; the log-scrubbing test (§16.3) covers gateway paths.
+
+## 18. Users and authorization
+
+### 18.1 Model
+
+```mermaid
+flowchart TB
+    T["Org<br/>(personal or shared)"] --> U["Members"]
+    T --> SA["Service accounts"]
+    T --> P["Projects"]
+    T --> INT["Integrations<br/>GitHub installations · 1Password connections · git identity"]
+    U --> CR["Credentials<br/>passkeys · OIDC identities · device keys · API tokens"]
+    P --> M["Members<br/>user or service account + project role"]
+    P --> TH["Threads"]
+    P --> MA["Machines<br/>(attached to at most one thread)"]
+    T --> IA["Inference accounts<br/>(linked per org)"]
+```
+
+| Entity | Notes |
+|---|---|
+| **Org** | The boundary for data, keys, storage prefixes and integrations (GitHub, 1Password, inference accounts). Every user gets a **personal org** they own when their account is created; more orgs are created by users and joined by invite. A user can belong to several orgs and switches between them in the UI (`anastroctl --org`) once they do (§18.8). |
+| **User** | A person. Has a role in each org they belong to (owner of their personal org) and any number of credentials. Disabled users keep their history but can't authenticate. |
+| **Credential** | Something that proves a user's identity: a passkey, an OIDC identity, a device's iroh key, or an API token (§18.2). |
+| **Service account** | A non-human principal for automation (CI, scheduled jobs). Owned by a project or the org; issues short-lived tokens only. |
+| **Project** | The main sharing unit. Threads, machines, workspaces, quick actions and project secrets belong to a project; access comes from project membership. |
+| **Inference account** | Linked to an org (§17) by an org owner or admin; usable by every thread and machine in that org. |
+
+All of this lives in Postgres (`auth` schema), is covered by backups, and is managed through the API, CLI and UI.
+
+### 18.2 Authentication
+
+| Method | Used by | How |
+|---|---|---|
+| **Passkeys** (WebAuthn) | Web UI | Built in, so a cluster needs no identity provider. Users can register several (laptop, phone, security key). |
+| **OIDC** | Web UI | Any number of providers (Google, GitHub, Okta, Microsoft Entra, …), with allowed domains and group-to-role mappings. |
+| **Cloudflare Access** | Web UI behind the tunnel | The `Cf-Access-Jwt-Assertion` header is verified against the Access team's keys and audience, then mapped to a user. |
+| **Device keys** (iroh) | `anastroctl`, local MCP, `anastroctl ui` / `inference proxy` | Each device has its own key, generated locally (OS keychain, Secure Enclave or YubiKey; hardware-backed keys are recommended for cluster admins, and the UI flags admin devices without them) and approved once (§18.3). Iroh authenticates the key on every connection. |
+| **API tokens** | Scripts, CI | Personal or service-account tokens, scoped to projects and operations, with an expiry. Shown once, stored hashed. |
+| **MCP OAuth** | Remote MCP clients | Anastro is the authorization server, following the MCP authorization spec (OAuth 2.1 with PKCE, protected-resource metadata, client registration). The consent screen lists the tools and projects being granted. |
+
+Machine principals are separate and never map to users: control-plane nodes, host agents and runners authenticate with their enrolled iroh keys (§5.1) and get only the roles their job needs (`node`, `agent`, `runner`).
+
+**Web sessions** are same-origin cookies (`HttpOnly`, `Secure`, `SameSite=Strict`), with an idle timeout and an absolute lifetime, listed and revocable under Settings → Sessions. Sensitive actions (revealing a secret, adding an admin, linking an inference account, deleting a project) require a fresh passkey or OIDC re-authentication within the last few minutes.
+
+Rust building blocks: `webauthn-rs` for passkeys, `openidconnect` for OIDC, iroh for device keys, signed tokens (Ed25519) for everything Anastro issues.
+
+### 18.3 Bootstrap, invites and new devices
+
+- **First admin.** The operator who runs `anastroctl bootstrap` becomes the first user, with `cluster:admin` and a personal org they own; their device key is the first credential. Running `anastroctl ui` on that device opens the web UI already signed in (the local proxy forwards with the device identity), where they can register a passkey.
+- **Account recovery.** A user who has lost every passkey and device is recovered with a single-use, expiring **recovery link** issued by an owner of one of their orgs or a cluster admin (`anastroctl users recover <user>`), after which they register a new passkey. The first admin, if no one else can help, recovers with `anastroctl recover --secrets secrets.age` from any machine. Self-service recovery codes are deferred (§21).
+- **Invites.** `anastroctl users invite alice@example.com --role member --project api` or Settings → Members sends a single-use, expiring invite link. Accepting it registers a passkey, or signs in with an allowed OIDC provider. With OIDC configured, users from allowed domains can also be auto-provisioned with a default role.
+- **New devices**, Tailscale-style:
+
+```mermaid
+sequenceDiagram
+    actor U as User
+    participant D as New device (anastroctl)
+    participant API as apid
+    participant W as Web UI (signed in)
+    D->>D: generate device key
+    D->>API: login request (device public key, device name)
+    API-->>D: short code "KQ7-4MZ" + approval URL
+    U->>W: open approval URL (fresh passkey check)
+    W->>API: approve device for user, optional expiry
+    API-->>D: approved, device key linked to user
+```
+
+  Devices can also be approved from another already-approved device (`anastroctl devices approve <code>`). Each device is listed with its name, last seen time and location hint, and can be revoked.
+
+### 18.4 Tokens Anastro issues
+
+Every token Anastro issues is short-lived, signed, bound to a principal, and narrower than the principal it came from.
+
+| Token | Bound to | Lifetime | Revoked by |
+|---|---|---|---|
+| Web session | User, browser | Idle timeout + absolute lifetime | Sign-out, session revoke, user disable |
+| API token | User or service account, scopes | Expiry required (max set by policy) | Token revoke, owner removal |
+| Service-account token | Service account, scopes | Minutes to hours (exchanged from a stored credential or workload identity) | Service account disable |
+| MCP access token | User, MCP client, granted tools and projects | Hours, with refresh | Revoking the client grant |
+| Thread token (inference, §17.4) | Thread, acting-as user, account | Thread lease | Thread archive, membership change |
+| Machine token (§17.4) | Machine, acting-as user | Until spin-down or detach | Machine destroy, restore, detach or reattach, membership change |
+| Personal inference token | User, org, account | ≤ `personal_max` | Token revoke, leaving the org |
+| Git credential (GitHub installation token, §19.3) | Machine, acting-as user, one repository, read or write | ≤ 1 h | Expiry; minting refused once access is revoked |
+| Lease token (DWFS, §13.10) | Runner, branch, epoch | Lease | Expiry, fencing |
+
+Tokens carry an issued-at time; each user, project and service account has a `revoked_before` timestamp, and any token issued before it is rejected. That makes "remove from project" or "disable user" take effect on the next request everywhere, without tracking individual tokens.
+
+### 18.5 Authorization
+
+Every request goes through one decision function in `apid` and `machined`, on both transports:
+
+1. **Authenticate** the caller to a principal (user, service account or machine principal), plus an **acting-as** user when the caller is a thread or machine token (§18.6).
+2. **Resolve the resource** from the path (`/v1/machines/{id}` → machine → project → org).
+3. **Decide** with Cedar, using the principal, action, resource and context.
+
+**Roles**
+
+| Scope | Role | Can |
+|---|---|---|
+| Cluster | `cluster:admin` | Everything on nodes, storage, upgrades, backups, cluster config; manage orgs; reveal cluster secrets |
+| | `cluster:operator` | Node operations, upgrades, health, logs; no secret reveal, no org data |
+| | `cluster:viewer` | Read-only health, metrics and config (secret refs only) |
+| Org | `owner` | Everything in the org, including billing-level settings and auth configuration |
+| | `admin` | Manage users, service accounts, projects, org secrets; disable (not use) inference accounts |
+| | `member` | Create projects; access projects they're a member of |
+| | `viewer` | Read projects they're a member of |
+| Project | `owner` | Manage members, settings, secrets, quick actions; delete the project |
+| | `editor` | Create and steer threads, approve actions, roll back and fork, use terminals, commit and open PRs |
+| | `viewer` | Read threads, diffs, logs and files; no steering, terminals or approvals |
+
+**Policies.** Each OpenAPI operation's `x-roles` (§5.3) states the minimum role at the resource's scope; at build time these compile into Cedar policies, so there is one engine and the spec stays the source of truth. Hand-written Cedar policies add the rules roles can't express, for example:
+
+```cedar
+// Inference accounts are usable only inside the org they're linked to.
+forbid (principal, action == Action::"inference.use", resource is InferenceAccount)
+unless { context.org == resource.org };
+
+// Agents can't approve their own actions.
+forbid (principal is Thread, action == Action::"thread.approve", resource);
+
+// Revealing a secret needs a recent strong authentication.
+forbid (principal, action == Action::"secret.reveal", resource)
+unless { context.auth_age_seconds < 300 && context.auth_method in ["passkey", "oidc"] };
+```
+
+- Entities (users, memberships, projects, ownership) come from Postgres; decisions are cached per request, and membership changes invalidate caches through the events doorbell (§6.7).
+- Policies live in the repository, are validated against a Cedar schema in CI, and have their own test suite (§16.3).
+- **Deny by default**: an operation with no `x-roles` fails the build.
+
+### 18.6 Agents act on someone's behalf
+
+- A thread acts **as the user who started it**, and its tokens carry that user as `acting_as`. A machine acts as the acting-as user of the thread it's attached to, or as its owner when unattached; that decides whose project access, git permissions and secrets it can use; inference accounts come from the org (§17.1). Neither can do more than that user can, and is narrowed further: it can't reveal secrets, change membership, link inference accounts, or call cluster or org admin operations.
+- If the user loses access to the project, their running threads pause and their thread and machine tokens stop working (`revoked_before`).
+- **Approvals** in supervised mode need a human with at least `editor` on the project, never the thread's agent itself. Per-project "always allow" rules are themselves project settings, so only project owners can change them.
+- Another editor can take over a thread (`POST /v1/threads/{id}/takeover`); from then on the thread, and the machines attached to it, act as them.
+
+### 18.7 Audit
+
+Every authenticated mutating request, and every denied request, writes an event (§6.7): principal, acting-as, credential type, action, resource, decision and request ID. Secret reveals, role changes, device approvals, inference-account links and token creation are always recorded. Ops → Audit filters by user, project, action and decision, and audit events are exported with the rest of telemetry.
+
+### 18.8 Orgs
+
+- Every user gets a **personal org**, which they own, when their account is created. Anyone can create more orgs and invite people to them; a user can belong to several, and the org switcher appears once they do.
+- Each org has its own KEK, created by `keyd` when the org is created (§13.13), its own storage prefix (`o/<org>/`), its own integrations (GitHub installations, 1Password connections, inference accounts) and its own members and projects.
+- Org owners and admins manage the org; cluster admins operate the cluster and can see org metadata, but cluster roles don't grant access to an org's threads, machines or files without membership.
+
+### 18.9 Configuration and CLI
+
+```toml
+[auth]
+passkeys     = true
+session_idle = "2h"
+session_max  = "7d"
+step_up      = "5m"               # how recent a strong auth must be for sensitive actions
+api_token_max_ttl = "90d"
+
+[[auth.oidc]]
+name            = "google"
+issuer          = "https://accounts.google.com"
+client_id       = "1234.apps.googleusercontent.com"
+client_secret   = "secret:auth/oidc/google"
+allowed_domains = ["example.com"]
+auto_provision  = { role = "member" }
+group_claim     = "groups"
+role_mappings   = [{ group = "anastro-admins@example.com", role = "org:admin" }]
+
+[auth.cloudflare_access]
+enabled     = false
+team_domain = "example.cloudflareaccess.com"
+audience    = "secret:auth/cf_access_aud"
+```
+
+```
+anastroctl users list | invite <email> [--role] [--project] | disable <user> | set-role <user> <role>
+anastroctl projects members <project> [add|remove|set-role]
+anastroctl devices list | approve <code> | revoke <device>
+anastroctl tokens create [--project] [--scope] --ttl 30d | list | revoke <id>
+anastroctl service-accounts create <name> --project <p> | token <name>
+anastroctl auth whoami | sessions | revoke-session <id>
+anastroctl audit [--user] [--project] [--action] [--since]
+```
+
+## 19. Git access and secrets
+
+A machine usually needs two things beyond its files: access to its project's GitHub repositories, and some secrets (API keys, `.env` files). Both are **org integrations**, configured once per org and used by every project in it, and both follow one rule: **a machine never holds a long-lived credential.** Everything reaches a machine just in time, through its host agent, minted or resolved by the control plane for that specific machine, scoped to its project and its acting-as user (§18.6), and revoked with them (§18.4).
+
+### 19.1 GitHub App
+
+**One GitHub App per cluster.** `anastroctl github app create` (or Settings → Integrations → GitHub in the UI, for a `cluster:admin`) registers a GitHub App for this cluster using GitHub's app-manifest flow: one click on GitHub, with the right permissions and the webhook URL on the cluster's public hostname (§11). The app's ID and private key go into the internal secret store (§8).
+
+| App permission | Why |
+|---|---|
+| Contents: read and write | Clone, fetch, push |
+| Pull requests: read and write | Open PRs, read PR status |
+| Metadata: read | Required by GitHub |
+| Checks and commit statuses: read | Show CI status on threads |
+| Administration: read and write (optional) | Only if the org lets Anastro set up the branch ruleset (§19.2) |
+
+**Installations belong to orgs.** An Anastro org admin installs the app on one or more GitHub organizations or user accounts and picks repositories there; those installations are the org's git access. Each **project** then selects repositories from its org's installations and grants them read-only or read-write.
+
+**Linking users' GitHub accounts** (Settings → Account → GitHub, through the same app's user authorization) is optional but recommended. It lets commits be attributed to the person who started the thread, and with `require_user_access = true` the control plane checks, before minting a token, that the acting-as user can access the repository on GitHub themselves, so Anastro never widens anyone's access.
+
+**Webhooks** (installation changes, pull request and check events) arrive through Cloudflare Tunnel. Without a public hostname, the control plane polls instead, at the cost of slower PR status.
+
+### 19.2 Git identity and branch policy
+
+Each org has git settings (Settings → Git), used for every new machine in the org:
+
+| Setting | Default | Options |
+|---|---|---|
+| Commit author | The machine's acting-as user: the user who started the attached thread, or the machine's owner (their linked GitHub name and no-reply email); the bot if they haven't linked GitHub | The bot (`<app>[bot]`), or a fixed name and email |
+| Committer | The bot | The author |
+| Trailers | None | Templates, e.g. `Co-authored-by: {user.name} <{user.github_email}>` |
+| Branch prefix | `anastro/` | Any prefix; agents create branches as `{prefix}{thread-or-machine-slug}` |
+| Commit signing | GitHub-verified commits for UI commits | `git push` only (unsigned) |
+
+- **Verified commits.** Commits made with the UI's Commit button, or the `git.commit` tool, are created through GitHub's API by the app, so GitHub marks them verified. Plain `git push` from the machine works too, unsigned.
+- **Branch protection.** An installation token can't be limited to particular branches. To keep agents off default branches, Anastro offers to create a GitHub ruleset per repository (protect the default branch; let the app push only under the branch prefix) when the app has administration permission; otherwise it shows the ruleset to create by hand and warns on projects without one. An optional git proxy on the host (`[git] enforce_branch_prefix = true`) rejects pushes to other refs before they reach GitHub.
+- Pushes, PRs and merges are **external side effects** (§14.7): rolling a thread back past one shows what remains on GitHub.
+
+### 19.3 Git credentials inside a machine
+
+At machine creation, the guest's git configuration gets the org's identity settings and `credential.helper = anastro`; `gh` is wired to the same helper. The helper is a small binary in every guest image and Mac VM.
+
+```mermaid
+sequenceDiagram
+    participant G as Machine (git → git-credential-anastro)
+    participant H as Host agent
+    participant A as apid
+    participant GH as GitHub
+    G->>H: credentials for github.com/acme/api (vsock or local socket)
+    H->>A: git credential request for machine M (iroh, host identity)
+    A->>A: Cedar: repo is in the project, mode allows write, acting-as user still a member, optional GitHub access check
+    A->>GH: installation token for this repository only, contents write, 1 h
+    GH-->>A: token
+    A-->>H: token + expiry
+    H-->>G: token (helper keeps it in memory until expiry)
+    G->>GH: clone / fetch / push
+```
+
+- Tokens are minted per repository and per permission, live at most an hour, and are never written into the workspace, so they never land in a snapshot and can't come back through a rollback or fork.
+- Every mint is an audit event tied to the machine, its thread (if attached) and its acting-as user. Removing the user from the project, or the repository from the project, makes the next request fail.
+
+### 19.4 Secrets come from 1Password
+
+Project and agent secrets come only from **1Password**. (The internal secret store of §8 holds the cluster's own credentials: storage keys, the tunnel token, signing keys, the GitHub App key, inference accounts, and the 1Password service account tokens below. Users never put workload secrets there.)
+
+**Connecting a vault.** Anastro uses a **1Password service account**: unattended, scoped to chosen vaults and permissions, and revocable instantly from 1Password. Service accounts can't read Personal, Private or Employee vaults, so the user creates a dedicated vault for Anastro.
+
+1. In 1Password: create a vault such as `Anastro – acme`, move or copy into it what agents may use, and create a service account with access to that vault only, for example `op service-account create "Anastro acme" --vault "Anastro – acme:read_items"`. Add `write_items` on a vault to let agents save secrets there (§19.7).
+2. In Anastro: Org settings → Secrets → **Connect 1Password**, paste the token (a sensitive action, so it asks for a fresh passkey), confirm which visible vaults the org may use and which of them is the **write vault**. From the CLI: `op service-account create … | anastroctl secrets connect-1password --org acme`, so the token never appears on screen.
+
+| Connection | Who uses it |
+|---|---|
+| **Org connection** (several allowed) | Every project in the org, for the vaults the org admin enabled |
+| **Personal connection** | Only the user who added it, only for threads and machines acting as them, for vaults they control |
+
+The service account token is stored in the internal secret store and used only by the **1Password resolver**, a sandboxed `anastrod opd` role on control-plane nodes. It is never sent to machines. The resolver runs the `op` CLI with the service account token in a sandboxed helper process (there's no official Rust SDK), or talks to an org's 1Password Connect server when `connect_url` is set. Anastro reminds the org before a token expires; rotating means connecting a new token and deleting the old service account.
+
+### 19.5 Declaring and binding secrets
+
+The repository says **what** it needs; the project says **where it comes from**:
+
+```toml
+# .dwfs.toml (in the repo)
+[[secret]]
+name = "STRIPE_KEY"        # exposed as an env var with this name
+env  = "STRIPE_KEY"
+
+[[secret]]
+name = "app-env"
+path = ".env"              # written as a file in the local layer (never snapshotted)
+mode = "0600"
+```
+
+```
+Project settings → Secrets (or anastroctl secrets bind)
+STRIPE_KEY  →  op://Anastro – acme/Stripe test/credential      approval: none
+app-env     →  op://Anastro – acme/api .env/notesPlain          approval: first-use
+```
+
+- The binding picker browses the org's enabled vaults and shows item and field names, never values.
+- Starting a machine that needs an unbound secret shows "this project needs `STRIPE_KEY`" with the picker inline, in the thread or the CLI.
+- Different orgs can bind the same repository to different vaults.
+- **Approval** per binding: `none`, `first-use` (a project editor approves the first time each machine needs it) or `every-use`.
+
+### 19.6 How secrets reach a machine
+
+1. **At machine start and every resume**, the host agent asks `apid` for machine M's secrets.
+2. `apid` checks each binding with Cedar (binding exists, acting-as user is a project member, approval satisfied), and the resolver reads the values from 1Password. Values are cached in memory for that machine only; 1Password service accounts are rate-limited (about 1,000 reads an hour per token on Teams, 10,000 on Business, plus daily caps), so nothing is read per command.
+3. The values go to the host agent encrypted to its iroh key, then into the machine:
+   - **env** secrets are added to the environment of processes started on the machine (bash steps, `[[service]]`s, terminals), never to a global file;
+   - **file** secrets are written into the local layer with their mode, and removed when the machine is released.
+
+   On Linux, values stay on the host and are passed to the guest agent over vsock per process.
+4. **Scrubbing.** The host agent removes every resolved secret value, including base64 and URL-encoded forms, from command output before it reaches the model, Pi's log, or the UI, replacing it with `[secret:STRIPE_KEY]`.
+5. **Revocation and rotation.** Removing the user, the binding, or the connection drops cached values and fails the next request; running threads pause. Every resume re-resolves, so a value rotated in 1Password reaches the machine at its next resume.
+
+Secrets never enter snapshots, so rollbacks and forks re-inject them like any resume. A brokered mode, where the machine gets only a placeholder and the host's egress proxy substitutes the real value on requests to allowlisted hosts, is deferred (§21).
+
+### 19.7 Agents saving secrets
+
+Agents sometimes create secrets: a restricted API key, a webhook signing secret, a generated password. They save them to 1Password **without the value ever passing through the model**:
+
+```bash
+# inside the machine: the value is piped, never printed
+stripe api_keys create --restricted ... --format json | jq -r .secret \
+  | anastro-secret save STRIPE_RESTRICTED_KEY --kind api-credential --host api.stripe.com --bind
+# output seen by the agent:  saved STRIPE_RESTRICTED_KEY → op://Anastro – acme/api · STRIPE_RESTRICTED_KEY (pending approval)
+```
+
+- `anastro-secret` is in every guest image (and is a Pi tool, `secret.save`, for thread agents). It reads the value from stdin, a file or an env var, and hands it to the guest agent; it goes to the host agent and then `apid`, never into command output. The value is added to the machine's scrub set immediately.
+- **Destination:** the org's write vault, which must be a vault the connection has `write_items` on. Without one, saving is disabled and the agent is told so.
+- **Item format:** a new item titled `{project} · {NAME}`, of the requested kind (API credential, password, secure note or document), tagged `anastro`, `project:{project}`, `machine:{machine}` and `thread:{thread}` when attached, with a note linking the thread, the acting-as user and the time.
+- **No overwrites by default.** Agents create new items. Replacing an existing value (`--replace`) works only for items Anastro created for the same project, and always needs approval.
+- **Approval:** `[secrets] save_approval` per project, default `always`. The approval card shows the name, kind, destination vault, host and the command that produced it, never the value. The approver can rename it or pick another enabled write vault.
+- **`--bind`** also binds the name in the project to the new item, so this machine (new processes) and every later machine get it.
+- **Rollback:** a save is an external side effect. Rolling back past it keeps the item and offers "delete items created after this point" (only items Anastro created and tagged).
+- **Limits:** 1Password allows far fewer writes than reads (about 100 an hour per token on Teams, 1,000 on Business), so saves are queued and retried with backoff and never retried in a loop.
+- **Authorization:** `secret.save` requires the acting-as user to be a project editor, the project to allow saving, and the connection to have a write vault; a machine can only save on behalf of its own acting-as user and project. Every save is audited.
+
+### 19.8 Configuration and CLI
+
+Integrations are runtime state, managed in the UI or CLI. `anastro.toml` only switches them on and sets cluster-wide limits:
+
+```toml
+[integrations.github]
+enabled = true
+require_user_access = false      # true: check the acting-as user's own GitHub access before minting
+
+[integrations.onepassword]
+enabled     = true
+connect_url = ""                 # set to use a 1Password Connect server instead of the op CLI
+cache       = "machine"          # resolved values live for the machine's current start only
+
+[git]
+enforce_branch_prefix = false    # host-side git proxy rejects pushes outside the branch prefix
+```
+
+```
+anastroctl github app create | app status
+anastroctl github installations [--org]                   # list, link to org
+anastroctl projects repos <project> add|remove <owner/repo> [--write]
+anastroctl git settings [--org] [--author bot|user|fixed] [--branch-prefix anastro/]
+anastroctl secrets connect-1password [--org | --personal] [--write-vault <name>]
+anastroctl secrets connections | disconnect <id>
+anastroctl secrets bind <project> <NAME> op://… [--approval none|first-use|every-use]
+anastroctl secrets list <project>                         # names, sources, last resolved; never values
+```
+
+---
+
+## 20. Failure modes
+
+| Failure | Detection | Automatic response | Data loss |
+|---|---|---|---|
+| Replica node dies | Patroni, etcd, agent heartbeat | Cluster continues; alert | None |
+| Primary node dies | Patroni (TTL ~30 s) | Failover to sync replica; apps reconnect via multi-host libpq | None (quorum sync) |
+| 2 of 3 nodes die | etcd quorum lost | Postgres goes read-only (no safe primary); alert | None; writes blocked until a node returns or manual promote |
+| Upgrade breaks boot/health | Boot counter / health gate | Roll back to previous slot, halt rollout | None |
+| TPM PCRs change | `secretd` unseal fails | Try quorum unseal; else `Sealed` state + alert | None |
+| R2 unreachable | WAL-G errors, archive lag | WAL accumulates on disk; alert at 5 min; disk-pressure alert | None unless disk fills |
+| Cloudflare outage | Tunnel down | iroh API path unaffected; UI/HTTPS clients down | None |
+| Workload starves a converged node | Slice pressure (PSI), Postgres latency | `workloads.slice` caps hold; scheduler stops placing on the node; alert | None |
+| Workspaces store unreachable | Runner upload errors, portability lag | Runners keep working; snapshots seal but don't become Portable; GC pauses; alert | None while runners survive; a runner lost meanwhile resumes from its last Portable snapshot |
+| Key provider unavailable | Unwrap errors | Existing mounts continue (keys in `dwfsd` memory); new leases and moves fail; alert | None |
+| Primary fails during a head CAS | Patroni | CAS is acknowledged only after quorum commit; runner retries idempotently | None |
+| PITR restore of Postgres | Operator-initiated | All epochs bumped, GC paused, location index rebuilt (§13.14) | Runner work after *T* becomes Orphaned, recoverable |
+| Pi Durable sidecar crashes | Unit restart, thread lease expiry | Another node claims the thread; Pi resumes from its last checkpoint | None |
+| Model provider outage | Model-call errors | Pi retries streaming calls; threads pause with a visible error; other providers unaffected | None |
+| Green cluster fails during an upgrade (before cutover) | Replication or verification errors | Upgrade aborts; green is dropped; blue never stopped serving | None |
+| Cutover exceeds `max_write_pause` | Cutover timer | Blue returns to read-write, clients resume on blue, upgrade stays in the replicating phase | None |
+| Problem found after cutover | Operator | `postgres upgrade rollback` within `rollback_window` (reverse replication) | None |
+| Linked subscription needs re-auth | Refresh rejected | Account → `needs_reauth`; threads using it pause; owner notified (UI banner, event) | None |
+| Subscription limit reached | Limit error from provider | Account → `limited` until reset; threads pause, or fall back to a paid account if configured | None |
+| Codex backend changes incompatibly | Gateway contract errors, smoke test | Affected account kind marked degraded; fix ships as pinned config or image release | None |
+| OIDC provider down | Sign-in failures | Passkeys and device keys keep working; existing sessions continue | None |
+| Lost or stolen device | User or admin report | Revoke the device (or disable the user): `revoked_before` makes every token it minted invalid on the next request | None |
+| GitHub unavailable | Mint or API errors | Git operations and PR actions fail with a clear error; threads keep running and retry on the next git command | None |
+| 1Password unreachable or rate-limited | Resolver errors | Machines already running keep their values; new starts and resumes that need secrets wait and retry with backoff; secret saves queue | None |
+| 1Password service account deleted or expired | Resolver auth errors | Connection marked broken; org admins notified; affected projects can't start machines that need its secrets until reconnected | None |
+| All nodes lost | — | Manual restore from R2 + `secrets.age` | ≤ `archive_timeout` (~60 s) |
+
+---
+
+## 21. Known limitations and deferred work
+
+**Known limitations (documented for users)**
+
+- **Postgres data directories inside workspaces** aren't portable across operating systems or CPU architectures (on-disk format, alignment, collation). Moving or forking such a machine to a different platform can silently corrupt indexes. Anastro doesn't detect this yet; a detection check is a TODO.
+- **Extended attributes are capped at 64 KiB per value**, so large macOS resource forks are rejected with `E2BIG`. Raising the cap (spilling large values into blocks) is a TODO.
+- **macOS checkpoints flush the whole Tart VM** with `sync(2)`, not just the workspace mount. Accepted, since those VMs are dedicated to Anastro machines.
+
+**Deferred (not in v1)**
+
+- **External key providers:** cloud KMS (AWS, GCP), OpenBao, customer-owned keys, and attestation-gated key release. v1 uses `keyd` with one KEK per org (§13.13).
+- **Self-service recovery codes** for users; v1 recovers accounts with admin-issued recovery links (§18.3).
+- **Brokered secrets:** a placeholder in the machine, with a per-host egress proxy substituting the real value on requests to allowlisted hosts, so agents can use keys they never see. v1 delivers env and file secrets with output scrubbing (§19.6).
+- **SCIM provisioning** from identity providers; v1 uses invites and OIDC auto-provisioning.
+- **Other git hosts:** GitHub Enterprise Server, GitLab, Gitea. v1 supports GitHub.com through the GitHub App; the integration interface stays generic.
+- **Bring-your-own bucket per org.** One workspaces bucket per cluster in v1; the store abstraction and object layout already allow an org → store mapping later without format changes.
+- **Offline LAN moves.** Moving a machine always needs the control plane (lease) and the key provider (keys), even when data goes directly between two hosts.
+- **Witness nodes.** Control planes are 1, 3 or 5 full nodes; no etcd-only tie-breaker role.
+- **Per-platform layers** (§13.16) and **FSKit** (§13.15).
