@@ -1,6 +1,7 @@
 //! `anastroctl`: operator CLI.
 
 mod auth;
+mod config;
 mod node;
 mod remote;
 
@@ -32,6 +33,10 @@ struct Cli {
     #[arg(long, global = true, env = "ANASTRO_CONTEXT")]
     context: Option<String>,
 
+    /// Key that signs configs (default: operator.key next to the client file).
+    #[arg(long, global = true, env = "ANASTRO_OPERATOR_KEY")]
+    operator_key: Option<PathBuf>,
+
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -44,6 +49,20 @@ enum Cmd {
     Config {
         #[command(subcommand)]
         cmd: ConfigCmd,
+    },
+    /// Sign each node's config from the repo and apply it, one node at a time.
+    Apply {
+        /// Only these nodes (default: all in the context).
+        #[arg(short = 'n', long = "node")]
+        nodes: Vec<String>,
+        /// Show what would change, and how, without applying.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// The key that signs configs.
+    OperatorKey {
+        #[command(subcommand)]
+        cmd: OperatorKeyCmd,
     },
     /// Health of each node, over iroh.
     Health {
@@ -173,6 +192,18 @@ enum ConfigCmd {
         #[arg(short = 'n', long = "node")]
         node: String,
     },
+    /// Print the config a node runs.
+    Get {
+        #[arg(short = 'n', long = "node")]
+        node: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum OperatorKeyCmd {
+    /// Print the operator key's public half (creating the key if needed), for
+    /// cluster.operator_keys.
+    Id,
 }
 
 #[tokio::main]
@@ -231,6 +262,41 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let cfg = Repo::load(&cli.dir)?.node_config(&node)?;
             print!("{}", toml::to_string_pretty(&cfg)?);
             Ok(ExitCode::SUCCESS)
+        }
+        Cmd::OperatorKey {
+            cmd: OperatorKeyCmd::Id,
+        } => {
+            let path = cli
+                .operator_key
+                .unwrap_or_else(|| client_file.with_file_name("operator.key"));
+            println!(
+                "{}",
+                anastro_iroh_transport::load_or_create_key(&path)?.public()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Apply { nodes, dry_run } => {
+            let repo = Repo::load(&cli.dir)?;
+            let key = config::operator_key(
+                &cli.operator_key
+                    .unwrap_or_else(|| client_file.with_file_name("operator.key")),
+            )?;
+            let session = Session::open(&client_file, cli.context.as_deref()).await?;
+            let result = config::apply(&session, &repo, &key, &nodes, dry_run).await;
+            session.close().await;
+            Ok(if result? {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Cmd::Config {
+            cmd: ConfigCmd::Get { node },
+        } => {
+            let session = Session::open(&client_file, cli.context.as_deref()).await?;
+            let result = config::get(&session, &node).await;
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
         }
         Cmd::Device { cmd: DeviceCmd::Id } => {
             println!("{}", remote::device_key(&client_file)?.public());

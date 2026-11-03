@@ -6,7 +6,10 @@ entity Node in [Role];
 entity Anonymous;
 entity Cluster;
 
-action "list_services",
+action "apply_config",
+  "config_diff",
+  "get_config",
+  "list_services",
   "node_health",
   "node_version",
   "postgres_status",

@@ -4,6 +4,8 @@
 name          = "ha"
 id            = "c_local_ha"
 control_plane = ["cp1", "cp2", "cp3"]
+# The dev operator key: publicly known, VMs only (nix/dev/cluster.sh, nix/tests).
+operator_keys = ["f99e63e0e652e379aa0a3f117db9bf052340efaa532e9a93ff3046f75b23aa77"]
 
 [network.private]
 cidr = "192.168.1.0/24"   # the VM network (nix/cluster.nix)

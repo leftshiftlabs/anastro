@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anastro_api::auth::{Identities, parse_snapshot, render_snapshot};
-use anastro_api::node::{NodeState, Postgres};
+use anastro_api::node::{ConfigStore, NodeState, Postgres};
 use anastro_api::node_app;
 use anastro_db::auth::Identity;
 use anastro_iroh_transport::{EndpointId, Peer, SecretKey};
@@ -60,6 +60,9 @@ async fn callers_are_identified_from_the_snapshot() {
             postgres: Postgres::Single {
                 unit: "postgresql.service".into(),
             },
+            config: Arc::new(
+                ConfigStore::open(std::env::temp_dir().join("anastro-none.json"), None).unwrap(),
+            ),
         },
         Identities::Snapshot(rx),
     );

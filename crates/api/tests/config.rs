@@ -1,0 +1,229 @@
+//! Applying signed configs through the node API (§4.4, §4.5).
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anastro_api::auth::{Identities, parse_snapshot, render_snapshot};
+use anastro_api::node::{ConfigStore, NodeState, Postgres};
+use anastro_api::node_app;
+use anastro_api_types::SignedConfig;
+use anastro_config::apply::signed_message;
+use anastro_db::auth::Identity;
+use anastro_iroh_transport::{EndpointId, Peer, SecretKey};
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use http_body_util::BodyExt;
+use serde_json::Value;
+use tokio::sync::watch;
+use tower::ServiceExt;
+
+fn config(keys: &[&SecretKey], node: &str, extra: &str) -> String {
+    let keys: Vec<String> = keys.iter().map(|k| format!("\"{}\"", k.public())).collect();
+    format!(
+        "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"cp1\"]\noperator_keys = [{}]\n{extra}\n[node]\nname = \"{node}\"\nroles = [\"controlplane\"]\ninstall_disk = \"/dev/vda\"\n",
+        keys.join(", ")
+    )
+}
+
+fn sign(key: &SecretKey, config: String, issued_at: i64) -> SignedConfig {
+    SignedConfig {
+        signature: data_encoding::HEXLOWER
+            .encode(&key.sign(&signed_message(issued_at, &config)).to_bytes()),
+        signer: key.public().to_string(),
+        config,
+        issued_at,
+    }
+}
+
+struct Node {
+    app: Router,
+    admin: EndpointId,
+    operator: EndpointId,
+    path: PathBuf,
+}
+
+fn node(seed: String) -> Node {
+    let path = std::env::temp_dir().join(format!("anastro-config-{}.json", uuid::Uuid::now_v7()));
+    node_at(path, seed)
+}
+
+fn node_at(path: PathBuf, seed: String) -> Node {
+    let admin = SecretKey::generate().public();
+    let operator = SecretKey::generate().public();
+    let user = |role: &str, device: EndpointId| Identity::User {
+        id: uuid::Uuid::now_v7(),
+        name: role.into(),
+        cluster_role: Some(role.into()),
+        device: device.to_string(),
+    };
+    let snapshot = parse_snapshot(&render_snapshot(&BTreeMap::from([
+        (admin.to_string(), user("cluster:admin", admin)),
+        (operator.to_string(), user("cluster:operator", operator)),
+    ])))
+    .unwrap();
+    let app = node_app(
+        NodeState {
+            node: "cp1".into(),
+            services: Vec::new(),
+            postgres: Postgres::Single {
+                unit: "postgresql.service".into(),
+            },
+            config: Arc::new(ConfigStore::open(path.clone(), Some(seed)).unwrap()),
+        },
+        Identities::Snapshot(watch::channel(Arc::new(snapshot)).1),
+    );
+    Node {
+        app,
+        admin,
+        operator,
+        path,
+    }
+}
+
+async fn call(
+    app: &Router,
+    method: Method,
+    path: &str,
+    peer: EndpointId,
+    body: Option<&SignedConfig>,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body.map_or(Body::empty(), |b| {
+            Body::from(serde_json::to_vec(b).unwrap())
+        }))
+        .unwrap();
+    req.extensions_mut().insert(Peer(peer));
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+#[tokio::test]
+async fn only_trusted_signatures_apply() {
+    let (k1, k2) = (SecretKey::generate(), SecretKey::generate());
+    let n = node(config(&[&k1], "cp1", ""));
+    let put = |s: SignedConfig| {
+        let app = n.app.clone();
+        let admin = n.admin;
+        async move { call(&app, Method::PUT, "/v1/config", admin, Some(&s)).await }
+    };
+
+    let (status, body) = call(&n.app, Method::GET, "/v1/config", n.operator, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["signer"].is_null(), "{body}");
+
+    let next = config(&[&k1], "cp1", "[api]\npublic_hostname = \"a.example\"");
+    assert_eq!(
+        put(sign(&k2, next.clone(), 10)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let mut forged = sign(&k1, next.clone(), 10);
+    forged.config = config(&[&k2], "cp1", "");
+    assert_eq!(put(forged).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        put(sign(&k1, config(&[&k1], "cp2", ""), 10)).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    // Operators may look; only admins apply.
+    assert_eq!(
+        call(
+            &n.app,
+            Method::PUT,
+            "/v1/config",
+            n.operator,
+            Some(&sign(&k1, next.clone(), 10))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    let (status, body) = put(sign(&k1, next.clone(), 10)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changes"][0]["path"], "api.public_hostname");
+    assert_eq!(body["changes"][0]["mode"], "live");
+
+    // Replaying an older config is refused.
+    assert_eq!(
+        put(sign(&k1, config(&[&k1], "cp1", ""), 9)).await.0,
+        StatusCode::CONFLICT
+    );
+
+    // Rotate to k2: the new config is still signed by a key the node trusts now.
+    let rotated = config(&[&k2], "cp1", "[api]\npublic_hostname = \"a.example\"");
+    let (status, body) = put(sign(&k1, rotated.clone(), 11)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        put(sign(&k1, rotated.clone(), 12)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, body) = put(sign(&k2, rotated, 12)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changes"], serde_json::json!([]));
+
+    // The applied config survives a restart, over the image's.
+    let again = node_at(n.path.clone(), config(&[&k1], "cp1", ""));
+    let (status, body) = call(&again.app, Method::GET, "/v1/config", again.operator, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["issued_at"], 12);
+    assert_eq!(body["signer"], k2.public().to_string());
+    std::fs::remove_file(&n.path).ok();
+}
+
+#[tokio::test]
+async fn changes_it_cant_make_are_refused() {
+    let k = SecretKey::generate();
+    let n = node(config(&[&k], "cp1", ""));
+    let renamed = config(&[&k], "cp1", "").replace("id = \"c_1\"", "id = \"c_2\"");
+    let (status, plan) = call(
+        &n.app,
+        Method::POST,
+        "/v1/config/diff",
+        n.operator,
+        Some(&sign(&k, renamed.clone(), 1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    assert_eq!(plan["changes"][0]["mode"], "immutable");
+    assert!(
+        plan["refused"].as_str().unwrap().contains("cluster.id"),
+        "{plan}"
+    );
+    let (status, body) = call(
+        &n.app,
+        Method::PUT,
+        "/v1/config",
+        n.admin,
+        Some(&sign(&k, renamed, 1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    let rebooting = config(&[&k], "cp1", "").replace(
+        "install_disk = \"/dev/vda\"\n",
+        "install_disk = \"/dev/vda\"\n[node.boot]\nsecure_boot = true\n",
+    );
+    let (status, body) = call(
+        &n.app,
+        Method::PUT,
+        "/v1/config",
+        n.admin,
+        Some(&sign(&k, rebooting, 1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("node.boot.secure_boot"),
+        "{body}"
+    );
+    assert!(!n.path.exists());
+}

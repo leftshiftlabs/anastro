@@ -1,9 +1,10 @@
 # Anastro control-plane node (§2.1). Reads the cluster's config repo
 # (anastro.toml + nodes/<name>.toml, §4) and runs the services for this node.
 #
-# Until machined applies config itself (§4.5), this module does: Postgres in
-# single mode, or Patroni + etcd in HA mode (§6.1), and one systemd unit per
-# anastrod role.
+# The config here seeds the node: machined runs it until a signed one is applied
+# (§4.4), and applies what it can of later changes itself (§4.5). This module
+# does the rest: Postgres in single mode, or Patroni + etcd in HA mode (§6.1),
+# and one systemd unit per anastrod role.
 {
   config,
   lib,
@@ -32,7 +33,7 @@ let
   pgMode = pgCfg.mode or "auto";
   ha = pgMode == "ha" || (pgMode == "auto" && builtins.length controlPlane > 1);
   sync = pgCfg.synchronous or "quorum";
-  maxConnections = pgCfg.max_connections or 100;
+  maxConnections = pgCfg.max_connections or 200;
   cidr = cluster.network.private.cidr or (throw "anastro.toml: network.private.cidr is required");
 
   # A node's private address: the first address of its first interface (§4.3).
@@ -201,9 +202,18 @@ in
         wantedBy = [ "multi-user.target" ];
         wants = [ "network-online.target" ];
         after = [ "network-online.target" ];
-        path = [ config.systemd.package ];
+        # runuser and psql apply Postgres settings in single mode.
+        path = [
+          config.systemd.package
+        ]
+        ++ lib.optionals (!ha) [
+          pkgs.util-linux
+          postgresql
+        ];
         environment = {
           ANASTRO_NODE_NAME = cfg.node;
+          ANASTRO_CONFIG_SEED = "${cfg.configDir}";
+          ANASTRO_CONFIG_STATE = "${nodeStateDir}/config.json";
           ANASTRO_IROH_LISTEN = cfg.irohListen;
           # TODO: the node key belongs on STATE, sealed by the TPM (§3.2, §5.1).
           ANASTRO_IROH_KEY = "${nodeStateDir}/iroh.key";

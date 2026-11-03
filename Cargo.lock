@@ -57,11 +57,13 @@ name = "anastro-api"
 version = "0.1.0"
 dependencies = [
  "anastro-api-types",
+ "anastro-config",
  "anastro-db",
  "anastro-iroh-transport",
  "anyhow",
  "axum",
  "cedar-policy",
+ "data-encoding",
  "futures",
  "http-body-util",
  "reqwest",
@@ -70,6 +72,7 @@ dependencies = [
  "sqlx",
  "time",
  "tokio",
+ "toml",
  "tower",
  "tower-http 0.7.1",
  "tracing",
@@ -148,6 +151,7 @@ dependencies = [
  "anastro-iroh-transport",
  "anyhow",
  "clap",
+ "data-encoding",
  "futures",
  "http-body-util",
  "reqwest",
@@ -164,6 +168,7 @@ name = "anastrod"
 version = "0.1.0"
 dependencies = [
  "anastro-api",
+ "anastro-config",
  "anastro-db",
  "anastro-iroh-transport",
  "anastro-telemetry",
@@ -173,6 +178,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "tokio",
+ "toml",
  "tracing",
 ]
 

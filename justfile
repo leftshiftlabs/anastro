@@ -44,7 +44,8 @@ machined:
     cargo run -p anastrod -- machined --node-name local --iroh-listen 127.0.0.1:7444 \
       --iroh-key "{{justfile_directory()}}/.data/iroh/node.key" \
       --identities "{{justfile_directory()}}/.data/iroh/identities.json" \
-      --apid-socket "{{justfile_directory()}}/.data/run/apid.sock" --iroh-allow-any
+      --apid-socket "{{justfile_directory()}}/.data/run/apid.sock" --iroh-allow-any \
+      --config-state "{{justfile_directory()}}/.data/iroh/config.json"
 
 # Vite dev server for the UI (proxies the API to apid).
 web:

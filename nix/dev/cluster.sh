@@ -28,6 +28,7 @@ usage: just cluster <command>
 
 Ports on 127.0.0.1, node n (1-based, name order): ssh 2220+n, apid 8440+n, iroh 7450+n/udp.
 `just ctl health` talks to the nodes over iroh via .data/cluster/anastroconfig.toml.
+`just ctl -C nix/clusters/<name> apply` signs configs with the dev operator key.
 EOF
 }
 
@@ -89,6 +90,13 @@ write_bootstrap_admin() {
   (cd "$root" && cargo run -q -p anastroctl -- --anastroconfig "$state/anastroconfig.toml" device id) >"$dev/bootstrap-admin"
 }
 
+# The dev operator key, trusted by nix/clusters/* (cluster.operator_keys): publicly
+# known, VMs only. Next to the client file, where anastroctl looks for it.
+write_operator_key() {
+  printf '%s' 12120cf9a51739ba3610e8db086f453293ea695bcf8a4c50119d6e7a4ac1e8a6 | xxd -r -p >"$state/operator.key"
+  chmod 600 "$state/operator.key"
+}
+
 # Client file for anastroctl (§5.5), from each node's endpoint ID.
 write_anastroconfig() {
   local n i id out=$state/anastroconfig.toml
@@ -120,6 +128,7 @@ cmd_up() {
   (cd "$root" && cargo run -q -p anastroctl -- -C "$cfg" validate)
   build_bin
   write_bootstrap_admin
+  write_operator_key
   nix build "$root#devClusters.$name" -o "$state/vms"
   echo "$name" >"$state/name"
   start_vde

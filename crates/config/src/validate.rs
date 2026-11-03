@@ -41,6 +41,15 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
         );
     }
 
+    for (i, key) in cfg.cluster.operator_keys.iter().enumerate() {
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            err(
+                &format!("cluster.operator_keys[{i}]"),
+                format!("{key:?} is not a public key (64 hex characters)"),
+            );
+        }
+    }
+
     let store_refs = [
         (
             "backup.store",

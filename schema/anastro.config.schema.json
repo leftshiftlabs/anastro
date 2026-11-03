@@ -20,7 +20,7 @@
         "enabled": false,
         "tunnel_token": null,
         "routes": [],
-        "healthz_watchdog": false
+        "healthz_watchdog": true
       }
     },
     "iroh": {
@@ -232,6 +232,14 @@
           "items": {
             "type": "string"
           }
+        },
+        "operator_keys": {
+          "description": "Public keys (hex, as `anastroctl operator-key id` prints them) whose\nsignatures nodes accept on new configs (§4.4). Checked against the config a\nnode runs, so a config can rotate them.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "additionalProperties": false,

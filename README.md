@@ -7,7 +7,7 @@ Spec: [`docs/spec.md`](docs/spec.md).
 ```
 crates/
   anastrod/     multi-call daemon; roles: apid, machined, relay (implemented), schedd, … (stubs)
-  anastroctl/   operator CLI: validate, config render; cluster and node operations over iroh
+  anastroctl/   operator CLI: validate, config render, signed apply; cluster and node operations over iroh
   api/          axum routers + utoipa; source of api/openapi/{cluster,node}.json and api/policies
   api-types/    shared request/response types
   config/       anastro.toml types, merge, validation, JSON Schema
@@ -59,6 +59,7 @@ just ctl health          # anastroctl over iroh to every node
 just ctl whoami          # this Mac's device is the bootstrap admin
 just ctl devices list    # approve another device: `anastroctl login` there, `just ctl devices approve <code>` here
 just ctl services        # node API (§5.4): also version, restart, logs -f, postgres status|switchover
+just ctl -C nix/clusters/ha apply --dry-run   # edit the repo, then sign and apply it node by node
 just cluster ssh cp1     # root shell; e.g. `patronictl list`
 just cluster crash cp1   # hard-kill a VM; `just cluster start cp1` to bring it back
 just cluster down        # keep state; `destroy` to wipe it
@@ -81,13 +82,19 @@ first cluster admin through the bootstrap-admin file (§18.3). In the `ha` clust
 its own relay on `192.168.1.n:3340`, pinned as its home relay (§11.3). The Mac reaches
 nodes directly; the VM test proves the relay-only path with direct UDP blocked.
 
-The dev VMs allow passwordless root SSH from localhost and use fixed DB passwords.
-They are for local use only.
+Configs are signed by an operator key that the nodes' current config lists in
+`cluster.operator_keys` (§4.4). `up` writes the dev operator key to
+`.data/cluster/operator.key`, which `nix/clusters/*` trust. A node keeps the last
+config applied to it (`/var/lib/anastro-node/config.json`) over the one its image
+was built with.
+
+The dev VMs allow passwordless root SSH from localhost and use fixed DB passwords
+and a publicly known operator key. They are for local use only.
 
 VM tests boot the same clusters with the nix-built package:
 
 ```sh
-just vm-test single      # boot, migrate, restart
-just vm-test ha          # bootstrap, enrollment, relay-only paths, revocation, node API, switchover, failover, rejoin
+just vm-test single      # boot, migrate, apply a config, restart
+just vm-test ha          # bootstrap, enrollment, relay-only paths, revocation, node API, switchover, rolling config apply, failover, rejoin
 just vm-repl ha          # same VMs with the NixOS test REPL
 ```

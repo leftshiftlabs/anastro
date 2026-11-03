@@ -1,5 +1,14 @@
 // Generated from the x-roles in api/openapi/node.json by `cargo xtask codegen`. Do not edit.
 
+@id("apply_config:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"apply_config", resource);
+
+@id("config_diff:cluster:operator")
+permit (principal in Role::"cluster:operator", action == Action::"config_diff", resource);
+
+@id("get_config:cluster:viewer")
+permit (principal in Role::"cluster:viewer", action == Action::"get_config", resource);
+
 @id("list_services:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"list_services", resource);
 

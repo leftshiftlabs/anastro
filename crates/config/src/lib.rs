@@ -1,5 +1,6 @@
 //! `anastro.toml` / `nodes/<name>.toml` types, merging and validation (§4).
 
+pub mod apply;
 mod types;
 mod validate;
 

@@ -1,0 +1,525 @@
+//! Signed config (§4.4, §4.5): the node keeps the last config it applied, and
+//! accepts a new one only when an operator key it already trusts signed it.
+
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::time::Duration;
+
+use anastro_api_types::{
+    ActiveConfig, ChangeMode, ConfigApplied, ConfigChange, ConfigPlan, Problem, SignedConfig,
+};
+use anastro_config::apply::{Change, Mode, diff, signed_message};
+use anastro_config::{Config, SyncMode};
+use anastro_iroh_transport::{EndpointId, Signature, write_atomic};
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use serde_json::{Value, json};
+use tokio::process::Command;
+use tokio::sync::Mutex;
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+use super::NodeState;
+use super::postgres::{self, Postgres};
+use crate::ApiError;
+
+/// The config a node runs.
+pub struct ConfigStore {
+    path: PathBuf,
+    active: std::sync::Mutex<Option<Active>>,
+    /// One apply at a time, from check to store.
+    applying: Mutex<()>,
+}
+
+#[derive(Clone)]
+struct Active {
+    /// `None` for the config the image was built with.
+    signed: Option<SignedConfig>,
+    text: String,
+    config: Config,
+}
+
+impl ConfigStore {
+    /// The last applied config, persisted at `path`; else `seed` (TOML), the one
+    /// the image was built with; else none, and nothing can be applied.
+    pub fn open(path: PathBuf, seed: Option<String>) -> anyhow::Result<Self> {
+        let stored = match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str::<SignedConfig>(&text)
+                .map_err(anyhow::Error::from)
+                .and_then(|s| Ok((toml::from_str::<Config>(&s.config)?, s)))
+            {
+                Ok((config, signed)) => Some(Active {
+                    text: signed.config.clone(),
+                    signed: Some(signed),
+                    config,
+                }),
+                Err(e) => {
+                    tracing::error!(path = %path.display(), error = %e, "applied config unreadable; using the image's");
+                    None
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(anyhow::Error::from(e).context(format!("reading {}", path.display())));
+            }
+        };
+        let active = match (stored, seed) {
+            (Some(a), _) => Some(a),
+            (None, Some(text)) => Some(Active {
+                config: toml::from_str(&text)?,
+                text,
+                signed: None,
+            }),
+            (None, None) => None,
+        };
+        Ok(Self {
+            path,
+            active: std::sync::Mutex::new(active),
+            applying: Mutex::new(()),
+        })
+    }
+
+    fn current(&self) -> Option<Active> {
+        self.active.lock().expect("config lock").clone()
+    }
+}
+
+pub fn router() -> OpenApiRouter<NodeState> {
+    OpenApiRouter::new()
+        .routes(routes!(get_config, apply_config))
+        .routes(routes!(config_diff))
+}
+
+/// The config this node runs.
+#[utoipa::path(
+    get,
+    path = "/v1/config",
+    tag = "config",
+    operation_id = "get_config",
+    extensions(("x-roles" = json!(["cluster:viewer"]))),
+    responses(
+        (status = 200, body = ActiveConfig),
+        (status = 404, description = "The node has no config", body = Problem),
+    )
+)]
+async fn get_config(State(state): State<NodeState>) -> Result<Json<ActiveConfig>, ApiError> {
+    let a = state.config.current().ok_or_else(no_config)?;
+    Ok(Json(ActiveConfig {
+        config: a.text.clone(),
+        issued_at: a.signed.as_ref().map(|s| s.issued_at),
+        signer: a.signed.as_ref().map(|s| s.signer.clone()),
+    }))
+}
+
+/// What applying a config would change, and how each change takes effect. Runs
+/// every check `apply_config` does, signature included.
+#[utoipa::path(
+    post,
+    path = "/v1/config/diff",
+    tag = "config",
+    operation_id = "config_diff",
+    extensions(("x-roles" = json!(["cluster:operator"]))),
+    request_body = SignedConfig,
+    responses(
+        (status = 200, body = ConfigPlan),
+        (status = 403, description = "Not signed by a trusted operator key", body = Problem),
+        (status = 409, description = "Older than the node's config", body = Problem),
+        (status = 422, description = "Not a valid config for this node", body = Problem),
+    )
+)]
+async fn config_diff(
+    State(state): State<NodeState>,
+    Json(signed): Json<SignedConfig>,
+) -> Result<Json<ConfigPlan>, ApiError> {
+    let checked = check(state.config.current().as_ref(), &state.node, &signed)?;
+    Ok(Json(ConfigPlan {
+        node: state.node.clone(),
+        refused: refusal(&checked.changes),
+        changes: checked.changes.iter().map(change).collect(),
+    }))
+}
+
+/// Apply a signed config: take each change into effect, then keep the config.
+/// Changes that need a reboot, or can't change at all, refuse the whole config.
+#[utoipa::path(
+    put,
+    path = "/v1/config",
+    tag = "config",
+    operation_id = "apply_config",
+    extensions(("x-roles" = json!(["cluster:admin"]))),
+    request_body = SignedConfig,
+    responses(
+        (status = 200, body = ConfigApplied),
+        (status = 403, description = "Not signed by a trusted operator key", body = Problem),
+        (status = 409, description = "Older than the node's config, or a change it can't apply", body = Problem),
+        (status = 422, description = "Not a valid config for this node", body = Problem),
+    )
+)]
+async fn apply_config(
+    State(state): State<NodeState>,
+    Json(signed): Json<SignedConfig>,
+) -> Result<Json<ConfigApplied>, ApiError> {
+    let _applying = state.config.applying.lock().await;
+    let checked = check(state.config.current().as_ref(), &state.node, &signed)?;
+    if let Some(why) = refusal(&checked.changes) {
+        return Err(ApiError::new(StatusCode::CONFLICT, why));
+    }
+    tracing::info!(
+        signer = signed.signer,
+        issued_at = signed.issued_at,
+        changes = checked.changes.len(),
+        "applying config"
+    );
+    let actions = take_effect(&state, &checked.changes, &checked.config).await?;
+    let json = serde_json::to_vec_pretty(&signed).expect("config serializes");
+    write_atomic(&state.config.path, &json, 0o644).map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("storing config: {e}"),
+        )
+    })?;
+    *state.config.active.lock().expect("config lock") = Some(Active {
+        text: signed.config.clone(),
+        config: checked.config,
+        signed: Some(signed),
+    });
+    Ok(Json(ConfigApplied {
+        node: state.node.clone(),
+        changes: checked.changes.iter().map(change).collect(),
+        actions,
+    }))
+}
+
+struct Checked {
+    config: Config,
+    changes: Vec<Change>,
+}
+
+fn check(active: Option<&Active>, node: &str, signed: &SignedConfig) -> Result<Checked, ApiError> {
+    let active = active.ok_or_else(no_config)?;
+    let trusted = &active.config.cluster.operator_keys;
+    if trusted.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "this node trusts no operator keys; list yours in cluster.operator_keys",
+        ));
+    }
+    if !trusted
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(&signed.signer))
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            format!(
+                "{} isn't one of this node's operator keys (cluster.operator_keys)",
+                signed.signer
+            ),
+        ));
+    }
+    let key = EndpointId::from_str(&signed.signer)
+        .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("signer: {e}")))?;
+    let signature = data_encoding::HEXLOWER_PERMISSIVE
+        .decode(signed.signature.as_bytes())
+        .ok()
+        .and_then(|b| <[u8; Signature::LENGTH]>::try_from(b).ok())
+        .map(|b| Signature::from_bytes(&b))
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "signature: expected 64 bytes, hex",
+            )
+        })?;
+    key.verify(
+        &signed_message(signed.issued_at, &signed.config),
+        &signature,
+    )
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "the signature doesn't match the config",
+        )
+    })?;
+    if let Some(current) = &active.signed
+        && signed.issued_at < current.issued_at
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "this config was issued at {}, before the one this node runs ({})",
+                signed.issued_at, current.issued_at
+            ),
+        ));
+    }
+    let config: Config = toml::from_str(&signed.config)
+        .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+    let name = config.node.as_ref().map(|n| n.name.as_str());
+    if name != Some(node) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "this config is for {}, not {node}",
+                name.unwrap_or("no node")
+            ),
+        ));
+    }
+    let issues = anastro_config::validate(&config);
+    if !issues.is_empty() {
+        let issues: Vec<String> = issues.iter().map(ToString::to_string).collect();
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            issues.join("; "),
+        ));
+    }
+    Ok(Checked {
+        changes: diff(&active.config, &config),
+        config,
+    })
+}
+
+fn refusal(changes: &[Change]) -> Option<String> {
+    let paths = |mode| {
+        changes
+            .iter()
+            .filter(|c| c.mode == mode)
+            .map(|c| c.path.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let (immutable, reboot) = (paths(Mode::Immutable), paths(Mode::Reboot));
+    if !immutable.is_empty() {
+        Some(format!("can't change on a running cluster: {immutable}"))
+    } else if !reboot.is_empty() {
+        Some(format!(
+            "takes effect only after a reboot, which machined can't do yet: {reboot}"
+        ))
+    } else {
+        None
+    }
+}
+
+/// Put each change into effect. Fields no service on this node reads yet are
+/// only stored.
+async fn take_effect(
+    state: &NodeState,
+    changes: &[Change],
+    new: &Config,
+) -> Result<Vec<String>, ApiError> {
+    let mut actions = Vec::new();
+    for c in changes {
+        match c.path.as_str() {
+            "cluster.operator_keys" => actions.push(
+                "operator keys: the next config must be signed by one of the new ones".into(),
+            ),
+            "postgres.synchronous" => actions.push(synchronous(&state.postgres, new).await?),
+            "postgres.max_connections" => {
+                max_connections(state, new.postgres.max_connections, &mut actions).await?
+            }
+            path => actions.push(format!("{path}: stored; nothing on this node uses it yet")),
+        }
+    }
+    Ok(actions)
+}
+
+async fn synchronous(pg: &Postgres, new: &Config) -> Result<String, ApiError> {
+    let Postgres::Patroni { url, http } = pg else {
+        return Ok("postgres.synchronous: a single Postgres has no replicas".into());
+    };
+    let replicas = new.cluster.control_plane.len().saturating_sub(1);
+    patch_dcs(
+        url,
+        http,
+        json!({
+            "synchronous_mode": new.postgres.synchronous != SyncMode::Off,
+            "synchronous_node_count": if new.postgres.synchronous == SyncMode::All { replicas } else { 1 },
+        }),
+    )
+    .await?;
+    Ok(format!(
+        "Patroni: synchronous replication {}",
+        match new.postgres.synchronous {
+            SyncMode::Off => "off",
+            SyncMode::Quorum => "on, one standby",
+            SyncMode::All => "on, every standby",
+        }
+    ))
+}
+
+/// A restart-mode setting: replicas restart in place; the leader hands off
+/// first, so the cluster keeps a primary throughout (§4.5). Across nodes,
+/// `anastroctl apply` goes one node at a time, leader last.
+async fn max_connections(
+    state: &NodeState,
+    value: u32,
+    actions: &mut Vec<String>,
+) -> Result<(), ApiError> {
+    match &state.postgres {
+        Postgres::Single { unit } => {
+            let sql = format!("ALTER SYSTEM SET max_connections = {value}");
+            run(Command::new("runuser").args([
+                "-u",
+                "postgres",
+                "--",
+                "psql",
+                "-X",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-c",
+                &sql,
+            ]))
+            .await?;
+            actions.push(format!("Postgres: max_connections = {value}"));
+            run(Command::new("systemctl").args(["restart", unit])).await?;
+            actions.push(format!("restarted {unit}"));
+        }
+        Postgres::Patroni { url, http } => {
+            patch_dcs(
+                url,
+                http,
+                json!({ "postgresql": { "parameters": { "max_connections": value } } }),
+            )
+            .await?;
+            actions.push(format!("Patroni: max_connections = {value}"));
+            restart_member(url, http, actions).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Restart this node's member if Patroni says a setting is waiting for it.
+async fn restart_member(
+    url: &str,
+    http: &reqwest::Client,
+    actions: &mut Vec<String>,
+) -> Result<(), ApiError> {
+    // Each member picks up new cluster settings on its next HA loop.
+    let mut me = member(url, http).await?;
+    for _ in 0..30 {
+        if pending(&me) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        me = member(url, http).await?;
+    }
+    let name = me["patroni"]["name"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    if !pending(&me) {
+        actions.push(format!("Postgres on {name} already runs with it"));
+        return Ok(());
+    }
+    if matches!(me["role"].as_str(), Some("primary" | "master")) {
+        let to = postgres::switchover(url, http, &name, None).await?;
+        actions.push(format!(
+            "switched over from {name} to {}",
+            to.as_deref().unwrap_or("a standby")
+        ));
+        // Demoting restarts Postgres, which usually takes the setting with it.
+        wait_replicating(url, http, &name).await?;
+        me = member(url, http).await?;
+    }
+    if pending(&me) {
+        let resp = http
+            .post(format!("{url}/restart"))
+            .json(&json!({}))
+            .send()
+            .await
+            .map_err(postgres::unavailable)?;
+        if !resp.status().is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                format!("Patroni: {}", text.trim()),
+            ));
+        }
+        wait_replicating(url, http, &name).await?;
+    }
+    actions.push(format!("restarted Postgres on {name}"));
+    Ok(())
+}
+
+fn pending(member: &Value) -> bool {
+    member["pending_restart"].as_bool() == Some(true)
+}
+
+async fn member(url: &str, http: &reqwest::Client) -> Result<Value, ApiError> {
+    // `/patroni` answers 200 on every member, whatever its role.
+    http.get(format!("{url}/patroni"))
+        .send()
+        .await
+        .map_err(postgres::unavailable)?
+        .json()
+        .await
+        .map_err(postgres::unavailable)
+}
+
+async fn wait_replicating(url: &str, http: &reqwest::Client, name: &str) -> Result<(), ApiError> {
+    for _ in 0..120 {
+        if let Ok(c) = postgres::cluster(url, http).await
+            && postgres::members(&c).iter().any(|m| {
+                m.name == name
+                    && (m.state == "streaming" || (m.role == "leader" && m.state == "running"))
+            })
+        {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    Err(ApiError::new(
+        StatusCode::GATEWAY_TIMEOUT,
+        format!("{name} isn't replicating 2 minutes after its restart"),
+    ))
+}
+
+async fn patch_dcs(url: &str, http: &reqwest::Client, body: Value) -> Result<(), ApiError> {
+    let resp = http
+        .patch(format!("{url}/config"))
+        .json(&body)
+        .send()
+        .await
+        .map_err(postgres::unavailable)?;
+    if resp.status().is_success() {
+        return Ok(());
+    }
+    let text = resp.text().await.unwrap_or_default();
+    Err(ApiError::new(
+        StatusCode::CONFLICT,
+        format!("Patroni: {}", text.trim()),
+    ))
+}
+
+async fn run(cmd: &mut Command) -> Result<(), ApiError> {
+    let name = cmd.as_std().get_program().to_string_lossy().into_owned();
+    let out = cmd
+        .output()
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{name}: {e}")))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("{name}: {}", String::from_utf8_lossy(&out.stderr).trim()),
+    ))
+}
+
+fn change(c: &Change) -> ConfigChange {
+    ConfigChange {
+        path: c.path.clone(),
+        mode: match c.mode {
+            Mode::Live => ChangeMode::Live,
+            Mode::Restart => ChangeMode::Restart,
+            Mode::Reboot => ChangeMode::Reboot,
+            Mode::Immutable => ChangeMode::Immutable,
+        },
+        old: c.old.clone(),
+        new: c.new.clone(),
+    }
+}
+
+fn no_config() -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "this node has no config: it was started without one",
+    )
+}

@@ -10,6 +10,163 @@
     "version": "0.1.0"
   },
   "paths": {
+    "/v1/config": {
+      "get": {
+        "tags": [
+          "config"
+        ],
+        "summary": "The config this node runs.",
+        "operationId": "get_config",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActiveConfig"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The node has no config",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:viewer"
+        ]
+      },
+      "put": {
+        "tags": [
+          "config"
+        ],
+        "summary": "Apply a signed config: take each change into effect, then keep the config.\nChanges that need a reboot, or can't change at all, refuse the whole config.",
+        "operationId": "apply_config",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SignedConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigApplied"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not signed by a trusted operator key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Older than the node's config, or a change it can't apply",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Not a valid config for this node",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
+    "/v1/config/diff": {
+      "post": {
+        "tags": [
+          "config"
+        ],
+        "summary": "What applying a config would change, and how each change takes effect. Runs\nevery check `apply_config` does, signature included.",
+        "operationId": "config_diff",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SignedConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigPlan"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not signed by a trusted operator key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Older than the node's config",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Not a valid config for this node",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:operator"
+        ]
+      }
+    },
     "/v1/health": {
       "get": {
         "tags": [
@@ -296,6 +453,121 @@
   },
   "components": {
     "schemas": {
+      "ActiveConfig": {
+        "type": "object",
+        "required": [
+          "config"
+        ],
+        "properties": {
+          "config": {
+            "type": "string",
+            "description": "TOML."
+          },
+          "issued_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When it was signed; absent for the config the node's image was built with."
+          },
+          "signer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ChangeMode": {
+        "type": "string",
+        "enum": [
+          "live",
+          "restart",
+          "reboot",
+          "immutable"
+        ]
+      },
+      "ConfigApplied": {
+        "type": "object",
+        "required": [
+          "node",
+          "changes",
+          "actions"
+        ],
+        "properties": {
+          "actions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What the node did, in order."
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConfigChange"
+            }
+          },
+          "node": {
+            "type": "string"
+          }
+        }
+      },
+      "ConfigChange": {
+        "type": "object",
+        "required": [
+          "path",
+          "mode"
+        ],
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/ChangeMode"
+          },
+          "new": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "old": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "TOML values; absent when unset."
+          },
+          "path": {
+            "type": "string",
+            "description": "Dotted path, e.g. `postgres.max_connections`."
+          }
+        }
+      },
+      "ConfigPlan": {
+        "type": "object",
+        "required": [
+          "node",
+          "changes"
+        ],
+        "properties": {
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConfigChange"
+            }
+          },
+          "node": {
+            "type": "string"
+          },
+          "refused": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why applying it would be refused, if it would."
+          }
+        }
+      },
       "HealthStatus": {
         "type": "string",
         "enum": [
@@ -511,6 +783,35 @@
           }
         }
       },
+      "SignedConfig": {
+        "type": "object",
+        "description": "A node's effective config (`anastro.toml` ⊕ `nodes/<name>.toml`), signed by an\noperator key (§4.4).",
+        "required": [
+          "config",
+          "issued_at",
+          "signer",
+          "signature"
+        ],
+        "properties": {
+          "config": {
+            "type": "string",
+            "description": "TOML."
+          },
+          "issued_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was signed, in seconds since the epoch. A node refuses configs\nissued before the one it runs."
+          },
+          "signature": {
+            "type": "string",
+            "description": "Ed25519 over `anastro-config/1\\n<issued_at>\\n<config>`, hex."
+          },
+          "signer": {
+            "type": "string",
+            "description": "The operator key's public half, hex (one of `cluster.operator_keys`)."
+          }
+        }
+      },
       "Switchover": {
         "type": "object",
         "properties": {
@@ -547,6 +848,10 @@
     {
       "name": "system",
       "description": "Version, health, services and logs"
+    },
+    {
+      "name": "config",
+      "description": "The node's signed config (§4.4, §4.5)"
     },
     {
       "name": "postgres",

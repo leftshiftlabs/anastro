@@ -11,6 +11,7 @@ anastro-config.workspace = true
 anastro-iroh-transport.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+data-encoding = "2"
 futures = "0.3.34"
 http-body-util = "0.1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }

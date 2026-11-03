@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anastro_api::auth::{Identities, Snapshot, parse_snapshot};
-use anastro_api::node::{NodeState, Postgres};
+use anastro_api::node::{ConfigStore, NodeState, Postgres};
 use anastro_iroh_transport::{self as iroh, EndpointSet, Enrolled, Handler};
 use anyhow::Context;
 use tokio::sync::watch;
@@ -60,6 +60,15 @@ pub struct Args {
         default_value = "postgresql.service"
     )]
     postgres_unit: String,
+
+    /// The config repo the image was built with (`anastro.toml` + `nodes/`). The
+    /// node runs this node's config from it until one is applied (§4.4).
+    #[arg(long, env = "ANASTRO_CONFIG_SEED")]
+    config_seed: Option<PathBuf>,
+
+    /// Where the last applied config is kept.
+    #[arg(long, env = "ANASTRO_CONFIG_STATE")]
+    config_state: PathBuf,
 
     /// Accept iroh connections from endpoints that aren't enrolled. They are still
     /// anonymous to both APIs. Local development only.
@@ -121,11 +130,22 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             unit: args.postgres_unit,
         },
     };
+    let seed = match &args.config_seed {
+        Some(dir) => {
+            let cfg = anastro_config::Repo::load(dir)
+                .and_then(|r| r.node_config(&args.node_name))
+                .with_context(|| format!("config seed {}", dir.display()))?;
+            Some(toml::to_string(&cfg)?)
+        }
+        None => None,
+    };
+    let config = Arc::new(ConfigStore::open(args.config_state, seed)?);
     let node = anastro_api::node_app(
         NodeState {
             node: args.node_name,
             services: args.services,
             postgres,
+            config,
         },
         Identities::Snapshot(identities),
     );

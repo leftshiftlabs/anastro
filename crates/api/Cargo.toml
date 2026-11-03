@@ -7,16 +7,19 @@ publish.workspace = true
 
 [dependencies]
 anastro-api-types.workspace = true
+anastro-config.workspace = true
 anastro-db.workspace = true
 anastro-iroh-transport.workspace = true
 anyhow.workspace = true
 cedar-policy.workspace = true
+data-encoding = "2"
 futures = "0.3"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 serde.workspace = true
 axum.workspace = true
 serde_json.workspace = true
 time.workspace = true
+toml.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true

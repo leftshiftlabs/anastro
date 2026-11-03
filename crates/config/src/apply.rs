@@ -1,0 +1,197 @@
+//! What changes between two configs, and how each change takes effect (§4.5).
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use crate::Config;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Mode {
+    /// Applied in place, no disruption.
+    Live,
+    /// Restarts a service, one node at a time.
+    Restart,
+    /// Takes effect only after a reboot.
+    Reboot,
+    /// Can't change on a running cluster.
+    Immutable,
+}
+
+impl fmt::Display for Mode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Mode::Live => "live",
+            Mode::Restart => "restart",
+            Mode::Reboot => "reboot",
+            Mode::Immutable => "immutable",
+        })
+    }
+}
+
+/// Longest matching prefix wins; anything unlisted needs a reboot.
+const MODES: &[(&str, Mode)] = &[
+    ("cluster.id", Mode::Immutable),
+    ("cluster.name", Mode::Immutable),
+    ("cluster.control_plane", Mode::Immutable),
+    ("cluster.operator_keys", Mode::Live),
+    ("api", Mode::Live),
+    ("cloudflare", Mode::Live),
+    ("iroh.relays", Mode::Live),
+    ("postgres.mode", Mode::Immutable),
+    ("postgres.synchronous", Mode::Live),
+    ("postgres.upgrade", Mode::Live),
+    ("postgres.max_connections", Mode::Restart),
+    ("postgres.memory", Mode::Restart),
+    ("postgres.extensions", Mode::Restart),
+    ("postgres.settings", Mode::Restart),
+    ("storage", Mode::Live),
+    ("backup", Mode::Live),
+    // Immutable once workspaces exist (§4.5); none can yet.
+    ("filesystem", Mode::Live),
+    ("pidurable", Mode::Live),
+    ("threads", Mode::Live),
+    ("machines", Mode::Live),
+    ("inference", Mode::Live),
+    ("ui", Mode::Live),
+    ("auth", Mode::Live),
+    ("integrations", Mode::Live),
+    ("secrets", Mode::Live),
+    ("observability", Mode::Live),
+    ("upgrade", Mode::Live),
+    ("node.name", Mode::Immutable),
+    ("node.install_disk", Mode::Immutable),
+    ("node.worker", Mode::Live),
+];
+
+pub fn mode(path: &str) -> Mode {
+    MODES
+        .iter()
+        .filter(|(prefix, _)| {
+            path == *prefix
+                || path
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
+        .max_by_key(|(prefix, _)| prefix.len())
+        .map_or(Mode::Reboot, |(_, mode)| *mode)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    /// Dotted path, e.g. `postgres.max_connections`. Arrays change as a whole.
+    pub path: String,
+    pub mode: Mode,
+    /// TOML values; `None` when unset.
+    pub old: Option<String>,
+    pub new: Option<String>,
+}
+
+/// Every field that differs, defaults included, in path order.
+pub fn diff(old: &Config, new: &Config) -> Vec<Change> {
+    let (old, new) = (flatten(old), flatten(new));
+    let paths: std::collections::BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+    paths
+        .into_iter()
+        .filter(|p| old.get(*p) != new.get(*p))
+        .map(|p| Change {
+            path: p.clone(),
+            mode: mode(p),
+            old: old.get(p).cloned(),
+            new: new.get(p).cloned(),
+        })
+        .collect()
+}
+
+fn flatten(cfg: &Config) -> BTreeMap<String, String> {
+    fn walk(prefix: &str, table: &toml::Table, out: &mut BTreeMap<String, String>) {
+        for (k, v) in table {
+            let path = if prefix.is_empty() {
+                k.clone()
+            } else {
+                format!("{prefix}.{k}")
+            };
+            match v {
+                toml::Value::Table(t) => walk(&path, t, out),
+                v => {
+                    out.insert(path, v.to_string());
+                }
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    if let Ok(toml::Value::Table(t)) = toml::Value::try_from(cfg) {
+        walk("", &t, &mut out);
+    }
+    out
+}
+
+/// The bytes an operator key signs: a config for one node, issued at a time
+/// (seconds since the epoch). Nodes refuse configs issued before the one they run.
+pub fn signed_message(issued_at: i64, config: &str) -> Vec<u8> {
+    format!("anastro-config/1\n{issued_at}\n{config}").into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(extra: &str) -> Config {
+        toml::from_str(&format!(
+            "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"a\"]\n{extra}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn modes_follow_the_longest_prefix() {
+        assert_eq!(mode("postgres.max_connections"), Mode::Restart);
+        assert_eq!(mode("postgres.synchronous"), Mode::Live);
+        assert_eq!(mode("postgres.mode"), Mode::Immutable);
+        assert_eq!(mode("cloudflare.routes"), Mode::Live);
+        assert_eq!(mode("cluster.id"), Mode::Immutable);
+        assert_eq!(mode("cluster.idx"), Mode::Reboot);
+        assert_eq!(mode("node.network.interfaces"), Mode::Reboot);
+        assert_eq!(mode("node.worker.max_cpu"), Mode::Live);
+    }
+
+    #[test]
+    fn diffs_against_defaults() {
+        let a = cfg("");
+        assert!(diff(&a, &cfg("[postgres]\nmax_connections = 200")).is_empty());
+        let changes = diff(
+            &a,
+            &cfg(
+                "[postgres]\nmax_connections = 300\n[cloudflare]\nroutes = [{ hostname = \"x\", service = \"api\" }]",
+            ),
+        );
+        let got: Vec<_> = changes
+            .iter()
+            .map(|c| (c.path.as_str(), c.mode, c.old.as_deref(), c.new.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "cloudflare.routes",
+                    Mode::Live,
+                    Some("[]"),
+                    Some("[{ hostname = \"x\", service = \"api\" }]")
+                ),
+                (
+                    "postgres.max_connections",
+                    Mode::Restart,
+                    Some("200"),
+                    Some("300")
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn unset_fields_show_as_none() {
+        let changes = diff(&cfg(""), &cfg("[api]\npublic_hostname = \"a.example\""));
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].old, None);
+        assert_eq!(changes[0].new.as_deref(), Some("\"a.example\""));
+    }
+}

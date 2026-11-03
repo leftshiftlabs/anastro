@@ -135,3 +135,49 @@ fn relay_rules() {
     assert_eq!(issues.len(), 1, "{issues:?}");
     assert!(issues[0].message.contains("also used by a"), "{issues:?}");
 }
+
+#[test]
+fn rendered_configs_round_trip() {
+    for name in ["prod", "single-node"] {
+        let repo = Repo::load(examples().join(name)).unwrap();
+        for node in repo.node_names().unwrap() {
+            let cfg = repo.node_config(&node).unwrap();
+            let again: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+            let changes = anastro_config::apply::diff(&cfg, &again);
+            assert!(changes.is_empty(), "{name}/{node}: {changes:?}");
+        }
+    }
+}
+
+#[test]
+fn empty_sections_mean_defaults() {
+    let base = "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"a\"]\n";
+    let bare: Config = toml::from_str(base).unwrap();
+    let sections = [
+        "api",
+        "cloudflare",
+        "iroh",
+        "network",
+        "postgres",
+        "backup",
+        "filesystem",
+        "pidurable",
+        "threads",
+        "machines",
+        "inference",
+        "ui",
+        "auth",
+        "integrations",
+        "secrets",
+        "observability",
+        "upgrade",
+    ];
+    for section in sections {
+        // Some sections require their fields once present.
+        let Ok(cfg) = toml::from_str::<Config>(&format!("{base}[{section}]\n")) else {
+            continue;
+        };
+        let changes = anastro_config::apply::diff(&bare, &cfg);
+        assert!(changes.is_empty(), "[{section}]: {changes:?}");
+    }
+}

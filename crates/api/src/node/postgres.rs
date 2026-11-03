@@ -108,11 +108,22 @@ async fn postgres_switchover(
             ));
         }
     }
+    let to = switchover(url, http, &leader, req.target.as_deref()).await?;
+    Ok(Json(SwitchoverResult { from: leader, to }))
+}
+
+/// Ask Patroni to move the primary off `leader`, and wait for the new one.
+pub(super) async fn switchover(
+    url: &str,
+    http: &reqwest::Client,
+    leader: &str,
+    target: Option<&str>,
+) -> Result<Option<String>, ApiError> {
     let mut body = json!({ "leader": leader });
-    if let Some(target) = &req.target {
+    if let Some(target) = target {
         body["candidate"] = json!(target);
     }
-    tracing::info!(from = leader, to = ?req.target, "switchover");
+    tracing::info!(from = leader, to = ?target, "switchover");
     let resp = http
         .post(format!("{url}/switchover"))
         .json(&body)
@@ -128,23 +139,22 @@ async fn postgres_switchover(
         ));
     }
     // The new primary takes the leader key a moment after Patroni answers.
-    let mut to = None;
     for _ in 0..30 {
-        to = cluster(url, http)
+        let to = cluster(url, http)
             .await
             .ok()
             .and_then(|c| members(&c).into_iter().find(|m| m.role == "leader"))
             .map(|m| m.name)
-            .filter(|name| *name != leader);
+            .filter(|name| name != leader);
         if to.is_some() {
-            break;
+            return Ok(to);
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
-    Ok(Json(SwitchoverResult { from: leader, to }))
+    Ok(None)
 }
 
-async fn cluster(url: &str, http: &reqwest::Client) -> Result<Value, ApiError> {
+pub(super) async fn cluster(url: &str, http: &reqwest::Client) -> Result<Value, ApiError> {
     http.get(format!("{url}/cluster"))
         .send()
         .await
@@ -155,7 +165,7 @@ async fn cluster(url: &str, http: &reqwest::Client) -> Result<Value, ApiError> {
         .map_err(unavailable)
 }
 
-fn members(cluster: &Value) -> Vec<PostgresMember> {
+pub(super) fn members(cluster: &Value) -> Vec<PostgresMember> {
     cluster["members"]
         .as_array()
         .into_iter()
@@ -171,7 +181,7 @@ fn members(cluster: &Value) -> Vec<PostgresMember> {
         .collect()
 }
 
-fn unavailable(e: reqwest::Error) -> ApiError {
+pub(super) fn unavailable(e: reqwest::Error) -> ApiError {
     tracing::warn!(error = %e, "patroni");
     ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,

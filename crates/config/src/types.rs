@@ -123,6 +123,11 @@ pub struct Cluster {
     pub name: String,
     pub id: String,
     pub control_plane: Vec<String>,
+    /// Public keys (hex, as `anastroctl operator-key id` prints them) whose
+    /// signatures nodes accept on new configs (§4.4). Checked against the config a
+    /// node runs, so a config can rotate them.
+    #[serde(default)]
+    pub operator_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -132,7 +137,7 @@ pub struct Api {
     pub ui_hostname: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Cloudflare {
     #[serde(default)]
@@ -142,6 +147,17 @@ pub struct Cloudflare {
     pub routes: Vec<CloudflareRoute>,
     #[serde(default = "yes")]
     pub healthz_watchdog: bool,
+}
+
+impl Default for Cloudflare {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            tunnel_token: None,
+            routes: Vec::new(),
+            healthz_watchdog: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

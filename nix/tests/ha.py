@@ -112,6 +112,21 @@ def block_direct_udp(m):
     )
 
 
+# The dev operator key (cluster.operator_keys in nix/clusters/*): publicly known, VMs only.
+OPERATOR_KEY = "12120cf9a51739ba3610e8db086f453293ea695bcf8a4c50119d6e7a4ac1e8a6"
+
+
+def write_operator_key(m, path):
+    raw = "".join(f"\\x{OPERATOR_KEY[i:i + 2]}" for i in range(0, 64, 2))
+    m.succeed(f"printf '{raw}' > {path} && chmod 600 {path}")
+
+
+def show_max_connections(m, ip):
+    return m.succeed(
+        f"PGPASSWORD=$(cat /run/anastro-secrets/pg-anastro) psql 'postgres://anastro@{ip}/anastro' -tAc 'show max_connections'"
+    ).strip()
+
+
 start_all()
 
 with subtest("bootstrap: etcd quorum, Patroni leader + 2 streaming replicas, apid on every node"):
@@ -191,6 +206,43 @@ with subtest("node API: a planned switchover moves the primary without losing wr
     for m in nodes.values():
         healthy(m)
     write(cp1)
+
+with subtest("config: a signed restart-mode change rolls through every node, leader last"):
+    write_operator_key(cp1, "/root/operator/operator.key")
+    cp1.succeed("cp -rL /etc/anastro /root/repo && chmod -R u+w /root/repo")
+    cp1.succeed("sed -i 's/^max_connections = 200/max_connections = 250/' /root/repo/anastro.toml")
+    # A key the nodes don't trust gets nowhere.
+    cp1.succeed(anastroctl("operator", "both", "--operator-key /root/rogue.key operator-key id"))
+    out = cp1.fail(anastroctl("operator", "both", "-C /root/repo --operator-key /root/rogue.key apply") + " 2>&1")
+    assert "isn't one of this node's operator keys" in out, out
+    out = cp1.succeed(anastroctl("operator", "both", "-C /root/repo apply --dry-run"))
+    for name in nodes:
+        assert f"{name}:" in out, out
+    assert out.count("postgres.max_connections  restart    200 -> 250") == 3, out
+    old = leader(cp1)
+    out = cp1.succeed(anastroctl("operator", "both", "-C /root/repo apply"))
+    print(out)
+    assert f"switched over from {old}" in out, out
+    assert out.rstrip().endswith(f"restarted Postgres on {old}"), out
+    wait_cluster(cp1, 2)
+    for i in (1, 2, 3):
+        assert show_max_connections(cp1, f"192.168.1.{i}") == "250"
+    for m in nodes.values():
+        healthy(m)
+    write(cp1)
+    # Applied configs outlive machined restarts; applying again changes nothing.
+    cp2.succeed("systemctl restart anastro-machined")
+    cp1.wait_until_succeeds(anastroctl("operator", "both", "config get -n cp2"), timeout=30)
+    got = cp1.succeed(anastroctl("operator", "both", "config get -n cp2"))
+    assert "max_connections = 250" in got, got
+    out = cp1.succeed(anastroctl("operator", "both", "-C /root/repo apply --dry-run"))
+    assert out.count("no changes") == 3, out
+    # Some fields can't change on a running cluster; nothing is applied anywhere.
+    cp1.succeed("sed -i 's/^id *= .*/id = \"c_other\"/' /root/repo/anastro.toml")
+    cp1.succeed("sed -i 's/^max_connections = 250/max_connections = 300/' /root/repo/anastro.toml")
+    out = cp1.fail(anastroctl("operator", "both", "-C /root/repo apply"))
+    assert "refused: can't change on a running cluster: cluster.id" in out, out
+    assert show_max_connections(cp1, "192.168.1.1") == "250"
 
 with subtest("primary crash: Patroni fails over, apid follows the new primary"):
     old = leader(cp1)

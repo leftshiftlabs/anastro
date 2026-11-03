@@ -205,3 +205,66 @@ pub struct SwitchoverResult {
     /// The new leader, once Patroni reports one.
     pub to: Option<String>,
 }
+
+/// A node's effective config (`anastro.toml` ⊕ `nodes/<name>.toml`), signed by an
+/// operator key (§4.4).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SignedConfig {
+    /// TOML.
+    pub config: String,
+    /// When it was signed, in seconds since the epoch. A node refuses configs
+    /// issued before the one it runs.
+    pub issued_at: i64,
+    /// The operator key's public half, hex (one of `cluster.operator_keys`).
+    pub signer: String,
+    /// Ed25519 over `anastro-config/1\n<issued_at>\n<config>`, hex.
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ActiveConfig {
+    /// TOML.
+    pub config: String,
+    /// When it was signed; absent for the config the node's image was built with.
+    pub issued_at: Option<i64>,
+    pub signer: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeMode {
+    /// Applied in place, no disruption.
+    Live,
+    /// Restarts a service; across nodes, one at a time.
+    Restart,
+    /// Takes effect only after a reboot.
+    Reboot,
+    /// Can't change on a running cluster.
+    Immutable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ConfigChange {
+    /// Dotted path, e.g. `postgres.max_connections`.
+    pub path: String,
+    pub mode: ChangeMode,
+    /// TOML values; absent when unset.
+    pub old: Option<String>,
+    pub new: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ConfigPlan {
+    pub node: String,
+    pub changes: Vec<ConfigChange>,
+    /// Why applying it would be refused, if it would.
+    pub refused: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ConfigApplied {
+    pub node: String,
+    pub changes: Vec<ConfigChange>,
+    /// What the node did, in order.
+    pub actions: Vec<String>,
+}
