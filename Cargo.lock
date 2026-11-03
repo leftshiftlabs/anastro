@@ -175,6 +175,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "data-encoding",
  "reqwest",
  "rustls",
  "tokio",

@@ -131,8 +131,9 @@ in
       type = types.str;
       default = "/run/anastro-secrets";
       description = ''
-        Database credentials for HA mode (`pg-superuser`, `pg-replication`,
-        `pg-rewind`, `pg-anastro`), readable by the `patroni` user. A stand-in
+        Credentials for HA mode, readable by the `patroni` user: database
+        passwords (`pg-superuser`, `pg-replication`, `pg-rewind`, `pg-anastro`)
+        and the password for Patroni's unsafe REST endpoints (`pg-restapi`). A stand-in
         until secretd delivers them as systemd credentials (§8.6).
       '';
     };
@@ -223,9 +224,14 @@ in
           RUST_LOG = "info";
         }
         // lib.optionalAttrs (homeRelay != null) { ANASTRO_HOME_RELAY = homeRelay; }
-        // lib.optionalAttrs ha { ANASTRO_PATRONI_URL = "http://${privateIp cfg.node}:8008"; };
+        // lib.optionalAttrs ha {
+          ANASTRO_PATRONI_URL = "http://${privateIp cfg.node}:8008";
+          ANASTRO_PATRONI_USERNAME = "anastro";
+          ANASTRO_PATRONI_PASSWORD_FILE = "%d/patroni-api";
+        };
         serviceConfig = {
           ExecStart = "${anastrod} machined";
+          LoadCredential = lib.optional ha "patroni-api:${secret "pg-restapi"}";
           Restart = "always";
           RestartSec = 1;
           StateDirectory = "anastro-node";
@@ -423,6 +429,8 @@ in
             PATRONI_REPLICATION_PASSWORD = secret "pg-replication";
             PATRONI_REWIND_PASSWORD = secret "pg-rewind";
             ANASTRO_DB_PASSWORD = secret "pg-anastro";
+            # Switchover, restart, reinit and config changes need it; reads don't.
+            PATRONI_RESTAPI_PASSWORD = secret "pg-restapi";
           };
           settings = {
             etcd3.hosts = map (i: "${i}:2379") ips;
@@ -478,6 +486,7 @@ in
         };
 
         systemd.services.patroni = {
+          environment.PATRONI_RESTAPI_USERNAME = "anastro";
           wants = [ "etcd.service" ];
           after = [ "etcd.service" ];
           serviceConfig.RuntimeDirectory = "patroni";

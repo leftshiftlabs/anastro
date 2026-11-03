@@ -962,7 +962,7 @@ Boot new hardware from the ISO, then `anastroctl bootstrap --restore-from r2 --s
 |---|---|---|---|
 | 7444 | UDP (QUIC) | Any (outbound + hole-punched) | iroh endpoint (`anastro/node/1`, `anastro/api/1`, `anastro/agent/1`, `dwfs/1`, `dwfs-key/1`) |
 | 5432 | TCP | Private CIDR only | Postgres |
-| 8008 | TCP | Private CIDR only | Patroni REST (health/leader) |
+| 8008 | TCP | Private CIDR only | Patroni REST (health/leader). Switchover, restart and config changes need basic auth; only `machined` has the password |
 | 2379 / 2380 | TCP | Private CIDR only | etcd client / peer (mTLS from cluster CA) |
 | 51820 | UDP | Between CP nodes | WireGuard (only if enabled) |
 | 3340 | TCP | Private CIDR only | `anastrod relay`, plain HTTP for cloudflared (only if `run_relay = true`; no public port) |

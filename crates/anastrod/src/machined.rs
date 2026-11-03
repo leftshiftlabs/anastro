@@ -53,6 +53,17 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_PATRONI_URL")]
     patroni_url: Option<String>,
 
+    /// Basic auth for Patroni's unsafe REST endpoints (switchover, restart, config).
+    #[arg(
+        long,
+        env = "ANASTRO_PATRONI_USERNAME",
+        requires = "patroni_password_file"
+    )]
+    patroni_username: Option<String>,
+
+    #[arg(long, env = "ANASTRO_PATRONI_PASSWORD_FILE")]
+    patroni_password_file: Option<PathBuf>,
+
     /// The Postgres unit in single mode.
     #[arg(
         long,
@@ -120,12 +131,26 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     .context("binding iroh endpoint")?;
 
     let postgres = match args.patroni_url {
-        Some(url) => Postgres::Patroni {
-            url: url.trim_end_matches('/').to_owned(),
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(60))
-                .build()?,
-        },
+        Some(url) => {
+            let mut headers = reqwest::header::HeaderMap::new();
+            if let (Some(user), Some(file)) = (&args.patroni_username, &args.patroni_password_file)
+            {
+                let password = std::fs::read_to_string(file)
+                    .with_context(|| format!("reading {}", file.display()))?;
+                let token = data_encoding::BASE64
+                    .encode(format!("{user}:{}", password.trim_end()).as_bytes());
+                let mut value = reqwest::header::HeaderValue::from_str(&format!("Basic {token}"))?;
+                value.set_sensitive(true);
+                headers.insert(reqwest::header::AUTHORIZATION, value);
+            }
+            Postgres::Patroni {
+                url: url.trim_end_matches('/').to_owned(),
+                http: reqwest::Client::builder()
+                    .timeout(Duration::from_secs(60))
+                    .default_headers(headers)
+                    .build()?,
+            }
+        }
         None => Postgres::Single {
             unit: args.postgres_unit,
         },

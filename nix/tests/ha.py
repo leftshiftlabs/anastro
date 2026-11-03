@@ -197,6 +197,13 @@ with subtest("node API: services, logs and restart work with apid down"):
 
 with subtest("node API: a planned switchover moves the primary without losing writes"):
     old, target = leader(cp1), sync_standby(cp1)
+    # Patroni's unsafe endpoints need machined's credentials; reads don't.
+    for creds in ("", "-u anastro:wrong "):
+        code = cp1.succeed(
+            f"curl -s -o /dev/null -w '%{{http_code}}' {creds}-X POST -d '{{\"leader\": \"{old}\"}}' http://192.168.1.2:8008/switchover"
+        )
+        assert code == "401", code
+    cp1.succeed("curl -sf http://192.168.1.2:8008/cluster")
     status = cp1.succeed(anastroctl("operator", "both", "postgres status"))
     assert old in status and "leader" in status, status
     out = cp1.succeed(anastroctl("operator", "both", f"postgres switchover --to {target}"))

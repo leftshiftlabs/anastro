@@ -73,7 +73,7 @@ pkgs.testers.runNixOSTest {
         script = ''
           dir=${config.services.anastro.secretsDir}
           install -d -m 0711 "$dir"
-          for s in pg-superuser pg-replication pg-rewind pg-anastro; do
+          for s in pg-superuser pg-replication pg-rewind pg-anastro pg-restapi; do
             printf 'insecure-%s' "$s" > "$dir/$s"
             chown patroni:patroni "$dir/$s"
             chmod 0400 "$dir/$s"
