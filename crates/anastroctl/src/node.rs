@@ -1,7 +1,8 @@
 //! Node operations over `anastro/node/1` (§5.4).
 
 use anastro_api_types::{
-    LogEntry, NodeVersion, PostgresStatus, ServiceInfo, Switchover, SwitchoverResult,
+    BackupStatus, BaseBackup, LogEntry, NodeVersion, PostgresMode, PostgresStatus, ServiceInfo,
+    Switchover, SwitchoverResult,
 };
 use anastro_iroh_transport::Method;
 use anyhow::bail;
@@ -168,6 +169,69 @@ pub async fn switchover(
         ),
     }
     Ok(())
+}
+
+pub async fn backup_status(session: &Session, node: Option<&str>) -> anyhow::Result<()> {
+    let s: BackupStatus = session
+        .call_node(node, Method::GET, "/v1/backups", None)
+        .await?;
+    match (&s.store, s.enabled) {
+        (Some(store), true) => println!("backups on, to store {store} (asked {})", s.node),
+        _ => println!("backups off (backup.enabled; asked {})", s.node),
+    }
+    if !s.backups.is_empty() {
+        println!("{:<32} {:<22} SIZE", "BASE BACKUP", "FINISHED");
+    }
+    for b in &s.backups {
+        println!(
+            "{:<32} {:<22} {}",
+            b.name,
+            b.finished
+                .map(|t| t.replace_nanosecond(0).unwrap_or(t).format(&Rfc3339))
+                .transpose()?
+                .unwrap_or_else(|| "-".into()),
+            b.compressed_size.map_or("-".into(), mib)
+        );
+    }
+    if let Some(a) = s.archiver.filter(|_| s.primary) {
+        println!(
+            "WAL archive on {}: last {} at {}, {} failed",
+            s.node,
+            a.last_archived_wal.as_deref().unwrap_or("-"),
+            a.last_archived_time
+                .map(|t| t.format(&Rfc3339))
+                .transpose()?
+                .unwrap_or_else(|| "-".into()),
+            a.failed_count
+        );
+    }
+    Ok(())
+}
+
+/// Take a base backup on the Postgres primary.
+pub async fn backup_now(session: &Session) -> anyhow::Result<()> {
+    let status: PostgresStatus = session
+        .call_node(None, Method::GET, "/v1/postgres", None)
+        .await?;
+    let primary = match status.mode {
+        PostgresMode::Single => status.members.first(),
+        PostgresMode::Ha => status.members.iter().find(|m| m.role == "leader"),
+    }
+    .map(|m| m.name.clone())
+    .ok_or_else(|| anyhow::anyhow!("the cluster has no Postgres primary"))?;
+    let b: BaseBackup = session
+        .call_node(Some(&primary), Method::POST, "/v1/backups", None)
+        .await?;
+    println!(
+        "{primary}: base backup {} ({})",
+        b.name,
+        b.compressed_size.map_or("-".into(), mib)
+    );
+    Ok(())
+}
+
+fn mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
 }
 
 #[cfg(test)]

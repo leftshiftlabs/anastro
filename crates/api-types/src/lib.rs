@@ -268,3 +268,40 @@ pub struct ConfigApplied {
     /// What the node did, in order.
     pub actions: Vec<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct BackupStatus {
+    pub node: String,
+    /// `backup.enabled` in the node's config.
+    pub enabled: bool,
+    /// `backup.store`.
+    pub store: Option<String>,
+    /// Whether this node runs the Postgres primary, the only one that archives
+    /// and takes base backups.
+    pub primary: bool,
+    /// Oldest first.
+    pub backups: Vec<BaseBackup>,
+    /// This node's WAL archiving, from `pg_stat_archiver`.
+    pub archiver: Option<WalArchiver>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct BaseBackup {
+    pub name: String,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub finished: Option<OffsetDateTime>,
+    /// Bytes stored, after compression and encryption.
+    pub compressed_size: Option<u64>,
+    pub uncompressed_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct WalArchiver {
+    pub last_archived_wal: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_archived_time: Option<OffsetDateTime>,
+    pub failed_count: i64,
+    pub last_failed_wal: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_failed_time: Option<OffsetDateTime>,
+}

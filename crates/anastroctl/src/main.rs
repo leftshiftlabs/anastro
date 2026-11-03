@@ -131,6 +131,23 @@ enum Cmd {
         #[command(subcommand)]
         cmd: PostgresCmd,
     },
+    /// Postgres backups (§7).
+    Backup {
+        #[command(subcommand)]
+        cmd: BackupCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum BackupCmd {
+    /// Base backups in the store, and WAL archiving on the primary.
+    Status {
+        /// Node to ask (default: the first that answers).
+        #[arg(short = 'n', long = "node")]
+        node: Option<String>,
+    },
+    /// Take a base backup now, on the Postgres primary.
+    Now,
 }
 
 #[derive(Subcommand)]
@@ -320,7 +337,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 ExitCode::FAILURE
             })
         }
-        Cmd::Restart { .. } | Cmd::Logs { .. } | Cmd::Postgres { .. } => {
+        Cmd::Restart { .. } | Cmd::Logs { .. } | Cmd::Postgres { .. } | Cmd::Backup { .. } => {
             let session = Session::open(&client_file, cli.context.as_deref()).await?;
             let result = match cli.cmd {
                 Cmd::Restart { service, node } => node::restart(&session, &node, &service).await,
@@ -336,6 +353,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 Cmd::Postgres {
                     cmd: PostgresCmd::Switchover { to, node },
                 } => node::switchover(&session, node.as_deref(), to).await,
+                Cmd::Backup {
+                    cmd: BackupCmd::Status { node },
+                } => node::backup_status(&session, node.as_deref()).await,
+                Cmd::Backup {
+                    cmd: BackupCmd::Now,
+                } => node::backup_now(&session).await,
                 _ => unreachable!(),
             };
             session.close().await;

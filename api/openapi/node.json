@@ -10,6 +10,71 @@
     "version": "0.1.0"
   },
   "paths": {
+    "/v1/backups": {
+      "get": {
+        "tags": [
+          "backups"
+        ],
+        "summary": "Base backups in the store, and this node's WAL archiving.",
+        "operationId": "backup_status",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupStatus"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "WAL-G or Postgres isn't answering",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:viewer"
+        ]
+      },
+      "post": {
+        "tags": [
+          "backups"
+        ],
+        "summary": "Take a base backup now, then drop the ones `backup.policy.retain_full` no\nlonger keeps. Only the Postgres primary can.",
+        "operationId": "backup_now",
+        "responses": {
+          "200": {
+            "description": "The new backup",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BaseBackup"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Backups are off, this node isn't the primary, or a backup is running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:operator"
+        ]
+      }
+    },
     "/v1/config": {
       "get": {
         "tags": [
@@ -479,6 +544,88 @@
           }
         }
       },
+      "BackupStatus": {
+        "type": "object",
+        "required": [
+          "node",
+          "enabled",
+          "primary",
+          "backups"
+        ],
+        "properties": {
+          "archiver": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WalArchiver",
+                "description": "This node's WAL archiving, from `pg_stat_archiver`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "backups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BaseBackup"
+            },
+            "description": "Oldest first."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "`backup.enabled` in the node's config."
+          },
+          "node": {
+            "type": "string"
+          },
+          "primary": {
+            "type": "boolean",
+            "description": "Whether this node runs the Postgres primary, the only one that archives\nand takes base backups."
+          },
+          "store": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`backup.store`."
+          }
+        }
+      },
+      "BaseBackup": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "compressed_size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes stored, after compression and encryption.",
+            "minimum": 0
+          },
+          "finished": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "name": {
+            "type": "string"
+          },
+          "uncompressed_size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "ChangeMode": {
         "type": "string",
         "enum": [
@@ -841,6 +988,44 @@
             "description": "The new leader, once Patroni reports one."
           }
         }
+      },
+      "WalArchiver": {
+        "type": "object",
+        "required": [
+          "failed_count"
+        ],
+        "properties": {
+          "failed_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "last_archived_time": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "last_archived_wal": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_failed_time": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "last_failed_wal": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
       }
     }
   },
@@ -852,6 +1037,10 @@
     {
       "name": "config",
       "description": "The node's signed config (§4.4, §4.5)"
+    },
+    {
+      "name": "backups",
+      "description": "Postgres backups with WAL-G (§7)"
     },
     {
       "name": "postgres",

@@ -17,5 +17,22 @@ in
     name = "ha";
     configDir = ../clusters/ha;
     testScript = builtins.readFile ./ha.py;
+    # S3 for backups (§7), at 192.168.1.4: versitygw over a directory, where
+    # each bucket is a directory and each object a file.
+    extraNodes.s3 =
+      { pkgs, ... }:
+      {
+        networking.firewall.allowedTCPPorts = [ 9000 ];
+        systemd.tmpfiles.rules = [ "d /var/lib/s3/anastro-backups 0755 root root -" ];
+        systemd.services.versitygw = {
+          wantedBy = [ "multi-user.target" ];
+          environment = {
+            ROOT_ACCESS_KEY_ID = "anastro";
+            ROOT_SECRET_ACCESS_KEY = "insecure-backups";
+            VGW_PORT = ":9000";
+          };
+          serviceConfig.ExecStart = "${pkgs.versitygw}/bin/versitygw posix /var/lib/s3";
+        };
+      };
   };
 }

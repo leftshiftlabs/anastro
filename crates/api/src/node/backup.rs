@@ -1,0 +1,529 @@
+//! Postgres backups with WAL-G (§7): continuous WAL archiving and base backups to
+//! the `backup.store`, encrypted client-side.
+//!
+//! Postgres always archives through a wrapper that reads WAL-G's environment
+//! from a file `machined` renders from the node's config, so `backup.*` and
+//! `storage.*` changes take effect without a restart. With backups off, the
+//! wrapper drops WAL instead of letting it pile up.
+
+use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anastro_api_types::{BackupStatus, BaseBackup, Problem, WalArchiver};
+use anastro_config::{Config, Schedule, SecretRef, StoreProvider};
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use serde_json::Value;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use tokio::process::Command;
+use tokio::sync::Mutex;
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+use super::NodeState;
+use super::postgres::{self, Postgres};
+use crate::ApiError;
+
+const TICK: Duration = Duration::from_secs(20);
+
+/// How this node runs WAL-G.
+pub struct Backups {
+    /// Sources `env_file`, then runs `wal-g` with its arguments.
+    pub walg: PathBuf,
+    /// WAL-G's environment, readable by `pg_user`'s group only.
+    pub env_file: PathBuf,
+    /// Secret references resolve to files here: `secret:a/b` is `<dir>/a/b`. A
+    /// stand-in until secretd (§8).
+    pub secrets_dir: PathBuf,
+    /// The OS user Postgres runs as.
+    pub pg_user: String,
+    /// Postgres's Unix socket directory.
+    pub pg_socket: String,
+    pub pgdata: PathBuf,
+    running: Mutex<()>,
+}
+
+impl Backups {
+    pub fn new(
+        walg: PathBuf,
+        env_file: PathBuf,
+        secrets_dir: PathBuf,
+        pg_user: String,
+        pg_socket: String,
+        pgdata: PathBuf,
+    ) -> Self {
+        Self {
+            walg,
+            env_file,
+            secrets_dir,
+            pg_user,
+            pg_socket,
+            pgdata,
+            running: Mutex::new(()),
+        }
+    }
+
+    /// Write WAL-G's environment for `cfg`. Returns whether it changed.
+    pub fn render(&self, cfg: &Config) -> anyhow::Result<bool> {
+        let mut vars = vec![
+            ("PGHOST".to_owned(), self.pg_socket.clone()),
+            ("PGUSER".to_owned(), "postgres".to_owned()),
+        ];
+        if cfg.backup.enabled {
+            vars.extend(env(cfg, &self.secrets_dir)?);
+        } else {
+            vars.push(("ANASTRO_BACKUP".into(), "off".into()));
+        }
+        let text: String = vars
+            .iter()
+            .map(|(k, v)| format!("{k}={}\n", shell_quote(v)))
+            .collect();
+
+        // Postgres owns its data directory: its user and group own everything
+        // WAL-G reads or writes.
+        let owner = std::fs::metadata(&self.pgdata)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", self.pgdata.display()))?;
+        if cfg.backup.enabled
+            && let Some(dir) = local_dir(cfg)
+        {
+            std::fs::create_dir_all(&dir)?;
+            chown(&dir, Some(owner.uid()), Some(owner.gid()))?;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        if std::fs::read_to_string(&self.env_file).ok().as_deref() == Some(text.as_str()) {
+            return Ok(false);
+        }
+        let dir = self.env_file.parent().unwrap_or(Path::new("/"));
+        std::fs::create_dir_all(dir)?;
+        chown(dir, Some(0), Some(owner.gid()))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750))?;
+        let tmp = self.env_file.with_extension("tmp");
+        std::fs::write(&tmp, &text)?;
+        chown(&tmp, Some(0), Some(owner.gid()))?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o640))?;
+        std::fs::rename(&tmp, &self.env_file)?;
+        Ok(true)
+    }
+
+    fn walg(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new("runuser");
+        cmd.args(["-u", &self.pg_user, "--"])
+            .arg(&self.walg)
+            .args(args)
+            .kill_on_drop(true);
+        cmd
+    }
+}
+
+/// WAL-G's settings for the backups store (§7.2, §12.2): objects go under
+/// `<prefix><cluster id>/wal-g/`.
+fn env(cfg: &Config, secrets: &Path) -> anyhow::Result<Vec<(String, String)>> {
+    let name = cfg
+        .backup
+        .store
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("backup.store isn't set"))?;
+    let store = cfg
+        .storage
+        .get(name)
+        .ok_or_else(|| anyhow::anyhow!("no [storage.{name}]"))?;
+    let id = &cfg.cluster.id;
+    let mut vars: Vec<(String, String)> = Vec::new();
+    let mut set = |k: &str, v: String| vars.push((k.to_owned(), v));
+    match store.provider {
+        StoreProvider::Local => set(
+            "WALG_FILE_PREFIX",
+            local_dir(cfg)
+                .expect("local store")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        StoreProvider::R2 | StoreProvider::S3 => {
+            let bucket = store
+                .bucket
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("storage.{name}.bucket isn't set"))?;
+            let prefix = store.prefix.as_deref().unwrap_or("");
+            set(
+                "WALG_S3_PREFIX",
+                format!("s3://{bucket}/{prefix}{id}/wal-g"),
+            );
+            set("AWS_S3_FORCE_PATH_STYLE", "true".into());
+            if store.provider == StoreProvider::R2 {
+                let account = store.account_id.as_deref().unwrap_or_default();
+                set(
+                    "AWS_ENDPOINT",
+                    format!("https://{account}.r2.cloudflarestorage.com"),
+                );
+                set("AWS_REGION", "auto".into());
+            } else {
+                if let Some(endpoint) = &store.endpoint {
+                    set("AWS_ENDPOINT", endpoint.clone());
+                }
+                set(
+                    "AWS_REGION",
+                    store.region.clone().unwrap_or_else(|| "us-east-1".into()),
+                );
+            }
+            for (var, secret) in [
+                ("AWS_ACCESS_KEY_ID", &store.access_key_id),
+                ("AWS_SECRET_ACCESS_KEY", &store.secret_access_key),
+            ] {
+                let secret = secret
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("storage.{name} has no credentials"))?;
+                set(var, read_secret(secrets, secret)?);
+            }
+        }
+    }
+    if let Some(key) = &cfg.backup.policy.encryption_key {
+        set("WALG_LIBSODIUM_KEY", read_secret(secrets, key)?);
+        set("WALG_LIBSODIUM_KEY_TRANSFORM", "hex".into());
+    }
+    Ok(vars)
+}
+
+fn local_dir(cfg: &Config) -> Option<PathBuf> {
+    let store = cfg.storage.get(cfg.backup.store.as_deref()?)?;
+    let path = store
+        .path
+        .as_deref()
+        .filter(|_| store.provider == StoreProvider::Local)?;
+    Some(PathBuf::from(path).join(&cfg.cluster.id).join("wal-g"))
+}
+
+fn read_secret(dir: &Path, secret: &SecretRef) -> anyhow::Result<String> {
+    let path = dir.join(secret.path());
+    std::fs::read_to_string(&path)
+        .map(|s| s.trim_end().to_owned())
+        .map_err(|e| anyhow::anyhow!("{secret}: {}: {e}", path.display()))
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+pub fn router() -> OpenApiRouter<NodeState> {
+    OpenApiRouter::new().routes(routes!(backup_status, backup_now))
+}
+
+/// Base backups in the store, and this node's WAL archiving.
+#[utoipa::path(
+    get,
+    path = "/v1/backups",
+    tag = "backups",
+    operation_id = "backup_status",
+    extensions(("x-roles" = json!(["cluster:viewer"]))),
+    responses(
+        (status = 200, body = BackupStatus),
+        (status = 503, description = "WAL-G or Postgres isn't answering", body = Problem),
+    )
+)]
+async fn backup_status(State(state): State<NodeState>) -> Result<Json<BackupStatus>, ApiError> {
+    let b = backups(&state)?;
+    let cfg = state.config.config().ok_or_else(super::config::no_config)?;
+    let backups = if cfg.backup.enabled {
+        list(b).await?
+    } else {
+        Vec::new()
+    };
+    Ok(Json(BackupStatus {
+        node: state.node.clone(),
+        enabled: cfg.backup.enabled,
+        store: cfg.backup.store.clone(),
+        primary: is_primary(&state.postgres).await?,
+        backups,
+        archiver: archiver(b).await.ok(),
+    }))
+}
+
+/// Take a base backup now, then drop the ones `backup.policy.retain_full` no
+/// longer keeps. Only the Postgres primary can.
+#[utoipa::path(
+    post,
+    path = "/v1/backups",
+    tag = "backups",
+    operation_id = "backup_now",
+    extensions(("x-roles" = json!(["cluster:operator"]))),
+    responses(
+        (status = 200, description = "The new backup", body = BaseBackup),
+        (status = 409, description = "Backups are off, this node isn't the primary, or a backup is running", body = Problem),
+    )
+)]
+async fn backup_now(State(state): State<NodeState>) -> Result<Json<BaseBackup>, ApiError> {
+    Ok(Json(base_backup(&state).await?))
+}
+
+async fn base_backup(state: &NodeState) -> Result<BaseBackup, ApiError> {
+    let b = backups(state)?;
+    let cfg = state.config.config().ok_or_else(super::config::no_config)?;
+    if !cfg.backup.enabled {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "backups are off (backup.enabled)",
+        ));
+    }
+    if !is_primary(&state.postgres).await? {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!("{} isn't the Postgres primary", state.node),
+        ));
+    }
+    let _running = b
+        .running
+        .try_lock()
+        .map_err(|_| ApiError::new(StatusCode::CONFLICT, "a base backup is already running"))?;
+    b.render(&cfg).map_err(internal)?;
+    tracing::info!("base backup");
+    output(&mut b.walg(&["backup-push", &b.pgdata.to_string_lossy()])).await?;
+    let keep = cfg.backup.policy.retain_full.max(1).to_string();
+    output(&mut b.walg(&["delete", "retain", "FULL", &keep, "--confirm"])).await?;
+    list(b)
+        .await?
+        .pop()
+        .ok_or_else(|| internal("WAL-G lists no backups after taking one"))
+}
+
+/// Keep WAL-G's environment current, and take base backups on the primary on
+/// `backup.policy.base_backup`.
+pub fn spawn_scheduler(state: NodeState) {
+    tokio::spawn(async move {
+        let mut next: Option<(String, OffsetDateTime)> = None;
+        let mut last_error = None;
+        loop {
+            if let (Some(b), Some(cfg)) = (&state.backups, state.config.config()) {
+                match b.render(&cfg) {
+                    Ok(true) => tracing::info!(enabled = cfg.backup.enabled, "WAL-G configured"),
+                    Ok(false) => {}
+                    Err(e) => {
+                        let e = e.to_string();
+                        if last_error.as_ref() != Some(&e) {
+                            tracing::warn!(error = e, "WAL-G not configured");
+                        }
+                        last_error = Some(e);
+                    }
+                }
+                let spec = &cfg.backup.policy.base_backup;
+                match spec.parse::<Schedule>() {
+                    Ok(schedule) if cfg.backup.enabled => {
+                        let now = OffsetDateTime::now_utc();
+                        match &next {
+                            Some((s, at)) if s == spec => {
+                                if now >= *at {
+                                    next = Some((spec.clone(), schedule.next_after(now)));
+                                    scheduled(&state).await;
+                                }
+                            }
+                            _ => next = Some((spec.clone(), schedule.next_after(now))),
+                        }
+                    }
+                    _ => next = None,
+                }
+            }
+            tokio::time::sleep(TICK).await;
+        }
+    });
+}
+
+async fn scheduled(state: &NodeState) {
+    match is_primary(&state.postgres).await {
+        Ok(true) => match base_backup(state).await {
+            Ok(b) => tracing::info!(backup = b.name, "scheduled base backup"),
+            Err(e) => tracing::error!(error = ?e.detail, "scheduled base backup failed"),
+        },
+        Ok(false) => {}
+        Err(e) => tracing::error!(error = ?e.detail, "scheduled base backup: no primary"),
+    }
+}
+
+async fn is_primary(pg: &Postgres) -> Result<bool, ApiError> {
+    let Postgres::Patroni { url, http } = pg else {
+        return Ok(true);
+    };
+    let me: Value = http
+        .get(format!("{url}/patroni"))
+        .send()
+        .await
+        .map_err(postgres::unavailable)?
+        .json()
+        .await
+        .map_err(postgres::unavailable)?;
+    Ok(matches!(me["role"].as_str(), Some("primary" | "master")))
+}
+
+async fn list(b: &Backups) -> Result<Vec<BaseBackup>, ApiError> {
+    let out = output(&mut b.walg(&["backup-list", "--json", "--detail"])).await?;
+    if out.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let list: Vec<Value> =
+        serde_json::from_str(&out).map_err(|e| internal(format!("wal-g backup-list: {e}")))?;
+    let mut backups: Vec<BaseBackup> = list.iter().map(base).collect();
+    backups.sort_by_key(|b| b.finished);
+    Ok(backups)
+}
+
+fn base(v: &Value) -> BaseBackup {
+    BaseBackup {
+        name: v["backup_name"].as_str().unwrap_or_default().to_owned(),
+        finished: v["finish_time"]
+            .as_str()
+            .and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok()),
+        compressed_size: v["compressed_size"].as_u64(),
+        uncompressed_size: v["uncompressed_size"].as_u64(),
+    }
+}
+
+async fn archiver(b: &Backups) -> Result<WalArchiver, ApiError> {
+    let mut cmd = Command::new("runuser");
+    cmd.args(["-u", &b.pg_user, "--", "psql", "-X", "-h", &b.pg_socket])
+        .args(["-U", "postgres", "-d", "postgres", "-tAc"])
+        .arg("select row_to_json(a) from pg_stat_archiver a");
+    let row: Value = serde_json::from_str(output(&mut cmd).await?.trim())
+        .map_err(|e| internal(format!("pg_stat_archiver: {e}")))?;
+    Ok(archived(&row))
+}
+
+fn archived(row: &Value) -> WalArchiver {
+    let text = |k: &str| row[k].as_str().map(str::to_owned);
+    let at = |k: &str| {
+        row[k]
+            .as_str()
+            .and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok())
+    };
+    WalArchiver {
+        last_archived_wal: text("last_archived_wal"),
+        last_archived_time: at("last_archived_time"),
+        failed_count: row["failed_count"].as_i64().unwrap_or_default(),
+        last_failed_wal: text("last_failed_wal"),
+        last_failed_time: at("last_failed_time"),
+    }
+}
+
+async fn output(cmd: &mut Command) -> Result<String, ApiError> {
+    let out = cmd
+        .output()
+        .await
+        .map_err(|e| internal(format!("runuser: {e}")))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let line = err
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("");
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("wal-g: {}", line.trim()),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn backups(state: &NodeState) -> Result<&Backups, ApiError> {
+    state.backups.as_deref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "this node isn't set up for backups (machined has no --walg)",
+        )
+    })
+}
+
+fn internal(e: impl std::fmt::Display) -> ApiError {
+    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn cfg(extra: &str) -> Config {
+        toml::from_str(&format!(
+            "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"a\"]\n{extra}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn walg_env_for_each_provider() {
+        let dir = std::env::temp_dir().join(format!("anastro-secrets-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(dir.join("s3")).unwrap();
+        std::fs::write(dir.join("s3/id"), "AKID\n").unwrap();
+        std::fs::write(dir.join("s3/secret"), "it's secret").unwrap();
+        std::fs::write(dir.join("key"), "00ff").unwrap();
+
+        let s3 = cfg(r#"
+            [storage.backups]
+            provider = "s3"
+            endpoint = "http://10.0.0.9:9000"
+            bucket = "b"
+            prefix = "pg/"
+            access_key_id = "secret:s3/id"
+            secret_access_key = "secret:s3/secret"
+            [backup]
+            enabled = true
+            store = "backups"
+            [backup.policy]
+            base_backup = "daily 03:15"
+            retain_full = 2
+            pitr_window = "7d"
+            encryption_key = "secret:key"
+        "#);
+        let vars: std::collections::BTreeMap<_, _> = env(&s3, &dir).unwrap().into_iter().collect();
+        assert_eq!(vars["WALG_S3_PREFIX"], "s3://b/pg/c_1/wal-g");
+        assert_eq!(vars["AWS_ENDPOINT"], "http://10.0.0.9:9000");
+        assert_eq!(vars["AWS_REGION"], "us-east-1");
+        assert_eq!(vars["AWS_ACCESS_KEY_ID"], "AKID");
+        assert_eq!(vars["AWS_SECRET_ACCESS_KEY"], "it's secret");
+        assert_eq!(vars["WALG_LIBSODIUM_KEY"], "00ff");
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+
+        let local = cfg(r#"
+            [storage.backups]
+            provider = "local"
+            path = "/var/lib/anastro-backups"
+            [backup]
+            enabled = true
+            store = "backups"
+        "#);
+        let vars = env(&local, &dir).unwrap();
+        assert_eq!(
+            vars,
+            [(
+                "WALG_FILE_PREFIX".to_owned(),
+                "/var/lib/anastro-backups/c_1/wal-g".to_owned()
+            )]
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn reads_walg_and_postgres_output() {
+        let b = base(&json!({
+            "backup_name": "base_000000010000000000000004",
+            "finish_time": "2026-11-03T20:42:12.859814Z",
+            "compressed_size": 3_200_000u64,
+            "uncompressed_size": 40_000_000u64,
+        }));
+        assert_eq!(b.name, "base_000000010000000000000004");
+        assert!(b.finished.is_some());
+        let a = archived(&json!({
+            "archived_count": 3,
+            "last_archived_wal": "000000010000000000000004",
+            "last_archived_time": "2026-11-03T20:42:12.859814+00:00",
+            "failed_count": 0,
+            "last_failed_wal": null,
+            "last_failed_time": null,
+        }));
+        assert_eq!(
+            a.last_archived_wal.as_deref(),
+            Some("000000010000000000000004")
+        );
+        assert!(a.last_archived_time.is_some());
+        assert_eq!(a.failed_count, 0);
+    }
+}

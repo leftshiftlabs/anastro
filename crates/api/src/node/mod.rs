@@ -2,6 +2,7 @@
 //! `machined` on each node. Unlike the cluster API it needs neither Postgres nor
 //! `apid`: it's how you look at a node whose cluster services are down.
 
+mod backup;
 mod config;
 mod postgres;
 mod system;
@@ -11,6 +12,7 @@ use std::sync::Arc;
 use utoipa::OpenApi;
 use utoipa_axum::router::OpenApiRouter;
 
+pub use backup::{Backups, spawn_scheduler};
 pub use config::ConfigStore;
 pub use postgres::Postgres;
 
@@ -20,6 +22,7 @@ pub use postgres::Postgres;
     tags(
         (name = "system", description = "Version, health, services and logs"),
         (name = "config", description = "The node's signed config (§4.4, §4.5)"),
+        (name = "backups", description = "Postgres backups with WAL-G (§7)"),
         (name = "postgres", description = "This node's view of the database cluster"),
     ),
     components(schemas(anastro_api_types::Problem))
@@ -35,6 +38,8 @@ pub struct NodeState {
     pub services: Vec<(String, String)>,
     pub postgres: Postgres,
     pub config: Arc<ConfigStore>,
+    /// `None` where WAL-G isn't installed, e.g. in development.
+    pub backups: Option<Arc<Backups>>,
 }
 
 impl NodeState {
@@ -50,5 +55,6 @@ pub fn router() -> OpenApiRouter<NodeState> {
     OpenApiRouter::with_openapi(NodeDoc::openapi())
         .merge(system::router())
         .merge(config::router())
+        .merge(backup::router())
         .merge(postgres::router())
 }

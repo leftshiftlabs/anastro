@@ -2,7 +2,7 @@ import json
 import shlex
 
 nodes = {"cp1": cp1, "cp2": cp2, "cp3": cp3}
-dsn = "postgres://anastro@192.168.1.1,192.168.1.2,192.168.1.3/anastro?target_session_attrs=read-write"
+dsn = "postgres://anastro@192.168.1.1,192.168.1.2,192.168.1.3/anastro?target_session_attrs=read-write&connect_timeout=5"
 
 
 def healthy(m):
@@ -125,6 +125,34 @@ def show_max_connections(m, ip):
     return m.succeed(
         f"PGPASSWORD=$(cat /run/anastro-secrets/pg-anastro) psql 'postgres://anastro@{ip}/anastro' -tAc 'show max_connections'"
     ).strip()
+
+
+BACKUPS = """
+[storage.backups]
+provider          = "s3"
+endpoint          = "http://192.168.1.4:9000"
+bucket            = "anastro-backups"
+prefix            = "pg/"
+access_key_id     = "secret:storage/backups/access_key_id"
+secret_access_key = "secret:storage/backups/secret_access_key"
+
+[backup]
+enabled = true
+store   = "backups"
+
+[backup.policy]
+base_backup    = "daily 03:15"
+retain_full    = 2
+pitr_window    = "7d"
+encryption_key = "secret:backup/encryption_key"
+"""
+
+
+def base_backups(m, node=None):
+    target = f" -n {node}" if node else ""
+    out = m.succeed(anastroctl("operator", "both", f"backup status{target}"))
+    print(out)
+    return [line.split()[0] for line in out.splitlines() if line.startswith("base_")]
 
 
 start_all()
@@ -251,6 +279,34 @@ with subtest("config: a signed restart-mode change rolls through every node, lea
     assert "refused: can't change on a running cluster: cluster.id" in out, out
     assert show_max_connections(cp1, "192.168.1.1") == "250"
 
+with subtest("backups: a live config change turns them on; WAL and base backups reach S3, encrypted"):
+    s3.wait_for_open_port(9000)
+    out = cp1.fail(anastroctl("operator", "both", "backup now") + " 2>&1")
+    assert "backups are off" in out, out
+    cp1.succeed("rm -rf /root/repo && cp -rL /etc/anastro /root/repo && chmod -R u+w /root/repo")
+    cp1.succeed("sed -i 's/^max_connections = 200/max_connections = 250/' /root/repo/anastro.toml")
+    cp1.succeed("sed -i '/^\\[backup\\]/,/^$/d' /root/repo/anastro.toml")
+    cp1.succeed(f"printf %s {shlex.quote(BACKUPS)} >> /root/repo/anastro.toml")
+    out = cp1.succeed(anastroctl("operator", "both", "-C /root/repo apply"))
+    print(out)
+    assert out.count("WAL-G: backups on, to store backups") == 3, out
+    out = cp1.succeed(anastroctl("operator", "both", "backup now"))
+    primary = leader(cp1)
+    assert out.startswith(f"{primary}: base backup base_"), out
+    assert len(base_backups(cp1, "cp2")) == 1
+    write(cp1)
+    segment = nodes[primary].succeed(
+        "runuser -u patroni -- psql -h /run/patroni -U postgres -tAc 'select pg_walfile_name(pg_switch_wal())'"
+    ).strip()
+    root = "/var/lib/s3/anastro-backups/pg/c_local_ha/wal-g"
+    s3.wait_until_succeeds(f"ls {root}/wal_005/ | grep -q {segment}", timeout=60)
+    status = cp1.succeed(anastroctl("operator", "both", f"backup status -n {primary}"))
+    assert f"WAL archive on {primary}: last 0000" in status, status
+    s3.succeed(f"ls {root}/basebackups_005/ | grep -q base_")
+    # Client-side encryption: the store never sees a plain lz4 frame.
+    heads = s3.succeed(f"for f in {root}/wal_005/*; do head -c 4 $f | od -An -tx1; done")
+    assert heads.strip() and "04 22 4d 18" not in heads, heads
+
 with subtest("primary crash: Patroni fails over, apid follows the new primary"):
     old = leader(cp1)
     survivors = [m for n, m in nodes.items() if n != old]
@@ -267,3 +323,10 @@ with subtest("old primary rejoins as a replica"):
     healthy(nodes[old])
     # Disks survive the crash, so cp1 still has the operator's client files.
     cp1.wait_until_succeeds(ctl("operator", "both"), timeout=60)
+    # The new primary takes base backups; retain_full = 2 keeps the newest two.
+    first = base_backups(cp1)[0]
+    for _ in range(2):
+        out = cp1.succeed(anastroctl("operator", "both", "backup now"))
+        assert out.startswith(f"{leader(cp1)}: base backup"), out
+    kept = base_backups(cp1)
+    assert len(kept) == 2 and first not in kept, kept

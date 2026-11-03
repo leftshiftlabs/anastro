@@ -141,6 +141,34 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
         }
     }
 
+    let schedules = [
+        (
+            "backup.policy.base_backup",
+            Some(&cfg.backup.policy.base_backup),
+        ),
+        (
+            "backup.verify.schedule",
+            cfg.backup.verify.schedule.as_ref(),
+        ),
+        ("filesystem.gc.schedule", Some(&cfg.filesystem.gc.schedule)),
+    ];
+    for (path, schedule) in schedules {
+        if let Some(Err(e)) = schedule.map(|s| s.parse::<crate::Schedule>()) {
+            err(path, e);
+        }
+    }
+
+    if let Some(store) = cfg.backup.store.as_deref().and_then(|n| cfg.storage.get(n))
+        && cfg.backup.enabled
+        && store.provider != StoreProvider::Local
+        && (store.access_key_id.is_none() || store.secret_access_key.is_none())
+    {
+        err(
+            "backup.store",
+            "the backups store needs access_key_id and secret_access_key".into(),
+        );
+    }
+
     if cfg.cloudflare.enabled && cfg.cloudflare.tunnel_token.is_none() {
         err(
             "cloudflare.tunnel_token",

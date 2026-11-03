@@ -60,6 +60,7 @@ async fn callers_are_identified_from_the_snapshot() {
             postgres: Postgres::Single {
                 unit: "postgresql.service".into(),
             },
+            backups: None,
             config: Arc::new(
                 ConfigStore::open(std::env::temp_dir().join("anastro-none.json"), None).unwrap(),
             ),

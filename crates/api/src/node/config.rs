@@ -82,6 +82,11 @@ impl ConfigStore {
     fn current(&self) -> Option<Active> {
         self.active.lock().expect("config lock").clone()
     }
+
+    /// The config the node runs.
+    pub fn config(&self) -> Option<Config> {
+        self.current().map(|a| a.config)
+    }
 }
 
 pub fn router() -> OpenApiRouter<NodeState> {
@@ -305,8 +310,26 @@ async fn take_effect(
     new: &Config,
 ) -> Result<Vec<String>, ApiError> {
     let mut actions = Vec::new();
+    let backups = |p: &str| {
+        (p.starts_with("backup.") && !p.starts_with("backup.verify.")) || p.starts_with("storage.")
+    };
+    if changes.iter().any(|c| backups(&c.path))
+        && let Some(b) = &state.backups
+    {
+        b.render(new).map_err(|e| {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("WAL-G: {e:#}"))
+        })?;
+        actions.push(match &new.backup.store {
+            Some(store) if new.backup.enabled => format!(
+                "WAL-G: backups on, to store {store}, base backups {} UTC",
+                new.backup.policy.base_backup
+            ),
+            _ => "WAL-G: backups off".into(),
+        });
+    }
     for c in changes {
         match c.path.as_str() {
+            p if backups(p) && state.backups.is_some() => {}
             "cluster.operator_keys" => actions.push(
                 "operator keys: the next config must be signed by one of the new ones".into(),
             ),
@@ -517,7 +540,7 @@ fn change(c: &Change) -> ConfigChange {
     }
 }
 
-fn no_config() -> ApiError {
+pub(super) fn no_config() -> ApiError {
     ApiError::new(
         StatusCode::NOT_FOUND,
         "this node has no config: it was started without one",

@@ -69,7 +69,7 @@ enabled = true
 store   = "backups"
 
 [backup.policy]
-base_backup    = "daily 03:15"   # systemd calendar syntax also accepted
+base_backup    = "daily 03:15"   # UTC; or "weekly sun 03:15"
 retain_full    = 7               # number of base backups kept
 pitr_window    = "7d"            # WAL retained for point-in-time restore; must be ≤ filesystem.gc.delete_after
 encryption_key = "secret:backup/encryption_key"   # client-side, R2 never sees plaintext

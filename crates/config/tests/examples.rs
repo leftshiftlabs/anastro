@@ -67,7 +67,9 @@ fn cross_field_rules() {
         [
             "cluster.control_plane",
             "filesystem.store",
-            "backup.policy.pitr_window"
+            "backup.policy.pitr_window",
+            "backup.policy.base_backup",
+            "backup.store"
         ]
     );
 }

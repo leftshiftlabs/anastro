@@ -1,6 +1,7 @@
 //! `anastro.toml` / `nodes/<name>.toml` types, merging and validation (§4).
 
 pub mod apply;
+mod schedule;
 mod types;
 mod validate;
 
@@ -8,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+pub use schedule::Schedule;
 pub use types::*;
 pub use validate::{Issue, validate, validate_nodes};
 

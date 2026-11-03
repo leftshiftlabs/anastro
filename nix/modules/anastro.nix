@@ -48,6 +48,13 @@ let
     else
       lib.head (lib.splitString "/" (lib.head addrs));
 
+  # A `local` backups store (§12.1, single node only) is a directory Postgres
+  # archives into; its sandbox needs it to exist and be writable from boot.
+  backupStore = (cluster.storage or { }).${cluster.backup.store or ""} or { };
+  localStores = lib.optional (
+    (backupStore.provider or "") == "local" && backupStore ? path
+  ) backupStore.path;
+
   runRelay = cluster.iroh.run_relay or false;
   homeRelay = node.iroh.relay_url or null;
   relayPort = 3340;
@@ -75,6 +82,31 @@ let
       "postgres:///anastro?host=/run/postgresql&user=anastro";
 
   anastrod = lib.getExe' cfg.package "anastrod";
+
+  # WAL-G with the environment machined renders from the node's config (§7.2).
+  # Postgres archives through it; with backups off, WAL is dropped rather than
+  # kept until it fills the disk.
+  walgEnv = "/run/anastro-backup/walg.env";
+  walg = pkgs.writeShellScriptBin "anastro-walg" ''
+    if [ ! -r ${walgEnv} ]; then
+      echo "anastro-walg: ${walgEnv} isn't written yet (machined)" >&2
+      exit 1
+    fi
+    set -a
+    . ${walgEnv}
+    set +a
+    if [ "''${ANASTRO_BACKUP:-}" = off ]; then
+      [ "$1" = wal-push ] && exit 0
+      echo "anastro-walg: backups are off (backup.enabled)" >&2
+      exit 1
+    fi
+    exec ${lib.getExe pkgs.wal-g} "$@"
+  '';
+  archive = {
+    archive_mode = "on";
+    archive_timeout = 60;
+    archive_command = "${lib.getExe walg} wal-push %p";
+  };
 in
 {
   options.services.anastro = {
@@ -131,9 +163,11 @@ in
       type = types.str;
       default = "/run/anastro-secrets";
       description = ''
-        Credentials for HA mode, readable by the `patroni` user: database
+        Credentials. In HA mode, readable by the `patroni` user: database
         passwords (`pg-superuser`, `pg-replication`, `pg-rewind`, `pg-anastro`)
-        and the password for Patroni's unsafe REST endpoints (`pg-restapi`). A stand-in
+        and the password for Patroni's unsafe REST endpoints (`pg-restapi`).
+        Secret references in the config resolve to files here, read by
+        machined: `secret:a/b` is `a/b`. A stand-in
         until secretd delivers them as systemd credentials (§8.6).
       '';
     };
@@ -178,7 +212,10 @@ in
         ''
       );
 
-      environment.systemPackages = [ cfg.package ];
+      environment.systemPackages = [
+        cfg.package
+        walg
+      ];
       environment.etc."anastro".source = cfg.configDir;
       environment.variables.ANASTRO_CONFIG_DIR = "/etc/anastro";
 
@@ -203,11 +240,9 @@ in
         wantedBy = [ "multi-user.target" ];
         wants = [ "network-online.target" ];
         after = [ "network-online.target" ];
-        # runuser and psql apply Postgres settings in single mode.
+        # runuser and psql: Postgres settings, WAL-G and pg_stat_archiver.
         path = [
           config.systemd.package
-        ]
-        ++ lib.optionals (!ha) [
           pkgs.util-linux
           postgresql
         ];
@@ -215,6 +250,13 @@ in
           ANASTRO_NODE_NAME = cfg.node;
           ANASTRO_CONFIG_SEED = "${cfg.configDir}";
           ANASTRO_CONFIG_STATE = "${nodeStateDir}/config.json";
+          ANASTRO_WALG = lib.getExe walg;
+          ANASTRO_WALG_ENV = walgEnv;
+          ANASTRO_SECRETS_DIR = cfg.secretsDir;
+          ANASTRO_PG_USER = if ha then "patroni" else "postgres";
+          ANASTRO_PG_SOCKET = if ha then "/run/patroni" else "/run/postgresql";
+          ANASTRO_PGDATA =
+            if ha then config.services.patroni.postgresqlDataDir else config.services.postgresql.dataDir;
           ANASTRO_IROH_LISTEN = cfg.irohListen;
           # TODO: the node key belongs on STATE, sealed by the TPM (§3.2, §5.1).
           ANASTRO_IROH_KEY = "${nodeStateDir}/iroh.key";
@@ -366,6 +408,8 @@ in
     })
 
     (mkIf (!ha) {
+      systemd.tmpfiles.rules = map (p: "d ${p} 0700 postgres postgres -") localStores;
+      systemd.services.postgresql.serviceConfig.ReadWritePaths = localStores;
       services.postgresql = {
         enable = true;
         package = postgresql;
@@ -376,7 +420,10 @@ in
             ensureDBOwnership = true;
           }
         ];
-        settings.max_connections = maxConnections;
+        settings = {
+          max_connections = maxConnections;
+        }
+        // archive;
       };
     })
 
@@ -468,6 +515,7 @@ in
               };
               parameters = {
                 listen_addresses = "${ip},127.0.0.1";
+                inherit (archive) archive_mode archive_timeout archive_command;
                 unix_socket_directories = "/run/patroni";
                 password_encryption = "scram-sha-256";
               };

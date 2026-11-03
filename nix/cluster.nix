@@ -8,6 +8,8 @@
   configDir,
   testScript ? "",
   dev ? false,
+  # Machines besides the cluster's nodes, numbered after them.
+  extraNodes ? { },
 }:
 
 let
@@ -39,7 +41,9 @@ pkgs.testers.runNixOSTest {
 
       assertions = [
         {
-          assertion = nodeAddr config.services.anastro.node == config.networking.primaryIPAddress;
+          assertion =
+            !config.services.anastro.enable
+            || nodeAddr config.services.anastro.node == config.networking.primaryIPAddress;
           message = "nodes/${config.services.anastro.node}.toml: address must be ${config.networking.primaryIPAddress} (192.168.1.<n>, nodes numbered in name order)";
         }
       ];
@@ -54,18 +58,20 @@ pkgs.testers.runNixOSTest {
         pkgs.jq
       ];
 
-      # Fixed, publicly known database passwords: VMs only. secretd replaces this (§8).
-      systemd.services.anastro-insecure-secrets = lib.mkIf config.services.patroni.enable {
-        description = "Development database passwords";
+      # Fixed, publicly known secrets: VMs only. secretd replaces this (§8).
+      systemd.services.anastro-insecure-secrets = lib.mkIf config.services.anastro.enable {
+        description = "Development secrets";
         wantedBy = [ "multi-user.target" ];
         before = [
-          "patroni.service"
           "anastro-apid.service"
-        ];
+          "anastro-machined.service"
+        ]
+        ++ lib.optional config.services.patroni.enable "patroni.service";
         requiredBy = [
-          "patroni.service"
           "anastro-apid.service"
-        ];
+          "anastro-machined.service"
+        ]
+        ++ lib.optional config.services.patroni.enable "patroni.service";
         serviceConfig = {
           Type = "oneshot";
           RemainAfterExit = true;
@@ -73,21 +79,31 @@ pkgs.testers.runNixOSTest {
         script = ''
           dir=${config.services.anastro.secretsDir}
           install -d -m 0711 "$dir"
-          for s in pg-superuser pg-replication pg-rewind pg-anastro pg-restapi; do
-            printf 'insecure-%s' "$s" > "$dir/$s"
-            chown patroni:patroni "$dir/$s"
-            chmod 0400 "$dir/$s"
-          done
+          ${lib.optionalString config.services.patroni.enable ''
+            for s in pg-superuser pg-replication pg-rewind pg-anastro pg-restapi; do
+              printf 'insecure-%s' "$s" > "$dir/$s"
+              chown patroni:patroni "$dir/$s"
+              chmod 0400 "$dir/$s"
+            done
+          ''}
+          # Backups (§7): the test S3 server's credentials, and the WAL-G key.
+          install -d -m 0700 "$dir/storage/backups" "$dir/backup"
+          printf anastro > "$dir/storage/backups/access_key_id"
+          printf insecure-backups > "$dir/storage/backups/secret_access_key"
+          printf '%064d' 7 > "$dir/backup/encryption_key"
+          chmod 0400 "$dir/storage/backups/"* "$dir/backup/"*
         '';
       };
     };
 
-  nodes = lib.genAttrs nodeNames (node: {
-    services.anastro = {
-      enable = true;
-      inherit configDir node;
-    };
-  });
+  nodes =
+    lib.genAttrs nodeNames (node: {
+      services.anastro = {
+        enable = true;
+        inherit configDir node;
+      };
+    })
+    // extraNodes;
 
   inherit testScript;
 }

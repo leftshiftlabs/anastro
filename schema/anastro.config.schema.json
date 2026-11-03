@@ -494,6 +494,14 @@
           ]
         },
         "endpoint": {
+          "description": "`s3`: the service endpoint, e.g. `https://s3.us-east-1.amazonaws.com`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "region": {
+          "description": "`s3`: the bucket's region (default `us-east-1`).",
           "type": [
             "string",
             "null"

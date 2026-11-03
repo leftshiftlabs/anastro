@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anastro_api::auth::{Identities, Snapshot, parse_snapshot};
-use anastro_api::node::{ConfigStore, NodeState, Postgres};
+use anastro_api::node::{Backups, ConfigStore, NodeState, Postgres, spawn_scheduler};
 use anastro_iroh_transport::{self as iroh, EndpointSet, Enrolled, Handler};
 use anyhow::Context;
 use tokio::sync::watch;
@@ -80,6 +80,35 @@ pub struct Args {
     /// Where the last applied config is kept.
     #[arg(long, env = "ANASTRO_CONFIG_STATE")]
     config_state: PathBuf,
+
+    /// Runs `wal-g` with the environment in `--walg-env` (§7). Without it the
+    /// node takes no backups.
+    #[arg(long, env = "ANASTRO_WALG", requires_all = ["pgdata", "secrets_dir"])]
+    walg: Option<PathBuf>,
+
+    /// WAL-G's environment, rendered from the config.
+    #[arg(
+        long,
+        env = "ANASTRO_WALG_ENV",
+        default_value = "/run/anastro-backup/walg.env"
+    )]
+    walg_env: PathBuf,
+
+    /// Secret references resolve to files here (`secret:a/b` is `<dir>/a/b`).
+    #[arg(long, env = "ANASTRO_SECRETS_DIR")]
+    secrets_dir: Option<PathBuf>,
+
+    /// The OS user Postgres runs as.
+    #[arg(long, env = "ANASTRO_PG_USER", default_value = "postgres")]
+    pg_user: String,
+
+    /// Postgres's Unix socket directory.
+    #[arg(long, env = "ANASTRO_PG_SOCKET", default_value = "/run/postgresql")]
+    pg_socket: String,
+
+    /// Postgres's data directory.
+    #[arg(long, env = "ANASTRO_PGDATA")]
+    pgdata: Option<PathBuf>,
 
     /// Accept iroh connections from endpoints that aren't enrolled. They are still
     /// anonymous to both APIs. Local development only.
@@ -165,15 +194,27 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         None => None,
     };
     let config = Arc::new(ConfigStore::open(args.config_state, seed)?);
-    let node = anastro_api::node_app(
-        NodeState {
-            node: args.node_name,
-            services: args.services,
-            postgres,
-            config,
-        },
-        Identities::Snapshot(identities),
-    );
+    let backups = args.walg.map(|walg| {
+        Arc::new(Backups::new(
+            walg,
+            args.walg_env,
+            args.secrets_dir.expect("required with --walg"),
+            args.pg_user,
+            args.pg_socket,
+            args.pgdata.expect("required with --walg"),
+        ))
+    });
+    let state = NodeState {
+        node: args.node_name,
+        services: args.services,
+        postgres,
+        config,
+        backups,
+    };
+    if state.backups.is_some() {
+        spawn_scheduler(state.clone());
+    }
+    let node = anastro_api::node_app(state, Identities::Snapshot(identities));
     let mut handlers = vec![(iroh::NODE_ALPN, Handler::Router(node))];
     if let Some(socket) = args.apid_socket {
         handlers.push((iroh::API_ALPN, Handler::Forward(socket)));

@@ -285,7 +285,10 @@ pub struct Store {
     pub account_id: Option<String>,
     pub bucket: Option<String>,
     pub prefix: Option<String>,
+    /// `s3`: the service endpoint, e.g. `https://s3.us-east-1.amazonaws.com`.
     pub endpoint: Option<String>,
+    /// `s3`: the bucket's region (default `us-east-1`).
+    pub region: Option<String>,
     /// Directory for `provider = "local"`.
     pub path: Option<String>,
     pub access_key_id: Option<SecretRef>,

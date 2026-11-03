@@ -23,7 +23,7 @@ enum Role {
     /// Cluster API, dwfs/1, inference gateway and UI.
     Apid(apid::Args),
     /// Node API, config apply, service supervision, upgrades.
-    Machined(machined::Args),
+    Machined(Box<machined::Args>),
     /// Scheduler, reconcilers, DWFS GC and repacking (leader only).
     Schedd,
     /// Holds the cluster KEK; decrypts secrets for local consumers.
@@ -51,7 +51,7 @@ async fn main() -> anyhow::Result<()> {
     match cli.role {
         Role::Apid(args) => apid::run(args).await,
         Role::Relay(args) => relay::run(args).await,
-        Role::Machined(args) => machined::run(args).await,
+        Role::Machined(args) => machined::run(*args).await,
         other => {
             let name = match other {
                 Role::Schedd => "schedd",

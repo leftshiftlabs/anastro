@@ -3,6 +3,12 @@
 @id("apply_config:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"apply_config", resource);
 
+@id("backup_now:cluster:operator")
+permit (principal in Role::"cluster:operator", action == Action::"backup_now", resource);
+
+@id("backup_status:cluster:viewer")
+permit (principal in Role::"cluster:viewer", action == Action::"backup_status", resource);
+
 @id("config_diff:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"config_diff", resource);
 

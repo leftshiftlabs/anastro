@@ -70,6 +70,7 @@ fn node_at(path: PathBuf, seed: String) -> Node {
             postgres: Postgres::Single {
                 unit: "postgresql.service".into(),
             },
+            backups: None,
             config: Arc::new(ConfigStore::open(path.clone(), Some(seed)).unwrap()),
         },
         Identities::Snapshot(watch::channel(Arc::new(snapshot)).1),

@@ -276,7 +276,7 @@ enabled = true
 store   = "backups"
 
 [backup.policy]
-base_backup    = "daily 03:15"   # systemd calendar syntax also accepted
+base_backup    = "daily 03:15"   # UTC; or "weekly sun 03:15"
 retain_full    = 7               # number of base backups kept
 pitr_window    = "7d"            # WAL retained for point-in-time restore; must be ≤ filesystem.gc.delete_after
 encryption_key = "secret:backup/encryption_key"   # client-side, R2 never sees plaintext
@@ -695,6 +695,8 @@ Restoring Postgres to time *T* restores the DWFS catalog to *T*. The interplay w
 - Retention: keep `retain_full` base backups and all WAL needed for `pitr_window`; WAL-G `delete retain` runs after each base backup.
 - The backups store's credentials should be a bucket-scoped token (object read/write on the backups bucket only). They are never given to runners.
 - Backups are optional, including on single-node clusters, but a cluster without them shows a persistent `BackupsDisabled` warning in `anastroctl health` and the UI: with one node, a lost disk loses all cluster state.
+- **How it's wired.** Postgres always archives through `anastro-walg`, which runs WAL-G with an environment file that `machined` renders from the node's config and secrets. That makes `backup.*` and `storage.*` changes live (§4.5). With backups off, it drops WAL rather than letting it fill the disk, so turning backups on needs a fresh base backup before point-in-time restore covers anything. `machined` on the primary takes base backups on `base_backup` (`daily HH:MM` or `weekly <day> HH:MM`, UTC); `BackupNow` takes one immediately. Both run `delete retain FULL <retain_full>` afterwards.
+- `backup.encryption_key` holds 32 bytes, hex.
 
 ### 7.3 Verification
 

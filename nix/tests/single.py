@@ -5,6 +5,29 @@ OPERATOR_KEY = "12120cf9a51739ba3610e8db086f453293ea695bcf8a4c50119d6e7a4ac1e8a6
 ctl = "anastroctl --anastroconfig /root/client.toml"
 
 
+BACKUPS = """
+[backup]
+enabled = true
+store   = "backups"
+
+[backup.policy]
+base_backup    = "daily 03:15"
+retain_full    = 2
+pitr_window    = "7d"
+encryption_key = "secret:backup/encryption_key"
+"""
+
+
+def psql(sql, db="postgres"):
+    return node1.succeed(f"runuser -u postgres -- psql -d {db} -tAc {shlex.quote(sql)}").strip()
+
+
+def base_backups():
+    out = node1.succeed(f"{ctl} backup status")
+    print(out)
+    return [line.split()[0] for line in out.splitlines() if line.startswith("base_")]
+
+
 def max_connections():
     return node1.succeed("runuser -u anastro -- psql -d anastro -tAc 'show max_connections'").strip()
 
@@ -47,6 +70,56 @@ with subtest("config: a signed change restarts Postgres with it"):
     assert "restarted postgresql.service" in out, out
     assert max_connections() == "250"
 
+with subtest("backups: on by config; a base backup plus archived WAL restore to a new instance"):
+    node1.succeed("sed -i '/^\\[backup\\]/,/^$/d' /root/repo/anastro.toml")
+    node1.succeed(f"printf %s {shlex.quote(BACKUPS)} >> /root/repo/anastro.toml")
+    out = node1.succeed(f"{ctl} -C /root/repo apply")
+    assert "WAL-G: backups on, to store backups, base backups daily 03:15 UTC" in out, out
+    out = node1.succeed(f"{ctl} backup now")
+    assert out.startswith("node1: base backup base_"), out
+    psql("insert into core.events (type, subject, payload) values ('test', 'canary', '{}')", db="anastro")
+    segment = psql("select pg_walfile_name(pg_switch_wal())")
+    node1.wait_until_succeeds(
+        f"[ \"$(runuser -u postgres -- psql -tAc 'select last_archived_wal >= $${segment}$$ from pg_stat_archiver')\" = t ]",
+        timeout=60,
+    )
+    # Restore into a scratch instance and replay the archive up to its end.
+    node1.succeed("runuser -u postgres -- sh -euc 'rm -rf /tmp/restore; anastro-walg backup-fetch /tmp/restore LATEST'")
+    conf = (
+        "port = 5499\nlisten_addresses = ''\nunix_socket_directories = '/tmp'\n"
+        "restore_command = '/run/current-system/sw/bin/anastro-walg wal-fetch %f %p'\n"
+    )
+    node1.succeed(
+        "cd /tmp/restore && rm -f postgresql.conf pg_hba.conf"
+        f" && printf %s {shlex.quote(conf)} > postgresql.conf"
+        " && echo 'local all all trust' > pg_hba.conf && touch recovery.signal"
+        " && chown postgres: postgresql.conf pg_hba.conf recovery.signal"
+    )
+    node1.succeed("runuser -u postgres -- pg_ctl -D /tmp/restore -l /tmp/restore.log -w start")
+    restored = "runuser -u postgres -- psql -h /tmp -p 5499 -tAc"
+    node1.wait_until_succeeds(f"[ \"$({restored} 'select pg_is_in_recovery()')\" = f ]", timeout=60)
+    found = node1.succeed(f"{restored} \"select count(*) from core.events where subject = 'canary'\" anastro").strip()
+    assert found == "1", found
+    node1.succeed("runuser -u postgres -- pg_ctl -D /tmp/restore -w stop")
+    # The store holds ciphertext: no lz4 frame header on any WAL segment.
+    heads = node1.succeed(
+        "for f in /var/lib/anastro-backups/c_local_single/wal-g/wal_005/*; do head -c 4 $f | od -An -tx1; done"
+    )
+    assert heads.strip() and "04 22 4d 18" not in heads, heads
+    # retain_full = 2 keeps the newest two.
+    first = base_backups()[0]
+    for _ in range(2):
+        node1.succeed(f"{ctl} backup now")
+    kept = base_backups()
+    assert len(kept) == 2 and first not in kept, kept
+
+with subtest("backups: a live schedule change takes a base backup on time"):
+    at = node1.succeed("date -u -d '+2 min' +%H:%M").strip()
+    node1.succeed(f"sed -i 's/^base_backup    = .*/base_backup    = \"daily {at}\"/' /root/repo/anastro.toml")
+    out = node1.succeed(f"{ctl} -C /root/repo apply")
+    assert f"base backups daily {at} UTC" in out, out
+    node1.wait_until_succeeds("journalctl -u anastro-machined | grep -q 'scheduled base backup'", timeout=240)
+
 with subtest("survives a restart"):
     node1.shutdown()
     node1.start()
@@ -55,3 +128,4 @@ with subtest("survives a restart"):
     )
     assert max_connections() == "250"
     node1.wait_until_succeeds(f"{ctl} config get -n node1 | grep -qx 'max_connections = 250'", timeout=60)
+    assert len(base_backups()) == 2

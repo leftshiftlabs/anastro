@@ -13,10 +13,15 @@ cidr = "192.168.1.0/24"   # the VM network (nix/cluster.nix)
 mode = "single"
 
 [backup]
-enabled = false
+enabled = false   # `anastroctl apply` turns it on (nix/tests/single.py)
+store   = "backups"
 
 [cloudflare]
 enabled = false
+
+[storage.backups]
+provider = "local"
+path     = "/var/lib/anastro-backups"
 
 [storage.workspaces]
 provider = "local"
