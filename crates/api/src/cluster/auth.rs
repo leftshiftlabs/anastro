@@ -1,0 +1,253 @@
+//! Identity endpoints: who am I, device login and approval (§18.3).
+
+use anastro_api_types::{
+    ApproveDevice, Device, DeviceLogin, DeviceLoginState, DeviceLoginStatus, Problem,
+    StartDeviceLogin, WhoAmI,
+};
+use anastro_db::auth::{self, Approve, LoginStatus, StartLogin};
+use anastro_iroh_transport::EndpointId;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::{Extension, Json};
+use utoipa_axum::{router::OpenApiRouter, routes};
+use uuid::Uuid;
+
+use super::db;
+use crate::auth::Principal;
+use crate::{ApiError, AppState};
+
+pub fn router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(whoami))
+        .routes(routes!(start_device_login))
+        .routes(routes!(device_login_status))
+        .routes(routes!(approve_device_login))
+        .routes(routes!(list_devices))
+        .routes(routes!(revoke_device))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/auth/whoami",
+    tag = "auth",
+    operation_id = "whoami",
+    extensions(("x-roles" = json!(["public"]))),
+    responses((status = 200, body = WhoAmI))
+)]
+async fn whoami(Extension(principal): Extension<Principal>) -> Json<WhoAmI> {
+    Json(match principal {
+        Principal::Anonymous => WhoAmI::Anonymous,
+        Principal::User {
+            id,
+            name,
+            cluster_role,
+            device,
+        } => WhoAmI::User {
+            id,
+            name,
+            cluster_role,
+            device,
+        },
+        Principal::Node { name } => WhoAmI::Node { name },
+    })
+}
+
+/// Ask for a new device key to be approved. Unauthenticated: the request grants
+/// nothing until a signed-in user approves its code.
+#[utoipa::path(
+    post,
+    path = "/v1/auth/device-logins",
+    tag = "auth",
+    operation_id = "start_device_login",
+    extensions(("x-roles" = json!(["public"]))),
+    request_body = StartDeviceLogin,
+    responses(
+        (status = 201, body = DeviceLogin),
+        (status = 400, body = Problem),
+        (status = 409, description = "The key is already enrolled", body = Problem),
+        (status = 429, description = "Too many pending logins", body = Problem),
+    )
+)]
+async fn start_device_login(
+    State(state): State<AppState>,
+    Json(req): Json<StartDeviceLogin>,
+) -> Result<(StatusCode, Json<DeviceLogin>), ApiError> {
+    let endpoint_id: EndpointId = req.endpoint_id.parse().map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "endpoint_id is not an iroh endpoint ID",
+        )
+    })?;
+    let name = device_name(&req.name)?;
+    match auth::start_device_login(db(&state)?, &endpoint_id.to_string(), name).await? {
+        StartLogin::Started {
+            id,
+            code,
+            expires_at,
+        } => Ok((
+            StatusCode::CREATED,
+            Json(DeviceLogin {
+                id,
+                code,
+                expires_at,
+            }),
+        )),
+        StartLogin::AlreadyEnrolled => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "this key is already enrolled; generate a new device key",
+        )),
+        StartLogin::TooMany => Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many pending device logins; try again later",
+        )),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/auth/device-logins/{id}",
+    tag = "auth",
+    operation_id = "device_login_status",
+    extensions(("x-roles" = json!(["public"]))),
+    params(("id" = Uuid, Path)),
+    responses((status = 200, body = DeviceLoginState))
+)]
+async fn device_login_status(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<DeviceLoginState>, ApiError> {
+    let status = match auth::device_login_status(db(&state)?, id).await? {
+        LoginStatus::Pending => DeviceLoginStatus::Pending,
+        LoginStatus::Approved => DeviceLoginStatus::Approved,
+        LoginStatus::Expired => DeviceLoginStatus::Expired,
+    };
+    Ok(Json(DeviceLoginState { status }))
+}
+
+/// Approve a pending device login by its code, as one of your own devices.
+#[utoipa::path(
+    post,
+    path = "/v1/auth/device-logins/approve",
+    tag = "auth",
+    operation_id = "approve_device_login",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    request_body = ApproveDevice,
+    responses(
+        (status = 200, body = Device),
+        (status = 404, description = "No pending login with that code", body = Problem),
+        (status = 409, body = Problem),
+    )
+)]
+async fn approve_device_login(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Json(req): Json<ApproveDevice>,
+) -> Result<Json<Device>, ApiError> {
+    let Principal::User { id: user, .. } = principal else {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "only users approve devices",
+        ));
+    };
+    let expires_at = req
+        .expires_in_days
+        .map(|d| time::OffsetDateTime::now_utc() + time::Duration::days(d.into()));
+    match auth::approve_device_login(db(&state)?, &req.code, user, expires_at).await? {
+        Approve::Approved { endpoint_id, name } => Ok(Json(Device {
+            endpoint_id,
+            name,
+            approved_at: time::OffsetDateTime::now_utc(),
+            expires_at,
+            revoked_at: None,
+            current: false,
+        })),
+        Approve::NotFound => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no pending device login with that code",
+        )),
+        Approve::AlreadyEnrolled => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "that key is already enrolled",
+        )),
+    }
+}
+
+/// Your devices, including revoked and expired ones.
+#[utoipa::path(
+    get,
+    path = "/v1/auth/devices",
+    tag = "auth",
+    operation_id = "list_devices",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    responses((status = 200, body = Vec<Device>))
+)]
+async fn list_devices(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Vec<Device>>, ApiError> {
+    let Principal::User { id, device, .. } = principal else {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "only users have devices",
+        ));
+    };
+    let devices = auth::list_devices(db(&state)?, id).await?;
+    Ok(Json(
+        devices
+            .into_iter()
+            .map(|d| Device {
+                current: d.endpoint_id == device,
+                endpoint_id: d.endpoint_id,
+                name: d.name,
+                approved_at: d.approved_at,
+                expires_at: d.expires_at,
+                revoked_at: d.revoked_at,
+            })
+            .collect(),
+    ))
+}
+
+/// Revoke one of your devices. It is disconnected from every node within seconds.
+#[utoipa::path(
+    delete,
+    path = "/v1/auth/devices/{endpoint_id}",
+    tag = "auth",
+    operation_id = "revoke_device",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    params(("endpoint_id" = String, Path)),
+    responses(
+        (status = 204, description = "Revoked"),
+        (status = 404, description = "Not one of your active devices", body = Problem),
+    )
+)]
+async fn revoke_device(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(endpoint_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let Principal::User { id, .. } = principal else {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "only users have devices",
+        ));
+    };
+    if auth::revoke_device(db(&state)?, id, &endpoint_id).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not one of your active devices",
+        ))
+    }
+}
+
+fn device_name(name: &str) -> Result<&str, ApiError> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "name must be 1-64 printable characters",
+        ));
+    }
+    Ok(name)
+}

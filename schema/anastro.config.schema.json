@@ -1,14 +1,248 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "anastro.toml",
+  "description": "Effective configuration: `anastro.toml` merged with `nodes/<name>.toml`.",
+  "type": "object",
+  "properties": {
+    "cluster": {
+      "$ref": "#/$defs/Cluster"
+    },
+    "api": {
+      "$ref": "#/$defs/Api",
+      "default": {
+        "public_hostname": null,
+        "ui_hostname": null
+      }
+    },
+    "cloudflare": {
+      "$ref": "#/$defs/Cloudflare",
+      "default": {
+        "enabled": false,
+        "tunnel_token": null,
+        "routes": [],
+        "healthz_watchdog": false
+      }
+    },
+    "iroh": {
+      "$ref": "#/$defs/Iroh",
+      "default": {
+        "relays": [],
+        "run_relay": false
+      }
+    },
+    "network": {
+      "$ref": "#/$defs/Network",
+      "default": {
+        "private": null,
+        "wireguard": {
+          "enabled": false
+        }
+      }
+    },
+    "postgres": {
+      "$ref": "#/$defs/Postgres",
+      "default": {
+        "mode": "auto",
+        "synchronous": "quorum",
+        "max_connections": 200,
+        "memory": "auto",
+        "extensions": [],
+        "upgrade": {
+          "max_write_pause": "5s",
+          "rollback_window": "24h",
+          "auto_cutover": false
+        },
+        "settings": {}
+      }
+    },
+    "storage": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/Store"
+      },
+      "default": {}
+    },
+    "backup": {
+      "$ref": "#/$defs/Backup",
+      "default": {
+        "enabled": false,
+        "store": null,
+        "policy": {
+          "base_backup": "daily 03:15",
+          "retain_full": 7,
+          "pitr_window": "7d",
+          "encryption_key": null
+        },
+        "verify": {
+          "enabled": false,
+          "schedule": null
+        }
+      }
+    },
+    "filesystem": {
+      "$ref": "#/$defs/Filesystem",
+      "default": {
+        "enabled": false,
+        "store": null,
+        "pack_size": null,
+        "keys": {
+          "provider": "builtin"
+        },
+        "leases": {
+          "ttl": "60s",
+          "renew_every": "15s",
+          "pause_after": "30s"
+        },
+        "gc": {
+          "schedule": "daily 04:30",
+          "grace": "24h",
+          "delete_after": "7d",
+          "orphan_retention": "30d"
+        },
+        "repack": {
+          "min_live_ratio": 0.5,
+          "small_pack": null
+        },
+        "peers": {
+          "enabled": true,
+          "hedge_after": "50ms"
+        }
+      }
+    },
+    "pidurable": {
+      "$ref": "#/$defs/PiDurable",
+      "default": {
+        "enabled": false,
+        "database": "builtin",
+        "dsn": null,
+        "inline_payload_max": null,
+        "payload_store": null,
+        "compacted_event_retention": null,
+        "rolled_back_retention": null,
+        "steer_grace": null
+      }
+    },
+    "threads": {
+      "$ref": "#/$defs/Threads",
+      "default": {
+        "default_access": "supervised"
+      }
+    },
+    "machines": {
+      "$ref": "#/$defs/Machines",
+      "default": {
+        "idle_spin_down": "15m",
+        "destroy_after_archive": "7d",
+        "history": {
+          "keep_last": 50,
+          "keep_age": "30d"
+        }
+      }
+    },
+    "inference": {
+      "$ref": "#/$defs/Inference",
+      "default": {
+        "enabled": false,
+        "account_kinds": [],
+        "token_ttl": {},
+        "policy": {
+          "on_limit": "pause",
+          "allow_machine_tokens": false,
+          "default_daily_budget": {}
+        }
+      }
+    },
+    "ui": {
+      "$ref": "#/$defs/Ui",
+      "default": {
+        "enabled": true
+      }
+    },
+    "auth": {
+      "$ref": "#/$defs/Auth",
+      "default": {
+        "passkeys": true,
+        "oidc": []
+      }
+    },
+    "integrations": {
+      "$ref": "#/$defs/Integrations",
+      "default": {
+        "github": {
+          "enabled": false,
+          "require_user_access": false
+        },
+        "onepassword": {
+          "enabled": false,
+          "connect_url": ""
+        }
+      }
+    },
+    "secrets": {
+      "$ref": "#/$defs/Secrets",
+      "default": {
+        "unseal": [],
+        "recipients": []
+      }
+    },
+    "observability": {
+      "$ref": "#/$defs/Observability",
+      "default": {
+        "otlp_endpoint": null,
+        "otlp_headers": {}
+      }
+    },
+    "upgrade": {
+      "$ref": "#/$defs/Upgrade",
+      "default": {
+        "image": null,
+        "channel": null,
+        "auto": false,
+        "window": null
+      }
+    },
+    "node": {
+      "description": "Present only in node files / effective node config.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Node"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "cluster"
+  ],
   "$defs": {
-    "AccessMode": {
-      "enum": [
-        "supervised",
-        "full"
-      ],
-      "type": "string"
+    "Cluster": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "control_plane": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "id",
+        "control_plane"
+      ]
     },
     "Api": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
         "public_hostname": {
           "type": [
@@ -23,122 +257,14 @@
           ]
         }
       },
-      "type": "object"
-    },
-    "Auth": {
-      "additionalProperties": false,
-      "properties": {
-        "oidc": {
-          "default": [],
-          "items": {
-            "$ref": "#/$defs/OidcProvider"
-          },
-          "type": "array"
-        },
-        "passkeys": {
-          "default": true,
-          "type": "boolean"
-        }
-      },
-      "type": "object"
-    },
-    "Backup": {
-      "additionalProperties": false,
-      "properties": {
-        "enabled": {
-          "default": false,
-          "type": "boolean"
-        },
-        "policy": {
-          "$ref": "#/$defs/BackupPolicy",
-          "default": {
-            "base_backup": "daily 03:15",
-            "encryption_key": null,
-            "pitr_window": "7d",
-            "retain_full": 7
-          }
-        },
-        "store": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "verify": {
-          "$ref": "#/$defs/BackupVerify",
-          "default": {
-            "enabled": false,
-            "schedule": null
-          }
-        }
-      },
-      "type": "object"
-    },
-    "BackupPolicy": {
-      "additionalProperties": false,
-      "properties": {
-        "base_backup": {
-          "type": "string"
-        },
-        "encryption_key": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/SecretRef"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "pitr_window": {
-          "type": "string"
-        },
-        "retain_full": {
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "base_backup",
-        "retain_full",
-        "pitr_window"
-      ],
-      "type": "object"
-    },
-    "BackupVerify": {
-      "additionalProperties": false,
-      "properties": {
-        "enabled": {
-          "default": false,
-          "type": "boolean"
-        },
-        "schedule": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
+      "additionalProperties": false
     },
     "Cloudflare": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
         "enabled": {
-          "default": false,
-          "type": "boolean"
-        },
-        "healthz_watchdog": {
-          "default": true,
-          "type": "boolean"
-        },
-        "routes": {
-          "default": [],
-          "items": {
-            "$ref": "#/$defs/CloudflareRoute"
-          },
-          "type": "array"
+          "type": "boolean",
+          "default": false
         },
         "tunnel_token": {
           "anyOf": [
@@ -149,12 +275,28 @@
               "type": "null"
             }
           ]
+        },
+        "routes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CloudflareRoute"
+          },
+          "default": []
+        },
+        "healthz_watchdog": {
+          "type": "boolean",
+          "default": true
         }
       },
-      "type": "object"
+      "additionalProperties": false
+    },
+    "SecretRef": {
+      "description": "Reference to a cluster secret, e.g. \"secret:storage/backups/access_key_id\"",
+      "type": "string",
+      "pattern": "^secret:[a-z0-9_-]+(/[a-z0-9_-]+)*$"
     },
     "CloudflareRoute": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
         "hostname": {
           "type": "string"
@@ -163,346 +305,40 @@
           "$ref": "#/$defs/RouteService"
         }
       },
+      "additionalProperties": false,
       "required": [
         "hostname",
         "service"
-      ],
-      "type": "object"
+      ]
     },
-    "Cluster": {
-      "additionalProperties": false,
-      "properties": {
-        "control_plane": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "id": {
-          "type": "string"
-        },
-        "name": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "name",
-        "id",
-        "control_plane"
-      ],
-      "type": "object"
-    },
-    "Filesystem": {
-      "additionalProperties": false,
-      "properties": {
-        "enabled": {
-          "default": false,
-          "type": "boolean"
-        },
-        "gc": {
-          "$ref": "#/$defs/Gc",
-          "default": {
-            "delete_after": "7d",
-            "grace": "24h",
-            "orphan_retention": "30d",
-            "schedule": "daily 04:30"
-          }
-        },
-        "keys": {
-          "$ref": "#/$defs/FilesystemKeys",
-          "default": {
-            "provider": "builtin"
-          }
-        },
-        "leases": {
-          "$ref": "#/$defs/Leases",
-          "default": {
-            "pause_after": "30s",
-            "renew_every": "15s",
-            "ttl": "60s"
-          }
-        },
-        "pack_size": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/PackSize"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "peers": {
-          "$ref": "#/$defs/Peers",
-          "default": {
-            "enabled": true,
-            "hedge_after": "50ms"
-          }
-        },
-        "repack": {
-          "$ref": "#/$defs/Repack",
-          "default": {
-            "min_live_ratio": 0.5,
-            "small_pack": null
-          }
-        },
-        "store": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
-    "FilesystemKeys": {
-      "additionalProperties": false,
-      "properties": {
-        "provider": {
-          "$ref": "#/$defs/KeyProvider",
-          "default": "builtin"
-        }
-      },
-      "type": "object"
-    },
-    "Gc": {
-      "additionalProperties": false,
-      "properties": {
-        "delete_after": {
-          "type": "string"
-        },
-        "grace": {
-          "type": "string"
-        },
-        "orphan_retention": {
-          "type": "string"
-        },
-        "schedule": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "schedule",
-        "grace",
-        "delete_after",
-        "orphan_retention"
-      ],
-      "type": "object"
-    },
-    "GithubIntegration": {
-      "additionalProperties": false,
-      "properties": {
-        "enabled": {
-          "default": false,
-          "type": "boolean"
-        },
-        "require_user_access": {
-          "default": false,
-          "type": "boolean"
-        }
-      },
-      "type": "object"
-    },
-    "Inference": {
-      "additionalProperties": false,
-      "properties": {
-        "account_kinds": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "enabled": {
-          "default": false,
-          "type": "boolean"
-        },
-        "policy": {
-          "$ref": "#/$defs/InferencePolicy",
-          "default": {
-            "allow_machine_tokens": false,
-            "default_daily_budget": {},
-            "on_limit": "pause"
-          }
-        },
-        "token_ttl": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "default": {},
-          "type": "object"
-        }
-      },
-      "type": "object"
-    },
-    "InferencePolicy": {
-      "additionalProperties": false,
-      "properties": {
-        "allow_machine_tokens": {
-          "default": false,
-          "type": "boolean"
-        },
-        "default_daily_budget": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "default": {},
-          "type": "object"
-        },
-        "on_limit": {
-          "$ref": "#/$defs/OnLimit",
-          "default": "pause"
-        }
-      },
-      "type": "object"
-    },
-    "Integrations": {
-      "additionalProperties": false,
-      "properties": {
-        "github": {
-          "$ref": "#/$defs/GithubIntegration",
-          "default": {
-            "enabled": false,
-            "require_user_access": false
-          }
-        },
-        "onepassword": {
-          "$ref": "#/$defs/OnePasswordIntegration",
-          "default": {
-            "connect_url": "",
-            "enabled": false
-          }
-        }
-      },
-      "type": "object"
-    },
-    "Interface": {
-      "additionalProperties": false,
-      "properties": {
-        "addresses": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "dhcp": {
-          "default": true,
-          "type": "boolean"
-        },
-        "dns": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "gateway": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "match": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "type": "object"
-        }
-      },
-      "required": [
-        "match"
-      ],
-      "type": "object"
+    "RouteService": {
+      "type": "string",
+      "enum": [
+        "api",
+        "ui"
+      ]
     },
     "Iroh": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
         "relays": {
-          "default": [],
           "description": "Extra relays not run by control-plane nodes, e.g. fallback hosts with\n`roles = [\"relay\"]` (§11.3).",
+          "type": "array",
           "items": {
             "type": "string"
           },
-          "type": "array"
+          "default": []
         },
         "run_relay": {
-          "default": false,
           "description": "Every control-plane node runs `anastrod relay`, reachable at its\n`node.iroh.relay_url` (§11.3).",
-          "type": "boolean"
+          "type": "boolean",
+          "default": false
         }
       },
-      "type": "object"
-    },
-    "KeyProvider": {
-      "enum": [
-        "builtin"
-      ],
-      "type": "string"
-    },
-    "Leases": {
-      "additionalProperties": false,
-      "properties": {
-        "pause_after": {
-          "type": "string"
-        },
-        "renew_every": {
-          "type": "string"
-        },
-        "ttl": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "ttl",
-        "renew_every",
-        "pause_after"
-      ],
-      "type": "object"
-    },
-    "MachineHistory": {
-      "additionalProperties": false,
-      "properties": {
-        "keep_age": {
-          "type": "string"
-        },
-        "keep_last": {
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "keep_last",
-        "keep_age"
-      ],
-      "type": "object"
-    },
-    "Machines": {
-      "additionalProperties": false,
-      "properties": {
-        "destroy_after_archive": {
-          "type": "string"
-        },
-        "history": {
-          "$ref": "#/$defs/MachineHistory",
-          "default": {
-            "keep_age": "30d",
-            "keep_last": 50
-          }
-        },
-        "idle_spin_down": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "idle_spin_down",
-        "destroy_after_archive"
-      ],
-      "type": "object"
+      "additionalProperties": false
     },
     "Network": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
         "private": {
           "anyOf": [
@@ -521,489 +357,115 @@
           }
         }
       },
-      "type": "object"
-    },
-    "Node": {
-      "additionalProperties": false,
-      "properties": {
-        "boot": {
-          "$ref": "#/$defs/NodeBoot",
-          "default": {
-            "secure_boot": false
-          }
-        },
-        "install_disk": {
-          "type": "string"
-        },
-        "iroh": {
-          "$ref": "#/$defs/NodeIroh",
-          "default": {
-            "relay_url": null
-          }
-        },
-        "name": {
-          "type": "string"
-        },
-        "network": {
-          "$ref": "#/$defs/NodeNetwork",
-          "default": {
-            "interfaces": []
-          }
-        },
-        "roles": {
-          "items": {
-            "$ref": "#/$defs/Role"
-          },
-          "type": "array"
-        },
-        "storage": {
-          "$ref": "#/$defs/NodeStorage",
-          "default": {
-            "postgres_disk": null
-          }
-        },
-        "worker": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/NodeWorker"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "name",
-        "roles",
-        "install_disk"
-      ],
-      "type": "object"
-    },
-    "NodeBoot": {
-      "additionalProperties": false,
-      "properties": {
-        "secure_boot": {
-          "default": false,
-          "type": "boolean"
-        }
-      },
-      "type": "object"
-    },
-    "NodeIroh": {
-      "additionalProperties": false,
-      "properties": {
-        "relay_url": {
-          "description": "This node's home relay: the only relay its endpoint registers with, so its\naddress is static (node ID + this URL) and needs no discovery (§11.3).\nWith `iroh.run_relay` it is this node's own relay; otherwise one of `iroh.relays`.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
-    "NodeNetwork": {
-      "additionalProperties": false,
-      "properties": {
-        "interfaces": {
-          "default": [],
-          "items": {
-            "$ref": "#/$defs/Interface"
-          },
-          "type": "array"
-        }
-      },
-      "type": "object"
-    },
-    "NodeStorage": {
-      "additionalProperties": false,
-      "properties": {
-        "postgres_disk": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
-    "NodeWorker": {
-      "additionalProperties": false,
-      "properties": {
-        "max_cpu": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "max_memory": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "taints": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "vm_disk": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "warm_pools": {
-          "default": [],
-          "items": {
-            "$ref": "#/$defs/WarmPool"
-          },
-          "type": "array"
-        }
-      },
-      "type": "object"
-    },
-    "Observability": {
-      "additionalProperties": false,
-      "properties": {
-        "otlp_endpoint": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "otlp_headers": {
-          "additionalProperties": {
-            "$ref": "#/$defs/SecretRef"
-          },
-          "default": {},
-          "type": "object"
-        }
-      },
-      "type": "object"
-    },
-    "OidcProvider": {
-      "additionalProperties": false,
-      "properties": {
-        "allowed_domains": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "client_id": {
-          "type": "string"
-        },
-        "client_secret": {
-          "$ref": "#/$defs/SecretRef"
-        },
-        "issuer": {
-          "type": "string"
-        },
-        "name": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "name",
-        "issuer",
-        "client_id",
-        "client_secret"
-      ],
-      "type": "object"
-    },
-    "OnLimit": {
-      "enum": [
-        "pause",
-        "fallback"
-      ],
-      "type": "string"
-    },
-    "OnePasswordIntegration": {
-      "additionalProperties": false,
-      "properties": {
-        "connect_url": {
-          "default": "",
-          "type": "string"
-        },
-        "enabled": {
-          "default": false,
-          "type": "boolean"
-        }
-      },
-      "type": "object"
-    },
-    "PackSize": {
-      "additionalProperties": false,
-      "properties": {
-        "max": {
-          "type": "string"
-        },
-        "target": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "target",
-        "max"
-      ],
-      "type": "object"
-    },
-    "Peers": {
-      "additionalProperties": false,
-      "properties": {
-        "enabled": {
-          "type": "boolean"
-        },
-        "hedge_after": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "enabled",
-        "hedge_after"
-      ],
-      "type": "object"
-    },
-    "PiDatabase": {
-      "enum": [
-        "builtin",
-        "external"
-      ],
-      "type": "string"
-    },
-    "PiDurable": {
-      "additionalProperties": false,
-      "properties": {
-        "compacted_event_retention": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "database": {
-          "$ref": "#/$defs/PiDatabase",
-          "default": "builtin"
-        },
-        "dsn": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/SecretRef"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "enabled": {
-          "default": false,
-          "type": "boolean"
-        },
-        "inline_payload_max": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "payload_store": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "rolled_back_retention": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "steer_grace": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
-    "Postgres": {
-      "additionalProperties": false,
-      "properties": {
-        "extensions": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "max_connections": {
-          "default": 200,
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "memory": {
-          "default": "auto",
-          "type": "string"
-        },
-        "mode": {
-          "$ref": "#/$defs/PostgresMode",
-          "default": "auto"
-        },
-        "settings": {
-          "additionalProperties": true,
-          "default": {},
-          "type": "object"
-        },
-        "synchronous": {
-          "$ref": "#/$defs/SyncMode",
-          "default": "quorum"
-        },
-        "upgrade": {
-          "$ref": "#/$defs/PostgresUpgrade",
-          "default": {
-            "auto_cutover": false,
-            "max_write_pause": "5s",
-            "rollback_window": "24h"
-          }
-        }
-      },
-      "type": "object"
-    },
-    "PostgresMode": {
-      "enum": [
-        "single",
-        "ha",
-        "auto"
-      ],
-      "type": "string"
-    },
-    "PostgresUpgrade": {
-      "additionalProperties": false,
-      "properties": {
-        "auto_cutover": {
-          "type": "boolean"
-        },
-        "max_write_pause": {
-          "type": "string"
-        },
-        "rollback_window": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "max_write_pause",
-        "rollback_window",
-        "auto_cutover"
-      ],
-      "type": "object"
+      "additionalProperties": false
     },
     "PrivateNetwork": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
         "cidr": {
           "type": "string"
         }
       },
+      "additionalProperties": false,
       "required": [
         "cidr"
-      ],
-      "type": "object"
+      ]
     },
-    "Repack": {
-      "additionalProperties": false,
+    "Wireguard": {
+      "type": "object",
       "properties": {
-        "min_live_ratio": {
-          "format": "double",
-          "type": "number"
-        },
-        "small_pack": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/SmallPack"
-            },
-            {
-              "type": "null"
-            }
-          ]
+        "enabled": {
+          "type": "boolean",
+          "default": false
         }
       },
-      "required": [
-        "min_live_ratio"
-      ],
-      "type": "object"
+      "additionalProperties": false
     },
-    "Role": {
-      "enum": [
-        "controlplane",
-        "worker"
-      ],
-      "type": "string"
-    },
-    "RouteService": {
-      "enum": [
-        "api",
-        "ui"
-      ],
-      "type": "string"
-    },
-    "SecretRef": {
-      "description": "Reference to a cluster secret, e.g. \"secret:storage/backups/access_key_id\"",
-      "pattern": "^secret:[a-z0-9_-]+(/[a-z0-9_-]+)*$",
-      "type": "string"
-    },
-    "Secrets": {
-      "additionalProperties": false,
+    "Postgres": {
+      "type": "object",
       "properties": {
-        "recipients": {
-          "default": [],
+        "mode": {
+          "$ref": "#/$defs/PostgresMode",
+          "default": "auto"
+        },
+        "synchronous": {
+          "$ref": "#/$defs/SyncMode",
+          "default": "quorum"
+        },
+        "max_connections": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 200
+        },
+        "memory": {
+          "type": "string",
+          "default": "auto"
+        },
+        "extensions": {
+          "type": "array",
           "items": {
             "type": "string"
           },
-          "type": "array"
+          "default": []
         },
-        "unseal": {
-          "default": [],
-          "items": {
-            "$ref": "#/$defs/UnsealMethod"
-          },
-          "type": "array"
+        "upgrade": {
+          "$ref": "#/$defs/PostgresUpgrade",
+          "default": {
+            "max_write_pause": "5s",
+            "rollback_window": "24h",
+            "auto_cutover": false
+          }
+        },
+        "settings": {
+          "type": "object",
+          "additionalProperties": true,
+          "default": {}
         }
       },
-      "type": "object"
+      "additionalProperties": false
     },
-    "SmallPack": {
-      "additionalProperties": false,
+    "PostgresMode": {
+      "type": "string",
+      "enum": [
+        "single",
+        "ha",
+        "auto"
+      ]
+    },
+    "SyncMode": {
+      "type": "string",
+      "enum": [
+        "off",
+        "quorum",
+        "all"
+      ]
+    },
+    "PostgresUpgrade": {
+      "type": "object",
       "properties": {
-        "below": {
+        "max_write_pause": {
           "type": "string"
         },
-        "older_than": {
+        "rollback_window": {
           "type": "string"
+        },
+        "auto_cutover": {
+          "type": "boolean"
         }
       },
+      "additionalProperties": false,
       "required": [
-        "below",
-        "older_than"
-      ],
-      "type": "object"
+        "max_write_pause",
+        "rollback_window",
+        "auto_cutover"
+      ]
     },
     "Store": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
-        "access_key_id": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/SecretRef"
-            },
-            {
-              "type": "null"
-            }
-          ]
+        "provider": {
+          "$ref": "#/$defs/StoreProvider"
         },
         "account_id": {
           "type": [
@@ -1012,6 +474,12 @@
           ]
         },
         "bucket": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prefix": {
           "type": [
             "string",
             "null"
@@ -1030,14 +498,15 @@
             "null"
           ]
         },
-        "prefix": {
-          "type": [
-            "string",
-            "null"
+        "access_key_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretRef"
+            },
+            {
+              "type": "null"
+            }
           ]
-        },
-        "provider": {
-          "$ref": "#/$defs/StoreProvider"
         },
         "secret_access_key": {
           "anyOf": [
@@ -1060,29 +529,21 @@
           ]
         }
       },
+      "additionalProperties": false,
       "required": [
         "provider"
-      ],
-      "type": "object"
+      ]
     },
     "StoreProvider": {
+      "type": "string",
       "enum": [
         "r2",
         "s3",
         "local"
-      ],
-      "type": "string"
-    },
-    "SyncMode": {
-      "enum": [
-        "off",
-        "quorum",
-        "all"
-      ],
-      "type": "string"
+      ]
     },
     "TempCredentials": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
         "api_token": {
           "$ref": "#/$defs/SecretRef"
@@ -1091,48 +552,628 @@
           "type": "string"
         }
       },
+      "additionalProperties": false,
       "required": [
         "api_token",
         "max_ttl"
-      ],
-      "type": "object"
+      ]
+    },
+    "Backup": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "store": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "policy": {
+          "$ref": "#/$defs/BackupPolicy",
+          "default": {
+            "base_backup": "daily 03:15",
+            "retain_full": 7,
+            "pitr_window": "7d",
+            "encryption_key": null
+          }
+        },
+        "verify": {
+          "$ref": "#/$defs/BackupVerify",
+          "default": {
+            "enabled": false,
+            "schedule": null
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "BackupPolicy": {
+      "type": "object",
+      "properties": {
+        "base_backup": {
+          "type": "string"
+        },
+        "retain_full": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "pitr_window": {
+          "type": "string"
+        },
+        "encryption_key": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "base_backup",
+        "retain_full",
+        "pitr_window"
+      ]
+    },
+    "BackupVerify": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "schedule": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Filesystem": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "store": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pack_size": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PackSize"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "keys": {
+          "$ref": "#/$defs/FilesystemKeys",
+          "default": {
+            "provider": "builtin"
+          }
+        },
+        "leases": {
+          "$ref": "#/$defs/Leases",
+          "default": {
+            "ttl": "60s",
+            "renew_every": "15s",
+            "pause_after": "30s"
+          }
+        },
+        "gc": {
+          "$ref": "#/$defs/Gc",
+          "default": {
+            "schedule": "daily 04:30",
+            "grace": "24h",
+            "delete_after": "7d",
+            "orphan_retention": "30d"
+          }
+        },
+        "repack": {
+          "$ref": "#/$defs/Repack",
+          "default": {
+            "min_live_ratio": 0.5,
+            "small_pack": null
+          }
+        },
+        "peers": {
+          "$ref": "#/$defs/Peers",
+          "default": {
+            "enabled": true,
+            "hedge_after": "50ms"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "PackSize": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string"
+        },
+        "max": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "target",
+        "max"
+      ]
+    },
+    "FilesystemKeys": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "$ref": "#/$defs/KeyProvider",
+          "default": "builtin"
+        }
+      },
+      "additionalProperties": false
+    },
+    "KeyProvider": {
+      "type": "string",
+      "enum": [
+        "builtin"
+      ]
+    },
+    "Leases": {
+      "type": "object",
+      "properties": {
+        "ttl": {
+          "type": "string"
+        },
+        "renew_every": {
+          "type": "string"
+        },
+        "pause_after": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ttl",
+        "renew_every",
+        "pause_after"
+      ]
+    },
+    "Gc": {
+      "type": "object",
+      "properties": {
+        "schedule": {
+          "type": "string"
+        },
+        "grace": {
+          "type": "string"
+        },
+        "delete_after": {
+          "type": "string"
+        },
+        "orphan_retention": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "schedule",
+        "grace",
+        "delete_after",
+        "orphan_retention"
+      ]
+    },
+    "Repack": {
+      "type": "object",
+      "properties": {
+        "min_live_ratio": {
+          "type": "number",
+          "format": "double"
+        },
+        "small_pack": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SmallPack"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "min_live_ratio"
+      ]
+    },
+    "SmallPack": {
+      "type": "object",
+      "properties": {
+        "below": {
+          "type": "string"
+        },
+        "older_than": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "below",
+        "older_than"
+      ]
+    },
+    "Peers": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "hedge_after": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "hedge_after"
+      ]
+    },
+    "PiDurable": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "database": {
+          "$ref": "#/$defs/PiDatabase",
+          "default": "builtin"
+        },
+        "dsn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "inline_payload_max": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "payload_store": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "compacted_event_retention": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rolled_back_retention": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "steer_grace": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "PiDatabase": {
+      "type": "string",
+      "enum": [
+        "builtin",
+        "external"
+      ]
     },
     "Threads": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
         "default_access": {
           "$ref": "#/$defs/AccessMode",
           "default": "supervised"
         }
       },
-      "type": "object"
+      "additionalProperties": false
+    },
+    "AccessMode": {
+      "type": "string",
+      "enum": [
+        "supervised",
+        "full"
+      ]
+    },
+    "Machines": {
+      "type": "object",
+      "properties": {
+        "idle_spin_down": {
+          "type": "string"
+        },
+        "destroy_after_archive": {
+          "type": "string"
+        },
+        "history": {
+          "$ref": "#/$defs/MachineHistory",
+          "default": {
+            "keep_last": 50,
+            "keep_age": "30d"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "idle_spin_down",
+        "destroy_after_archive"
+      ]
+    },
+    "MachineHistory": {
+      "type": "object",
+      "properties": {
+        "keep_last": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "keep_age": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "keep_last",
+        "keep_age"
+      ]
+    },
+    "Inference": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "account_kinds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "token_ttl": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "policy": {
+          "$ref": "#/$defs/InferencePolicy",
+          "default": {
+            "on_limit": "pause",
+            "allow_machine_tokens": false,
+            "default_daily_budget": {}
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "InferencePolicy": {
+      "type": "object",
+      "properties": {
+        "on_limit": {
+          "$ref": "#/$defs/OnLimit",
+          "default": "pause"
+        },
+        "allow_machine_tokens": {
+          "type": "boolean",
+          "default": false
+        },
+        "default_daily_budget": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        }
+      },
+      "additionalProperties": false
+    },
+    "OnLimit": {
+      "type": "string",
+      "enum": [
+        "pause",
+        "fallback"
+      ]
     },
     "Ui": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
         "enabled": {
           "type": "boolean"
         }
       },
+      "additionalProperties": false,
       "required": [
         "enabled"
-      ],
-      "type": "object"
+      ]
+    },
+    "Auth": {
+      "type": "object",
+      "properties": {
+        "passkeys": {
+          "type": "boolean",
+          "default": true
+        },
+        "oidc": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OidcProvider"
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false
+    },
+    "OidcProvider": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "issuer": {
+          "type": "string"
+        },
+        "client_id": {
+          "type": "string"
+        },
+        "client_secret": {
+          "$ref": "#/$defs/SecretRef"
+        },
+        "allowed_domains": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "issuer",
+        "client_id",
+        "client_secret"
+      ]
+    },
+    "Integrations": {
+      "type": "object",
+      "properties": {
+        "github": {
+          "$ref": "#/$defs/GithubIntegration",
+          "default": {
+            "enabled": false,
+            "require_user_access": false
+          }
+        },
+        "onepassword": {
+          "$ref": "#/$defs/OnePasswordIntegration",
+          "default": {
+            "enabled": false,
+            "connect_url": ""
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "GithubIntegration": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "require_user_access": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "OnePasswordIntegration": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "connect_url": {
+          "type": "string",
+          "default": ""
+        }
+      },
+      "additionalProperties": false
+    },
+    "Secrets": {
+      "type": "object",
+      "properties": {
+        "unseal": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UnsealMethod"
+          },
+          "default": []
+        },
+        "recipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false
     },
     "UnsealMethod": {
+      "type": "string",
       "enum": [
         "tpm2",
         "quorum",
         "manual"
-      ],
-      "type": "string"
+      ]
+    },
+    "Observability": {
+      "type": "object",
+      "properties": {
+        "otlp_endpoint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "otlp_headers": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/SecretRef"
+          },
+          "default": {}
+        }
+      },
+      "additionalProperties": false
     },
     "Upgrade": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
-        "auto": {
-          "default": false,
-          "type": "boolean"
+        "image": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "channel": {
           "type": [
@@ -1140,11 +1181,9 @@
             "null"
           ]
         },
-        "image": {
-          "type": [
-            "string",
-            "null"
-          ]
+        "auto": {
+          "type": "boolean",
+          "default": false
         },
         "window": {
           "type": [
@@ -1153,253 +1192,214 @@
           ]
         }
       },
-      "type": "object"
+      "additionalProperties": false
     },
-    "WarmPool": {
-      "additionalProperties": false,
+    "Node": {
+      "type": "object",
       "properties": {
-        "count": {
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "env": {
+        "name": {
           "type": "string"
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Role"
+          }
+        },
+        "install_disk": {
+          "type": "string"
+        },
+        "storage": {
+          "$ref": "#/$defs/NodeStorage",
+          "default": {
+            "postgres_disk": null
+          }
+        },
+        "network": {
+          "$ref": "#/$defs/NodeNetwork",
+          "default": {
+            "interfaces": []
+          }
+        },
+        "boot": {
+          "$ref": "#/$defs/NodeBoot",
+          "default": {
+            "secure_boot": false
+          }
+        },
+        "iroh": {
+          "$ref": "#/$defs/NodeIroh",
+          "default": {
+            "relay_url": null
+          }
+        },
+        "worker": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeWorker"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "roles",
+        "install_disk"
+      ]
+    },
+    "Role": {
+      "type": "string",
+      "enum": [
+        "controlplane",
+        "worker"
+      ]
+    },
+    "NodeStorage": {
+      "type": "object",
+      "properties": {
+        "postgres_disk": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "NodeNetwork": {
+      "type": "object",
+      "properties": {
+        "interfaces": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Interface"
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false
+    },
+    "Interface": {
+      "type": "object",
+      "properties": {
+        "match": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "dhcp": {
+          "type": "boolean",
+          "default": true
+        },
+        "addresses": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "gateway": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "match"
+      ]
+    },
+    "NodeBoot": {
+      "type": "object",
+      "properties": {
+        "secure_boot": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "NodeIroh": {
+      "type": "object",
+      "properties": {
+        "relay_url": {
+          "description": "This node's home relay: the only relay its endpoint registers with, so its\naddress is static (node ID + this URL) and needs no discovery (§11.3).\nWith `iroh.run_relay` it is this node's own relay; otherwise one of `iroh.relays`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "NodeWorker": {
+      "type": "object",
+      "properties": {
+        "max_cpu": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_memory": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "vm_disk": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "taints": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "warm_pools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WarmPool"
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false
+    },
+    "WarmPool": {
+      "type": "object",
+      "properties": {
+        "env": {
+          "type": "string"
+        },
+        "count": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
       "required": [
         "env",
         "count"
-      ],
-      "type": "object"
-    },
-    "Wireguard": {
-      "additionalProperties": false,
-      "properties": {
-        "enabled": {
-          "default": false,
-          "type": "boolean"
-        }
-      },
-      "type": "object"
+      ]
     }
-  },
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "additionalProperties": false,
-  "description": "Effective configuration: `anastro.toml` merged with `nodes/<name>.toml`.",
-  "properties": {
-    "api": {
-      "$ref": "#/$defs/Api",
-      "default": {
-        "public_hostname": null,
-        "ui_hostname": null
-      }
-    },
-    "auth": {
-      "$ref": "#/$defs/Auth",
-      "default": {
-        "oidc": [],
-        "passkeys": true
-      }
-    },
-    "backup": {
-      "$ref": "#/$defs/Backup",
-      "default": {
-        "enabled": false,
-        "policy": {
-          "base_backup": "daily 03:15",
-          "encryption_key": null,
-          "pitr_window": "7d",
-          "retain_full": 7
-        },
-        "store": null,
-        "verify": {
-          "enabled": false,
-          "schedule": null
-        }
-      }
-    },
-    "cloudflare": {
-      "$ref": "#/$defs/Cloudflare",
-      "default": {
-        "enabled": false,
-        "healthz_watchdog": false,
-        "routes": [],
-        "tunnel_token": null
-      }
-    },
-    "cluster": {
-      "$ref": "#/$defs/Cluster"
-    },
-    "filesystem": {
-      "$ref": "#/$defs/Filesystem",
-      "default": {
-        "enabled": false,
-        "gc": {
-          "delete_after": "7d",
-          "grace": "24h",
-          "orphan_retention": "30d",
-          "schedule": "daily 04:30"
-        },
-        "keys": {
-          "provider": "builtin"
-        },
-        "leases": {
-          "pause_after": "30s",
-          "renew_every": "15s",
-          "ttl": "60s"
-        },
-        "pack_size": null,
-        "peers": {
-          "enabled": true,
-          "hedge_after": "50ms"
-        },
-        "repack": {
-          "min_live_ratio": 0.5,
-          "small_pack": null
-        },
-        "store": null
-      }
-    },
-    "inference": {
-      "$ref": "#/$defs/Inference",
-      "default": {
-        "account_kinds": [],
-        "enabled": false,
-        "policy": {
-          "allow_machine_tokens": false,
-          "default_daily_budget": {},
-          "on_limit": "pause"
-        },
-        "token_ttl": {}
-      }
-    },
-    "integrations": {
-      "$ref": "#/$defs/Integrations",
-      "default": {
-        "github": {
-          "enabled": false,
-          "require_user_access": false
-        },
-        "onepassword": {
-          "connect_url": "",
-          "enabled": false
-        }
-      }
-    },
-    "iroh": {
-      "$ref": "#/$defs/Iroh",
-      "default": {
-        "relays": [],
-        "run_relay": false
-      }
-    },
-    "machines": {
-      "$ref": "#/$defs/Machines",
-      "default": {
-        "destroy_after_archive": "7d",
-        "history": {
-          "keep_age": "30d",
-          "keep_last": 50
-        },
-        "idle_spin_down": "15m"
-      }
-    },
-    "network": {
-      "$ref": "#/$defs/Network",
-      "default": {
-        "private": null,
-        "wireguard": {
-          "enabled": false
-        }
-      }
-    },
-    "node": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/Node"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "description": "Present only in node files / effective node config."
-    },
-    "observability": {
-      "$ref": "#/$defs/Observability",
-      "default": {
-        "otlp_endpoint": null,
-        "otlp_headers": {}
-      }
-    },
-    "pidurable": {
-      "$ref": "#/$defs/PiDurable",
-      "default": {
-        "compacted_event_retention": null,
-        "database": "builtin",
-        "dsn": null,
-        "enabled": false,
-        "inline_payload_max": null,
-        "payload_store": null,
-        "rolled_back_retention": null,
-        "steer_grace": null
-      }
-    },
-    "postgres": {
-      "$ref": "#/$defs/Postgres",
-      "default": {
-        "extensions": [],
-        "max_connections": 200,
-        "memory": "auto",
-        "mode": "auto",
-        "settings": {},
-        "synchronous": "quorum",
-        "upgrade": {
-          "auto_cutover": false,
-          "max_write_pause": "5s",
-          "rollback_window": "24h"
-        }
-      }
-    },
-    "secrets": {
-      "$ref": "#/$defs/Secrets",
-      "default": {
-        "recipients": [],
-        "unseal": []
-      }
-    },
-    "storage": {
-      "additionalProperties": {
-        "$ref": "#/$defs/Store"
-      },
-      "default": {},
-      "type": "object"
-    },
-    "threads": {
-      "$ref": "#/$defs/Threads",
-      "default": {
-        "default_access": "supervised"
-      }
-    },
-    "ui": {
-      "$ref": "#/$defs/Ui",
-      "default": {
-        "enabled": true
-      }
-    },
-    "upgrade": {
-      "$ref": "#/$defs/Upgrade",
-      "default": {
-        "auto": false,
-        "channel": null,
-        "image": null,
-        "window": null
-      }
-    }
-  },
-  "required": [
-    "cluster"
-  ],
-  "title": "anastro.toml",
-  "type": "object"
+  }
 }

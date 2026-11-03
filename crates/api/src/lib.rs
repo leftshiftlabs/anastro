@@ -1,9 +1,11 @@
 //! axum routers and the OpenAPI documents generated from them (§5.3).
 
+pub mod auth;
 pub mod cluster;
 mod problem;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anastro_db::PgPool;
 use axum::Router;
@@ -26,6 +28,12 @@ pub struct ServeOptions {
 /// The full HTTP app served by `apid`: cluster API, docs, and the UI.
 pub fn app(state: AppState, opts: ServeOptions) -> Router {
     let (router, spec) = cluster::router().split_for_parts();
+    let policies = Arc::new(auth::Policies::from_spec(&spec).expect("x-roles compile to policies"));
+    let gate = auth::Gate {
+        db: state.db.clone(),
+        policies,
+    };
+    let router = router.route_layer(axum::middleware::from_fn_with_state(gate, auth::gate));
     let spec_json = serde_json::to_string_pretty(&spec).expect("spec serializes");
 
     let mut app = router
@@ -56,18 +64,9 @@ pub fn cluster_openapi() -> OpenApi {
     cluster::router().into_openapi()
 }
 
-/// Every operation must declare `x-roles` (§5.3). Returns offending `METHOD path`s.
-pub fn operations_missing_roles(spec: &OpenApi) -> Vec<String> {
-    let value = serde_json::to_value(spec).expect("spec serializes");
-    let mut missing = Vec::new();
-    if let Some(paths) = value["paths"].as_object() {
-        for (path, item) in paths {
-            for (method, op) in item.as_object().into_iter().flatten() {
-                if op.get("x-roles").is_none() {
-                    missing.push(format!("{} {path}", method.to_uppercase()));
-                }
-            }
-        }
-    }
-    missing
+/// Cedar schema and policies generated from the cluster spec's `x-roles`
+/// (`api/policies/cluster.cedarschema`, `api/policies/cluster.cedar`).
+pub fn cluster_policies(spec: &OpenApi) -> anyhow::Result<(String, String)> {
+    let ops = auth::policy::operations(spec)?;
+    Ok((auth::policy::schema(&ops), auth::policy::policies(&ops)))
 }

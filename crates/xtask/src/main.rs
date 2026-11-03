@@ -1,5 +1,5 @@
 //! Repo tasks: `cargo xtask codegen [--check]`.
-//! Regenerates committed artifacts (OpenAPI documents, config JSON Schema); `--check` fails on drift (§5.3).
+//! Regenerates committed artifacts (OpenAPI documents, Cedar policies, config JSON Schema); `--check` fails on drift (§5.3).
 
 use std::path::{Path, PathBuf};
 
@@ -19,23 +19,27 @@ fn root() -> PathBuf {
 
 fn codegen(check: bool) -> anyhow::Result<()> {
     let spec = anastro_api::cluster_openapi();
-    let missing = anastro_api::operations_missing_roles(&spec);
-    if !missing.is_empty() {
-        bail!("operations without x-roles:\n  {}", missing.join("\n  "));
-    }
+    let (cedar_schema, cedar_policies) = anastro_api::cluster_policies(&spec)?;
 
+    let json = |v: serde_json::Value| -> anyhow::Result<String> {
+        Ok(serde_json::to_string_pretty(&v)? + "\n")
+    };
     let outputs = [
-        ("api/openapi/cluster.json", serde_json::to_value(&spec)?),
+        (
+            "api/openapi/cluster.json",
+            json(serde_json::to_value(&spec)?)?,
+        ),
+        ("api/policies/cluster.cedarschema", cedar_schema),
+        ("api/policies/cluster.cedar", cedar_policies),
         (
             "schema/anastro.config.schema.json",
-            anastro_config::json_schema(),
+            json(anastro_config::json_schema())?,
         ),
     ];
 
     let mut drift = Vec::new();
-    for (rel, value) in outputs {
+    for (rel, text) in outputs {
         let path = root().join(rel);
-        let text = serde_json::to_string_pretty(&value)? + "\n";
         let current = std::fs::read_to_string(&path).unwrap_or_default();
         if current == text {
             continue;

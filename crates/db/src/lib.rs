@@ -4,9 +4,9 @@ pub mod auth;
 
 use std::time::Duration;
 
-pub use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions, Connection};
+pub use sqlx::{Error, PgPool};
 
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 

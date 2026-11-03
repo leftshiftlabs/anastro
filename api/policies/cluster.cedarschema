@@ -1,0 +1,20 @@
+// Generated from the x-roles in api/openapi/cluster.json by `cargo xtask codegen`. Do not edit.
+
+entity Role in [Role];
+entity User in [Role];
+entity Node in [Role];
+entity Anonymous;
+entity Cluster;
+
+action "approve_device_login",
+  "device_login_status",
+  "health",
+  "list_devices",
+  "list_nodes",
+  "revoke_device",
+  "start_device_login",
+  "version",
+  "whoami" appliesTo {
+  principal: [User, Node, Anonymous],
+  resource: [Cluster],
+};

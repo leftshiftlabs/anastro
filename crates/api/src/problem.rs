@@ -39,3 +39,10 @@ impl IntoResponse for ApiError {
             .into_response()
     }
 }
+
+impl From<anastro_db::Error> for ApiError {
+    fn from(e: anastro_db::Error) -> Self {
+        tracing::error!(error = %e, "database");
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, "database unavailable")
+    }
+}

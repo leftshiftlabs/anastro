@@ -1,15 +1,447 @@
 {
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Anastro cluster API",
+    "description": "Cluster API served by apid over iroh and HTTPS.",
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    },
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/healthz": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Local health, used by the cloudflared watchdog (§2.1).",
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "description": "Healthy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Degraded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
+    "/v1/auth/device-logins": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Ask for a new device key to be approved. Unauthenticated: the request grants\nnothing until a signed-in user approves its code.",
+        "operationId": "start_device_login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartDeviceLogin"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceLogin"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The key is already enrolled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many pending logins",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
+    "/v1/auth/device-logins/approve": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Approve a pending device login by its code, as one of your own devices.",
+        "operationId": "approve_device_login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApproveDevice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Device"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No pending login with that code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/auth/device-logins/{id}": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "operationId": "device_login_status",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceLoginState"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
+    "/v1/auth/devices": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Your devices, including revoked and expired ones.",
+        "operationId": "list_devices",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Device"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/auth/devices/{endpoint_id}": {
+      "delete": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Revoke one of your devices. It is disconnected from every node within seconds.",
+        "operationId": "revoke_device",
+        "parameters": [
+          {
+            "name": "endpoint_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
+          "404": {
+            "description": "Not one of your active devices",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/auth/whoami": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "operationId": "whoami",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WhoAmI"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
+    "/v1/cluster/nodes": {
+      "get": {
+        "tags": [
+          "cluster"
+        ],
+        "summary": "Registered control-plane nodes and their endpoint IDs.",
+        "operationId": "list_nodes",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/NodeInfo"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:viewer"
+        ]
+      }
+    },
+    "/v1/version": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "version",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VersionInfo"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    }
+  },
   "components": {
     "schemas": {
+      "ApproveDevice": {
+        "type": "object",
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "expires_in_days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The device stops working after this many days. Default: never.",
+            "minimum": 0
+          }
+        }
+      },
       "ComponentStatus": {
+        "type": "string",
         "enum": [
           "ok",
           "down",
           "disabled"
+        ]
+      },
+      "Device": {
+        "type": "object",
+        "required": [
+          "endpoint_id",
+          "name",
+          "approved_at",
+          "current"
         ],
-        "type": "string"
+        "properties": {
+          "approved_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "current": {
+            "type": "boolean",
+            "description": "The device making this request."
+          },
+          "endpoint_id": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "name": {
+            "type": "string"
+          },
+          "revoked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "DeviceLogin": {
+        "type": "object",
+        "required": [
+          "id",
+          "code",
+          "expires_at"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "What the user enters to approve the device, e.g. `KQ7-4MZ`."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Poll `GET /v1/auth/device-logins/{id}` with this."
+          }
+        }
+      },
+      "DeviceLoginState": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/DeviceLoginStatus"
+          }
+        }
+      },
+      "DeviceLoginStatus": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "approved",
+          "expired"
+        ]
       },
       "Health": {
+        "type": "object",
+        "required": [
+          "status",
+          "database"
+        ],
         "properties": {
           "database": {
             "$ref": "#/components/schemas/ComponentStatus"
@@ -17,22 +449,42 @@
           "status": {
             "$ref": "#/components/schemas/HealthStatus"
           }
-        },
-        "required": [
-          "status",
-          "database"
-        ],
-        "type": "object"
+        }
       },
       "HealthStatus": {
+        "type": "string",
         "enum": [
           "ok",
           "degraded"
+        ]
+      },
+      "NodeInfo": {
+        "type": "object",
+        "required": [
+          "name",
+          "endpoint_id",
+          "registered_at"
         ],
-        "type": "string"
+        "properties": {
+          "endpoint_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "registered_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
       },
       "Problem": {
+        "type": "object",
         "description": "RFC 9457 problem details.",
+        "required": [
+          "title",
+          "status"
+        ],
         "properties": {
           "detail": {
             "type": [
@@ -47,9 +499,9 @@
             ]
           },
           "status": {
+            "type": "integer",
             "format": "int32",
-            "minimum": 0,
-            "type": "integer"
+            "minimum": 0
           },
           "title": {
             "type": "string"
@@ -57,14 +509,30 @@
           "type": {
             "type": "string"
           }
-        },
+        }
+      },
+      "StartDeviceLogin": {
+        "type": "object",
         "required": [
-          "title",
-          "status"
+          "endpoint_id",
+          "name"
         ],
-        "type": "object"
+        "properties": {
+          "endpoint_id": {
+            "type": "string",
+            "description": "The new device's iroh endpoint ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "Shown to the approver and in the device list."
+          }
+        }
       },
       "VersionInfo": {
+        "type": "object",
+        "required": [
+          "version"
+        ],
         "properties": {
           "git_sha": {
             "type": [
@@ -75,86 +543,93 @@
           "version": {
             "type": "string"
           }
-        },
-        "required": [
-          "version"
-        ],
-        "type": "object"
-      }
-    }
-  },
-  "info": {
-    "description": "Cluster API served by apid over iroh and HTTPS.",
-    "license": {
-      "identifier": "Apache-2.0",
-      "name": "Apache-2.0"
-    },
-    "title": "Anastro cluster API",
-    "version": "0.1.0"
-  },
-  "openapi": "3.1.0",
-  "paths": {
-    "/healthz": {
-      "get": {
-        "operationId": "health",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Health"
-                }
+        }
+      },
+      "WhoAmI": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "anonymous"
+                ]
               }
-            },
-            "description": "Healthy"
+            }
           },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Health"
-                }
+          {
+            "type": "object",
+            "required": [
+              "id",
+              "name",
+              "device",
+              "kind"
+            ],
+            "properties": {
+              "cluster_role": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "device": {
+                "type": "string",
+                "description": "Endpoint ID of the device key this request came from."
+              },
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "user"
+                ]
+              },
+              "name": {
+                "type": "string"
               }
-            },
-            "description": "Degraded"
-          }
-        },
-        "summary": "Local health, used by the cloudflared watchdog (§2.1).",
-        "tags": [
-          "system"
-        ],
-        "x-roles": [
-          "public"
-        ]
-      }
-    },
-    "/v1/version": {
-      "get": {
-        "operationId": "version",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/VersionInfo"
-                }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "name",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "node"
+                ]
+              },
+              "name": {
+                "type": "string"
               }
             }
           }
-        },
-        "tags": [
-          "system"
         ],
-        "x-roles": [
-          "public"
-        ]
+        "description": "The caller as the API sees it."
       }
     }
   },
   "tags": [
     {
-      "description": "Health and version",
-      "name": "system"
+      "name": "system",
+      "description": "Health and version"
+    },
+    {
+      "name": "auth",
+      "description": "Who you are, and your devices"
+    },
+    {
+      "name": "cluster",
+      "description": "Control-plane nodes"
     }
   ]
 }

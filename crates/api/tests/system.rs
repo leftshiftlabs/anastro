@@ -1,4 +1,4 @@
-use anastro_api::{AppState, ServeOptions, app, cluster_openapi, operations_missing_roles};
+use anastro_api::{AppState, ServeOptions, app, cluster_openapi, cluster_policies};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
@@ -38,9 +38,6 @@ async fn serves_its_own_spec() {
 }
 
 #[test]
-fn every_operation_declares_roles() {
-    assert_eq!(
-        operations_missing_roles(&cluster_openapi()),
-        Vec::<String>::new()
-    );
+fn every_operation_compiles_to_a_policy() {
+    cluster_policies(&cluster_openapi()).unwrap();
 }

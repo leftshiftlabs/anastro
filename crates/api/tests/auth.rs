@@ -1,0 +1,273 @@
+//! The authorization layer end to end, on real Postgres (`just test`).
+//! Requests carry a `Peer` extension the way the iroh transport sets it.
+
+use anastro_api::{AppState, ServeOptions, app};
+use anastro_db::PgPool;
+use anastro_iroh_transport::{EndpointId, Peer, SecretKey};
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+struct Api(Router);
+
+impl Api {
+    fn new(pool: PgPool) -> Self {
+        Self(app(
+            AppState { db: Some(pool) },
+            ServeOptions { ui_dir: None },
+        ))
+    }
+
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        peer: Option<EndpointId>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(path);
+        if body.is_some() {
+            req = req.header("content-type", "application/json");
+        }
+        let mut req = req
+            .body(body.map_or(Body::empty(), |b| Body::from(b.to_string())))
+            .unwrap();
+        if let Some(id) = peer {
+            req.extensions_mut().insert(Peer(id));
+        }
+        let res = self.0.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    async fn get(&self, path: &str, peer: Option<EndpointId>) -> (StatusCode, Value) {
+        self.call(Method::GET, path, peer, None).await
+    }
+}
+
+fn key() -> EndpointId {
+    SecretKey::generate().public()
+}
+
+async fn count_events(pool: &PgPool, type_: &str) -> i64 {
+    let (n,): (i64,) = sqlx::query_as("select count(*) from core.events where type = $1")
+        .bind(type_)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    n
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn callers_get_what_their_roles_allow(pool: PgPool) {
+    let admin = key();
+    let node = key();
+    let stranger = key();
+    anastro_db::auth::bootstrap_admin(&pool, "admin", &admin.to_string())
+        .await
+        .unwrap();
+    anastro_db::auth::register_node(&pool, "cp1", &node.to_string())
+        .await
+        .unwrap();
+    let api = Api::new(pool.clone());
+
+    for peer in [None, Some(stranger)] {
+        let (status, body) = api.get("/v1/auth/whoami", peer).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["kind"], "anonymous");
+        assert_eq!(
+            api.get("/v1/cluster/nodes", peer).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            api.get("/v1/auth/devices", peer).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(api.get("/healthz", peer).await.0, StatusCode::OK);
+    }
+    assert_eq!(
+        count_events(&pool, "audit.request").await,
+        0,
+        "anonymous denials aren't stored"
+    );
+
+    let (_, body) = api.get("/v1/auth/whoami", Some(admin)).await;
+    assert_eq!(body["kind"], "user");
+    assert_eq!(body["cluster_role"], "cluster:admin");
+    let (status, body) = api.get("/v1/cluster/nodes", Some(admin)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body[0]["name"], "cp1");
+
+    let (_, body) = api.get("/v1/auth/whoami", Some(node)).await;
+    assert_eq!(body, json!({ "kind": "node", "name": "cp1" }));
+    assert_eq!(
+        api.get("/v1/cluster/nodes", Some(node)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        api.get("/v1/auth/devices", Some(node)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        count_events(&pool, "audit.request").await,
+        2,
+        "authenticated denials are"
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn new_device_login_approval_and_revocation(pool: PgPool) {
+    let laptop = key();
+    let phone = key();
+    anastro_db::auth::bootstrap_admin(&pool, "admin", &laptop.to_string())
+        .await
+        .unwrap();
+    let api = Api::new(pool.clone());
+
+    let start =
+        |endpoint_id: String, name: &str| json!({ "endpoint_id": endpoint_id, "name": name });
+    let (status, _) = api
+        .call(
+            Method::POST,
+            "/v1/auth/device-logins",
+            None,
+            Some(start("nope".into(), "x")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = api
+        .call(
+            Method::POST,
+            "/v1/auth/device-logins",
+            None,
+            Some(start(phone.to_string(), " ")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = api
+        .call(
+            Method::POST,
+            "/v1/auth/device-logins",
+            None,
+            Some(start(laptop.to_string(), "again")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, login) = api
+        .call(
+            Method::POST,
+            "/v1/auth/device-logins",
+            None,
+            Some(start(phone.to_string(), "phone")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let poll = format!("/v1/auth/device-logins/{}", login["id"].as_str().unwrap());
+    assert_eq!(api.get(&poll, None).await.1["status"], "pending");
+
+    let approve = json!({ "code": login["code"] });
+    let (status, _) = api
+        .call(
+            Method::POST,
+            "/v1/auth/device-logins/approve",
+            None,
+            Some(approve.clone()),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "approving needs a signed-in user"
+    );
+    let (status, device) = api
+        .call(
+            Method::POST,
+            "/v1/auth/device-logins/approve",
+            Some(laptop),
+            Some(approve.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(device["name"], "phone");
+    assert_eq!(api.get(&poll, None).await.1["status"], "approved");
+
+    let (_, me) = api.get("/v1/auth/whoami", Some(phone)).await;
+    assert_eq!(me["kind"], "user");
+    assert_eq!(me["name"], "admin");
+    let (_, devices) = api.get("/v1/auth/devices", Some(phone)).await;
+    let current: Vec<_> = devices
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["current"] == true)
+        .map(|d| d["name"].clone())
+        .collect();
+    assert_eq!(current, [json!("phone")]);
+
+    let revoke = format!("/v1/auth/devices/{phone}");
+    assert_eq!(
+        api.call(Method::DELETE, &revoke, Some(laptop), None)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        api.call(Method::DELETE, &revoke, Some(laptop), None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        api.get("/v1/auth/whoami", Some(phone)).await.1["kind"],
+        "anonymous"
+    );
+
+    assert_eq!(count_events(&pool, "device.approved").await, 1);
+    assert_eq!(count_events(&pool, "device.revoked").await, 1);
+    assert_eq!(
+        count_events(&pool, "audit.request").await,
+        3,
+        "approve + two revokes"
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn users_cannot_revoke_each_others_devices(pool: PgPool) {
+    let admin = key();
+    let other = key();
+    anastro_db::auth::bootstrap_admin(&pool, "admin", &admin.to_string())
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let bob = anastro_db::auth::create_user(&mut tx, "bob", None)
+        .await
+        .unwrap();
+    anastro_db::auth::add_device(&mut tx, bob, &other.to_string(), "bob's", None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let api = Api::new(pool);
+
+    let (status, _) = api
+        .call(
+            Method::DELETE,
+            &format!("/v1/auth/devices/{admin}"),
+            Some(other),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        api.get("/v1/auth/whoami", Some(admin)).await.1["kind"],
+        "user"
+    );
+    assert_eq!(
+        api.get("/v1/cluster/nodes", Some(other)).await.0,
+        StatusCode::FORBIDDEN
+    );
+}
