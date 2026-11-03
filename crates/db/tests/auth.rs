@@ -4,6 +4,10 @@ use anastro_db::PgPool;
 use anastro_db::auth::{self, Approve, Identity, LoginStatus, StartLogin};
 use time::{Duration, OffsetDateTime};
 
+async fn enrolled(pool: &PgPool) -> Vec<String> {
+    auth::identities(pool).await.unwrap().into_keys().collect()
+}
+
 fn admin(identity: Option<Identity>) -> (uuid::Uuid, Option<String>) {
     match identity {
         Some(Identity::User {
@@ -29,7 +33,7 @@ async fn bootstrap_creates_one_admin_once(pool: PgPool) {
     let (_, role) = admin(auth::identify(&pool, "dev-1").await.unwrap());
     assert_eq!(role.as_deref(), Some("cluster:admin"));
     assert_eq!(auth::identify(&pool, "dev-2").await.unwrap(), None);
-    assert_eq!(auth::enrolled_endpoints(&pool).await.unwrap(), ["dev-1"]);
+    assert_eq!(enrolled(&pool).await, ["dev-1"]);
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
@@ -42,7 +46,7 @@ async fn nodes_register_and_rekey(pool: PgPool) {
     );
     auth::register_node(&pool, "cp1", "node-b").await.unwrap();
     assert_eq!(auth::identify(&pool, "node-a").await.unwrap(), None);
-    assert_eq!(auth::enrolled_endpoints(&pool).await.unwrap(), ["node-b"]);
+    assert_eq!(enrolled(&pool).await, ["node-b"]);
     let (events,): (i64,) =
         sqlx::query_as("select count(*) from core.events where type = 'node.registered'")
             .fetch_one(&pool)
@@ -109,7 +113,7 @@ async fn device_login_approve_and_revoke(pool: PgPool) {
     assert!(auth::revoke_device(&pool, user, "phone").await.unwrap());
     assert!(!auth::revoke_device(&pool, user, "phone").await.unwrap());
     assert_eq!(auth::identify(&pool, "phone").await.unwrap(), None);
-    assert_eq!(auth::enrolled_endpoints(&pool).await.unwrap(), ["laptop"]);
+    assert_eq!(enrolled(&pool).await, ["laptop"]);
     assert_eq!(
         auth::start_device_login(&pool, "phone", "again")
             .await
@@ -162,7 +166,7 @@ async fn expired_devices_and_disabled_users_are_inactive(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(auth::identify(&pool, "laptop").await.unwrap(), None);
-    assert!(auth::enrolled_endpoints(&pool).await.unwrap().is_empty());
+    assert!(enrolled(&pool).await.is_empty());
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]

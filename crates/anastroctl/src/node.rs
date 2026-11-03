@@ -1,0 +1,187 @@
+//! Node operations over `anastro/node/1` (§5.4).
+
+use anastro_api_types::{
+    LogEntry, NodeVersion, PostgresStatus, ServiceInfo, Switchover, SwitchoverResult,
+};
+use anastro_iroh_transport::Method;
+use anyhow::bail;
+use http_body_util::BodyExt;
+use time::format_description::well_known::Rfc3339;
+
+use crate::remote::Session;
+
+pub async fn version(session: &Session, nodes: &[String]) -> anyhow::Result<bool> {
+    let mut ok = true;
+    println!("{:<8} {:<10} GIT", "NODE", "VERSION");
+    for node in session.nodes(nodes)? {
+        match session
+            .call_node::<NodeVersion>(Some(&node.name), Method::GET, "/v1/version", None)
+            .await
+        {
+            Ok(v) => println!(
+                "{:<8} {:<10} {}",
+                node.name,
+                v.version,
+                v.git_sha.unwrap_or_else(|| "-".into())
+            ),
+            Err(e) => {
+                ok = false;
+                println!("{:<8} error: {e:#}", node.name);
+            }
+        }
+    }
+    Ok(ok)
+}
+
+pub async fn services(session: &Session, nodes: &[String]) -> anyhow::Result<bool> {
+    let mut ok = true;
+    println!(
+        "{:<8} {:<10} {:<26} {:<20} {:<8} SINCE",
+        "NODE", "SERVICE", "UNIT", "STATE", "PID"
+    );
+    for node in session.nodes(nodes)? {
+        let services: Vec<ServiceInfo> = match session
+            .call_node(Some(&node.name), Method::GET, "/v1/services", None)
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                ok = false;
+                println!("{:<8} error: {e:#}", node.name);
+                continue;
+            }
+        };
+        for s in services {
+            ok &= s.active_state == "active";
+            println!(
+                "{:<8} {:<10} {:<26} {:<20} {:<8} {}",
+                node.name,
+                s.name,
+                s.unit,
+                format!("{}/{}", s.active_state, s.sub_state),
+                s.main_pid.map_or("-".into(), |p| p.to_string()),
+                s.since
+                    .map(|t| t.format(&Rfc3339))
+                    .transpose()?
+                    .unwrap_or_else(|| "-".into())
+            );
+        }
+    }
+    Ok(ok)
+}
+
+pub async fn restart(session: &Session, node: &str, service: &str) -> anyhow::Result<()> {
+    let s: ServiceInfo = session
+        .call_node(
+            Some(node),
+            Method::POST,
+            &format!("/v1/services/{service}/restart"),
+            None,
+        )
+        .await?;
+    println!(
+        "{node}: restarted {} ({}/{})",
+        s.unit, s.active_state, s.sub_state
+    );
+    Ok(())
+}
+
+/// Print a service's journal; with `follow`, until interrupted.
+pub async fn logs(
+    session: &Session,
+    node: &str,
+    service: &str,
+    lines: u32,
+    follow: bool,
+) -> anyhow::Result<()> {
+    let mut body = session
+        .stream_node(
+            node,
+            &format!("/v1/services/{service}/logs?lines={lines}&follow={follow}"),
+        )
+        .await?;
+    let mut buf = String::new();
+    while let Some(frame) = body.frame().await {
+        let Ok(data) = frame?.into_data() else {
+            continue;
+        };
+        buf.push_str(&String::from_utf8_lossy(&data));
+        while let Some(end) = buf.find("\n\n") {
+            let event: String = buf.drain(..end + 2).collect();
+            if let Some(entry) = log_event(&event) {
+                println!("{} {}", entry.time.format(&Rfc3339)?, entry.message);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A `log` Server-Sent Event's entry; `None` for keep-alives and other events.
+fn log_event(event: &str) -> Option<LogEntry> {
+    let mut kind = "message";
+    let mut data = String::new();
+    for line in event.lines() {
+        if let Some(v) = line.strip_prefix("event:") {
+            kind = v.trim();
+        } else if let Some(v) = line.strip_prefix("data:") {
+            data.push_str(v.strip_prefix(' ').unwrap_or(v));
+        }
+    }
+    (kind == "log").then(|| serde_json::from_str(&data).ok())?
+}
+
+pub async fn postgres_status(session: &Session, node: Option<&str>) -> anyhow::Result<()> {
+    let s: PostgresStatus = session
+        .call_node(node, Method::GET, "/v1/postgres", None)
+        .await?;
+    println!(
+        "{:<8} {:<13} {:<10} {:<9} LAG",
+        "MEMBER", "ROLE", "STATE", "TIMELINE"
+    );
+    for m in s.members {
+        println!(
+            "{:<8} {:<13} {:<10} {:<9} {}",
+            m.name,
+            m.role,
+            m.state,
+            m.timeline.map_or("-".into(), |t| t.to_string()),
+            m.lag_bytes.map_or("-".into(), |l| l.to_string())
+        );
+    }
+    Ok(())
+}
+
+pub async fn switchover(
+    session: &Session,
+    node: Option<&str>,
+    target: Option<String>,
+) -> anyhow::Result<()> {
+    let body = serde_json::to_value(Switchover { target })?;
+    let r: SwitchoverResult = session
+        .call_node(node, Method::POST, "/v1/postgres/switchover", Some(&body))
+        .await?;
+    match r.to {
+        Some(to) => println!("switched over from {} to {to}", r.from),
+        None => bail!(
+            "Patroni accepted the switchover from {}, but no new leader is reported yet; check `anastroctl postgres status`",
+            r.from
+        ),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_log_events() {
+        let e = log_event(
+            "event: log\ndata: {\"time\":\"2026-11-03T12:00:00Z\",\"priority\":6,\"message\":\"hi\"}\n\n",
+        )
+        .unwrap();
+        assert_eq!(e.message, "hi");
+        assert!(log_event(":\n\n").is_none());
+        assert!(log_event("event: other\ndata: {}\n\n").is_none());
+    }
+}

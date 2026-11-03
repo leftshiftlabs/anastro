@@ -1,6 +1,7 @@
 //! `anastroctl`: operator CLI.
 
 mod auth;
+mod node;
 mod remote;
 
 use std::path::PathBuf;
@@ -75,6 +76,61 @@ enum Cmd {
     },
     /// Registered control-plane nodes.
     Nodes,
+    /// anastrod version on each node.
+    Version {
+        /// Only these nodes (default: all in the context).
+        #[arg(short = 'n', long = "node")]
+        nodes: Vec<String>,
+    },
+    /// The services each node runs, and their state.
+    Services {
+        /// Only these nodes (default: all in the context).
+        #[arg(short = 'n', long = "node")]
+        nodes: Vec<String>,
+    },
+    /// Restart a service on one node.
+    Restart {
+        /// A service from `anastroctl services`: apid, postgres, etcd, relay.
+        service: String,
+        #[arg(short = 'n', long = "node")]
+        node: String,
+    },
+    /// A service's journal on one node.
+    Logs {
+        service: String,
+        #[arg(short = 'n', long = "node")]
+        node: String,
+        /// Keep printing new entries.
+        #[arg(short, long)]
+        follow: bool,
+        /// How many past entries to print first.
+        #[arg(long, default_value_t = 100)]
+        lines: u32,
+    },
+    /// The database cluster.
+    Postgres {
+        #[command(subcommand)]
+        cmd: PostgresCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum PostgresCmd {
+    /// Members, roles and replication lag.
+    Status {
+        /// Node to ask (default: the first that answers).
+        #[arg(short = 'n', long = "node")]
+        node: Option<String>,
+    },
+    /// Move the primary to another member without losing writes.
+    Switchover {
+        /// The member to promote (default: Patroni picks a sync standby).
+        #[arg(long)]
+        to: Option<String>,
+        /// Node to ask (default: the first that answers).
+        #[arg(short = 'n', long = "node")]
+        node: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -184,6 +240,41 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             auth::login(&client_file, cli.context.as_deref(), name).await?;
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Version { .. } | Cmd::Services { .. } => {
+            let session = Session::open(&client_file, cli.context.as_deref()).await?;
+            let ok = match &cli.cmd {
+                Cmd::Version { nodes } => node::version(&session, nodes).await,
+                Cmd::Services { nodes } => node::services(&session, nodes).await,
+                _ => unreachable!(),
+            };
+            session.close().await;
+            Ok(if ok? {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Cmd::Restart { .. } | Cmd::Logs { .. } | Cmd::Postgres { .. } => {
+            let session = Session::open(&client_file, cli.context.as_deref()).await?;
+            let result = match cli.cmd {
+                Cmd::Restart { service, node } => node::restart(&session, &node, &service).await,
+                Cmd::Logs {
+                    service,
+                    node,
+                    follow,
+                    lines,
+                } => node::logs(&session, &node, &service, lines, follow).await,
+                Cmd::Postgres {
+                    cmd: PostgresCmd::Status { node },
+                } => node::postgres_status(&session, node.as_deref()).await,
+                Cmd::Postgres {
+                    cmd: PostgresCmd::Switchover { to, node },
+                } => node::switchover(&session, node.as_deref(), to).await,
+                _ => unreachable!(),
+            };
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
         Cmd::Whoami | Cmd::Devices { .. } | Cmd::Nodes => {
             let session = Session::open(&client_file, cli.context.as_deref()).await?;
             let result = match cli.cmd {
@@ -211,7 +302,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let session = Session::open(&client_file, cli.context.as_deref()).await?;
             let nodes = session.nodes(&nodes)?;
             let checks = nodes.iter().map(|node| async {
-                let client = session.client(node).await?;
+                let client = session
+                    .client(node, anastro_iroh_transport::API_ALPN)
+                    .await?;
                 client.get("/healthz").await
             });
             let results = futures::future::join_all(checks).await;
@@ -255,7 +348,11 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 .into_iter()
                 .next()
                 .ok_or_else(|| anyhow::anyhow!("context has no nodes"))?;
-            let resp = session.client(&node).await?.get(&path).await?;
+            let resp = session
+                .client(&node, anastro_iroh_transport::API_ALPN)
+                .await?
+                .get(&path)
+                .await?;
             println!("{}", String::from_utf8_lossy(resp.body()));
             session.close().await;
             Ok(if resp.status().is_success() {

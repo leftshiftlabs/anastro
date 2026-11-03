@@ -1,8 +1,9 @@
 # Anastro control-plane node (§2.1). Reads the cluster's config repo
 # (anastro.toml + nodes/<name>.toml, §4) and runs the services for this node.
 #
-# Until machined exists this module is what applies config: Postgres in single
-# mode, or Patroni + etcd in HA mode (§6.1), and one systemd unit per anastrod role.
+# Until machined applies config itself (§4.5), this module does: Postgres in
+# single mode, or Patroni + etcd in HA mode (§6.1), and one systemd unit per
+# anastrod role.
 {
   config,
   lib,
@@ -51,6 +52,17 @@ let
   relayPort = 3340;
 
   postgresql = pkgs.postgresql_17;
+
+  # machined owns the node's iroh key (§5.1) in a directory only root can write.
+  nodeStateDir = "/var/lib/anastro-node";
+  identitiesFile = "${cfg.stateDir}/identities.json";
+  apiSocket = "/run/anastro-apid/api.sock";
+  services = [
+    "apid=anastro-apid.service"
+    (if ha then "postgres=patroni.service" else "postgres=postgresql.service")
+  ]
+  ++ lib.optional ha "etcd=etcd.service"
+  ++ lib.optional runRelay "relay=anastro-relay.service";
   secret = name: "${cfg.secretsDir}/${name}";
 
   databaseUrl =
@@ -124,15 +136,16 @@ in
       '';
     };
 
+    irohListen = mkOption {
+      type = types.str;
+      default = "0.0.0.0:7444";
+      description = "UDP address of the node's iroh endpoint, owned by machined (§5.2, §11.1).";
+    };
+
     apid = {
       listen = mkOption {
         type = types.str;
         default = "127.0.0.1:7443";
-      };
-      irohListen = mkOption {
-        type = types.str;
-        default = "0.0.0.0:7444";
-        description = "UDP address of the iroh endpoint serving `anastro/api/1` (§5.2, §11.1).";
       };
       uiDir = mkOption {
         type = types.nullOr types.str;
@@ -181,6 +194,37 @@ in
         "d ${builtins.dirOf cfg.enrolledFile} 0755 anastro anastro -"
       ];
 
+      # §2.1: the node API, and the node's iroh endpoint. Root: it inspects and
+      # restarts services, and will apply config and upgrades.
+      systemd.services.anastro-machined = {
+        description = "Anastro node API (machined)";
+        wantedBy = [ "multi-user.target" ];
+        wants = [ "network-online.target" ];
+        after = [ "network-online.target" ];
+        path = [ config.systemd.package ];
+        environment = {
+          ANASTRO_NODE_NAME = cfg.node;
+          ANASTRO_IROH_LISTEN = cfg.irohListen;
+          # TODO: the node key belongs on STATE, sealed by the TPM (§3.2, §5.1).
+          ANASTRO_IROH_KEY = "${nodeStateDir}/iroh.key";
+          ANASTRO_IDENTITIES_FILE = identitiesFile;
+          ANASTRO_API_SOCKET = apiSocket;
+          ANASTRO_SERVICES = lib.concatStringsSep "," services;
+          RUST_LOG = "info";
+        }
+        // lib.optionalAttrs (homeRelay != null) { ANASTRO_HOME_RELAY = homeRelay; }
+        // lib.optionalAttrs ha { ANASTRO_PATRONI_URL = "http://${privateIp cfg.node}:8008"; };
+        serviceConfig = {
+          ExecStart = "${anastrod} machined";
+          Restart = "always";
+          RestartSec = 1;
+          StateDirectory = "anastro-node";
+          StateDirectoryMode = "0755";
+          ProtectHome = true;
+          PrivateTmp = true;
+        };
+      };
+
       systemd.services.anastro-apid = {
         description = "Anastro cluster API (apid)";
         wantedBy = [ "multi-user.target" ];
@@ -194,14 +238,13 @@ in
         environment = {
           ANASTRO_LISTEN = cfg.apid.listen;
           ANASTRO_DATABASE_URL = databaseUrl;
-          ANASTRO_IROH_LISTEN = cfg.apid.irohListen;
-          # TODO: the node key belongs on STATE, sealed by the TPM (§3.2, §5.1).
-          ANASTRO_IROH_KEY = "${cfg.stateDir}/iroh.key";
+          ANASTRO_API_SOCKET = apiSocket;
           ANASTRO_NODE_NAME = cfg.node;
+          ANASTRO_NODE_ID_FILE = "${nodeStateDir}/iroh.id";
+          ANASTRO_IDENTITIES_FILE = identitiesFile;
           ANASTRO_BOOTSTRAP_ADMIN_FILE = cfg.bootstrapAdminFile;
           RUST_LOG = "info";
         }
-        // lib.optionalAttrs (homeRelay != null) { ANASTRO_HOME_RELAY = homeRelay; }
         // lib.optionalAttrs runRelay { ANASTRO_RELAY_ENROLLED = cfg.enrolledFile; }
         // lib.optionalAttrs (cfg.apid.uiDir != null) { ANASTRO_UI_DIR = cfg.apid.uiDir; }
         // lib.optionalAttrs ha { ANASTRO_DATABASE_PASSWORD_FILE = "%d/db-password"; };
@@ -212,6 +255,10 @@ in
           Restart = "always";
           RestartSec = 2;
           LoadCredential = lib.optional ha "db-password:${secret "pg-anastro"}";
+          # Only machined (root) can reach the socket: whoever can connect may
+          # claim to be any iroh peer.
+          RuntimeDirectory = "anastro-apid";
+          RuntimeDirectoryMode = "0700";
           ReadWritePaths = [
             cfg.stateDir
             (builtins.dirOf cfg.enrolledFile)
@@ -235,7 +282,6 @@ in
             "AF_INET"
             "AF_INET6"
             "AF_UNIX"
-            "AF_NETLINK" # iroh watches interface changes
           ];
           RestrictNamespaces = true;
           RestrictRealtime = true;

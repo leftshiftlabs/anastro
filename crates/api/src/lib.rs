@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod cluster;
+pub mod node;
 mod problem;
 
 use std::path::PathBuf;
@@ -25,12 +26,32 @@ pub struct ServeOptions {
     pub ui_dir: Option<PathBuf>,
 }
 
+/// The node API served by `machined` over iroh. Callers are identified from the
+/// snapshot `apid` writes; audit events go to the journal.
+pub fn node_app(state: node::NodeState, identities: auth::Identities) -> Router {
+    let (router, spec) = node::router().split_for_parts();
+    let policies = Arc::new(auth::Policies::from_spec(&spec).expect("x-roles compile to policies"));
+    let gate = auth::Gate {
+        identities,
+        audit: None,
+        policies,
+    };
+    router
+        .route_layer(axum::middleware::from_fn_with_state(gate, auth::gate))
+        .with_state(state)
+        .layer(TraceLayer::new_for_http())
+}
+
 /// The full HTTP app served by `apid`: cluster API, docs, and the UI.
 pub fn app(state: AppState, opts: ServeOptions) -> Router {
     let (router, spec) = cluster::router().split_for_parts();
     let policies = Arc::new(auth::Policies::from_spec(&spec).expect("x-roles compile to policies"));
     let gate = auth::Gate {
-        db: state.db.clone(),
+        identities: state
+            .db
+            .clone()
+            .map_or(auth::Identities::None, auth::Identities::Db),
+        audit: state.db.clone(),
         policies,
     };
     let router = router.route_layer(axum::middleware::from_fn_with_state(gate, auth::gate));
@@ -64,9 +85,18 @@ pub fn cluster_openapi() -> OpenApi {
     cluster::router().into_openapi()
 }
 
-/// Cedar schema and policies generated from the cluster spec's `x-roles`
-/// (`api/policies/cluster.cedarschema`, `api/policies/cluster.cedar`).
-pub fn cluster_policies(spec: &OpenApi) -> anyhow::Result<(String, String)> {
+/// The node OpenAPI document (`api/openapi/node.json`).
+pub fn node_openapi() -> OpenApi {
+    node::router().into_openapi()
+}
+
+/// Cedar schema and policies generated from a spec's `x-roles`
+/// (`api/policies/<name>.cedarschema`, `api/policies/<name>.cedar`). `source`
+/// names the spec file in the header.
+pub fn policies(spec: &OpenApi, source: &str) -> anyhow::Result<(String, String)> {
     let ops = auth::policy::operations(spec)?;
-    Ok((auth::policy::schema(&ops), auth::policy::policies(&ops)))
+    Ok((
+        auth::policy::schema(&ops, source),
+        auth::policy::policies(&ops, source),
+    ))
 }

@@ -1,26 +1,32 @@
 //! HTTP over iroh (§5.3): each QUIC bidirectional stream carries one HTTP/1.1
 //! connection, served by the same axum router as HTTPS. The ALPN selects the
 //! router, and the peer's endpoint ID is injected into every request as [`Peer`].
+//!
+//! A node has one iroh identity and one endpoint, owned by `machined`. It serves
+//! `anastro/node/1` itself and hands each `anastro/api/1` stream to `apid` over a
+//! Unix socket, prefixed with the peer's endpoint ID ([`Handler::Forward`]).
 
 mod enrolled;
 mod relay;
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use iroh::RelayMap;
 use iroh::endpoint::{
     AfterHandshakeOutcome, Builder, Connection, EndpointHooks, RelayMode, VarInt, presets,
 };
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
 use tower::ServiceExt;
 
 pub use enrolled::{EndpointSet, Enrolled, render as render_enrolled};
+pub use hyper::body::Incoming;
 pub use hyper::{Method, StatusCode};
 pub use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr};
 pub use relay::Relay;
@@ -30,6 +36,8 @@ const NOT_ENROLLED: VarInt = VarInt::from_u32(403);
 
 /// Cluster API (§5.2).
 pub const API_ALPN: &[u8] = b"anastro/api/1";
+/// Node API (§5.4).
+pub const NODE_ALPN: &[u8] = b"anastro/node/1";
 
 /// The authenticated iroh peer of a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,22 +140,38 @@ impl EndpointHooks for RequireEnrolled {
     }
 }
 
-/// Serve `router` on `endpoint` for `alpn` until the returned router is shut
-/// down. With `enrolled`, a connection is closed as soon as its peer is revoked.
+/// What serves an ALPN.
+#[derive(Debug, Clone)]
+pub enum Handler {
+    /// An axum router in this process.
+    Router(axum::Router),
+    /// Another local process, through [`serve_forwarded`] on this Unix socket.
+    Forward(PathBuf),
+}
+
+/// Serve each ALPN on `endpoint` until the returned router is shut down. With
+/// `enrolled`, a connection is closed as soon as its peer is revoked.
 pub fn serve(
     endpoint: Endpoint,
-    alpn: &'static [u8],
-    router: axum::Router,
+    handlers: Vec<(&'static [u8], Handler)>,
     enrolled: Option<Enrolled>,
 ) -> Router {
-    Router::builder(endpoint)
-        .accept(alpn, Http { router, enrolled })
-        .spawn()
+    let mut builder = Router::builder(endpoint);
+    for (alpn, handler) in handlers {
+        builder = builder.accept(
+            alpn,
+            Http {
+                handler,
+                enrolled: enrolled.clone(),
+            },
+        );
+    }
+    builder.spawn()
 }
 
 #[derive(Debug, Clone)]
 struct Http {
-    router: axum::Router,
+    handler: Handler,
     enrolled: Option<Enrolled>,
 }
 
@@ -169,24 +193,86 @@ impl ProtocolHandler for Http {
                     Err(_) => break,
                 },
             };
-            let router = self.router.clone();
-            tokio::spawn(async move {
-                let service =
-                    hyper::service::service_fn(move |mut req: hyper::Request<Incoming>| {
-                        req.extensions_mut().insert(peer);
-                        router.clone().oneshot(req)
-                    });
-                let io = TokioIo::new(tokio::io::join(recv, send));
-                if let Err(e) = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(io, service)
-                    .await
-                {
-                    tracing::debug!(error = %e, "iroh http connection");
+            let stream = tokio::io::join(recv, send);
+            match &self.handler {
+                Handler::Router(router) => {
+                    tokio::spawn(serve_http(stream, peer, router.clone()));
                 }
-            });
+                Handler::Forward(socket) => {
+                    let socket = socket.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = forward(stream, peer, &socket).await {
+                            tracing::warn!(socket = %socket.display(), error = %e, "forwarding iroh stream");
+                        }
+                    });
+                }
+            }
         }
         Ok(())
     }
+}
+
+async fn serve_http<S>(io: S, peer: Peer, router: axum::Router)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let service = hyper::service::service_fn(move |mut req: hyper::Request<Incoming>| {
+        req.extensions_mut().insert(peer);
+        router.clone().oneshot(req)
+    });
+    if let Err(e) = hyper::server::conn::http1::Builder::new()
+        .serve_connection(TokioIo::new(io), service)
+        .await
+    {
+        tracing::debug!(error = %e, "http connection");
+    }
+}
+
+async fn forward<S>(mut stream: S, peer: Peer, socket: &Path) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut local = UnixStream::connect(socket).await?;
+    local.write_all(format!("{}\n", peer.0).as_bytes()).await?;
+    tokio::io::copy_bidirectional(&mut stream, &mut local).await?;
+    Ok(())
+}
+
+/// Serve `router` to the streams [`Handler::Forward`] hands over on `listener`.
+/// Whoever can connect to the socket can claim any peer, so it must be reachable
+/// only by `machined`: keep it in a directory nobody else can enter.
+pub async fn serve_forwarded(listener: UnixListener, router: axum::Router) {
+    loop {
+        let mut stream = match listener.accept().await {
+            Ok((s, _)) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "accepting forwarded stream");
+                continue;
+            }
+        };
+        let router = router.clone();
+        tokio::spawn(async move {
+            match read_peer(&mut stream).await {
+                Ok(peer) => serve_http(stream, peer, router).await,
+                Err(e) => tracing::warn!(error = %e, "forwarded stream without a peer"),
+            }
+        });
+    }
+}
+
+/// The `<endpoint id>\n` line in front of a forwarded stream. Read a byte at a
+/// time so nothing after it is consumed.
+async fn read_peer(stream: &mut UnixStream) -> anyhow::Result<Peer> {
+    let mut line = Vec::with_capacity(64);
+    loop {
+        let byte = stream.read_u8().await?;
+        if byte == b'\n' {
+            break;
+        }
+        line.push(byte);
+        anyhow::ensure!(line.len() <= 128, "peer line too long");
+    }
+    Ok(Peer(std::str::from_utf8(&line)?.parse()?))
 }
 
 /// Resolves once `id` is no longer enrolled; never without an enrollment list.
@@ -230,6 +316,20 @@ impl Client {
         &self,
         req: hyper::Request<Full<Bytes>>,
     ) -> anyhow::Result<hyper::Response<Bytes>> {
+        let resp = self.send_streaming(req).await?;
+        let (parts, body) = resp.into_parts();
+        Ok(hyper::Response::from_parts(
+            parts,
+            body.collect().await?.to_bytes(),
+        ))
+    }
+
+    /// Send a request on a fresh stream; the body arrives as it is written
+    /// (Server-Sent Events).
+    pub async fn send_streaming(
+        &self,
+        req: hyper::Request<Full<Bytes>>,
+    ) -> anyhow::Result<hyper::Response<Incoming>> {
         let (send, recv) = self.conn.open_bi().await?;
         let io = TokioIo::new(tokio::io::join(recv, send));
         let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
@@ -238,12 +338,7 @@ impl Client {
                 tracing::debug!(error = %e, "iroh http client connection");
             }
         });
-        let resp = sender.send_request(req).await?;
-        let (parts, body) = resp.into_parts();
-        Ok(hyper::Response::from_parts(
-            parts,
-            body.collect().await?.to_bytes(),
-        ))
+        Ok(sender.send_request(req).await?)
     }
 
     pub async fn get(&self, path: &str) -> anyhow::Result<hyper::Response<Bytes>> {
@@ -257,14 +352,31 @@ impl Client {
         path: &str,
         json: Option<Vec<u8>>,
     ) -> anyhow::Result<hyper::Response<Bytes>> {
-        let mut req = hyper::Request::builder()
-            .method(method)
-            .uri(path)
-            .header(hyper::header::HOST, "anastro");
-        if json.is_some() {
-            req = req.header(hyper::header::CONTENT_TYPE, "application/json");
-        }
-        self.send(req.body(Full::new(json.map(Bytes::from).unwrap_or_default()))?)
-            .await
+        self.send(build(method, path, json)?).await
     }
+
+    /// A request whose response body is read as it arrives.
+    pub async fn request_streaming(
+        &self,
+        method: Method,
+        path: &str,
+        json: Option<Vec<u8>>,
+    ) -> anyhow::Result<hyper::Response<Incoming>> {
+        self.send_streaming(build(method, path, json)?).await
+    }
+}
+
+fn build(
+    method: Method,
+    path: &str,
+    json: Option<Vec<u8>>,
+) -> anyhow::Result<hyper::Request<Full<Bytes>>> {
+    let mut req = hyper::Request::builder()
+        .method(method)
+        .uri(path)
+        .header(hyper::header::HOST, "anastro");
+    if json.is_some() {
+        req = req.header(hyper::header::CONTENT_TYPE, "application/json");
+    }
+    Ok(req.body(Full::new(json.map(Bytes::from).unwrap_or_default()))?)
 }

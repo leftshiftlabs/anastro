@@ -3,15 +3,17 @@
 
 pub mod policy;
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use anastro_db::PgPool;
 use anastro_db::auth::Identity;
-use anastro_iroh_transport::Peer;
+use anastro_iroh_transport::{EndpointId, Peer};
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::ApiError;
@@ -64,9 +66,43 @@ impl Principal {
     }
 }
 
+/// Every enrolled endpoint and who it is, as `apid` last read it from Postgres.
+pub type Snapshot = HashMap<EndpointId, Identity>;
+
+/// Where the gate finds out who a peer is.
+#[derive(Clone)]
+pub enum Identities {
+    /// Look each caller up in Postgres (`apid`).
+    Db(PgPool),
+    /// Follow the snapshot `apid` writes (`machined`), so node operations keep
+    /// working while Postgres or `apid` is down.
+    Snapshot(watch::Receiver<Arc<Snapshot>>),
+    /// Everyone is anonymous.
+    None,
+}
+
+/// The snapshot file: endpoint ID → identity, as JSON, sorted.
+pub fn render_snapshot(identities: &BTreeMap<String, Identity>) -> String {
+    serde_json::to_string_pretty(identities).expect("identities serialize") + "\n"
+}
+
+pub fn parse_snapshot(text: &str) -> anyhow::Result<Snapshot> {
+    let raw: HashMap<String, Identity> = serde_json::from_str(text)?;
+    raw.into_iter()
+        .map(|(id, identity)| {
+            let id = id
+                .parse()
+                .map_err(|e| anyhow::anyhow!("{id:?} is not an endpoint ID: {e}"))?;
+            Ok((id, identity))
+        })
+        .collect()
+}
+
 #[derive(Clone)]
 pub(crate) struct Gate {
-    pub db: Option<PgPool>,
+    pub identities: Identities,
+    /// Where audit events go; without a database they are logged (§18.7).
+    pub audit: Option<PgPool>,
     pub policies: Arc<Policies>,
 }
 
@@ -88,15 +124,22 @@ pub(crate) async fn gate(
         return ApiError::new(StatusCode::FORBIDDEN, "no such operation").into_response();
     };
 
-    let principal = match (req.extensions().get::<Peer>(), &gate.db) {
-        (Some(Peer(id)), Some(db)) => match anastro_db::auth::identify(db, &id.to_string()).await {
-            Ok(identity) => identity.map_or(Principal::Anonymous, Principal::from),
-            Err(e) => {
-                tracing::error!(error = %e, "resolving principal");
-                return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "database unavailable")
-                    .into_response();
+    let principal = match (req.extensions().get::<Peer>(), &gate.identities) {
+        (Some(Peer(id)), Identities::Db(db)) => {
+            match anastro_db::auth::identify(db, &id.to_string()).await {
+                Ok(identity) => identity.map_or(Principal::Anonymous, Principal::from),
+                Err(e) => {
+                    tracing::error!(error = %e, "resolving principal");
+                    return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "database unavailable")
+                        .into_response();
+                }
             }
-        },
+        }
+        (Some(Peer(id)), Identities::Snapshot(rx)) => rx
+            .borrow()
+            .get(id)
+            .cloned()
+            .map_or(Principal::Anonymous, Principal::from),
         _ => Principal::Anonymous,
     };
 
@@ -138,10 +181,13 @@ async fn audit(
     decision: &str,
     status: Option<u16>,
 ) {
-    let Some(db) = &gate.db else { return };
     let device = match principal {
         Principal::User { device, .. } => Some(device.as_str()),
         _ => None,
+    };
+    let Some(db) = &gate.audit else {
+        tracing::info!(subject = %principal.subject(), operation, decision, status, device, "audit");
+        return;
     };
     let payload = serde_json::json!({
         "action": operation,

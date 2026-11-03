@@ -125,3 +125,83 @@ pub struct NodeInfo {
     #[serde(with = "time::serde::rfc3339")]
     pub registered_at: OffsetDateTime,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct NodeVersion {
+    pub node: String,
+    pub version: String,
+    pub git_sha: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct NodeHealth {
+    pub node: String,
+    pub status: HealthStatus,
+    /// Services that aren't active.
+    pub failing: Vec<String>,
+}
+
+/// A systemd unit `machined` manages.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ServiceInfo {
+    /// What the node API calls it: `apid`, `postgres`, `etcd`, …
+    pub name: String,
+    pub unit: String,
+    /// systemd's `ActiveState`: `active`, `inactive`, `failed`, `activating`, …
+    pub active_state: String,
+    pub sub_state: String,
+    /// When it last entered `active`.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub since: Option<OffsetDateTime>,
+    pub main_pid: Option<u32>,
+}
+
+/// One journal entry, sent as a `log` Server-Sent Event.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct LogEntry {
+    #[serde(with = "time::serde::rfc3339")]
+    pub time: OffsetDateTime,
+    /// syslog priority: 0 (emergency) to 7 (debug).
+    pub priority: Option<u8>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PostgresMode {
+    /// One node, plain Postgres.
+    Single,
+    /// Patroni across the control plane (§6.1).
+    Ha,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PostgresMember {
+    pub name: String,
+    /// `leader`, `sync_standby` or `replica` (`primary` in single mode).
+    pub role: String,
+    /// `running`, `streaming`, `stopped`, …
+    pub state: String,
+    pub timeline: Option<u64>,
+    /// Replication lag in bytes, for replicas.
+    pub lag_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PostgresStatus {
+    pub mode: PostgresMode,
+    pub members: Vec<PostgresMember>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Switchover {
+    /// The member to promote. Default: Patroni picks a healthy sync standby.
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SwitchoverResult {
+    pub from: String,
+    /// The new leader, once Patroni reports one.
+    pub to: Option<String>,
+}

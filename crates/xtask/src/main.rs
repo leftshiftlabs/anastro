@@ -18,8 +18,11 @@ fn root() -> PathBuf {
 }
 
 fn codegen(check: bool) -> anyhow::Result<()> {
-    let spec = anastro_api::cluster_openapi();
-    let (cedar_schema, cedar_policies) = anastro_api::cluster_policies(&spec)?;
+    let cluster = anastro_api::cluster_openapi();
+    let (cluster_schema, cluster_policies) =
+        anastro_api::policies(&cluster, "api/openapi/cluster.json")?;
+    let node = anastro_api::node_openapi();
+    let (node_schema, node_policies) = anastro_api::policies(&node, "api/openapi/node.json")?;
 
     let json = |v: serde_json::Value| -> anyhow::Result<String> {
         Ok(serde_json::to_string_pretty(&v)? + "\n")
@@ -27,10 +30,13 @@ fn codegen(check: bool) -> anyhow::Result<()> {
     let outputs = [
         (
             "api/openapi/cluster.json",
-            json(serde_json::to_value(&spec)?)?,
+            json(serde_json::to_value(&cluster)?)?,
         ),
-        ("api/policies/cluster.cedarschema", cedar_schema),
-        ("api/policies/cluster.cedar", cedar_policies),
+        ("api/policies/cluster.cedarschema", cluster_schema),
+        ("api/policies/cluster.cedar", cluster_policies),
+        ("api/openapi/node.json", json(serde_json::to_value(&node)?)?),
+        ("api/policies/node.cedarschema", node_schema),
+        ("api/policies/node.cedar", node_policies),
         (
             "schema/anastro.config.schema.json",
             json(anastro_config::json_schema())?,

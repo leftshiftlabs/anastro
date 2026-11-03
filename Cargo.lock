@@ -62,7 +62,9 @@ dependencies = [
  "anyhow",
  "axum",
  "cedar-policy",
+ "futures",
  "http-body-util",
+ "reqwest",
  "serde",
  "serde_json",
  "sqlx",
@@ -104,6 +106,7 @@ dependencies = [
 name = "anastro-db"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "serde_json",
  "sqlx",
  "time",
@@ -146,6 +149,7 @@ dependencies = [
  "anyhow",
  "clap",
  "futures",
+ "http-body-util",
  "reqwest",
  "rustls",
  "serde",
@@ -166,6 +170,8 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "reqwest",
+ "rustls",
  "tokio",
  "tracing",
 ]

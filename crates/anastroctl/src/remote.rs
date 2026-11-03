@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anastro_iroh_transport::{
-    API_ALPN, Client, Endpoint, EndpointAddr, EndpointId, Method, Options, RelayUrl, SecretKey,
-    TransportAddr, bind, load_or_create_key,
+    API_ALPN, Client, Endpoint, EndpointAddr, EndpointId, Incoming, Method, NODE_ALPN, Options,
+    RelayUrl, SecretKey, TransportAddr, bind, load_or_create_key,
 };
 use anyhow::{Context as _, bail};
 use serde::Deserialize;
@@ -101,10 +101,33 @@ impl Session {
         Ok(Self { endpoint, context })
     }
 
-    /// Call the API on `node` (default: the first node that answers) and decode
-    /// the JSON response. Non-2xx responses become errors carrying the problem detail.
+    /// Call the cluster API on `node` (default: the first node that answers)
+    /// and decode the JSON response. Non-2xx responses become errors carrying
+    /// the problem detail.
     pub async fn call<T: DeserializeOwned>(
         &self,
+        node: Option<&str>,
+        method: Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> anyhow::Result<T> {
+        self.call_on(API_ALPN, node, method, path, body).await
+    }
+
+    /// Call the node API (§5.4) on `node`, or the first node that answers.
+    pub async fn call_node<T: DeserializeOwned>(
+        &self,
+        node: Option<&str>,
+        method: Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> anyhow::Result<T> {
+        self.call_on(NODE_ALPN, node, method, path, body).await
+    }
+
+    async fn call_on<T: DeserializeOwned>(
+        &self,
+        alpn: &[u8],
         node: Option<&str>,
         method: Method,
         path: &str,
@@ -113,7 +136,7 @@ impl Session {
         let names: Vec<String> = node.into_iter().map(str::to_owned).collect();
         let mut last = None;
         for node in self.nodes(&names)? {
-            match self.client(&node).await {
+            match self.client(&node, alpn).await {
                 Ok(client) => {
                     let body = body.map(serde_json::to_vec).transpose()?;
                     let resp = client
@@ -121,7 +144,11 @@ impl Session {
                         .await
                         .map_err(|e| enrollment_hint(e, &node.name))?;
                     if !resp.status().is_success() {
-                        bail!("{}", problem(resp.status().as_u16(), resp.body()));
+                        bail!(
+                            "{}: {}",
+                            node.name,
+                            problem(resp.status().as_u16(), resp.body())
+                        );
                     }
                     let bytes: &[u8] = if resp.body().is_empty() {
                         b"null"
@@ -135,6 +162,24 @@ impl Session {
             }
         }
         Err(last.unwrap_or_else(|| anyhow::anyhow!("context has no nodes")))
+    }
+
+    /// GET a node API path whose body is a stream (Server-Sent Events).
+    pub async fn stream_node(&self, node: &str, path: &str) -> anyhow::Result<Incoming> {
+        let node = self.nodes(&[node.to_owned()])?.pop().expect("one node");
+        let client = self.client(&node, NODE_ALPN).await?;
+        let resp = client
+            .request_streaming(Method::GET, path, None)
+            .await
+            .map_err(|e| enrollment_hint(e, &node.name))?;
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let body = http_body_util::BodyExt::collect(resp.into_body())
+                .await?
+                .to_bytes();
+            bail!("{}: {}", node.name, problem(status, &body));
+        }
+        Ok(resp.into_body())
     }
 
     /// The named nodes, or every node when `names` is empty.
@@ -155,18 +200,15 @@ impl Session {
             .collect()
     }
 
-    pub async fn client(&self, node: &NodeRef) -> anyhow::Result<Client> {
+    pub async fn client(&self, node: &NodeRef, alpn: &[u8]) -> anyhow::Result<Client> {
         let mut addr = EndpointAddr::new(node.node_id)
             .with_addrs(node.addrs.iter().copied().map(TransportAddr::Ip));
         if let Some(relay) = &node.relay {
             addr = addr.with_relay_url(relay.clone());
         }
-        tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            Client::connect(&self.endpoint, addr, API_ALPN),
-        )
-        .await
-        .with_context(|| format!("{}: timed out connecting", node.name))?
+        tokio::time::timeout(CONNECT_TIMEOUT, Client::connect(&self.endpoint, addr, alpn))
+            .await
+            .with_context(|| format!("{}: timed out connecting", node.name))?
     }
 
     pub async fn close(self) {

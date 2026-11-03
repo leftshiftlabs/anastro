@@ -2,6 +2,7 @@
 
 mod apid;
 mod enrollment;
+mod machined;
 mod relay;
 
 use clap::{Parser, Subcommand};
@@ -22,7 +23,7 @@ enum Role {
     /// Cluster API, dwfs/1, inference gateway and UI.
     Apid(apid::Args),
     /// Node API, config apply, service supervision, upgrades.
-    Machined,
+    Machined(machined::Args),
     /// Scheduler, reconcilers, DWFS GC and repacking (leader only).
     Schedd,
     /// Holds the cluster KEK; decrypts secrets for local consumers.
@@ -43,20 +44,23 @@ enum Role {
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     anastro_telemetry::init(cli.log_json);
+    // reqwest is built with `rustls-no-provider` (anastroctl picks ring), and
+    // features are shared across the workspace: every client needs a provider.
+    let _ = rustls::crypto::ring::default_provider().install_default();
 
     match cli.role {
         Role::Apid(args) => apid::run(args).await,
         Role::Relay(args) => relay::run(args).await,
+        Role::Machined(args) => machined::run(args).await,
         other => {
             let name = match other {
-                Role::Machined => "machined",
                 Role::Schedd => "schedd",
                 Role::Secretd => "secretd",
                 Role::Keyd => "keyd",
                 Role::Opd => "opd",
                 Role::Hostagent => "hostagent",
                 Role::Dwfsd => "dwfsd",
-                Role::Apid(_) | Role::Relay(_) => unreachable!(),
+                Role::Apid(_) | Role::Relay(_) | Role::Machined(_) => unreachable!(),
             };
             anyhow::bail!("role `{name}` is not implemented yet")
         }

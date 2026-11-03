@@ -469,6 +469,8 @@ Iroh (or the web session) authenticates *who*; `apid` and `machined` decide *wha
 |---|---|---|
 | `anastro/node/1` | `machined` on each node | Node operations (§5.4). Dialed per node. |
 | `anastro/api/1` | `apid` on each node | Cluster API over HTTP-on-iroh: machines, filesystems, hosts, capabilities, exec, threads, secrets, events. Any node serves it. |
+
+A node has one iroh identity (§5.1), so one endpoint, owned by `machined`. It serves `anastro/node/1` in process and passes every other ALPN's streams to the service behind it over a Unix socket that only `machined` can reach, prefixed with the peer's endpoint ID. The node API therefore keeps working when `apid` or Postgres is down, which is when it's needed most.
 | `anastro/agent/1` | `apid` | Worker agent stream: heartbeats, inventory, assignments, results. |
 | `dwfs/1` | `apid` | DWFS control API for runners: leases, head CAS, locations, retain sets, temp credentials (§13.10). |
 | `dwfs-key/1` | `keyd` | Lease-bound key unwrap, only with the built-in key provider (§13.13). |
@@ -509,6 +511,8 @@ EtcdMembers        EtcdRemoveMember
 BackupStatus       BackupNow          BackupVerifyNow
 Bootstrap          Join               Leave
 ```
+
+It depends on neither Postgres nor `apid`: callers are identified from the identity snapshot `apid` last wrote (§11.4), and its audit events go to the journal.
 
 ### 5.5 Discovering nodes: `anastroconfig`
 
@@ -978,10 +982,10 @@ Public default relays and n0 discovery are never used.
 
 Every node keeps a list of the endpoint IDs allowed to reach it: control-plane nodes, approved devices (§18.3), and enrolled host agents and runners.
 
-- **Postgres is the source of truth** (`auth.nodes`, `auth.devices`). A control-plane node registers its own key when `apid` starts; devices are added by approval (§18.3). Every node's `apid` re-reads the set every 2 seconds and writes it atomically to a file for the local relay, which has no database access and only reads it. Whoever can write the `auth` schema can enroll an endpoint; that is no more than they could already do, since `apid` and the database are the cluster's trust root.
+- **Postgres is the source of truth** (`auth.nodes`, `auth.devices`). A control-plane node registers its own key (which `machined` creates) when `apid` starts; devices are added by approval (§18.3). Every node's `apid` re-reads the set every 2 seconds and writes it atomically to two files: the endpoint IDs for the local relay, and each endpoint's identity and cluster role for `machined`. Neither reads the database. `machined` keeps using the last snapshot while Postgres or `apid` is down, so enrolled operators can still reach the node API; a revocation can't land then either, since it is a database write. Whoever can write the `auth` schema can enroll an endpoint; that is no more than they could already do, since `apid` and the database are the cluster's trust root.
 - **Relays** admit only enrolled endpoints. iroh's relay handshake proves key possession before the access check, so strangers can't use the cluster's relays for bandwidth or reach a node through them.
 - **iroh endpoints** reject unenrolled peers in the `after_handshake` hook, before any request is read. This is defense in depth below authorization (§18.5), not a replacement for it.
-- **Revocation takes effect within seconds on every node.** Relays disconnect a revoked endpoint, and `apid` closes its open connections, as soon as the set changes.
+- **Revocation takes effect within seconds on every node.** Relays disconnect a revoked endpoint, and `machined` closes its open connections, as soon as the set changes.
 - **Metadata.** Cloudflare and the relays can see which endpoints talk, when, and how much. Payloads are end-to-end encrypted between the two endpoints.
 
 ---

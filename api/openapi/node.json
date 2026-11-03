@@ -1,0 +1,556 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Anastro node API",
+    "description": "Node operations served by machined over iroh (anastro/node/1).",
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    },
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/v1/health": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Degraded when any of the node's services isn't active.",
+        "operationId": "node_health",
+        "responses": {
+          "200": {
+            "description": "Every service is active",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeHealth"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Some service isn't",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeHealth"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:viewer"
+        ]
+      }
+    },
+    "/v1/postgres": {
+      "get": {
+        "tags": [
+          "postgres"
+        ],
+        "summary": "Every member as this node's Patroni sees it.",
+        "operationId": "postgres_status",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PostgresStatus"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Patroni isn't answering",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:viewer"
+        ]
+      }
+    },
+    "/v1/postgres/switchover": {
+      "post": {
+        "tags": [
+          "postgres"
+        ],
+        "summary": "Planned switchover: hand the primary role to another member with no lost\nwrites. Patroni refuses unless the target is a healthy, caught-up standby.",
+        "operationId": "postgres_switchover",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Switchover"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwitchoverResult"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Single mode, or Patroni refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Patroni isn't answering",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:operator"
+        ]
+      }
+    },
+    "/v1/services": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "list_services",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ServiceInfo"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:viewer"
+        ]
+      }
+    },
+    "/v1/services/{name}/logs": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "A service's journal, as `log` Server-Sent Events carrying a `LogEntry`.",
+        "operationId": "service_logs",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "lines",
+            "in": "query",
+            "description": "How many past entries to send first (default 100, at most 10000).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "follow",
+            "in": "query",
+            "description": "Keep sending new entries until the client goes away.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogEntry"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:operator"
+        ]
+      }
+    },
+    "/v1/services/{name}/restart": {
+      "post": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Restart a service and wait for systemd to finish the job.",
+        "operationId": "restart_service",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "A name from `GET /v1/services`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Restarted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceInfo"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "systemd couldn't restart it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:operator"
+        ]
+      }
+    },
+    "/v1/version": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "node_version",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeVersion"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:viewer"
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "HealthStatus": {
+        "type": "string",
+        "enum": [
+          "ok",
+          "degraded"
+        ]
+      },
+      "LogEntry": {
+        "type": "object",
+        "description": "One journal entry, sent as a `log` Server-Sent Event.",
+        "required": [
+          "time",
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "priority": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "syslog priority: 0 (emergency) to 7 (debug).",
+            "minimum": 0
+          },
+          "time": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "NodeHealth": {
+        "type": "object",
+        "required": [
+          "node",
+          "status",
+          "failing"
+        ],
+        "properties": {
+          "failing": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Services that aren't active."
+          },
+          "node": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/HealthStatus"
+          }
+        }
+      },
+      "NodeVersion": {
+        "type": "object",
+        "required": [
+          "node",
+          "version"
+        ],
+        "properties": {
+          "git_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        }
+      },
+      "PostgresMember": {
+        "type": "object",
+        "required": [
+          "name",
+          "role",
+          "state"
+        ],
+        "properties": {
+          "lag_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Replication lag in bytes, for replicas.",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string",
+            "description": "`leader`, `sync_standby` or `replica` (`primary` in single mode)."
+          },
+          "state": {
+            "type": "string",
+            "description": "`running`, `streaming`, `stopped`, …"
+          },
+          "timeline": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "PostgresMode": {
+        "type": "string",
+        "enum": [
+          "single",
+          "ha"
+        ]
+      },
+      "PostgresStatus": {
+        "type": "object",
+        "required": [
+          "mode",
+          "members"
+        ],
+        "properties": {
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PostgresMember"
+            }
+          },
+          "mode": {
+            "$ref": "#/components/schemas/PostgresMode"
+          }
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "description": "RFC 9457 problem details.",
+        "required": [
+          "title",
+          "status"
+        ],
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "instance": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        }
+      },
+      "ServiceInfo": {
+        "type": "object",
+        "description": "A systemd unit `machined` manages.",
+        "required": [
+          "name",
+          "unit",
+          "active_state",
+          "sub_state"
+        ],
+        "properties": {
+          "active_state": {
+            "type": "string",
+            "description": "systemd's `ActiveState`: `active`, `inactive`, `failed`, `activating`, …"
+          },
+          "main_pid": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string",
+            "description": "What the node API calls it: `apid`, `postgres`, `etcd`, …"
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it last entered `active`."
+          },
+          "sub_state": {
+            "type": "string"
+          },
+          "unit": {
+            "type": "string"
+          }
+        }
+      },
+      "Switchover": {
+        "type": "object",
+        "properties": {
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The member to promote. Default: Patroni picks a healthy sync standby."
+          }
+        }
+      },
+      "SwitchoverResult": {
+        "type": "object",
+        "required": [
+          "from"
+        ],
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The new leader, once Patroni reports one."
+          }
+        }
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "system",
+      "description": "Version, health, services and logs"
+    },
+    {
+      "name": "postgres",
+      "description": "This node's view of the database cluster"
+    }
+  ]
+}

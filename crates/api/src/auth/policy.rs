@@ -29,7 +29,9 @@ pub const ROLES: &[(&str, Option<&str>)] = &[
     ("node", None),
 ];
 
-const HEADER: &str = "// Generated from the x-roles in api/openapi/cluster.json by `cargo xtask codegen`. Do not edit.\n";
+fn header(source: &str) -> String {
+    format!("// Generated from the x-roles in {source} by `cargo xtask codegen`. Do not edit.\n")
+}
 
 #[derive(Debug, Clone)]
 pub struct Operation {
@@ -90,8 +92,8 @@ pub fn operations(spec: &OpenApi) -> anyhow::Result<Vec<Operation>> {
     Ok(ops)
 }
 
-pub fn policies(ops: &[Operation]) -> String {
-    let mut out = String::from(HEADER);
+pub fn policies(ops: &[Operation], source: &str) -> String {
+    let mut out = header(source);
     for op in ops {
         for role in &op.roles {
             let principal = match role.as_str() {
@@ -109,10 +111,10 @@ pub fn policies(ops: &[Operation]) -> String {
     out
 }
 
-pub fn schema(ops: &[Operation]) -> String {
+pub fn schema(ops: &[Operation], source: &str) -> String {
     let actions: Vec<String> = ops.iter().map(|op| format!("{:?}", op.id)).collect();
     format!(
-        "{HEADER}
+        "{}
 entity Role in [Role];
 entity User in [Role];
 entity Node in [Role];
@@ -124,6 +126,7 @@ action {} appliesTo {{
   resource: [Cluster],
 }};
 ",
+        header(source),
         actions.join(",\n  ")
     )
 }
@@ -139,8 +142,9 @@ pub struct Policies {
 impl Policies {
     pub fn from_spec(spec: &OpenApi) -> anyhow::Result<Self> {
         let ops = operations(spec)?;
-        let (schema, _) = Schema::from_cedarschema_str(&schema(&ops)).context("cedar schema")?;
-        let set = PolicySet::from_str(&policies(&ops)).context("cedar policies")?;
+        let (schema, _) =
+            Schema::from_cedarschema_str(&schema(&ops, "")).context("cedar schema")?;
+        let set = PolicySet::from_str(&policies(&ops, "")).context("cedar policies")?;
         let result = Validator::new(schema.clone()).validate(&set, ValidationMode::Strict);
         if !result.validation_passed() {
             bail!("cedar policies don't validate: {result}");

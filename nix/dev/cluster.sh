@@ -80,7 +80,7 @@ start_node() {
   echo "started $n (ssh 127.0.0.1:$((2220 + $(index "$n"))), apid 127.0.0.1:$((8440 + $(index "$n"))))"
 }
 
-node_id() { ssh "${ssh_opts[@]}" -p $((2220 + $(index "$1"))) root@127.0.0.1 cat /var/lib/anastro/iroh.id 2>/dev/null; }
+node_id() { ssh "${ssh_opts[@]}" -p $((2220 + $(index "$1"))) root@127.0.0.1 cat /var/lib/anastro-node/iroh.id 2>/dev/null; }
 
 # This machine's device key becomes the first cluster admin (§18.3): apid applies
 # /anastro-dev/bootstrap-admin while the cluster has no users.
@@ -162,7 +162,7 @@ cmd_deploy() {
   for n in $(nodes); do
     alive "$n" || continue
     ssh "${ssh_opts[@]}" -p $((2220 + $(index "$n"))) root@127.0.0.1 \
-      'systemctl restart anastro-apid.service; systemctl try-restart anastro-relay.service' &&
+      'systemctl restart anastro-machined.service anastro-apid.service; systemctl try-restart anastro-relay.service' &&
       echo "restarted anastrod on $n"
   done
 }

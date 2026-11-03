@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use anastro_iroh_transport::{
-    API_ALPN, Client, Endpoint, EndpointAddr, Enrolled, Options, Peer, Relay, RelayUrl, SecretKey,
-    bind, load_or_create_key, serve,
+    API_ALPN, Client, Endpoint, EndpointAddr, Enrolled, Handler, NODE_ALPN, Options, Peer, Relay,
+    RelayUrl, SecretKey, bind, load_or_create_key, serve, serve_forwarded,
 };
 use axum::{Extension, Router, routing::get};
 
@@ -11,6 +11,10 @@ fn app() -> Router {
         "/whoami",
         get(|Extension(Peer(id)): Extension<Peer>| async move { id.to_string() }),
     )
+}
+
+fn api() -> Vec<(&'static [u8], Handler)> {
+    vec![(API_ALPN, Handler::Router(app()))]
 }
 
 fn local() -> Options {
@@ -41,7 +45,7 @@ async fn whoami(
 async fn http_over_iroh_sees_the_peer() {
     let server = bind(SecretKey::generate(), &local()).await.unwrap();
     let addr = direct(&server);
-    let router = serve(server, API_ALPN, app(), None);
+    let router = serve(server, api(), None);
 
     let key = SecretKey::generate();
     let id = key.public();
@@ -66,7 +70,7 @@ async fn unenrolled_peers_are_rejected_after_the_handshake() {
     };
     let server = bind(SecretKey::generate(), &opts).await.unwrap();
     let addr = direct(&server);
-    let router = serve(server, API_ALPN, app(), Some(enrolled));
+    let router = serve(server, api(), Some(enrolled));
 
     assert_eq!(
         whoami(friend.clone(), &local(), addr.clone())
@@ -92,7 +96,7 @@ async fn revoking_a_peer_closes_its_live_connection() {
     };
     let server = bind(SecretKey::generate(), &opts).await.unwrap();
     let addr = direct(&server);
-    let router = serve(server, API_ALPN, app(), Some(enrolled));
+    let router = serve(server, api(), Some(enrolled));
 
     let ep = bind(friend, &local()).await.unwrap();
     let client = Client::connect(&ep, addr, API_ALPN).await.unwrap();
@@ -109,6 +113,52 @@ async fn revoking_a_peer_closes_its_live_connection() {
     }
     assert!(closed, "revoked peer kept its connection");
     router.shutdown().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// One endpoint, two ALPNs: one served in process, one handed to another
+/// process over a Unix socket. Both see the iroh peer.
+#[tokio::test]
+async fn forwarded_streams_carry_the_peer() {
+    let dir = tempdir();
+    let socket = dir.join("api.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let forwarded = tokio::spawn(serve_forwarded(
+        listener,
+        Router::new().route(
+            "/whoami",
+            get(|Extension(Peer(id)): Extension<Peer>| async move { format!("api {id}") }),
+        ),
+    ));
+
+    let server = bind(SecretKey::generate(), &local()).await.unwrap();
+    let addr = direct(&server);
+    let router = serve(
+        server,
+        vec![
+            (NODE_ALPN, Handler::Router(app())),
+            (API_ALPN, Handler::Forward(socket)),
+        ],
+        None,
+    );
+
+    let key = SecretKey::generate();
+    let id = key.public();
+    let ep = bind(key, &local()).await.unwrap();
+    let node = Client::connect(&ep, addr.clone(), NODE_ALPN).await.unwrap();
+    let api = Client::connect(&ep, addr, API_ALPN).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            node.get("/whoami").await.unwrap().body(),
+            id.to_string().as_bytes()
+        );
+        assert_eq!(
+            api.get("/whoami").await.unwrap().body(),
+            format!("api {id}").as_bytes()
+        );
+    }
+    router.shutdown().await.unwrap();
+    forwarded.abort();
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -145,7 +195,7 @@ async fn reachable_through_pinned_relay_by_enrolled_peers_only() {
         .await
         .expect("node registers with its home relay");
     let addr = EndpointAddr::new(node.id()).with_relay_url(url);
-    let router = serve(node, API_ALPN, app(), Some(node_enrolled));
+    let router = serve(node, api(), Some(node_enrolled));
 
     assert_eq!(
         whoami(friend.clone(), &local(), addr.clone())

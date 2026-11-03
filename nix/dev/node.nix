@@ -27,6 +27,7 @@ in
     bootstrapAdminFile = "/anastro-dev/bootstrap-admin";
   };
   systemd.services.anastro-apid.unitConfig.RequiresMountsFor = "/anastro-dev";
+  systemd.services.anastro-machined.unitConfig.RequiresMountsFor = "/anastro-dev";
 
   virtualisation.sharedDirectories.anastro-dev = {
     source = ''"$ANASTRO_DEV_DIR"'';

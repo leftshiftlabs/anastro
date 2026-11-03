@@ -6,13 +6,13 @@ Spec: [`docs/spec.md`](docs/spec.md).
 
 ```
 crates/
-  anastrod/     multi-call daemon; roles: apid, relay (implemented), machined, schedd, … (stubs)
-  anastroctl/   operator CLI: validate, config render, health / api get over iroh
-  api/          axum routers + utoipa; source of api/openapi/cluster.json
+  anastrod/     multi-call daemon; roles: apid, machined, relay (implemented), schedd, … (stubs)
+  anastroctl/   operator CLI: validate, config render; cluster and node operations over iroh
+  api/          axum routers + utoipa; source of api/openapi/{cluster,node}.json and api/policies
   api-types/    shared request/response types
   config/       anastro.toml types, merge, validation, JSON Schema
   db/           sqlx pool + migrations; multi-host primary discovery (§6.2)
-  iroh-transport/  HTTP/1.1 over iroh streams (anastro/api/1), enrolled-endpoint checks, relay server
+  iroh-transport/  HTTP/1.1 over iroh streams, forwarding to apid, enrolled-endpoint checks, relay server
   telemetry/    tracing setup
   xtask/        codegen + drift check
 agents/         Pi Durable sidecar (Bun, Hono + zod-openapi) → api/openapi/agents.json
@@ -22,7 +22,7 @@ schema/         JSON Schema for anastro.toml
 examples/       prod (3 CP nodes) and single-node config repos
 nix/
   package.nix   anastrod + anastroctl
-  modules/      NixOS module: Postgres (single) or Patroni + etcd (HA), apid
+  modules/      NixOS module: Postgres (single) or Patroni + etcd (HA), machined, apid, relay
   clusters/     config repos for local VM clusters: single (1 node), ha (3 nodes)
   cluster.nix   config repo → one QEMU VM per node on a shared network
   tests/        NixOS VM tests (§16.3)
@@ -33,7 +33,8 @@ nix/
 
 ```sh
 nix develop            # or `direnv allow`
-just apid              # local Postgres in .data/pg + apid on 127.0.0.1:7443 (HTTP), :7444 (iroh)
+just apid              # local Postgres in .data/pg + apid on 127.0.0.1:7443 (HTTP)
+just machined          # iroh on 127.0.0.1:7444: node API, and apid's API forwarded
 just web               # UI on :5173, proxied to apid
 just agents            # sidecar on 127.0.0.1:7445
 ```
@@ -51,12 +52,13 @@ needs an `aarch64-linux` builder (nix-darwin `nix.linux-builder`) and runs QEMU
 with Hypervisor.framework; on Linux it uses KVM.
 
 ```sh
-just cluster up ha       # 3 nodes: etcd + Patroni + apid on each; or `up single`
+just cluster up ha       # 3 nodes: etcd + Patroni + machined + apid on each; or `up single`
 just cluster status      # per-node health
 just cluster deploy      # cross-build anastrod (seconds) and restart it on every node
 just ctl health          # anastroctl over iroh to every node
 just ctl whoami          # this Mac's device is the bootstrap admin
 just ctl devices list    # approve another device: `anastroctl login` there, `just ctl devices approve <code>` here
+just ctl services        # node API (§5.4): also version, restart, logs -f, postgres status|switchover
 just cluster ssh cp1     # root shell; e.g. `patronictl list`
 just cluster crash cp1   # hard-kill a VM; `just cluster start cp1` to bring it back
 just cluster down        # keep state; `destroy` to wipe it
@@ -71,8 +73,10 @@ Only changes under `nix/` do. To add a cluster shape, add a config repo under
 `nix/clusters/`. Nodes are numbered in name order and node *n* must use
 `192.168.1.n`.
 
-Only enrolled endpoints get in over iroh (§11.4): nodes register themselves in
-Postgres, and `up` makes this Mac's device key (`.data/cluster/device.key`) the
+Each node's iroh endpoint belongs to `machined`, which serves the node API and
+forwards cluster API streams to `apid` over a Unix socket, so node operations
+work while Postgres or `apid` is down. Only enrolled endpoints get in (§11.4):
+nodes register themselves in Postgres, and `up` makes this Mac's device key (`.data/cluster/device.key`) the
 first cluster admin through the bootstrap-admin file (§18.3). In the `ha` cluster each node also runs
 its own relay on `192.168.1.n:3340`, pinned as its home relay (§11.3). The Mac reaches
 nodes directly; the VM test proves the relay-only path with direct UDP blocked.
@@ -84,6 +88,6 @@ VM tests boot the same clusters with the nix-built package:
 
 ```sh
 just vm-test single      # boot, migrate, restart
-just vm-test ha          # bootstrap, enrollment, relay-only paths, revocation, failover, rejoin
+just vm-test ha          # bootstrap, enrollment, relay-only paths, revocation, node API, switchover, failover, rejoin
 just vm-repl ha          # same VMs with the NixOS test REPL
 ```

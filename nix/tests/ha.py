@@ -43,8 +43,8 @@ def write(m):
 def node_ids():
     ids = {}
     for name, node in nodes.items():
-        node.wait_for_file("/var/lib/anastro/iroh.id")
-        ids[name] = node.succeed("cat /var/lib/anastro/iroh.id").strip()
+        node.wait_for_file("/var/lib/anastro-node/iroh.id")
+        ids[name] = node.succeed("cat /var/lib/anastro-node/iroh.id").strip()
     return ids
 
 
@@ -97,6 +97,11 @@ def login(m, who, approver):
     ).strip()
     m.succeed(anastroctl(approver, "relay", f"devices approve {code.lower()}"))
     m.wait_until_succeeds(f"grep -q 'Approved.' {out}", timeout=30)
+
+
+def sync_standby(m):
+    members = json.loads(m.succeed("patronictl list -f json"))
+    return next(x["Member"] for x in members if x["Role"] == "Sync Standby")
 
 
 def block_direct_udp(m):
@@ -156,6 +161,36 @@ with subtest("devices: a new device logs in, is approved, and revocation reaches
     cp1.succeed(ctl("operator", "relay"))
     for m in nodes.values():
         m.succeed("nft delete table inet test_block")
+
+with subtest("node API: services, logs and restart work with apid down"):
+    out = cp1.succeed(anastroctl("operator", "both", "version"))
+    for name in nodes:
+        assert f"{name} " in out, out
+    out = cp1.succeed(anastroctl("operator", "both", "services -n cp2"))
+    for service in ("apid", "postgres", "etcd", "relay"):
+        assert f" {service} " in out, out
+    cp2.succeed("systemctl stop anastro-apid")
+    out = cp1.fail(anastroctl("operator", "both", "services -n cp2"))
+    assert "inactive/dead" in out, out
+    cp1.fail(ctl("operator", "both", "cp2"))
+    cp1.succeed(anastroctl("operator", "both", "restart apid -n cp2"))
+    cp1.wait_until_succeeds(anastroctl("operator", "both", "services -n cp2"), timeout=30)
+    logs = cp1.succeed(anastroctl("operator", "both", "logs apid -n cp2 --lines 200"))
+    assert "serving anastro/api/1 streams from machined" in logs, logs
+    out = cp1.fail(anastroctl("stranger", "both", "version -n cp2") + " 2>&1")
+    assert "run `anastroctl login`" in out, out
+
+with subtest("node API: a planned switchover moves the primary without losing writes"):
+    old, target = leader(cp1), sync_standby(cp1)
+    status = cp1.succeed(anastroctl("operator", "both", "postgres status"))
+    assert old in status and "leader" in status, status
+    out = cp1.succeed(anastroctl("operator", "both", f"postgres switchover --to {target}"))
+    assert f"switched over from {old} to {target}" in out, out
+    wait_cluster(cp1, 2)
+    assert leader(cp1) == target
+    for m in nodes.values():
+        healthy(m)
+    write(cp1)
 
 with subtest("primary crash: Patroni fails over, apid follows the new primary"):
     old = leader(cp1)

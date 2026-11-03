@@ -1,0 +1,330 @@
+use std::time::Duration;
+
+use anastro_api_types::{HealthStatus, LogEntry, NodeHealth, NodeVersion, Problem, ServiceInfo};
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use futures::Stream;
+use serde::Deserialize;
+use time::OffsetDateTime;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use utoipa::IntoParams;
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+use super::NodeState;
+use crate::ApiError;
+
+const RESTART_TIMEOUT: Duration = Duration::from_secs(90);
+const MAX_LINES: u32 = 10_000;
+
+pub fn router() -> OpenApiRouter<NodeState> {
+    OpenApiRouter::new()
+        .routes(routes!(version))
+        .routes(routes!(health))
+        .routes(routes!(list_services))
+        .routes(routes!(restart_service))
+        .routes(routes!(service_logs))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/version",
+    tag = "system",
+    operation_id = "node_version",
+    extensions(("x-roles" = json!(["cluster:viewer"]))),
+    responses((status = 200, body = NodeVersion))
+)]
+async fn version(State(state): State<NodeState>) -> Json<NodeVersion> {
+    Json(NodeVersion {
+        node: state.node,
+        version: env!("CARGO_PKG_VERSION").into(),
+        git_sha: option_env!("ANASTRO_GIT_SHA").map(Into::into),
+    })
+}
+
+/// Degraded when any of the node's services isn't active.
+#[utoipa::path(
+    get,
+    path = "/v1/health",
+    tag = "system",
+    operation_id = "node_health",
+    extensions(("x-roles" = json!(["cluster:viewer"]))),
+    responses(
+        (status = 200, description = "Every service is active", body = NodeHealth),
+        (status = 503, description = "Some service isn't", body = NodeHealth),
+    )
+)]
+async fn health(
+    State(state): State<NodeState>,
+) -> Result<(StatusCode, Json<NodeHealth>), ApiError> {
+    let failing: Vec<String> = services(&state)
+        .await?
+        .into_iter()
+        .filter(|s| s.active_state != "active")
+        .map(|s| s.name)
+        .collect();
+    let (code, status) = if failing.is_empty() {
+        (StatusCode::OK, HealthStatus::Ok)
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, HealthStatus::Degraded)
+    };
+    Ok((
+        code,
+        Json(NodeHealth {
+            node: state.node,
+            status,
+            failing,
+        }),
+    ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/services",
+    tag = "system",
+    operation_id = "list_services",
+    extensions(("x-roles" = json!(["cluster:viewer"]))),
+    responses((status = 200, body = Vec<ServiceInfo>))
+)]
+async fn list_services(State(state): State<NodeState>) -> Result<Json<Vec<ServiceInfo>>, ApiError> {
+    Ok(Json(services(&state).await?))
+}
+
+/// Restart a service and wait for systemd to finish the job.
+#[utoipa::path(
+    post,
+    path = "/v1/services/{name}/restart",
+    tag = "system",
+    operation_id = "restart_service",
+    extensions(("x-roles" = json!(["cluster:operator"]))),
+    params(("name" = String, Path, description = "A name from `GET /v1/services`")),
+    responses(
+        (status = 200, description = "Restarted", body = ServiceInfo),
+        (status = 404, body = Problem),
+        (status = 500, description = "systemd couldn't restart it", body = Problem),
+    )
+)]
+async fn restart_service(
+    State(state): State<NodeState>,
+    Path(name): Path<String>,
+) -> Result<Json<ServiceInfo>, ApiError> {
+    let unit = unit(&state, &name)?;
+    tracing::info!(service = name, unit, "restarting");
+    let out = tokio::time::timeout(
+        RESTART_TIMEOUT,
+        Command::new("systemctl").args(["restart", unit]).output(),
+    )
+    .await
+    .map_err(|_| ApiError::new(StatusCode::GATEWAY_TIMEOUT, "restart is taking too long"))?
+    .map_err(|e| internal(format!("systemctl: {e}")))?;
+    if !out.status.success() {
+        return Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        ));
+    }
+    Ok(Json(show(&name, unit).await?))
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct LogsQuery {
+    /// How many past entries to send first (default 100, at most 10000).
+    lines: Option<u32>,
+    /// Keep sending new entries until the client goes away.
+    #[serde(default)]
+    follow: bool,
+}
+
+/// A service's journal, as `log` Server-Sent Events carrying a `LogEntry`.
+#[utoipa::path(
+    get,
+    path = "/v1/services/{name}/logs",
+    tag = "system",
+    operation_id = "service_logs",
+    extensions(("x-roles" = json!(["cluster:operator"]))),
+    params(("name" = String, Path), LogsQuery),
+    responses(
+        (status = 200, content_type = "text/event-stream", body = LogEntry),
+        (status = 404, body = Problem),
+    )
+)]
+async fn service_logs(
+    State(state): State<NodeState>,
+    Path(name): Path<String>,
+    Query(q): Query<LogsQuery>,
+) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, ApiError> {
+    let unit = unit(&state, &name)?;
+    let lines = q.lines.unwrap_or(100).min(MAX_LINES).to_string();
+    let mut cmd = Command::new("journalctl");
+    cmd.args([
+        "--unit",
+        unit,
+        "--output=json",
+        "--no-pager",
+        "--lines",
+        &lines,
+    ]);
+    if q.follow {
+        cmd.arg("--follow");
+    }
+    let mut child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| internal(format!("journalctl: {e}")))?;
+    let stdout = child.stdout.take().expect("piped");
+    // The child lives as long as the stream: when the client goes away, the
+    // stream is dropped and journalctl is killed.
+    let stream = futures::stream::unfold(
+        (BufReader::new(stdout).lines(), child),
+        |(mut lines, child)| async move {
+            loop {
+                match lines.next_line().await {
+                    Ok(Some(line)) => {
+                        if let Some(entry) = parse_entry(&line) {
+                            let event = Event::default()
+                                .event("log")
+                                .json_data(entry)
+                                .expect("log entries serialize");
+                            return Some((Ok(event), (lines, child)));
+                        }
+                    }
+                    Ok(None) | Err(_) => return None,
+                }
+            }
+        },
+    );
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+fn parse_entry(line: &str) -> Option<LogEntry> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let micros: i128 = v["__REALTIME_TIMESTAMP"].as_str()?.parse().ok()?;
+    let time = OffsetDateTime::from_unix_timestamp_nanos(micros * 1000).ok()?;
+    // journald sends non-UTF-8 messages as an array of bytes.
+    let message = match &v["MESSAGE"] {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(bytes) => String::from_utf8_lossy(
+            &bytes
+                .iter()
+                .filter_map(|b| b.as_u64().map(|b| b as u8))
+                .collect::<Vec<u8>>(),
+        )
+        .into_owned(),
+        _ => String::new(),
+    };
+    let priority = v["PRIORITY"].as_str().and_then(|p| p.parse().ok());
+    Some(LogEntry {
+        time,
+        priority,
+        message,
+    })
+}
+
+fn unit<'a>(state: &'a NodeState, name: &str) -> Result<&'a str, ApiError> {
+    state.unit(name).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("no service {name:?} on this node"),
+        )
+    })
+}
+
+pub(super) async fn services(state: &NodeState) -> Result<Vec<ServiceInfo>, ApiError> {
+    let mut out = Vec::with_capacity(state.services.len());
+    for (name, unit) in &state.services {
+        out.push(show(name, unit).await?);
+    }
+    Ok(out)
+}
+
+pub(super) async fn show(name: &str, unit: &str) -> Result<ServiceInfo, ApiError> {
+    let out = Command::new("systemctl")
+        .args([
+            "show",
+            "--timestamp=unix",
+            "--property=ActiveState,SubState,MainPID,ActiveEnterTimestamp",
+            unit,
+        ])
+        .output()
+        .await
+        .map_err(|e| internal(format!("systemctl: {e}")))?;
+    if !out.status.success() {
+        return Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        ));
+    }
+    Ok(parse_show(
+        name,
+        unit,
+        &String::from_utf8_lossy(&out.stdout),
+    ))
+}
+
+fn parse_show(name: &str, unit: &str, text: &str) -> ServiceInfo {
+    let get = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+            .unwrap_or("")
+    };
+    ServiceInfo {
+        name: name.to_owned(),
+        unit: unit.to_owned(),
+        active_state: get("ActiveState").to_owned(),
+        sub_state: get("SubState").to_owned(),
+        since: get("ActiveEnterTimestamp")
+            .strip_prefix('@')
+            .and_then(|s| s.parse().ok())
+            .and_then(|s| OffsetDateTime::from_unix_timestamp(s).ok()),
+        main_pid: get("MainPID").parse().ok().filter(|&p| p != 0),
+    }
+}
+
+fn internal(e: impl std::fmt::Display) -> ApiError {
+    tracing::error!(error = %e, "node operation");
+    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_systemctl_show() {
+        let s = parse_show(
+            "apid",
+            "anastro-apid.service",
+            "MainPID=812\nActiveState=active\nSubState=running\nActiveEnterTimestamp=@1700000000\n",
+        );
+        assert_eq!(s.active_state, "active");
+        assert_eq!(s.sub_state, "running");
+        assert_eq!(s.main_pid, Some(812));
+        assert_eq!(s.since.unwrap().unix_timestamp(), 1_700_000_000);
+
+        let s = parse_show(
+            "relay",
+            "anastro-relay.service",
+            "MainPID=0\nActiveState=inactive\nSubState=dead\nActiveEnterTimestamp=\n",
+        );
+        assert_eq!((s.main_pid, s.since), (None, None));
+    }
+
+    #[test]
+    fn parses_journal_entries() {
+        let e = parse_entry(
+            r#"{"__REALTIME_TIMESTAMP":"1700000000123456","PRIORITY":"6","MESSAGE":"hello"}"#,
+        )
+        .unwrap();
+        assert_eq!(e.message, "hello");
+        assert_eq!(e.priority, Some(6));
+        assert_eq!(e.time.unix_timestamp(), 1_700_000_000);
+        let e = parse_entry(r#"{"__REALTIME_TIMESTAMP":"1","MESSAGE":[104,105,255]}"#).unwrap();
+        assert_eq!(e.message, "hi\u{fffd}");
+        assert!(parse_entry("not json").is_none());
+    }
+}

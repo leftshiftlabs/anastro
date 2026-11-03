@@ -1,4 +1,4 @@
-use anastro_api::{AppState, ServeOptions, app, cluster_openapi, cluster_policies};
+use anastro_api::{AppState, ServeOptions, app, cluster_openapi, node_openapi, policies};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
@@ -39,5 +39,6 @@ async fn serves_its_own_spec() {
 
 #[test]
 fn every_operation_compiles_to_a_policy() {
-    cluster_policies(&cluster_openapi()).unwrap();
+    policies(&cluster_openapi(), "cluster.json").unwrap();
+    policies(&node_openapi(), "node.json").unwrap();
 }

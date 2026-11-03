@@ -1,0 +1,18 @@
+// Generated from the x-roles in api/openapi/node.json by `cargo xtask codegen`. Do not edit.
+
+entity Role in [Role];
+entity User in [Role];
+entity Node in [Role];
+entity Anonymous;
+entity Cluster;
+
+action "list_services",
+  "node_health",
+  "node_version",
+  "postgres_status",
+  "postgres_switchover",
+  "restart_service",
+  "service_logs" appliesTo {
+  principal: [User, Node, Anonymous],
+  resource: [Cluster],
+};

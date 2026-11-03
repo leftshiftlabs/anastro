@@ -29,12 +29,22 @@ db-reset: db-down
     rm -rf "{{pgdata}}"
     just db-up
 
-# apid on 127.0.0.1:7443 (HTTP) and 127.0.0.1:7444 (iroh) with the local database.
+# apid on 127.0.0.1:7443 (HTTP) with the local database; `just machined` serves it over iroh.
 # The device ID in .data/iroh/bootstrap-admin (if any) becomes the first admin.
 apid: db-up
-    cargo run -p anastrod -- apid --database-url "{{db_url}}" --node-name local \
-      --iroh-listen 127.0.0.1:7444 --iroh-key "{{justfile_directory()}}/.data/iroh/apid.key" --iroh-allow-any \
+    mkdir -p "{{justfile_directory()}}/.data/run"
+    cargo run -p anastrod -- apid --database-url "{{db_url}}" \
+      --socket "{{justfile_directory()}}/.data/run/apid.sock" \
+      --node-name local --node-id-file "{{justfile_directory()}}/.data/iroh/node.id" \
+      --identities-file "{{justfile_directory()}}/.data/iroh/identities.json" \
       --bootstrap-admin-file "{{justfile_directory()}}/.data/iroh/bootstrap-admin"
+
+# The node's iroh endpoint on 127.0.0.1:7444: the node API, and apid's API forwarded.
+machined:
+    cargo run -p anastrod -- machined --node-name local --iroh-listen 127.0.0.1:7444 \
+      --iroh-key "{{justfile_directory()}}/.data/iroh/node.key" \
+      --identities "{{justfile_directory()}}/.data/iroh/identities.json" \
+      --apid-socket "{{justfile_directory()}}/.data/run/apid.sock" --iroh-allow-any
 
 # Vite dev server for the UI (proxies the API to apid).
 web:

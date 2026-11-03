@@ -4,7 +4,7 @@
 
 use anastro_api::auth::Principal;
 use anastro_api::auth::policy::{AUTHENTICATED, Operation, PUBLIC, Policies, ROLES, operations};
-use anastro_api::cluster_openapi;
+use anastro_api::{cluster_openapi, node_openapi};
 
 fn principals() -> Vec<(Principal, Vec<&'static str>)> {
     let user = |role: Option<&str>| Principal::User {
@@ -47,9 +47,14 @@ fn expected(op: &Operation, principal: &Principal, held: &[&str]) -> bool {
 
 #[test]
 fn every_role_on_every_operation() {
-    let spec = cluster_openapi();
-    let policies = Policies::from_spec(&spec).unwrap();
-    let ops = operations(&spec).unwrap();
+    for spec in [cluster_openapi(), node_openapi()] {
+        check_spec(&spec);
+    }
+}
+
+fn check_spec(spec: &utoipa::openapi::OpenApi) {
+    let policies = Policies::from_spec(spec).unwrap();
+    let ops = operations(spec).unwrap();
     assert!(!ops.is_empty());
     for op in &ops {
         assert_eq!(

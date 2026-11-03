@@ -1,5 +1,8 @@
 //! Users, devices and node identities (`auth` schema, §18).
 
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -12,7 +15,8 @@ pub const LOGIN_TTL: time::Duration = time::Duration::minutes(10);
 pub const MAX_PENDING_LOGINS: i64 = 100;
 
 /// Who an iroh endpoint authenticates as.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Identity {
     User {
         id: Uuid,
@@ -56,17 +60,34 @@ pub async fn identify(pool: &PgPool, endpoint_id: &str) -> Result<Option<Identit
     }))
 }
 
-/// Every endpoint allowed past the iroh handshake and the relays (§11.4).
-pub async fn enrolled_endpoints(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
-    let rows: Vec<(String,)> = sqlx::query_as(concat!(
-        "select endpoint_id from auth.nodes union \
-         select d.endpoint_id from auth.devices d join auth.users u on u.id = d.user_id where ",
-        active_device!(),
-        " order by 1"
+/// Every endpoint allowed past the iroh handshake and the relays, and who it
+/// is (§11.4): nodes and active devices.
+pub async fn identities(pool: &PgPool) -> Result<BTreeMap<String, Identity>, sqlx::Error> {
+    let devices: Vec<(String, Uuid, String, Option<String>)> = sqlx::query_as(concat!(
+        "select d.endpoint_id, u.id, u.name, u.cluster_role from auth.devices d \
+         join auth.users u on u.id = d.user_id where ",
+        active_device!()
     ))
     .fetch_all(pool)
     .await?;
-    Ok(rows.into_iter().map(|(id,)| id).collect())
+    let nodes: Vec<(String, String)> = sqlx::query_as("select endpoint_id, name from auth.nodes")
+        .fetch_all(pool)
+        .await?;
+    let mut out = BTreeMap::new();
+    for (device, id, name, cluster_role) in devices {
+        let user = Identity::User {
+            id,
+            name,
+            cluster_role,
+            device: device.clone(),
+        };
+        out.insert(device, user);
+    }
+    // A node key is never also a device (`add_device`), but if it were, it's the node.
+    for (endpoint_id, name) in nodes {
+        out.insert(endpoint_id, Identity::Node { name });
+    }
+    Ok(out)
 }
 
 pub async fn register_node(
