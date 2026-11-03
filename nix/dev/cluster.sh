@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# Local VM cluster built from a config repo in nix/clusters/<name> (see README).
+# VMs run in the background; state persists in .data/cluster until `destroy`.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/../.." && pwd)
+state=$root/.data/cluster
+dev=$root/.data/dev # shared into every VM at /anastro-dev
+case "$(uname -m)" in
+arm64 | aarch64) target=aarch64-unknown-linux-musl ;;
+x86_64) target=x86_64-unknown-linux-musl ;;
+esac
+ssh_opts=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=3)
+
+usage() {
+  cat <<EOF
+usage: just cluster <command>
+
+  up [name]        build and boot nix/clusters/<name> (default: ha)
+  down             power off all VMs (state is kept)
+  destroy          power off and delete all VM state
+  status           node, process, ports and apid health
+  deploy           rebuild anastrod for Linux and restart it on every node
+  ssh <node> [cmd] root shell on a node (or run cmd)
+  console <node>   follow a node's serial console
+  crash <node>     hard-kill a node's VM (failover testing)
+  start <node>     boot a stopped node again
+
+Ports on 127.0.0.1, node n (1-based, name order): ssh 2220+n, apid 8440+n.
+EOF
+}
+
+die() {
+  echo "cluster: $*" >&2
+  exit 1
+}
+
+nodes() { [ -d "$state/vms" ] && ls "$state/vms" | sort; }
+
+index() {
+  local i=0 n
+  for n in $(nodes); do
+    i=$((i + 1))
+    [ "$n" = "$1" ] && echo "$i" && return
+  done
+  die "no node $1 (nodes: $(nodes | xargs))"
+}
+
+alive() { [ -f "$state/$1/pid" ] && kill -0 "$(cat "$state/$1/pid")" 2>/dev/null; }
+
+build_bin() {
+  (cd "$root" && cargo build -p anastrod -p anastroctl --target "$target")
+  mkdir -p "$dev"
+  cp "$root/target/$target/debug/anastrod" "$root/target/$target/debug/anastroctl" "$dev/"
+  if [ -d "$root/web/dist" ]; then
+    rm -rf "$dev/ui" && cp -R "$root/web/dist" "$dev/ui"
+  fi
+}
+
+start_vde() {
+  if [ -f "$state/vde.pid" ] && kill -0 "$(cat "$state/vde.pid")" 2>/dev/null; then return; fi
+  command -v vde_switch >/dev/null || die "vde_switch not found; run inside 'nix develop'"
+  rm -rf "$state/vde"
+  vde_switch --sock "$state/vde" --dirmode 0700 --hub --daemon --pidfile "$state/vde.pid"
+}
+
+start_node() {
+  local n=$1
+  alive "$n" && return
+  mkdir -p "$state/$n/xchg"
+  (
+    cd "$state/$n"
+    TMPDIR=$state/$n USE_TMPDIR=1 SHARED_DIR=$state/$n/xchg \
+      QEMU_VDE_SOCKET_1=$state/vde ANASTRO_DEV_DIR=$dev QEMU_OPTS="-nographic" \
+      nohup "$state/vms/$n/bin/run-$n-vm" >"$state/$n/console.log" 2>&1 </dev/null &
+    echo $! >"$state/$n/pid"
+  )
+  echo "started $n (ssh 127.0.0.1:$((2220 + $(index "$n"))), apid 127.0.0.1:$((8440 + $(index "$n"))))"
+}
+
+health() { curl -sf --max-time 2 "http://127.0.0.1:$((8440 + $(index "$1")))/healthz" 2>/dev/null; }
+
+cmd_up() {
+  local name=${1:-ha} cfg
+  cfg=$root/nix/clusters/$name
+  [ -d "$cfg" ] || die "no cluster config at nix/clusters/$name"
+  if [ -f "$state/name" ] && [ "$(cat "$state/name")" != "$name" ]; then
+    die "state for cluster '$(cat "$state/name")' exists; run 'just cluster destroy' first"
+  fi
+  mkdir -p "$state"
+  (cd "$root" && cargo run -q -p anastroctl -- -C "$cfg" validate)
+  build_bin
+  nix build "$root#devClusters.$name" -o "$state/vms"
+  echo "$name" >"$state/name"
+  start_vde
+  for n in $(nodes); do start_node "$n"; done
+  echo "waiting for apid on every node (consoles: just cluster console <node>)..."
+  for n in $(nodes); do
+    for _ in $(seq 1 180); do
+      health "$n" | grep -q '"database":"ok"' && break
+      sleep 2
+    done
+  done
+  cmd_status
+}
+
+cmd_status() {
+  [ -f "$state/name" ] || die "no cluster; run 'just cluster up'"
+  echo "cluster $(cat "$state/name")"
+  local n i
+  for n in $(nodes); do
+    i=$(index "$n")
+    if alive "$n"; then
+      printf '  %-6s running  ssh :%s  apid :%s  %s\n' "$n" $((2220 + i)) $((8440 + i)) "$(health "$n" || echo unreachable)"
+    else
+      printf '  %-6s stopped\n' "$n"
+    fi
+  done
+}
+
+cmd_ssh() {
+  [ $# -ge 1 ] || die "usage: just cluster ssh <node> [cmd]"
+  local n=$1
+  shift
+  exec ssh "${ssh_opts[@]}" -p $((2220 + $(index "$n"))) root@127.0.0.1 "$@"
+}
+
+cmd_deploy() {
+  build_bin
+  for n in $(nodes); do
+    alive "$n" || continue
+    ssh "${ssh_opts[@]}" -p $((2220 + $(index "$n"))) root@127.0.0.1 systemctl restart anastro-apid.service &&
+      echo "restarted apid on $n"
+  done
+}
+
+stop_node() {
+  local n=$1 pid
+  alive "$n" || return 0
+  pid=$(cat "$state/$n/pid")
+  ssh "${ssh_opts[@]}" -p $((2220 + $(index "$n"))) root@127.0.0.1 poweroff >/dev/null 2>&1 || true
+  for _ in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+  kill "$pid" 2>/dev/null || true
+  rm -f "$state/$n/pid"
+}
+
+cmd_down() {
+  for n in $(nodes); do stop_node "$n" & done
+  wait
+  [ -f "$state/vde.pid" ] && kill "$(cat "$state/vde.pid")" 2>/dev/null || true
+  rm -f "$state/vde.pid"
+  echo "stopped"
+}
+
+case "${1:-}" in
+up) shift && cmd_up "$@" ;;
+down) cmd_down ;;
+destroy) cmd_down && rm -rf "$state" && echo "deleted $state" ;;
+status) cmd_status ;;
+deploy) cmd_deploy ;;
+ssh) shift && cmd_ssh "$@" ;;
+console) [ $# -eq 2 ] || die "usage: just cluster console <node>"; index "$2" >/dev/null; exec tail -n 200 -f "$state/$2/console.log" ;;
+crash) [ $# -eq 2 ] || die "usage: just cluster crash <node>"; alive "$2" && kill -9 "$(cat "$state/$2/pid")" && rm -f "$state/$2/pid" && echo "crashed $2" ;;
+start) [ $# -eq 2 ] || die "usage: just cluster start <node>"; start_vde; start_node "$2" ;;
+*) usage ;;
+esac

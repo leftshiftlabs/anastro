@@ -1,0 +1,67 @@
+# Run `nix develop` (or direnv) first so postgres, bun, pnpm etc. are on PATH.
+
+pgdata := justfile_directory() / ".data/pg"
+db_url := "postgres:///anastro?host=" + pgdata + "&user=anastro"
+
+default:
+    @just --list
+
+# Start a local Postgres in .data/pg (socket only, no TCP).
+db-up:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ ! -f "{{pgdata}}/PG_VERSION" ]; then
+      mkdir -p "{{pgdata}}"
+      initdb -D "{{pgdata}}" -U anastro --auth=trust >/dev/null
+    fi
+    pg_ctl -D "{{pgdata}}" -l "{{pgdata}}/log" -o "-k {{pgdata}} -c listen_addresses=''" -w status >/dev/null 2>&1 \
+      || pg_ctl -D "{{pgdata}}" -l "{{pgdata}}/log" -o "-k {{pgdata}} -c listen_addresses=''" -w start
+    psql "postgres:///postgres?host={{pgdata}}&user=anastro" -tAc "select 1 from pg_database where datname='anastro'" | grep -q 1 \
+      || createdb -h "{{pgdata}}" -U anastro anastro
+
+db-down:
+    pg_ctl -D "{{pgdata}}" -w stop
+
+db-reset: db-down
+    rm -rf "{{pgdata}}"
+    just db-up
+
+# apid on 127.0.0.1:7443 with the local database.
+apid: db-up
+    cargo run -p anastrod -- apid --database-url "{{db_url}}"
+
+# Vite dev server for the UI (proxies the API to apid).
+web:
+    cd web && pnpm dev
+
+agents:
+    cd agents && bun run dev
+
+# Regenerate OpenAPI documents, config JSON Schema and TS clients.
+codegen:
+    cargo xtask codegen
+    cd web && pnpm codegen
+    cd agents && bun run codegen
+
+check:
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo xtask codegen --check
+    cargo test --workspace
+    cd web && pnpm typecheck && pnpm test
+    cd agents && bun run typecheck && bun run test
+
+fmt:
+    cargo fmt --all
+
+# Local VM cluster from nix/clusters/<name>: `just cluster up ha`, `just cluster status`, ... (`just cluster` for help).
+cluster *args:
+    nix/dev/cluster.sh {{args}}
+
+# Run a NixOS VM test from nix/tests (single, ha).
+vm-test name:
+    nix run .#vmTests.{{name}}.driver
+
+# Same VMs with a Python REPL: start_all(), cp1.shell_interact(), cp1.crash(), test_script() ...
+vm-repl name:
+    nix run .#vmTests.{{name}}.driverInteractive -- --keep-vm-state

@@ -1,0 +1,112 @@
+//! `anastro.toml` / `nodes/<name>.toml` types, merging and validation (§4).
+
+mod types;
+mod validate;
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+pub use types::*;
+pub use validate::{Issue, validate};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("reading {path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("parsing {path}: {source}")]
+    Parse {
+        path: PathBuf,
+        source: Box<toml::de::Error>,
+    },
+    #[error("node file {0} not found")]
+    NodeNotFound(PathBuf),
+}
+
+/// A config repo: `anastro.toml` plus `nodes/*.toml`.
+#[derive(Debug, Clone)]
+pub struct Repo {
+    pub root: PathBuf,
+    pub cluster: toml::Table,
+}
+
+impl Repo {
+    pub fn load(root: impl AsRef<Path>) -> Result<Self, Error> {
+        let root = root.as_ref().to_path_buf();
+        let cluster = read_table(&root.join("anastro.toml"))?;
+        Ok(Self { root, cluster })
+    }
+
+    pub fn cluster_config(&self) -> Result<Config, Error> {
+        parse(&self.root.join("anastro.toml"), self.cluster.clone())
+    }
+
+    pub fn node_names(&self) -> Result<Vec<String>, Error> {
+        let dir = self.root.join("nodes");
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(source) => return Err(Error::Io { path: dir, source }),
+        };
+        let mut names: Vec<String> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "toml"))
+            .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    /// Effective node config: `anastro.toml` ⊕ `nodes/<name>.toml`, node file wins.
+    pub fn node_config(&self, name: &str) -> Result<Config, Error> {
+        let path = self.root.join("nodes").join(format!("{name}.toml"));
+        if !path.exists() {
+            return Err(Error::NodeNotFound(path));
+        }
+        let mut merged = self.cluster.clone();
+        merge(&mut merged, read_table(&path)?);
+        parse(&path, merged)
+    }
+}
+
+fn read_table(path: &Path) -> Result<toml::Table, Error> {
+    let text = std::fs::read_to_string(path).map_err(|source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    text.parse().map_err(|e| Error::Parse {
+        path: path.to_path_buf(),
+        source: Box::new(e),
+    })
+}
+
+fn parse(path: &Path, table: toml::Table) -> Result<Config, Error> {
+    Config::deserialize(table).map_err(|e| Error::Parse {
+        path: path.to_path_buf(),
+        source: Box::new(e),
+    })
+}
+
+/// Deep-merge `over` into `base`; tables merge recursively, everything else replaces.
+pub fn merge(base: &mut toml::Table, over: toml::Table) {
+    for (k, v) in over {
+        match (base.get_mut(&k), v) {
+            (Some(toml::Value::Table(b)), toml::Value::Table(o)) => merge(b, o),
+            (_, v) => {
+                base.insert(k, v);
+            }
+        }
+    }
+}
+
+/// JSON Schema for `anastro.toml` (and node files), for editor tooling.
+pub fn json_schema() -> serde_json::Value {
+    let mut schema =
+        serde_json::to_value(schemars::schema_for!(Config)).expect("schema serializes");
+    schema["title"] = "anastro.toml".into();
+    schema
+}

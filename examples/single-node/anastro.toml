@@ -1,0 +1,25 @@
+# Single-node converged test cluster (§9.2)
+[cluster]
+name          = "test"
+id            = "c_01JC8Q4M0Z"
+control_plane = ["node1"]
+
+[postgres]
+mode = "single"
+
+[backup]
+enabled = false          # recommended true even for test once R2 is set up
+
+[cloudflare]
+enabled = false          # optional; iroh API works without it
+
+[storage.workspaces]
+provider = "local"       # packs on this node's disk; swap to R2 later with `anastroctl storage migrate`
+path     = "/var/lib/anastro/objects/workspaces"
+
+[filesystem]
+enabled = true
+store   = "workspaces"
+
+[filesystem.keys]
+provider = "builtin"

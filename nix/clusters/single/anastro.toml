@@ -1,0 +1,28 @@
+# Local single-node cluster (§9.2), booted by `just cluster up single`.
+[cluster]
+name          = "single"
+id            = "c_local_single"
+control_plane = ["node1"]
+
+[network.private]
+cidr = "192.168.1.0/24"   # the VM network (nix/cluster.nix)
+
+[postgres]
+mode = "single"
+
+[backup]
+enabled = false
+
+[cloudflare]
+enabled = false
+
+[storage.workspaces]
+provider = "local"
+path     = "/var/lib/anastro/objects/workspaces"
+
+[filesystem]
+enabled = true
+store   = "workspaces"
+
+[filesystem.keys]
+provider = "builtin"

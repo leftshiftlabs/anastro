@@ -1,0 +1,742 @@
+use std::collections::BTreeMap;
+use std::fmt;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// A reference to a value in the cluster secret store: `"secret:<path>"`.
+/// Literal values are rejected at parse time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(into = "String")]
+pub struct SecretRef(String);
+
+impl JsonSchema for SecretRef {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "SecretRef".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "pattern": "^secret:[a-z0-9_-]+(/[a-z0-9_-]+)*$",
+            "description": "Reference to a cluster secret, e.g. \"secret:storage/backups/access_key_id\""
+        })
+    }
+}
+
+impl SecretRef {
+    pub fn path(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<SecretRef> for String {
+    fn from(s: SecretRef) -> String {
+        format!("secret:{}", s.0)
+    }
+}
+
+impl fmt::Display for SecretRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "secret:{}", self.0)
+    }
+}
+
+impl std::str::FromStr for SecretRef {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let path = s.strip_prefix("secret:").ok_or_else(|| {
+            "secret fields take a reference like \"secret:<path>\", not a literal value".to_string()
+        })?;
+        let valid = !path.is_empty()
+            && path.split('/').all(|seg| {
+                !seg.is_empty()
+                    && seg.chars().all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-'
+                    })
+            });
+        if !valid {
+            return Err(format!("invalid secret path {path:?}"));
+        }
+        Ok(SecretRef(path.to_string()))
+    }
+}
+
+impl<'de> Deserialize<'de> for SecretRef {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Effective configuration: `anastro.toml` merged with `nodes/<name>.toml`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub cluster: Cluster,
+    #[serde(default)]
+    pub api: Api,
+    #[serde(default)]
+    pub cloudflare: Cloudflare,
+    #[serde(default)]
+    pub iroh: Iroh,
+    #[serde(default)]
+    pub network: Network,
+    #[serde(default)]
+    pub postgres: Postgres,
+    #[serde(default)]
+    pub storage: BTreeMap<String, Store>,
+    #[serde(default)]
+    pub backup: Backup,
+    #[serde(default)]
+    pub filesystem: Filesystem,
+    #[serde(default)]
+    pub pidurable: PiDurable,
+    #[serde(default)]
+    pub threads: Threads,
+    #[serde(default)]
+    pub machines: Machines,
+    #[serde(default)]
+    pub inference: Inference,
+    #[serde(default)]
+    pub ui: Ui,
+    #[serde(default)]
+    pub auth: Auth,
+    #[serde(default)]
+    pub integrations: Integrations,
+    #[serde(default)]
+    pub secrets: Secrets,
+    #[serde(default)]
+    pub observability: Observability,
+    #[serde(default)]
+    pub upgrade: Upgrade,
+    /// Present only in node files / effective node config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<Node>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Cluster {
+    pub name: String,
+    pub id: String,
+    pub control_plane: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Api {
+    pub public_hostname: Option<String>,
+    pub ui_hostname: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Cloudflare {
+    #[serde(default)]
+    pub enabled: bool,
+    pub tunnel_token: Option<SecretRef>,
+    #[serde(default)]
+    pub routes: Vec<CloudflareRoute>,
+    #[serde(default = "yes")]
+    pub healthz_watchdog: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CloudflareRoute {
+    pub hostname: String,
+    pub service: RouteService,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RouteService {
+    Api,
+    Ui,
+    Relay,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Iroh {
+    #[serde(default)]
+    pub relays: Vec<String>,
+    #[serde(default)]
+    pub run_relay: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Network {
+    pub private: Option<PrivateNetwork>,
+    #[serde(default)]
+    pub wireguard: Wireguard,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateNetwork {
+    pub cidr: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Wireguard {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Postgres {
+    #[serde(default)]
+    pub mode: PostgresMode,
+    #[serde(default)]
+    pub synchronous: SyncMode,
+    #[serde(default = "default_max_connections")]
+    pub max_connections: u32,
+    #[serde(default = "auto")]
+    pub memory: String,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default)]
+    pub upgrade: PostgresUpgrade,
+    #[serde(default)]
+    #[schemars(with = "BTreeMap<String, serde_json::Value>")]
+    pub settings: BTreeMap<String, toml::Value>,
+}
+
+impl Default for Postgres {
+    fn default() -> Self {
+        Self {
+            mode: PostgresMode::default(),
+            synchronous: SyncMode::default(),
+            max_connections: default_max_connections(),
+            memory: auto(),
+            extensions: Vec::new(),
+            upgrade: PostgresUpgrade::default(),
+            settings: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PostgresMode {
+    Single,
+    Ha,
+    #[default]
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncMode {
+    Off,
+    #[default]
+    Quorum,
+    All,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PostgresUpgrade {
+    pub max_write_pause: String,
+    pub rollback_window: String,
+    pub auto_cutover: bool,
+}
+
+impl Default for PostgresUpgrade {
+    fn default() -> Self {
+        Self {
+            max_write_pause: "5s".into(),
+            rollback_window: "24h".into(),
+            auto_cutover: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Store {
+    pub provider: StoreProvider,
+    pub account_id: Option<String>,
+    pub bucket: Option<String>,
+    pub prefix: Option<String>,
+    pub endpoint: Option<String>,
+    /// Directory for `provider = "local"`.
+    pub path: Option<String>,
+    pub access_key_id: Option<SecretRef>,
+    pub secret_access_key: Option<SecretRef>,
+    pub temp_credentials: Option<TempCredentials>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum StoreProvider {
+    R2,
+    S3,
+    Local,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TempCredentials {
+    pub api_token: SecretRef,
+    pub max_ttl: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Backup {
+    #[serde(default)]
+    pub enabled: bool,
+    pub store: Option<String>,
+    #[serde(default)]
+    pub policy: BackupPolicy,
+    #[serde(default)]
+    pub verify: BackupVerify,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BackupPolicy {
+    pub base_backup: String,
+    pub retain_full: u32,
+    pub pitr_window: String,
+    pub encryption_key: Option<SecretRef>,
+}
+
+impl Default for BackupPolicy {
+    fn default() -> Self {
+        Self {
+            base_backup: "daily 03:15".into(),
+            retain_full: 7,
+            pitr_window: "7d".into(),
+            encryption_key: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BackupVerify {
+    #[serde(default)]
+    pub enabled: bool,
+    pub schedule: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Filesystem {
+    #[serde(default)]
+    pub enabled: bool,
+    pub store: Option<String>,
+    pub pack_size: Option<PackSize>,
+    #[serde(default)]
+    pub keys: FilesystemKeys,
+    #[serde(default)]
+    pub leases: Leases,
+    #[serde(default)]
+    pub gc: Gc,
+    #[serde(default)]
+    pub repack: Repack,
+    #[serde(default)]
+    pub peers: Peers,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PackSize {
+    pub target: String,
+    pub max: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FilesystemKeys {
+    #[serde(default)]
+    pub provider: KeyProvider,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyProvider {
+    #[default]
+    Builtin,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Leases {
+    pub ttl: String,
+    pub renew_every: String,
+    pub pause_after: String,
+}
+
+impl Default for Leases {
+    fn default() -> Self {
+        Self {
+            ttl: "60s".into(),
+            renew_every: "15s".into(),
+            pause_after: "30s".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Gc {
+    pub schedule: String,
+    pub grace: String,
+    pub delete_after: String,
+    pub orphan_retention: String,
+}
+
+impl Default for Gc {
+    fn default() -> Self {
+        Self {
+            schedule: "daily 04:30".into(),
+            grace: "24h".into(),
+            delete_after: "7d".into(),
+            orphan_retention: "30d".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Repack {
+    pub min_live_ratio: f64,
+    pub small_pack: Option<SmallPack>,
+}
+
+impl Default for Repack {
+    fn default() -> Self {
+        Self {
+            min_live_ratio: 0.5,
+            small_pack: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SmallPack {
+    pub below: String,
+    pub older_than: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Peers {
+    pub enabled: bool,
+    pub hedge_after: String,
+}
+
+impl Default for Peers {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hedge_after: "50ms".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PiDurable {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub database: PiDatabase,
+    pub dsn: Option<SecretRef>,
+    pub inline_payload_max: Option<String>,
+    pub payload_store: Option<String>,
+    pub compacted_event_retention: Option<String>,
+    pub rolled_back_retention: Option<String>,
+    pub steer_grace: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PiDatabase {
+    #[default]
+    Builtin,
+    External,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Threads {
+    #[serde(default)]
+    pub default_access: AccessMode,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessMode {
+    #[default]
+    Supervised,
+    Full,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Machines {
+    pub idle_spin_down: String,
+    pub destroy_after_archive: String,
+    #[serde(default)]
+    pub history: MachineHistory,
+}
+
+impl Default for Machines {
+    fn default() -> Self {
+        Self {
+            idle_spin_down: "15m".into(),
+            destroy_after_archive: "7d".into(),
+            history: MachineHistory::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MachineHistory {
+    pub keep_last: u32,
+    pub keep_age: String,
+}
+
+impl Default for MachineHistory {
+    fn default() -> Self {
+        Self {
+            keep_last: 50,
+            keep_age: "30d".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Inference {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub account_kinds: Vec<String>,
+    #[serde(default)]
+    pub token_ttl: BTreeMap<String, String>,
+    #[serde(default)]
+    pub policy: InferencePolicy,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InferencePolicy {
+    #[serde(default)]
+    pub on_limit: OnLimit,
+    #[serde(default)]
+    pub allow_machine_tokens: bool,
+    #[serde(default)]
+    pub default_daily_budget: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum OnLimit {
+    #[default]
+    Pause,
+    Fallback,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Ui {
+    pub enabled: bool,
+}
+
+impl Default for Ui {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Auth {
+    #[serde(default = "yes")]
+    pub passkeys: bool,
+    #[serde(default)]
+    pub oidc: Vec<OidcProvider>,
+}
+
+impl Default for Auth {
+    fn default() -> Self {
+        Self {
+            passkeys: true,
+            oidc: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OidcProvider {
+    pub name: String,
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: SecretRef,
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Integrations {
+    #[serde(default)]
+    pub github: GithubIntegration,
+    #[serde(default)]
+    pub onepassword: OnePasswordIntegration,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GithubIntegration {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub require_user_access: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OnePasswordIntegration {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub connect_url: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Secrets {
+    #[serde(default)]
+    pub unseal: Vec<UnsealMethod>,
+    #[serde(default)]
+    pub recipients: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum UnsealMethod {
+    Tpm2,
+    Quorum,
+    Manual,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Observability {
+    pub otlp_endpoint: Option<String>,
+    #[serde(default)]
+    pub otlp_headers: BTreeMap<String, SecretRef>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Upgrade {
+    pub image: Option<String>,
+    pub channel: Option<String>,
+    #[serde(default)]
+    pub auto: bool,
+    pub window: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Node {
+    pub name: String,
+    pub roles: Vec<Role>,
+    pub install_disk: String,
+    #[serde(default)]
+    pub storage: NodeStorage,
+    #[serde(default)]
+    pub network: NodeNetwork,
+    #[serde(default)]
+    pub boot: NodeBoot,
+    pub worker: Option<NodeWorker>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Controlplane,
+    Worker,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NodeStorage {
+    pub postgres_disk: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NodeNetwork {
+    #[serde(default)]
+    pub interfaces: Vec<Interface>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Interface {
+    #[serde(rename = "match")]
+    pub match_: BTreeMap<String, String>,
+    #[serde(default = "yes")]
+    pub dhcp: bool,
+    #[serde(default)]
+    pub addresses: Vec<String>,
+    pub gateway: Option<String>,
+    #[serde(default)]
+    pub dns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NodeBoot {
+    #[serde(default)]
+    pub secure_boot: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NodeWorker {
+    pub max_cpu: Option<String>,
+    pub max_memory: Option<String>,
+    pub vm_disk: Option<String>,
+    #[serde(default)]
+    pub taints: Vec<String>,
+    #[serde(default)]
+    pub warm_pools: Vec<WarmPool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WarmPool {
+    pub env: String,
+    pub count: u32,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn auto() -> String {
+    "auto".into()
+}
+
+fn default_max_connections() -> u32 {
+    200
+}

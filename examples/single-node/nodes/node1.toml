@@ -1,0 +1,9 @@
+[node]
+name         = "node1"
+roles        = ["controlplane", "worker"]
+install_disk = "/dev/disk/by-id/nvme-example"
+
+[node.worker]
+max_cpu    = "75%"
+max_memory = "70%"
+# vm_disk optional in single-node mode; defaults to a quota'd directory on EPHEMERAL

@@ -1,0 +1,40 @@
+{
+  lib,
+  rustPlatform,
+  gitRev ? null,
+}:
+
+let
+  fs = lib.fileset;
+in
+rustPlatform.buildRustPackage {
+  pname = "anastro";
+  version = (lib.importTOML ../Cargo.toml).workspace.package.version;
+
+  src = fs.toSource {
+    root = ../.;
+    fileset = fs.unions [
+      ../Cargo.toml
+      ../Cargo.lock
+      ../crates
+    ];
+  };
+  cargoLock.lockFile = ../Cargo.lock;
+
+  cargoBuildFlags = [
+    "-p"
+    "anastrod"
+    "-p"
+    "anastroctl"
+  ];
+  # `just check` / CI run the test suite; the package build only compiles.
+  doCheck = false;
+
+  env = lib.optionalAttrs (gitRev != null) { ANASTRO_GIT_SHA = gitRev; };
+
+  meta = {
+    description = "Anastro control plane (anastrod, anastroctl)";
+    license = lib.licenses.asl20;
+    mainProgram = "anastrod";
+  };
+}

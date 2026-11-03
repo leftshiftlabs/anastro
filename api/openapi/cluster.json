@@ -1,0 +1,160 @@
+{
+  "components": {
+    "schemas": {
+      "ComponentStatus": {
+        "enum": [
+          "ok",
+          "down",
+          "disabled"
+        ],
+        "type": "string"
+      },
+      "Health": {
+        "properties": {
+          "database": {
+            "$ref": "#/components/schemas/ComponentStatus"
+          },
+          "status": {
+            "$ref": "#/components/schemas/HealthStatus"
+          }
+        },
+        "required": [
+          "status",
+          "database"
+        ],
+        "type": "object"
+      },
+      "HealthStatus": {
+        "enum": [
+          "ok",
+          "degraded"
+        ],
+        "type": "string"
+      },
+      "Problem": {
+        "description": "RFC 9457 problem details.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "instance": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "status"
+        ],
+        "type": "object"
+      },
+      "VersionInfo": {
+        "properties": {
+          "git_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "version"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "description": "Cluster API served by apid over iroh and HTTPS.",
+    "license": {
+      "identifier": "Apache-2.0",
+      "name": "Apache-2.0"
+    },
+    "title": "Anastro cluster API",
+    "version": "0.1.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/healthz": {
+      "get": {
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            },
+            "description": "Healthy"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            },
+            "description": "Degraded"
+          }
+        },
+        "summary": "Local health, used by the cloudflared watchdog (§2.1).",
+        "tags": [
+          "system"
+        ],
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
+    "/v1/version": {
+      "get": {
+        "operationId": "version",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VersionInfo"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "system"
+        ],
+        "x-roles": [
+          "public"
+        ]
+      }
+    }
+  },
+  "tags": [
+    {
+      "description": "Health and version",
+      "name": "system"
+    }
+  ]
+}

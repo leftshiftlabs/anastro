@@ -1,0 +1,333 @@
+# Anastro control-plane node (§2.1). Reads the cluster's config repo
+# (anastro.toml + nodes/<name>.toml, §4) and runs the services for this node.
+#
+# Until machined exists this module is what applies config: Postgres in single
+# mode, or Patroni + etcd in HA mode (§6.1), and one systemd unit per anastrod role.
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+
+let
+  inherit (lib)
+    mkOption
+    mkEnableOption
+    mkIf
+    mkMerge
+    types
+    ;
+  cfg = config.services.anastro;
+
+  readToml = path: builtins.fromTOML (builtins.readFile path);
+  cluster = readToml (cfg.configDir + "/anastro.toml");
+  nodeFile = name: readToml (cfg.configDir + "/nodes/${name}.toml");
+  node = (lib.recursiveUpdate cluster (nodeFile cfg.node)).node;
+
+  controlPlane = cluster.cluster.control_plane;
+  roles = node.roles or [ ];
+  pgCfg = cluster.postgres or { };
+  pgMode = pgCfg.mode or "auto";
+  ha = pgMode == "ha" || (pgMode == "auto" && builtins.length controlPlane > 1);
+  sync = pgCfg.synchronous or "quorum";
+  maxConnections = pgCfg.max_connections or 100;
+  cidr = cluster.network.private.cidr or (throw "anastro.toml: network.private.cidr is required");
+
+  # A node's private address: the first address of its first interface (§4.3).
+  privateIp =
+    name:
+    let
+      ifaces = (nodeFile name).node.network.interfaces or [ ];
+      addrs = if ifaces == [ ] then [ ] else (lib.head ifaces).addresses or [ ];
+    in
+    if addrs == [ ] then
+      throw "nodes/${name}.toml: node.network.interfaces[0].addresses is required in HA mode"
+    else
+      lib.head (lib.splitString "/" (lib.head addrs));
+
+  postgresql = pkgs.postgresql_17;
+  secret = name: "${cfg.secretsDir}/${name}";
+
+  databaseUrl =
+    if ha then
+      "postgres://anastro@${
+        lib.concatMapStringsSep "," (n: "${privateIp n}:5432") controlPlane
+      }/anastro?target_session_attrs=read-write"
+    else
+      "postgres:///anastro?host=/run/postgresql&user=anastro";
+
+  anastrod = lib.getExe' cfg.package "anastrod";
+in
+{
+  options.services.anastro = {
+    enable = mkEnableOption "an Anastro control-plane node";
+
+    package = mkOption {
+      type = types.package;
+      default = pkgs.callPackage ../package.nix { };
+      defaultText = lib.literalExpression "pkgs.callPackage ./nix/package.nix { }";
+      description = "Package providing `anastrod` and `anastroctl`.";
+    };
+
+    configDir = mkOption {
+      type = types.path;
+      description = "Config repo containing `anastro.toml` and `nodes/<name>.toml`.";
+    };
+
+    node = mkOption {
+      type = types.str;
+      description = "This node's name (a file in `configDir/nodes`).";
+    };
+
+    validateConfig = mkOption {
+      type = types.bool;
+      default = true;
+      description = "Run `anastroctl validate` on `configDir` as part of the system build.";
+    };
+
+    stateDir = mkOption {
+      type = types.str;
+      default = "/var/lib/anastro";
+    };
+
+    secretsDir = mkOption {
+      type = types.str;
+      default = "/run/anastro-secrets";
+      description = ''
+        Database credentials for HA mode (`pg-superuser`, `pg-replication`,
+        `pg-rewind`, `pg-anastro`), readable by the `patroni` user. A stand-in
+        until secretd delivers them as systemd credentials (§8.6).
+      '';
+    };
+
+    apid = {
+      listen = mkOption {
+        type = types.str;
+        default = "127.0.0.1:7443";
+      };
+      uiDir = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Directory with the built web UI.";
+      };
+    };
+  };
+
+  config = mkIf cfg.enable (mkMerge [
+    {
+      assertions = [
+        {
+          assertion = builtins.elem "controlplane" roles;
+          message = "services.anastro: node ${cfg.node} has no controlplane role; only control-plane nodes are implemented";
+        }
+        {
+          assertion = builtins.elem cfg.node controlPlane;
+          message = "services.anastro: ${cfg.node} is not listed in cluster.control_plane";
+        }
+      ];
+      warnings = lib.optional (builtins.elem "worker" roles) "services.anastro: the worker role is not implemented yet; ${cfg.node} runs control-plane services only";
+
+      system.checks = lib.optional cfg.validateConfig (
+        pkgs.runCommand "anastro-validate-${cluster.cluster.name}" { } ''
+          ${lib.getExe' cfg.package "anastroctl"} -C ${cfg.configDir} validate
+          touch $out
+        ''
+      );
+
+      environment.systemPackages = [ cfg.package ];
+      environment.etc."anastro".source = cfg.configDir;
+      environment.variables.ANASTRO_CONFIG_DIR = "/etc/anastro";
+
+      users.users.anastro = {
+        isSystemUser = true;
+        group = "anastro";
+        home = cfg.stateDir;
+      };
+      users.groups.anastro = { };
+      systemd.tmpfiles.rules = [ "d ${cfg.stateDir} 0750 anastro anastro -" ];
+
+      systemd.services.anastro-apid = {
+        description = "Anastro cluster API (apid)";
+        wantedBy = [ "multi-user.target" ];
+        wants = [ "network-online.target" ];
+        after = [
+          "network-online.target"
+          (if ha then "patroni.service" else "postgresql.service")
+        ];
+        # Keep retrying while Postgres elects a primary.
+        unitConfig.StartLimitIntervalSec = 0;
+        environment = {
+          ANASTRO_LISTEN = cfg.apid.listen;
+          ANASTRO_DATABASE_URL = databaseUrl;
+          RUST_LOG = "info";
+        }
+        // lib.optionalAttrs (cfg.apid.uiDir != null) { ANASTRO_UI_DIR = cfg.apid.uiDir; }
+        // lib.optionalAttrs ha { ANASTRO_DATABASE_PASSWORD_FILE = "%d/db-password"; };
+        serviceConfig = {
+          ExecStart = "${anastrod} apid";
+          User = "anastro";
+          Group = "anastro";
+          Restart = "always";
+          RestartSec = 2;
+          LoadCredential = lib.optional ha "db-password:${secret "pg-anastro"}";
+
+          CapabilityBoundingSet = "";
+          LockPersonality = true;
+          MemoryDenyWriteExecute = true;
+          NoNewPrivileges = true;
+          PrivateDevices = true;
+          PrivateTmp = true;
+          ProtectClock = true;
+          ProtectControlGroups = true;
+          ProtectHome = true;
+          ProtectHostname = true;
+          ProtectKernelLogs = true;
+          ProtectKernelModules = true;
+          ProtectKernelTunables = true;
+          ProtectSystem = "strict";
+          RestrictAddressFamilies = [
+            "AF_INET"
+            "AF_INET6"
+            "AF_UNIX"
+          ];
+          RestrictNamespaces = true;
+          RestrictRealtime = true;
+          SystemCallArchitectures = "native";
+        };
+      };
+    }
+
+    (mkIf (!ha) {
+      services.postgresql = {
+        enable = true;
+        package = postgresql;
+        ensureDatabases = [ "anastro" ];
+        ensureUsers = [
+          {
+            name = "anastro";
+            ensureDBOwnership = true;
+          }
+        ];
+        settings.max_connections = maxConnections;
+      };
+    })
+
+    (mkIf ha (
+      let
+        ip = privateIp cfg.node;
+        ips = map privateIp controlPlane;
+        postBootstrap = pkgs.writeShellScript "anastro-post-bootstrap" ''
+          set -eu
+          ${lib.getExe' postgresql "psql"} "$1" -v ON_ERROR_STOP=1 -v pw="$ANASTRO_DB_PASSWORD" <<'SQL'
+          CREATE ROLE anastro LOGIN PASSWORD :'pw';
+          CREATE DATABASE anastro OWNER anastro;
+          SQL
+        '';
+      in
+      {
+        assertions = [
+          {
+            assertion = lib.length controlPlane >= 3 && lib.mod (lib.length controlPlane) 2 == 1;
+            message = "services.anastro: HA mode needs 3 or 5 control-plane nodes";
+          }
+        ];
+
+        # etcd is Patroni's consensus store only (§2.1). TODO: peer mTLS from the cluster CA (§11.1).
+        services.etcd = {
+          enable = true;
+          name = cfg.node;
+          listenClientUrls = [
+            "http://${ip}:2379"
+            "http://127.0.0.1:2379"
+          ];
+          advertiseClientUrls = [ "http://${ip}:2379" ];
+          listenPeerUrls = [ "http://${ip}:2380" ];
+          initialAdvertisePeerUrls = [ "http://${ip}:2380" ];
+          initialCluster = map (n: "${n}=http://${privateIp n}:2380") controlPlane;
+          initialClusterState = "new";
+          initialClusterToken = cluster.cluster.id or cluster.cluster.name;
+        };
+
+        services.patroni = {
+          enable = true;
+          postgresqlPackage = postgresql;
+          scope = cluster.cluster.name;
+          name = cfg.node;
+          nodeIp = ip;
+          otherNodesIps = lib.remove ip ips;
+          softwareWatchdog = true;
+          environmentFiles = {
+            PATRONI_SUPERUSER_PASSWORD = secret "pg-superuser";
+            PATRONI_REPLICATION_PASSWORD = secret "pg-replication";
+            PATRONI_REWIND_PASSWORD = secret "pg-rewind";
+            ANASTRO_DB_PASSWORD = secret "pg-anastro";
+          };
+          settings = {
+            etcd3.hosts = map (i: "${i}:2379") ips;
+            bootstrap = {
+              dcs = {
+                ttl = 30;
+                loop_wait = 10;
+                retry_timeout = 10;
+                maximum_lag_on_failover = 1048576;
+                # §6.1: quorum = commit waits for at least one replica.
+                synchronous_mode = sync != "off";
+                synchronous_node_count = if sync == "all" then lib.length controlPlane - 1 else 1;
+                postgresql = {
+                  use_pg_rewind = true;
+                  use_slots = true;
+                  parameters = {
+                    max_connections = maxConnections;
+                    wal_level = "replica";
+                    wal_log_hints = "on";
+                    hot_standby = "on";
+                  };
+                };
+              };
+              initdb = [
+                { encoding = "UTF8"; }
+                "data-checksums"
+              ];
+              post_bootstrap = "${postBootstrap}";
+            };
+            postgresql = {
+              authentication = {
+                superuser.username = "postgres";
+                replication.username = "replicator";
+                rewind.username = "rewind";
+              };
+              parameters = {
+                listen_addresses = "${ip},127.0.0.1";
+                unix_socket_directories = "/run/patroni";
+                password_encryption = "scram-sha-256";
+              };
+              pg_hba = [
+                "local all postgres peer map=patroni"
+                "host all postgres 127.0.0.1/32 scram-sha-256"
+                "host all postgres ${cidr} scram-sha-256"
+                "host all rewind ${cidr} scram-sha-256"
+                "host replication replicator ${cidr} scram-sha-256"
+                "host anastro anastro ${cidr} scram-sha-256"
+                "host anastro anastro 127.0.0.1/32 scram-sha-256"
+              ];
+              pg_ident = [ "patroni patroni postgres" ];
+            };
+          };
+        };
+
+        systemd.services.patroni = {
+          wants = [ "etcd.service" ];
+          after = [ "etcd.service" ];
+          serviceConfig.RuntimeDirectory = "patroni";
+          unitConfig.StartLimitIntervalSec = 0;
+        };
+
+        networking.nftables.enable = true;
+        networking.firewall.extraInputRules = ''
+          ip saddr ${cidr} tcp dport { 5432, 8008, 2379, 2380 } accept
+        '';
+      }
+    ))
+  ]);
+}

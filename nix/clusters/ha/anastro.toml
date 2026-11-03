@@ -1,0 +1,23 @@
+# Local 3-node HA cluster: Patroni + etcd across cp1..cp3 (§2.2, §6.1).
+# Booted by `just cluster up ha`; also the config for the `ha` VM test.
+[cluster]
+name          = "ha"
+id            = "c_local_ha"
+control_plane = ["cp1", "cp2", "cp3"]
+
+[network.private]
+cidr = "192.168.1.0/24"   # the VM network (nix/cluster.nix)
+
+[postgres]
+mode            = "auto"
+synchronous     = "quorum"
+max_connections = 200
+
+[backup]
+enabled = false
+
+[cloudflare]
+enabled = false
+
+[filesystem]
+enabled = false

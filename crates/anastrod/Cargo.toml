@@ -1,0 +1,19 @@
+[package]
+name = "anastrod"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anastro-api.workspace = true
+anastro-db.workspace = true
+anastro-telemetry.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

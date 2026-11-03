@@ -1,0 +1,225 @@
+//! Postgres access shared by every `anastrod` role (§6).
+
+use std::time::Duration;
+
+pub use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{ConnectOptions, Connection};
+
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const FOLLOW_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Connect to Postgres. Accepts libpq-style multi-host URLs
+/// (`postgres://u@cp1:5432,cp2:5432/db?target_session_attrs=read-write`, §6.2):
+/// the first server that satisfies `target_session_attrs` wins, and with
+/// `read-write` a background task repoints the pool after a failover.
+pub async fn connect(url: &str, password: Option<&str>) -> Result<PgPool, sqlx::Error> {
+    let mut target = Target::parse(url)?;
+    if let Some(pw) = password {
+        target.hosts = target.hosts.into_iter().map(|o| o.password(pw)).collect();
+    }
+    let primary = target.find().await?;
+    let mut opts = PgPoolOptions::new()
+        .max_connections(16)
+        .acquire_timeout(Duration::from_secs(5));
+    if target.read_write {
+        opts = opts.after_connect(|conn, _| {
+            Box::pin(async move {
+                if in_recovery(conn).await? {
+                    return Err(sqlx::Error::Configuration(
+                        "connected to a standby; waiting for the primary".into(),
+                    ));
+                }
+                Ok(())
+            })
+        });
+    }
+    let pool = opts.connect_with(primary).await?;
+    if target.read_write && target.hosts.len() > 1 {
+        tokio::spawn(follow_primary(pool.clone(), target));
+    }
+    Ok(pool)
+}
+
+/// Run pending migrations. sqlx holds a Postgres advisory lock while migrating,
+/// so concurrent `apid` instances are safe (§6.4).
+pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
+    MIGRATOR.run(pool).await
+}
+
+pub async fn ping(pool: &PgPool) -> bool {
+    sqlx::query("select 1").execute(pool).await.is_ok()
+}
+
+/// Append an event (§6.7). Call inside the same transaction as the state change.
+pub async fn emit_event<'c, E>(
+    exec: E,
+    type_: &str,
+    subject: &str,
+    payload: serde_json::Value,
+) -> Result<i64, sqlx::Error>
+where
+    E: sqlx::PgExecutor<'c>,
+{
+    let id: (i64,) = sqlx::query_as(
+        "insert into core.events (type, subject, payload) values ($1, $2, $3) returning id",
+    )
+    .bind(type_)
+    .bind(subject)
+    .bind(payload)
+    .fetch_one(exec)
+    .await?;
+    tracing::debug!(id = id.0, type_, subject, "event");
+    Ok(id.0)
+}
+
+#[derive(Debug, Clone)]
+struct Target {
+    hosts: Vec<PgConnectOptions>,
+    read_write: bool,
+}
+
+impl Target {
+    fn parse(url: &str) -> Result<Self, sqlx::Error> {
+        let bad = || sqlx::Error::Configuration(format!("invalid postgres url {url:?}").into());
+        let (scheme, rest) = url.split_once("://").ok_or_else(bad)?;
+        let end = rest.find(['/', '?']).unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(end);
+        let (userinfo, hosts) = match authority.rsplit_once('@') {
+            Some((u, h)) => (format!("{u}@"), h),
+            None => (String::new(), authority),
+        };
+        let (path, query) = tail.split_once('?').unwrap_or((tail, ""));
+
+        let mut read_write = false;
+        let mut params = Vec::new();
+        for kv in query.split('&').filter(|kv| !kv.is_empty()) {
+            match kv.split_once('=') {
+                Some(("target_session_attrs", v)) => match v {
+                    "read-write" => read_write = true,
+                    "any" => read_write = false,
+                    _ => {
+                        return Err(sqlx::Error::Configuration(
+                            format!("unsupported target_session_attrs={v}").into(),
+                        ));
+                    }
+                },
+                _ => params.push(kv),
+            }
+        }
+        let query = if params.is_empty() {
+            String::new()
+        } else {
+            format!("?{}", params.join("&"))
+        };
+
+        let hosts = hosts
+            .split(',')
+            .map(|h| format!("{scheme}://{userinfo}{h}{path}{query}").parse())
+            .collect::<Result<Vec<PgConnectOptions>, _>>()?;
+        Ok(Self { hosts, read_write })
+    }
+
+    async fn find(&self) -> Result<PgConnectOptions, sqlx::Error> {
+        let mut errors = Vec::new();
+        for opts in &self.hosts {
+            match tokio::time::timeout(PROBE_TIMEOUT, probe(opts)).await {
+                Ok(Ok(standby)) if !(self.read_write && standby) => return Ok(opts.clone()),
+                Ok(Ok(_)) => errors.push(format!("{}: standby", opts.get_host())),
+                Ok(Err(e)) => errors.push(format!("{}: {e}", opts.get_host())),
+                Err(_) => errors.push(format!("{}: timed out", opts.get_host())),
+            }
+        }
+        Err(sqlx::Error::Configuration(
+            format!("no usable postgres server ({})", errors.join("; ")).into(),
+        ))
+    }
+}
+
+async fn probe(opts: &PgConnectOptions) -> Result<bool, sqlx::Error> {
+    let mut conn = opts.connect().await?;
+    let standby = in_recovery(&mut conn).await?;
+    conn.close().await.ok();
+    Ok(standby)
+}
+
+async fn in_recovery(conn: &mut sqlx::PgConnection) -> Result<bool, sqlx::Error> {
+    let (r,): (bool,) = sqlx::query_as("select pg_is_in_recovery()")
+        .fetch_one(conn)
+        .await?;
+    Ok(r)
+}
+
+/// Patroni may promote another node at any time; keep new pool connections
+/// pointed at whichever host is currently the read-write primary.
+async fn follow_primary(pool: PgPool, target: Target) {
+    let mut interval = tokio::time::interval(FOLLOW_INTERVAL);
+    while !pool.is_closed() {
+        interval.tick().await;
+        let healthy = tokio::time::timeout(PROBE_TIMEOUT, async {
+            let mut conn = pool.acquire().await?;
+            in_recovery(&mut conn).await
+        })
+        .await;
+        if matches!(healthy, Ok(Ok(false))) {
+            continue;
+        }
+        match target.find().await {
+            Ok(primary) => {
+                if primary.get_host() != pool.connect_options().get_host() {
+                    tracing::warn!(host = primary.get_host(), "postgres primary moved");
+                    pool.set_connect_options(primary);
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "no postgres primary"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_multi_host_urls() {
+        let t = Target::parse(
+            "postgres://anastro@10.0.0.1:5432,10.0.0.2:5433/anastro?target_session_attrs=read-write&application_name=apid",
+        )
+        .unwrap();
+        assert!(t.read_write);
+        let hosts: Vec<_> = t
+            .hosts
+            .iter()
+            .map(|o| {
+                (
+                    o.get_host().to_string(),
+                    o.get_port(),
+                    o.get_username().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            hosts,
+            [
+                ("10.0.0.1".into(), 5432, "anastro".into()),
+                ("10.0.0.2".into(), 5433, "anastro".into())
+            ]
+        );
+        assert_eq!(t.hosts[0].get_database(), Some("anastro"));
+    }
+
+    #[test]
+    fn parses_socket_urls() {
+        let t = Target::parse("postgres:///anastro?host=/run/postgresql&user=anastro").unwrap();
+        assert!(!t.read_write);
+        assert_eq!(t.hosts.len(), 1);
+        assert_eq!(t.hosts[0].get_username(), "anastro");
+    }
+
+    #[test]
+    fn rejects_unknown_session_attrs() {
+        assert!(Target::parse("postgres://h/db?target_session_attrs=standby").is_err());
+    }
+}

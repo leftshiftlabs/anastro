@@ -1,0 +1,77 @@
+# Anastro
+
+Spec: [`docs/spec.md`](docs/spec.md).
+
+## Layout (§16.2)
+
+```
+crates/
+  anastrod/     multi-call daemon; roles: apid (implemented), machined, schedd, … (stubs)
+  anastroctl/   operator CLI: validate, config render
+  api/          axum routers + utoipa; source of api/openapi/cluster.json
+  api-types/    shared request/response types
+  config/       anastro.toml types, merge, validation, JSON Schema
+  db/           sqlx pool + migrations (core.events, consumer offsets)
+  telemetry/    tracing setup
+  xtask/        codegen + drift check
+agents/         Pi Durable sidecar (Bun, Hono + zod-openapi) → api/openapi/agents.json
+web/            Vite + React 19 UI, TanStack Router/Query, Tailwind v4
+api/openapi/    committed OpenAPI documents (CI fails on drift)
+schema/         JSON Schema for anastro.toml
+examples/       prod (3 CP nodes) and single-node config repos
+nix/
+  package.nix   anastrod + anastroctl
+  modules/      NixOS module: Postgres (single) or Patroni + etcd (HA), apid
+  clusters/     config repos for local VM clusters: single (1 node), ha (3 nodes)
+  cluster.nix   config repo → one QEMU VM per node on a shared network
+  tests/        NixOS VM tests (§16.3)
+  dev/          local cluster launcher
+```
+
+## Develop
+
+```sh
+nix develop            # or `direnv allow`
+just apid              # local Postgres in .data/pg + apid on 127.0.0.1:7443
+just web               # UI on :5173, proxied to apid
+just agents            # sidecar on 127.0.0.1:7445
+```
+
+- API docs (Scalar): http://127.0.0.1:7443/api/docs
+- Validate a config repo: `cargo run -p anastroctl -- -C examples/prod validate`
+- After changing an API or config type: `just codegen`, then commit the generated files.
+- Everything CI runs: `just check`.
+
+## Local cluster (VMs)
+
+Each node in a `nix/clusters/<name>` config repo boots as a NixOS VM running the
+real module (`nix/modules`), on a private network `192.168.1.0/24`. On macOS this
+needs an `aarch64-linux` builder (nix-darwin `nix.linux-builder`) and runs QEMU
+with Hypervisor.framework; on Linux it uses KVM.
+
+```sh
+just cluster up ha       # 3 nodes: etcd + Patroni + apid on each; or `up single`
+just cluster status      # per-node health
+just cluster deploy      # cross-build anastrod (seconds) and restart it on every node
+just cluster ssh cp1     # root shell; e.g. `patronictl list`
+just cluster crash cp1   # hard-kill a VM; `just cluster start cp1` to bring it back
+just cluster down        # keep state; `destroy` to wipe it
+```
+
+apid for node *n* is on `127.0.0.1:844n` (`/healthz`, `/api/docs`); ssh is on `222n`.
+The VMs run the `anastrod` from `.data/dev`, which is built on the Mac for
+`*-linux-musl` and shared into each VM, so Rust changes never rebuild the VM images.
+Only changes under `nix/` do. To add a cluster shape, add a config repo under
+`nix/clusters/`. Nodes are numbered in name order and node *n* must use
+`192.168.1.n`.
+
+The dev VMs allow passwordless root SSH from localhost and use fixed DB passwords.
+They are for local use only.
+
+VM tests boot the same clusters with the nix-built package:
+
+```sh
+just vm-test single      # boot, migrate, restart
+just vm-test ha          # bootstrap, primary crash + failover, rejoin
+just vm-repl ha          # same VMs with the NixOS test REPL
+```

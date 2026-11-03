@@ -1,0 +1,19 @@
+# nodes/cp3.toml
+[node]
+name         = "cp3"
+roles        = ["controlplane"]           # or ["controlplane", "worker"] for converged mode (§2.3)
+install_disk = "/dev/disk/by-id/nvme-Samsung_SSD_990_PRO_S6Z1NJ0W123456"
+
+[node.storage]
+postgres_disk = "/dev/disk/by-id/nvme-Samsung_SSD_990_PRO_S6Z1NJ0W654321"   # optional
+
+[[node.network.interfaces]]
+match     = { mac = "a8:a1:59:12:34:53" }
+dhcp      = false
+addresses = ["10.10.0.13/24"]
+gateway   = "10.10.0.1"
+dns       = ["1.1.1.1", "9.9.9.9"]
+
+[node.boot]
+secure_boot = true
+

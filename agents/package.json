@@ -1,0 +1,24 @@
+{
+  "name": "@anastro/agents",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun --watch src/main.ts",
+    "start": "bun src/main.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "codegen": "bun src/openapi.ts > ../api/openapi/agents.json && openapi-typescript ../api/openapi/cluster.json -o src/anastrod/cluster.d.ts"
+  },
+  "dependencies": {
+    "@hono/zod-openapi": "^1.6.3",
+    "hono": "^4.13.16",
+    "openapi-fetch": "^0.17.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.4",
+    "openapi-typescript": "^7.13.0",
+    "typescript": "^6",
+    "vitest": "^5.1.0"
+  }
+}

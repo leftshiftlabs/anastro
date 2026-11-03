@@ -1,0 +1,47 @@
+@import "tailwindcss";
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, monospace;
+}
+
+/* Neutral palette, one accent (§15.1). Dark-first; light via removing .dark. */
+:root {
+  --background: oklch(0.99 0 0);
+  --foreground: oklch(0.2 0 0);
+  --panel: oklch(0.97 0 0);
+  --border: oklch(0.91 0 0);
+  --muted: oklch(0.55 0 0);
+  --accent: oklch(0.62 0.19 260);
+}
+
+.dark {
+  --background: oklch(0.16 0 0);
+  --foreground: oklch(0.93 0 0);
+  --panel: oklch(0.19 0 0);
+  --border: oklch(0.26 0 0);
+  --muted: oklch(0.6 0 0);
+  --accent: oklch(0.7 0.16 260);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-panel: var(--panel);
+  --color-border: var(--border);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  body {
+    @apply bg-background text-foreground font-sans antialiased;
+  }
+}
