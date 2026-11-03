@@ -31,7 +31,7 @@ in
     target = "/anastro-dev";
   };
 
-  # Host ports: ssh 2220+n, apid 8440+n (n = node number, 1-based in name order).
+  # Host ports: ssh 2220+n, apid HTTP 8440+n, iroh UDP 7450+n (n = node number, 1-based in name order).
   virtualisation.forwardPorts = [
     {
       from = "host";
@@ -44,6 +44,13 @@ in
       host.address = "127.0.0.1";
       host.port = 8440 + n;
       guest.port = 7443;
+    }
+    {
+      from = "host";
+      proto = "udp";
+      host.address = "127.0.0.1";
+      host.port = 7450 + n;
+      guest.port = 7444;
     }
   ];
   networking.firewall.allowedTCPPorts = [

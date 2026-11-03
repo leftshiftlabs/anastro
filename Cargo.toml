@@ -13,6 +13,7 @@ anastro-api = { path = "crates/api" }
 anastro-api-types = { path = "crates/api-types" }
 anastro-config = { path = "crates/config" }
 anastro-db = { path = "crates/db" }
+anastro-iroh-transport = { path = "crates/iroh-transport" }
 anastro-telemetry = { path = "crates/telemetry" }
 
 anyhow = "1"
@@ -32,7 +33,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 utoipa = { version = "6", features = ["axum_extras", "uuid"] }
 utoipa-axum = "0.3"
 utoipa-scalar = { version = "0.4", features = ["axum"] }
-uuid = { version = "1", features = ["v7", "serde"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

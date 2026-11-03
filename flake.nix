@@ -66,6 +66,8 @@
             pkgs.pnpm
             pkgs.oasdiff
             pkgs.vde2
+            pkgs.cargo-zigbuild
+            pkgs.zig
             postgresql
           ];
           shellHook = ''

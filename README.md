@@ -6,12 +6,13 @@ Spec: [`docs/spec.md`](docs/spec.md).
 
 ```
 crates/
-  anastrod/     multi-call daemon; roles: apid (implemented), machined, schedd, … (stubs)
-  anastroctl/   operator CLI: validate, config render
+  anastrod/     multi-call daemon; roles: apid, relay (implemented), machined, schedd, … (stubs)
+  anastroctl/   operator CLI: validate, config render, health / api get over iroh
   api/          axum routers + utoipa; source of api/openapi/cluster.json
   api-types/    shared request/response types
   config/       anastro.toml types, merge, validation, JSON Schema
-  db/           sqlx pool + migrations (core.events, consumer offsets)
+  db/           sqlx pool + migrations; multi-host primary discovery (§6.2)
+  iroh-transport/  HTTP/1.1 over iroh streams (anastro/api/1), enrolled-endpoint checks, relay server
   telemetry/    tracing setup
   xtask/        codegen + drift check
 agents/         Pi Durable sidecar (Bun, Hono + zod-openapi) → api/openapi/agents.json
@@ -32,7 +33,7 @@ nix/
 
 ```sh
 nix develop            # or `direnv allow`
-just apid              # local Postgres in .data/pg + apid on 127.0.0.1:7443
+just apid              # local Postgres in .data/pg + apid on 127.0.0.1:7443 (HTTP), :7444 (iroh)
 just web               # UI on :5173, proxied to apid
 just agents            # sidecar on 127.0.0.1:7445
 ```
@@ -53,17 +54,26 @@ with Hypervisor.framework; on Linux it uses KVM.
 just cluster up ha       # 3 nodes: etcd + Patroni + apid on each; or `up single`
 just cluster status      # per-node health
 just cluster deploy      # cross-build anastrod (seconds) and restart it on every node
+just ctl health          # anastroctl over iroh to every node
+just cluster enroll      # re-write every node's enrolled-endpoints list (nodes + this Mac)
 just cluster ssh cp1     # root shell; e.g. `patronictl list`
 just cluster crash cp1   # hard-kill a VM; `just cluster start cp1` to bring it back
 just cluster down        # keep state; `destroy` to wipe it
 ```
 
-apid for node *n* is on `127.0.0.1:844n` (`/healthz`, `/api/docs`); ssh is on `222n`.
+Node *n* exposes apid HTTP on `127.0.0.1:844n` (`/healthz`, `/api/docs`), iroh on
+`127.0.0.1:745n/udp`, and ssh on `222n`. `up` writes `.data/cluster/anastroconfig.toml`
+(the §5.5 client file) from each node's endpoint ID; `just ctl` uses it.
 The VMs run the `anastrod` from `.data/dev`, which is built on the Mac for
-`*-linux-musl` and shared into each VM, so Rust changes never rebuild the VM images.
+`*-linux-musl` with `cargo zigbuild` and shared into each VM, so Rust changes never rebuild the VM images.
 Only changes under `nix/` do. To add a cluster shape, add a config repo under
 `nix/clusters/`. Nodes are numbered in name order and node *n* must use
 `192.168.1.n`.
+
+Only enrolled endpoints get in over iroh (§11.4). `up` enrolls every node and this
+Mac's device key (`.data/cluster/device.key`). In the `ha` cluster each node also runs
+its own relay on `192.168.1.n:3340`, pinned as its home relay (§11.3). The Mac reaches
+nodes directly; the VM test proves the relay-only path with direct UDP blocked.
 
 The dev VMs allow passwordless root SSH from localhost and use fixed DB passwords.
 They are for local use only.
@@ -72,6 +82,6 @@ VM tests boot the same clusters with the nix-built package:
 
 ```sh
 just vm-test single      # boot, migrate, restart
-just vm-test ha          # bootstrap, primary crash + failover, rejoin
+just vm-test ha          # bootstrap, enrollment, relay-only paths, revocation, failover, rejoin
 just vm-repl ha          # same VMs with the NixOS test REPL
 ```

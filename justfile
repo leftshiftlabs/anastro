@@ -26,9 +26,10 @@ db-reset: db-down
     rm -rf "{{pgdata}}"
     just db-up
 
-# apid on 127.0.0.1:7443 with the local database.
+# apid on 127.0.0.1:7443 (HTTP) and 127.0.0.1:7444 (iroh) with the local database.
 apid: db-up
-    cargo run -p anastrod -- apid --database-url "{{db_url}}"
+    cargo run -p anastrod -- apid --database-url "{{db_url}}" \
+      --iroh-listen 127.0.0.1:7444 --iroh-key "{{justfile_directory()}}/.data/iroh/apid.key" --iroh-allow-any
 
 # Vite dev server for the UI (proxies the API to apid).
 web:
@@ -57,6 +58,10 @@ fmt:
 # Local VM cluster from nix/clusters/<name>: `just cluster up ha`, `just cluster status`, ... (`just cluster` for help).
 cluster *args:
     nix/dev/cluster.sh {{args}}
+
+# anastroctl against the local VM cluster (or $ANASTROCONFIG): `just ctl health`.
+ctl *args:
+    ANASTROCONFIG="${ANASTROCONFIG:-{{justfile_directory()}}/.data/cluster/anastroconfig.toml}" cargo run -q -p anastroctl -- {{args}}
 
 # Run a NixOS VM test from nix/tests (single, ha).
 vm-test name:

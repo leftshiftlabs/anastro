@@ -420,6 +420,7 @@
       "properties": {
         "relays": {
           "default": [],
+          "description": "Extra relays not run by control-plane nodes, e.g. fallback hosts with\n`roles = [\"relay\"]` (§11.3).",
           "items": {
             "type": "string"
           },
@@ -427,6 +428,7 @@
         },
         "run_relay": {
           "default": false,
+          "description": "Every control-plane node runs `anastrod relay`, reachable at its\n`node.iroh.relay_url` (§11.3).",
           "type": "boolean"
         }
       },
@@ -533,6 +535,12 @@
         "install_disk": {
           "type": "string"
         },
+        "iroh": {
+          "$ref": "#/$defs/NodeIroh",
+          "default": {
+            "relay_url": null
+          }
+        },
         "name": {
           "type": "string"
         },
@@ -578,6 +586,19 @@
         "secure_boot": {
           "default": false,
           "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "NodeIroh": {
+      "additionalProperties": false,
+      "properties": {
+        "relay_url": {
+          "description": "This node's home relay: the only relay its endpoint registers with, so its\naddress is static (node ID + this URL) and needs no discovery (§11.3).\nWith `iroh.run_relay` it is this node's own relay; otherwise one of `iroh.relays`.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "type": "object"
@@ -926,8 +947,7 @@
     "RouteService": {
       "enum": [
         "api",
-        "ui",
-        "relay"
+        "ui"
       ],
       "type": "string"
     },

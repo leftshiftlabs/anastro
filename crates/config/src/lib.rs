@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 pub use types::*;
-pub use validate::{Issue, validate};
+pub use validate::{Issue, validate, validate_nodes};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

@@ -1,0 +1,22 @@
+[package]
+name = "anastro-iroh-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+bytes = "1.12.1"
+http-body-util = "0.1.5"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "client"] }
+iroh = "1.4"
+iroh-relay = { version = "1.4", features = ["server"] }
+tokio.workspace = true
+tower.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

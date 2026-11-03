@@ -21,12 +21,14 @@ usage: just cluster <command>
   destroy          power off and delete all VM state
   status           node, process, ports and apid health
   deploy           rebuild anastrod for Linux and restart it on every node
+  enroll           allow every node and this machine's device key on every node
   ssh <node> [cmd] root shell on a node (or run cmd)
   console <node>   follow a node's serial console
   crash <node>     hard-kill a node's VM (failover testing)
   start <node>     boot a stopped node again
 
-Ports on 127.0.0.1, node n (1-based, name order): ssh 2220+n, apid 8440+n.
+Ports on 127.0.0.1, node n (1-based, name order): ssh 2220+n, apid 8440+n, iroh 7450+n/udp.
+`just ctl health` talks to the nodes over iroh via .data/cluster/anastroconfig.toml.
 EOF
 }
 
@@ -49,7 +51,8 @@ index() {
 alive() { [ -f "$state/$1/pid" ] && kill -0 "$(cat "$state/$1/pid")" 2>/dev/null; }
 
 build_bin() {
-  (cd "$root" && cargo build -p anastrod -p anastroctl --target "$target")
+  command -v cargo-zigbuild >/dev/null || die "cargo-zigbuild not found; run inside 'nix develop'"
+  (cd "$root" && cargo zigbuild -p anastrod -p anastroctl --target "$target")
   mkdir -p "$dev"
   cp "$root/target/$target/debug/anastrod" "$root/target/$target/debug/anastroctl" "$dev/"
   if [ -d "$root/web/dist" ]; then
@@ -78,6 +81,42 @@ start_node() {
   echo "started $n (ssh 127.0.0.1:$((2220 + $(index "$n"))), apid 127.0.0.1:$((8440 + $(index "$n"))))"
 }
 
+node_id() { ssh "${ssh_opts[@]}" -p $((2220 + $(index "$1"))) root@127.0.0.1 cat /var/lib/anastro/iroh.id 2>/dev/null; }
+
+# Enroll every node and this machine's device key on every node: the stand-in for
+# device approval (§18.3) until auth.credentials exists. Written atomically.
+cmd_enroll() {
+  local n id list device
+  device=$(cd "$root" && cargo run -q -p anastroctl -- --anastroconfig "$state/anastroconfig.toml" device id)
+  list="$device host-device"$'\n'
+  for n in $(nodes); do
+    id=$(node_id "$n") && [ -n "$id" ] && list+="$id $n"$'\n'
+  done
+  for n in $(nodes); do
+    alive "$n" || continue
+    printf '%s' "$list" | ssh "${ssh_opts[@]}" -p $((2220 + $(index "$n"))) root@127.0.0.1 \
+      'f=/var/lib/anastro-enrolled/endpoints; cat > "$f.tmp" && chmod 0644 "$f.tmp" && mv "$f.tmp" "$f"'
+  done
+  echo "enrolled $(printf '%s' "$list" | wc -l | tr -d ' ') endpoints on every running node"
+}
+
+# Client file for anastroctl (§5.5), from each node's endpoint ID.
+write_anastroconfig() {
+  local n i id out=$state/anastroconfig.toml
+  {
+    echo "current = \"$(cat "$state/name")\""
+    echo "[contexts.$(cat "$state/name")]"
+    echo "nodes = ["
+    for n in $(nodes); do
+      i=$(index "$n")
+      id=$(node_id "$n") || continue
+      [ -n "$id" ] || continue
+      echo "  { name = \"$n\", node_id = \"$id\", addrs = [\"127.0.0.1:$((7450 + i))\"] },"
+    done
+    echo "]"
+  } >"$out"
+}
+
 health() { curl -sf --max-time 2 "http://127.0.0.1:$((8440 + $(index "$1")))/healthz" 2>/dev/null; }
 
 cmd_up() {
@@ -101,17 +140,21 @@ cmd_up() {
       sleep 2
     done
   done
+  write_anastroconfig
+  cmd_enroll
   cmd_status
+  echo "over iroh: just ctl health"
 }
 
 cmd_status() {
   [ -f "$state/name" ] || die "no cluster; run 'just cluster up'"
+  write_anastroconfig
   echo "cluster $(cat "$state/name")"
   local n i
   for n in $(nodes); do
     i=$(index "$n")
     if alive "$n"; then
-      printf '  %-6s running  ssh :%s  apid :%s  %s\n' "$n" $((2220 + i)) $((8440 + i)) "$(health "$n" || echo unreachable)"
+      printf '  %-6s running  ssh :%s  apid :%s  iroh :%s/udp  %s\n' "$n" $((2220 + i)) $((8440 + i)) $((7450 + i)) "$(health "$n" || echo unreachable)"
     else
       printf '  %-6s stopped\n' "$n"
     fi
@@ -129,8 +172,9 @@ cmd_deploy() {
   build_bin
   for n in $(nodes); do
     alive "$n" || continue
-    ssh "${ssh_opts[@]}" -p $((2220 + $(index "$n"))) root@127.0.0.1 systemctl restart anastro-apid.service &&
-      echo "restarted apid on $n"
+    ssh "${ssh_opts[@]}" -p $((2220 + $(index "$n"))) root@127.0.0.1 \
+      'systemctl restart anastro-apid.service; systemctl try-restart anastro-relay.service' &&
+      echo "restarted anastrod on $n"
   done
 }
 
@@ -158,6 +202,7 @@ down) cmd_down ;;
 destroy) cmd_down && rm -rf "$state" && echo "deleted $state" ;;
 status) cmd_status ;;
 deploy) cmd_deploy ;;
+enroll) cmd_enroll ;;
 ssh) shift && cmd_ssh "$@" ;;
 console) [ $# -eq 2 ] || die "usage: just cluster console <node>"; index "$2" >/dev/null; exec tail -n 200 -f "$state/$2/console.log" ;;
 crash) [ $# -eq 2 ] || die "usage: just cluster crash <node>"; alive "$2" && kill -9 "$(cat "$state/$2/pid")" && rm -f "$state/$2/pid" && echo "crashed $2" ;;

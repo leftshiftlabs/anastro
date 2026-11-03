@@ -1,4 +1,4 @@
-use anastro_config::{Repo, validate};
+use anastro_config::{Config, Repo, validate, validate_nodes};
 
 fn examples() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples")
@@ -6,7 +6,12 @@ fn examples() -> std::path::PathBuf {
 
 #[test]
 fn example_repos_are_valid() {
-    for name in ["prod", "single-node"] {
+    for name in [
+        "prod",
+        "single-node",
+        "../nix/clusters/ha",
+        "../nix/clusters/single",
+    ] {
         let repo = Repo::load(examples().join(name)).unwrap();
         let issues = validate(&repo.cluster_config().unwrap());
         assert!(issues.is_empty(), "{name}: {issues:?}");
@@ -78,4 +83,55 @@ fn node_file_wins_on_merge() {
     );
     assert_eq!(base["postgres"]["max_connections"].as_integer(), Some(50));
     assert_eq!(base["postgres"]["memory"].as_str(), Some("auto"));
+}
+
+fn relay_node(name: &str, relay_url: Option<&str>, run_relay: bool) -> Config {
+    let url = relay_url
+        .map(|u| format!("[node.iroh]\nrelay_url = \"{u}\"\n"))
+        .unwrap_or_default();
+    toml::from_str(&format!(
+        r#"
+        [cluster]
+        name = "t"
+        id = "c_1"
+        control_plane = ["a", "b", "c"]
+        [iroh]
+        run_relay = {run_relay}
+        [node]
+        name = "{name}"
+        roles = ["controlplane"]
+        install_disk = "/dev/vda"
+        {url}
+        "#
+    ))
+    .unwrap()
+}
+
+#[test]
+fn relay_rules() {
+    let paths =
+        |cfg: &Config| -> Vec<String> { validate(cfg).into_iter().map(|i| i.path).collect() };
+
+    assert_eq!(paths(&relay_node("a", None, true)), ["node.iroh.relay_url"]);
+    assert!(paths(&relay_node("a", Some("https://relay-1.example.com"), true)).is_empty());
+    // Not run by the node and not a listed extra relay.
+    assert_eq!(
+        paths(&relay_node(
+            "a",
+            Some("https://elsewhere.example.com"),
+            false
+        )),
+        ["node.iroh.relay_url"]
+    );
+    assert_eq!(
+        paths(&relay_node("a", Some("relay-1.example.com"), true)),
+        ["node.iroh.relay_url"]
+    );
+
+    let a = relay_node("a", Some("https://relay-1.example.com"), true);
+    let b = relay_node("b", Some("https://relay-1.example.com"), true);
+    let c = relay_node("c", Some("https://relay-3.example.com"), true);
+    let issues = validate_nodes([("a", &a), ("b", &b), ("c", &c)]);
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert!(issues[0].message.contains("also used by a"), "{issues:?}");
 }

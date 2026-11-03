@@ -1,0 +1,123 @@
+//! The endpoints allowed to reach this node over iroh (§11.3).
+//!
+//! A root-owned file with one endpoint ID per line (`#` starts a comment), written
+//! atomically by enrollment. The services that enforce it (`apid`, `relay`) only
+//! read it, so a compromised service can't enroll anyone. A missing file means
+//! nobody is enrolled; an unreadable or malformed one keeps the last good set.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use iroh::EndpointId;
+use tokio::sync::watch;
+
+const POLL: Duration = Duration::from_secs(1);
+
+pub type EndpointSet = Arc<HashSet<EndpointId>>;
+
+#[derive(Debug, Clone)]
+pub struct Enrolled(watch::Receiver<EndpointSet>);
+
+impl Enrolled {
+    pub fn fixed(ids: impl IntoIterator<Item = EndpointId>) -> Self {
+        let (_tx, rx) = watch::channel(Arc::new(ids.into_iter().collect()));
+        Self(rx)
+    }
+
+    /// Load `path` and keep following it.
+    pub fn watch_file(path: PathBuf) -> Self {
+        let mut stamp = stamp_of(&path);
+        let initial = load(&path).unwrap_or_else(|e| {
+            tracing::error!(path = %path.display(), error = %e, "enrolled endpoints unreadable; denying everyone");
+            HashSet::new()
+        });
+        tracing::info!(path = %path.display(), count = initial.len(), "enrolled endpoints");
+        let (tx, rx) = watch::channel(Arc::new(initial));
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(POLL).await;
+                if tx.is_closed() {
+                    return;
+                }
+                let now = stamp_of(&path);
+                if now == stamp {
+                    continue;
+                }
+                stamp = now;
+                match load(&path) {
+                    Ok(set) => {
+                        tracing::info!(count = set.len(), "enrolled endpoints changed");
+                        tx.send_replace(Arc::new(set));
+                    }
+                    Err(e) => {
+                        tracing::error!(path = %path.display(), error = %e, "enrolled endpoints unreadable; keeping the previous set");
+                    }
+                }
+            }
+        });
+        Self(rx)
+    }
+
+    pub fn contains(&self, id: &EndpointId) -> bool {
+        self.0.borrow().contains(id)
+    }
+
+    /// The current set, and a receiver that wakes on every change.
+    pub fn subscribe(&self) -> watch::Receiver<EndpointSet> {
+        self.0.clone()
+    }
+}
+
+/// Detects replacement as well as edits: enrollment writes a new file and renames
+/// it into place, so the inode changes even when size and mtime collide (every
+/// entry is the same length).
+type Stamp = Option<(SystemTime, u64, u64)>;
+
+fn stamp_of(path: &Path) -> Stamp {
+    let m = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&m);
+    #[cfg(not(unix))]
+    let ino = 0;
+    Some((m.modified().ok()?, m.len(), ino))
+}
+
+fn load(path: &Path) -> anyhow::Result<HashSet<EndpointId>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(e) => return Err(e.into()),
+    };
+    parse(&text)
+}
+
+pub fn parse(text: &str) -> anyhow::Result<HashSet<EndpointId>> {
+    let mut set = HashSet::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let Some(id) = line.split_whitespace().next() else {
+            continue;
+        };
+        let id = id
+            .parse()
+            .map_err(|e| anyhow::anyhow!("line {}: {id:?} is not an endpoint ID: {e}", i + 1))?;
+        set.insert(id);
+    }
+    Ok(set)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ids_comments_and_labels() {
+        let a = iroh::SecretKey::generate().public();
+        let b = iroh::SecretKey::generate().public();
+        let set = parse(&format!("# nodes\n{a} cp1\n\n  {b}   # laptop\n")).unwrap();
+        assert_eq!(set, HashSet::from([a, b]));
+        assert!(parse("not-a-key\n").is_err());
+    }
+}

@@ -1,10 +1,13 @@
 //! `anastroctl`: operator CLI.
 
+mod remote;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anastro_config::Repo;
 use clap::{Parser, Subcommand};
+use remote::Session;
 
 #[derive(Parser)]
 #[command(name = "anastroctl", version, about = "Anastro operator CLI")]
@@ -19,6 +22,14 @@ struct Cli {
     )]
     dir: PathBuf,
 
+    /// Client file listing clusters and their nodes (§5.5).
+    #[arg(long, global = true, env = "ANASTROCONFIG")]
+    anastroconfig: Option<PathBuf>,
+
+    /// Context in the client file (default: its `current`).
+    #[arg(long, global = true, env = "ANASTRO_CONTEXT")]
+    context: Option<String>,
+
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -32,6 +43,39 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ConfigCmd,
     },
+    /// Health of each node, over iroh.
+    Health {
+        /// Only these nodes (default: all in the context).
+        #[arg(short = 'n', long = "node")]
+        nodes: Vec<String>,
+    },
+    /// Raw cluster API calls over iroh.
+    Api {
+        #[command(subcommand)]
+        cmd: ApiCmd,
+    },
+    /// This device's identity.
+    Device {
+        #[command(subcommand)]
+        cmd: DeviceCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum DeviceCmd {
+    /// Print this device's endpoint ID (creating its key if needed), for enrollment.
+    Id,
+}
+
+#[derive(Subcommand)]
+enum ApiCmd {
+    /// GET a path and print the response body.
+    Get {
+        path: String,
+        /// Node to ask (default: the first in the context).
+        #[arg(short = 'n', long = "node")]
+        node: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -43,9 +87,10 @@ enum ConfigCmd {
     },
 }
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(cli) {
+    match run(cli).await {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e:#}");
@@ -54,10 +99,14 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> anyhow::Result<ExitCode> {
-    let repo = Repo::load(&cli.dir)?;
+async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+    let client_file = cli
+        .anastroconfig
+        .clone()
+        .unwrap_or_else(remote::default_path);
     match cli.cmd {
         Cmd::Validate => {
+            let repo = Repo::load(&cli.dir)?;
             let mut failed = false;
             let mut report = |label: &str, cfg: anastro_config::Config| {
                 let issues = anastro_config::validate(&cfg);
@@ -71,8 +120,16 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
             };
             report("anastro.toml", repo.cluster_config()?);
+            let mut nodes = Vec::new();
             for node in repo.node_names()? {
-                report(&format!("nodes/{node}.toml"), repo.node_config(&node)?);
+                let cfg = repo.node_config(&node)?;
+                report(&format!("nodes/{node}.toml"), cfg.clone());
+                nodes.push((node, cfg));
+            }
+            for issue in anastro_config::validate_nodes(nodes.iter().map(|(n, c)| (n.as_str(), c)))
+            {
+                failed = true;
+                println!("error {issue}");
             }
             Ok(if failed {
                 ExitCode::FAILURE
@@ -83,9 +140,71 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Config {
             cmd: ConfigCmd::Render { node },
         } => {
-            let cfg = repo.node_config(&node)?;
+            let cfg = Repo::load(&cli.dir)?.node_config(&node)?;
             print!("{}", toml::to_string_pretty(&cfg)?);
             Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Device { cmd: DeviceCmd::Id } => {
+            println!("{}", remote::device_key(&client_file)?.public());
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Health { nodes } => {
+            let session = Session::open(&client_file, cli.context.as_deref()).await?;
+            let nodes = session.nodes(&nodes)?;
+            let checks = nodes.iter().map(|node| async {
+                let client = session.client(node).await?;
+                client.get("/healthz").await
+            });
+            let results = futures::future::join_all(checks).await;
+            let mut ok = true;
+            for (node, result) in nodes.iter().zip(results) {
+                match result {
+                    Ok(resp) => {
+                        ok &= resp.status().is_success();
+                        let state = if resp.status().is_success() {
+                            "ok"
+                        } else {
+                            "degraded"
+                        };
+                        println!(
+                            "{:<8} {:<9} {}",
+                            node.name,
+                            state,
+                            String::from_utf8_lossy(resp.body())
+                        );
+                    }
+                    Err(e) => {
+                        ok = false;
+                        println!("{:<8} {:<9} {e:#}", node.name, "error");
+                    }
+                }
+            }
+            session.close().await;
+            Ok(if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Cmd::Api {
+            cmd: ApiCmd::Get { path, node },
+        } => {
+            let session = Session::open(&client_file, cli.context.as_deref()).await?;
+            let names: Vec<String> = node.into_iter().collect();
+            let node = session
+                .nodes(&names)?
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("context has no nodes"))?;
+            let resp = session.client(&node).await?.get(&path).await?;
+            println!("{}", String::from_utf8_lossy(resp.body()));
+            session.close().await;
+            Ok(if resp.status().is_success() {
+                ExitCode::SUCCESS
+            } else {
+                eprintln!("{}", resp.status());
+                ExitCode::FAILURE
+            })
         }
     }
 }

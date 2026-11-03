@@ -1,6 +1,7 @@
 //! `anastrod`: the multi-call control-plane binary. Each role runs as its own systemd unit (§16.1).
 
 mod apid;
+mod relay;
 
 use clap::{Parser, Subcommand};
 
@@ -29,8 +30,8 @@ enum Role {
     Keyd,
     /// 1Password resolver.
     Opd,
-    /// Self-hosted iroh relay.
-    Relay,
+    /// iroh relay for enrolled endpoints, behind Cloudflare Tunnel (§11.3).
+    Relay(relay::Args),
     /// Worker host agent.
     Hostagent,
     /// DWFS runner engine.
@@ -44,6 +45,7 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.role {
         Role::Apid(args) => apid::run(args).await,
+        Role::Relay(args) => relay::run(args).await,
         other => {
             let name = match other {
                 Role::Machined => "machined",
@@ -51,12 +53,27 @@ async fn main() -> anyhow::Result<()> {
                 Role::Secretd => "secretd",
                 Role::Keyd => "keyd",
                 Role::Opd => "opd",
-                Role::Relay => "relay",
                 Role::Hostagent => "hostagent",
                 Role::Dwfsd => "dwfsd",
-                Role::Apid(_) => unreachable!(),
+                Role::Apid(_) | Role::Relay(_) => unreachable!(),
             };
             anyhow::bail!("role `{name}` is not implemented yet")
         }
     }
+}
+
+/// Resolves on Ctrl-C or SIGTERM.
+pub async fn shutdown_signal() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("install SIGTERM handler");
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = ctrl_c.await;
 }

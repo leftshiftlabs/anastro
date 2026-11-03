@@ -1,9 +1,3 @@
 [alias]
 xtask = "run --quiet --package xtask --"
 
-# Static Linux binaries for the local VM cluster, linked with the bundled rust-lld (no C toolchain needed).
-[target.aarch64-unknown-linux-musl]
-linker = "rust-lld"
-
-[target.x86_64-unknown-linux-musl]
-linker = "rust-lld"

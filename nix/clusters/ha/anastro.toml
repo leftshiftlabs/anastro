@@ -21,3 +21,6 @@ enabled = false
 
 [filesystem]
 enabled = false
+
+[iroh]
+run_relay = true   # each node runs a relay at its node.iroh.relay_url (§11.3)

@@ -19,8 +19,9 @@ routes = [
 healthz_watchdog = true          # stop cloudflared when local /healthz fails
 
 [iroh]
-relays    = ["https://relay-1.anastro.example.com", "https://relay-2.anastro.example.com"]
-run_relay = true                 # serve a relay behind this node's tunnel (§11.3)
+run_relay = true                 # each CP node runs a relay at its node.iroh.relay_url (§11.3);
+                                 # the tunnel routes that hostname to the node's private address
+relays    = []                   # extra relays not run by CP nodes (fallback hosts, roles = ["relay"])
 
 [network.private]
 cidr = "10.10.0.0/24"            # Postgres, etcd, Patroni traffic stays here

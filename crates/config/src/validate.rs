@@ -165,6 +165,27 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
                 "required for converged nodes in multi-node clusters (§2.3)".into(),
             );
         }
+        match (&node.iroh.relay_url, cfg.iroh.run_relay) {
+            (None, true) if is_cp => err(
+                "node.iroh.relay_url",
+                "required on control-plane nodes when iroh.run_relay = true".into(),
+            ),
+            (Some(url), false) if !cfg.iroh.relays.contains(url) => err(
+                "node.iroh.relay_url",
+                format!(
+                    "{url:?} is not run by this node (iroh.run_relay = false) nor listed in iroh.relays"
+                ),
+            ),
+            _ => {}
+        }
+        if let Some(url) = &node.iroh.relay_url
+            && !(url.starts_with("https://") || url.starts_with("http://"))
+        {
+            err(
+                "node.iroh.relay_url",
+                format!("{url:?} must be an http(s) URL"),
+            );
+        }
         if node.worker.is_some() && !is_worker {
             err(
                 "node.worker",
@@ -173,6 +194,28 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
         }
     }
 
+    issues
+}
+
+/// Rules spanning several node files. Each control-plane relay is a separate
+/// stateful server, so every node needs its own relay URL (§11.3).
+pub fn validate_nodes<'a>(nodes: impl IntoIterator<Item = (&'a str, &'a Config)>) -> Vec<Issue> {
+    let mut seen: std::collections::BTreeMap<&str, &str> = Default::default();
+    let mut issues = Vec::new();
+    for (name, cfg) in nodes {
+        let Some(node) = &cfg.node else { continue };
+        if !cfg.iroh.run_relay {
+            continue;
+        }
+        if let Some(url) = &node.iroh.relay_url
+            && let Some(other) = seen.insert(url, name)
+        {
+            issues.push(Issue {
+                path: format!("nodes/{name}.toml: node.iroh.relay_url"),
+                message: format!("{url:?} is also used by {other}; each relay needs its own URL"),
+            });
+        }
+    }
     issues
 }
 

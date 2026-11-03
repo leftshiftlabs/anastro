@@ -46,6 +46,10 @@ let
     else
       lib.head (lib.splitString "/" (lib.head addrs));
 
+  runRelay = cluster.iroh.run_relay or false;
+  homeRelay = node.iroh.relay_url or null;
+  relayPort = 3340;
+
   postgresql = pkgs.postgresql_17;
   secret = name: "${cfg.secretsDir}/${name}";
 
@@ -91,6 +95,16 @@ in
       default = "/var/lib/anastro";
     };
 
+    enrolledFile = mkOption {
+      type = types.str;
+      default = "/var/lib/anastro-enrolled/endpoints";
+      description = ''
+        Endpoint IDs allowed to reach this node over iroh and to use its relay
+        (one per line). Root-owned and only readable by the services, so a
+        compromised `apid` or relay can't enroll anyone. Written by enrollment.
+      '';
+    };
+
     secretsDir = mkOption {
       type = types.str;
       default = "/run/anastro-secrets";
@@ -105,6 +119,11 @@ in
       listen = mkOption {
         type = types.str;
         default = "127.0.0.1:7443";
+      };
+      irohListen = mkOption {
+        type = types.str;
+        default = "0.0.0.0:7444";
+        description = "UDP address of the iroh endpoint serving `anastro/api/1` (§5.2, §11.1).";
       };
       uiDir = mkOption {
         type = types.nullOr types.str;
@@ -139,13 +158,19 @@ in
       environment.etc."anastro".source = cfg.configDir;
       environment.variables.ANASTRO_CONFIG_DIR = "/etc/anastro";
 
+      # iroh is outbound/hole-punched but must be reachable directly on the private network (§11.1).
+      networking.firewall.allowedUDPPorts = [ 7444 ];
+
       users.users.anastro = {
         isSystemUser = true;
         group = "anastro";
         home = cfg.stateDir;
       };
       users.groups.anastro = { };
-      systemd.tmpfiles.rules = [ "d ${cfg.stateDir} 0750 anastro anastro -" ];
+      systemd.tmpfiles.rules = [
+        "d ${cfg.stateDir} 0750 anastro anastro -"
+        "d ${builtins.dirOf cfg.enrolledFile} 0755 root root -"
+      ];
 
       systemd.services.anastro-apid = {
         description = "Anastro cluster API (apid)";
@@ -160,8 +185,13 @@ in
         environment = {
           ANASTRO_LISTEN = cfg.apid.listen;
           ANASTRO_DATABASE_URL = databaseUrl;
+          ANASTRO_IROH_LISTEN = cfg.apid.irohListen;
+          # TODO: the node key belongs on STATE, sealed by the TPM (§3.2, §5.1).
+          ANASTRO_IROH_KEY = "${cfg.stateDir}/iroh.key";
+          ANASTRO_IROH_ENROLLED = cfg.enrolledFile;
           RUST_LOG = "info";
         }
+        // lib.optionalAttrs (homeRelay != null) { ANASTRO_HOME_RELAY = homeRelay; }
         // lib.optionalAttrs (cfg.apid.uiDir != null) { ANASTRO_UI_DIR = cfg.apid.uiDir; }
         // lib.optionalAttrs ha { ANASTRO_DATABASE_PASSWORD_FILE = "%d/db-password"; };
         serviceConfig = {
@@ -171,6 +201,7 @@ in
           Restart = "always";
           RestartSec = 2;
           LoadCredential = lib.optional ha "db-password:${secret "pg-anastro"}";
+          ReadWritePaths = [ cfg.stateDir ];
 
           CapabilityBoundingSet = "";
           LockPersonality = true;
@@ -190,6 +221,7 @@ in
             "AF_INET"
             "AF_INET6"
             "AF_UNIX"
+            "AF_NETLINK" # iroh watches interface changes
           ];
           RestrictNamespaces = true;
           RestrictRealtime = true;
@@ -197,6 +229,65 @@ in
         };
       };
     }
+
+    # §11.3: this node's relay, for enrolled endpoints only. cloudflared routes
+    # node.iroh.relay_url here over the private network; it terminates TLS.
+    (mkIf runRelay {
+      systemd.services.anastro-relay = {
+        description = "Anastro iroh relay";
+        wantedBy = [ "multi-user.target" ];
+        after = [ "network-online.target" ];
+        wants = [ "network-online.target" ];
+        environment = {
+          ANASTRO_RELAY_LISTEN = "${privateIp cfg.node}:${toString relayPort}";
+          ANASTRO_IROH_ENROLLED = cfg.enrolledFile;
+          RUST_LOG = "info";
+        };
+        serviceConfig = {
+          ExecStart = "${anastrod} relay";
+          # No keys, no state, no database: an internet-facing process gets nothing to steal.
+          DynamicUser = true;
+          Restart = "always";
+          RestartSec = 1;
+          IPAddressDeny = "any";
+          IPAddressAllow = [
+            "localhost"
+            cidr
+          ];
+          CapabilityBoundingSet = "";
+          LockPersonality = true;
+          MemoryDenyWriteExecute = true;
+          NoNewPrivileges = true;
+          PrivateDevices = true;
+          PrivateTmp = true;
+          ProtectClock = true;
+          ProtectControlGroups = true;
+          ProtectHome = true;
+          ProtectHostname = true;
+          ProtectKernelLogs = true;
+          ProtectKernelModules = true;
+          ProtectKernelTunables = true;
+          ProtectProc = "invisible";
+          ProcSubset = "pid";
+          ProtectSystem = "strict";
+          RestrictAddressFamilies = [
+            "AF_INET"
+            "AF_INET6"
+          ];
+          RestrictNamespaces = true;
+          RestrictRealtime = true;
+          SystemCallArchitectures = "native";
+          SystemCallFilter = [
+            "@system-service"
+            "~@privileged"
+          ];
+        };
+      };
+      networking.nftables.enable = true;
+      networking.firewall.extraInputRules = ''
+        ip saddr ${cidr} tcp dport ${toString relayPort} accept
+      '';
+    })
 
     (mkIf (!ha) {
       services.postgresql = {

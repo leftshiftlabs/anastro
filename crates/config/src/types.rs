@@ -156,14 +156,17 @@ pub struct CloudflareRoute {
 pub enum RouteService {
     Api,
     Ui,
-    Relay,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Iroh {
+    /// Extra relays not run by control-plane nodes, e.g. fallback hosts with
+    /// `roles = ["relay"]` (§11.3).
     #[serde(default)]
     pub relays: Vec<String>,
+    /// Every control-plane node runs `anastrod relay`, reachable at its
+    /// `node.iroh.relay_url` (§11.3).
     #[serde(default)]
     pub run_relay: bool,
 }
@@ -666,7 +669,18 @@ pub struct Node {
     pub network: NodeNetwork,
     #[serde(default)]
     pub boot: NodeBoot,
+    #[serde(default)]
+    pub iroh: NodeIroh,
     pub worker: Option<NodeWorker>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NodeIroh {
+    /// This node's home relay: the only relay its endpoint registers with, so its
+    /// address is static (node ID + this URL) and needs no discovery (§11.3).
+    /// With `iroh.run_relay` it is this node's own relay; otherwise one of `iroh.relays`.
+    pub relay_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
