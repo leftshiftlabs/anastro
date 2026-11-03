@@ -3,6 +3,9 @@
 pgdata := justfile_directory() / ".data/pg"
 db_url := "postgres:///anastro?host=" + pgdata + "&user=anastro"
 
+# Database tests (`#[sqlx::test]`) create a scratch database per test here.
+export DATABASE_URL := env("DATABASE_URL", db_url)
+
 default:
     @just --list
 
@@ -44,7 +47,10 @@ codegen:
     cd web && pnpm codegen
     cd agents && bun run codegen
 
-check:
+test *args: db-up
+    cargo test --workspace {{args}}
+
+check: db-up
     cargo fmt --all --check
     cargo clippy --workspace --all-targets -- -D warnings
     cargo xtask codegen --check

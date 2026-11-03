@@ -1,5 +1,7 @@
 //! Postgres access shared by every `anastrod` role (§6).
 
+pub mod auth;
+
 use std::time::Duration;
 
 pub use sqlx::PgPool;

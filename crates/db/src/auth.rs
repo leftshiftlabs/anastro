@@ -1,0 +1,436 @@
+//! Users, devices and node identities (`auth` schema, §18).
+
+use sqlx::{PgPool, Postgres, Transaction};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::emit_event;
+
+pub const CLUSTER_ROLES: [&str; 3] = ["cluster:admin", "cluster:operator", "cluster:viewer"];
+pub const LOGIN_TTL: time::Duration = time::Duration::minutes(10);
+/// Device logins are unauthenticated, so the number waiting at once is capped.
+pub const MAX_PENDING_LOGINS: i64 = 100;
+
+/// Who an iroh endpoint authenticates as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Identity {
+    User {
+        id: Uuid,
+        name: String,
+        cluster_role: Option<String>,
+        device: String,
+    },
+    Node {
+        name: String,
+    },
+}
+
+macro_rules! active_device {
+    () => {
+        "d.revoked_at is null and (d.expires_at is null or d.expires_at > now()) and u.disabled_at is null"
+    };
+}
+
+pub async fn identify(pool: &PgPool, endpoint_id: &str) -> Result<Option<Identity>, sqlx::Error> {
+    let node: Option<(String,)> =
+        sqlx::query_as("select name from auth.nodes where endpoint_id = $1")
+            .bind(endpoint_id)
+            .fetch_optional(pool)
+            .await?;
+    if let Some((name,)) = node {
+        return Ok(Some(Identity::Node { name }));
+    }
+    let user: Option<(Uuid, String, Option<String>)> = sqlx::query_as(concat!(
+        "select u.id, u.name, u.cluster_role from auth.devices d join auth.users u on u.id = d.user_id \
+         where d.endpoint_id = $1 and ",
+        active_device!()
+    ))
+    .bind(endpoint_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(user.map(|(id, name, cluster_role)| Identity::User {
+        id,
+        name,
+        cluster_role,
+        device: endpoint_id.to_owned(),
+    }))
+}
+
+/// Every endpoint allowed past the iroh handshake and the relays (§11.4).
+pub async fn enrolled_endpoints(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
+    let rows: Vec<(String,)> = sqlx::query_as(concat!(
+        "select endpoint_id from auth.nodes union \
+         select d.endpoint_id from auth.devices d join auth.users u on u.id = d.user_id where ",
+        active_device!(),
+        " order by 1"
+    ))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
+pub async fn register_node(
+    pool: &PgPool,
+    name: &str,
+    endpoint_id: &str,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let previous: Option<(String,)> =
+        sqlx::query_as("select endpoint_id from auth.nodes where name = $1")
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if previous.as_ref().map(|(id,)| id.as_str()) == Some(endpoint_id) {
+        return Ok(());
+    }
+    sqlx::query(
+        "insert into auth.nodes (name, endpoint_id) values ($1, $2) \
+         on conflict (name) do update set endpoint_id = excluded.endpoint_id, registered_at = now()",
+    )
+    .bind(name)
+    .bind(endpoint_id)
+    .execute(&mut *tx)
+    .await?;
+    emit_event(
+        &mut *tx,
+        "node.registered",
+        &format!("node:{name}"),
+        serde_json::json!({ "endpoint_id": endpoint_id, "previous": previous.map(|(id,)| id) }),
+    )
+    .await?;
+    tx.commit().await
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Node {
+    pub name: String,
+    pub endpoint_id: String,
+    pub registered_at: OffsetDateTime,
+}
+
+pub async fn list_nodes(pool: &PgPool) -> Result<Vec<Node>, sqlx::Error> {
+    sqlx::query_as("select name, endpoint_id, registered_at from auth.nodes order by name")
+        .fetch_all(pool)
+        .await
+}
+
+/// Create the first user, a cluster admin, with `endpoint_id` as their first device
+/// (§18.3). Does nothing once any user exists; returns whether it created one.
+pub async fn bootstrap_admin(
+    pool: &PgPool,
+    name: &str,
+    endpoint_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("select pg_advisory_xact_lock(hashtext('auth.bootstrap_admin'))")
+        .execute(&mut *tx)
+        .await?;
+    let (any,): (bool,) = sqlx::query_as("select exists (select 1 from auth.users)")
+        .fetch_one(&mut *tx)
+        .await?;
+    if any {
+        return Ok(false);
+    }
+    let id = create_user(&mut tx, name, Some("cluster:admin")).await?;
+    if !add_device(&mut tx, id, endpoint_id, "bootstrap", None).await? {
+        return Ok(false);
+    }
+    emit_event(
+        &mut *tx,
+        "user.bootstrapped",
+        &format!("user:{id}"),
+        serde_json::json!({ "name": name, "device": endpoint_id }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+pub async fn create_user(
+    tx: &mut Transaction<'_, Postgres>,
+    name: &str,
+    cluster_role: Option<&str>,
+) -> Result<Uuid, sqlx::Error> {
+    let id = Uuid::now_v7();
+    sqlx::query("insert into auth.users (id, name, cluster_role) values ($1, $2, $3)")
+        .bind(id)
+        .bind(name)
+        .bind(cluster_role)
+        .execute(&mut **tx)
+        .await?;
+    Ok(id)
+}
+
+/// Link a device key to a user. False if the key is already a device or a node.
+pub async fn add_device(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    endpoint_id: &str,
+    name: &str,
+    expires_at: Option<OffsetDateTime>,
+) -> Result<bool, sqlx::Error> {
+    let (node,): (bool,) =
+        sqlx::query_as("select exists (select 1 from auth.nodes where endpoint_id = $1)")
+            .bind(endpoint_id)
+            .fetch_one(&mut **tx)
+            .await?;
+    if node {
+        return Ok(false);
+    }
+    let added = sqlx::query(
+        "insert into auth.devices (endpoint_id, user_id, name, expires_at) values ($1, $2, $3, $4) \
+         on conflict do nothing",
+    )
+    .bind(endpoint_id)
+    .bind(user_id)
+    .bind(name)
+    .bind(expires_at)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    Ok(added == 1)
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Device {
+    pub endpoint_id: String,
+    pub name: String,
+    pub approved_at: OffsetDateTime,
+    pub expires_at: Option<OffsetDateTime>,
+    pub revoked_at: Option<OffsetDateTime>,
+}
+
+pub async fn list_devices(pool: &PgPool, user_id: Uuid) -> Result<Vec<Device>, sqlx::Error> {
+    sqlx::query_as(
+        "select endpoint_id, name, approved_at, expires_at, revoked_at from auth.devices \
+         where user_id = $1 order by approved_at",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Revoke one of `user_id`'s devices. False if it isn't theirs or is already revoked.
+pub async fn revoke_device(
+    pool: &PgPool,
+    user_id: Uuid,
+    endpoint_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let revoked = sqlx::query(
+        "update auth.devices set revoked_at = now() \
+         where user_id = $1 and endpoint_id = $2 and revoked_at is null",
+    )
+    .bind(user_id)
+    .bind(endpoint_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if revoked {
+        emit_event(
+            &mut *tx,
+            "device.revoked",
+            &format!("user:{user_id}"),
+            serde_json::json!({ "device": endpoint_id }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(revoked)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartLogin {
+    Started {
+        id: Uuid,
+        code: String,
+        expires_at: OffsetDateTime,
+    },
+    AlreadyEnrolled,
+    TooMany,
+}
+
+/// Record a device's request to be approved (§18.3). Anyone may call this: the
+/// request grants nothing until a signed-in user approves its code.
+pub async fn start_device_login(
+    pool: &PgPool,
+    endpoint_id: &str,
+    name: &str,
+) -> Result<StartLogin, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("select pg_advisory_xact_lock(hashtext('auth.device_logins'))")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("delete from auth.device_logins where expires_at <= now()")
+        .execute(&mut *tx)
+        .await?;
+    let (enrolled,): (bool,) = sqlx::query_as(
+        "select exists (select 1 from auth.devices where endpoint_id = $1) \
+             or exists (select 1 from auth.nodes where endpoint_id = $1)",
+    )
+    .bind(endpoint_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if enrolled {
+        return Ok(StartLogin::AlreadyEnrolled);
+    }
+    let (pending,): (i64,) =
+        sqlx::query_as("select count(*) from auth.device_logins where approved_at is null")
+            .fetch_one(&mut *tx)
+            .await?;
+    if pending >= MAX_PENDING_LOGINS {
+        return Ok(StartLogin::TooMany);
+    }
+    let id = Uuid::new_v4();
+    let expires_at = OffsetDateTime::now_utc() + LOGIN_TTL;
+    // Codes are unique among live logins; retry the rare collision.
+    for _ in 0..8 {
+        let code = new_code();
+        let inserted = sqlx::query(
+            "insert into auth.device_logins (id, code, endpoint_id, name, expires_at) \
+             values ($1, $2, $3, $4, $5) on conflict (code) do nothing",
+        )
+        .bind(id)
+        .bind(&code)
+        .bind(endpoint_id)
+        .bind(name)
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if inserted == 1 {
+            tx.commit().await?;
+            return Ok(StartLogin::Started {
+                id,
+                code: display_code(&code),
+                expires_at,
+            });
+        }
+    }
+    Err(sqlx::Error::Protocol("no free device login code".into()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginStatus {
+    Pending,
+    Approved,
+    Expired,
+}
+
+pub async fn device_login_status(pool: &PgPool, id: Uuid) -> Result<LoginStatus, sqlx::Error> {
+    let row: Option<(bool, bool)> = sqlx::query_as(
+        "select approved_at is not null, expires_at > now() from auth.device_logins where id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(match row {
+        Some((true, _)) => LoginStatus::Approved,
+        Some((false, true)) => LoginStatus::Pending,
+        _ => LoginStatus::Expired,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Approve {
+    Approved { endpoint_id: String, name: String },
+    NotFound,
+    AlreadyEnrolled,
+}
+
+/// Approve a pending login as a device of `user_id`.
+pub async fn approve_device_login(
+    pool: &PgPool,
+    code: &str,
+    user_id: Uuid,
+    expires_at: Option<OffsetDateTime>,
+) -> Result<Approve, sqlx::Error> {
+    let Some(code) = normalize_code(code) else {
+        return Ok(Approve::NotFound);
+    };
+    let mut tx = pool.begin().await?;
+    let row: Option<(Uuid, String, String)> = sqlx::query_as(
+        "select id, endpoint_id, name from auth.device_logins \
+         where code = $1 and approved_at is null and expires_at > now() for update",
+    )
+    .bind(&code)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((id, endpoint_id, name)) = row else {
+        return Ok(Approve::NotFound);
+    };
+    if !add_device(&mut tx, user_id, &endpoint_id, &name, expires_at).await? {
+        return Ok(Approve::AlreadyEnrolled);
+    }
+    sqlx::query(
+        "update auth.device_logins set approved_by = $2, approved_at = now() where id = $1",
+    )
+    .bind(id)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+    emit_event(
+        &mut *tx,
+        "device.approved",
+        &format!("user:{user_id}"),
+        serde_json::json!({ "device": endpoint_id, "name": name }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Approve::Approved { endpoint_id, name })
+}
+
+/// Crockford base32 without I, L, O and U, so codes read aloud unambiguously.
+const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const CODE_LEN: usize = 6;
+
+fn new_code() -> String {
+    let bytes = Uuid::new_v4().into_bytes();
+    bytes[..CODE_LEN]
+        .iter()
+        .map(|b| ALPHABET[(b & 31) as usize] as char)
+        .collect()
+}
+
+fn display_code(code: &str) -> String {
+    format!("{}-{}", &code[..3], &code[3..])
+}
+
+/// Accepts what people type: any case, dashes or spaces, and O/I/L for 0/1/1.
+pub fn normalize_code(input: &str) -> Option<String> {
+    let code: String = input
+        .chars()
+        .filter(|c| !matches!(c, '-' | ' '))
+        .map(|c| match c.to_ascii_uppercase() {
+            'O' => '0',
+            'I' | 'L' => '1',
+            c => c,
+        })
+        .collect();
+    (code.len() == CODE_LEN && code.bytes().all(|b| ALPHABET.contains(&b))).then_some(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_survive_how_people_type_them() {
+        for _ in 0..100 {
+            let code = new_code();
+            assert_eq!(
+                normalize_code(&display_code(&code)).as_deref(),
+                Some(code.as_str())
+            );
+            assert_eq!(
+                normalize_code(&display_code(&code).to_lowercase()).as_deref(),
+                Some(code.as_str())
+            );
+        }
+        assert_eq!(normalize_code("kq7-4mz").as_deref(), Some("KQ74MZ"));
+        assert_eq!(normalize_code("0Il-ABC").as_deref(), Some("011ABC"));
+        assert_eq!(normalize_code("KQ7-4M"), None);
+        assert_eq!(normalize_code("KQ7-4MU"), None);
+    }
+}
