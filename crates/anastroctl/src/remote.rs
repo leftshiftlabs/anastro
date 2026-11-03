@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anastro_iroh_transport::{
-    API_ALPN, Client, Endpoint, EndpointAddr, EndpointId, Options, RelayUrl, SecretKey,
+    API_ALPN, Client, Endpoint, EndpointAddr, EndpointId, Method, Options, RelayUrl, SecretKey,
     TransportAddr, bind, load_or_create_key,
 };
 use anyhow::{Context as _, bail};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -25,6 +26,9 @@ struct ClientFile {
 pub struct Context {
     #[serde(default)]
     pub nodes: Vec<NodeRef>,
+    /// The cluster's HTTPS API (§5.5). Used before this device is enrolled
+    /// (`anastroctl login`); everything else goes over iroh.
+    pub https_api: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -37,6 +41,38 @@ pub struct NodeRef {
     /// Direct address hints, tried alongside the relay (§5.5).
     #[serde(default)]
     pub addrs: Vec<SocketAddr>,
+}
+
+pub fn load_context(path: &Path, context: Option<&str>) -> anyhow::Result<Context> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut file: ClientFile =
+        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let name = context
+        .map(str::to_owned)
+        .or(file.current.clone())
+        .with_context(|| format!("{}: no `current` context; pass --context", path.display()))?;
+    file.contexts
+        .remove(&name)
+        .with_context(|| format!("{}: no context {name:?}", path.display()))
+}
+
+/// Nodes close connections from keys they don't know with "not enrolled" (§11.4).
+fn enrollment_hint(e: anyhow::Error, node: &str) -> anyhow::Error {
+    if format!("{e:#}").contains("not enrolled") {
+        anyhow::anyhow!("{node} doesn't know this device; run `anastroctl login`")
+    } else {
+        e
+    }
+}
+
+/// "403 Forbidden: not allowed", from an RFC 9457 problem body when there is one.
+pub fn problem(status: u16, body: &[u8]) -> String {
+    let detail = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["detail"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| String::from_utf8_lossy(body).trim().to_owned());
+    format!("{status}: {detail}")
 }
 
 /// This device's iroh key, kept next to the client file. TODO: OS keychain (§5.1).
@@ -60,19 +96,45 @@ impl Session {
     /// this device's key. Clients need no home relay or listener: they reach a
     /// node through its relay and the node answers over the same path.
     pub async fn open(path: &Path, context: Option<&str>) -> anyhow::Result<Self> {
-        let text =
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let mut file: ClientFile =
-            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-        let name = context
-            .map(str::to_owned)
-            .or(file.current.clone())
-            .with_context(|| format!("{}: no `current` context; pass --context", path.display()))?;
-        let Some(context) = file.contexts.remove(&name) else {
-            bail!("{}: no context {name:?}", path.display());
-        };
+        let context = load_context(path, context)?;
         let endpoint = bind(device_key(path)?, &Options::default()).await?;
         Ok(Self { endpoint, context })
+    }
+
+    /// Call the API on `node` (default: the first node that answers) and decode
+    /// the JSON response. Non-2xx responses become errors carrying the problem detail.
+    pub async fn call<T: DeserializeOwned>(
+        &self,
+        node: Option<&str>,
+        method: Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> anyhow::Result<T> {
+        let names: Vec<String> = node.into_iter().map(str::to_owned).collect();
+        let mut last = None;
+        for node in self.nodes(&names)? {
+            match self.client(&node).await {
+                Ok(client) => {
+                    let body = body.map(serde_json::to_vec).transpose()?;
+                    let resp = client
+                        .request(method.clone(), path, body)
+                        .await
+                        .map_err(|e| enrollment_hint(e, &node.name))?;
+                    if !resp.status().is_success() {
+                        bail!("{}", problem(resp.status().as_u16(), resp.body()));
+                    }
+                    let bytes: &[u8] = if resp.body().is_empty() {
+                        b"null"
+                    } else {
+                        resp.body()
+                    };
+                    return serde_json::from_slice(bytes)
+                        .with_context(|| format!("decoding the response to {path}"));
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| anyhow::anyhow!("context has no nodes")))
     }
 
     /// The named nodes, or every node when `names` is empty.

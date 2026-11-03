@@ -99,9 +99,18 @@ in
       type = types.str;
       default = "/var/lib/anastro-enrolled/endpoints";
       description = ''
-        Endpoint IDs allowed to reach this node over iroh and to use its relay
-        (one per line). Root-owned and only readable by the services, so a
-        compromised `apid` or relay can't enroll anyone. Written by enrollment.
+        Endpoint IDs allowed to use this node's relay (one per line). `apid`
+        writes it from Postgres (§11.4); the relay only reads it.
+      '';
+    };
+
+    bootstrapAdminFile = mkOption {
+      type = types.str;
+      default = "/var/lib/anastro-bootstrap/admin";
+      description = ''
+        Holds one endpoint ID (`anastroctl device id`). While the cluster has no
+        users, that device becomes the first cluster admin (§18.3). Root writes it;
+        `apid` only reads it, and ignores it once any user exists.
       '';
     };
 
@@ -169,7 +178,7 @@ in
       users.groups.anastro = { };
       systemd.tmpfiles.rules = [
         "d ${cfg.stateDir} 0750 anastro anastro -"
-        "d ${builtins.dirOf cfg.enrolledFile} 0755 root root -"
+        "d ${builtins.dirOf cfg.enrolledFile} 0755 anastro anastro -"
       ];
 
       systemd.services.anastro-apid = {
@@ -188,10 +197,12 @@ in
           ANASTRO_IROH_LISTEN = cfg.apid.irohListen;
           # TODO: the node key belongs on STATE, sealed by the TPM (§3.2, §5.1).
           ANASTRO_IROH_KEY = "${cfg.stateDir}/iroh.key";
-          ANASTRO_IROH_ENROLLED = cfg.enrolledFile;
+          ANASTRO_NODE_NAME = cfg.node;
+          ANASTRO_BOOTSTRAP_ADMIN_FILE = cfg.bootstrapAdminFile;
           RUST_LOG = "info";
         }
         // lib.optionalAttrs (homeRelay != null) { ANASTRO_HOME_RELAY = homeRelay; }
+        // lib.optionalAttrs runRelay { ANASTRO_RELAY_ENROLLED = cfg.enrolledFile; }
         // lib.optionalAttrs (cfg.apid.uiDir != null) { ANASTRO_UI_DIR = cfg.apid.uiDir; }
         // lib.optionalAttrs ha { ANASTRO_DATABASE_PASSWORD_FILE = "%d/db-password"; };
         serviceConfig = {
@@ -201,7 +212,10 @@ in
           Restart = "always";
           RestartSec = 2;
           LoadCredential = lib.optional ha "db-password:${secret "pg-anastro"}";
-          ReadWritePaths = [ cfg.stateDir ];
+          ReadWritePaths = [
+            cfg.stateDir
+            (builtins.dirOf cfg.enrolledFile)
+          ];
 
           CapabilityBoundingSet = "";
           LockPersonality = true;

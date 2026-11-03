@@ -40,9 +40,6 @@ def write(m):
     )
 
 
-ENROLLED = "/var/lib/anastro-enrolled/endpoints"
-
-
 def node_ids():
     ids = {}
     for name, node in nodes.items():
@@ -53,7 +50,8 @@ def node_ids():
 
 def make_client(m, who):
     """Client files for one device key in /root/<who>: both.toml (relay + direct
-    address hints) and relay.toml (relay only). Returns the device's endpoint ID."""
+    address hints) and relay.toml (relay only). Login goes to this node's own apid
+    over loopback HTTP. Returns the device's endpoint ID."""
     ids = node_ids()
     for variant, direct in (("both", True), ("relay", False)):
         entries = []
@@ -62,14 +60,23 @@ def make_client(m, who):
             if direct:
                 e += f', addrs = ["192.168.1.{i}:7444"]'
             entries.append("{ " + e + " }")
-        text = 'current = "ha"\n[contexts.ha]\nnodes = [' + ", ".join(entries) + "]\n"
+        text = (
+            'current = "ha"\n[contexts.ha]\nhttps_api = "http://127.0.0.1:7443"\n'
+            + "nodes = ["
+            + ", ".join(entries)
+            + "]\n"
+        )
         m.succeed(f"mkdir -p /root/{who} && printf %s {shlex.quote(text)} > /root/{who}/{variant}.toml")
     return m.succeed(f"anastroctl --anastroconfig /root/{who}/both.toml device id").strip()
 
 
+def anastroctl(who, variant, args):
+    return f"anastroctl --anastroconfig /root/{who}/{variant}.toml {args}"
+
+
 def ctl(who, variant, node=None):
     target = f" -n {node}" if node else ""
-    return f"anastroctl --anastroconfig /root/{who}/{variant}.toml health{target}"
+    return anastroctl(who, variant, f"health{target}")
 
 
 def reachable(m, who, variant, node):
@@ -78,10 +85,18 @@ def reachable(m, who, variant, node):
     return status == 0
 
 
-def enroll(ids, on=None):
-    text = "".join(f"{i}\n" for i in ids)
-    for node in on or nodes.values():
-        node.succeed(f"printf %s {shlex.quote(text)} > {ENROLLED}.tmp && mv {ENROLLED}.tmp {ENROLLED}")
+def login(m, who, approver):
+    """`anastroctl login` as <who> in the background, approved by <approver>."""
+    out = f"/root/{who}/login.out"
+    m.succeed(
+        f"systemd-run --unit=login-{who} -p StandardOutput=file:{out} -p StandardError=file:{out} "
+        + anastroctl(who, "relay", f"login --name {who}")
+    )
+    code = m.wait_until_succeeds(
+        f"grep -o 'approve [0-9A-Z]\\{{3\\}}-[0-9A-Z]\\{{3\\}}' {out} | cut -d' ' -f2", timeout=60
+    ).strip()
+    m.succeed(anastroctl(approver, "relay", f"devices approve {code.lower()}"))
+    m.wait_until_succeeds(f"grep -q 'Approved.' {out}", timeout=30)
 
 
 def block_direct_udp(m):
@@ -103,15 +118,21 @@ with subtest("bootstrap: etcd quorum, Patroni leader + 2 streaming replicas, api
     write(cp1)
     cp1.succeed("anastroctl -C /etc/anastro validate")
 
-with subtest("iroh: nothing gets in until enrolled, and strangers never do"):
-    ids = node_ids()
+with subtest("iroh: nothing gets in until enrolled; the bootstrap device becomes admin"):
     operator = make_client(cp1, "operator")
     make_client(cp1, "stranger")
+    make_client(cp1, "phone")
     assert not reachable(cp1, "operator", "both", "cp2")
-    everyone = list(ids.values()) + [operator]
-    enroll(everyone)
+    cp1.succeed(f"mkdir -p /var/lib/anastro-bootstrap && echo {operator} > /var/lib/anastro-bootstrap/admin")
     cp1.wait_until_succeeds(ctl("operator", "both"), timeout=60)
+    me = cp1.succeed(anastroctl("operator", "both", "whoami"))
+    assert "admin (cluster:admin)" in me, me
+    listed = cp1.succeed(anastroctl("operator", "both", "nodes"))
+    for name, id in node_ids().items():
+        assert f"{name} " in listed and id in listed, listed
     assert not reachable(cp1, "stranger", "both", "cp2")
+    out = cp1.fail(anastroctl("stranger", "both", "whoami") + " 2>&1")
+    assert "run `anastroctl login`" in out, out
 
 with subtest("iroh: with direct UDP blocked, every node is reachable through its own relay"):
     for m in nodes.values():
@@ -119,17 +140,20 @@ with subtest("iroh: with direct UDP blocked, every node is reachable through its
     cp1.wait_until_succeeds(ctl("operator", "relay"), timeout=60)
     assert not reachable(cp1, "stranger", "relay", "cp2")
 
-with subtest("iroh: a node's relay shares its fate; revocation drops the peer"):
+with subtest("iroh: a node's relay shares its fate"):
     cp3.succeed("systemctl stop anastro-relay")
     assert not reachable(cp1, "operator", "relay", "cp3")
     cp3.succeed("systemctl start anastro-relay")
     cp1.wait_until_succeeds(ctl("operator", "relay", "cp3"), timeout=60)
 
-    enroll(ids.values(), on=[cp2])
-    cp1.wait_until_fails(ctl("operator", "relay", "cp2"), timeout=60)
-    assert reachable(cp1, "operator", "relay", "cp1")
-    enroll(everyone, on=[cp2])
-    cp1.wait_until_succeeds(ctl("operator", "relay", "cp2"), timeout=60)
+with subtest("devices: a new device logs in, is approved, and revocation reaches every node"):
+    login(cp1, "phone", approver="operator")
+    cp1.wait_until_succeeds(ctl("phone", "relay"), timeout=60)
+    assert "admin (cluster:admin)" in cp1.succeed(anastroctl("phone", "relay", "whoami"))
+    cp1.succeed(anastroctl("operator", "relay", "devices revoke phone"))
+    for node in nodes:
+        cp1.wait_until_fails(ctl("phone", "relay", node), timeout=30)
+    cp1.succeed(ctl("operator", "relay"))
     for m in nodes.values():
         m.succeed("nft delete table inet test_block")
 

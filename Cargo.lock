@@ -140,12 +140,17 @@ dependencies = [
 name = "anastroctl"
 version = "0.1.0"
 dependencies = [
+ "anastro-api-types",
  "anastro-config",
  "anastro-iroh-transport",
  "anyhow",
  "clap",
  "futures",
+ "reqwest",
+ "rustls",
  "serde",
+ "serde_json",
+ "time",
  "tokio",
  "toml",
 ]

@@ -33,14 +33,23 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_HOME_RELAY")]
     home_relay: Option<iroh::RelayUrl>,
 
-    /// Endpoints allowed to connect over iroh (one ID per line, root-owned,
-    /// followed for changes). Checked after the TLS handshake, before any request.
-    #[arg(long, env = "ANASTRO_IROH_ENROLLED")]
-    iroh_enrolled: Option<PathBuf>,
-
-    /// Accept any iroh peer. Local development only.
-    #[arg(long, conflicts_with = "iroh_enrolled")]
+    /// Accept iroh connections from endpoints that aren't enrolled. They are still
+    /// anonymous to the API. Local development only.
+    #[arg(long)]
     iroh_allow_any: bool,
+
+    /// This node's name; its endpoint ID is registered under it (§11.4).
+    #[arg(long, env = "ANASTRO_NODE_NAME")]
+    node_name: Option<String>,
+
+    /// Write the enrolled endpoints here for the local relay (§11.4).
+    #[arg(long, env = "ANASTRO_RELAY_ENROLLED")]
+    relay_enrolled: Option<PathBuf>,
+
+    /// A file holding one endpoint ID. While the cluster has no users, that
+    /// device becomes the first cluster admin (§18.3). Checked until it applies.
+    #[arg(long, env = "ANASTRO_BOOTSTRAP_ADMIN_FILE")]
+    bootstrap_admin_file: Option<PathBuf>,
 
     /// Serve the web UI from this directory.
     #[arg(long, env = "ANASTRO_UI_DIR")]
@@ -75,7 +84,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     };
 
     let app = anastro_api::app(
-        AppState { db },
+        AppState { db: db.clone() },
         ServeOptions {
             ui_dir: args.ui_dir,
         },
@@ -87,14 +96,33 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             let id = key.public();
             std::fs::write(key_path.with_extension("id"), format!("{id}\n"))
                 .context("writing endpoint id")?;
-            let enrolled = match (&args.iroh_enrolled, args.iroh_allow_any) {
-                (Some(path), _) => Some(iroh::Enrolled::watch_file(path.clone())),
-                (None, true) => {
+            let followed = match &db {
+                Some(pool) => {
+                    if let Some(name) = &args.node_name {
+                        anastro_db::auth::register_node(pool, name, &id.to_string())
+                            .await
+                            .context("registering this node")?;
+                    }
+                    Some(
+                        crate::enrollment::follow(crate::enrollment::Follow {
+                            pool: pool.clone(),
+                            relay_file: args.relay_enrolled.clone(),
+                            bootstrap_admin_file: args.bootstrap_admin_file.clone(),
+                        })
+                        .await
+                        .context("loading enrolled endpoints")?,
+                    )
+                }
+                None => None,
+            };
+            let enrolled = match (followed, args.iroh_allow_any) {
+                (_, true) => {
                     tracing::warn!("--iroh-allow-any: accepting every iroh peer");
                     None
                 }
+                (Some(enrolled), false) => Some(enrolled),
                 (None, false) => anyhow::bail!(
-                    "--iroh-listen needs --iroh-enrolled <file> (or --iroh-allow-any for local development)"
+                    "--iroh-listen needs a database, where enrollment lives (or --iroh-allow-any for local development)"
                 ),
             };
             let opts = iroh::Options {

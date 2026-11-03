@@ -23,6 +23,8 @@ in
     '';
     apid.listen = "0.0.0.0:7443";
     apid.uiDir = "/anastro-dev/ui";
+    # Written by `just cluster up`: this machine's device key becomes the first admin.
+    bootstrapAdminFile = "/anastro-dev/bootstrap-admin";
   };
   systemd.services.anastro-apid.unitConfig.RequiresMountsFor = "/anastro-dev";
 

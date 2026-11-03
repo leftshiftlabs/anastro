@@ -20,7 +20,8 @@ use iroh::endpoint::{
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use tower::ServiceExt;
 
-pub use enrolled::Enrolled;
+pub use enrolled::{EndpointSet, Enrolled, render as render_enrolled};
+pub use hyper::{Method, StatusCode};
 pub use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr};
 pub use relay::Relay;
 
@@ -50,7 +51,7 @@ pub fn load_or_create_key(path: &Path) -> anyhow::Result<SecretKey> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let key = SecretKey::generate();
-            write_atomic(path, &key.to_bytes())
+            write_atomic(path, &key.to_bytes(), 0o600)
                 .with_context(|| format!("writing {}", path.display()))?;
             Ok(key)
         }
@@ -58,8 +59,8 @@ pub fn load_or_create_key(path: &Path) -> anyhow::Result<SecretKey> {
     }
 }
 
-/// Write a private file so that a crash leaves either nothing or the whole file.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Write a file with `mode` so that a crash leaves either the old or the whole new one.
+pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
     use std::io::Write;
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
@@ -70,7 +71,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, mode);
     let mut file = opts.open(&tmp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
@@ -246,9 +247,24 @@ impl Client {
     }
 
     pub async fn get(&self, path: &str) -> anyhow::Result<hyper::Response<Bytes>> {
-        let req = hyper::Request::get(path)
-            .header(hyper::header::HOST, "anastro")
-            .body(Full::new(Bytes::new()))?;
-        self.send(req).await
+        self.request(Method::GET, path, None).await
+    }
+
+    /// A request with an optional JSON body.
+    pub async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        json: Option<Vec<u8>>,
+    ) -> anyhow::Result<hyper::Response<Bytes>> {
+        let mut req = hyper::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(hyper::header::HOST, "anastro");
+        if json.is_some() {
+            req = req.header(hyper::header::CONTENT_TYPE, "application/json");
+        }
+        self.send(req.body(Full::new(json.map(Bytes::from).unwrap_or_default()))?)
+            .await
     }
 }

@@ -21,7 +21,6 @@ usage: just cluster <command>
   destroy          power off and delete all VM state
   status           node, process, ports and apid health
   deploy           rebuild anastrod for Linux and restart it on every node
-  enroll           allow every node and this machine's device key on every node
   ssh <node> [cmd] root shell on a node (or run cmd)
   console <node>   follow a node's serial console
   crash <node>     hard-kill a node's VM (failover testing)
@@ -83,21 +82,11 @@ start_node() {
 
 node_id() { ssh "${ssh_opts[@]}" -p $((2220 + $(index "$1"))) root@127.0.0.1 cat /var/lib/anastro/iroh.id 2>/dev/null; }
 
-# Enroll every node and this machine's device key on every node: the stand-in for
-# device approval (§18.3) until auth.credentials exists. Written atomically.
-cmd_enroll() {
-  local n id list device
-  device=$(cd "$root" && cargo run -q -p anastroctl -- --anastroconfig "$state/anastroconfig.toml" device id)
-  list="$device host-device"$'\n'
-  for n in $(nodes); do
-    id=$(node_id "$n") && [ -n "$id" ] && list+="$id $n"$'\n'
-  done
-  for n in $(nodes); do
-    alive "$n" || continue
-    printf '%s' "$list" | ssh "${ssh_opts[@]}" -p $((2220 + $(index "$n"))) root@127.0.0.1 \
-      'f=/var/lib/anastro-enrolled/endpoints; cat > "$f.tmp" && chmod 0644 "$f.tmp" && mv "$f.tmp" "$f"'
-  done
-  echo "enrolled $(printf '%s' "$list" | wc -l | tr -d ' ') endpoints on every running node"
+# This machine's device key becomes the first cluster admin (§18.3): apid applies
+# /anastro-dev/bootstrap-admin while the cluster has no users.
+write_bootstrap_admin() {
+  mkdir -p "$dev"
+  (cd "$root" && cargo run -q -p anastroctl -- --anastroconfig "$state/anastroconfig.toml" device id) >"$dev/bootstrap-admin"
 }
 
 # Client file for anastroctl (§5.5), from each node's endpoint ID.
@@ -106,6 +95,7 @@ write_anastroconfig() {
   {
     echo "current = \"$(cat "$state/name")\""
     echo "[contexts.$(cat "$state/name")]"
+    echo "https_api = \"http://127.0.0.1:8441\""
     echo "nodes = ["
     for n in $(nodes); do
       i=$(index "$n")
@@ -129,6 +119,7 @@ cmd_up() {
   mkdir -p "$state"
   (cd "$root" && cargo run -q -p anastroctl -- -C "$cfg" validate)
   build_bin
+  write_bootstrap_admin
   nix build "$root#devClusters.$name" -o "$state/vms"
   echo "$name" >"$state/name"
   start_vde
@@ -140,8 +131,6 @@ cmd_up() {
       sleep 2
     done
   done
-  write_anastroconfig
-  cmd_enroll
   cmd_status
   echo "over iroh: just ctl health"
 }
@@ -202,7 +191,6 @@ down) cmd_down ;;
 destroy) cmd_down && rm -rf "$state" && echo "deleted $state" ;;
 status) cmd_status ;;
 deploy) cmd_deploy ;;
-enroll) cmd_enroll ;;
 ssh) shift && cmd_ssh "$@" ;;
 console) [ $# -eq 2 ] || die "usage: just cluster console <node>"; index "$2" >/dev/null; exec tail -n 200 -f "$state/$2/console.log" ;;
 crash) [ $# -eq 2 ] || die "usage: just cluster crash <node>"; alive "$2" && kill -9 "$(cat "$state/$2/pid")" && rm -f "$state/$2/pid" && echo "crashed $2" ;;

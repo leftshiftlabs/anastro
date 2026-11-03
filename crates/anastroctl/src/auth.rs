@@ -1,0 +1,237 @@
+//! Signing in a device, and managing your devices (§18.3).
+
+use std::path::Path;
+use std::time::Duration;
+
+use anastro_api_types::{
+    Device, DeviceLogin, DeviceLoginState, DeviceLoginStatus, NodeInfo, StartDeviceLogin, WhoAmI,
+};
+use anastro_iroh_transport::{EndpointId, Method};
+use anyhow::{Context as _, bail};
+use serde_json::json;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use crate::remote::{self, Session};
+
+const POLL: Duration = Duration::from_secs(2);
+
+/// Ask the cluster to approve this device, then wait until someone does.
+///
+/// The request goes over the HTTPS API, because the device isn't enrolled yet and
+/// so can't reach any node over iroh. Plain HTTP is refused except to this
+/// machine: on an untrusted network someone could answer with their own login
+/// code and get their key approved as yours.
+pub async fn login(
+    client_file: &Path,
+    context: Option<&str>,
+    name: Option<String>,
+) -> anyhow::Result<()> {
+    let ctx = remote::load_context(client_file, context)?;
+    let api = ctx
+        .https_api
+        .context("this context has no https_api; login goes through the cluster's HTTPS API")?;
+    let api = api.trim_end_matches('/');
+    let url = reqwest::Url::parse(api).with_context(|| format!("https_api {api:?}"))?;
+    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if url.scheme() != "https" && !loopback {
+        bail!("https_api must be https:// (plain http is only allowed to localhost)");
+    }
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let id = remote::device_key(client_file)?.public();
+    let name = name.unwrap_or_else(hostname);
+
+    let resp = http
+        .post(format!("{api}/v1/auth/device-logins"))
+        .json(&StartDeviceLogin {
+            endpoint_id: id.to_string(),
+            name: name.clone(),
+        })
+        .send()
+        .await
+        .with_context(|| format!("reaching {api}"))?;
+    let login: DeviceLogin = checked(resp).await?.json().await?;
+
+    println!(
+        "To approve this device, run on a device that's already signed in:\n\n    anastroctl devices approve {}\n\n\
+         It will show up as {name:?} ({}). Waiting for approval (expires {})...",
+        login.code,
+        id.fmt_short(),
+        login.expires_at.format(&Rfc3339)?,
+    );
+    loop {
+        tokio::time::sleep(POLL).await;
+        let resp = http
+            .get(format!("{api}/v1/auth/device-logins/{}", login.id))
+            .send()
+            .await;
+        let state: DeviceLoginState = match resp {
+            Ok(resp) => checked(resp).await?.json().await?,
+            Err(e) => {
+                eprintln!("still waiting ({e})");
+                continue;
+            }
+        };
+        match state.status {
+            DeviceLoginStatus::Pending => {}
+            DeviceLoginStatus::Approved => {
+                println!("Approved. This device is signed in.");
+                return Ok(());
+            }
+            DeviceLoginStatus::Expired => bail!("the login expired; run `anastroctl login` again"),
+        }
+    }
+}
+
+async fn checked(resp: reqwest::Response) -> anyhow::Result<reqwest::Response> {
+    if resp.status().is_success() {
+        return Ok(resp);
+    }
+    let status = resp.status().as_u16();
+    let body = resp.bytes().await.unwrap_or_default();
+    bail!("{}", remote::problem(status, &body))
+}
+
+fn hostname() -> String {
+    std::process::Command::new("hostname")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "anastroctl".into())
+}
+
+pub async fn whoami(session: &Session) -> anyhow::Result<()> {
+    let me: WhoAmI = session
+        .call(None, Method::GET, "/v1/auth/whoami", None)
+        .await?;
+    match me {
+        WhoAmI::Anonymous => {
+            println!("anonymous (this device isn't enrolled; run `anastroctl login`)")
+        }
+        WhoAmI::User {
+            name,
+            cluster_role,
+            device,
+            ..
+        } => println!(
+            "{name}{} on device {}",
+            cluster_role.map(|r| format!(" ({r})")).unwrap_or_default(),
+            short(&device)
+        ),
+        WhoAmI::Node { name } => println!("node {name}"),
+    }
+    Ok(())
+}
+
+pub async fn list_devices(session: &Session) -> anyhow::Result<()> {
+    let devices: Vec<Device> = session
+        .call(None, Method::GET, "/v1/auth/devices", None)
+        .await?;
+    let now = OffsetDateTime::now_utc();
+    println!("{:<24} {:<12} {:<22} STATE", "NAME", "ENDPOINT", "APPROVED");
+    for d in devices {
+        let state = if d.revoked_at.is_some() {
+            "revoked".to_owned()
+        } else if d.expires_at.is_some_and(|e| e <= now) {
+            "expired".to_owned()
+        } else if let Some(e) = d.expires_at {
+            format!("active until {}", e.format(&Rfc3339)?)
+        } else {
+            "active".to_owned()
+        };
+        let name = if d.current {
+            format!("{} *", d.name)
+        } else {
+            d.name
+        };
+        println!(
+            "{:<24} {:<12} {:<22} {state}",
+            name,
+            short(&d.endpoint_id),
+            d.approved_at.format(&Rfc3339)?
+        );
+    }
+    Ok(())
+}
+
+pub async fn approve(
+    session: &Session,
+    code: &str,
+    expires_in_days: Option<u16>,
+) -> anyhow::Result<()> {
+    let body = json!({ "code": code, "expires_in_days": expires_in_days });
+    let device: Device = session
+        .call(
+            None,
+            Method::POST,
+            "/v1/auth/device-logins/approve",
+            Some(&body),
+        )
+        .await?;
+    println!(
+        "approved {:?} ({}). If that isn't the device you expected, revoke it: anastroctl devices revoke {}",
+        device.name,
+        short(&device.endpoint_id),
+        short(&device.endpoint_id)
+    );
+    Ok(())
+}
+
+/// Revoke a device by name or endpoint ID prefix.
+pub async fn revoke(session: &Session, which: &str) -> anyhow::Result<()> {
+    let devices: Vec<Device> = session
+        .call(None, Method::GET, "/v1/auth/devices", None)
+        .await?;
+    let matches: Vec<&Device> = devices
+        .iter()
+        .filter(|d| d.revoked_at.is_none())
+        .filter(|d| d.name == which || d.endpoint_id.starts_with(which))
+        .collect();
+    let device = match matches.as_slice() {
+        [d] => d,
+        [] => bail!("no active device named or starting with {which:?}"),
+        _ => bail!(
+            "{which:?} matches {} devices; use more of the endpoint ID",
+            matches.len()
+        ),
+    };
+    let _: () = session
+        .call(
+            None,
+            Method::DELETE,
+            &format!("/v1/auth/devices/{}", device.endpoint_id),
+            None,
+        )
+        .await?;
+    println!("revoked {:?} ({})", device.name, short(&device.endpoint_id));
+    Ok(())
+}
+
+pub async fn nodes(session: &Session) -> anyhow::Result<()> {
+    let nodes: Vec<NodeInfo> = session
+        .call(None, Method::GET, "/v1/cluster/nodes", None)
+        .await?;
+    println!("{:<12} {:<66} REGISTERED", "NAME", "ENDPOINT");
+    for n in nodes {
+        println!(
+            "{:<12} {:<66} {}",
+            n.name,
+            n.endpoint_id,
+            n.registered_at.format(&Rfc3339)?
+        );
+    }
+    Ok(())
+}
+
+fn short(endpoint_id: &str) -> String {
+    endpoint_id
+        .parse::<EndpointId>()
+        .map(|id| id.fmt_short().to_string())
+        .unwrap_or_else(|_| endpoint_id.chars().take(10).collect())
+}

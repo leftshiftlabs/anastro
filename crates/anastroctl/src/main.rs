@@ -1,5 +1,6 @@
 //! `anastroctl`: operator CLI.
 
+mod auth;
 mod remote;
 
 use std::path::PathBuf;
@@ -59,6 +60,37 @@ enum Cmd {
         #[command(subcommand)]
         cmd: DeviceCmd,
     },
+    /// Ask the cluster to approve this device, and wait until a signed-in device does.
+    Login {
+        /// How this device appears in device lists (default: the hostname).
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Who the cluster thinks this device is.
+    Whoami,
+    /// Your devices.
+    Devices {
+        #[command(subcommand)]
+        cmd: DevicesCmd,
+    },
+    /// Registered control-plane nodes.
+    Nodes,
+}
+
+#[derive(Subcommand)]
+enum DevicesCmd {
+    /// List your devices.
+    List,
+    /// Approve a device waiting in `anastroctl login`, as one of yours.
+    Approve {
+        /// The code `anastroctl login` printed, e.g. KQ7-4MZ.
+        code: String,
+        /// The device stops working after this many days.
+        #[arg(long)]
+        expires_in_days: Option<u16>,
+    },
+    /// Revoke one of your devices, by name or endpoint ID prefix.
+    Revoke { device: String },
 }
 
 #[derive(Subcommand)]
@@ -147,6 +179,33 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Device { cmd: DeviceCmd::Id } => {
             println!("{}", remote::device_key(&client_file)?.public());
             Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Login { name } => {
+            auth::login(&client_file, cli.context.as_deref(), name).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Whoami | Cmd::Devices { .. } | Cmd::Nodes => {
+            let session = Session::open(&client_file, cli.context.as_deref()).await?;
+            let result = match cli.cmd {
+                Cmd::Whoami => auth::whoami(&session).await,
+                Cmd::Nodes => auth::nodes(&session).await,
+                Cmd::Devices {
+                    cmd: DevicesCmd::List,
+                } => auth::list_devices(&session).await,
+                Cmd::Devices {
+                    cmd:
+                        DevicesCmd::Approve {
+                            code,
+                            expires_in_days,
+                        },
+                } => auth::approve(&session, &code, expires_in_days).await,
+                Cmd::Devices {
+                    cmd: DevicesCmd::Revoke { device },
+                } => auth::revoke(&session, &device).await,
+                _ => unreachable!(),
+            };
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
         }
         Cmd::Health { nodes } => {
             let session = Session::open(&client_file, cli.context.as_deref()).await?;

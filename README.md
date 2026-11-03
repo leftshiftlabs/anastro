@@ -55,7 +55,8 @@ just cluster up ha       # 3 nodes: etcd + Patroni + apid on each; or `up single
 just cluster status      # per-node health
 just cluster deploy      # cross-build anastrod (seconds) and restart it on every node
 just ctl health          # anastroctl over iroh to every node
-just cluster enroll      # re-write every node's enrolled-endpoints list (nodes + this Mac)
+just ctl whoami          # this Mac's device is the bootstrap admin
+just ctl devices list    # approve another device: `anastroctl login` there, `just ctl devices approve <code>` here
 just cluster ssh cp1     # root shell; e.g. `patronictl list`
 just cluster crash cp1   # hard-kill a VM; `just cluster start cp1` to bring it back
 just cluster down        # keep state; `destroy` to wipe it
@@ -70,8 +71,9 @@ Only changes under `nix/` do. To add a cluster shape, add a config repo under
 `nix/clusters/`. Nodes are numbered in name order and node *n* must use
 `192.168.1.n`.
 
-Only enrolled endpoints get in over iroh (§11.4). `up` enrolls every node and this
-Mac's device key (`.data/cluster/device.key`). In the `ha` cluster each node also runs
+Only enrolled endpoints get in over iroh (§11.4): nodes register themselves in
+Postgres, and `up` makes this Mac's device key (`.data/cluster/device.key`) the
+first cluster admin through the bootstrap-admin file (§18.3). In the `ha` cluster each node also runs
 its own relay on `192.168.1.n:3340`, pinned as its home relay (§11.3). The Mac reaches
 nodes directly; the VM test proves the relay-only path with direct UDP blocked.
 

@@ -485,7 +485,7 @@ Every API Anastro serves (cluster, node, `dwfs/1`, threads and machines) is defi
   - TypeScript for the web UI: `openapi-typescript` types plus `openapi-fetch`.
   - Rust for `anastroctl`, host agents and `dwfsd`'s control-plane client: generated from the documents by an in-repo build step that reuses the server's shared type crate. This keeps the server on OpenAPI 3.1 (`utoipa`); generators that only accept 3.0, such as `progenitor`, aren't used.
   - MCP tools: generated from operations tagged `x-mcp: true` (operation ID → tool name, request schema → tool input schema).
-- **Authorization is declared in the spec.** Each operation carries `x-roles` (the minimum role at the resource's scope); they compile into Cedar policies (§18.5), enforced by one middleware layer on both transports. An operation without `x-roles` fails the build.
+- **Authorization is declared in the spec.** Each operation carries `x-roles` (the minimum role at the resource's scope); they compile into Cedar policies (§18.5), enforced by one middleware layer on both transports. An operation without `x-roles` fails the build. Besides roles, `x-roles` accepts `public` (anyone, including unauthenticated callers) and `authenticated` (any signed-in user). The generated Cedar schema and policies are committed under `api/policies/` and drift-checked like the OpenAPI documents.
 - **Errors** use RFC 9457 `application/problem+json`.
 - **Streaming:** logs, events, exec output and thread events are Server-Sent Events (`text/event-stream`) with event schemas in the spec. Interactive terminals are a WebSocket endpoint documented with an `x-websocket` extension and message schemas, since OpenAPI cannot fully describe WebSockets.
 - **Two transports, one router:**
@@ -978,10 +978,10 @@ Public default relays and n0 discovery are never used.
 
 Every node keeps a list of the endpoint IDs allowed to reach it: control-plane nodes, approved devices (§18.3), and enrolled host agents and runners.
 
-- **Root-owned and read-only to the services that enforce it** (`apid`, `machined`, `relay`), so a compromised service can't enroll anyone. Enrollment (backed by `auth.credentials`) writes it atomically on every node and keeps it current through the events doorbell (§6.7).
+- **Postgres is the source of truth** (`auth.nodes`, `auth.devices`). A control-plane node registers its own key when `apid` starts; devices are added by approval (§18.3). Every node's `apid` re-reads the set every 2 seconds and writes it atomically to a file for the local relay, which has no database access and only reads it. Whoever can write the `auth` schema can enroll an endpoint; that is no more than they could already do, since `apid` and the database are the cluster's trust root.
 - **Relays** admit only enrolled endpoints. iroh's relay handshake proves key possession before the access check, so strangers can't use the cluster's relays for bandwidth or reach a node through them.
 - **iroh endpoints** reject unenrolled peers in the `after_handshake` hook, before any request is read. This is defense in depth below authorization (§18.5), not a replacement for it.
-- **Revocation is immediate.** Relays disconnect a revoked endpoint, and `apid` closes its open connections, as soon as the list changes.
+- **Revocation takes effect within seconds on every node.** Relays disconnect a revoked endpoint, and `apid` closes its open connections, as soon as the set changes.
 - **Metadata.** Cloudflare and the relays can see which endpoints talk, when, and how much. Payloads are end-to-end encrypted between the two endpoints.
 
 ---
@@ -2040,7 +2040,7 @@ Rust building blocks: `webauthn-rs` for passkeys, `openidconnect` for OIDC, iroh
 
 ### 18.3 Bootstrap, invites and new devices
 
-- **First admin.** The operator who runs `anastroctl bootstrap` becomes the first user, with `cluster:admin` and a personal org they own; their device key is the first credential. Running `anastroctl ui` on that device opens the web UI already signed in (the local proxy forwards with the device identity), where they can register a passkey.
+- **First admin.** The operator who runs `anastroctl bootstrap` becomes the first user, with `cluster:admin` and a personal org they own; their device key is the first credential. Until `bootstrap` exists, root on any CP node writes that device's endpoint ID (`anastroctl device id`) to `/var/lib/anastro-bootstrap/admin`; `apid` makes it the first admin while the cluster has no users and ignores the file afterwards. Running `anastroctl ui` on that device opens the web UI already signed in (the local proxy forwards with the device identity), where they can register a passkey.
 - **Account recovery.** A user who has lost every passkey and device is recovered with a single-use, expiring **recovery link** issued by an owner of one of their orgs or a cluster admin (`anastroctl users recover <user>`), after which they register a new passkey. The first admin, if no one else can help, recovers with `anastroctl recover --secrets secrets.age` from any machine. Self-service recovery codes are deferred (§21).
 - **Invites.** `anastroctl users invite alice@example.com --role member --project api` or Settings → Members sends a single-use, expiring invite link. Accepting it registers a passkey, or signs in with an allowed OIDC provider. With OIDC configured, users from allowed domains can also be auto-provisioned with a default role.
 - **New devices**, Tailscale-style:
@@ -2060,6 +2060,11 @@ sequenceDiagram
 ```
 
   Devices can also be approved from another already-approved device (`anastroctl devices approve <code>`). Each device is listed with its name, last seen time and location hint, and can be revoked.
+
+  - The login request goes over the HTTPS API, because an unenrolled device can't reach any node over iroh. `anastroctl` refuses plain HTTP except to localhost: whoever answers the request chooses the code the user approves.
+  - Codes are 6 characters of Crockford base32 (typed in any case, `O`/`I`/`L` read as `0`/`1`), single-use, and expire after 10 minutes. At most 100 logins can be pending at once, since starting one needs no credentials.
+  - Approving shows the device's name and short endpoint ID, which the new device also prints, so a swapped request is visible and can be revoked.
+  - A device is approved as one of the approver's own devices. A key that is already a device or a node can't be approved again; a revoked device makes a new key.
 
 ### 18.4 Tokens Anastro issues
 
@@ -2130,7 +2135,7 @@ unless { context.auth_age_seconds < 300 && context.auth_method in ["passkey", "o
 
 ### 18.7 Audit
 
-Every authenticated mutating request, and every denied request, writes an event (§6.7): principal, acting-as, credential type, action, resource, decision and request ID. Secret reveals, role changes, device approvals, inference-account links and token creation are always recorded. Ops → Audit filters by user, project, action and decision, and audit events are exported with the rest of telemetry.
+Every authenticated mutating request, and every denied request from an authenticated principal, writes an event (§6.7): principal, acting-as, credential type, action, resource, decision and request ID. Anonymous denials are logged but not stored, so unauthenticated traffic can't turn into database writes. Secret reveals, role changes, device approvals, inference-account links and token creation are always recorded. Ops → Audit filters by user, project, action and decision, and audit events are exported with the rest of telemetry.
 
 ### 18.8 Orgs
 

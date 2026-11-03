@@ -30,9 +30,11 @@ db-reset: db-down
     just db-up
 
 # apid on 127.0.0.1:7443 (HTTP) and 127.0.0.1:7444 (iroh) with the local database.
+# The device ID in .data/iroh/bootstrap-admin (if any) becomes the first admin.
 apid: db-up
-    cargo run -p anastrod -- apid --database-url "{{db_url}}" \
-      --iroh-listen 127.0.0.1:7444 --iroh-key "{{justfile_directory()}}/.data/iroh/apid.key" --iroh-allow-any
+    cargo run -p anastrod -- apid --database-url "{{db_url}}" --node-name local \
+      --iroh-listen 127.0.0.1:7444 --iroh-key "{{justfile_directory()}}/.data/iroh/apid.key" --iroh-allow-any \
+      --bootstrap-admin-file "{{justfile_directory()}}/.data/iroh/bootstrap-admin"
 
 # Vite dev server for the UI (proxies the API to apid).
 web:

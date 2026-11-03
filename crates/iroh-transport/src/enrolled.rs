@@ -1,9 +1,9 @@
-//! The endpoints allowed to reach this node over iroh (§11.3).
+//! The endpoints allowed to reach this node over iroh (§11.4).
 //!
-//! A root-owned file with one endpoint ID per line (`#` starts a comment), written
-//! atomically by enrollment. The services that enforce it (`apid`, `relay`) only
-//! read it, so a compromised service can't enroll anyone. A missing file means
-//! nobody is enrolled; an unreadable or malformed one keeps the last good set.
+//! `apid` follows the set in Postgres and hands it to the relay as a file with
+//! one endpoint ID per line (`#` starts a comment), replaced atomically. A
+//! missing file means nobody is enrolled; an unreadable or malformed one keeps
+//! the last good set.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,11 @@ pub struct Enrolled(watch::Receiver<EndpointSet>);
 impl Enrolled {
     pub fn fixed(ids: impl IntoIterator<Item = EndpointId>) -> Self {
         let (_tx, rx) = watch::channel(Arc::new(ids.into_iter().collect()));
+        Self(rx)
+    }
+
+    /// Follow a set maintained elsewhere (by `apid`, from Postgres).
+    pub fn from_receiver(rx: watch::Receiver<EndpointSet>) -> Self {
         Self(rx)
     }
 
@@ -93,6 +98,16 @@ fn load(path: &Path) -> anyhow::Result<HashSet<EndpointId>> {
     parse(&text)
 }
 
+/// The file form of a set, sorted so rewrites of an unchanged set are identical.
+pub fn render(ids: &HashSet<EndpointId>) -> String {
+    let mut lines: Vec<String> = ids.iter().map(|id| format!("{id}\n")).collect();
+    lines.sort();
+    format!(
+        "# Written by apid from auth.nodes and auth.devices (§11.4). Do not edit.\n{}",
+        lines.concat()
+    )
+}
+
 pub fn parse(text: &str) -> anyhow::Result<HashSet<EndpointId>> {
     let mut set = HashSet::new();
     for (i, line) in text.lines().enumerate() {
@@ -119,5 +134,6 @@ mod tests {
         let set = parse(&format!("# nodes\n{a} cp1\n\n  {b}   # laptop\n")).unwrap();
         assert_eq!(set, HashSet::from([a, b]));
         assert!(parse("not-a-key\n").is_err());
+        assert_eq!(parse(&render(&set)).unwrap(), set);
     }
 }

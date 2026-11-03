@@ -1,6 +1,7 @@
 //! `anastrod`: the multi-call control-plane binary. Each role runs as its own systemd unit (§16.1).
 
 mod apid;
+mod enrollment;
 mod relay;
 
 use clap::{Parser, Subcommand};
