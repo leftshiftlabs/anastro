@@ -21,11 +21,11 @@ enabled = false
 
 [storage.backups]
 provider = "local"
-path     = "/var/lib/anastro-backups"
+path     = "/var/lib/anastro-objects/backups"
 
 [storage.workspaces]
 provider = "local"
-path     = "/var/lib/anastro/objects/workspaces"
+path     = "/var/lib/anastro-objects/workspaces"
 
 [filesystem]
 enabled = true

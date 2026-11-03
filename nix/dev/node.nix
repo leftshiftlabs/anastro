@@ -13,7 +13,6 @@ let
 in
 {
   services.anastro = {
-    validateConfig = false;
     package = pkgs.runCommand "anastro-dev" { meta.mainProgram = "anastrod"; } ''
       mkdir -p $out/bin
       for b in anastrod anastroctl; do

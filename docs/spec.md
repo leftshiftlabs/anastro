@@ -162,6 +162,7 @@ flowchart TB
   - `anastro-<ver>-pxe/` (kernel, initrd)
   - `anastro-<ver>.efi` (signed Unified Kernel Image used for A/B updates)
 - All service versions (Postgres major/minor, etcd, Patroni, WAL-G, cloudflared, iroh) are pinned by the flake and change only with an image release.
+- **The image carries no cluster config.** It is the same for every node of every cluster: every service is installed but dormant. `machined` renders each one's settings from the node's config (§4) into `/run/anastro` and starts the ones the node needs: Postgres alone, or etcd and Patroni, then `apid` and the relay. On every boot it renders again from the config on `STATE`. It also loads the firewall table that opens the cluster's ports to `network.private.cidr`.
 - Release artifacts are published to an OCI registry (`ghcr.io/<org>/anastro:<ver>`) and signed (cosign). `machined` verifies signatures before staging an upgrade.
 
 ### 3.2 Disk layout
@@ -202,7 +203,7 @@ flowchart TB
 - **TOML only.** One cluster file plus one small file per node. Both live in git.
 - **No secret values.** Any field that is a secret takes a reference: `"secret:<path>"`. Validation fails on anything that looks like a literal credential in a secret-typed field.
 - **Declarative and validated.** `anastroctl validate` checks schema, cross-field rules (odd node counts, every `store =` reference resolves to a defined `[storage.<name>]`, backups and workspaces don't share a bucket, `pitr_window ≤ filesystem.gc.delete_after`), and that every referenced secret exists.
-- **Merge model:** effective node config = `anastro.toml` ⊕ `nodes/<name>.toml` (node file wins on conflicts). `anastroctl config render -n cp1` shows the result.
+- **Merge model:** effective node config = `anastro.toml` ⊕ `nodes/<name>.toml` (node file wins on conflicts), plus `network.private.members`: each control-plane node's private address, from the first address of its first interface. A node receives only its own config, and etcd, Patroni and `apid` need to reach the others. `anastroctl config render -n cp1` shows the result.
 
 ### 4.2 `anastro.toml` (cluster)
 
@@ -429,7 +430,7 @@ warm_pools = [{ env = "github:you/envs#python", count = 2 }]
 |---|---|
 | `anastroctl apply -n cp1` | Normal path; node in maintenance or running mode |
 | ISO with config baked in: `anastroctl image iso --node cp1` | Zero-touch install of a known machine |
-| USB stick labeled `ANASTROCFG` containing `config.toml` | Air-gapped or no network yet |
+| Disk labeled `ANASTROCFG` (USB stick, or a virtual disk) containing `config.json` from `anastroctl config sign -n cp1` | First boot, air-gapped or no network yet |
 | Kernel cmdline `anastro.config=https://…` | PXE fleets |
 
 All delivered configs are **signed by an operator key**; nodes reject unsigned or unknown-signer configs outside first-boot maintenance mode.
@@ -437,7 +438,8 @@ All delivered configs are **signed by an operator key**; nodes reject unsigned o
 - **What's signed:** one node's effective config (§4.1), with the time it was issued: Ed25519 over `anastro-config/1\n<issued_at>\n<config TOML>`. A config for one node is refused by every other node.
 - **Who's trusted:** the keys in `cluster.operator_keys` of the config the node *currently runs*. A new config can change that list, so rotating a key is an ordinary apply signed by the old one.
 - **Replays:** a node refuses a config issued before the one it runs.
-- **Where it lives:** the node keeps the last config applied to it on `STATE`. Until the first apply, it runs the config its image was built with.
+- **Where it lives:** the node keeps the last config applied to it on `STATE`.
+- **The first config** has nothing on the node to vouch for it, so it vouches for itself: it must be signed by one of the operator keys it lists. A node without a config waits for one (an `ANASTROCFG` disk today; maintenance-mode `apply` later).
 
 ### 4.5 Apply semantics
 
@@ -871,7 +873,7 @@ enabled = false          # optional; iroh API works without it
 
 [storage.workspaces]
 provider = "local"       # packs on this node's disk; swap to R2 later with `anastroctl storage migrate`
-path     = "/var/lib/anastro/objects/workspaces"
+path     = "/var/lib/anastro-objects/workspaces"
 
 [filesystem]
 enabled = true
@@ -1010,7 +1012,7 @@ Object storage is configured once as named stores under `[storage.<name>]`. Feat
 |---|---|---|
 | `r2` | `account_id`, `bucket`, `prefix`, credentials, `temp_credentials` | Default. No egress fees, which matters because runners roam and re-read packs. |
 | `s3` | `endpoint`, `region`, `bucket`, `prefix`, `path_style`, credentials, optional `sts_role_arn` | Any S3-compatible store (AWS, Garage, SeaweedFS). |
-| `local` | `path` | A directory on `EPHEMERAL`. **Single-node clusters only**: not durable, and only runners on the same node can use it. |
+| `local` | `path` | A directory under `/var/lib/anastro-objects/` on `EPHEMERAL`. **Single-node clusters only**: not durable, and only runners on the same node can use it. |
 
 **Backups and workspaces must use different buckets.** Validation rejects two stores that resolve to the same bucket with overlapping prefixes. The two stores differ on every axis that matters:
 

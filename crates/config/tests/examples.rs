@@ -97,6 +97,9 @@ fn relay_node(name: &str, relay_url: Option<&str>, run_relay: bool) -> Config {
         name = "t"
         id = "c_1"
         control_plane = ["a", "b", "c"]
+        [network.private]
+        cidr = "10.0.0.0/24"
+        members = {{ a = "10.0.0.1", b = "10.0.0.2", c = "10.0.0.3" }}
         [iroh]
         run_relay = {run_relay}
         [node]

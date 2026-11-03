@@ -62,8 +62,9 @@ async fn callers_are_identified_from_the_snapshot() {
             },
             backups: None,
             config: Arc::new(
-                ConfigStore::open(std::env::temp_dir().join("anastro-none.json"), None).unwrap(),
+                ConfigStore::open(std::env::temp_dir().join("anastro-none.json")).unwrap(),
             ),
+            layout: None,
         },
         Identities::Snapshot(rx),
     );

@@ -33,50 +33,56 @@ pub struct ConfigStore {
 
 #[derive(Clone)]
 struct Active {
-    /// `None` for the config the image was built with.
-    signed: Option<SignedConfig>,
-    text: String,
+    signed: SignedConfig,
     config: Config,
 }
 
 impl ConfigStore {
-    /// The last applied config, persisted at `path`; else `seed` (TOML), the one
-    /// the image was built with; else none, and nothing can be applied.
-    pub fn open(path: PathBuf, seed: Option<String>) -> anyhow::Result<Self> {
-        let stored = match std::fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str::<SignedConfig>(&text)
-                .map_err(anyhow::Error::from)
-                .and_then(|s| Ok((toml::from_str::<Config>(&s.config)?, s)))
-            {
-                Ok((config, signed)) => Some(Active {
-                    text: signed.config.clone(),
-                    signed: Some(signed),
-                    config,
-                }),
-                Err(e) => {
-                    tracing::error!(path = %path.display(), error = %e, "applied config unreadable; using the image's");
-                    None
-                }
-            },
+    /// The last config applied to this node, kept at `path`.
+    pub fn open(path: PathBuf) -> anyhow::Result<Self> {
+        let active = match std::fs::read_to_string(&path) {
+            Ok(text) => Some(
+                serde_json::from_str::<SignedConfig>(&text)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|signed| {
+                        Ok(Active {
+                            config: toml::from_str(&signed.config)?,
+                            signed,
+                        })
+                    })
+                    .map_err(|e| e.context(format!("reading {}", path.display())))?,
+            ),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
                 return Err(anyhow::Error::from(e).context(format!("reading {}", path.display())));
             }
-        };
-        let active = match (stored, seed) {
-            (Some(a), _) => Some(a),
-            (None, Some(text)) => Some(Active {
-                config: toml::from_str(&text)?,
-                text,
-                signed: None,
-            }),
-            (None, None) => None,
         };
         Ok(Self {
             path,
             active: std::sync::Mutex::new(active),
             applying: Mutex::new(()),
         })
+    }
+
+    /// Take a first config, when the node has none (§4.4). Nothing vouches for
+    /// it yet, so it has to vouch for itself: signed by one of the operator keys
+    /// it lists. Later configs need a key from the config the node runs.
+    pub fn adopt(&self, signed: SignedConfig) -> anyhow::Result<Config> {
+        if self.current().is_some() {
+            anyhow::bail!("this node already has a config; apply changes instead");
+        }
+        let config = parse(&signed, None).map_err(problem)?;
+        verify(&config.cluster.operator_keys, &signed).map_err(problem)?;
+        write_atomic(
+            &self.path,
+            &serde_json::to_vec_pretty(&signed).expect("config serializes"),
+            0o644,
+        )?;
+        *self.active.lock().expect("config lock") = Some(Active {
+            signed,
+            config: config.clone(),
+        });
+        Ok(config)
     }
 
     fn current(&self) -> Option<Active> {
@@ -87,6 +93,10 @@ impl ConfigStore {
     pub fn config(&self) -> Option<Config> {
         self.current().map(|a| a.config)
     }
+}
+
+fn problem(e: ApiError) -> anyhow::Error {
+    anyhow::anyhow!(e.detail.unwrap_or_default())
 }
 
 pub fn router() -> OpenApiRouter<NodeState> {
@@ -110,9 +120,9 @@ pub fn router() -> OpenApiRouter<NodeState> {
 async fn get_config(State(state): State<NodeState>) -> Result<Json<ActiveConfig>, ApiError> {
     let a = state.config.current().ok_or_else(no_config)?;
     Ok(Json(ActiveConfig {
-        config: a.text.clone(),
-        issued_at: a.signed.as_ref().map(|s| s.issued_at),
-        signer: a.signed.as_ref().map(|s| s.signer.clone()),
+        config: a.signed.config,
+        issued_at: Some(a.signed.issued_at),
+        signer: Some(a.signed.signer),
     }))
 }
 
@@ -184,9 +194,8 @@ async fn apply_config(
         )
     })?;
     *state.config.active.lock().expect("config lock") = Some(Active {
-        text: signed.config.clone(),
         config: checked.config,
-        signed: Some(signed),
+        signed,
     });
     Ok(Json(ConfigApplied {
         node: state.node.clone(),
@@ -202,11 +211,29 @@ struct Checked {
 
 fn check(active: Option<&Active>, node: &str, signed: &SignedConfig) -> Result<Checked, ApiError> {
     let active = active.ok_or_else(no_config)?;
-    let trusted = &active.config.cluster.operator_keys;
+    verify(&active.config.cluster.operator_keys, signed)?;
+    if signed.issued_at < active.signed.issued_at {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "this config was issued at {}, before the one this node runs ({})",
+                signed.issued_at, active.signed.issued_at
+            ),
+        ));
+    }
+    let config = parse(signed, Some(node))?;
+    Ok(Checked {
+        changes: diff(&active.config, &config),
+        config,
+    })
+}
+
+/// `signed` carries a valid signature by one of `trusted`.
+fn verify(trusted: &[String], signed: &SignedConfig) -> Result<(), ApiError> {
     if trusted.is_empty() {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "this node trusts no operator keys; list yours in cluster.operator_keys",
+            "no operator keys are trusted; list yours in cluster.operator_keys",
         ));
     }
     if !trusted
@@ -243,27 +270,21 @@ fn check(active: Option<&Active>, node: &str, signed: &SignedConfig) -> Result<C
             StatusCode::FORBIDDEN,
             "the signature doesn't match the config",
         )
-    })?;
-    if let Some(current) = &active.signed
-        && signed.issued_at < current.issued_at
-    {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            format!(
-                "this config was issued at {}, before the one this node runs ({})",
-                signed.issued_at, current.issued_at
-            ),
-        ));
-    }
+    })
+}
+
+/// A valid config for `node` (any node when `None`).
+fn parse(signed: &SignedConfig, node: Option<&str>) -> Result<Config, ApiError> {
     let config: Config = toml::from_str(&signed.config)
         .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
     let name = config.node.as_ref().map(|n| n.name.as_str());
-    if name != Some(node) {
+    if name.is_none() || node.is_some_and(|n| Some(n) != name) {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             format!(
-                "this config is for {}, not {node}",
-                name.unwrap_or("no node")
+                "this config is for {}, not {}",
+                name.unwrap_or("no node"),
+                node.unwrap_or("a node")
             ),
         ));
     }
@@ -275,10 +296,7 @@ fn check(active: Option<&Active>, node: &str, signed: &SignedConfig) -> Result<C
             issues.join("; "),
         ));
     }
-    Ok(Checked {
-        changes: diff(&active.config, &config),
-        config,
-    })
+    Ok(config)
 }
 
 fn refusal(changes: &[Change]) -> Option<String> {
@@ -310,6 +328,17 @@ async fn take_effect(
     new: &Config,
 ) -> Result<Vec<String>, ApiError> {
     let mut actions = Vec::new();
+    // Keep what the node renders in step, so a reboot runs this config.
+    if let Some(layout) = &state.layout {
+        let plan = super::services::plan(new, layout)
+            .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")))?;
+        super::services::write(&plan.files).map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("rendering: {e:#}"),
+            )
+        })?;
+    }
     let backups = |p: &str| {
         (p.starts_with("backup.") && !p.starts_with("backup.verify.")) || p.starts_with("storage.")
     };
@@ -377,19 +406,12 @@ async fn max_connections(
 ) -> Result<(), ApiError> {
     match &state.postgres {
         Postgres::Single { unit } => {
-            let sql = format!("ALTER SYSTEM SET max_connections = {value}");
-            run(Command::new("runuser").args([
-                "-u",
-                "postgres",
-                "--",
-                "psql",
-                "-X",
-                "-v",
-                "ON_ERROR_STOP=1",
-                "-c",
-                &sql,
-            ]))
-            .await?;
+            if state.layout.is_none() {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "machined doesn't manage this node's services",
+                ));
+            }
             actions.push(format!("Postgres: max_connections = {value}"));
             run(Command::new("systemctl").args(["restart", unit])).await?;
             actions.push(format!("restarted {unit}"));

@@ -372,6 +372,13 @@
       "properties": {
         "cidr": {
           "type": "string"
+        },
+        "members": {
+          "description": "Each control-plane node's private address. Filled in from the node files\nwhen rendering a node's config: a node receives only its own config, but\netcd, Patroni and `apid` need to reach every member.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false,

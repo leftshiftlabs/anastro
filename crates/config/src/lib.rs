@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 pub use schedule::Schedule;
+
+/// Where `local` stores (§12.1) live: a directory the image lets Postgres write.
+pub const LOCAL_STORE_ROOT: &str = "/var/lib/anastro-objects/";
 pub use types::*;
 pub use validate::{Issue, validate, validate_nodes};
 
@@ -72,7 +75,53 @@ impl Repo {
         }
         let mut merged = self.cluster.clone();
         merge(&mut merged, read_table(&path)?);
+        let members = self.members()?;
+        if let Some(toml::Value::Table(private)) = merged
+            .get_mut("network")
+            .and_then(|n| n.as_table_mut())
+            .and_then(|n| n.get_mut("private"))
+            && !members.is_empty()
+        {
+            private.insert("members".into(), toml::Value::Table(members));
+        }
         parse(&path, merged)
+    }
+
+    /// Control-plane nodes' private addresses: the first address of each one's
+    /// first interface, without the prefix length.
+    fn members(&self) -> Result<toml::Table, Error> {
+        let cp = self
+            .cluster
+            .get("cluster")
+            .and_then(|c| c.get("control_plane"))
+            .and_then(|c| c.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut members = toml::Table::new();
+        for name in cp.iter().filter_map(|n| n.as_str()) {
+            let path = self.root.join("nodes").join(format!("{name}.toml"));
+            if !path.exists() {
+                continue;
+            }
+            let addr = read_table(&path)?
+                .get("node")
+                .and_then(|n| n.get("network"))
+                .and_then(|n| n.get("interfaces"))
+                .and_then(|i| {
+                    i.as_array()?
+                        .first()?
+                        .get("addresses")?
+                        .as_array()?
+                        .first()?
+                        .as_str()
+                        .map(str::to_owned)
+                });
+            if let Some(addr) = addr {
+                let ip = addr.split('/').next().unwrap_or(&addr).to_owned();
+                members.insert(name.to_owned(), toml::Value::String(ip));
+            }
+        }
+        Ok(members)
     }
 }
 

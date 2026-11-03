@@ -209,6 +209,18 @@ enum ConfigCmd {
         #[arg(short = 'n', long = "node")]
         node: String,
     },
+    /// Sign a node's config, for an ANASTROCFG disk (§4.4) or later `apply`.
+    Sign {
+        #[arg(short = 'n', long = "node")]
+        node: String,
+        /// Write here instead of stdout.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Seconds since the epoch (default: now). Nodes refuse configs issued
+        /// before the one they run.
+        #[arg(long)]
+        issued_at: Option<i64>,
+    },
     /// Print the config a node runs.
     Get {
         #[arg(short = 'n', long = "node")]
@@ -306,6 +318,29 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             } else {
                 ExitCode::FAILURE
             })
+        }
+        Cmd::Config {
+            cmd:
+                ConfigCmd::Sign {
+                    node,
+                    output,
+                    issued_at,
+                },
+        } => {
+            let repo = Repo::load(&cli.dir)?;
+            let key = config::operator_key(
+                &cli.operator_key
+                    .unwrap_or_else(|| client_file.with_file_name("operator.key")),
+            )?;
+            let issued_at =
+                issued_at.unwrap_or_else(|| time::OffsetDateTime::now_utc().unix_timestamp());
+            let json =
+                serde_json::to_string_pretty(&config::sign_node(&repo, &key, &node, issued_at)?)?;
+            match output {
+                Some(path) => std::fs::write(&path, json + "\n")?,
+                None => println!("{json}"),
+            }
+            Ok(ExitCode::SUCCESS)
         }
         Cmd::Config {
             cmd: ConfigCmd::Get { node },

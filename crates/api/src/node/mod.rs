@@ -5,6 +5,7 @@
 mod backup;
 mod config;
 mod postgres;
+pub mod services;
 mod system;
 
 use std::sync::Arc;
@@ -40,6 +41,8 @@ pub struct NodeState {
     pub config: Arc<ConfigStore>,
     /// `None` where WAL-G isn't installed, e.g. in development.
     pub backups: Option<Arc<Backups>>,
+    /// Set when `machined` manages the node's services (§3).
+    pub layout: Option<Arc<services::Layout>>,
 }
 
 impl NodeState {

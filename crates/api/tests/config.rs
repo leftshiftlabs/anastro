@@ -44,12 +44,15 @@ struct Node {
     path: PathBuf,
 }
 
-fn node(seed: String) -> Node {
+/// A node whose first config is `seed`, signed by `key` at time 0.
+fn node(key: &SecretKey, seed: String) -> Node {
     let path = std::env::temp_dir().join(format!("anastro-config-{}.json", uuid::Uuid::now_v7()));
-    node_at(path, seed)
+    let store = ConfigStore::open(path.clone()).unwrap();
+    store.adopt(sign(key, seed, 0)).unwrap();
+    node_at(path, store)
 }
 
-fn node_at(path: PathBuf, seed: String) -> Node {
+fn node_at(path: PathBuf, store: ConfigStore) -> Node {
     let admin = SecretKey::generate().public();
     let operator = SecretKey::generate().public();
     let user = |role: &str, device: EndpointId| Identity::User {
@@ -71,7 +74,8 @@ fn node_at(path: PathBuf, seed: String) -> Node {
                 unit: "postgresql.service".into(),
             },
             backups: None,
-            config: Arc::new(ConfigStore::open(path.clone(), Some(seed)).unwrap()),
+            config: Arc::new(store),
+            layout: None,
         },
         Identities::Snapshot(watch::channel(Arc::new(snapshot)).1),
     );
@@ -108,7 +112,7 @@ async fn call(
 #[tokio::test]
 async fn only_trusted_signatures_apply() {
     let (k1, k2) = (SecretKey::generate(), SecretKey::generate());
-    let n = node(config(&[&k1], "cp1", ""));
+    let n = node(&k1, config(&[&k1], "cp1", ""));
     let put = |s: SignedConfig| {
         let app = n.app.clone();
         let admin = n.admin;
@@ -117,7 +121,7 @@ async fn only_trusted_signatures_apply() {
 
     let (status, body) = call(&n.app, Method::GET, "/v1/config", n.operator, None).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body["signer"].is_null(), "{body}");
+    assert_eq!(body["signer"], k1.public().to_string());
 
     let next = config(&[&k1], "cp1", "[api]\npublic_hostname = \"a.example\"");
     assert_eq!(
@@ -168,8 +172,8 @@ async fn only_trusted_signatures_apply() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["changes"], serde_json::json!([]));
 
-    // The applied config survives a restart, over the image's.
-    let again = node_at(n.path.clone(), config(&[&k1], "cp1", ""));
+    // The applied config survives a restart.
+    let again = node_at(n.path.clone(), ConfigStore::open(n.path.clone()).unwrap());
     let (status, body) = call(&again.app, Method::GET, "/v1/config", again.operator, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["issued_at"], 12);
@@ -180,7 +184,7 @@ async fn only_trusted_signatures_apply() {
 #[tokio::test]
 async fn changes_it_cant_make_are_refused() {
     let k = SecretKey::generate();
-    let n = node(config(&[&k], "cp1", ""));
+    let n = node(&k, config(&[&k], "cp1", ""));
     let renamed = config(&[&k], "cp1", "").replace("id = \"c_1\"", "id = \"c_2\"");
     let (status, plan) = call(
         &n.app,
@@ -226,5 +230,37 @@ async fn changes_it_cant_make_are_refused() {
             .contains("node.boot.secure_boot"),
         "{body}"
     );
-    assert!(!n.path.exists());
+    assert_eq!(
+        ConfigStore::open(n.path.clone())
+            .unwrap()
+            .config()
+            .unwrap()
+            .cluster
+            .id,
+        "c_1"
+    );
+}
+
+#[test]
+fn a_first_config_vouches_for_itself() {
+    let (k1, k2) = (SecretKey::generate(), SecretKey::generate());
+    let path = std::env::temp_dir().join(format!("anastro-config-{}.json", uuid::Uuid::now_v7()));
+    let store = ConfigStore::open(path.clone()).unwrap();
+    let err = store
+        .adopt(sign(&k2, config(&[&k1], "cp1", ""), 0))
+        .unwrap_err();
+    assert!(err.to_string().contains("isn't one of"), "{err}");
+    let mut forged = sign(&k1, config(&[&k1], "cp1", ""), 0);
+    forged.config = config(&[&k1, &k2], "cp1", "");
+    assert!(store.adopt(forged).is_err());
+    assert!(store.config().is_none());
+    store
+        .adopt(sign(&k1, config(&[&k1], "cp1", ""), 0))
+        .unwrap();
+    assert!(
+        store
+            .adopt(sign(&k1, config(&[&k1], "cp1", ""), 1))
+            .is_err()
+    );
+    std::fs::remove_file(path).ok();
 }

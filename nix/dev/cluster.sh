@@ -97,6 +97,19 @@ write_operator_key() {
   chmod 600 "$state/operator.key"
 }
 
+# Each node's first config, signed with the dev operator key. machined adopts it
+# on first boot (ANASTRO_CONFIG_SEED, nix/cluster.nix); later changes go through
+# `just ctl apply`.
+write_seeds() {
+  local cfg=$1 f n
+  mkdir -p "$dev/seeds"
+  for f in "$cfg"/nodes/*.toml; do
+    n=$(basename "$f" .toml)
+    (cd "$root" && cargo run -q -p anastroctl -- -C "$cfg" --operator-key "$state/operator.key" \
+      config sign -n "$n" -o "$dev/seeds/$n.json")
+  done
+}
+
 # Client file for anastroctl (§5.5), from each node's endpoint ID.
 write_anastroconfig() {
   local n i id out=$state/anastroconfig.toml
@@ -129,6 +142,7 @@ cmd_up() {
   build_bin
   write_bootstrap_admin
   write_operator_key
+  write_seeds "$cfg"
   nix build "$root#devClusters.$name" -o "$state/vms"
   echo "$name" >"$state/name"
   start_vde

@@ -89,8 +89,13 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
                         "provider = \"local\" is only allowed on single-node clusters".into(),
                     );
                 }
-                if store.path.is_none() {
-                    err(&path, "provider = \"local\" requires path".into());
+                match store.path.as_deref() {
+                    None => err(&path, "provider = \"local\" requires path".into()),
+                    Some(p) if !p.starts_with(crate::LOCAL_STORE_ROOT) => err(
+                        &format!("{path}.path"),
+                        format!("local stores live under {}", crate::LOCAL_STORE_ROOT),
+                    ),
+                    _ => {}
                 }
             }
             StoreProvider::R2 | StoreProvider::S3 => {
@@ -174,6 +179,20 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
             "cloudflare.tunnel_token",
             "required when cloudflare.enabled".into(),
         );
+    }
+
+    if cfg.node.is_some() && cp.len() > 1 {
+        let members = cfg.network.private.as_ref().map(|p| &p.members);
+        for name in cp {
+            if !members.is_some_and(|m| m.contains_key(name)) {
+                err(
+                    "network.private.members",
+                    format!(
+                        "no private address for {name}: give its first interface a static address"
+                    ),
+                );
+            }
+        }
     }
 
     if let Some(node) = &cfg.node {

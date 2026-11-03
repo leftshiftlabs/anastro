@@ -169,6 +169,7 @@ name = "anastrod"
 version = "0.1.0"
 dependencies = [
  "anastro-api",
+ "anastro-api-types",
  "anastro-config",
  "anastro-db",
  "anastro-iroh-transport",
@@ -179,6 +180,7 @@ dependencies = [
  "data-encoding",
  "reqwest",
  "rustls",
+ "serde_json",
  "tokio",
  "toml",
  "tracing",

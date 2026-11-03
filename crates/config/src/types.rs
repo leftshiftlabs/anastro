@@ -199,6 +199,11 @@ pub struct Network {
 #[serde(deny_unknown_fields)]
 pub struct PrivateNetwork {
     pub cidr: String,
+    /// Each control-plane node's private address. Filled in from the node files
+    /// when rendering a node's config: a node receives only its own config, but
+    /// etcd, Patroni and `apid` need to reach every member.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub members: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

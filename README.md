@@ -22,7 +22,7 @@ schema/         JSON Schema for anastro.toml
 examples/       prod (3 CP nodes) and single-node config repos
 nix/
   package.nix   anastrod + anastroctl
-  modules/      NixOS module: Postgres (single) or Patroni + etcd (HA), machined, apid, relay
+  modules/      NixOS module: the config-free node image; machined starts what each node's config needs
   clusters/     config repos for local VM clusters: single (1 node), ha (3 nodes)
   cluster.nix   config repo → one QEMU VM per node on a shared network
   tests/        NixOS VM tests (§16.3)
@@ -83,11 +83,15 @@ first cluster admin through the bootstrap-admin file (§18.3). In the `ha` clust
 its own relay on `192.168.1.n:3340`, pinned as its home relay (§11.3). The Mac reaches
 nodes directly; the VM test proves the relay-only path with direct UDP blocked.
 
-Configs are signed by an operator key that the nodes' current config lists in
-`cluster.operator_keys` (§4.4). `up` writes the dev operator key to
-`.data/cluster/operator.key`, which `nix/clusters/*` trust. A node keeps the last
-config applied to it (`/var/lib/anastro-node/config.json`) over the one its image
-was built with.
+The node image carries no cluster config. Each node gets its first config signed
+(`anastroctl config sign`) and adopts it on first boot: the VM tests attach it as
+a read-only `ANASTROCFG` disk, and `up` writes it to `.data/dev/seeds/<node>.json`.
+machined renders Patroni, etcd, Postgres, apid and relay settings from it under
+`/run/anastro` and starts what the node needs. Later configs go through `apply`,
+signed by a key the node's current config lists in `cluster.operator_keys` (§4.4).
+`up` writes the dev operator key to `.data/cluster/operator.key`, which
+`nix/clusters/*` trust. The node keeps its config in
+`/var/lib/anastro-node/config.json`.
 
 The dev VMs allow passwordless root SSH from localhost and use fixed DB passwords
 and a publicly known operator key. They are for local use only.

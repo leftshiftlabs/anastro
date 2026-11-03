@@ -16,7 +16,7 @@ enabled = false          # optional; iroh API works without it
 
 [storage.workspaces]
 provider = "local"       # packs on this node's disk; swap to R2 later with `anastroctl storage migrate`
-path     = "/var/lib/anastro/objects/workspaces"
+path     = "/var/lib/anastro-objects/workspaces"
 
 [filesystem]
 enabled = true

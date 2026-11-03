@@ -1,0 +1,588 @@
+//! What a node runs, derived from its config at runtime (§2.1, §3).
+//!
+//! The image is the same on every node of every cluster: Postgres or Patroni,
+//! etcd, `apid` and the relay are installed but dormant. `machined` renders
+//! their settings from the config it holds and starts the ones this node needs.
+
+use std::collections::BTreeSet;
+use std::net::IpAddr;
+use std::os::unix::fs::{PermissionsExt, chown};
+use std::path::{Path, PathBuf};
+
+use anastro_config::{Config, PostgresMode, Role, SyncMode};
+use anyhow::{Context, bail};
+use serde_json::json;
+use tokio::process::Command;
+
+pub const APID: &str = "anastro-apid.service";
+pub const RELAY: &str = "anastro-relay.service";
+pub const PATRONI: &str = "patroni.service";
+pub const POSTGRESQL: &str = "postgresql.service";
+pub const ETCD: &str = "etcd.service";
+
+/// Where things are in the image. Fixed per image, not per cluster.
+#[derive(Debug, Clone)]
+pub struct Layout {
+    /// Rendered settings go here (`/run/anastro`).
+    pub run_dir: PathBuf,
+    /// Secrets as files (`pg-superuser`, …); `secret:a/b` is `a/b`.
+    pub secrets_dir: PathBuf,
+    /// Postgres binaries, for Patroni.
+    pub postgres_bin: PathBuf,
+    /// Creates `apid`'s role and database once Patroni has bootstrapped.
+    pub post_bootstrap: PathBuf,
+    /// Postgres's archive command runs it: `<walg> wal-push %p`.
+    pub walg: PathBuf,
+    /// systemd drop-ins (`/run/systemd/system`).
+    pub unit_dir: PathBuf,
+}
+
+/// Postgres's data directory under Patroni.
+pub const PATRONI_PGDATA: &str = "/var/lib/patroni/pgdata";
+/// Postgres's data directory in single mode (the NixOS default).
+pub const SINGLE_PGDATA: &str = "/var/lib/postgresql/17";
+
+/// Ports reachable from `network.private.cidr` only (§11.1).
+const PRIVATE_PORTS: &str = "5432, 8008, 2379, 2380, 3340";
+/// Packets `machined`'s table marks for the image's firewall to accept.
+pub const PRIVATE_MARK: &str = "0x414e";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct File {
+    pub path: PathBuf,
+    pub content: String,
+    pub mode: u32,
+    /// Group that may read it; root owns every rendered file.
+    pub group: Option<&'static str>,
+    /// Restarted when the file changes under it.
+    pub unit: Option<&'static str>,
+}
+
+/// Everything a node runs, from its config.
+#[derive(Debug, Clone)]
+pub struct Plan {
+    pub node: String,
+    pub ha: bool,
+    /// This node's private address (`node.network.interfaces[0]`).
+    pub ip: Option<IpAddr>,
+    /// The node API's names for the units it runs, in start order.
+    pub services: Vec<(String, String)>,
+    pub files: Vec<File>,
+    /// nftables script for `machined`'s own table.
+    pub firewall: Option<String>,
+}
+
+impl Plan {
+    pub fn patroni_url(&self) -> Option<String> {
+        self.ip
+            .filter(|_| self.ha)
+            .map(|ip| format!("http://{ip}:8008"))
+    }
+
+    pub fn pg_user(&self) -> &'static str {
+        if self.ha { "patroni" } else { "postgres" }
+    }
+
+    pub fn pg_socket(&self) -> &'static str {
+        if self.ha {
+            "/run/patroni"
+        } else {
+            "/run/postgresql"
+        }
+    }
+
+    pub fn pgdata(&self) -> &'static str {
+        if self.ha {
+            PATRONI_PGDATA
+        } else {
+            SINGLE_PGDATA
+        }
+    }
+}
+
+pub fn ha(cfg: &Config) -> bool {
+    match cfg.postgres.mode {
+        PostgresMode::Single => false,
+        PostgresMode::Ha => true,
+        PostgresMode::Auto => cfg.cluster.control_plane.len() > 1,
+    }
+}
+
+pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
+    let node = cfg.node.as_ref().context("the config has no [node]")?;
+    if !node.roles.contains(&Role::Controlplane) {
+        bail!(
+            "{} has no controlplane role; only control-plane nodes are implemented",
+            node.name
+        );
+    }
+    let ha = ha(cfg);
+    let ip = node
+        .network
+        .interfaces
+        .first()
+        .and_then(|i| i.addresses.first())
+        .map(|a| a.split('/').next().unwrap_or(a).parse::<IpAddr>())
+        .transpose()
+        .context("node.network.interfaces[0].addresses[0]")?;
+    let cidr = cfg.network.private.as_ref().map(|p| p.cidr.as_str());
+    let run = |name: &str| layout.run_dir.join(name);
+    let secret = |name: &str| -> anyhow::Result<String> {
+        let path = layout.secrets_dir.join(name);
+        std::fs::read_to_string(&path)
+            .map(|s| s.trim_end().to_owned())
+            .with_context(|| format!("reading {}", path.display()))
+    };
+
+    let mut files = Vec::new();
+    let mut services = Vec::new();
+    let mut apid_env = vec![("ANASTRO_NODE_NAME", node.name.clone())];
+
+    if ha {
+        let ip = ip.context("HA mode needs node.network.interfaces[0].addresses")?;
+        let members = &cfg
+            .network
+            .private
+            .as_ref()
+            .context("HA mode needs network.private")?
+            .members;
+        let addr = |n: &String| {
+            members
+                .get(n)
+                .with_context(|| format!("network.private.members has no {n}"))
+        };
+        let peers = cfg
+            .cluster
+            .control_plane
+            .iter()
+            .map(|n| Ok((n.clone(), addr(n)?.clone())))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let cidr = cidr.context("HA mode needs network.private.cidr")?;
+
+        files.push(File {
+            path: run("etcd.env"),
+            content: env_file(&[
+                ("ETCD_NAME", node.name.clone()),
+                ("ETCD_DATA_DIR", "/var/lib/etcd".into()),
+                (
+                    "ETCD_LISTEN_CLIENT_URLS",
+                    format!("http://{ip}:2379,http://127.0.0.1:2379"),
+                ),
+                ("ETCD_ADVERTISE_CLIENT_URLS", format!("http://{ip}:2379")),
+                ("ETCD_LISTEN_PEER_URLS", format!("http://{ip}:2380")),
+                (
+                    "ETCD_INITIAL_ADVERTISE_PEER_URLS",
+                    format!("http://{ip}:2380"),
+                ),
+                (
+                    "ETCD_INITIAL_CLUSTER",
+                    peers
+                        .iter()
+                        .map(|(n, a)| format!("{n}=http://{a}:2380"))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
+                ("ETCD_INITIAL_CLUSTER_STATE", "new".into()),
+                ("ETCD_INITIAL_CLUSTER_TOKEN", cfg.cluster.id.clone()),
+            ]),
+            mode: 0o644,
+            group: None,
+            unit: Some(ETCD),
+        });
+        files.push(File {
+            path: run("patroni/patroni.yml"),
+            content: patroni(cfg, layout, &node.name, ip, &peers, cidr),
+            mode: 0o644,
+            group: None,
+            unit: Some(PATRONI),
+        });
+        files.push(File {
+            path: run("patroni/patroni.env"),
+            content: env_file(&[
+                ("PATRONI_SUPERUSER_PASSWORD", secret("pg-superuser")?),
+                ("PATRONI_REPLICATION_PASSWORD", secret("pg-replication")?),
+                ("PATRONI_REWIND_PASSWORD", secret("pg-rewind")?),
+                ("PATRONI_RESTAPI_USERNAME", "anastro".into()),
+                ("PATRONI_RESTAPI_PASSWORD", secret("pg-restapi")?),
+                ("ANASTRO_DB_PASSWORD", secret("pg-anastro")?),
+            ]),
+            mode: 0o640,
+            group: Some("patroni"),
+            unit: Some(PATRONI),
+        });
+        files.push(File {
+            path: run("apid/db-password"),
+            content: secret("pg-anastro")?,
+            mode: 0o640,
+            group: Some("anastro"),
+            unit: Some(APID),
+        });
+        apid_env.push((
+            "ANASTRO_DATABASE_URL",
+            format!(
+                "postgres://anastro@{}/anastro?target_session_attrs=read-write",
+                peers
+                    .iter()
+                    .map(|(_, a)| format!("{a}:5432"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        ));
+        apid_env.push((
+            "ANASTRO_DATABASE_PASSWORD_FILE",
+            run("apid/db-password").to_string_lossy().into_owned(),
+        ));
+        services.push(("etcd".into(), ETCD.into()));
+        services.push(("postgres".into(), PATRONI.into()));
+    } else {
+        files.push(File {
+            path: run("postgresql.conf"),
+            content: format!("max_connections = {}\n", cfg.postgres.max_connections),
+            mode: 0o644,
+            group: None,
+            unit: Some(POSTGRESQL),
+        });
+        apid_env.push((
+            "ANASTRO_DATABASE_URL",
+            "postgres:///anastro?host=/run/postgresql&user=anastro".into(),
+        ));
+        services.push(("postgres".into(), POSTGRESQL.into()));
+    }
+
+    files.push(File {
+        path: run("apid/apid.env"),
+        content: env_file(&apid_env),
+        mode: 0o640,
+        group: Some("anastro"),
+        unit: Some(APID),
+    });
+    services.push(("apid".into(), APID.into()));
+
+    if cfg.iroh.run_relay {
+        let ip = ip.context("iroh.run_relay needs node.network.interfaces[0].addresses")?;
+        files.push(File {
+            path: run("relay.env"),
+            content: env_file(&[("ANASTRO_RELAY_LISTEN", format!("{ip}:3340"))]),
+            mode: 0o644,
+            group: None,
+            unit: Some(RELAY),
+        });
+        files.push(File {
+            path: layout.unit_dir.join(format!("{RELAY}.d/50-anastro.conf")),
+            content: format!(
+                "[Service]\nIPAddressAllow={}\n",
+                cidr.context("iroh.run_relay needs network.private.cidr")?
+            ),
+            mode: 0o644,
+            group: None,
+            unit: Some(RELAY),
+        });
+        services.push(("relay".into(), RELAY.into()));
+    }
+
+    let firewall = cidr.map(|cidr| {
+        format!(
+            "table inet anastro\ndelete table inet anastro\ntable inet anastro {{\n  chain private {{\n    type filter hook input priority -10; policy accept;\n    ip saddr {cidr} tcp dport {{ {PRIVATE_PORTS} }} meta mark set {PRIVATE_MARK}\n  }}\n}}\n"
+        )
+    });
+
+    Ok(Plan {
+        node: node.name.clone(),
+        ha,
+        ip,
+        services,
+        files,
+        firewall,
+    })
+}
+
+fn patroni(
+    cfg: &Config,
+    layout: &Layout,
+    node: &str,
+    ip: IpAddr,
+    peers: &[(String, String)],
+    cidr: &str,
+) -> String {
+    let replicas = peers.len().saturating_sub(1);
+    let sync = cfg.postgres.synchronous;
+    let doc = json!({
+        "scope": cfg.cluster.name,
+        "name": node,
+        "namespace": "/service",
+        "restapi": { "listen": format!("{ip}:8008"), "connect_address": format!("{ip}:8008") },
+        "etcd3": { "hosts": peers.iter().map(|(_, a)| format!("{a}:2379")).collect::<Vec<_>>() },
+        "bootstrap": {
+            "dcs": {
+                "ttl": 30,
+                "loop_wait": 10,
+                "retry_timeout": 10,
+                "maximum_lag_on_failover": 1_048_576,
+                // §6.1: quorum = commit waits for at least one replica.
+                "synchronous_mode": sync != SyncMode::Off,
+                "synchronous_node_count": if sync == SyncMode::All { replicas } else { 1 },
+                "postgresql": {
+                    "use_pg_rewind": true,
+                    "use_slots": true,
+                    "parameters": {
+                        "max_connections": cfg.postgres.max_connections,
+                        "wal_level": "replica",
+                        "wal_log_hints": "on",
+                        "hot_standby": "on",
+                    },
+                },
+            },
+            "initdb": [{ "encoding": "UTF8" }, "data-checksums"],
+            "post_bootstrap": layout.post_bootstrap,
+        },
+        "postgresql": {
+            "listen": format!("{ip}:5432"),
+            "connect_address": format!("{ip}:5432"),
+            "data_dir": PATRONI_PGDATA,
+            "bin_dir": layout.postgres_bin,
+            "pgpass": "/var/lib/patroni/pgpass",
+            "authentication": {
+                "superuser": { "username": "postgres" },
+                "replication": { "username": "replicator" },
+                "rewind": { "username": "rewind" },
+            },
+            "parameters": {
+                "listen_addresses": format!("{ip},127.0.0.1"),
+                "unix_socket_directories": "/run/patroni",
+                "password_encryption": "scram-sha-256",
+                "archive_mode": "on",
+                "archive_timeout": 60,
+                "archive_command": format!("{} wal-push %p", layout.walg.display()),
+            },
+            "pg_hba": [
+                "local all postgres peer map=patroni",
+                "host all postgres 127.0.0.1/32 scram-sha-256",
+                format!("host all postgres {cidr} scram-sha-256"),
+                format!("host all rewind {cidr} scram-sha-256"),
+                format!("host replication replicator {cidr} scram-sha-256"),
+                format!("host anastro anastro {cidr} scram-sha-256"),
+                "host anastro anastro 127.0.0.1/32 scram-sha-256",
+            ],
+            "pg_ident": ["patroni patroni postgres"],
+        },
+        "watchdog": { "mode": "required", "device": "/dev/watchdog", "safety_margin": 5 },
+    });
+    // YAML is a superset of JSON.
+    serde_json::to_string_pretty(&doc).expect("patroni config serializes")
+}
+
+/// `KEY="value"` lines for systemd's `EnvironmentFile=` and `sh`'s `.`.
+fn env_file(vars: &[(&str, String)]) -> String {
+    vars.iter()
+        .map(|(k, v)| {
+            let v = v
+                .replace('\\', r"\\")
+                .replace('"', r#"\""#)
+                .replace('$', r"\$")
+                .replace('`', r"\`");
+            format!("{k}=\"{v}\"\n")
+        })
+        .collect()
+}
+
+/// Write the files that differ. Returns the units whose files changed.
+pub fn write(files: &[File]) -> anyhow::Result<BTreeSet<&'static str>> {
+    let mut changed = BTreeSet::new();
+    for f in files {
+        if std::fs::read_to_string(&f.path).ok().as_deref() == Some(f.content.as_str()) {
+            continue;
+        }
+        let dir = f.path.parent().unwrap_or(Path::new("/"));
+        std::fs::create_dir_all(dir)?;
+        let gid = f.group.map(gid).transpose()?;
+        if let Some(gid) = gid {
+            chown(dir, Some(0), Some(gid))?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750))?;
+        }
+        let tmp = f.path.with_extension("tmp");
+        std::fs::write(&tmp, &f.content)?;
+        chown(&tmp, Some(0), gid)?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(f.mode))?;
+        std::fs::rename(&tmp, &f.path).with_context(|| format!("writing {}", f.path.display()))?;
+        if let Some(unit) = f.unit {
+            changed.insert(unit);
+        }
+    }
+    Ok(changed)
+}
+
+/// Write everything, load the firewall table, and start (or, where its files
+/// changed while it ran, restart) each unit.
+pub async fn reconcile(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
+    let changed = write(&plan.files)?;
+    if plan.files.iter().any(|f| {
+        f.path.starts_with(&layout.unit_dir) && f.unit.is_some_and(|u| changed.contains(u))
+    }) {
+        run(Command::new("systemctl").arg("daemon-reload")).await?;
+    }
+    if let Some(script) = &plan.firewall {
+        let path = layout.run_dir.join("firewall.nft");
+        std::fs::write(&path, script)?;
+        run(Command::new("nft").arg("-f").arg(&path)).await?;
+    }
+    for (_, unit) in &plan.services {
+        let active = Command::new("systemctl")
+            .args(["is-active", "--quiet", unit])
+            .status()
+            .await?
+            .success();
+        let verb = if active && changed.contains(unit.as_str()) {
+            "restart"
+        } else {
+            "start"
+        };
+        tracing::info!(unit, verb, "service");
+        run(Command::new("systemctl").args([verb, "--no-block", unit])).await?;
+    }
+    Ok(())
+}
+
+async fn run(cmd: &mut Command) -> anyhow::Result<()> {
+    let out = cmd.output().await?;
+    if !out.status.success() {
+        bail!(
+            "{:?}: {}",
+            cmd.as_std().get_program(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn gid(group: &str) -> anyhow::Result<u32> {
+    let groups = std::fs::read_to_string("/etc/group")?;
+    groups
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split(':');
+            Some((f.next()?, f.nth(1)?))
+        })
+        .find(|(name, _)| *name == group)
+        .and_then(|(_, gid)| gid.parse().ok())
+        .with_context(|| format!("no group {group}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout(secrets: &Path) -> Layout {
+        Layout {
+            run_dir: "/run/anastro".into(),
+            secrets_dir: secrets.into(),
+            postgres_bin: "/pg/bin".into(),
+            post_bootstrap: "/pb".into(),
+            walg: "/walg".into(),
+            unit_dir: "/run/systemd/system".into(),
+        }
+    }
+
+    fn cfg(cp: &str, node: &str, extra: &str) -> Config {
+        toml::from_str(&format!(
+            r#"
+            [cluster]
+            name = "prod"
+            id = "c_1"
+            control_plane = [{cp}]
+            [network.private]
+            cidr = "10.0.0.0/24"
+            members = {{ cp1 = "10.0.0.1", cp2 = "10.0.0.2", cp3 = "10.0.0.3" }}
+            {extra}
+            [node]
+            name = "{node}"
+            roles = ["controlplane"]
+            install_disk = "/dev/vda"
+            [[node.network.interfaces]]
+            match = {{ mac = "aa:bb:cc:dd:ee:ff" }}
+            dhcp = false
+            addresses = ["10.0.0.2/24"]
+            "#
+        ))
+        .unwrap()
+    }
+
+    fn file<'a>(plan: &'a Plan, name: &str) -> &'a File {
+        plan.files
+            .iter()
+            .find(|f| f.path.ends_with(name))
+            .unwrap_or_else(|| panic!("no {name}"))
+    }
+
+    #[test]
+    fn ha_node() {
+        let dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for s in ["pg-superuser", "pg-replication", "pg-rewind", "pg-restapi"] {
+            std::fs::write(dir.join(s), format!("{s}-pw\n")).unwrap();
+        }
+        std::fs::write(dir.join("pg-anastro"), "a\"$b").unwrap();
+        let plan = plan(
+            &cfg(r#""cp1", "cp2", "cp3""#, "cp2", "[iroh]\nrun_relay = true"),
+            &layout(&dir),
+        )
+        .unwrap();
+        assert!(plan.ha);
+        assert_eq!(plan.patroni_url().as_deref(), Some("http://10.0.0.2:8008"));
+        let names: Vec<_> = plan.services.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["etcd", "postgres", "apid", "relay"]);
+        assert!(file(&plan, "etcd.env").content.contains(
+            "ETCD_INITIAL_CLUSTER=\"cp1=http://10.0.0.1:2380,cp2=http://10.0.0.2:2380,cp3=http://10.0.0.3:2380\""
+        ));
+        let yml: serde_json::Value =
+            serde_json::from_str(&file(&plan, "patroni.yml").content).unwrap();
+        assert_eq!(yml["name"], "cp2");
+        assert_eq!(yml["etcd3"]["hosts"][2], "10.0.0.3:2379");
+        assert_eq!(
+            yml["postgresql"]["parameters"]["archive_command"],
+            "/walg wal-push %p"
+        );
+        let env = &file(&plan, "patroni.env").content;
+        assert!(
+            env.contains("PATRONI_SUPERUSER_PASSWORD=\"pg-superuser-pw\""),
+            "{env}"
+        );
+        assert!(env.contains(r#"ANASTRO_DB_PASSWORD="a\"\$b""#), "{env}");
+        assert!(
+            file(&plan, "apid.env")
+                .content
+                .contains("postgres://anastro@10.0.0.1:5432,10.0.0.2:5432,10.0.0.3:5432/anastro")
+        );
+        assert_eq!(
+            file(&plan, "relay.env").content,
+            "ANASTRO_RELAY_LISTEN=\"10.0.0.2:3340\"\n"
+        );
+        assert!(
+            plan.firewall
+                .as_ref()
+                .unwrap()
+                .contains("ip saddr 10.0.0.0/24")
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn single_node() {
+        let plan = plan(
+            &cfg(r#""cp2""#, "cp2", "[postgres]\nmax_connections = 250"),
+            &layout(Path::new("/nonexistent")),
+        )
+        .unwrap();
+        assert!(!plan.ha);
+        let names: Vec<_> = plan
+            .services
+            .iter()
+            .map(|(n, u)| (n.as_str(), u.as_str()))
+            .collect();
+        assert_eq!(names, [("postgres", POSTGRESQL), ("apid", APID)]);
+        assert_eq!(
+            file(&plan, "postgresql.conf").content,
+            "max_connections = 250\n"
+        );
+        assert!(plan.patroni_url().is_none());
+    }
+}

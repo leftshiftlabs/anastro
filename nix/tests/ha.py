@@ -159,12 +159,12 @@ start_all()
 
 with subtest("bootstrap: etcd quorum, Patroni leader + 2 streaming replicas, apid on every node"):
     for m in nodes.values():
-        m.wait_for_unit("etcd.service")
+        m.wait_until_succeeds("systemctl is-active etcd.service", timeout=180)
     wait_cluster(cp1, 2)
     for m in nodes.values():
         healthy(m)
     write(cp1)
-    cp1.succeed("anastroctl -C /etc/anastro validate")
+    cp1.succeed("anastroctl -C /etc/anastro-repo validate")
 
 with subtest("iroh: nothing gets in until enrolled; the bootstrap device becomes admin"):
     operator = make_client(cp1, "operator")
@@ -244,7 +244,7 @@ with subtest("node API: a planned switchover moves the primary without losing wr
 
 with subtest("config: a signed restart-mode change rolls through every node, leader last"):
     write_operator_key(cp1, "/root/operator/operator.key")
-    cp1.succeed("cp -rL /etc/anastro /root/repo && chmod -R u+w /root/repo")
+    cp1.succeed("cp -rL /etc/anastro-repo /root/repo && chmod -R u+w /root/repo")
     cp1.succeed("sed -i 's/^max_connections = 200/max_connections = 250/' /root/repo/anastro.toml")
     # A key the nodes don't trust gets nowhere.
     cp1.succeed(anastroctl("operator", "both", "--operator-key /root/rogue.key operator-key id"))
@@ -283,7 +283,7 @@ with subtest("backups: a live config change turns them on; WAL and base backups 
     s3.wait_for_open_port(9000)
     out = cp1.fail(anastroctl("operator", "both", "backup now") + " 2>&1")
     assert "backups are off" in out, out
-    cp1.succeed("rm -rf /root/repo && cp -rL /etc/anastro /root/repo && chmod -R u+w /root/repo")
+    cp1.succeed("rm -rf /root/repo && cp -rL /etc/anastro-repo /root/repo && chmod -R u+w /root/repo")
     cp1.succeed("sed -i 's/^max_connections = 200/max_connections = 250/' /root/repo/anastro.toml")
     cp1.succeed("sed -i '/^\\[backup\\]/,/^$/d' /root/repo/anastro.toml")
     cp1.succeed(f"printf %s {shlex.quote(BACKUPS)} >> /root/repo/anastro.toml")

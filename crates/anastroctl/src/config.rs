@@ -25,6 +25,25 @@ pub fn operator_key(path: &Path) -> anyhow::Result<SecretKey> {
     anastro_iroh_transport::load_or_create_key(path)
 }
 
+/// A node's config from the repo, validated and signed: what `ANASTROCFG`
+/// disks carry and `apply` sends.
+pub fn sign_node(
+    repo: &Repo,
+    key: &SecretKey,
+    node: &str,
+    issued_at: i64,
+) -> anyhow::Result<SignedConfig> {
+    let cfg = repo.node_config(node)?;
+    let issues = anastro_config::validate(&cfg);
+    if !issues.is_empty() {
+        for issue in issues {
+            eprintln!("error nodes/{node}.toml: {issue}");
+        }
+        bail!("the config repo isn't valid");
+    }
+    Ok(sign(key, toml::to_string(&cfg)?, issued_at))
+}
+
 fn sign(key: &SecretKey, config: String, issued_at: i64) -> SignedConfig {
     let signature = key.sign(&signed_message(issued_at, &config));
     SignedConfig {
@@ -60,18 +79,10 @@ pub async fn apply(
 ) -> anyhow::Result<bool> {
     let nodes = leader_last(session, session.nodes(names)?).await;
     let issued_at = time::OffsetDateTime::now_utc().unix_timestamp();
-    let mut signed = Vec::new();
-    for node in &nodes {
-        let cfg = repo.node_config(&node.name)?;
-        let issues = anastro_config::validate(&cfg);
-        if !issues.is_empty() {
-            for issue in issues {
-                eprintln!("error nodes/{}.toml: {issue}", node.name);
-            }
-            bail!("the config repo isn't valid");
-        }
-        signed.push(sign(key, toml::to_string(&cfg)?, issued_at));
-    }
+    let signed = nodes
+        .iter()
+        .map(|node| sign_node(repo, key, &node.name, issued_at))
+        .collect::<anyhow::Result<Vec<_>>>()?;
 
     let mut ok = true;
     for (node, s) in nodes.iter().zip(&signed) {

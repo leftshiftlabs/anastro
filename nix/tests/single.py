@@ -35,18 +35,21 @@ def max_connections():
 start_all()
 
 with subtest("apid comes up on local Postgres"):
-    node1.wait_for_unit("postgresql.service")
-    node1.wait_for_unit("anastro-apid.service")
+    node1.wait_until_succeeds("systemctl is-active postgresql.service", timeout=120)
+    node1.wait_until_succeeds("systemctl is-active anastro-apid.service", timeout=120)
     node1.wait_until_succeeds(
         "curl -sf http://127.0.0.1:7443/healthz | jq -e '.database == \"ok\"'", timeout=120
     )
-    node1.succeed("anastroctl -C /etc/anastro validate")
+    node1.succeed("anastroctl -C /etc/anastro-repo validate")
 
 with subtest("migrations applied"):
     node1.succeed("runuser -u anastro -- psql -d anastro -c 'select count(*) from core.events'")
 
 with subtest("machined owns the node key; apid registers it"):
     node1.wait_for_unit("anastro-machined.service")
+    # The image carries no config: the node took it from its ANASTROCFG disk.
+    node1.succeed("journalctl -u anastro-machined | grep -q 'adopted a first config'")
+    node1.fail("test -e /etc/anastro")
     node_id = node1.succeed("cat /var/lib/anastro-node/iroh.id").strip()
     node1.wait_until_succeeds(
         f"runuser -u anastro -- psql -d anastro -tAc \"select name from auth.nodes where endpoint_id = '{node_id}'\" | grep -qx node1"
@@ -63,7 +66,7 @@ with subtest("config: a signed change restarts Postgres with it"):
     node1.succeed(f"mkdir -p /var/lib/anastro-bootstrap && echo {device} > /var/lib/anastro-bootstrap/admin")
     node1.wait_until_succeeds(f"{ctl} whoami | grep -q cluster:admin", timeout=60)
     assert max_connections() == "200"
-    node1.succeed("cp -rL /etc/anastro /root/repo && chmod -R u+w /root/repo")
+    node1.succeed("cp -rL /etc/anastro-repo /root/repo && chmod -R u+w /root/repo")
     node1.succeed("sed -i 's/^mode = \"single\"/mode = \"single\"\\nmax_connections = 250/' /root/repo/anastro.toml")
     out = node1.succeed(f"{ctl} -C /root/repo apply")
     print(out)
@@ -86,7 +89,9 @@ with subtest("backups: on by config; a base backup plus archived WAL restore to 
     # Restore into a scratch instance and replay the archive up to its end.
     node1.succeed("runuser -u postgres -- sh -euc 'rm -rf /tmp/restore; anastro-walg backup-fetch /tmp/restore LATEST'")
     conf = (
-        "port = 5499\nlisten_addresses = ''\nunix_socket_directories = '/tmp'\n"
+        # Recovery needs at least the primary's max_connections (rendered by
+        # machined, so not part of the data directory).
+        "port = 5499\nlisten_addresses = ''\nunix_socket_directories = '/tmp'\nmax_connections = 250\n"
         "restore_command = '/run/current-system/sw/bin/anastro-walg wal-fetch %f %p'\n"
     )
     node1.succeed(
@@ -95,7 +100,8 @@ with subtest("backups: on by config; a base backup plus archived WAL restore to 
         " && echo 'local all all trust' > pg_hba.conf && touch recovery.signal"
         " && chown postgres: postgresql.conf pg_hba.conf recovery.signal"
     )
-    node1.succeed("runuser -u postgres -- pg_ctl -D /tmp/restore -l /tmp/restore.log -w start")
+    status, out = node1.execute("runuser -u postgres -- pg_ctl -D /tmp/restore -l /tmp/restore.log -w start")
+    assert status == 0, node1.succeed("cat /tmp/restore.log")
     restored = "runuser -u postgres -- psql -h /tmp -p 5499 -tAc"
     node1.wait_until_succeeds(f"[ \"$({restored} 'select pg_is_in_recovery()')\" = f ]", timeout=60)
     found = node1.succeed(f"{restored} \"select count(*) from core.events where subject = 'canary'\" anastro").strip()
@@ -103,7 +109,7 @@ with subtest("backups: on by config; a base backup plus archived WAL restore to 
     node1.succeed("runuser -u postgres -- pg_ctl -D /tmp/restore -w stop")
     # The store holds ciphertext: no lz4 frame header on any WAL segment.
     heads = node1.succeed(
-        "for f in /var/lib/anastro-backups/c_local_single/wal-g/wal_005/*; do head -c 4 $f | od -An -tx1; done"
+        "for f in /var/lib/anastro-objects/backups/c_local_single/wal-g/wal_005/*; do head -c 4 $f | od -An -tx1; done"
     )
     assert heads.strip() and "04 22 4d 18" not in heads, heads
     # retain_full = 2 keeps the newest two.
