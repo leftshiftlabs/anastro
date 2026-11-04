@@ -171,7 +171,7 @@ async fn config_diff(
     let checked = check(state.config.current().as_ref(), &state.node, &signed)?;
     Ok(Json(ConfigPlan {
         node: state.node.clone(),
-        refused: refusal(&checked.changes),
+        refused: refusal(&checked.changes).or_else(|| lacking(&state, &checked.config)),
         changes: checked.changes.iter().map(change).collect(),
     }))
 }
@@ -198,7 +198,7 @@ async fn apply_config(
 ) -> Result<Json<ConfigApplied>, ApiError> {
     let _applying = state.config.applying.lock().await;
     let checked = check(state.config.current().as_ref(), &state.node, &signed)?;
-    if let Some(why) = refusal(&checked.changes) {
+    if let Some(why) = refusal(&checked.changes).or_else(|| lacking(&state, &checked.config)) {
         return Err(ApiError::new(StatusCode::CONFLICT, why));
     }
     tracing::info!(
@@ -325,6 +325,17 @@ fn parse(signed: &SignedConfig, node: Option<&str>) -> Result<Config, ApiError> 
         ));
     }
     Ok(config)
+}
+
+/// Secrets `cfg` needs that the node doesn't have (§8).
+fn lacking(state: &NodeState, cfg: &Config) -> Option<String> {
+    let missing = state.secrets.as_ref()?.missing(cfg);
+    (!missing.is_empty()).then(|| {
+        format!(
+            "needs secrets this node doesn't have: {}; send them with `anastroctl unseal`",
+            missing.join(", ")
+        )
+    })
 }
 
 fn refusal(changes: &[Change]) -> Option<String> {

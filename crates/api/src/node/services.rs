@@ -10,7 +10,7 @@ use std::os::unix::fs::{PermissionsExt, chown};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anastro_config::{Config, PostgresMode, Role, SyncMode};
+use anastro_config::{Config, Role, SyncMode};
 use anyhow::{Context, bail};
 use serde_json::json;
 use tokio::process::Command;
@@ -26,7 +26,7 @@ pub const ETCD: &str = "etcd.service";
 pub struct Layout {
     /// Rendered settings go here (`/run/anastro`).
     pub run_dir: PathBuf,
-    /// Secrets as files (`pg-superuser`, …); `secret:a/b` is `a/b`.
+    /// Secrets as files: `secret:a/b` is `a/b` (§8).
     pub secrets_dir: PathBuf,
     /// Postgres binaries, for Patroni.
     pub postgres_bin: PathBuf,
@@ -102,11 +102,7 @@ impl Plan {
 }
 
 pub fn ha(cfg: &Config) -> bool {
-    match cfg.postgres.mode {
-        PostgresMode::Single => false,
-        PostgresMode::Ha => true,
-        PostgresMode::Auto => cfg.cluster.control_plane.len() > 1,
-    }
+    anastro_config::postgres_ha(cfg)
 }
 
 pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
@@ -200,12 +196,15 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         files.push(File {
             path: run("patroni/patroni.env"),
             content: env_file(&[
-                ("PATRONI_SUPERUSER_PASSWORD", secret("pg-superuser")?),
-                ("PATRONI_REPLICATION_PASSWORD", secret("pg-replication")?),
-                ("PATRONI_REWIND_PASSWORD", secret("pg-rewind")?),
+                ("PATRONI_SUPERUSER_PASSWORD", secret("postgres/superuser")?),
+                (
+                    "PATRONI_REPLICATION_PASSWORD",
+                    secret("postgres/replication")?,
+                ),
+                ("PATRONI_REWIND_PASSWORD", secret("postgres/rewind")?),
                 ("PATRONI_RESTAPI_USERNAME", "anastro".into()),
-                ("PATRONI_RESTAPI_PASSWORD", secret("pg-restapi")?),
-                ("ANASTRO_DB_PASSWORD", secret("pg-anastro")?),
+                ("PATRONI_RESTAPI_PASSWORD", secret("postgres/restapi")?),
+                ("ANASTRO_DB_PASSWORD", secret("postgres/anastro")?),
             ]),
             mode: 0o640,
             group: Some("patroni"),
@@ -213,7 +212,7 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         });
         files.push(File {
             path: run("apid/db-password"),
-            content: secret("pg-anastro")?,
+            content: secret("postgres/anastro")?,
             mode: 0o640,
             group: Some("anastro"),
             unit: Some(APID),
@@ -609,11 +608,11 @@ mod tests {
     #[test]
     fn ha_node() {
         let dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for s in ["pg-superuser", "pg-replication", "pg-rewind", "pg-restapi"] {
-            std::fs::write(dir.join(s), format!("{s}-pw\n")).unwrap();
+        std::fs::create_dir_all(dir.join("postgres")).unwrap();
+        for s in ["superuser", "replication", "rewind", "restapi"] {
+            std::fs::write(dir.join("postgres").join(s), format!("{s}-pw\n")).unwrap();
         }
-        std::fs::write(dir.join("pg-anastro"), "a\"$b").unwrap();
+        std::fs::write(dir.join("postgres/anastro"), "a\"$b").unwrap();
         let plan = plan(
             &cfg(r#""cp1", "cp2", "cp3""#, "cp2", "[iroh]\nrun_relay = true"),
             &layout(&dir),
@@ -636,7 +635,7 @@ mod tests {
         );
         let env = &file(&plan, "patroni.env").content;
         assert!(
-            env.contains("PATRONI_SUPERUSER_PASSWORD=\"pg-superuser-pw\""),
+            env.contains("PATRONI_SUPERUSER_PASSWORD=\"superuser-pw\""),
             "{env}"
         );
         assert!(env.contains(r#"ANASTRO_DB_PASSWORD="a\"\$b""#), "{env}");

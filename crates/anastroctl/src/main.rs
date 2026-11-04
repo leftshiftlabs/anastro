@@ -4,6 +4,7 @@ mod auth;
 mod config;
 mod node;
 mod remote;
+mod secrets;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -36,6 +37,11 @@ struct Cli {
     /// Key that signs configs (default: operator.key next to the client file).
     #[arg(long, global = true, env = "ANASTRO_OPERATOR_KEY")]
     operator_key: Option<PathBuf>,
+
+    /// age identity that decrypts secrets.age (default: age.key next to the
+    /// client file).
+    #[arg(long, global = true, env = "ANASTRO_AGE_IDENTITY")]
+    identity: Option<PathBuf>,
 
     /// Reach nodes with the operator key instead of this device's key. Nodes
     /// admit their config's operator keys as admins on the node API, so this
@@ -74,6 +80,18 @@ enum Cmd {
     Maintenance {
         /// The ticket the node prints on its console.
         ticket: String,
+    },
+    /// The secrets bundle, secrets.age in the config repo (§8).
+    Secret {
+        #[command(subcommand)]
+        cmd: SecretCmd,
+    },
+    /// Send nodes the secrets their configs need, from secrets.age. A sealed
+    /// node starts its services once it has them all.
+    Unseal {
+        /// Only these nodes (default: all in the context).
+        #[arg(short = 'n', long = "node")]
+        nodes: Vec<String>,
     },
     /// The key that signs configs.
     OperatorKey {
@@ -245,6 +263,21 @@ enum ConfigCmd {
 }
 
 #[derive(Subcommand)]
+enum SecretCmd {
+    /// Print this age identity's recipient (creating the identity if needed),
+    /// for [secrets] recipients.
+    Identity,
+    /// Generate the cluster's own Postgres passwords the bundle lacks.
+    Init,
+    /// Set a secret, from stdin or a prompt.
+    Set { path: String },
+    /// Secret paths in the bundle. Never values.
+    Ls,
+    /// Remove a secret.
+    Rm { path: String },
+}
+
+#[derive(Subcommand)]
 enum OperatorKeyCmd {
     /// Print the operator key's public half (creating the key if needed), for
     /// cluster.operator_keys.
@@ -272,6 +305,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         .operator_key
         .clone()
         .unwrap_or_else(|| client_file.with_file_name("operator.key"));
+    let identity_path = cli
+        .identity
+        .clone()
+        .unwrap_or_else(|| client_file.with_file_name("age.key"));
     let open = async |as_operator: bool| {
         let who = if as_operator {
             As::Operator(Box::new(config::operator_key(&operator_key_path)?))
@@ -328,6 +365,57 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 anastro_iroh_transport::load_or_create_key(&operator_key_path)?.public()
             );
             Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Secret {
+            cmd: SecretCmd::Identity,
+        } => {
+            println!("{}", secrets::identity_recipient(&identity_path)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Secret { cmd } => {
+            let repo = Repo::load(&cli.dir)?;
+            let id = secrets::identity(&identity_path)?;
+            let mut bundle = secrets::load(&repo, &id)?;
+            match cmd {
+                SecretCmd::Identity => unreachable!(),
+                SecretCmd::Init => {
+                    let added = secrets::init(&mut bundle)?;
+                    if added.is_empty() {
+                        println!("nothing to add");
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    for path in added {
+                        println!("generated {path}");
+                    }
+                }
+                SecretCmd::Set { path } => {
+                    secrets::check_path(&path)?;
+                    let value = secrets::read_value(&path)?;
+                    bundle.insert(path, value);
+                }
+                SecretCmd::Ls => {
+                    for path in bundle.keys() {
+                        println!("{path}");
+                    }
+                    return Ok(ExitCode::SUCCESS);
+                }
+                SecretCmd::Rm { path } => {
+                    if bundle.remove(&path).is_none() {
+                        anyhow::bail!("{} has no {path}", secrets::BUNDLE);
+                    }
+                }
+            }
+            secrets::save(&repo, &bundle)?;
+            eprintln!("wrote {}; commit it", secrets::BUNDLE);
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Unseal { nodes } => {
+            let repo = Repo::load(&cli.dir)?;
+            let bundle = secrets::load(&repo, &secrets::identity(&identity_path)?)?;
+            let session = open(true).await?;
+            let result = secrets::unseal(&session, &repo, &bundle, &nodes).await;
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
         }
         Cmd::Maintenance { ticket } => {
             config::maintenance_info(config::operator_key(&operator_key_path)?, &ticket).await?;

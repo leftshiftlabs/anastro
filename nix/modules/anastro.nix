@@ -120,11 +120,10 @@ in
       type = types.str;
       default = "/run/anastro-secrets";
       description = ''
-        Secrets as files, read by machined. In HA mode: database passwords
-        (`pg-superuser`, `pg-replication`, `pg-rewind`, `pg-anastro`) and the
-        password for Patroni's unsafe REST endpoints (`pg-restapi`). Secret
-        references in the config resolve here: `secret:a/b` is `a/b`. A stand-in
-        until secretd delivers them as systemd credentials (§8.6).
+        Where machined unseals the node's secrets, one file per path
+        (`secret:a/b` is `a/b`), for it alone to read. They arrive with
+        `anastroctl unseal` and are kept sealed with systemd-creds under
+        ${nodeStateDir}/secrets (§8).
       '';
     };
 

@@ -77,6 +77,7 @@ fn node_at(path: PathBuf, store: ConfigStore) -> Node {
             backups: None,
             config: Arc::new(store),
             layout: None,
+            secrets: None,
         },
         Identities::Snapshot(watch::channel(Arc::new(snapshot)).1),
     );

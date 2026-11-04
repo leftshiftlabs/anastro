@@ -106,31 +106,9 @@ pkgs.testers.runNixOSTest {
           ANASTRO_CONFIG_SEED = "/anastro-dev/seeds/${node}.json";
         };
 
-        # Fixed, publicly known secrets: VMs only. secretd replaces this (§8).
-        systemd.services.anastro-insecure-secrets = {
-          description = "Development secrets";
-          wantedBy = [ "multi-user.target" ];
-          before = [ "anastro-machined.service" ];
-          requiredBy = [ "anastro-machined.service" ];
-          serviceConfig = {
-            Type = "oneshot";
-            RemainAfterExit = true;
-          };
-          script = ''
-            dir=${config.services.anastro.secretsDir}
-            install -d -m 0711 "$dir"
-            for s in pg-superuser pg-replication pg-rewind pg-anastro pg-restapi; do
-              printf 'insecure-%s' "$s" > "$dir/$s"
-              chmod 0400 "$dir/$s"
-            done
-            # Backups (§7): the test S3 server's credentials, and the WAL-G key.
-            install -d -m 0700 "$dir/storage/backups" "$dir/backup"
-            printf anastro > "$dir/storage/backups/access_key_id"
-            printf insecure-backups > "$dir/storage/backups/secret_access_key"
-            printf '%064d' 7 > "$dir/backup/encryption_key"
-            chmod 0400 "$dir/storage/backups/"* "$dir/backup/"*
-          '';
-        };
+        # The dev age identity, which decrypts the clusters' secrets.age for
+        # `anastroctl unseal` (§8). Publicly known: VMs only.
+        environment.etc."anastro-dev/age.key".source = ./dev/age.key;
       }
     )
     // extraNodes;

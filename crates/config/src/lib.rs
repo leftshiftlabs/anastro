@@ -2,6 +2,7 @@
 
 pub mod apply;
 mod schedule;
+mod secrets;
 mod types;
 mod validate;
 
@@ -10,6 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 pub use schedule::Schedule;
+pub use secrets::{POSTGRES_HA, postgres_ha, required_secrets, valid_secret_path};
 
 /// Where `local` stores (§12.1) live: a directory the image lets Postgres write.
 pub const LOCAL_STORE_ROOT: &str = "/var/lib/anastro-objects/";

@@ -97,8 +97,14 @@ signed by a key the node's current config lists in `cluster.operator_keys` (§4.
 whatever state Postgres is in: `anastroctl --as-operator …`. The node keeps its config in
 `/var/lib/anastro-node/config.json`.
 
-The dev VMs allow passwordless root SSH from localhost and use fixed DB passwords
-and a publicly known operator key. They are for local use only.
+Nodes start sealed until they have the secrets their config needs (§8): `up`
+sends them from `nix/clusters/<name>/secrets.age` with `anastroctl unseal` and the
+dev age identity `nix/dev/age.key`. After a config change that references new
+secrets, add them (`anastroctl --identity nix/dev/age.key -C nix/clusters/<name> secret set <path>`)
+and run `just ctl unseal --identity nix/dev/age.key -C nix/clusters/<name>` before applying.
+
+The dev VMs allow passwordless root SSH from localhost and use a publicly known
+operator key and age identity. They are for local use only.
 
 VM tests boot the same clusters with the nix-built package:
 

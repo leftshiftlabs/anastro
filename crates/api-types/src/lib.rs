@@ -1,5 +1,7 @@
 //! Request and response types shared by the server and generated clients.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use utoipa::ToSchema;
@@ -131,6 +133,21 @@ pub struct NodeVersion {
     pub node: String,
     pub version: String,
     pub git_sha: Option<String>,
+}
+
+/// Which secrets a node's config needs (§8), and which it lacks.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SecretsStatus {
+    /// Missing some: nothing that needs one runs.
+    pub sealed: bool,
+    pub required: Vec<String>,
+    pub missing: Vec<String>,
+}
+
+/// Secret values by path, e.g. `storage/backups/access_key_id`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SecretValues {
+    pub values: BTreeMap<String, String>,
 }
 
 /// A node with no config yet (§3.4): enough to write its node file.

@@ -1,0 +1,232 @@
+//! Secrets on a node (§8). The operator sends a node the secrets its config
+//! needs (`anastroctl unseal`); the node keeps each one sealed with
+//! `systemd-creds` (to the TPM when there is one) and unseals them itself on
+//! every boot. Until it has all of them it is sealed: nothing that needs one
+//! starts.
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+
+use anastro_api_types::{Problem, SecretValues, SecretsStatus};
+use anastro_config::{Config, required_secrets, valid_secret_path};
+use anyhow::{Context, bail};
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use tokio::sync::{Mutex, Notify};
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+use super::NodeState;
+use crate::ApiError;
+
+pub struct Secrets {
+    /// Plaintext, one file per path, for `machined` to render from (tmpfs).
+    dir: PathBuf,
+    /// Each secret sealed with `systemd-creds`, on `STATE`.
+    sealed: PathBuf,
+    /// Woken when the node has every secret its config needs.
+    pub unsealed: Notify,
+    storing: Mutex<()>,
+}
+
+impl Secrets {
+    pub fn new(dir: PathBuf, sealed: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            dir,
+            sealed,
+            unsealed: Notify::new(),
+            storing: Mutex::new(()),
+        })
+    }
+
+    /// Unseal what the node already holds into `dir`. Returns how many.
+    pub async fn restore(&self) -> anyhow::Result<usize> {
+        let entries = match std::fs::read_dir(&self.sealed) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e).context(format!("reading {}", self.sealed.display())),
+        };
+        let mut n = 0;
+        for entry in entries {
+            let file = entry?.path();
+            let Some(name) = file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".cred"))
+            else {
+                continue;
+            };
+            let out = Command::new("systemd-creds")
+                .args(["decrypt", &format!("--name={name}")])
+                .arg(&file)
+                .arg("-")
+                .output()
+                .await?;
+            if !out.status.success() {
+                // Treated as missing: the node stays sealed until it's sent again.
+                tracing::error!(
+                    file = %file.display(),
+                    error = %String::from_utf8_lossy(&out.stderr).trim(),
+                    "can't unseal a secret; send it again with `anastroctl unseal`"
+                );
+                continue;
+            }
+            self.write_plain(&name.replace('.', "/"), &out.stdout)?;
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// What `cfg` needs that the node doesn't have.
+    pub fn missing(&self, cfg: &Config) -> Vec<String> {
+        required_secrets(cfg)
+            .into_iter()
+            .filter(|p| !self.dir.join(p).exists())
+            .collect()
+    }
+
+    async fn store(&self, path: &str, value: &str) -> anyhow::Result<()> {
+        let name = path.replace('/', ".");
+        std::fs::create_dir_all(&self.sealed)?;
+        std::fs::set_permissions(&self.sealed, std::fs::Permissions::from_mode(0o700))?;
+        let file = self.sealed.join(format!("{name}.cred"));
+        let tmp = file.with_extension("tmp");
+        let mut child = Command::new("systemd-creds")
+            .args(["encrypt", &format!("--name={name}"), "-"])
+            .arg(&tmp)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("running systemd-creds")?;
+        let mut stdin = child.stdin.take().expect("piped");
+        stdin.write_all(value.as_bytes()).await?;
+        drop(stdin);
+        let out = child.wait_with_output().await?;
+        if !out.status.success() {
+            bail!(
+                "sealing {path}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        // Durable before it replaces the old one: a crash must not leave an
+        // empty credential behind.
+        std::fs::File::open(&tmp)?.sync_all()?;
+        std::fs::rename(&tmp, &file)?;
+        std::fs::File::open(&self.sealed)?.sync_all()?;
+        self.write_plain(path, value.as_bytes())
+    }
+
+    fn write_plain(&self, path: &str, value: &[u8]) -> anyhow::Result<()> {
+        let file = self.dir.join(path);
+        let parent = file.parent().unwrap_or(&self.dir);
+        std::fs::create_dir_all(parent)?;
+        let mut dir = parent;
+        while dir.starts_with(&self.dir) {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            match dir.parent() {
+                Some(p) => dir = p,
+                None => break,
+            }
+        }
+        let tmp = file.with_extension("tmp");
+        std::fs::write(&tmp, value)?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o400))?;
+        std::fs::rename(&tmp, &file)?;
+        Ok(())
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+pub fn router() -> OpenApiRouter<NodeState> {
+    OpenApiRouter::new().routes(routes!(secrets_status, put_secrets))
+}
+
+fn status(secrets: &Secrets, cfg: &Config) -> SecretsStatus {
+    let missing = secrets.missing(cfg);
+    SecretsStatus {
+        sealed: !missing.is_empty(),
+        required: required_secrets(cfg).into_iter().collect(),
+        missing,
+    }
+}
+
+fn parts(state: &NodeState) -> Result<(&Arc<Secrets>, Config), ApiError> {
+    let secrets = state.secrets.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this node doesn't manage secrets",
+        )
+    })?;
+    let cfg = state.config.config().ok_or_else(super::config::no_config)?;
+    Ok((secrets, cfg))
+}
+
+/// Which secrets the node's config needs, and which it lacks. Never values.
+#[utoipa::path(
+    get,
+    path = "/v1/secrets",
+    tag = "secrets",
+    operation_id = "secrets_status",
+    extensions(("x-roles" = json!(["cluster:viewer"]))),
+    responses(
+        (status = 200, body = SecretsStatus),
+        (status = 503, description = "This node doesn't manage secrets", body = Problem),
+    )
+)]
+async fn secrets_status(State(state): State<NodeState>) -> Result<Json<SecretsStatus>, ApiError> {
+    let (secrets, cfg) = parts(&state)?;
+    Ok(Json(status(secrets, &cfg)))
+}
+
+/// Give the node secrets: kept sealed on the node and unsealed on every boot.
+/// A sealed node starts its services once it has every one its config needs.
+#[utoipa::path(
+    put,
+    path = "/v1/secrets",
+    tag = "secrets",
+    operation_id = "put_secrets",
+    extensions(("x-roles" = json!(["cluster:admin"]))),
+    request_body = SecretValues,
+    responses(
+        (status = 200, body = SecretsStatus),
+        (status = 422, description = "An invalid secret path", body = Problem),
+        (status = 503, description = "This node doesn't manage secrets", body = Problem),
+    )
+)]
+async fn put_secrets(
+    State(state): State<NodeState>,
+    Json(body): Json<SecretValues>,
+) -> Result<Json<SecretsStatus>, ApiError> {
+    let (secrets, cfg) = parts(&state)?;
+    if let Some(bad) = body.values.keys().find(|p| !valid_secret_path(p)) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("invalid secret path {bad:?}"),
+        ));
+    }
+    let _storing = secrets.storing.lock().await;
+    store_all(secrets, &body.values)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    tracing::info!(paths = ?body.values.keys().collect::<Vec<_>>(), "stored secrets");
+    let status = status(secrets, &cfg);
+    if !status.sealed {
+        secrets.unsealed.notify_one();
+    }
+    Ok(Json(status))
+}
+
+async fn store_all(secrets: &Secrets, values: &BTreeMap<String, String>) -> anyhow::Result<()> {
+    for (path, value) in values {
+        secrets.store(path, value).await?;
+    }
+    Ok(())
+}

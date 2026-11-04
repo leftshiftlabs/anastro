@@ -30,8 +30,14 @@ permit (principal in Role::"cluster:viewer", action == Action::"postgres_status"
 @id("postgres_switchover:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"postgres_switchover", resource);
 
+@id("put_secrets:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"put_secrets", resource);
+
 @id("restart_service:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"restart_service", resource);
+
+@id("secrets_status:cluster:viewer")
+permit (principal in Role::"cluster:viewer", action == Action::"secrets_status", resource);
 
 @id("service_logs:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"service_logs", resource);

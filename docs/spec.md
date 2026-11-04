@@ -825,7 +825,15 @@ sequenceDiagram
 - `cloudflared` gets only the tunnel token; `wal-g` only the backups-store credentials and the backup key; `schedd` only DB credentials and the workspaces-store root credentials (for GC and repacking); `apid` only DB credentials, API and lease signing keys, and the token used to mint runner temp credentials (§12.3).
 - On rotation, `secretd` updates the credential and triggers the consuming unit's reload/restart; rolling across nodes.
 
-### 8.7 Workload secrets are not stored here
+### 8.7 What's built so far
+
+- **`secrets.age`** is the config repo's bundle: JSON (path → value) encrypted with age to `[secrets] recipients` (X25519 recipients for now), ASCII-armored so it diffs as a file. `anastroctl secret identity|init|set|ls|rm` edits it; `init` generates the cluster's own Postgres passwords (`postgres/superuser`, `replication`, `rewind`, `anastro`, `restapi`).
+- **`anastroctl unseal [-n …]`** decrypts the bundle locally and sends each node, as an operator key over the node API (`PUT /v1/secrets`), exactly the secrets its config (from the repo) needs: every `secret:` reference, plus the Postgres passwords in HA mode. `GET /v1/secrets` reports which a node needs and lacks, never values.
+- **On the node**, each secret is sealed with `systemd-creds` (bound to the TPM2 when there is one, plus the host key) under `/var/lib/anastro-node/secrets`, and unsealed on every boot into `/run/anastro-secrets` for `machined` alone. A node whose config needs secrets it doesn't hold is **sealed**: it serves the node API but starts nothing, and reports `secrets` failing in health, until `unseal` completes it.
+- **Applying** a config that references secrets a node lacks is refused, naming them; run `unseal` with the new repo first.
+- Not yet: the Postgres-backed store and KEK (§8.2), quorum unseal, rotation, YubiKey and SSH recipients, per-service systemd credentials (§8.6). Services get secrets through the files `machined` renders.
+
+### 8.8 Workload secrets are not stored here
 
 The internal store holds only the cluster's own credentials and integration tokens: storage keys, the tunnel token, signing keys, the GitHub App private key, inference account credentials, and 1Password service account tokens. Secrets for projects and agents always come from 1Password (§19.4), resolved per run and never persisted on workers beyond the machine's lifetime.
 ---

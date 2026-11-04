@@ -65,6 +65,7 @@ async fn callers_are_identified_from_the_snapshot() {
                 ConfigStore::open(std::env::temp_dir().join("anastro-none.json")).unwrap(),
             ),
             layout: None,
+            secrets: None,
         },
         Identities::Snapshot(rx),
     );

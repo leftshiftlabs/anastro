@@ -352,6 +352,90 @@
         ]
       }
     },
+    "/v1/secrets": {
+      "get": {
+        "tags": [
+          "secrets"
+        ],
+        "summary": "Which secrets the node's config needs, and which it lacks. Never values.",
+        "operationId": "secrets_status",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretsStatus"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "This node doesn't manage secrets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:viewer"
+        ]
+      },
+      "put": {
+        "tags": [
+          "secrets"
+        ],
+        "summary": "Give the node secrets: kept sealed on the node and unsealed on every boot.\nA sealed node starts its services once it has every one its config needs.",
+        "operationId": "put_secrets",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SecretValues"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretsStatus"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "An invalid secret path",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "This node doesn't manage secrets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
     "/v1/services": {
       "get": {
         "tags": [
@@ -888,6 +972,51 @@
           }
         }
       },
+      "SecretValues": {
+        "type": "object",
+        "description": "Secret values by path, e.g. `storage/backups/access_key_id`.",
+        "required": [
+          "values"
+        ],
+        "properties": {
+          "values": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "SecretsStatus": {
+        "type": "object",
+        "description": "Which secrets a node's config needs (§8), and which it lacks.",
+        "required": [
+          "sealed",
+          "required",
+          "missing"
+        ],
+        "properties": {
+          "missing": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "required": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sealed": {
+            "type": "boolean",
+            "description": "Missing some: nothing that needs one runs."
+          }
+        }
+      },
       "ServiceInfo": {
         "type": "object",
         "description": "A systemd unit `machined` manages.",
@@ -1041,6 +1170,10 @@
     {
       "name": "backups",
       "description": "Postgres backups with WAL-G (§7)"
+    },
+    {
+      "name": "secrets",
+      "description": "The secrets a node holds (§8)"
     },
     {
       "name": "postgres",

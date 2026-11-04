@@ -1,0 +1,208 @@
+//! The operator's secrets bundle (§8.2): `secrets.age` in the config repo,
+//! encrypted with age to `[secrets] recipients`, and `unseal`, which sends each
+//! node the secrets its config needs.
+
+use std::collections::BTreeMap;
+use std::io::{IsTerminal, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use age::secrecy::ExposeSecret;
+use anastro_api_types::{SecretValues, SecretsStatus};
+use anastro_config::{POSTGRES_HA, Repo, required_secrets, valid_secret_path};
+use anastro_iroh_transport::Method;
+use anyhow::{Context as _, bail};
+
+use crate::remote::Session;
+
+pub const BUNDLE: &str = "secrets.age";
+
+/// Secret values by path.
+pub type Bundle = BTreeMap<String, String>;
+
+/// An age identity: created by `secret identity`, never by other commands.
+pub fn identity(path: &Path) -> anyhow::Result<age::x25519::Identity> {
+    let text = std::fs::read_to_string(path).with_context(|| {
+        format!(
+            "reading {}; create an identity with `anastroctl secret identity` and list its recipient in [secrets] recipients",
+            path.display()
+        )
+    })?;
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("AGE-SECRET-KEY-"))
+        .with_context(|| format!("{}: no AGE-SECRET-KEY line", path.display()))?;
+    age::x25519::Identity::from_str(line).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+}
+
+/// Print the identity's recipient, creating the identity if needed.
+pub fn identity_recipient(path: &Path) -> anyhow::Result<String> {
+    if !path.exists() {
+        let id = age::x25519::Identity::generate();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        writeln!(f, "# public key: {}", id.to_public())?;
+        writeln!(f, "{}", id.to_string().expose_secret())?;
+    }
+    Ok(identity(path)?.to_public().to_string())
+}
+
+fn bundle_path(repo: &Repo) -> PathBuf {
+    repo.root.join(BUNDLE)
+}
+
+/// The bundle's contents; empty when there is no bundle yet.
+pub fn load(repo: &Repo, id: &age::x25519::Identity) -> anyhow::Result<Bundle> {
+    let path = bundle_path(repo);
+    let ciphertext = match std::fs::read(&path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Bundle::new()),
+        Err(e) => return Err(e).context(format!("reading {}", path.display())),
+    };
+    let plain = age::decrypt(id, &ciphertext).map_err(|e| {
+        anyhow::anyhow!(
+            "decrypting {}: {e} (is this identity one of [secrets] recipients?)",
+            path.display()
+        )
+    })?;
+    serde_json::from_slice(&plain).with_context(|| format!("parsing {}", path.display()))
+}
+
+/// Encrypt the bundle to the repo's `[secrets] recipients`.
+pub fn save(repo: &Repo, bundle: &Bundle) -> anyhow::Result<()> {
+    let recipients: Vec<age::x25519::Recipient> = repo
+        .cluster_config()?
+        .secrets
+        .recipients
+        .iter()
+        .map(|r| {
+            age::x25519::Recipient::from_str(r)
+                .map_err(|e| anyhow::anyhow!("[secrets] recipients: {r:?}: {e}"))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    if recipients.is_empty() {
+        bail!(
+            "anastro.toml lists no [secrets] recipients; add yours (`anastroctl secret identity`)"
+        );
+    }
+    let encryptor =
+        age::Encryptor::with_recipients(recipients.iter().map(|r| r as &dyn age::Recipient))?;
+    let mut out = Vec::new();
+    let mut writer = encryptor.wrap_output(age::armor::ArmoredWriter::wrap_output(
+        &mut out,
+        age::armor::Format::AsciiArmor,
+    )?)?;
+    writer.write_all(&serde_json::to_vec_pretty(bundle)?)?;
+    writer.finish()?.finish()?;
+    let path = bundle_path(repo);
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, out)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// The value from stdin, or a prompt without echo.
+pub fn read_value(path: &str) -> anyhow::Result<String> {
+    let value = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password(format!("{path}: "))?
+    } else {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s)?;
+        s.trim_end_matches(['\r', '\n']).to_owned()
+    };
+    if value.is_empty() {
+        bail!("{path}: empty value");
+    }
+    Ok(value)
+}
+
+pub fn check_path(path: &str) -> anyhow::Result<()> {
+    if !valid_secret_path(path) {
+        bail!("invalid secret path {path:?}: lowercase letters, digits, _ and -, separated by /");
+    }
+    Ok(())
+}
+
+/// Generate the cluster's own Postgres passwords that the bundle lacks.
+pub fn init(bundle: &mut Bundle) -> anyhow::Result<Vec<&'static str>> {
+    let mut added = Vec::new();
+    for path in POSTGRES_HA {
+        if bundle.contains_key(path) {
+            continue;
+        }
+        let mut bytes = [0u8; 24];
+        getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("random: {e}"))?;
+        bundle.insert(path.into(), data_encoding::BASE64URL_NOPAD.encode(&bytes));
+        added.push(path);
+    }
+    Ok(added)
+}
+
+/// Send each node the secrets its config (from the repo) needs.
+pub async fn unseal(
+    session: &Session,
+    repo: &Repo,
+    bundle: &Bundle,
+    names: &[String],
+) -> anyhow::Result<()> {
+    let nodes = session.nodes(names)?;
+    let mut sends = Vec::new();
+    for node in &nodes {
+        let required = required_secrets(&repo.node_config(&node.name)?);
+        let missing: Vec<&String> = required
+            .iter()
+            .filter(|p| !bundle.contains_key(*p))
+            .collect();
+        if !missing.is_empty() {
+            let missing: Vec<&str> = missing.iter().map(|s| s.as_str()).collect();
+            bail!(
+                "{}: {} has no {} (set with `anastroctl secret set`{})",
+                node.name,
+                BUNDLE,
+                missing.join(", "),
+                if missing.iter().any(|m| m.starts_with("postgres/")) {
+                    ", or `anastroctl secret init` for postgres/*"
+                } else {
+                    ""
+                }
+            );
+        }
+        let values = required
+            .into_iter()
+            .map(|p| {
+                let v = bundle[&p].clone();
+                (p, v)
+            })
+            .collect();
+        sends.push(SecretValues { values });
+    }
+    for (node, body) in nodes.iter().zip(sends) {
+        let count = body.values.len();
+        let status: SecretsStatus = session
+            .call_node(
+                Some(&node.name),
+                Method::PUT,
+                "/v1/secrets",
+                Some(&serde_json::to_value(&body)?),
+            )
+            .await?;
+        if status.sealed {
+            println!(
+                "{}: sent {count} secrets; still sealed, missing {}",
+                node.name,
+                status.missing.join(", ")
+            );
+        } else {
+            println!("{}: sent {count} secrets; unsealed", node.name);
+        }
+    }
+    Ok(())
+}

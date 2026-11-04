@@ -20,7 +20,7 @@ use anastro_api::auth::{Identities, Snapshot, parse_snapshot};
 use anastro_api::node::maintenance::Maintenance;
 use anastro_api::node::services::{self, Layout};
 use anastro_api::node::{
-    Backups, ConfigStore, NodeState, Postgres, spawn_converge, spawn_scheduler,
+    Backups, ConfigStore, NodeState, Postgres, Secrets, spawn_converge, spawn_scheduler,
 };
 use anastro_api_types::SignedConfig;
 use anastro_config::Config;
@@ -136,15 +136,6 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         walg: args.walg.clone().expect("required"),
         unit_dir: "/run/systemd/system".into(),
     });
-    let plan = match (&config, &layout) {
-        (Some(cfg), Some(layout)) => Some(services::plan(cfg, layout)?),
-        _ => None,
-    };
-    if let (Some(plan), Some(layout)) = (&plan, &layout) {
-        services::reconcile(plan, layout)
-            .await
-            .context("starting the node's services")?;
-    }
 
     let (identities, endpoints) = match &args.identities {
         Some(path) => follow(path.clone()),
@@ -161,41 +152,108 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         // The config's operator keys get in whatever the database says.
         Some(Enrolled::from_receiver(endpoints).union(Enrolled::from_receiver(store.operators())))
     };
-
     // §11.3: pinned, so the node's address is static: endpoint ID + this URL.
     let home_relay: Option<iroh::RelayUrl> = config
         .as_ref()
         .and_then(|c| c.node.as_ref()?.iroh.relay_url.as_deref().map(str::parse))
         .transpose()
         .context("node.iroh.relay_url")?;
-    let endpoint = iroh::bind(
-        key,
-        &iroh::Options {
-            listen: Some(args.iroh_listen),
-            relays: home_relay.iter().cloned().collect(),
-            enrolled: enrolled.clone(),
-        },
-    )
-    .await
-    .context("binding iroh endpoint")?;
+    let net = Net {
+        key: &key,
+        enrolled: &enrolled,
+        home_relay: &home_relay,
+        identities: &identities,
+    };
 
-    let state = node_state(&args, config.as_ref(), plan.as_ref(), layout, store)?;
+    // §8: secrets the node holds come back on every boot; without all the
+    // config needs it stays sealed, serving the node API, until it has them.
+    let secrets = layout.as_ref().map(|l| {
+        Secrets::new(
+            l.secrets_dir.clone(),
+            args.config_state.with_file_name("secrets"),
+        )
+    });
+    if let (Some(cfg), Some(secrets)) = (&config, &secrets) {
+        let restored = secrets
+            .restore()
+            .await
+            .context("unsealing the node's secrets")?;
+        tracing::info!(count = restored, "unsealed the secrets this node holds");
+        let missing = secrets.missing(cfg);
+        if !missing.is_empty() {
+            tracing::warn!(
+                missing = missing.join(", "),
+                "sealed: waiting for `anastroctl unseal`"
+            );
+            let mut state = node_state(&args, Some(cfg), None, None, store.clone())?;
+            state.secrets = Some(secrets.clone());
+            let router = serve(&args, &net, state, false).await?;
+            secrets.unsealed.notified().await;
+            // Let the reply reach whoever unsealed it before the endpoint closes.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            router.shutdown().await.ok();
+            tracing::info!("unsealed");
+        }
+    }
+
+    let plan = match (&config, &layout) {
+        (Some(cfg), Some(layout)) => Some(services::plan(cfg, layout)?),
+        _ => None,
+    };
+    if let (Some(plan), Some(layout)) = (&plan, &layout) {
+        services::reconcile(plan, layout)
+            .await
+            .context("starting the node's services")?;
+    }
+
+    let mut state = node_state(&args, config.as_ref(), plan.as_ref(), layout, store)?;
+    state.secrets = secrets;
     if state.backups.is_some() {
         spawn_scheduler(state.clone());
     }
     spawn_converge(state.clone());
-    let node = state.node.clone();
-    let app = anastro_api::node_app(state, Identities::Snapshot(identities));
-    let mut handlers = vec![(iroh::NODE_ALPN, Handler::Router(app))];
-    if let Some(socket) = args.apid_socket {
-        handlers.push((iroh::API_ALPN, Handler::Forward(socket)));
-    }
-    let router = iroh::serve(endpoint, handlers, enrolled);
-    tracing::info!(node, addr = %args.iroh_listen, endpoint_id = %id, home_relay = ?home_relay, "machined serving anastro/node/1");
+    let router = serve(&args, &net, state, true).await?;
 
     crate::shutdown_signal().await;
     router.shutdown().await.ok();
     Ok(())
+}
+
+/// What every phase serves the node API with.
+struct Net<'a> {
+    key: &'a SecretKey,
+    enrolled: &'a Option<Enrolled>,
+    home_relay: &'a Option<iroh::RelayUrl>,
+    identities: &'a watch::Receiver<Arc<Snapshot>>,
+}
+
+/// Bind the node's endpoint and serve the node API with `state`, and hand
+/// `anastro/api/1` to `apid` once it runs.
+async fn serve(
+    args: &Args,
+    net: &Net<'_>,
+    state: NodeState,
+    with_apid: bool,
+) -> anyhow::Result<iroh::ProtocolRouter> {
+    let endpoint = iroh::bind(
+        net.key.clone(),
+        &iroh::Options {
+            listen: Some(args.iroh_listen),
+            relays: net.home_relay.iter().cloned().collect(),
+            enrolled: net.enrolled.clone(),
+        },
+    )
+    .await
+    .context("binding iroh endpoint")?;
+    let node = state.node.clone();
+    let app = anastro_api::node_app(state, Identities::Snapshot(net.identities.clone()));
+    let mut handlers = vec![(iroh::NODE_ALPN, Handler::Router(app))];
+    if let Some(socket) = args.apid_socket.clone().filter(|_| with_apid) {
+        handlers.push((iroh::API_ALPN, Handler::Forward(socket)));
+    }
+    let router = iroh::serve(endpoint, handlers, net.enrolled.clone());
+    tracing::info!(node, addr = %args.iroh_listen, endpoint_id = %net.key.public(), home_relay = ?net.home_relay, "machined serving anastro/node/1");
+    Ok(router)
 }
 
 fn node_state(
@@ -219,12 +277,13 @@ fn node_state(
             config: store,
             backups: None,
             layout: None,
+            secrets: None,
         });
     };
     let postgres = match plan.patroni_url() {
         Some(url) => {
-            let password = std::fs::read_to_string(args.secrets_dir.join("pg-restapi"))
-                .context("reading pg-restapi")?;
+            let password = std::fs::read_to_string(args.secrets_dir.join("postgres/restapi"))
+                .context("reading postgres/restapi")?;
             let token =
                 data_encoding::BASE64.encode(format!("anastro:{}", password.trim_end()).as_bytes());
             let mut value = reqwest::header::HeaderValue::from_str(&format!("Basic {token}"))?;
@@ -258,6 +317,7 @@ fn node_state(
             plan.pgdata().into(),
         ))),
         layout: Some(Arc::new(layout)),
+        secrets: None,
     })
 }
 

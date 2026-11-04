@@ -33,3 +33,6 @@ store   = "workspaces"
 
 [filesystem.keys]
 provider = "builtin"
+
+[secrets]
+recipients = ["age1cjkhn83rug0h5xlfddrlrlrfrx3uctufrkw9u8y9klq5mh28sqfq06sg6w"]   # nix/dev/age.key

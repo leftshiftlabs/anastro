@@ -6,6 +6,7 @@ mod backup;
 mod config;
 pub mod maintenance;
 mod postgres;
+mod secrets;
 pub mod services;
 mod system;
 
@@ -17,6 +18,7 @@ use utoipa_axum::router::OpenApiRouter;
 pub use backup::{Backups, spawn_scheduler};
 pub use config::ConfigStore;
 pub use postgres::Postgres;
+pub use secrets::Secrets;
 pub use services::spawn_converge;
 
 #[derive(OpenApi)]
@@ -26,6 +28,7 @@ pub use services::spawn_converge;
         (name = "system", description = "Version, health, services and logs"),
         (name = "config", description = "The node's signed config (§4.4, §4.5)"),
         (name = "backups", description = "Postgres backups with WAL-G (§7)"),
+        (name = "secrets", description = "The secrets a node holds (§8)"),
         (name = "postgres", description = "This node's view of the database cluster"),
     ),
     components(schemas(anastro_api_types::Problem))
@@ -45,6 +48,8 @@ pub struct NodeState {
     pub backups: Option<Arc<Backups>>,
     /// Set when `machined` manages the node's services (§3).
     pub layout: Option<Arc<services::Layout>>,
+    /// Set when `machined` manages the node's secrets (§8).
+    pub secrets: Option<Arc<Secrets>>,
 }
 
 impl NodeState {
@@ -61,5 +66,6 @@ pub fn router() -> OpenApiRouter<NodeState> {
         .merge(system::router())
         .merge(config::router())
         .merge(backup::router())
+        .merge(secrets::router())
         .merge(postgres::router())
 }

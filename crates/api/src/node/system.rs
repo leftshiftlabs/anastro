@@ -59,12 +59,18 @@ async fn version(State(state): State<NodeState>) -> Json<NodeVersion> {
 async fn health(
     State(state): State<NodeState>,
 ) -> Result<(StatusCode, Json<NodeHealth>), ApiError> {
-    let failing: Vec<String> = services(&state)
+    let mut failing: Vec<String> = services(&state)
         .await?
         .into_iter()
         .filter(|s| s.active_state != "active")
         .map(|s| s.name)
         .collect();
+    // Sealed: nothing that needs a secret runs (§8.4).
+    if let (Some(secrets), Some(cfg)) = (&state.secrets, state.config.config())
+        && !secrets.missing(&cfg).is_empty()
+    {
+        failing.push("secrets".into());
+    }
     let (code, status) = if failing.is_empty() {
         (StatusCode::OK, HealthStatus::Ok)
     } else {

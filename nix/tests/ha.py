@@ -36,7 +36,7 @@ def leader(m):
 def write(m):
     sql = "insert into core.events (type, subject, payload) values ('test', 'vm', '{}')"
     m.succeed(
-        f"PGPASSWORD=$(cat /run/anastro-secrets/pg-anastro) psql {shlex.quote(dsn)} -c {shlex.quote(sql)}"
+        f"PGPASSWORD=$(cat /run/anastro-secrets/postgres/anastro) psql {shlex.quote(dsn)} -c {shlex.quote(sql)}"
     )
 
 
@@ -123,7 +123,7 @@ def write_operator_key(m, path):
 
 def show_max_connections(m, ip):
     return m.succeed(
-        f"PGPASSWORD=$(cat /run/anastro-secrets/pg-anastro) psql 'postgres://anastro@{ip}/anastro' -tAc 'show max_connections'"
+        f"PGPASSWORD=$(cat /run/anastro-secrets/postgres/anastro) psql 'postgres://anastro@{ip}/anastro' -tAc 'show max_connections'"
     ).strip()
 
 
@@ -156,6 +156,29 @@ def base_backups(m, node=None):
 
 
 start_all()
+
+with subtest("secrets: nodes come up sealed; unseal starts them"):
+    ids = node_ids()
+    for m in nodes.values():
+        m.wait_until_succeeds("journalctl -u anastro-machined | grep -q 'sealed: waiting'", timeout=180)
+        m.fail("systemctl is-active patroni.service")
+    entries = ", ".join(
+        f'{{ name = "{n}", node_id = "{ids[n]}", addrs = ["192.168.1.{i}:7444"] }}'
+        for i, n in enumerate(nodes, start=1)
+    )
+    client = f'current = "u"\n[contexts.u]\nnodes = [{entries}]\n'
+    cp1.succeed(f"mkdir -p /root/unseal && printf %s {shlex.quote(client)} > /root/unseal/client.toml")
+    write_operator_key(cp1, "/root/unseal/operator.key")
+    out = cp1.succeed(
+        "anastroctl --anastroconfig /root/unseal/client.toml --identity /etc/anastro-dev/age.key"
+        " -C /etc/anastro-repo unseal"
+    )
+    print(out)
+    assert out.count("unsealed") == 3, out
+    # Sealed on the node: no plaintext on disk.
+    cp1.succeed("test -s /var/lib/anastro-node/secrets/postgres.anastro.cred")
+    password = cp1.succeed("cat /run/anastro-secrets/postgres/anastro").strip()
+    cp1.fail(f"grep -rqF {shlex.quote(password)} /var/lib/anastro-node")
 
 with subtest("bootstrap: etcd quorum, Patroni leader + 2 streaming replicas, apid on every node"):
     for m in nodes.values():
@@ -288,6 +311,11 @@ with subtest("backups: a live config change turns them on; WAL and base backups 
     cp1.succeed("sed -i 's/^max_connections = 200/max_connections = 250/' /root/repo/anastro.toml")
     cp1.succeed("sed -i '/^\\[backup\\]/,/^$/d' /root/repo/anastro.toml")
     cp1.succeed(f"printf %s {shlex.quote(BACKUPS)} >> /root/repo/anastro.toml")
+    # The new config needs secrets the nodes don't have yet.
+    out = cp1.fail(anastroctl("operator", "both", "-C /root/repo apply") + " 2>&1")
+    assert "needs secrets this node doesn't have: backup/encryption_key" in out, out
+    out = cp1.succeed(anastroctl("operator", "both", "--identity /etc/anastro-dev/age.key -C /root/repo unseal"))
+    print(out)
     out = cp1.succeed(anastroctl("operator", "both", "-C /root/repo apply"))
     print(out)
     assert out.count("WAL-G: backups on, to store backups") == 3, out

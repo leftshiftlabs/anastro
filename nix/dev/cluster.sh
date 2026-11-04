@@ -128,6 +128,26 @@ write_anastroconfig() {
   } >"$out"
 }
 
+# Nodes start sealed (§8): send each the secrets its config needs, from the
+# cluster's secrets.age with the dev age identity (nix/dev/age.key).
+unseal() {
+  local cfg=$1 n
+  echo "waiting for every node's endpoint ID..."
+  for n in $(nodes); do
+    for _ in $(seq 1 180); do
+      [ -n "$(node_id "$n")" ] && break
+      sleep 2
+    done
+  done
+  write_anastroconfig
+  for _ in $(seq 1 60); do
+    (cd "$root" && cargo run -q -p anastroctl -- --anastroconfig "$state/anastroconfig.toml" \
+      --identity "$root/nix/dev/age.key" -C "$cfg" unseal) && return 0
+    sleep 2
+  done
+  die "couldn't unseal the nodes"
+}
+
 health() { curl -sf --max-time 2 "http://127.0.0.1:$((8440 + $(index "$1")))/healthz" 2>/dev/null; }
 
 cmd_up() {
@@ -147,6 +167,7 @@ cmd_up() {
   echo "$name" >"$state/name"
   start_vde
   for n in $(nodes); do start_node "$n"; done
+  unseal "$cfg"
   echo "waiting for apid on every node (consoles: just cluster console <node>)..."
   for n in $(nodes); do
     for _ in $(seq 1 180); do

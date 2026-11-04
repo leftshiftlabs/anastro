@@ -2,7 +2,7 @@ import shlex
 
 # The dev operator key (cluster.operator_keys in nix/clusters/*): publicly known, VMs only.
 OPERATOR_KEY = "12120cf9a51739ba3610e8db086f453293ea695bcf8a4c50119d6e7a4ac1e8a6"
-ctl = "anastroctl --anastroconfig /root/client.toml"
+ctl = "anastroctl --anastroconfig /root/client.toml --identity /etc/anastro-dev/age.key"
 
 
 BACKUPS = """
@@ -102,6 +102,11 @@ with subtest("config: a signed change restarts Postgres with it"):
 with subtest("backups: on by config; a base backup plus archived WAL restore to a new instance"):
     node1.succeed("sed -i '/^\\[backup\\]/,/^$/d' /root/repo/anastro.toml")
     node1.succeed(f"printf %s {shlex.quote(BACKUPS)} >> /root/repo/anastro.toml")
+    # The new config needs a secret the node doesn't have yet (§8).
+    out = node1.fail(f"{ctl} -C /root/repo apply 2>&1")
+    assert "needs secrets this node doesn't have: backup/encryption_key" in out, out
+    out = node1.succeed(f"{ctl} -C /root/repo unseal")
+    assert "node1: sent 1 secrets; unsealed" in out, out
     out = node1.succeed(f"{ctl} -C /root/repo apply")
     assert "WAL-G: backups on, to store backups, base backups daily 03:15 UTC" in out, out
     out = node1.succeed(f"{ctl} backup now")
@@ -176,6 +181,9 @@ with subtest("survives a restart"):
         "curl -sf http://127.0.0.1:7443/healthz | jq -e '.database == \"ok\"'", timeout=120
     )
     node1.fail("journalctl -b -u anastro-machined | grep -q 'maintenance mode'")
+    # The node unsealed its own secrets; nothing was sent this boot.
+    node1.succeed("[ \"$(cat /run/anastro-secrets/backup/encryption_key)\" = \"$(printf '%064d' 7)\" ]")
+    node1.fail("journalctl -b -u anastro-machined | grep -q 'stored secrets'")
     assert max_connections() == "250"
     node1.wait_until_succeeds(f"{ctl} config get -n node1 | grep -qx 'max_connections = 250'", timeout=60)
     assert len(base_backups()) == 2

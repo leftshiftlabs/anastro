@@ -28,6 +28,7 @@ use tower::ServiceExt;
 pub use enrolled::{EndpointSet, Enrolled, render as render_enrolled};
 pub use hyper::body::Incoming;
 pub use hyper::{Method, StatusCode};
+pub use iroh::protocol::Router as ProtocolRouter;
 pub use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey, Signature, TransportAddr};
 pub use relay::Relay;
 

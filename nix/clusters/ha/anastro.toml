@@ -26,3 +26,6 @@ enabled = false
 
 [iroh]
 run_relay = true   # each node runs a relay at its node.iroh.relay_url (§11.3)
+
+[secrets]
+recipients = ["age1cjkhn83rug0h5xlfddrlrlrfrx3uctufrkw9u8y9klq5mh28sqfq06sg6w"]   # nix/dev/age.key
