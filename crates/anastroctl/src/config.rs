@@ -3,15 +3,15 @@
 use std::path::Path;
 
 use anastro_api_types::{
-    ActiveConfig, ConfigApplied, ConfigChange, ConfigPlan, PostgresMode, PostgresStatus,
-    SignedConfig,
+    ActiveConfig, ConfigApplied, ConfigChange, ConfigPlan, MaintenanceInfo, PostgresMode,
+    PostgresStatus, SignedConfig,
 };
 use anastro_config::Repo;
 use anastro_config::apply::signed_message;
-use anastro_iroh_transport::{Method, SecretKey};
+use anastro_iroh_transport::{Method, NODE_ALPN, SecretKey, parse_ticket};
 use anyhow::{Context as _, bail};
 
-use crate::remote::{NodeRef, Session};
+use crate::remote::{NodeRef, Session, problem};
 
 /// The operator key. Unlike the device key it isn't created on use: a new key
 /// isn't in anyone's `cluster.operator_keys`.
@@ -167,4 +167,110 @@ fn print_changes(node: &str, changes: &[ConfigChange]) {
             c.new.as_deref().unwrap_or("(unset)"),
         );
     }
+}
+
+/// A node in maintenance mode, by the ticket it prints (§3.4).
+fn by_ticket(name: &str, ticket: &str) -> anyhow::Result<NodeRef> {
+    let addr = parse_ticket(ticket)?;
+    Ok(NodeRef {
+        name: name.into(),
+        node_id: addr.id,
+        relay: None,
+        addrs: addr.ip_addrs().copied().collect(),
+    })
+}
+
+/// What a node in maintenance mode reports: enough to write its node file.
+pub async fn maintenance_info(key: SecretKey, ticket: &str) -> anyhow::Result<()> {
+    let session = Session::detached(key).await?;
+    let node = by_ticket("node", ticket)?;
+    let result = async {
+        let resp = session
+            .client(&node, NODE_ALPN)
+            .await?
+            .get("/v1/maintenance")
+            .await?;
+        if !resp.status().is_success() {
+            bail!("{}", problem(resp.status().as_u16(), resp.body()));
+        }
+        Ok(serde_json::from_slice::<MaintenanceInfo>(resp.body())?)
+    }
+    .await;
+    session.close().await;
+    let info = result?;
+    println!("endpoint  {}", info.endpoint_id);
+    println!(
+        "version   {}{}",
+        info.version,
+        info.git_sha.map(|s| format!(" ({s})")).unwrap_or_default()
+    );
+    println!("hostname  {}", info.hostname);
+    println!("disks:");
+    for d in &info.disks {
+        println!(
+            "  {:<8} {:>9}  {}  {}",
+            d.name,
+            format!("{:.1} GiB", d.size as f64 / f64::from(1u32 << 30)),
+            d.model.as_deref().unwrap_or("-"),
+            d.serial.as_deref().unwrap_or("-")
+        );
+        for id in &d.by_id {
+            println!("           {id}");
+        }
+    }
+    println!("interfaces:");
+    for i in &info.interfaces {
+        println!(
+            "  {:<8} {:<17}  {}",
+            i.name,
+            i.mac.as_deref().unwrap_or("-"),
+            i.addresses.join(" ")
+        );
+    }
+    Ok(())
+}
+
+/// Give a node in maintenance mode its first config: it must list the key
+/// that signs it (§4.4).
+pub async fn apply_maintenance(
+    repo: &Repo,
+    key: SecretKey,
+    name: &str,
+    ticket: &str,
+) -> anyhow::Result<()> {
+    let node = by_ticket(name, ticket)?;
+    let issued_at = time::OffsetDateTime::now_utc().unix_timestamp();
+    let signed = sign_node(repo, &key, name, issued_at)?;
+    let relay = repo.node_config(name)?.node.and_then(|n| n.iroh.relay_url);
+    let session = Session::detached(key).await?;
+    let result = async {
+        let resp = session
+            .client(&node, NODE_ALPN)
+            .await?
+            .request(
+                Method::POST,
+                "/v1/maintenance/config",
+                Some(serde_json::to_vec(&signed)?),
+            )
+            .await?;
+        if !resp.status().is_success() {
+            bail!("{name}: {}", problem(resp.status().as_u16(), resp.body()));
+        }
+        Ok(())
+    }
+    .await;
+    session.close().await;
+    result?;
+    let addrs: Vec<String> = node.addrs.iter().map(|a| format!("\"{a}\"")).collect();
+    println!("{name}: adopted its config; starting its services");
+    println!("its entry for your client file (§5.5):");
+    println!(
+        "  {{ name = \"{name}\", node_id = \"{}\"{}, addrs = [{}] }}",
+        node.node_id,
+        relay
+            .map(|r| format!(", relay = \"{r}\""))
+            .unwrap_or_default(),
+        addrs.join(", ")
+    );
+    Ok(())
 }

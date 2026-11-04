@@ -14,10 +14,18 @@ pub struct Args {
     /// Endpoints allowed to use the relay (same file as apid's `--iroh-enrolled`).
     #[arg(long, env = "ANASTRO_IROH_ENROLLED")]
     enrolled: PathBuf,
+
+    /// The config's operator keys, as machined renders them: allowed too.
+    #[arg(long, env = "ANASTRO_RELAY_OPERATORS")]
+    operators: Option<PathBuf>,
 }
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
-    let relay = Relay::spawn(args.listen, Enrolled::watch_file(args.enrolled))
+    let mut allowed = Enrolled::watch_file(args.enrolled);
+    if let Some(operators) = args.operators {
+        allowed = allowed.union(Enrolled::watch_file(operators));
+    }
+    let relay = Relay::spawn(args.listen, allowed)
         .await
         .with_context(|| format!("starting relay on {}", args.listen))?;
     tracing::info!(addr = ?relay.http_addr(), "relay listening");

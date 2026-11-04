@@ -23,6 +23,9 @@ fn codegen(check: bool) -> anyhow::Result<()> {
         anastro_api::policies(&cluster, "api/openapi/cluster.json")?;
     let node = anastro_api::node_openapi();
     let (node_schema, node_policies) = anastro_api::policies(&node, "api/openapi/node.json")?;
+    let maintenance = anastro_api::maintenance_openapi();
+    let (maintenance_schema, maintenance_policies) =
+        anastro_api::policies(&maintenance, "api/openapi/maintenance.json")?;
 
     let json = |v: serde_json::Value| -> anyhow::Result<String> {
         Ok(serde_json::to_string_pretty(&v)? + "\n")
@@ -37,6 +40,12 @@ fn codegen(check: bool) -> anyhow::Result<()> {
         ("api/openapi/node.json", json(serde_json::to_value(&node)?)?),
         ("api/policies/node.cedarschema", node_schema),
         ("api/policies/node.cedar", node_policies),
+        (
+            "api/openapi/maintenance.json",
+            json(serde_json::to_value(&maintenance)?)?,
+        ),
+        ("api/policies/maintenance.cedarschema", maintenance_schema),
+        ("api/policies/maintenance.cedar", maintenance_policies),
         (
             "schema/anastro.config.schema.json",
             json(anastro_config::json_schema())?,

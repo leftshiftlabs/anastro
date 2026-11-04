@@ -260,12 +260,32 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
 
     if cfg.iroh.run_relay {
         let ip = ip.context("iroh.run_relay needs node.network.interfaces[0].addresses")?;
+        let operators = run("relay-operators");
         files.push(File {
             path: run("relay.env"),
-            content: env_file(&[("ANASTRO_RELAY_LISTEN", format!("{ip}:3340"))]),
+            content: env_file(&[
+                ("ANASTRO_RELAY_LISTEN", format!("{ip}:3340")),
+                ("ANASTRO_RELAY_OPERATORS", operators.display().to_string()),
+            ]),
             mode: 0o644,
             group: None,
             unit: Some(RELAY),
+        });
+        // Followed by the relay, so operators can reach the node through it
+        // whatever state the cluster's database is in.
+        files.push(File {
+            path: operators,
+            content: format!(
+                "# cluster.operator_keys, rendered by machined\n{}",
+                cfg.cluster
+                    .operator_keys
+                    .iter()
+                    .map(|k| format!("{k}\n"))
+                    .collect::<String>()
+            ),
+            mode: 0o644,
+            group: None,
+            unit: None,
         });
         files.push(File {
             path: layout.unit_dir.join(format!("{RELAY}.d/50-anastro.conf")),
@@ -554,7 +574,7 @@ mod tests {
         );
         assert_eq!(
             file(&plan, "relay.env").content,
-            "ANASTRO_RELAY_LISTEN=\"10.0.0.2:3340\"\n"
+            "ANASTRO_RELAY_LISTEN=\"10.0.0.2:3340\"\nANASTRO_RELAY_OPERATORS=\"/run/anastro/relay-operators\"\n"
         );
         assert!(
             plan.firewall

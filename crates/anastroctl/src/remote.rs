@@ -58,11 +58,15 @@ pub fn load_context(path: &Path, context: Option<&str>) -> anyhow::Result<Contex
 }
 
 /// Nodes close connections from keys they don't know with "not enrolled" (§11.4).
-fn enrollment_hint(e: anyhow::Error, node: &str) -> anyhow::Error {
-    if format!("{e:#}").contains("not enrolled") {
-        anyhow::anyhow!("{node} doesn't know this device; run `anastroctl login`")
-    } else {
+fn enrollment_hint(e: anyhow::Error, node: &str, as_operator: bool) -> anyhow::Error {
+    if !format!("{e:#}").contains("not enrolled") {
         e
+    } else if as_operator {
+        anyhow::anyhow!("{node} doesn't trust this operator key (cluster.operator_keys)")
+    } else {
+        anyhow::anyhow!(
+            "{node} doesn't know this device; run `anastroctl login`, or pass --as-operator"
+        )
     }
 }
 
@@ -89,16 +93,51 @@ pub fn default_path() -> PathBuf {
 pub struct Session {
     endpoint: Endpoint,
     context: Context,
+    as_operator: bool,
+}
+
+/// Who a session connects as.
+pub enum As {
+    /// This device's key: what the cluster knows it by once it's logged in.
+    Device,
+    /// An operator key, which nodes admit as an admin from their config alone
+    /// (§4.4): before anyone has logged in, or with the cluster's database down.
+    Operator(Box<SecretKey>),
 }
 
 impl Session {
-    /// Load `context` (or the file's `current`) and bind a client endpoint with
-    /// this device's key. Clients need no home relay or listener: they reach a
-    /// node through its relay and the node answers over the same path.
-    pub async fn open(path: &Path, context: Option<&str>) -> anyhow::Result<Self> {
+    /// Load `context` (or the file's `current`) and bind a client endpoint.
+    /// Clients need no home relay or listener: they reach a node through its
+    /// relay and the node answers over the same path.
+    pub async fn open(path: &Path, context: Option<&str>, who: As) -> anyhow::Result<Self> {
         let context = load_context(path, context)?;
-        let endpoint = bind(device_key(path)?, &Options::default()).await?;
-        Ok(Self { endpoint, context })
+        Self::with_context(context, path, who).await
+    }
+
+    /// A session with no client file, for nodes reached by ticket.
+    pub async fn detached(key: SecretKey) -> anyhow::Result<Self> {
+        Self::with_context(
+            Context {
+                nodes: Vec::new(),
+                https_api: None,
+            },
+            Path::new(""),
+            As::Operator(Box::new(key)),
+        )
+        .await
+    }
+
+    async fn with_context(context: Context, path: &Path, who: As) -> anyhow::Result<Self> {
+        let (key, as_operator) = match who {
+            As::Device => (device_key(path)?, false),
+            As::Operator(key) => (*key, true),
+        };
+        let endpoint = bind(key, &Options::default()).await?;
+        Ok(Self {
+            endpoint,
+            context,
+            as_operator,
+        })
     }
 
     /// Call the cluster API on `node` (default: the first node that answers)
@@ -142,7 +181,7 @@ impl Session {
                     let resp = client
                         .request(method.clone(), path, body)
                         .await
-                        .map_err(|e| enrollment_hint(e, &node.name))?;
+                        .map_err(|e| enrollment_hint(e, &node.name, self.as_operator))?;
                     if !resp.status().is_success() {
                         bail!(
                             "{}: {}",
@@ -158,7 +197,7 @@ impl Session {
                     return serde_json::from_slice(bytes)
                         .with_context(|| format!("decoding the response to {path}"));
                 }
-                Err(e) => last = Some(e),
+                Err(e) => last = Some(enrollment_hint(e, &node.name, self.as_operator)),
             }
         }
         Err(last.unwrap_or_else(|| anyhow::anyhow!("context has no nodes")))
@@ -167,11 +206,14 @@ impl Session {
     /// GET a node API path whose body is a stream (Server-Sent Events).
     pub async fn stream_node(&self, node: &str, path: &str) -> anyhow::Result<Incoming> {
         let node = self.nodes(&[node.to_owned()])?.pop().expect("one node");
-        let client = self.client(&node, NODE_ALPN).await?;
+        let client = self
+            .client(&node, NODE_ALPN)
+            .await
+            .map_err(|e| enrollment_hint(e, &node.name, self.as_operator))?;
         let resp = client
             .request_streaming(Method::GET, path, None)
             .await
-            .map_err(|e| enrollment_hint(e, &node.name))?;
+            .map_err(|e| enrollment_hint(e, &node.name, self.as_operator))?;
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let body = http_body_util::BodyExt::collect(resp.into_body())

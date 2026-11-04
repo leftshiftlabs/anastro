@@ -118,11 +118,12 @@ pub fn schema(ops: &[Operation], source: &str) -> String {
 entity Role in [Role];
 entity User in [Role];
 entity Node in [Role];
+entity Operator in [Role];
 entity Anonymous;
 entity Cluster;
 
 action {} appliesTo {{
-  principal: [User, Node, Anonymous],
+  principal: [User, Node, Operator, Anonymous],
   resource: [Cluster],
 }};
 ",
@@ -191,6 +192,11 @@ impl Policies {
             Principal::Node { name } => {
                 let who = uid("Node", name);
                 let parents = HashSet::from([uid("Role", "node")]);
+                (who.clone(), Some(Entity::new_no_attrs(who, parents)))
+            }
+            Principal::Operator { key } => {
+                let who = uid("Operator", key);
+                let parents = HashSet::from([uid("Role", "cluster:admin")]);
                 (who.clone(), Some(Entity::new_no_attrs(who, parents)))
             }
         };

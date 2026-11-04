@@ -27,7 +27,8 @@ pub struct ServeOptions {
 }
 
 /// The node API served by `machined` over iroh. Callers are identified from the
-/// snapshot `apid` writes; audit events go to the journal.
+/// snapshot `apid` writes, or as one of the config's operator keys; audit events
+/// go to the journal.
 pub fn node_app(state: node::NodeState, identities: auth::Identities) -> Router {
     let (router, spec) = node::router().split_for_parts();
     let policies = Arc::new(auth::Policies::from_spec(&spec).expect("x-roles compile to policies"));
@@ -35,6 +36,23 @@ pub fn node_app(state: node::NodeState, identities: auth::Identities) -> Router 
         identities,
         audit: None,
         policies,
+        operators: Some(state.config.operators()),
+    };
+    router
+        .route_layer(axum::middleware::from_fn_with_state(gate, auth::gate))
+        .with_state(state)
+        .layer(TraceLayer::new_for_http())
+}
+
+/// What `machined` serves over iroh while the node has no config (§3.4).
+pub fn maintenance_app(state: node::maintenance::Maintenance) -> Router {
+    let (router, spec) = node::maintenance::router().split_for_parts();
+    let policies = Arc::new(auth::Policies::from_spec(&spec).expect("x-roles compile to policies"));
+    let gate = auth::Gate {
+        identities: auth::Identities::None,
+        audit: None,
+        policies,
+        operators: None,
     };
     router
         .route_layer(axum::middleware::from_fn_with_state(gate, auth::gate))
@@ -53,6 +71,7 @@ pub fn app(state: AppState, opts: ServeOptions) -> Router {
             .map_or(auth::Identities::None, auth::Identities::Db),
         audit: state.db.clone(),
         policies,
+        operators: None,
     };
     let router = router.route_layer(axum::middleware::from_fn_with_state(gate, auth::gate));
     let spec_json = serde_json::to_string_pretty(&spec).expect("spec serializes");
@@ -88,6 +107,11 @@ pub fn cluster_openapi() -> OpenApi {
 /// The node OpenAPI document (`api/openapi/node.json`).
 pub fn node_openapi() -> OpenApi {
     node::router().into_openapi()
+}
+
+/// The maintenance OpenAPI document (`api/openapi/maintenance.json`).
+pub fn maintenance_openapi() -> OpenApi {
+    node::maintenance::router().into_openapi()
 }
 
 /// Cedar schema and policies generated from a spec's `x-roles`

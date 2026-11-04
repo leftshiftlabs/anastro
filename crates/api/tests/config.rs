@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anastro_api::auth::{Identities, parse_snapshot, render_snapshot};
+use anastro_api::node::maintenance::Maintenance;
 use anastro_api::node::{ConfigStore, NodeState, Postgres};
 use anastro_api::node_app;
 use anastro_api_types::SignedConfig;
@@ -254,13 +255,102 @@ fn a_first_config_vouches_for_itself() {
     forged.config = config(&[&k1, &k2], "cp1", "");
     assert!(store.adopt(forged).is_err());
     assert!(store.config().is_none());
+    assert!(store.operators().borrow().is_empty());
     store
         .adopt(sign(&k1, config(&[&k1], "cp1", ""), 0))
         .unwrap();
+    assert!(store.operators().borrow().contains(&k1.public()));
     assert!(
         store
             .adopt(sign(&k1, config(&[&k1], "cp1", ""), 1))
             .is_err()
+    );
+    std::fs::remove_file(path).ok();
+}
+
+#[tokio::test]
+async fn operator_keys_are_admins_without_the_database() {
+    let (k1, k2) = (SecretKey::generate(), SecretKey::generate());
+    let n = node(&k1, config(&[&k1], "cp1", ""));
+    let stranger = SecretKey::generate().public();
+    assert_eq!(
+        call(&n.app, Method::GET, "/v1/config", stranger, None)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, body) = call(&n.app, Method::GET, "/v1/config", k1.public(), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Rotating the keys moves access with them.
+    let rotated = config(&[&k2], "cp1", "");
+    let (status, body) = call(
+        &n.app,
+        Method::PUT,
+        "/v1/config",
+        k1.public(),
+        Some(&sign(&k1, rotated, 1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        call(&n.app, Method::GET, "/v1/config", k1.public(), None)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&n.app, Method::GET, "/v1/config", k2.public(), None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    std::fs::remove_file(&n.path).ok();
+}
+
+#[tokio::test]
+async fn maintenance_takes_one_self_signed_config() {
+    let (k1, k2) = (SecretKey::generate(), SecretKey::generate());
+    let path = std::env::temp_dir().join(format!("anastro-config-{}.json", uuid::Uuid::now_v7()));
+    let store = Arc::new(ConfigStore::open(path.clone()).unwrap());
+    let adopted = Arc::new(tokio::sync::Notify::new());
+    let app = anastro_api::maintenance_app(Maintenance {
+        endpoint_id: "e".into(),
+        store: store.clone(),
+        adopted: adopted.clone(),
+    });
+    let anyone = SecretKey::generate().public();
+
+    let (status, info) = call(&app, Method::GET, "/v1/maintenance", anyone, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(info["endpoint_id"], "e");
+
+    let post = |s: SignedConfig| {
+        let app = app.clone();
+        async move {
+            call(
+                &app,
+                Method::POST,
+                "/v1/maintenance/config",
+                anyone,
+                Some(&s),
+            )
+            .await
+        }
+    };
+    assert_eq!(
+        post(sign(&k2, config(&[&k1], "cp1", ""), 0)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(sign(&k1, config(&[&k1], "cp1", ""), 0)).await.0,
+        StatusCode::NO_CONTENT
+    );
+    adopted.notified().await;
+    assert!(store.config().is_some());
+    assert_eq!(
+        post(sign(&k1, config(&[&k1], "cp1", ""), 1)).await.0,
+        StatusCode::CONFLICT
     );
     std::fs::remove_file(path).ok();
 }

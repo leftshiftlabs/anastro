@@ -208,6 +208,7 @@ in
         config.systemd.package
         pkgs.util-linux
         pkgs.nftables
+        pkgs.iproute2
         postgresql
       ];
       environment = {

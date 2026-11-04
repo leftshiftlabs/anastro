@@ -43,6 +43,29 @@ pub const NODE_ALPN: &[u8] = b"anastro/node/1";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Peer(pub EndpointId);
 
+/// How to reach a node that has no config yet (§3.4): its endpoint ID and the
+/// addresses it listens on, as `<endpoint id>@<addr>,<addr>`.
+pub fn ticket(addr: &EndpointAddr) -> String {
+    let addrs: Vec<String> = addr.ip_addrs().map(ToString::to_string).collect();
+    format!("{}@{}", addr.id, addrs.join(","))
+}
+
+pub fn parse_ticket(ticket: &str) -> anyhow::Result<EndpointAddr> {
+    let (id, addrs) = ticket
+        .trim()
+        .split_once('@')
+        .context("a ticket is <endpoint id>@<addr>[,<addr>...]")?;
+    let id: EndpointId = id.parse().context("ticket: endpoint ID")?;
+    let addrs = addrs
+        .split(',')
+        .map(|a| {
+            a.parse::<SocketAddr>()
+                .with_context(|| format!("ticket: address {a:?}"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(EndpointAddr::new(id).with_addrs(addrs.into_iter().map(TransportAddr::Ip)))
+}
+
 /// Read a 32-byte secret key, creating it (mode 0600) if missing. The key is the
 /// node's identity, so a damaged file is an error rather than silently replaced.
 pub fn load_or_create_key(path: &Path) -> anyhow::Result<SecretKey> {
@@ -379,4 +402,22 @@ fn build(
         req = req.header(hyper::header::CONTENT_TYPE, "application/json");
     }
     Ok(req.body(Full::new(json.map(Bytes::from).unwrap_or_default()))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tickets_round_trip() {
+        let id = SecretKey::generate().public();
+        let addr = EndpointAddr::new(id).with_addrs([
+            TransportAddr::Ip("192.168.1.5:7444".parse().unwrap()),
+            TransportAddr::Ip("[2001:db8::5]:7444".parse().unwrap()),
+        ]);
+        let t = ticket(&addr);
+        assert_eq!(t, format!("{id}@192.168.1.5:7444,[2001:db8::5]:7444"));
+        assert_eq!(parse_ticket(&t).unwrap(), addr);
+        assert!(parse_ticket(&id.to_string()).is_err());
+    }
 }

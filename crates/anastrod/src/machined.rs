@@ -3,25 +3,31 @@
 //! hands `anastro/api/1` to `apid`, so node operations keep working while
 //! Postgres or `apid` is down.
 //!
-//! The image carries no config. The node's first comes from an `ANASTROCFG`
-//! disk (§4.4), or `--config-seed`; `machined` renders every service's settings
-//! from it and starts the ones the node needs.
+//! The image carries no config. Until it has one the node is in maintenance
+//! mode (§3.4): it serves the maintenance API to anyone and prints a ticket for
+//! reaching it, and takes the first config that arrives there, on an
+//! `ANASTROCFG` disk, or at `--config-seed` (§4.4). `machined` then renders every
+//! service's settings from it and starts the ones the node needs.
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::io::Write as _;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anastro_api::auth::{Identities, Snapshot, parse_snapshot};
+use anastro_api::node::maintenance::Maintenance;
 use anastro_api::node::services::{self, Layout};
 use anastro_api::node::{Backups, ConfigStore, NodeState, Postgres, spawn_scheduler};
 use anastro_api_types::SignedConfig;
 use anastro_config::Config;
-use anastro_iroh_transport::{self as iroh, EndpointSet, Enrolled, Handler};
+use anastro_iroh_transport::{
+    self as iroh, EndpointAddr, EndpointSet, Enrolled, Handler, SecretKey, TransportAddr,
+};
 use anyhow::Context;
 use tokio::process::Command;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 const POLL: Duration = Duration::from_secs(1);
 const SEED_LABEL: &str = "/dev/disk/by-label/ANASTROCFG";
@@ -51,7 +57,7 @@ pub struct Args {
     config_state: PathBuf,
 
     /// A first config (`anastroctl config sign`), when the node has none. Without
-    /// it, `machined` waits for an `ANASTROCFG` disk holding `config.json`.
+    /// it, `machined` looks for an `ANASTROCFG` disk holding `config.json`.
     #[arg(long, env = "ANASTRO_CONFIG_SEED")]
     config_seed: Option<PathBuf>,
 
@@ -117,7 +123,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let config = match (store.config(), &args.node_name) {
         (Some(cfg), _) => Some(cfg),
         (None, Some(_)) => None,
-        (None, None) => Some(first_config(&store, args.config_seed.as_deref()).await),
+        (None, None) => Some(maintenance(&args, &key, &store).await?),
     };
 
     let layout = args.manage_services.then(|| Layout {
@@ -150,7 +156,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         tracing::warn!("--iroh-allow-any: accepting every iroh peer");
         None
     } else {
-        Some(Enrolled::from_receiver(endpoints))
+        // The config's operator keys get in whatever the database says.
+        Some(Enrolled::from_receiver(endpoints).union(Enrolled::from_receiver(store.operators())))
     };
 
     // §11.3: pinned, so the node's address is static: endpoint ID + this URL.
@@ -251,8 +258,99 @@ fn node_state(
     })
 }
 
-/// Wait for a first config: `--config-seed`, or `config.json` on a disk labeled
-/// `ANASTROCFG`. It must be signed by an operator key it lists.
+/// Maintenance mode (§3.4): serve the maintenance API to anyone and say how to
+/// reach it, until a first config arrives over it or from a seed.
+async fn maintenance(
+    args: &Args,
+    key: &SecretKey,
+    store: &Arc<ConfigStore>,
+) -> anyhow::Result<Config> {
+    let endpoint = iroh::bind(
+        key.clone(),
+        &iroh::Options {
+            listen: Some(args.iroh_listen),
+            relays: Vec::new(),
+            enrolled: None,
+        },
+    )
+    .await
+    .context("binding iroh endpoint")?;
+    let adopted = Arc::new(Notify::new());
+    let app = anastro_api::maintenance_app(Maintenance {
+        endpoint_id: key.public().to_string(),
+        store: store.clone(),
+        adopted: adopted.clone(),
+    });
+    let router = iroh::serve(
+        endpoint.clone(),
+        vec![(iroh::NODE_ALPN, Handler::Router(app))],
+        None,
+    );
+    announce(&endpoint).await;
+    let config = tokio::select! {
+        () = adopted.notified() => store.config().expect("adopted"),
+        cfg = first_config(store, args.config_seed.as_deref()) => cfg,
+    };
+    // Let the reply reach whoever applied it before the endpoint closes.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    router.shutdown().await.ok();
+    Ok(config)
+}
+
+/// Log the ticket, and show it with a QR code on the console, where whoever
+/// racked the machine can read it.
+async fn announce(endpoint: &iroh::Endpoint) {
+    let mut addr = endpoint.addr();
+    for _ in 0..50 {
+        if addr.ip_addrs().any(|a| reachable(a.ip())) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        addr = endpoint.addr();
+    }
+    let mut addrs: Vec<SocketAddr> = addr
+        .ip_addrs()
+        .filter(|a| reachable(a.ip()))
+        .copied()
+        .collect();
+    if addrs.is_empty() {
+        addrs = addr.ip_addrs().copied().collect();
+    }
+    let ticket = iroh::ticket(
+        &EndpointAddr::new(addr.id).with_addrs(addrs.into_iter().map(TransportAddr::Ip)),
+    );
+    tracing::warn!(
+        ticket,
+        "maintenance mode: no config yet; apply one with `anastroctl apply -n <node> --maintenance <ticket>`, or attach an ANASTROCFG disk"
+    );
+    let qr = qrcode::QrCode::new(&ticket)
+        .map(|qr| {
+            qr.render::<qrcode::render::unicode::Dense1x2>()
+                .quiet_zone(true)
+                .build()
+        })
+        .unwrap_or_default();
+    let banner = format!(
+        "\n{qr}\nAnastro maintenance mode: this node has no config. From a machine with the\nconfig repo and an operator key:\n\n  anastroctl apply -n <node> --maintenance {ticket}\n\n"
+    );
+    if let Err(e) = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/console")
+        .and_then(|mut console| console.write_all(banner.as_bytes()))
+    {
+        tracing::debug!(error = %e, "writing the ticket to the console");
+    }
+}
+
+fn reachable(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified(),
+        IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified() && !v6.is_unicast_link_local(),
+    }
+}
+
+/// Wait for a first config from a seed: `--config-seed`, or `config.json` on a
+/// disk labeled `ANASTROCFG`. It must be signed by an operator key it lists.
 async fn first_config(store: &ConfigStore, seed: Option<&Path>) -> Config {
     let mut said = None;
     loop {
@@ -261,7 +359,10 @@ async fn first_config(store: &ConfigStore, seed: Option<&Path>) -> Config {
             None => read_seed_disk().await,
         };
         let result = found.and_then(|signed| match signed {
-            Some(signed) => store.adopt(signed).map(Some),
+            Some(signed) => store
+                .adopt(signed)
+                .map(Some)
+                .map_err(|e| anyhow::anyhow!("{e}")),
             None => Ok(None),
         });
         match result {
@@ -272,14 +373,7 @@ async fn first_config(store: &ConfigStore, seed: Option<&Path>) -> Config {
                 );
                 return cfg;
             }
-            Ok(None) => {
-                if said.is_none() {
-                    tracing::warn!(
-                        "no config yet: waiting for an ANASTROCFG disk with config.json"
-                    );
-                    said = Some(String::new());
-                }
-            }
+            Ok(None) => {}
             Err(e) => {
                 let e = format!("{e:#}");
                 if said.as_ref() != Some(&e) {

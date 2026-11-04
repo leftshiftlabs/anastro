@@ -133,6 +133,37 @@ pub struct NodeVersion {
     pub git_sha: Option<String>,
 }
 
+/// A node with no config yet (§3.4): enough to write its node file.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct MaintenanceInfo {
+    pub endpoint_id: String,
+    pub version: String,
+    pub git_sha: Option<String>,
+    pub hostname: String,
+    pub disks: Vec<DiskInfo>,
+    pub interfaces: Vec<InterfaceInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DiskInfo {
+    /// `/dev/<name>`.
+    pub name: String,
+    /// Bytes.
+    pub size: u64,
+    pub model: Option<String>,
+    pub serial: Option<String>,
+    /// Stable names under `/dev/disk/by-id`, for `node.install_disk`.
+    pub by_id: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct InterfaceInfo {
+    pub name: String,
+    pub mac: Option<String>,
+    /// CIDR.
+    pub addresses: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct NodeHealth {
     pub node: String,

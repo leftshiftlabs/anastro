@@ -4,6 +4,7 @@
 
 mod backup;
 mod config;
+pub mod maintenance;
 mod postgres;
 pub mod services;
 mod system;

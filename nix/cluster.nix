@@ -5,14 +5,16 @@
 #
 # Every node runs the same config-free image (nix/modules/anastro.nix) and gets
 # its config the way real hardware would (§4.4): in tests, a read-only ANASTROCFG
-# disk holding its signed config; in the dev cluster, a file that
-# `just cluster up` signs into the shared directory.
+# disk holding its signed config, or none (`seedDisks = false`), leaving the node
+# in maintenance mode for the test to apply one (§3.4); in the dev cluster, a
+# file that `just cluster up` signs into the shared directory.
 {
   pkgs,
   name,
   configDir,
   testScript ? "",
   dev ? false,
+  seedDisks ? true,
   # Machines besides the cluster's nodes, numbered after them.
   extraNodes ? { },
 }:
@@ -96,7 +98,7 @@ pkgs.testers.runNixOSTest {
         # The operator's checkout, for tests that edit and apply it.
         environment.etc."anastro-repo".source = configDir;
 
-        virtualisation.qemu.options = lib.optionals (!dev) [
+        virtualisation.qemu.options = lib.optionals (!dev && seedDisks) [
           "-drive if=none,id=anastrocfg,format=raw,readonly=on,file=${seedDisk node}"
           "-device virtio-blk-pci,drive=anastrocfg"
         ];

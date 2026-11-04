@@ -246,10 +246,11 @@ with subtest("config: a signed restart-mode change rolls through every node, lea
     write_operator_key(cp1, "/root/operator/operator.key")
     cp1.succeed("cp -rL /etc/anastro-repo /root/repo && chmod -R u+w /root/repo")
     cp1.succeed("sed -i 's/^max_connections = 200/max_connections = 250/' /root/repo/anastro.toml")
-    # A key the nodes don't trust gets nowhere.
+    # A key the nodes don't trust gets nowhere: apply connects with it, and
+    # nodes admit only their config's operator keys and enrolled endpoints.
     cp1.succeed(anastroctl("operator", "both", "--operator-key /root/rogue.key operator-key id"))
     out = cp1.fail(anastroctl("operator", "both", "-C /root/repo --operator-key /root/rogue.key apply") + " 2>&1")
-    assert "isn't one of this node's operator keys" in out, out
+    assert "doesn't trust this operator key" in out, out
     out = cp1.succeed(anastroctl("operator", "both", "-C /root/repo apply --dry-run"))
     for name in nodes:
         assert f"{name}:" in out, out

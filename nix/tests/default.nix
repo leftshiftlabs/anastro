@@ -10,6 +10,8 @@ in
     name = "single";
     configDir = ../clusters/single;
     testScript = builtins.readFile ./single.py;
+    # Starts in maintenance mode; the test applies its config by ticket.
+    seedDisks = false;
   };
 
   ha = cluster {

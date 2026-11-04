@@ -1,0 +1,14 @@
+// Generated from the x-roles in api/openapi/maintenance.json by `cargo xtask codegen`. Do not edit.
+
+entity Role in [Role];
+entity User in [Role];
+entity Node in [Role];
+entity Operator in [Role];
+entity Anonymous;
+entity Cluster;
+
+action "maintenance_apply",
+  "maintenance_info" appliesTo {
+  principal: [User, Node, Operator, Anonymous],
+  resource: [Cluster],
+};

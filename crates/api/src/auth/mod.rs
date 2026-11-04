@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use anastro_db::PgPool;
 use anastro_db::auth::Identity;
-use anastro_iroh_transport::{EndpointId, Peer};
+use anastro_iroh_transport::{EndpointId, EndpointSet, Peer};
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
@@ -34,6 +34,11 @@ pub enum Principal {
     },
     Node {
         name: String,
+    },
+    /// A key in the node's `cluster.operator_keys` (§4.4), admitted to the node
+    /// API as an admin from the config alone, with no cluster database involved.
+    Operator {
+        key: String,
     },
 }
 
@@ -62,6 +67,7 @@ impl Principal {
             Self::Anonymous => "anonymous".into(),
             Self::User { id, .. } => format!("user:{id}"),
             Self::Node { name } => format!("node:{name}"),
+            Self::Operator { key } => format!("operator:{key}"),
         }
     }
 }
@@ -104,6 +110,8 @@ pub(crate) struct Gate {
     /// Where audit events go; without a database they are logged (§18.7).
     pub audit: Option<PgPool>,
     pub policies: Arc<Policies>,
+    /// The node's operator keys (`machined` only).
+    pub operators: Option<watch::Receiver<EndpointSet>>,
 }
 
 /// Resolve the caller, decide with Cedar, and audit (§18.7). Installed with
@@ -124,8 +132,17 @@ pub(crate) async fn gate(
         return ApiError::new(StatusCode::FORBIDDEN, "no such operation").into_response();
     };
 
-    let principal = match (req.extensions().get::<Peer>(), &gate.identities) {
-        (Some(Peer(id)), Identities::Db(db)) => {
+    let peer = req.extensions().get::<Peer>().map(|p| p.0);
+    let operator = |id: &EndpointId| {
+        gate.operators
+            .as_ref()
+            .is_some_and(|ops| ops.borrow().contains(id))
+    };
+    let principal = match (peer, &gate.identities) {
+        (Some(id), _) if operator(&id) => Principal::Operator {
+            key: id.to_string(),
+        },
+        (Some(id), Identities::Db(db)) => {
             match anastro_db::auth::identify(db, &id.to_string()).await {
                 Ok(identity) => identity.map_or(Principal::Anonymous, Principal::from),
                 Err(e) => {
@@ -135,9 +152,9 @@ pub(crate) async fn gate(
                 }
             }
         }
-        (Some(Peer(id)), Identities::Snapshot(rx)) => rx
+        (Some(id), Identities::Snapshot(rx)) => rx
             .borrow()
-            .get(id)
+            .get(&id)
             .cloned()
             .map_or(Principal::Anonymous, Principal::from),
         _ => Principal::Anonymous,

@@ -10,7 +10,7 @@ use std::process::ExitCode;
 
 use anastro_config::Repo;
 use clap::{Parser, Subcommand};
-use remote::Session;
+use remote::{As, Session};
 
 #[derive(Parser)]
 #[command(name = "anastroctl", version, about = "Anastro operator CLI")]
@@ -37,6 +37,12 @@ struct Cli {
     #[arg(long, global = true, env = "ANASTRO_OPERATOR_KEY")]
     operator_key: Option<PathBuf>,
 
+    /// Reach nodes with the operator key instead of this device's key. Nodes
+    /// admit their config's operator keys as admins on the node API, so this
+    /// works before anyone has logged in, or with the cluster's database down.
+    #[arg(long, global = true)]
+    as_operator: bool,
+
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -56,8 +62,18 @@ enum Cmd {
         #[arg(short = 'n', long = "node")]
         nodes: Vec<String>,
         /// Show what would change, and how, without applying.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "maintenance")]
         dry_run: bool,
+        /// Give one node in maintenance mode its first config, reaching it by
+        /// the ticket it prints on its console (§3.4).
+        #[arg(long, value_name = "TICKET")]
+        maintenance: Option<String>,
+    },
+    /// What a node in maintenance mode reports: disks and interfaces, for its
+    /// node file.
+    Maintenance {
+        /// The ticket the node prints on its console.
+        ticket: String,
     },
     /// The key that signs configs.
     OperatorKey {
@@ -252,6 +268,18 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         .anastroconfig
         .clone()
         .unwrap_or_else(remote::default_path);
+    let operator_key_path = cli
+        .operator_key
+        .clone()
+        .unwrap_or_else(|| client_file.with_file_name("operator.key"));
+    let open = async |as_operator: bool| {
+        let who = if as_operator {
+            As::Operator(Box::new(config::operator_key(&operator_key_path)?))
+        } else {
+            As::Device
+        };
+        Session::open(&client_file, cli.context.as_deref(), who).await
+    };
     match cli.cmd {
         Cmd::Validate => {
             let repo = Repo::load(&cli.dir)?;
@@ -295,22 +323,35 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::OperatorKey {
             cmd: OperatorKeyCmd::Id,
         } => {
-            let path = cli
-                .operator_key
-                .unwrap_or_else(|| client_file.with_file_name("operator.key"));
             println!(
                 "{}",
-                anastro_iroh_transport::load_or_create_key(&path)?.public()
+                anastro_iroh_transport::load_or_create_key(&operator_key_path)?.public()
             );
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Apply { nodes, dry_run } => {
+        Cmd::Maintenance { ticket } => {
+            config::maintenance_info(config::operator_key(&operator_key_path)?, &ticket).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Apply {
+            nodes,
+            maintenance: Some(ticket),
+            ..
+        } => {
+            let [node] = &nodes[..] else {
+                anyhow::bail!("--maintenance applies to one node: pass it with -n");
+            };
             let repo = Repo::load(&cli.dir)?;
-            let key = config::operator_key(
-                &cli.operator_key
-                    .unwrap_or_else(|| client_file.with_file_name("operator.key")),
-            )?;
-            let session = Session::open(&client_file, cli.context.as_deref()).await?;
+            let key = config::operator_key(&operator_key_path)?;
+            config::apply_maintenance(&repo, key, node, &ticket).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Apply { nodes, dry_run, .. } => {
+            let repo = Repo::load(&cli.dir)?;
+            let key = config::operator_key(&operator_key_path)?;
+            // Applying takes the operator key anyway, and nodes admit it as an
+            // admin: a cluster can be configured before anyone has logged in.
+            let session = open(true).await?;
             let result = config::apply(&session, &repo, &key, &nodes, dry_run).await;
             session.close().await;
             Ok(if result? {
@@ -328,10 +369,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 },
         } => {
             let repo = Repo::load(&cli.dir)?;
-            let key = config::operator_key(
-                &cli.operator_key
-                    .unwrap_or_else(|| client_file.with_file_name("operator.key")),
-            )?;
+            let key = config::operator_key(&operator_key_path)?;
             let issued_at =
                 issued_at.unwrap_or_else(|| time::OffsetDateTime::now_utc().unix_timestamp());
             let json =
@@ -345,7 +383,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Config {
             cmd: ConfigCmd::Get { node },
         } => {
-            let session = Session::open(&client_file, cli.context.as_deref()).await?;
+            let session = open(cli.as_operator).await?;
             let result = config::get(&session, &node).await;
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
@@ -359,7 +397,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Version { .. } | Cmd::Services { .. } => {
-            let session = Session::open(&client_file, cli.context.as_deref()).await?;
+            let session = open(cli.as_operator).await?;
             let ok = match &cli.cmd {
                 Cmd::Version { nodes } => node::version(&session, nodes).await,
                 Cmd::Services { nodes } => node::services(&session, nodes).await,
@@ -373,7 +411,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             })
         }
         Cmd::Restart { .. } | Cmd::Logs { .. } | Cmd::Postgres { .. } | Cmd::Backup { .. } => {
-            let session = Session::open(&client_file, cli.context.as_deref()).await?;
+            let session = open(cli.as_operator).await?;
             let result = match cli.cmd {
                 Cmd::Restart { service, node } => node::restart(&session, &node, &service).await,
                 Cmd::Logs {
@@ -400,7 +438,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             result.map(|()| ExitCode::SUCCESS)
         }
         Cmd::Whoami | Cmd::Devices { .. } | Cmd::Nodes => {
-            let session = Session::open(&client_file, cli.context.as_deref()).await?;
+            let session = open(cli.as_operator).await?;
             let result = match cli.cmd {
                 Cmd::Whoami => auth::whoami(&session).await,
                 Cmd::Nodes => auth::nodes(&session).await,
@@ -423,7 +461,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             result.map(|()| ExitCode::SUCCESS)
         }
         Cmd::Health { nodes } => {
-            let session = Session::open(&client_file, cli.context.as_deref()).await?;
+            let session = open(cli.as_operator).await?;
             let nodes = session.nodes(&nodes)?;
             let checks = nodes.iter().map(|node| async {
                 let client = session
@@ -465,7 +503,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Api {
             cmd: ApiCmd::Get { path, node },
         } => {
-            let session = Session::open(&client_file, cli.context.as_deref()).await?;
+            let session = open(cli.as_operator).await?;
             let names: Vec<String> = node.into_iter().collect();
             let node = session
                 .nodes(&names)?

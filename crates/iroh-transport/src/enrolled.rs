@@ -65,6 +65,32 @@ impl Enrolled {
         Self(rx)
     }
 
+    /// Everyone in either set, following both.
+    pub fn union(self, other: Enrolled) -> Self {
+        let (mut a, mut b) = (self.0, other.0);
+        let merged = |a: &watch::Receiver<EndpointSet>, b: &watch::Receiver<EndpointSet>| {
+            Arc::new(
+                a.borrow()
+                    .union(&b.borrow())
+                    .copied()
+                    .collect::<HashSet<_>>(),
+            )
+        };
+        let (tx, rx) = watch::channel(merged(&a, &b));
+        tokio::spawn(async move {
+            let (mut a_open, mut b_open) = (true, true);
+            while a_open || b_open {
+                tokio::select! {
+                    r = a.changed(), if a_open => a_open = r.is_ok(),
+                    r = b.changed(), if b_open => b_open = r.is_ok(),
+                    () = tx.closed() => return,
+                }
+                tx.send_replace(merged(&a, &b));
+            }
+        });
+        Self(rx)
+    }
+
     pub fn contains(&self, id: &EndpointId) -> bool {
         self.0.borrow().contains(id)
     }
@@ -135,5 +161,18 @@ mod tests {
         assert_eq!(set, HashSet::from([a, b]));
         assert!(parse("not-a-key\n").is_err());
         assert_eq!(parse(&render(&set)).unwrap(), set);
+    }
+
+    #[tokio::test]
+    async fn union_follows_both() {
+        let a = iroh::SecretKey::generate().public();
+        let b = iroh::SecretKey::generate().public();
+        let (tx, rx) = watch::channel(Arc::new(HashSet::from([a])));
+        let both = Enrolled::from_receiver(rx).union(Enrolled::fixed([b]));
+        assert!(both.contains(&a) && both.contains(&b));
+        let mut changes = both.subscribe();
+        tx.send_replace(Arc::new(HashSet::new()));
+        changes.changed().await.unwrap();
+        assert!(!both.contains(&a) && both.contains(&b));
     }
 }

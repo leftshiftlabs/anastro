@@ -10,13 +10,13 @@ use anastro_api_types::{
 };
 use anastro_config::apply::{Change, Mode, diff, signed_message};
 use anastro_config::{Config, SyncMode};
-use anastro_iroh_transport::{EndpointId, Signature, write_atomic};
+use anastro_iroh_transport::{EndpointId, EndpointSet, Signature, write_atomic};
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use super::NodeState;
@@ -29,6 +29,9 @@ pub struct ConfigStore {
     active: std::sync::Mutex<Option<Active>>,
     /// One apply at a time, from check to store.
     applying: Mutex<()>,
+    /// The running config's `cluster.operator_keys`: admitted to the node API
+    /// as admins, whether or not the cluster's database is up.
+    operators: watch::Sender<EndpointSet>,
 }
 
 #[derive(Clone)]
@@ -57,32 +60,50 @@ impl ConfigStore {
                 return Err(anyhow::Error::from(e).context(format!("reading {}", path.display())));
             }
         };
+        let (operators, _) = watch::channel(operator_set(active.as_ref()));
         Ok(Self {
             path,
             active: std::sync::Mutex::new(active),
             applying: Mutex::new(()),
+            operators,
         })
     }
 
     /// Take a first config, when the node has none (§4.4). Nothing vouches for
     /// it yet, so it has to vouch for itself: signed by one of the operator keys
     /// it lists. Later configs need a key from the config the node runs.
-    pub fn adopt(&self, signed: SignedConfig) -> anyhow::Result<Config> {
-        if self.current().is_some() {
-            anyhow::bail!("this node already has a config; apply changes instead");
+    pub fn adopt(&self, signed: SignedConfig) -> Result<Config, ApiError> {
+        let mut active = self.active.lock().expect("config lock");
+        if active.is_some() {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "this node already has a config; apply changes instead",
+            ));
         }
-        let config = parse(&signed, None).map_err(problem)?;
-        verify(&config.cluster.operator_keys, &signed).map_err(problem)?;
+        let config = parse(&signed, None)?;
+        verify(&config.cluster.operator_keys, &signed)?;
         write_atomic(
             &self.path,
             &serde_json::to_vec_pretty(&signed).expect("config serializes"),
             0o644,
-        )?;
-        *self.active.lock().expect("config lock") = Some(Active {
+        )
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("storing config: {e}"),
+            )
+        })?;
+        *active = Some(Active {
             signed,
             config: config.clone(),
         });
+        self.operators.send_replace(operator_set(active.as_ref()));
         Ok(config)
+    }
+
+    /// The running config's operator keys, following every apply.
+    pub fn operators(&self) -> watch::Receiver<EndpointSet> {
+        self.operators.subscribe()
     }
 
     fn current(&self) -> Option<Active> {
@@ -95,8 +116,9 @@ impl ConfigStore {
     }
 }
 
-fn problem(e: ApiError) -> anyhow::Error {
-    anyhow::anyhow!(e.detail.unwrap_or_default())
+fn operator_set(active: Option<&Active>) -> EndpointSet {
+    let keys = active.map_or(&[][..], |a| &a.config.cluster.operator_keys[..]);
+    std::sync::Arc::new(keys.iter().filter_map(|k| k.parse().ok()).collect())
 }
 
 pub fn router() -> OpenApiRouter<NodeState> {
@@ -193,10 +215,16 @@ async fn apply_config(
             format!("storing config: {e}"),
         )
     })?;
-    *state.config.active.lock().expect("config lock") = Some(Active {
+    let mut active = state.config.active.lock().expect("config lock");
+    *active = Some(Active {
         config: checked.config,
         signed,
     });
+    state
+        .config
+        .operators
+        .send_replace(operator_set(active.as_ref()));
+    drop(active);
     Ok(Json(ConfigApplied {
         node: state.node.clone(),
         changes: checked.changes.iter().map(change).collect(),

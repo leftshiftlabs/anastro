@@ -83,14 +83,18 @@ first cluster admin through the bootstrap-admin file (§18.3). In the `ha` clust
 its own relay on `192.168.1.n:3340`, pinned as its home relay (§11.3). The Mac reaches
 nodes directly; the VM test proves the relay-only path with direct UDP blocked.
 
-The node image carries no cluster config. Each node gets its first config signed
-(`anastroctl config sign`) and adopts it on first boot: the VM tests attach it as
-a read-only `ANASTROCFG` disk, and `up` writes it to `.data/dev/seeds/<node>.json`.
+The node image carries no cluster config. A node without one is in maintenance
+mode (§3.4): it prints a ticket and takes a first config signed by an operator key
+the config lists, either over the network
+(`anastroctl apply -n <node> --maintenance <ticket>`, as the single-node VM test does)
+or from a read-only `ANASTROCFG` disk (`anastroctl config sign`, as the HA test
+does). `up` writes it to `.data/dev/seeds/<node>.json`.
 machined renders Patroni, etcd, Postgres, apid and relay settings from it under
 `/run/anastro` and starts what the node needs. Later configs go through `apply`,
 signed by a key the node's current config lists in `cluster.operator_keys` (§4.4).
 `up` writes the dev operator key to `.data/cluster/operator.key`, which
-`nix/clusters/*` trust. The node keeps its config in
+`nix/clusters/*` trust. Nodes also admit that key to the node API as an admin
+whatever state Postgres is in: `anastroctl --as-operator …`. The node keeps its config in
 `/var/lib/anastro-node/config.json`.
 
 The dev VMs allow passwordless root SSH from localhost and use fixed DB passwords

@@ -1,0 +1,270 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Anastro maintenance API",
+    "description": "Served by machined over iroh (anastro/node/1) while a node has no config (§3.4).",
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    },
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/v1/maintenance": {
+      "get": {
+        "tags": [
+          "maintenance"
+        ],
+        "summary": "The node's version, disks and network interfaces.",
+        "operationId": "maintenance_info",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MaintenanceInfo"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
+    "/v1/maintenance/config": {
+      "post": {
+        "tags": [
+          "maintenance"
+        ],
+        "summary": "Give the node its first config. It must be signed by one of the operator\nkeys it lists; the node then leaves maintenance mode and starts its services.",
+        "operationId": "maintenance_apply",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SignedConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Adopted; the node is starting"
+          },
+          "403": {
+            "description": "Not signed by an operator key it lists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The node already has a config",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Not a valid config",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "DiskInfo": {
+        "type": "object",
+        "required": [
+          "name",
+          "size",
+          "by_id"
+        ],
+        "properties": {
+          "by_id": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Stable names under `/dev/disk/by-id`, for `node.install_disk`."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string",
+            "description": "`/dev/<name>`."
+          },
+          "serial": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes.",
+            "minimum": 0
+          }
+        }
+      },
+      "InterfaceInfo": {
+        "type": "object",
+        "required": [
+          "name",
+          "addresses"
+        ],
+        "properties": {
+          "addresses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "CIDR."
+          },
+          "mac": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "MaintenanceInfo": {
+        "type": "object",
+        "description": "A node with no config yet (§3.4): enough to write its node file.",
+        "required": [
+          "endpoint_id",
+          "version",
+          "hostname",
+          "disks",
+          "interfaces"
+        ],
+        "properties": {
+          "disks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiskInfo"
+            }
+          },
+          "endpoint_id": {
+            "type": "string"
+          },
+          "git_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "interfaces": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InterfaceInfo"
+            }
+          },
+          "version": {
+            "type": "string"
+          }
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "description": "RFC 9457 problem details.",
+        "required": [
+          "title",
+          "status"
+        ],
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "instance": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        }
+      },
+      "SignedConfig": {
+        "type": "object",
+        "description": "A node's effective config (`anastro.toml` ⊕ `nodes/<name>.toml`), signed by an\noperator key (§4.4).",
+        "required": [
+          "config",
+          "issued_at",
+          "signer",
+          "signature"
+        ],
+        "properties": {
+          "config": {
+            "type": "string",
+            "description": "TOML."
+          },
+          "issued_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was signed, in seconds since the epoch. A node refuses configs\nissued before the one it runs."
+          },
+          "signature": {
+            "type": "string",
+            "description": "Ed25519 over `anastro-config/1\\n<issued_at>\\n<config>`, hex."
+          },
+          "signer": {
+            "type": "string",
+            "description": "The operator key's public half, hex (one of `cluster.operator_keys`)."
+          }
+        }
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "maintenance",
+      "description": "A node waiting for its first config"
+    }
+  ]
+}

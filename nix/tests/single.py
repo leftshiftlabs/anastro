@@ -34,6 +34,30 @@ def max_connections():
 
 start_all()
 
+with subtest("maintenance mode: no config, so only the maintenance API runs"):
+    node1.wait_until_succeeds("journalctl -u anastro-machined | grep -q 'maintenance mode'", timeout=120)
+    ticket = node1.succeed(
+        "journalctl -u anastro-machined -o cat | grep -oE '[0-9a-f]{64}@[^ \"]+' | head -1"
+    ).strip()
+    node_id = ticket.split("@")[0]
+    assert node_id == node1.succeed("cat /var/lib/anastro-node/iroh.id").strip()
+    node1.fail("systemctl is-active postgresql.service")
+    raw = "".join(f"\\x{OPERATOR_KEY[i:i + 2]}" for i in range(0, 64, 2))
+    node1.succeed(f"printf '{raw}' > /root/operator.key")
+    info = node1.succeed(f"{ctl} maintenance {ticket}")
+    print(info)
+    assert node_id in info and "eth1" in info and "vda" in info, info
+
+with subtest("maintenance mode: takes a first config that vouches for itself"):
+    node1.succeed(f"{ctl} --operator-key /root/stranger.key operator-key id")
+    out = node1.fail(
+        f"{ctl} -C /etc/anastro-repo --operator-key /root/stranger.key apply -n node1 --maintenance {ticket} 2>&1"
+    )
+    assert "isn't one of" in out, out
+    out = node1.succeed(f"{ctl} -C /etc/anastro-repo apply -n node1 --maintenance {ticket}")
+    print(out)
+    assert "node1: adopted its config" in out and node_id in out, out
+
 with subtest("apid comes up on local Postgres"):
     node1.wait_until_succeeds("systemctl is-active postgresql.service", timeout=120)
     node1.wait_until_succeeds("systemctl is-active anastro-apid.service", timeout=120)
@@ -46,22 +70,24 @@ with subtest("migrations applied"):
     node1.succeed("runuser -u anastro -- psql -d anastro -c 'select count(*) from core.events'")
 
 with subtest("machined owns the node key; apid registers it"):
-    node1.wait_for_unit("anastro-machined.service")
-    # The image carries no config: the node took it from its ANASTROCFG disk.
-    node1.succeed("journalctl -u anastro-machined | grep -q 'adopted a first config'")
+    # The image carries no config: the node took it over the maintenance API.
+    node1.succeed("journalctl -u anastro-machined | grep -q 'adopted a first config over the maintenance API'")
     node1.fail("test -e /etc/anastro")
-    node_id = node1.succeed("cat /var/lib/anastro-node/iroh.id").strip()
     node1.wait_until_succeeds(
         f"runuser -u anastro -- psql -d anastro -tAc \"select name from auth.nodes where endpoint_id = '{node_id}'\" | grep -qx node1"
     )
     node1.wait_for_file("/var/lib/anastro/identities.json")
 
-with subtest("config: a signed change restarts Postgres with it"):
-    node_id = node1.succeed("cat /var/lib/anastro-node/iroh.id").strip()
+with subtest("operator keys reach the node API before anyone has logged in"):
     client = f'current = "s"\n[contexts.s]\nnodes = [{{ name = "node1", node_id = "{node_id}", addrs = ["127.0.0.1:7444"] }}]\n'
     node1.succeed(f"printf %s {shlex.quote(client)} > /root/client.toml")
-    raw = "".join(f"\\x{OPERATOR_KEY[i:i + 2]}" for i in range(0, 64, 2))
-    node1.succeed(f"printf '{raw}' > /root/operator.key")
+    out = node1.fail(f"{ctl} config get -n node1 2>&1")
+    assert "doesn't know this device" in out, out
+    node1.succeed(f"{ctl} --as-operator config get -n node1 | grep -q 'name = \"node1\"'")
+    out = node1.fail(f"{ctl} --operator-key /root/stranger.key --as-operator config get -n node1 2>&1")
+    assert "doesn't trust this operator key" in out, out
+
+with subtest("config: a signed change restarts Postgres with it"):
     device = node1.succeed(f"{ctl} device id").strip()
     node1.succeed(f"mkdir -p /var/lib/anastro-bootstrap && echo {device} > /var/lib/anastro-bootstrap/admin")
     node1.wait_until_succeeds(f"{ctl} whoami | grep -q cluster:admin", timeout=60)
@@ -132,6 +158,7 @@ with subtest("survives a restart"):
     node1.wait_until_succeeds(
         "curl -sf http://127.0.0.1:7443/healthz | jq -e '.database == \"ok\"'", timeout=120
     )
+    node1.fail("journalctl -b -u anastro-machined | grep -q 'maintenance mode'")
     assert max_connections() == "250"
     node1.wait_until_succeeds(f"{ctl} config get -n node1 | grep -qx 'max_connections = 250'", timeout=60)
     assert len(base_backups()) == 2

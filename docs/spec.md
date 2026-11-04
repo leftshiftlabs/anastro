@@ -189,7 +189,7 @@ flowchart TB
 
 | Mode | When | Behavior |
 |---|---|---|
-| **Maintenance** | First boot from ISO with no config, or after full reset | Generates node iroh key, prints its endpoint ticket on console and as a QR code, accepts `anastroctl apply --insecure-maintenance` from anyone with the ticket and a config signed by an operator key |
+| **Maintenance** | First boot from ISO with no config, or after full reset | Generates node iroh key, prints its endpoint ticket (`<endpoint id>@<addr>,…`) on console and as a QR code, and serves the maintenance API (`api/openapi/maintenance.json`) on `anastro/node/1` to anyone: `anastroctl maintenance <ticket>` shows its disks and interfaces, `anastroctl apply -n cp1 --maintenance <ticket>` hands it a first config that vouches for itself (§4.4). Also takes one from an `ANASTROCFG` disk |
 | **Installing** | Config received | Partitions `install_disk`, writes image to slot A, writes config to `STATE`, reboots |
 | **Running** | Normal | Starts services per role and config |
 | **Recovery** | Health checks fail after an upgrade | systemd boot counting falls back to the previous slot (§9) |
@@ -439,7 +439,8 @@ All delivered configs are **signed by an operator key**; nodes reject unsigned o
 - **Who's trusted:** the keys in `cluster.operator_keys` of the config the node *currently runs*. A new config can change that list, so rotating a key is an ordinary apply signed by the old one.
 - **Replays:** a node refuses a config issued before the one it runs.
 - **Where it lives:** the node keeps the last config applied to it on `STATE`.
-- **The first config** has nothing on the node to vouch for it, so it vouches for itself: it must be signed by one of the operator keys it lists. A node without a config waits for one (an `ANASTROCFG` disk today; maintenance-mode `apply` later).
+- **The first config** has nothing on the node to vouch for it, so it vouches for itself: it must be signed by one of the operator keys it lists. A node without a config is in maintenance mode (§3.4) and takes the first one that arrives, over the maintenance API or on an `ANASTROCFG` disk. Anyone who can reach a node in maintenance mode can claim it this way; keep fresh machines on a network you control until they're configured.
+- **Operator keys are also admins of the node API.** `machined` admits the running config's `cluster.operator_keys` as iroh peers with the `cluster:admin` role on `anastro/node/1`, and the node's relay lets them through, from the config alone (§11.4). So the node API works before anyone has logged in and while the cluster's database is down: `anastroctl --as-operator …`. `apply` always connects this way, since it needs the key to sign anyway. Rotating the keys moves this access with them.
 
 ### 4.5 Apply semantics
 
@@ -845,7 +846,7 @@ anastroctl secret set storage/workspaces/cf_api_token
 anastroctl storage test backups && anastroctl storage test workspaces
 anastroctl validate                                        # 4. check everything
 anastroctl image iso --out anastro.iso                      # 5. boot all three nodes from the ISO
-anastroctl apply -n cp1 -n cp2 -n cp3 --maintenance        # 6. install (scan console QR / use tickets)
+anastroctl apply -n cp1 --maintenance <ticket>            # 6. install, once per node (scan console QR for the ticket)
 anastroctl bootstrap -n cp1 --secrets secrets.age          # 7. initialize cluster on cp1
                                                         # 8. cp2, cp3 join automatically (same cluster.id,
                                                         #    authorized by cp1), replicate, unseal via quorum
@@ -937,7 +938,8 @@ sequenceDiagram
 ```
 anastroctl etcd remove-member cp2        # if it won't come back
 anastroctl reset -n cp2 --full           # or: boot fresh hardware from the ISO
-anastroctl apply -n cp2 --maintenance    # same nodes/cp2.toml (update disk IDs/MAC if new hardware)
+anastroctl maintenance <ticket>                    # new hardware: disk IDs and MACs for nodes/cp2.toml
+anastroctl apply -n cp2 --maintenance <ticket>     # same nodes/cp2.toml
 ```
 
 The node rejoins, Patroni re-seeds it from the primary, and it unseals via quorum.
@@ -995,6 +997,7 @@ Public default relays and n0 discovery are never used.
 Every node keeps a list of the endpoint IDs allowed to reach it: control-plane nodes, approved devices (§18.3), and enrolled host agents and runners.
 
 - **Postgres is the source of truth** (`auth.nodes`, `auth.devices`). A control-plane node registers its own key (which `machined` creates) when `apid` starts; devices are added by approval (§18.3). Every node's `apid` re-reads the set every 2 seconds and writes it atomically to two files: the endpoint IDs for the local relay, and each endpoint's identity and cluster role for `machined`. Neither reads the database. `machined` keeps using the last snapshot while Postgres or `apid` is down, so enrolled operators can still reach the node API; a revocation can't land then either, since it is a database write. Whoever can write the `auth` schema can enroll an endpoint; that is no more than they could already do, since `apid` and the database are the cluster's trust root.
+- **Operator keys** from the node's running config are admitted too, by `machined` and by the node's relay, without the database (§4.4).
 - **Relays** admit only enrolled endpoints. iroh's relay handshake proves key possession before the access check, so strangers can't use the cluster's relays for bandwidth or reach a node through them.
 - **iroh endpoints** reject unenrolled peers in the `after_handshake` hook, before any request is read. This is defense in depth below authorization (§18.5), not a replacement for it.
 - **Revocation takes effect within seconds on every node.** Relays disconnect a revoked endpoint, and `machined` closes its open connections, as soon as the set changes.
