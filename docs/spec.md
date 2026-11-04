@@ -162,7 +162,7 @@ flowchart TB
   - `anastro-<ver>-pxe/` (kernel, initrd)
   - `anastro-<ver>.efi` (signed Unified Kernel Image used for A/B updates)
 - All service versions (Postgres major/minor, etcd, Patroni, WAL-G, cloudflared, iroh) are pinned by the flake and change only with an image release.
-- **The image carries no cluster config.** It is the same for every node of every cluster: every service is installed but dormant. `machined` renders each one's settings from the node's config (§4) into `/run/anastro` and starts the ones the node needs: Postgres alone, or etcd and Patroni, then `apid` and the relay. On every boot it renders again from the config on `STATE`. It also loads the firewall table that opens the cluster's ports to `network.private.cidr`.
+- **The image carries no cluster config.** It is the same for every node of every cluster: every service is installed but dormant. `machined` renders each one's settings from the node's config (§4) into `/run/anastro` and starts the ones the node needs: Postgres alone, or etcd and Patroni, then `apid` and the relay. On every boot it renders again from the config on `STATE`. It also loads the firewall table that opens the cluster's ports to `network.private.cidr`. Every 10 seconds after that it checks the node against the config: it puts back rendered files changed outside it, reloads the firewall table if something dropped it, and starts units systemd gave up on. A unit someone stopped stays stopped, and a running unit isn't restarted for a file put back.
 - Release artifacts are published to an OCI registry (`ghcr.io/<org>/anastro:<ver>`) and signed (cosign). `machined` verifies signatures before staging an upgrade.
 
 ### 3.2 Disk layout

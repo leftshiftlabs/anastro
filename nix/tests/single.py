@@ -152,6 +152,23 @@ with subtest("backups: a live schedule change takes a base backup on time"):
     assert f"base backups daily {at} UTC" in out, out
     node1.wait_until_succeeds("journalctl -u anastro-machined | grep -q 'scheduled base backup'", timeout=240)
 
+with subtest("machined puts back what drifts from the config"):
+    node1.succeed("nft delete table inet anastro")
+    node1.wait_until_succeeds("nft list table inet anastro", timeout=30)
+    # Bogus settings machined can't replace (a read-only bind mount) until
+    # systemd gives up on Postgres; then let it put them back and restart it.
+    node1.succeed(
+        "echo 'max_connections = bogus' > /tmp/bogus.conf"
+        " && mount --bind -o ro /tmp/bogus.conf /run/anastro/postgresql.conf"
+    )
+    node1.execute("systemctl restart postgresql.service")
+    node1.wait_until_succeeds("systemctl is-failed postgresql.service", timeout=120)
+    node1.succeed("umount /run/anastro/postgresql.conf")
+    node1.wait_until_succeeds("systemctl is-active postgresql.service", timeout=60)
+    assert max_connections() == "250"
+    node1.succeed("journalctl -u anastro-machined | grep -q 'systemd gave up on it'")
+    node1.succeed("journalctl -u anastro-machined | grep -q 'the firewall table was gone'")
+
 with subtest("survives a restart"):
     node1.shutdown()
     node1.start()

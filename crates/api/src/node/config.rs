@@ -28,7 +28,7 @@ pub struct ConfigStore {
     path: PathBuf,
     active: std::sync::Mutex<Option<Active>>,
     /// One apply at a time, from check to store.
-    applying: Mutex<()>,
+    pub(super) applying: Mutex<()>,
     /// The running config's `cluster.operator_keys`: admitted to the node API
     /// as admins, whether or not the cluster's database is up.
     operators: watch::Sender<EndpointSet>,

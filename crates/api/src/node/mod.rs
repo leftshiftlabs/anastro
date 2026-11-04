@@ -17,6 +17,7 @@ use utoipa_axum::router::OpenApiRouter;
 pub use backup::{Backups, spawn_scheduler};
 pub use config::ConfigStore;
 pub use postgres::Postgres;
+pub use services::spawn_converge;
 
 #[derive(OpenApi)]
 #[openapi(

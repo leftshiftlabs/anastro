@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::os::unix::fs::{PermissionsExt, chown};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anastro_config::{Config, PostgresMode, Role, SyncMode};
 use anyhow::{Context, bail};
@@ -405,9 +406,12 @@ fn env_file(vars: &[(&str, String)]) -> String {
         .collect()
 }
 
-/// Write the files that differ. Returns the units whose files changed.
-pub fn write(files: &[File]) -> anyhow::Result<BTreeSet<&'static str>> {
-    let mut changed = BTreeSet::new();
+/// How often `machined` checks the node against its config.
+const CONVERGE: Duration = Duration::from_secs(10);
+
+/// Write the files that differ. Returns the ones it wrote.
+pub fn write(files: &[File]) -> anyhow::Result<Vec<&File>> {
+    let mut changed = Vec::new();
     for f in files {
         if std::fs::read_to_string(&f.path).ok().as_deref() == Some(f.content.as_str()) {
             continue;
@@ -424,9 +428,7 @@ pub fn write(files: &[File]) -> anyhow::Result<BTreeSet<&'static str>> {
         chown(&tmp, Some(0), gid)?;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(f.mode))?;
         std::fs::rename(&tmp, &f.path).with_context(|| format!("writing {}", f.path.display()))?;
-        if let Some(unit) = f.unit {
-            changed.insert(unit);
-        }
+        changed.push(f);
     }
     Ok(changed)
 }
@@ -434,16 +436,13 @@ pub fn write(files: &[File]) -> anyhow::Result<BTreeSet<&'static str>> {
 /// Write everything, load the firewall table, and start (or, where its files
 /// changed while it ran, restart) each unit.
 pub async fn reconcile(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
-    let changed = write(&plan.files)?;
-    if plan.files.iter().any(|f| {
-        f.path.starts_with(&layout.unit_dir) && f.unit.is_some_and(|u| changed.contains(u))
-    }) {
+    let written = write(&plan.files)?;
+    let changed: BTreeSet<&str> = written.iter().filter_map(|f| f.unit).collect();
+    if written.iter().any(|f| f.path.starts_with(&layout.unit_dir)) {
         run(Command::new("systemctl").arg("daemon-reload")).await?;
     }
     if let Some(script) = &plan.firewall {
-        let path = layout.run_dir.join("firewall.nft");
-        std::fs::write(&path, script)?;
-        run(Command::new("nft").arg("-f").arg(&path)).await?;
+        load_firewall(script, layout).await?;
     }
     for (_, unit) in &plan.services {
         let active = Command::new("systemctl")
@@ -458,6 +457,80 @@ pub async fn reconcile(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
         };
         tracing::info!(unit, verb, "service");
         run(Command::new("systemctl").args([verb, "--no-block", unit])).await?;
+    }
+    Ok(())
+}
+
+async fn load_firewall(script: &str, layout: &Layout) -> anyhow::Result<()> {
+    let path = layout.run_dir.join("firewall.nft");
+    std::fs::write(&path, script)?;
+    run(Command::new("nft").arg("-f").arg(&path)).await
+}
+
+/// Keep the node as its config says, after boot: every few seconds, put back
+/// rendered files changed outside `machined`, reload the firewall table if
+/// something dropped it (restarting `nftables.service` does), and start units
+/// systemd gave up on. A unit someone stopped stays stopped, and a running unit
+/// isn't restarted for a file put back: it reads it on its next start.
+pub fn spawn_converge(state: super::NodeState) {
+    let Some(layout) = state.layout.clone() else {
+        return;
+    };
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(CONVERGE).await;
+            // Not while a config is being applied: it renders the files itself.
+            let _applying = state.config.applying.lock().await;
+            let Some(cfg) = state.config.config() else {
+                continue;
+            };
+            let result = async {
+                let plan = plan(&cfg, &layout)?;
+                converge(&plan, &layout).await
+            }
+            .await;
+            if let Err(e) = result {
+                tracing::error!(error = format!("{e:#}"), "converging the node's services");
+            }
+        }
+    });
+}
+
+async fn converge(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
+    // A file that can't be written is no reason to leave the rest.
+    let written = write(&plan.files).unwrap_or_else(|e| {
+        tracing::error!(error = format!("{e:#}"), "rendering the node's settings");
+        Vec::new()
+    });
+    for f in &written {
+        tracing::warn!(path = %f.path.display(), "put back a rendered file changed outside machined");
+    }
+    if written.iter().any(|f| f.path.starts_with(&layout.unit_dir)) {
+        run(Command::new("systemctl").arg("daemon-reload")).await?;
+    }
+    if let Some(script) = &plan.firewall {
+        let present = Command::new("nft")
+            .args(["list", "table", "inet", "anastro"])
+            .output()
+            .await?
+            .status
+            .success();
+        if !present {
+            tracing::warn!("the firewall table was gone; loading it again");
+            load_firewall(script, layout).await?;
+        }
+    }
+    for (_, unit) in &plan.services {
+        let failed = Command::new("systemctl")
+            .args(["is-failed", "--quiet", unit])
+            .status()
+            .await?
+            .success();
+        if failed {
+            tracing::warn!(unit, "systemd gave up on it; starting it again");
+            run(Command::new("systemctl").args(["reset-failed", unit])).await?;
+            run(Command::new("systemctl").args(["start", "--no-block", unit])).await?;
+        }
     }
     Ok(())
 }

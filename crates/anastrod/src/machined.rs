@@ -19,7 +19,9 @@ use std::time::Duration;
 use anastro_api::auth::{Identities, Snapshot, parse_snapshot};
 use anastro_api::node::maintenance::Maintenance;
 use anastro_api::node::services::{self, Layout};
-use anastro_api::node::{Backups, ConfigStore, NodeState, Postgres, spawn_scheduler};
+use anastro_api::node::{
+    Backups, ConfigStore, NodeState, Postgres, spawn_converge, spawn_scheduler,
+};
 use anastro_api_types::SignedConfig;
 use anastro_config::Config;
 use anastro_iroh_transport::{
@@ -181,6 +183,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     if state.backups.is_some() {
         spawn_scheduler(state.clone());
     }
+    spawn_converge(state.clone());
     let node = state.node.clone();
     let app = anastro_api::node_app(state, Identities::Snapshot(identities));
     let mut handlers = vec![(iroh::NODE_ALPN, Handler::Router(app))];
