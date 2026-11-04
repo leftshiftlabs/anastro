@@ -42,6 +42,8 @@ with subtest("maintenance mode: no config, so only the maintenance API runs"):
     node_id = ticket.split("@")[0]
     assert node_id == node1.succeed("cat /var/lib/anastro-node/iroh.id").strip()
     node1.fail("systemctl is-active postgresql.service")
+    # Nor its address: machined configures the network from the config.
+    node1.fail("ip -4 addr show eth1 | grep -q 192.168.1.1/24")
     raw = "".join(f"\\x{OPERATOR_KEY[i:i + 2]}" for i in range(0, 64, 2))
     node1.succeed(f"printf '{raw}' > /root/operator.key")
     info = node1.succeed(f"{ctl} maintenance {ticket}")
@@ -72,6 +74,8 @@ with subtest("migrations applied"):
 with subtest("machined owns the node key; apid registers it"):
     # The image carries no config: the node took it over the maintenance API.
     node1.succeed("journalctl -u anastro-machined | grep -q 'adopted a first config over the maintenance API'")
+    node1.succeed("ip -4 addr show eth1 | grep -q 192.168.1.1/24")
+    node1.succeed("grep -q MACAddress=52:54:00:12:01:01 /run/systemd/network/10-anastro-0.network")
     node1.fail("test -e /etc/anastro")
     node1.wait_until_succeeds(
         f"runuser -u anastro -- psql -d anastro -tAc \"select name from auth.nodes where endpoint_id = '{node_id}'\" | grep -qx node1"

@@ -5,4 +5,5 @@ install_disk = "/dev/vda"
 
 [[node.network.interfaces]]
 match     = { mac = "52:54:00:12:01:01" }
+dhcp      = false
 addresses = ["192.168.1.1/24"]

@@ -160,6 +160,13 @@ in
     # cluster's own ports are open to network.private.cidr only: machined marks
     # those packets from the config, and this accepts them.
     networking.nftables.enable = true;
+
+    # DHCP on every interface until machined renders node.network.interfaces
+    # into /run/systemd/network, whose files sort first (§3). Online as soon
+    # as any interface is, so an unplugged port doesn't stall boot.
+    networking.useNetworkd = true;
+    networking.useDHCP = true;
+    systemd.network.wait-online.anyInterface = true;
     networking.firewall.allowedUDPPorts = [ 7444 ];
     networking.firewall.extraInputRules = "meta mark 0x414e accept";
 

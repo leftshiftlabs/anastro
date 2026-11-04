@@ -5,6 +5,7 @@ install_disk = "/dev/vda"
 
 [[node.network.interfaces]]
 match     = { mac = "52:54:00:12:01:02" }
+dhcp      = false
 addresses = ["192.168.1.2/24"]
 
 # Its own relay, on its private address (stands in for the tunnel hostname that

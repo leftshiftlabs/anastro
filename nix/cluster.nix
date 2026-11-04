@@ -95,6 +95,9 @@ pkgs.testers.runNixOSTest {
           }
         ];
 
+        # machined configures eth1 from the node file, not the test framework.
+        networking.interfaces = lib.mkForce { };
+
         # The operator's checkout, for tests that edit and apply it.
         environment.etc."anastro-repo".source = configDir;
 

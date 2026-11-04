@@ -135,7 +135,14 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         post_bootstrap: args.post_bootstrap.clone().expect("required"),
         walg: args.walg.clone().expect("required"),
         unit_dir: "/run/systemd/system".into(),
+        network_dir: "/run/systemd/network".into(),
     });
+    // The network first: a sealed node must be reachable to be unsealed.
+    if let (Some(cfg), Some(layout)) = (&config, &layout) {
+        services::network_up(cfg, layout, true)
+            .await
+            .context("configuring the node's network")?;
+    }
 
     let (identities, endpoints) = match &args.identities {
         Some(path) => follow(path.clone()),

@@ -248,6 +248,15 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
                 "set but node does not have the worker role".into(),
             );
         }
+        for (i, iface) in node.network.interfaces.iter().enumerate() {
+            let path = format!("node.network.interfaces[{i}].match");
+            if iface.match_.is_empty() {
+                err(&path, "needs mac or name".into());
+            }
+            for key in iface.match_.keys().filter(|k| *k != "mac" && *k != "name") {
+                err(&path, format!("unknown key {key:?}: mac or name"));
+            }
+        }
     }
 
     issues

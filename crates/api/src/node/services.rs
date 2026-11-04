@@ -36,6 +36,8 @@ pub struct Layout {
     pub walg: PathBuf,
     /// systemd drop-ins (`/run/systemd/system`).
     pub unit_dir: PathBuf,
+    /// systemd-networkd runtime files (`/run/systemd/network`).
+    pub network_dir: PathBuf,
 }
 
 /// Postgres's data directory under Patroni.
@@ -405,6 +407,106 @@ fn env_file(vars: &[(&str, String)]) -> String {
         .collect()
 }
 
+/// Rendered `.network` files start with this; others in the directory aren't ours.
+const NETWORK_PREFIX: &str = "10-anastro-";
+
+/// systemd-networkd files for `node.network.interfaces` (§3). They sort before
+/// the image's DHCP-on-every-interface default, so the first match wins.
+pub fn network(cfg: &Config, layout: &Layout) -> anyhow::Result<Vec<File>> {
+    let Some(node) = &cfg.node else {
+        return Ok(Vec::new());
+    };
+    let mut files = Vec::new();
+    for (i, iface) in node.network.interfaces.iter().enumerate() {
+        if iface.match_.is_empty() {
+            bail!("node.network.interfaces[{i}]: match needs mac or name");
+        }
+        let mut text = String::from("[Match]\n");
+        for (k, v) in &iface.match_ {
+            let key = match k.as_str() {
+                "mac" => "MACAddress",
+                "name" => "Name",
+                other => {
+                    bail!("node.network.interfaces[{i}].match: unknown key {other:?} (mac, name)")
+                }
+            };
+            text += &format!("{key}={v}\n");
+        }
+        text += &format!(
+            "\n[Network]\nDHCP={}\n",
+            if iface.dhcp { "yes" } else { "no" }
+        );
+        for a in &iface.addresses {
+            text += &format!("Address={a}\n");
+        }
+        if let Some(g) = &iface.gateway {
+            text += &format!("Gateway={g}\n");
+        }
+        for d in &iface.dns {
+            text += &format!("DNS={d}\n");
+        }
+        files.push(File {
+            path: layout
+                .network_dir
+                .join(format!("{NETWORK_PREFIX}{i}.network")),
+            content: text,
+            mode: 0o644,
+            group: None,
+            unit: None,
+        });
+    }
+    Ok(files)
+}
+
+/// Write the node's network files, drop ones from an older config, and have
+/// networkd pick up any change. With `wait`, wait (a while) for each static
+/// address to appear, since services bind to them. Returns the files written.
+pub async fn network_up(cfg: &Config, layout: &Layout, wait: bool) -> anyhow::Result<Vec<PathBuf>> {
+    let files = network(cfg, layout)?;
+    let mut changed: Vec<PathBuf> = write(&files)?.into_iter().map(|f| f.path.clone()).collect();
+    if let Ok(entries) = std::fs::read_dir(&layout.network_dir) {
+        for path in entries.flatten().map(|e| e.path()) {
+            let ours = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(NETWORK_PREFIX));
+            if ours && !files.iter().any(|f| f.path == path) {
+                std::fs::remove_file(&path)?;
+                changed.push(path);
+            }
+        }
+    }
+    if !changed.is_empty() {
+        run(Command::new("networkctl").arg("reload")).await?;
+    }
+    if !wait {
+        return Ok(changed);
+    }
+    let want: Vec<String> = cfg
+        .node
+        .iter()
+        .flat_map(|n| &n.network.interfaces)
+        .flat_map(|i| &i.addresses)
+        .map(|a| a.split('/').next().unwrap_or(a).to_owned())
+        .collect();
+    for _ in 0..60 {
+        let out = Command::new("ip")
+            .args(["-j", "addr", "show"])
+            .output()
+            .await?;
+        let have = String::from_utf8_lossy(&out.stdout);
+        if want.iter().all(|a| have.contains(&format!("\"{a}\""))) {
+            return Ok(changed);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    tracing::warn!(
+        addresses = want.join(", "),
+        "the node's addresses didn't all come up"
+    );
+    Ok(changed)
+}
+
 /// How often `machined` checks the node against its config.
 const CONVERGE: Duration = Duration::from_secs(10);
 
@@ -485,7 +587,7 @@ pub fn spawn_converge(state: super::NodeState) {
             };
             let result = async {
                 let plan = plan(&cfg, &layout)?;
-                converge(&plan, &layout).await
+                converge(&cfg, &plan, &layout).await
             }
             .await;
             if let Err(e) = result {
@@ -495,7 +597,10 @@ pub fn spawn_converge(state: super::NodeState) {
     });
 }
 
-async fn converge(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
+async fn converge(cfg: &Config, plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
+    for path in network_up(cfg, layout, false).await? {
+        tracing::warn!(path = %path.display(), "put back a network file changed outside machined");
+    }
     // A file that can't be written is no reason to leave the rest.
     let written = write(&plan.files).unwrap_or_else(|e| {
         tracing::error!(error = format!("{e:#}"), "rendering the node's settings");
@@ -571,6 +676,7 @@ mod tests {
             post_bootstrap: "/pb".into(),
             walg: "/walg".into(),
             unit_dir: "/run/systemd/system".into(),
+            network_dir: "/run/systemd/network".into(),
         }
     }
 
@@ -596,6 +702,27 @@ mod tests {
             "#
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn network_files() {
+        let files = network(&cfg(r#""cp1""#, "cp1", ""), &layout(Path::new("/s"))).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            files[0].path,
+            Path::new("/run/systemd/network/10-anastro-0.network")
+        );
+        assert_eq!(
+            files[0].content,
+            "[Match]\nMACAddress=aa:bb:cc:dd:ee:ff\n\n[Network]\nDHCP=no\nAddress=10.0.0.2/24\n"
+        );
+        let bad = cfg(r#""cp1""#, "cp1", "").node.map(|mut n| {
+            n.network.interfaces[0].match_ = [("pci".into(), "x".into())].into();
+            n
+        });
+        let mut c = cfg(r#""cp1""#, "cp1", "");
+        c.node = bad;
+        assert!(network(&c, &layout(Path::new("/s"))).is_err());
     }
 
     fn file<'a>(plan: &'a Plan, name: &str) -> &'a File {
