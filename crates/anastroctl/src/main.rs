@@ -70,6 +70,10 @@ enum Cmd {
         /// Show what would change, and how, without applying.
         #[arg(long, conflicts_with = "maintenance")]
         dry_run: bool,
+        /// Take changes that need a reboot: each node reboots into its config,
+        /// one at a time, and the rollout waits for it to come back.
+        #[arg(long, conflicts_with = "maintenance")]
+        reboot: bool,
         /// Give one node in maintenance mode its first config, reaching it by
         /// the ticket it prints on its console (§3.4).
         #[arg(long, value_name = "TICKET")]
@@ -434,13 +438,18 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             config::apply_maintenance(&repo, key, node, &ticket).await?;
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Apply { nodes, dry_run, .. } => {
+        Cmd::Apply {
+            nodes,
+            dry_run,
+            reboot,
+            ..
+        } => {
             let repo = Repo::load(&cli.dir)?;
             let key = config::operator_key(&operator_key_path)?;
             // Applying takes the operator key anyway, and nodes admit it as an
             // admin: a cluster can be configured before anyone has logged in.
             let session = open(true).await?;
-            let result = config::apply(&session, &repo, &key, &nodes, dry_run).await;
+            let result = config::apply(&session, &repo, &key, &nodes, dry_run, reboot).await;
             session.close().await;
             Ok(if result? {
                 ExitCode::SUCCESS

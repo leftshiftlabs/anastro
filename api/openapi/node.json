@@ -111,8 +111,19 @@
         "tags": [
           "config"
         ],
-        "summary": "Apply a signed config: take each change into effect, then keep the config.\nChanges that need a reboot, or can't change at all, refuse the whole config.",
+        "summary": "Apply a signed config: take each change into effect, then keep the config.\nChanges that can't change at all refuse the whole config, and so do changes\nthat need a reboot, unless `reboot` is set: then the node keeps the config\nand reboots into it, handing off the Postgres primary first.",
         "operationId": "apply_config",
+        "parameters": [
+          {
+            "name": "reboot",
+            "in": "query",
+            "description": "Take changes that need a reboot: store the config, hand off the Postgres\nprimary if this node holds it, and reboot into the config.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -176,6 +187,17 @@
         ],
         "summary": "What applying a config would change, and how each change takes effect. Runs\nevery check `apply_config` does, signature included.",
         "operationId": "config_diff",
+        "parameters": [
+          {
+            "name": "reboot",
+            "in": "query",
+            "description": "Take changes that need a reboot: store the config, hand off the Postgres\nprimary if this node holds it, and reboot into the config.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -742,6 +764,10 @@
           },
           "node": {
             "type": "string"
+          },
+          "rebooting": {
+            "type": "boolean",
+            "description": "The node is rebooting into the config (`reboot`)."
           }
         }
       },
@@ -862,6 +888,13 @@
           "version"
         ],
         "properties": {
+          "boot_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Changes on every boot."
+          },
           "git_sha": {
             "type": [
               "string",

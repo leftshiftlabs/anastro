@@ -41,6 +41,9 @@ async fn version(State(state): State<NodeState>) -> Json<NodeVersion> {
         node: state.node,
         version: env!("CARGO_PKG_VERSION").into(),
         git_sha: option_env!("ANASTRO_GIT_SHA").map(Into::into),
+        boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|s| s.trim().to_owned()),
     })
 }
 

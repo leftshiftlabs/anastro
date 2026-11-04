@@ -12,11 +12,13 @@ use anastro_config::apply::{Change, Mode, diff, signed_message};
 use anastro_config::{Config, SyncMode};
 use anastro_iroh_transport::{EndpointId, EndpointSet, Signature, write_atomic};
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::sync::{Mutex, watch};
+use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use super::NodeState;
@@ -148,6 +150,15 @@ async fn get_config(State(state): State<NodeState>) -> Result<Json<ActiveConfig>
     }))
 }
 
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct ApplyQuery {
+    /// Take changes that need a reboot: store the config, hand off the Postgres
+    /// primary if this node holds it, and reboot into the config.
+    #[serde(default)]
+    reboot: bool,
+}
+
 /// What applying a config would change, and how each change takes effect. Runs
 /// every check `apply_config` does, signature included.
 #[utoipa::path(
@@ -156,6 +167,7 @@ async fn get_config(State(state): State<NodeState>) -> Result<Json<ActiveConfig>
     tag = "config",
     operation_id = "config_diff",
     extensions(("x-roles" = json!(["cluster:operator"]))),
+    params(ApplyQuery),
     request_body = SignedConfig,
     responses(
         (status = 200, body = ConfigPlan),
@@ -166,24 +178,29 @@ async fn get_config(State(state): State<NodeState>) -> Result<Json<ActiveConfig>
 )]
 async fn config_diff(
     State(state): State<NodeState>,
+    Query(q): Query<ApplyQuery>,
     Json(signed): Json<SignedConfig>,
 ) -> Result<Json<ConfigPlan>, ApiError> {
     let checked = check(state.config.current().as_ref(), &state.node, &signed)?;
     Ok(Json(ConfigPlan {
         node: state.node.clone(),
-        refused: refusal(&checked.changes).or_else(|| lacking(&state, &checked.config)),
+        refused: refusal(&state, &checked.changes, q.reboot)
+            .or_else(|| lacking(&state, &checked.config)),
         changes: checked.changes.iter().map(change).collect(),
     }))
 }
 
 /// Apply a signed config: take each change into effect, then keep the config.
-/// Changes that need a reboot, or can't change at all, refuse the whole config.
+/// Changes that can't change at all refuse the whole config, and so do changes
+/// that need a reboot, unless `reboot` is set: then the node keeps the config
+/// and reboots into it, handing off the Postgres primary first.
 #[utoipa::path(
     put,
     path = "/v1/config",
     tag = "config",
     operation_id = "apply_config",
     extensions(("x-roles" = json!(["cluster:admin"]))),
+    params(ApplyQuery),
     request_body = SignedConfig,
     responses(
         (status = 200, body = ConfigApplied),
@@ -194,11 +211,14 @@ async fn config_diff(
 )]
 async fn apply_config(
     State(state): State<NodeState>,
+    Query(q): Query<ApplyQuery>,
     Json(signed): Json<SignedConfig>,
 ) -> Result<Json<ConfigApplied>, ApiError> {
     let _applying = state.config.applying.lock().await;
     let checked = check(state.config.current().as_ref(), &state.node, &signed)?;
-    if let Some(why) = refusal(&checked.changes).or_else(|| lacking(&state, &checked.config)) {
+    if let Some(why) =
+        refusal(&state, &checked.changes, q.reboot).or_else(|| lacking(&state, &checked.config))
+    {
         return Err(ApiError::new(StatusCode::CONFLICT, why));
     }
     tracing::info!(
@@ -207,7 +227,12 @@ async fn apply_config(
         changes = checked.changes.len(),
         "applying config"
     );
-    let actions = take_effect(&state, &checked.changes, &checked.config).await?;
+    let rebooting = checked.changes.iter().any(|c| c.mode == Mode::Reboot);
+    let actions = if rebooting {
+        hand_off(&state).await?
+    } else {
+        take_effect(&state, &checked.changes, &checked.config).await?
+    };
     let json = serde_json::to_vec_pretty(&signed).expect("config serializes");
     write_atomic(&state.config.path, &json, 0o644).map_err(|e| {
         ApiError::new(
@@ -225,11 +250,45 @@ async fn apply_config(
         .operators
         .send_replace(operator_set(active.as_ref()));
     drop(active);
+    if rebooting {
+        tracing::warn!("rebooting into the new config");
+        tokio::spawn(async {
+            // Let the reply go out first.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if let Err(e) = run(Command::new("systemctl").arg("reboot")).await {
+                tracing::error!(error = ?e.detail, "rebooting");
+            }
+        });
+    }
     Ok(Json(ConfigApplied {
         node: state.node.clone(),
         changes: checked.changes.iter().map(change).collect(),
         actions,
+        rebooting,
     }))
+}
+
+/// Before rebooting: if this node's Postgres is the primary, switch over so
+/// the cluster doesn't wait out a failover. Everything else takes the new
+/// config as the node boots.
+async fn hand_off(state: &NodeState) -> Result<Vec<String>, ApiError> {
+    let mut actions = Vec::new();
+    if let Postgres::Patroni { url, http } = &state.postgres {
+        let me = member(url, http).await?;
+        let name = me["patroni"]["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        if matches!(me["role"].as_str(), Some("primary" | "master")) {
+            let to = postgres::switchover(url, http, &name, None).await?;
+            actions.push(format!(
+                "switched over from {name} to {}",
+                to.as_deref().unwrap_or("a standby")
+            ));
+        }
+    }
+    actions.push("rebooting into the new config".into());
+    Ok(actions)
 }
 
 struct Checked {
@@ -338,7 +397,7 @@ fn lacking(state: &NodeState, cfg: &Config) -> Option<String> {
     })
 }
 
-fn refusal(changes: &[Change]) -> Option<String> {
+fn refusal(state: &NodeState, changes: &[Change], reboot: bool) -> Option<String> {
     let paths = |mode| {
         changes
             .iter()
@@ -347,13 +406,17 @@ fn refusal(changes: &[Change]) -> Option<String> {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let (immutable, reboot) = (paths(Mode::Immutable), paths(Mode::Reboot));
+    let (immutable, reboot_paths) = (paths(Mode::Immutable), paths(Mode::Reboot));
     if !immutable.is_empty() {
         Some(format!("can't change on a running cluster: {immutable}"))
-    } else if !reboot.is_empty() {
+    } else if reboot_paths.is_empty() {
+        None
+    } else if !reboot {
         Some(format!(
-            "takes effect only after a reboot, which machined can't do yet: {reboot}"
+            "takes effect only after a reboot: {reboot_paths}; apply with --reboot"
         ))
+    } else if state.layout.is_none() {
+        Some("machined doesn't manage this node, so it can't reboot it".into())
     } else {
         None
     }

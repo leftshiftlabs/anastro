@@ -155,7 +155,10 @@ def base_backups(m, node=None):
     return [line.split()[0] for line in out.splitlines() if line.startswith("base_")]
 
 
-start_all()
+# Nodes reboot themselves to take some config changes; QEMU must let them.
+for m in nodes.values():
+    m.start(allow_reboot=True)
+s3.start()
 
 with subtest("secrets: nodes come up sealed; unseal starts them"):
     ids = node_ids()
@@ -347,7 +350,7 @@ with subtest("primary crash: Patroni fails over, apid follows the new primary"):
     write(survivors[0])
 
 with subtest("old primary rejoins as a replica"):
-    nodes[old].start()
+    nodes[old].start(allow_reboot=True)
     wait_cluster(survivors[0], 2)
     healthy(nodes[old])
     # Disks survive the crash, so cp1 still has the operator's client files.
@@ -359,3 +362,39 @@ with subtest("old primary rejoins as a replica"):
         assert out.startswith(f"{leader(cp1)}: base backup"), out
     kept = base_backups(cp1)
     assert len(kept) == 2 and first not in kept, kept
+
+with subtest("config: a change that needs a reboot rolls through every node, one reboot at a time"):
+    ids = node_ids()
+    entries = ", ".join(
+        f'{{ name = "{n}", node_id = "{ids[n]}", addrs = ["192.168.1.{i}:7444"] }}'
+        for i, n in enumerate(nodes, start=1)
+    )
+    client = f'current = "s"\n[contexts.s]\nnodes = [{entries}]\n'
+    s3.succeed(f"mkdir -p /root/s3 && printf %s {shlex.quote(client)} > /root/s3/client.toml")
+    write_operator_key(s3, "/root/s3/operator.key")
+    # The repo as cp1's operator last applied it, plus a second address per node.
+    s3.succeed("cp -rL /etc/anastro-repo /root/repo && chmod -R u+w /root/repo")
+    current = cp1.succeed("cat /root/repo/anastro.toml")
+    s3.succeed(f"printf %s {shlex.quote(current)} > /root/repo/anastro.toml")
+    for i, n in enumerate(nodes, start=1):
+        s3.succeed(
+            f"sed -i 's|^addresses = \\[\"192.168.1.{i}/24\"\\]|addresses = [\"192.168.1.{i}/24\", \"192.168.1.{i + 10}/24\"]|'"
+            f" /root/repo/nodes/{n}.toml"
+        )
+    s3ctl = "anastroctl --anastroconfig /root/s3/client.toml -C /root/repo"
+    out = s3.fail(f"{s3ctl} apply 2>&1")
+    assert "apply with --reboot" in out, out
+    before = leader(cp1)
+    out = s3.succeed(f"{s3ctl} apply --reboot", timeout=1800)
+    print(out)
+    assert out.count("rebooting into the new config") == 3 and out.count("back up") == 3, out
+    assert f"switched over from {before}" in out, out
+    # The driver lost each shell to its reboot.
+    for i, m in enumerate(nodes.values(), start=1):
+        m.connected = False
+        m.connect()
+        m.succeed(f"ip -4 addr show eth1 | grep -q 192.168.1.{i + 10}/24")
+    wait_cluster(cp1, 2)
+    for m in nodes.values():
+        healthy(m)
+    write(cp1)

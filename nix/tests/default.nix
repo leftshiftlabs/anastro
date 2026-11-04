@@ -25,6 +25,9 @@ in
       { pkgs, ... }:
       {
         networking.firewall.allowedTCPPorts = [ 9000 ];
+        # Drives the rolling reboot, since every cluster node goes down in it.
+        environment.systemPackages = [ (pkgs.callPackage ../package.nix { }) ];
+        environment.etc."anastro-repo".source = ../clusters/ha;
         systemd.tmpfiles.rules = [ "d /var/lib/s3/anastro-backups 0755 root root -" ];
         systemd.services.versitygw = {
           wantedBy = [ "multi-user.target" ];

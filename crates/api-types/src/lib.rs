@@ -133,6 +133,8 @@ pub struct NodeVersion {
     pub node: String,
     pub version: String,
     pub git_sha: Option<String>,
+    /// Changes on every boot.
+    pub boot_id: Option<String>,
 }
 
 /// Which secrets a node's config needs (§8), and which it lacks.
@@ -315,6 +317,9 @@ pub struct ConfigApplied {
     pub changes: Vec<ConfigChange>,
     /// What the node did, in order.
     pub actions: Vec<String>,
+    /// The node is rebooting into the config (`reboot`).
+    #[serde(default)]
+    pub rebooting: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

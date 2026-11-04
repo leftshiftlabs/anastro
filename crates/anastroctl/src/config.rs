@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use anastro_api_types::{
-    ActiveConfig, ConfigApplied, ConfigChange, ConfigPlan, MaintenanceInfo, PostgresMode,
-    PostgresStatus, SignedConfig,
+    ActiveConfig, ConfigApplied, ConfigChange, ConfigPlan, MaintenanceInfo, NodeHealth,
+    NodeVersion, PostgresMode, PostgresStatus, SignedConfig,
 };
 use anastro_config::Repo;
 use anastro_config::apply::signed_message;
@@ -69,14 +69,17 @@ pub async fn get(session: &Session, node: &str) -> anyhow::Result<()> {
 /// Sign each node's config from the repo, check it against every node, then
 /// apply it one node at a time, the Postgres leader last (§4.5). Nothing is
 /// applied unless every node accepts its config; the rollout stops at the first
-/// node that fails.
+/// node that fails. With `reboot`, nodes take changes that need a reboot by
+/// rebooting, and the rollout waits for each to come back before the next.
 pub async fn apply(
     session: &Session,
     repo: &Repo,
     key: &SecretKey,
     names: &[String],
     dry_run: bool,
+    reboot: bool,
 ) -> anyhow::Result<bool> {
+    let query = if reboot { "?reboot=true" } else { "" };
     let nodes = leader_last(session, session.nodes(names)?).await;
     let issued_at = time::OffsetDateTime::now_utc().unix_timestamp();
     let signed = nodes
@@ -90,7 +93,7 @@ pub async fn apply(
             .call_node(
                 Some(&node.name),
                 Method::POST,
-                "/v1/config/diff",
+                &format!("/v1/config/diff{query}"),
                 Some(&serde_json::to_value(s)?),
             )
             .await?;
@@ -105,11 +108,19 @@ pub async fn apply(
     }
 
     for (i, (node, s)) in nodes.iter().zip(&signed).enumerate() {
+        let boot = if reboot {
+            session
+                .call_node::<NodeVersion>(Some(&node.name), Method::GET, "/v1/version", None)
+                .await?
+                .boot_id
+        } else {
+            None
+        };
         let applied: ConfigApplied = session
             .call_node(
                 Some(&node.name),
                 Method::PUT,
-                "/v1/config",
+                &format!("/v1/config{query}"),
                 Some(&serde_json::to_value(s)?),
             )
             .await
@@ -132,8 +143,54 @@ pub async fn apply(
         for action in &applied.actions {
             println!("  {action}");
         }
+        if applied.rebooting {
+            wait_back(session, node, boot.as_deref()).await?;
+            println!("  back up");
+        }
     }
     Ok(true)
+}
+
+/// Wait for a rebooting node to come back: a new boot, every service up, and
+/// in HA mode its Postgres running again in the cluster.
+async fn wait_back(session: &Session, node: &NodeRef, boot: Option<&str>) -> anyhow::Result<()> {
+    let name = Some(node.name.as_str());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(900);
+    let mut step = "reboot";
+    while std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let ready = match step {
+            "reboot" => session
+                .call_node::<NodeVersion>(name, Method::GET, "/v1/version", None)
+                .await
+                .is_ok_and(|v| v.boot_id.as_deref() != boot),
+            "services" => session
+                .call_node::<NodeHealth>(name, Method::GET, "/v1/health", None)
+                .await
+                .is_ok(),
+            _ => session
+                .call_node::<PostgresStatus>(name, Method::GET, "/v1/postgres", None)
+                .await
+                .is_ok_and(|s| {
+                    s.mode != PostgresMode::Ha
+                        || s.members.iter().any(|m| {
+                            m.name == node.name
+                                && matches!(m.state.as_str(), "running" | "streaming")
+                        })
+                }),
+        };
+        if ready {
+            step = match step {
+                "reboot" => "services",
+                "services" => "postgres",
+                _ => return Ok(()),
+            };
+        }
+    }
+    bail!(
+        "{}: didn't come back from its reboot (waiting for {step})",
+        node.name
+    )
 }
 
 /// In HA mode, the leader goes last, so a restart-mode change restarts every

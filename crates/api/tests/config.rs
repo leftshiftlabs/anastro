@@ -221,15 +221,27 @@ async fn changes_it_cant_make_are_refused() {
         Method::PUT,
         "/v1/config",
         n.admin,
+        Some(&sign(&k, rebooting.clone(), 1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let detail = body["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("node.boot.secure_boot") && detail.contains("--reboot"),
+        "{body}"
+    );
+    // Asking for the reboot isn't enough where machined can't reboot the node.
+    let (status, body) = call(
+        &n.app,
+        Method::PUT,
+        "/v1/config?reboot=true",
+        n.admin,
         Some(&sign(&k, rebooting, 1)),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(
-        body["detail"]
-            .as_str()
-            .unwrap()
-            .contains("node.boot.secure_boot"),
+        body["detail"].as_str().unwrap().contains("can't reboot"),
         "{body}"
     );
     assert_eq!(

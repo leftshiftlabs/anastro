@@ -455,7 +455,7 @@ All delivered configs are **signed by an operator key**; nodes reject unsigned o
 
 `--dry-run` shows the plan without applying. Applies across nodes are rolling by default (`--max-unavailable 1`).
 
-`anastroctl apply` first checks every node's config with `ConfigDiff`, which verifies the signature too. If any node would refuse its config, nothing is applied. It then applies node by node, with the Postgres leader last. For a `restart` field in HA mode, the setting goes into Patroni's cluster config, each replica restarts in place, and the leader switches over before restarting. The cluster keeps a primary throughout. A node changes a running service only for fields that service reads; fields no service reads yet are stored for when one does. Until `machined` can reboot into a new config (§9.3), `reboot` changes are refused like `immutable` ones.
+`anastroctl apply` first checks every node's config with `ConfigDiff`, which verifies the signature too. If any node would refuse its config, nothing is applied. It then applies node by node, with the Postgres leader last. For a `restart` field in HA mode, the setting goes into Patroni's cluster config, each replica restarts in place, and the leader switches over before restarting. The cluster keeps a primary throughout. A node changes a running service only for fields that service reads; fields no service reads yet are stored for when one does. Without `--reboot`, `reboot` changes are refused. With it, each node stores its config, switches the Postgres primary away if it holds it, and reboots into the config; `anastroctl` waits for the node to come back (a new boot ID, every service up, and in HA mode its Postgres running in the cluster) before the next, leader last.
 
 ---
 
