@@ -36,6 +36,12 @@ in
       default = "/dev/vda";
       description = "The disk the image boots from, where first boot adds /var.";
     };
+
+    slotSize = lib.mkOption {
+      type = lib.types.str;
+      default = "3G";
+      description = "Size of each store slot (A and B): room for the largest release.";
+    };
   };
 
   config = {
@@ -47,6 +53,8 @@ in
     image.repart = {
       enable = true;
       name = "anastro";
+      # anastro_<version>.store.raw: the store slot's contents, for upgrades.
+      split = true;
       partitions = {
         "00-esp" = {
           contents = {
@@ -62,7 +70,7 @@ in
             Type = "esp";
             Format = "vfat";
             Label = "ESP";
-            SizeMinBytes = "256M";
+            SizeMinBytes = "512M";
           };
         };
         "20-store" = {
@@ -73,6 +81,7 @@ in
             Format = "erofs";
             Label = storeLabel;
             Minimize = "best";
+            SplitName = "store";
           };
         };
       };
@@ -107,10 +116,26 @@ in
         '';
       };
     };
-    systemd.repart.partitions."30-var" = {
-      Type = "var";
-      Format = "ext4";
-      Label = "var";
+    # Slot A is the image's store partition, grown to the slot size; slot B
+    # starts empty, for the first upgrade to fill (systemd-sysupdate).
+    systemd.repart.partitions = {
+      "00-esp".Type = "esp";
+      "20-store-a" = {
+        Type = "usr";
+        SizeMinBytes = cfg.slotSize;
+        SizeMaxBytes = cfg.slotSize;
+      };
+      "21-store-b" = {
+        Type = "usr";
+        Label = "_empty";
+        SizeMinBytes = cfg.slotSize;
+        SizeMaxBytes = cfg.slotSize;
+      };
+      "30-var" = {
+        Type = "var";
+        Format = "ext4";
+        Label = "var";
+      };
     };
 
     fileSystems = {
@@ -129,6 +154,53 @@ in
         fsType = "ext4";
         neededForBoot = true;
       };
+      # For systemd-sysupdate's new UKIs and systemd-bless-boot.
+      "/efi" = {
+        device = "/dev/disk/by-partlabel/ESP";
+        fsType = "vfat";
+        options = [
+          "umask=0077"
+          "x-systemd.automount"
+          "noauto"
+        ];
+      };
+    };
+
+    # A release: the UKI and the store slot's contents, as systemd-sysupdate
+    # fetches them (POST /v1/upgrade).
+    system.build.release = pkgs.runCommand "anastro-release-${cfg.version}" { } ''
+      mkdir $out
+      cp ${config.system.build.uki}/${ukiFile} $out/
+      cp ${config.system.build.image}/anastro_${cfg.version}.store.raw $out/
+      (cd $out && sha256sum * > SHA256SUMS)
+    '';
+
+    # A new version boots with three tries (systemd-boot counts them down). It
+    # is blessed once machined reports the node healthy; until then the boot
+    # isn't complete, and a node that doesn't get healthy reboots, until
+    # systemd-boot falls back to the version before.
+    systemd.services.anastro-healthy = {
+      description = "Wait for the node to be healthy before blessing this boot";
+      requiredBy = [ "boot-complete.target" ];
+      before = [ "boot-complete.target" ];
+      after = [ "anastro-machined.service" ];
+      unitConfig = {
+        # Only on a boot being counted: a blessed version never reboots itself.
+        ConditionPathExists = "/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+        FailureAction = "reboot";
+      };
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        for _ in $(seq 1 300); do
+          [ -e /run/anastro/healthy ] && exit 0
+          sleep 1
+        done
+        echo "the node didn't get healthy in 5 minutes" >&2
+        exit 1
+      '';
     };
 
     boot.loader.grub.enable = false;

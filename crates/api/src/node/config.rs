@@ -229,7 +229,9 @@ async fn apply_config(
     );
     let rebooting = checked.changes.iter().any(|c| c.mode == Mode::Reboot);
     let actions = if rebooting {
-        hand_off(&state).await?
+        let mut actions = hand_off(&state).await?;
+        actions.push("rebooting into the new config".into());
+        actions
     } else {
         take_effect(&state, &checked.changes, &checked.config).await?
     };
@@ -252,13 +254,7 @@ async fn apply_config(
     drop(active);
     if rebooting {
         tracing::warn!("rebooting into the new config");
-        tokio::spawn(async {
-            // Let the reply go out first.
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            if let Err(e) = run(Command::new("systemctl").arg("reboot")).await {
-                tracing::error!(error = ?e.detail, "rebooting");
-            }
-        });
+        reboot_soon();
     }
     Ok(Json(ConfigApplied {
         node: state.node.clone(),
@@ -271,7 +267,7 @@ async fn apply_config(
 /// Before rebooting: if this node's Postgres is the primary, switch over so
 /// the cluster doesn't wait out a failover. Everything else takes the new
 /// config as the node boots.
-async fn hand_off(state: &NodeState) -> Result<Vec<String>, ApiError> {
+pub(super) async fn hand_off(state: &NodeState) -> Result<Vec<String>, ApiError> {
     let mut actions = Vec::new();
     if let Postgres::Patroni { url, http } = &state.postgres {
         let me = member(url, http).await?;
@@ -287,8 +283,17 @@ async fn hand_off(state: &NodeState) -> Result<Vec<String>, ApiError> {
             ));
         }
     }
-    actions.push("rebooting into the new config".into());
     Ok(actions)
+}
+
+/// Reboot a moment after the reply has gone out.
+pub(super) fn reboot_soon() {
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if let Err(e) = run(Command::new("systemctl").arg("reboot")).await {
+            tracing::error!(error = ?e.detail, "rebooting");
+        }
+    });
 }
 
 struct Checked {

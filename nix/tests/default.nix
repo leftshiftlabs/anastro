@@ -19,14 +19,29 @@ in
     name = "ha";
     configDir = ../clusters/ha;
     testScript = builtins.readFile ./ha.py;
+    # Image versions to upgrade to: 3 never gets healthy, so it rolls back.
+    releases = {
+      "2" = { };
+      "3" = {
+        systemd.services.anastro-healthy.script = pkgs.lib.mkForce "exit 1";
+      };
+    };
     # S3 for backups (§7), at 192.168.1.4: versitygw over a directory, where
     # each bucket is a directory and each object a file.
     extraNodes.s3 =
       { pkgs, ... }:
       {
-        networking.firewall.allowedTCPPorts = [ 9000 ];
+        # S3 on 9000; releases to upgrade to on 8082 and 8083.
+        networking.firewall.allowedTCPPorts = [
+          9000
+          8082
+          8083
+        ];
         # Drives the rolling reboot, since every cluster node goes down in it.
-        environment.systemPackages = [ (pkgs.callPackage ../package.nix { }) ];
+        environment.systemPackages = [
+          (pkgs.callPackage ../package.nix { })
+          pkgs.python3
+        ];
         environment.etc."anastro-repo".source = ../clusters/ha;
         systemd.tmpfiles.rules = [ "d /var/lib/s3/anastro-backups 0755 root root -" ];
         systemd.services.versitygw = {

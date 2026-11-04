@@ -9,6 +9,7 @@ mod postgres;
 mod secrets;
 pub mod services;
 mod system;
+mod upgrade;
 
 use std::sync::Arc;
 
@@ -67,5 +68,6 @@ pub fn router() -> OpenApiRouter<NodeState> {
         .merge(config::router())
         .merge(backup::router())
         .merge(secrets::router())
+        .merge(upgrade::router())
         .merge(postgres::router())
 }

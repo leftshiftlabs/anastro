@@ -135,6 +135,31 @@ pub struct NodeVersion {
     pub git_sha: Option<String>,
     /// Changes on every boot.
     pub boot_id: Option<String>,
+    /// The OS image version this boot runs (`IMAGE_VERSION`).
+    pub image_version: Option<String>,
+    /// The boot reached `boot-complete.target`: a new version's boot is
+    /// blessed only then (§9.3).
+    #[serde(default)]
+    pub boot_complete: bool,
+}
+
+/// Move a node to another OS image version (§9.3).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UpgradeRequest {
+    /// Where the release is: a directory holding `anastro_<version>.efi`,
+    /// `anastro_<version>.store.raw` and `SHA256SUMS`.
+    pub url: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UpgradeResult {
+    pub node: String,
+    pub from: Option<String>,
+    pub to: String,
+    pub actions: Vec<String>,
+    /// The node is rebooting into the new version.
+    pub rebooting: bool,
 }
 
 /// Which secrets a node's config needs (§8), and which it lacks.

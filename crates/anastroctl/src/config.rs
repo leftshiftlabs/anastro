@@ -4,7 +4,7 @@ use std::path::Path;
 
 use anastro_api_types::{
     ActiveConfig, ConfigApplied, ConfigChange, ConfigPlan, MaintenanceInfo, NodeHealth,
-    NodeVersion, PostgresMode, PostgresStatus, SignedConfig,
+    NodeVersion, PostgresMode, PostgresStatus, SignedConfig, UpgradeRequest, UpgradeResult,
 };
 use anastro_config::Repo;
 use anastro_config::apply::signed_message;
@@ -151,8 +151,60 @@ pub async fn apply(
     Ok(true)
 }
 
-/// Wait for a rebooting node to come back: a new boot, every service up, and
-/// in HA mode its Postgres running again in the cluster.
+/// Upgrade each node to `version` from `url`, one at a time, the Postgres
+/// leader last; each must come back healthy on the new version before the next.
+pub async fn upgrade(
+    session: &Session,
+    names: &[String],
+    url: &str,
+    version: &str,
+) -> anyhow::Result<()> {
+    let nodes = leader_last(session, session.nodes(names)?).await;
+    let body = serde_json::to_value(UpgradeRequest {
+        url: url.into(),
+        version: version.into(),
+    })?;
+    for node in &nodes {
+        let name = Some(node.name.as_str());
+        let boot = session
+            .call_node::<NodeVersion>(name, Method::GET, "/v1/version", None)
+            .await?
+            .boot_id;
+        let result: UpgradeResult = session
+            .call_node(name, Method::POST, "/v1/upgrade", Some(&body))
+            .await?;
+        println!(
+            "{}: {} -> {}",
+            node.name,
+            result.from.as_deref().unwrap_or("?"),
+            result.to
+        );
+        for action in &result.actions {
+            println!("  {action}");
+        }
+        if !result.rebooting {
+            continue;
+        }
+        wait_back(session, node, boot.as_deref()).await?;
+        let now = session
+            .call_node::<NodeVersion>(name, Method::GET, "/v1/version", None)
+            .await?
+            .image_version;
+        if now.as_deref() != Some(version) {
+            bail!(
+                "{}: rolled back to version {} (the new one didn't get healthy); stopping",
+                node.name,
+                now.as_deref().unwrap_or("?")
+            );
+        }
+        println!("  back up on version {version}");
+    }
+    Ok(())
+}
+
+/// Wait for a rebooting node to come back: a new boot that completed (so a
+/// new version was kept or rolled back), every service up, and in HA mode its
+/// Postgres running again in the cluster.
 async fn wait_back(session: &Session, node: &NodeRef, boot: Option<&str>) -> anyhow::Result<()> {
     let name = Some(node.name.as_str());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(900);
@@ -163,7 +215,7 @@ async fn wait_back(session: &Session, node: &NodeRef, boot: Option<&str>) -> any
             "reboot" => session
                 .call_node::<NodeVersion>(name, Method::GET, "/v1/version", None)
                 .await
-                .is_ok_and(|v| v.boot_id.as_deref() != boot),
+                .is_ok_and(|v| v.boot_id.as_deref() != boot && v.boot_complete),
             "services" => session
                 .call_node::<NodeHealth>(name, Method::GET, "/v1/health", None)
                 .await

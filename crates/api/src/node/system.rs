@@ -44,6 +44,14 @@ async fn version(State(state): State<NodeState>) -> Json<NodeVersion> {
         boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
             .ok()
             .map(|s| s.trim().to_owned()),
+        image_version: image_version(),
+        // A boot systemd-boot isn't counting has nothing to bless.
+        boot_complete: !std::path::Path::new(BOOT_COUNT_VAR).exists()
+            || Command::new("systemctl")
+                .args(["is-active", "--quiet", "boot-complete.target"])
+                .status()
+                .await
+                .is_ok_and(|s| s.success()),
     })
 }
 
@@ -297,6 +305,19 @@ fn parse_show(name: &str, unit: &str, text: &str) -> ServiceInfo {
 fn internal(e: impl std::fmt::Display) -> ApiError {
     tracing::error!(error = %e, "node operation");
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+/// Set by systemd-boot when it boots an entry with tries left.
+const BOOT_COUNT_VAR: &str =
+    "/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+
+/// `IMAGE_VERSION` from os-release.
+pub(super) fn image_version() -> Option<String> {
+    std::fs::read_to_string("/etc/os-release")
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("IMAGE_VERSION="))
+        .map(|v| v.trim_matches('"').to_owned())
 }
 
 #[cfg(test)]

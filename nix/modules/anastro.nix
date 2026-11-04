@@ -230,6 +230,7 @@ in
         ANASTRO_POSTGRES_BIN = "${postgresql}/bin";
         ANASTRO_POST_BOOTSTRAP = "${postBootstrap}";
         ANASTRO_WALG = lib.getExe walg;
+        ANASTRO_SYSUPDATE = "${config.systemd.package}/lib/systemd/systemd-sysupdate";
         RUST_LOG = "info";
       };
       serviceConfig = {

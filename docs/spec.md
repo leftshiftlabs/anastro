@@ -942,6 +942,15 @@ sequenceDiagram
 
 `anastroctl upgrade --all` upgrades replicas first and the current Postgres primary last (after a switchover), one node at a time, halting on the first failure.
 
+What's built so far:
+
+- **Slots.** The image's store partition is slot A. On first boot the initrd grows it to `slotSize` and adds an empty slot B (`_empty`) beside it, before `/var`.
+- **A release** is a directory holding `anastro_<ver>.efi`, `anastro_<ver>.store.raw` (the store slot's contents) and `SHA256SUMS`; `nix build` gives it as `system.build.release`.
+- **`POST /v1/upgrade {url, version}`** (node API, `cluster:admin`) runs systemd-sysupdate. It writes the store into the inactive slot, labeled `anastro_<ver>`, and the UKI onto the ESP as `anastro_<ver>+3-0.efi`, keeping two versions. It then switches the Postgres primary away if this node holds it, and reboots.
+- **Blessing.** systemd-boot boots the newest entry with tries left. On such a counted boot, `anastro-healthy` holds `boot-complete.target` until `machined` marks every service up, and systemd-bless-boot then drops the counter. If that doesn't happen within five minutes, the node reboots. After three tries systemd-boot boots the version before.
+- **`anastroctl upgrade --url … --version …`** rolls node by node, leader last. It waits for each node to come back on a completed boot, and stops if one comes back on the old version.
+- **Not yet:** signature verification (releases are checked against `SHA256SUMS` only), OCI distribution, the etcd and Postgres checks in the health gate, and `--all`'s automatic discovery of the latest release.
+
 ### 9.4 Replace a dead node
 
 ```

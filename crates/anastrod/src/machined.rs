@@ -105,6 +105,14 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_WALG", required_if_eq("manage_services", "true"))]
     walg: Option<PathBuf>,
 
+    /// systemd-sysupdate, which writes upgrades to the inactive slot (§9.3).
+    #[arg(
+        long,
+        env = "ANASTRO_SYSUPDATE",
+        required_if_eq("manage_services", "true")
+    )]
+    sysupdate: Option<PathBuf>,
+
     /// Accept iroh connections from endpoints that aren't enrolled. They are still
     /// anonymous to both APIs. Local development only.
     #[arg(long)]
@@ -134,6 +142,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         postgres_bin: args.postgres_bin.clone().expect("required"),
         post_bootstrap: args.post_bootstrap.clone().expect("required"),
         walg: args.walg.clone().expect("required"),
+        sysupdate: args.sysupdate.clone().expect("required"),
         unit_dir: "/run/systemd/system".into(),
         network_dir: "/run/systemd/network".into(),
     });

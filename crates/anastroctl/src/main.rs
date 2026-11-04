@@ -164,6 +164,20 @@ enum Cmd {
         #[arg(long, default_value_t = 100)]
         lines: u32,
     },
+    /// Move nodes to another OS image version, one at a time, the Postgres
+    /// leader last (§9.3). A node that doesn't get healthy on it falls back to
+    /// the version before, and the rollout stops.
+    Upgrade {
+        /// Where the release is: a directory with anastro_<version>.efi,
+        /// anastro_<version>.store.raw and SHA256SUMS.
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        version: String,
+        /// Only these nodes (default: all in the context).
+        #[arg(short = 'n', long = "node")]
+        nodes: Vec<String>,
+    },
     /// The database cluster.
     Postgres {
         #[command(subcommand)]
@@ -412,6 +426,17 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             secrets::save(&repo, &bundle)?;
             eprintln!("wrote {}; commit it", secrets::BUNDLE);
             Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Upgrade {
+            url,
+            version,
+            nodes,
+        } => {
+            // Upgrading takes an admin; the operator key is one on every node.
+            let session = open(true).await?;
+            let result = config::upgrade(&session, &nodes, &url, &version).await;
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
         }
         Cmd::Unseal { nodes } => {
             let repo = Repo::load(&cli.dir)?;

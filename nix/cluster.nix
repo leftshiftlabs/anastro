@@ -17,6 +17,10 @@
   seedDisks ? true,
   # Machines besides the cluster's nodes, numbered after them.
   extraNodes ? { },
+  # Later image versions to upgrade to (§9.3): version -> a module changing
+  # the image. Each is the first node's image at that version, served to the
+  # test script as RELEASES[version] (a directory of release artifacts).
+  releases ? { },
 }:
 
 let
@@ -34,7 +38,10 @@ let
     n:
     lib.head (
       lib.splitString "/" (
-        lib.head (lib.head (builtins.fromTOML (builtins.readFile (configDir + "/nodes/${n}.toml"))).node.network.interfaces).addresses
+        lib.head
+          (lib.head
+            (builtins.fromTOML (builtins.readFile (configDir + "/nodes/${n}.toml"))).node.network.interfaces
+          ).addresses
       )
     );
 
@@ -62,6 +69,51 @@ let
         mkfs.vfat -n ANASTROCFG $out
         mcopy -i $out config.json ::config.json
       '';
+
+  # A node's machine, from its node file.
+  nodeModule =
+    node:
+    { config, ... }:
+    {
+      imports = [
+        ./modules/anastro.nix
+      ]
+      ++ (if dev then [ ./dev/node.nix ] else [ ./modules/image.nix ]);
+      services.anastro.enable = true;
+
+      # Tests boot the node image from a disk (nix/modules/image.nix), the
+      # first node's for every node: see bootFromImage. The dev cluster
+      # boots its kernel directly, for quick rebuilds.
+      virtualisation.directBoot.enable = lib.mkIf (!dev) false;
+      virtualisation.mountHostNixStore = lib.mkIf (!dev) false;
+      virtualisation.useEFIBoot = lib.mkIf (!dev) true;
+      virtualisation.fileSystems = lib.mkIf (!dev) (lib.mkVMOverride { });
+
+      assertions = [
+        {
+          assertion = nodeAddr node == config.networking.primaryIPAddress;
+          message = "nodes/${node}.toml: address must be ${config.networking.primaryIPAddress} (192.168.1.<n>, nodes numbered in name order)";
+        }
+      ];
+
+      # machined configures eth1 from the node file, not the test framework.
+      networking.interfaces = lib.mkForce { };
+
+      # The operator's checkout, for tests that edit and apply it.
+      environment.etc."anastro-repo".source = configDir;
+
+      virtualisation.qemu.options = lib.optionals (!dev && seedDisks) [
+        "-drive if=none,id=anastrocfg,format=raw,readonly=on,file=${seedDisk node}"
+        "-device virtio-blk-pci,drive=anastrocfg"
+      ];
+      systemd.services.anastro-machined.environment = lib.mkIf dev {
+        ANASTRO_CONFIG_SEED = "/anastro-dev/seeds/${node}.json";
+      };
+
+      # The dev age identity, which decrypts the clusters' secrets.age for
+      # `anastroctl unseal` (§8). Publicly known: VMs only.
+      environment.etc."anastro-dev/age.key".source = ./dev/age.key;
+    };
 in
 pkgs.testers.runNixOSTest {
   name = "anastro-${name}";
@@ -81,50 +133,20 @@ pkgs.testers.runNixOSTest {
     };
 
   nodes =
-    lib.genAttrs nodeNames (
-      node:
-      { config, ... }:
-      {
+    lib.genAttrs nodeNames nodeModule
+    # Never started: named v<version> to sort after the cluster's nodes and
+    # extraNodes, keeping their addresses.
+    // lib.mapAttrs' (
+      version: module:
+      lib.nameValuePair "v${version}" {
         imports = [
-          ./modules/anastro.nix
-        ]
-        ++ (if dev then [ ./dev/node.nix ] else [ ./modules/image.nix ]);
-        services.anastro.enable = true;
-
-        # Tests boot the node image from a disk (nix/modules/image.nix), the
-        # first node's for every node: see bootFromImage. The dev cluster
-        # boots its kernel directly, for quick rebuilds.
-        virtualisation.directBoot.enable = lib.mkIf (!dev) false;
-        virtualisation.mountHostNixStore = lib.mkIf (!dev) false;
-        virtualisation.useEFIBoot = lib.mkIf (!dev) true;
-        virtualisation.fileSystems = lib.mkIf (!dev) (lib.mkVMOverride { });
-
-        assertions = [
-          {
-            assertion = nodeAddr node == config.networking.primaryIPAddress;
-            message = "nodes/${node}.toml: address must be ${config.networking.primaryIPAddress} (192.168.1.<n>, nodes numbered in name order)";
-          }
+          (nodeModule (lib.head nodeNames))
+          module
         ];
-
-        # machined configures eth1 from the node file, not the test framework.
-        networking.interfaces = lib.mkForce { };
-
-        # The operator's checkout, for tests that edit and apply it.
-        environment.etc."anastro-repo".source = configDir;
-
-        virtualisation.qemu.options = lib.optionals (!dev && seedDisks) [
-          "-drive if=none,id=anastrocfg,format=raw,readonly=on,file=${seedDisk node}"
-          "-device virtio-blk-pci,drive=anastrocfg"
-        ];
-        systemd.services.anastro-machined.environment = lib.mkIf dev {
-          ANASTRO_CONFIG_SEED = "/anastro-dev/seeds/${node}.json";
-        };
-
-        # The dev age identity, which decrypts the clusters' secrets.age for
-        # `anastroctl unseal` (§8). Publicly known: VMs only.
-        environment.etc."anastro-dev/age.key".source = ./dev/age.key;
+        anastro.image.version = version;
+        assertions = lib.mkForce [ ];
       }
-    )
+    ) releases
     // extraNodes;
 
   testScript =
@@ -150,7 +172,7 @@ pkgs.testers.runNixOSTest {
                           "${first.virtualisation.qemu.package}/bin/qemu-img",
                           "create", "-f", "qcow2", "-F", "raw",
                           "-b", "${first.system.build.image}/${first.image.filePath}",
-                          str(disk), "8G",
+                          str(disk), "12G",
                       ],
                       check=True,
                   )
@@ -165,6 +187,12 @@ pkgs.testers.runNixOSTest {
 
       for machine in [${lib.concatStringsSep ", " nodeNames}]:
           boot_from_image(machine)
+
+      RELEASES = {${
+        lib.concatStringsSep ", " (
+          lib.mapAttrsToList (v: _: ''"${v}": "${nodes."v${v}".system.build.release}"'') releases
+        )
+      }}
 
     ''
     + testScript;

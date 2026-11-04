@@ -34,6 +34,8 @@ pub struct Layout {
     pub post_bootstrap: PathBuf,
     /// Postgres's archive command runs it: `<walg> wal-push %p`.
     pub walg: PathBuf,
+    /// systemd-sysupdate, for upgrades (§9.3).
+    pub sysupdate: PathBuf,
     /// systemd drop-ins (`/run/systemd/system`).
     pub unit_dir: PathBuf,
     /// systemd-networkd runtime files (`/run/systemd/network`).
@@ -587,7 +589,8 @@ pub fn spawn_converge(state: super::NodeState) {
             };
             let result = async {
                 let plan = plan(&cfg, &layout)?;
-                converge(&cfg, &plan, &layout).await
+                converge(&cfg, &plan, &layout).await?;
+                mark_healthy(&plan, &layout).await
             }
             .await;
             if let Err(e) = result {
@@ -595,6 +598,28 @@ pub fn spawn_converge(state: super::NodeState) {
             }
         }
     });
+}
+
+/// `/run/anastro/healthy` once every service the node runs is active: what
+/// blesses a new version's boot (the image's `anastro-healthy` unit, §9.3).
+async fn mark_healthy(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
+    let marker = layout.run_dir.join("healthy");
+    if marker.exists() {
+        return Ok(());
+    }
+    for (_, unit) in &plan.services {
+        let active = Command::new("systemctl")
+            .args(["is-active", "--quiet", unit])
+            .status()
+            .await?
+            .success();
+        if !active {
+            return Ok(());
+        }
+    }
+    std::fs::write(&marker, "")?;
+    tracing::info!("every service is up");
+    Ok(())
 }
 
 async fn converge(cfg: &Config, plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
@@ -675,6 +700,7 @@ mod tests {
             postgres_bin: "/pg/bin".into(),
             post_bootstrap: "/pb".into(),
             walg: "/walg".into(),
+            sysupdate: "/sysupdate".into(),
             unit_dir: "/run/systemd/system".into(),
             network_dir: "/run/systemd/network".into(),
         }

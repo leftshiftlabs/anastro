@@ -116,6 +116,25 @@ def block_direct_udp(m):
 OPERATOR_KEY = "12120cf9a51739ba3610e8db086f453293ea695bcf8a4c50119d6e7a4ac1e8a6"
 
 
+def reconnect(m):
+    """The driver lost the shell to a reboot the node did itself. Once the
+    node is up for good, take the new shell, and drain what earlier boots left
+    on the console."""
+    m.connected = False
+    m.connect()
+    # After several reboots the shell's socket still holds what earlier boots
+    # wrote; drop it, or it's taken for the next command's output.
+    m.shell.setblocking(False)
+    try:
+        while m.shell.recv(65536):
+            pass
+    except BlockingIOError:
+        pass
+    finally:
+        m.shell.setblocking(True)
+    m.succeed("true")
+
+
 def write_operator_key(m, path):
     raw = "".join(f"\\x{OPERATOR_KEY[i:i + 2]}" for i in range(0, 64, 2))
     m.succeed(f"printf '{raw}' > {path} && chmod 600 {path}")
@@ -392,12 +411,51 @@ with subtest("config: a change that needs a reboot rolls through every node, one
     print(out)
     assert out.count("rebooting into the new config") == 3 and out.count("back up") == 3, out
     assert f"switched over from {before}" in out, out
-    # The driver lost each shell to its reboot.
     for i, m in enumerate(nodes.values(), start=1):
-        m.connected = False
-        m.connect()
+        reconnect(m)
         m.succeed(f"ip -4 addr show eth1 | grep -q 192.168.1.{i + 10}/24")
     wait_cluster(cp1, 2)
     for m in nodes.values():
         healthy(m)
+    write(cp1)
+
+S3CTL = "anastroctl --anastroconfig /var/lib/operator/s3/client.toml"
+
+with subtest("upgrade: every node moves to image version 2, leader last, and keeps it"):
+    for version, port in (("2", 8082), ("3", 8083)):
+        s3.succeed(
+            f"systemd-run --unit=release-{version} python3 -m http.server --directory {RELEASES[version]} {port}"
+        )
+        s3.wait_for_open_port(port)
+    for m in nodes.values():
+        m.succeed("grep -qE '^IMAGE_VERSION=\"?1\"?$' /etc/os-release")
+    before = leader(cp1)
+    out = s3.succeed(f"{S3CTL} upgrade --url http://192.168.1.4:8082 --version 2", timeout=3600)
+    print(out)
+    assert out.count("back up on version 2") == 3, out
+    assert f"switched over from {before}" in out, out
+    for m in nodes.values():
+        reconnect(m)
+        m.succeed("grep -qE '^IMAGE_VERSION=\"?2\"?$' /etc/os-release")
+        # The store runs from the slot that was empty.
+        m.succeed("findmnt -no SOURCE /nix/store | grep -q vda3")
+        # Blessed: systemd-bless-boot dropped the boot counter from its name.
+        m.succeed("test -e /efi/EFI/Linux/anastro_2.efi")
+    wait_cluster(cp1, 2)
+    for m in nodes.values():
+        healthy(m)
+    write(cp1)
+
+with subtest("upgrade: a version that never gets healthy falls back on its own"):
+    out = s3.fail(
+        f"{S3CTL} upgrade -n cp3 --url http://192.168.1.4:8083 --version 3 2>&1", timeout=3600
+    )
+    print(out)
+    assert "rolled back to version 2" in out, out
+    reconnect(cp3)
+    cp3.succeed("grep -qE '^IMAGE_VERSION=\"?2\"?$' /etc/os-release")
+    # Three tries spent, none left.
+    cp3.succeed("ls /efi/EFI/Linux/ | grep -q 'anastro_3+0-3.efi'")
+    wait_cluster(cp1, 2)
+    healthy(cp3)
     write(cp1)

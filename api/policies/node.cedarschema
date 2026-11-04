@@ -20,7 +20,8 @@ action "apply_config",
   "put_secrets",
   "restart_service",
   "secrets_status",
-  "service_logs" appliesTo {
+  "service_logs",
+  "upgrade" appliesTo {
   principal: [User, Node, Operator, Anonymous],
   resource: [Cluster],
 };

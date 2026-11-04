@@ -599,6 +599,59 @@
         ]
       }
     },
+    "/v1/upgrade": {
+      "post": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Move this node to another image version and reboot into it.",
+        "operationId": "upgrade",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpgradeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpgradeResult"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "This node can't be upgraded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Fetching or writing the release failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
     "/v1/version": {
       "get": {
         "tags": [
@@ -888,6 +941,10 @@
           "version"
         ],
         "properties": {
+          "boot_complete": {
+            "type": "boolean",
+            "description": "The boot reached `boot-complete.target`: a new version's boot is\nblessed only then (§9.3)."
+          },
           "boot_id": {
             "type": [
               "string",
@@ -900,6 +957,13 @@
               "string",
               "null"
             ]
+          },
+          "image_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The OS image version this boot runs (`IMAGE_VERSION`)."
           },
           "node": {
             "type": "string"
@@ -1148,6 +1212,56 @@
               "null"
             ],
             "description": "The new leader, once Patroni reports one."
+          }
+        }
+      },
+      "UpgradeRequest": {
+        "type": "object",
+        "description": "Move a node to another OS image version (§9.3).",
+        "required": [
+          "url",
+          "version"
+        ],
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "Where the release is: a directory holding `anastro_<version>.efi`,\n`anastro_<version>.store.raw` and `SHA256SUMS`."
+          },
+          "version": {
+            "type": "string"
+          }
+        }
+      },
+      "UpgradeResult": {
+        "type": "object",
+        "required": [
+          "node",
+          "to",
+          "actions",
+          "rebooting"
+        ],
+        "properties": {
+          "actions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node": {
+            "type": "string"
+          },
+          "rebooting": {
+            "type": "boolean",
+            "description": "The node is rebooting into the new version."
+          },
+          "to": {
+            "type": "string"
           }
         }
       },

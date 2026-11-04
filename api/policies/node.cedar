@@ -41,3 +41,6 @@ permit (principal in Role::"cluster:viewer", action == Action::"secrets_status",
 
 @id("service_logs:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"service_logs", resource);
+
+@id("upgrade:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"upgrade", resource);
