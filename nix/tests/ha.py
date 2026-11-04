@@ -49,7 +49,7 @@ def node_ids():
 
 
 def make_client(m, who):
-    """Client files for one device key in /root/<who>: both.toml (relay + direct
+    """Client files for one device key in /var/lib/operator/<who>: both.toml (relay + direct
     address hints) and relay.toml (relay only). Login goes to this node's own apid
     over loopback HTTP. Returns the device's endpoint ID."""
     ids = node_ids()
@@ -66,12 +66,12 @@ def make_client(m, who):
             + ", ".join(entries)
             + "]\n"
         )
-        m.succeed(f"mkdir -p /root/{who} && printf %s {shlex.quote(text)} > /root/{who}/{variant}.toml")
-    return m.succeed(f"anastroctl --anastroconfig /root/{who}/both.toml device id").strip()
+        m.succeed(f"mkdir -p /var/lib/operator/{who} && printf %s {shlex.quote(text)} > /var/lib/operator/{who}/{variant}.toml")
+    return m.succeed(f"anastroctl --anastroconfig /var/lib/operator/{who}/both.toml device id").strip()
 
 
 def anastroctl(who, variant, args):
-    return f"anastroctl --anastroconfig /root/{who}/{variant}.toml {args}"
+    return f"anastroctl --anastroconfig /var/lib/operator/{who}/{variant}.toml {args}"
 
 
 def ctl(who, variant, node=None):
@@ -87,7 +87,7 @@ def reachable(m, who, variant, node):
 
 def login(m, who, approver):
     """`anastroctl login` as <who> in the background, approved by <approver>."""
-    out = f"/root/{who}/login.out"
+    out = f"/var/lib/operator/{who}/login.out"
     m.succeed(
         f"systemd-run --unit=login-{who} -p StandardOutput=file:{out} -p StandardError=file:{out} "
         + anastroctl(who, "relay", f"login --name {who}")
@@ -159,6 +159,9 @@ def base_backups(m, node=None):
 for m in nodes.values():
     m.start(allow_reboot=True)
 s3.start()
+# The root filesystem is a tmpfs: the test's operator keeps its files on /var.
+for m in [*nodes.values(), s3]:
+    m.succeed("mkdir -p /var/lib/operator")
 
 with subtest("secrets: nodes come up sealed; unseal starts them"):
     ids = node_ids()
@@ -170,10 +173,10 @@ with subtest("secrets: nodes come up sealed; unseal starts them"):
         for i, n in enumerate(nodes, start=1)
     )
     client = f'current = "u"\n[contexts.u]\nnodes = [{entries}]\n'
-    cp1.succeed(f"mkdir -p /root/unseal && printf %s {shlex.quote(client)} > /root/unseal/client.toml")
-    write_operator_key(cp1, "/root/unseal/operator.key")
+    cp1.succeed(f"mkdir -p /var/lib/operator/unseal && printf %s {shlex.quote(client)} > /var/lib/operator/unseal/client.toml")
+    write_operator_key(cp1, "/var/lib/operator/unseal/operator.key")
     out = cp1.succeed(
-        "anastroctl --anastroconfig /root/unseal/client.toml --identity /etc/anastro-dev/age.key"
+        "anastroctl --anastroconfig /var/lib/operator/unseal/client.toml --identity /etc/anastro-dev/age.key"
         " -C /etc/anastro-repo unseal"
     )
     print(out)
@@ -269,20 +272,20 @@ with subtest("node API: a planned switchover moves the primary without losing wr
     write(cp1)
 
 with subtest("config: a signed restart-mode change rolls through every node, leader last"):
-    write_operator_key(cp1, "/root/operator/operator.key")
-    cp1.succeed("cp -rL /etc/anastro-repo /root/repo && chmod -R u+w /root/repo")
-    cp1.succeed("sed -i 's/^max_connections = 200/max_connections = 250/' /root/repo/anastro.toml")
+    write_operator_key(cp1, "/var/lib/operator/operator/operator.key")
+    cp1.succeed("cp -rL /etc/anastro-repo /var/lib/operator/repo && chmod -R u+w /var/lib/operator/repo")
+    cp1.succeed("sed -i 's/^max_connections = 200/max_connections = 250/' /var/lib/operator/repo/anastro.toml")
     # A key the nodes don't trust gets nowhere: apply connects with it, and
     # nodes admit only their config's operator keys and enrolled endpoints.
-    cp1.succeed(anastroctl("operator", "both", "--operator-key /root/rogue.key operator-key id"))
-    out = cp1.fail(anastroctl("operator", "both", "-C /root/repo --operator-key /root/rogue.key apply") + " 2>&1")
+    cp1.succeed(anastroctl("operator", "both", "--operator-key /var/lib/operator/rogue.key operator-key id"))
+    out = cp1.fail(anastroctl("operator", "both", "-C /var/lib/operator/repo --operator-key /var/lib/operator/rogue.key apply") + " 2>&1")
     assert "doesn't trust this operator key" in out, out
-    out = cp1.succeed(anastroctl("operator", "both", "-C /root/repo apply --dry-run"))
+    out = cp1.succeed(anastroctl("operator", "both", "-C /var/lib/operator/repo apply --dry-run"))
     for name in nodes:
         assert f"{name}:" in out, out
     assert out.count("postgres.max_connections  restart    200 -> 250") == 3, out
     old = leader(cp1)
-    out = cp1.succeed(anastroctl("operator", "both", "-C /root/repo apply"))
+    out = cp1.succeed(anastroctl("operator", "both", "-C /var/lib/operator/repo apply"))
     print(out)
     assert f"switched over from {old}" in out, out
     assert out.rstrip().endswith(f"restarted Postgres on {old}"), out
@@ -297,12 +300,12 @@ with subtest("config: a signed restart-mode change rolls through every node, lea
     cp1.wait_until_succeeds(anastroctl("operator", "both", "config get -n cp2"), timeout=30)
     got = cp1.succeed(anastroctl("operator", "both", "config get -n cp2"))
     assert "max_connections = 250" in got, got
-    out = cp1.succeed(anastroctl("operator", "both", "-C /root/repo apply --dry-run"))
+    out = cp1.succeed(anastroctl("operator", "both", "-C /var/lib/operator/repo apply --dry-run"))
     assert out.count("no changes") == 3, out
     # Some fields can't change on a running cluster; nothing is applied anywhere.
-    cp1.succeed("sed -i 's/^id *= .*/id = \"c_other\"/' /root/repo/anastro.toml")
-    cp1.succeed("sed -i 's/^max_connections = 250/max_connections = 300/' /root/repo/anastro.toml")
-    out = cp1.fail(anastroctl("operator", "both", "-C /root/repo apply"))
+    cp1.succeed("sed -i 's/^id *= .*/id = \"c_other\"/' /var/lib/operator/repo/anastro.toml")
+    cp1.succeed("sed -i 's/^max_connections = 250/max_connections = 300/' /var/lib/operator/repo/anastro.toml")
+    out = cp1.fail(anastroctl("operator", "both", "-C /var/lib/operator/repo apply"))
     assert "refused: can't change on a running cluster: cluster.id" in out, out
     assert show_max_connections(cp1, "192.168.1.1") == "250"
 
@@ -310,16 +313,16 @@ with subtest("backups: a live config change turns them on; WAL and base backups 
     s3.wait_for_open_port(9000)
     out = cp1.fail(anastroctl("operator", "both", "backup now") + " 2>&1")
     assert "backups are off" in out, out
-    cp1.succeed("rm -rf /root/repo && cp -rL /etc/anastro-repo /root/repo && chmod -R u+w /root/repo")
-    cp1.succeed("sed -i 's/^max_connections = 200/max_connections = 250/' /root/repo/anastro.toml")
-    cp1.succeed("sed -i '/^\\[backup\\]/,/^$/d' /root/repo/anastro.toml")
-    cp1.succeed(f"printf %s {shlex.quote(BACKUPS)} >> /root/repo/anastro.toml")
+    cp1.succeed("rm -rf /var/lib/operator/repo && cp -rL /etc/anastro-repo /var/lib/operator/repo && chmod -R u+w /var/lib/operator/repo")
+    cp1.succeed("sed -i 's/^max_connections = 200/max_connections = 250/' /var/lib/operator/repo/anastro.toml")
+    cp1.succeed("sed -i '/^\\[backup\\]/,/^$/d' /var/lib/operator/repo/anastro.toml")
+    cp1.succeed(f"printf %s {shlex.quote(BACKUPS)} >> /var/lib/operator/repo/anastro.toml")
     # The new config needs secrets the nodes don't have yet.
-    out = cp1.fail(anastroctl("operator", "both", "-C /root/repo apply") + " 2>&1")
+    out = cp1.fail(anastroctl("operator", "both", "-C /var/lib/operator/repo apply") + " 2>&1")
     assert "needs secrets this node doesn't have: backup/encryption_key" in out, out
-    out = cp1.succeed(anastroctl("operator", "both", "--identity /etc/anastro-dev/age.key -C /root/repo unseal"))
+    out = cp1.succeed(anastroctl("operator", "both", "--identity /etc/anastro-dev/age.key -C /var/lib/operator/repo unseal"))
     print(out)
-    out = cp1.succeed(anastroctl("operator", "both", "-C /root/repo apply"))
+    out = cp1.succeed(anastroctl("operator", "both", "-C /var/lib/operator/repo apply"))
     print(out)
     assert out.count("WAL-G: backups on, to store backups") == 3, out
     out = cp1.succeed(anastroctl("operator", "both", "backup now"))
@@ -370,18 +373,18 @@ with subtest("config: a change that needs a reboot rolls through every node, one
         for i, n in enumerate(nodes, start=1)
     )
     client = f'current = "s"\n[contexts.s]\nnodes = [{entries}]\n'
-    s3.succeed(f"mkdir -p /root/s3 && printf %s {shlex.quote(client)} > /root/s3/client.toml")
-    write_operator_key(s3, "/root/s3/operator.key")
+    s3.succeed(f"mkdir -p /var/lib/operator/s3 && printf %s {shlex.quote(client)} > /var/lib/operator/s3/client.toml")
+    write_operator_key(s3, "/var/lib/operator/s3/operator.key")
     # The repo as cp1's operator last applied it, plus a second address per node.
-    s3.succeed("cp -rL /etc/anastro-repo /root/repo && chmod -R u+w /root/repo")
-    current = cp1.succeed("cat /root/repo/anastro.toml")
-    s3.succeed(f"printf %s {shlex.quote(current)} > /root/repo/anastro.toml")
+    s3.succeed("cp -rL /etc/anastro-repo /var/lib/operator/repo && chmod -R u+w /var/lib/operator/repo")
+    current = cp1.succeed("cat /var/lib/operator/repo/anastro.toml")
+    s3.succeed(f"printf %s {shlex.quote(current)} > /var/lib/operator/repo/anastro.toml")
     for i, n in enumerate(nodes, start=1):
         s3.succeed(
             f"sed -i 's|^addresses = \\[\"192.168.1.{i}/24\"\\]|addresses = [\"192.168.1.{i}/24\", \"192.168.1.{i + 10}/24\"]|'"
-            f" /root/repo/nodes/{n}.toml"
+            f" /var/lib/operator/repo/nodes/{n}.toml"
         )
-    s3ctl = "anastroctl --anastroconfig /root/s3/client.toml -C /root/repo"
+    s3ctl = "anastroctl --anastroconfig /var/lib/operator/s3/client.toml -C /var/lib/operator/repo"
     out = s3.fail(f"{s3ctl} apply 2>&1")
     assert "apply with --reboot" in out, out
     before = leader(cp1)

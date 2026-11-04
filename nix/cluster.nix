@@ -85,8 +85,19 @@ pkgs.testers.runNixOSTest {
       node:
       { config, ... }:
       {
-        imports = [ ./modules/anastro.nix ] ++ lib.optional dev ./dev/node.nix;
+        imports = [
+          ./modules/anastro.nix
+        ]
+        ++ (if dev then [ ./dev/node.nix ] else [ ./modules/image.nix ]);
         services.anastro.enable = true;
+
+        # Tests boot the node image from a disk (nix/modules/image.nix), the
+        # first node's for every node: see bootFromImage. The dev cluster
+        # boots its kernel directly, for quick rebuilds.
+        virtualisation.directBoot.enable = lib.mkIf (!dev) false;
+        virtualisation.mountHostNixStore = lib.mkIf (!dev) false;
+        virtualisation.useEFIBoot = lib.mkIf (!dev) true;
+        virtualisation.fileSystems = lib.mkIf (!dev) (lib.mkVMOverride { });
 
         assertions = [
           {
@@ -116,5 +127,45 @@ pkgs.testers.runNixOSTest {
     )
     // extraNodes;
 
-  inherit testScript;
+  testScript =
+    { nodes, ... }:
+    let
+      first = nodes.${lib.head nodeNames};
+    in
+    lib.optionalString (!dev) ''
+      import os
+      import subprocess
+
+
+      def boot_from_image(machine):
+          """Boot `machine` from its own copy-on-write copy of the node image,
+          kept across restarts and reboots."""
+          start = machine.start
+
+          def start_from_image(*args, **kwargs):
+              disk = machine.state_dir / "disk.qcow2"
+              if not disk.exists():
+                  subprocess.run(
+                      [
+                          "${first.virtualisation.qemu.package}/bin/qemu-img",
+                          "create", "-f", "qcow2", "-F", "raw",
+                          "-b", "${first.system.build.image}/${first.image.filePath}",
+                          str(disk), "8G",
+                      ],
+                      check=True,
+                  )
+              os.environ["NIX_DISK_IMAGE"] = str(disk)
+              try:
+                  start(*args, **kwargs)
+              finally:
+                  del os.environ["NIX_DISK_IMAGE"]
+
+          machine.start = start_from_image
+
+
+      for machine in [${lib.concatStringsSep ", " nodeNames}]:
+          boot_from_image(machine)
+
+    ''
+    + testScript;
 }

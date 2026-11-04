@@ -96,8 +96,15 @@ impl Secrets {
         std::fs::set_permissions(&self.sealed, std::fs::Permissions::from_mode(0o700))?;
         let file = self.sealed.join(format!("{name}.cred"));
         let tmp = file.with_extension("tmp");
+        // Bound to the TPM too when there is one; never left to systemd-creds'
+        // own guess about whether /var/lib/systemd is persistent.
+        let key = if Path::new("/sys/class/tpm/tpm0").exists() {
+            "--with-key=host+tpm2"
+        } else {
+            "--with-key=host"
+        };
         let mut child = Command::new("systemd-creds")
-            .args(["encrypt", &format!("--name={name}"), "-"])
+            .args(["encrypt", key, &format!("--name={name}"), "-"])
             .arg(&tmp)
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())

@@ -2,7 +2,7 @@ import shlex
 
 # The dev operator key (cluster.operator_keys in nix/clusters/*): publicly known, VMs only.
 OPERATOR_KEY = "12120cf9a51739ba3610e8db086f453293ea695bcf8a4c50119d6e7a4ac1e8a6"
-ctl = "anastroctl --anastroconfig /root/client.toml --identity /etc/anastro-dev/age.key"
+ctl = "anastroctl --anastroconfig /var/lib/operator/client.toml --identity /etc/anastro-dev/age.key"
 
 
 BACKUPS = """
@@ -33,6 +33,8 @@ def max_connections():
 
 
 start_all()
+# The root filesystem is a tmpfs: the test's operator keeps its files on /var.
+node1.succeed("mkdir -p /var/lib/operator")
 
 with subtest("maintenance mode: no config, so only the maintenance API runs"):
     node1.wait_until_succeeds("journalctl -u anastro-machined | grep -q 'maintenance mode'", timeout=120)
@@ -45,15 +47,15 @@ with subtest("maintenance mode: no config, so only the maintenance API runs"):
     # Nor its address: machined configures the network from the config.
     node1.fail("ip -4 addr show eth1 | grep -q 192.168.1.1/24")
     raw = "".join(f"\\x{OPERATOR_KEY[i:i + 2]}" for i in range(0, 64, 2))
-    node1.succeed(f"printf '{raw}' > /root/operator.key")
+    node1.succeed(f"printf '{raw}' > /var/lib/operator/operator.key")
     info = node1.succeed(f"{ctl} maintenance {ticket}")
     print(info)
     assert node_id in info and "eth1" in info and "vda" in info, info
 
 with subtest("maintenance mode: takes a first config that vouches for itself"):
-    node1.succeed(f"{ctl} --operator-key /root/stranger.key operator-key id")
+    node1.succeed(f"{ctl} --operator-key /var/lib/operator/stranger.key operator-key id")
     out = node1.fail(
-        f"{ctl} -C /etc/anastro-repo --operator-key /root/stranger.key apply -n node1 --maintenance {ticket} 2>&1"
+        f"{ctl} -C /etc/anastro-repo --operator-key /var/lib/operator/stranger.key apply -n node1 --maintenance {ticket} 2>&1"
     )
     assert "isn't one of" in out, out
     out = node1.succeed(f"{ctl} -C /etc/anastro-repo apply -n node1 --maintenance {ticket}")
@@ -84,11 +86,11 @@ with subtest("machined owns the node key; apid registers it"):
 
 with subtest("operator keys reach the node API before anyone has logged in"):
     client = f'current = "s"\n[contexts.s]\nnodes = [{{ name = "node1", node_id = "{node_id}", addrs = ["127.0.0.1:7444"] }}]\n'
-    node1.succeed(f"printf %s {shlex.quote(client)} > /root/client.toml")
+    node1.succeed(f"printf %s {shlex.quote(client)} > /var/lib/operator/client.toml")
     out = node1.fail(f"{ctl} config get -n node1 2>&1")
     assert "doesn't know this device" in out, out
     node1.succeed(f"{ctl} --as-operator config get -n node1 | grep -q 'name = \"node1\"'")
-    out = node1.fail(f"{ctl} --operator-key /root/stranger.key --as-operator config get -n node1 2>&1")
+    out = node1.fail(f"{ctl} --operator-key /var/lib/operator/stranger.key --as-operator config get -n node1 2>&1")
     assert "doesn't trust this operator key" in out, out
 
 with subtest("config: a signed change restarts Postgres with it"):
@@ -96,22 +98,22 @@ with subtest("config: a signed change restarts Postgres with it"):
     node1.succeed(f"mkdir -p /var/lib/anastro-bootstrap && echo {device} > /var/lib/anastro-bootstrap/admin")
     node1.wait_until_succeeds(f"{ctl} whoami | grep -q cluster:admin", timeout=60)
     assert max_connections() == "200"
-    node1.succeed("cp -rL /etc/anastro-repo /root/repo && chmod -R u+w /root/repo")
-    node1.succeed("sed -i 's/^mode = \"single\"/mode = \"single\"\\nmax_connections = 250/' /root/repo/anastro.toml")
-    out = node1.succeed(f"{ctl} -C /root/repo apply")
+    node1.succeed("cp -rL /etc/anastro-repo /var/lib/operator/repo && chmod -R u+w /var/lib/operator/repo")
+    node1.succeed("sed -i 's/^mode = \"single\"/mode = \"single\"\\nmax_connections = 250/' /var/lib/operator/repo/anastro.toml")
+    out = node1.succeed(f"{ctl} -C /var/lib/operator/repo apply")
     print(out)
     assert "restarted postgresql.service" in out, out
     assert max_connections() == "250"
 
 with subtest("backups: on by config; a base backup plus archived WAL restore to a new instance"):
-    node1.succeed("sed -i '/^\\[backup\\]/,/^$/d' /root/repo/anastro.toml")
-    node1.succeed(f"printf %s {shlex.quote(BACKUPS)} >> /root/repo/anastro.toml")
+    node1.succeed("sed -i '/^\\[backup\\]/,/^$/d' /var/lib/operator/repo/anastro.toml")
+    node1.succeed(f"printf %s {shlex.quote(BACKUPS)} >> /var/lib/operator/repo/anastro.toml")
     # The new config needs a secret the node doesn't have yet (§8).
-    out = node1.fail(f"{ctl} -C /root/repo apply 2>&1")
+    out = node1.fail(f"{ctl} -C /var/lib/operator/repo apply 2>&1")
     assert "needs secrets this node doesn't have: backup/encryption_key" in out, out
-    out = node1.succeed(f"{ctl} -C /root/repo unseal")
+    out = node1.succeed(f"{ctl} -C /var/lib/operator/repo unseal")
     assert "node1: sent 1 secrets; unsealed" in out, out
-    out = node1.succeed(f"{ctl} -C /root/repo apply")
+    out = node1.succeed(f"{ctl} -C /var/lib/operator/repo apply")
     assert "WAL-G: backups on, to store backups, base backups daily 03:15 UTC" in out, out
     out = node1.succeed(f"{ctl} backup now")
     assert out.startswith("node1: base backup base_"), out
@@ -156,8 +158,8 @@ with subtest("backups: on by config; a base backup plus archived WAL restore to 
 
 with subtest("backups: a live schedule change takes a base backup on time"):
     at = node1.succeed("date -u -d '+2 min' +%H:%M").strip()
-    node1.succeed(f"sed -i 's/^base_backup    = .*/base_backup    = \"daily {at}\"/' /root/repo/anastro.toml")
-    out = node1.succeed(f"{ctl} -C /root/repo apply")
+    node1.succeed(f"sed -i 's/^base_backup    = .*/base_backup    = \"daily {at}\"/' /var/lib/operator/repo/anastro.toml")
+    out = node1.succeed(f"{ctl} -C /var/lib/operator/repo apply")
     assert f"base backups daily {at} UTC" in out, out
     node1.wait_until_succeeds("journalctl -u anastro-machined | grep -q 'scheduled base backup'", timeout=240)
 
@@ -179,8 +181,12 @@ with subtest("machined puts back what drifts from the config"):
     node1.succeed("journalctl -u anastro-machined | grep -q 'the firewall table was gone'")
 
 with subtest("survives a restart"):
+    machine_id = node1.succeed("cat /etc/machine-id").strip()
+    node1.succeed("test -s /var/lib/systemd/credential.secret")
     node1.shutdown()
     node1.start()
+    # The root is a tmpfs; the node's identity lives on /var.
+    assert node1.succeed("cat /etc/machine-id").strip() == machine_id
     node1.wait_until_succeeds(
         "curl -sf http://127.0.0.1:7443/healthz | jq -e '.database == \"ok\"'", timeout=120
     )
