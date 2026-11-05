@@ -7,7 +7,8 @@
 # The installer (system.build.installer) boots the same system from its own
 # disk (a USB stick, say) with nothing kept: /var is a tmpfs. In maintenance
 # mode, the first config makes machined write this image to the config's
-# node.install_disk (§3.4): the ESP, slot A, an empty slot B and /var with the
+# node.install_disk (§3.4): the ESP, slot A (from the installer's store, which
+# holds the installed system's closure too), an empty slot B and /var with the
 # node's key and config, so the installed node keeps the identity the operator
 # saw.
 #
@@ -56,14 +57,17 @@ let
     SizeMaxBytes=512M
     CopyFiles=${esp}:/
     EOF
+    # Slot A starts empty: machined fills it from the installer's own store,
+    # which holds this system's closure (store-paths), rather than the
+    # installer carrying a second copy as an image.
     cat > $out/repart.d/20-store-a.conf <<EOF
     [Partition]
     Type=usr
     Label=anastro_${cfg.version}
-    CopyBlocks=${config.system.build.image}/anastro_${cfg.version}.store.raw
     SizeMinBytes=${cfg.slotSize}
     SizeMaxBytes=${cfg.slotSize}
     EOF
+    cp ${pkgs.closureInfo { rootPaths = [ config.system.build.toplevel ]; }}/store-paths $out/store-paths
     cat > $out/repart.d/21-store-b.conf <<EOF
     [Partition]
     Type=usr
@@ -90,6 +94,8 @@ let
             pkgs.e2fsprogs
             pkgs.dosfstools
             pkgs.mtools
+            pkgs.erofs-utils
+            pkgs.gnutar
           ];
         };
       }
@@ -148,7 +154,11 @@ in
               Format = "vfat";
               # Not "ESP": an installed node mounts its own by that label.
               Label = if cfg.installer then "installer" else "ESP";
-              SizeMinBytes = "512M";
+            }
+            # The installer's only holds what it boots; the installed one, UKIs
+            # for two versions.
+            // {
+              SizeMinBytes = if cfg.installer then "256M" else "512M";
             };
           };
           "20-store" = {
@@ -201,7 +211,10 @@ in
         let
           inst = installerSystem.config;
         in
-        pkgs.runCommand "anastro-installer-${cfg.version}" { } ''
+        pkgs.runCommand "anastro-installer-${cfg.version}" { nativeBuildInputs = [ pkgs.mtools ]; } ''
+          # Once, systemd-repart left the UKI off a full-enough ESP without an
+          # error: check it's there.
+          mdir -i ${inst.system.build.image}/${inst.image.filePath}@@1M ::/EFI/Linux/${ukiFile}
           mkdir $out
           ln -s ${inst.system.build.image}/${inst.image.filePath} $out/anastro-installer.raw
         '';

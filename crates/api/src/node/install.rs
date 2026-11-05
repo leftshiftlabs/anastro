@@ -1,7 +1,8 @@
 //! Installing (§3.4): booted from the installer, a node writes the image to its
 //! `node.install_disk` with systemd-repart (the installer's payload: the ESP,
-//! store slot A, an empty slot B, and /var holding the node's key and config),
-//! makes it the first boot entry, and reboots into it.
+//! store slots A and B, and /var holding the node's key and config), fills slot
+//! A with the system's store paths from its own store, makes the disk the first
+//! boot entry, and reboots into it.
 
 use std::path::{Path, PathBuf};
 
@@ -51,9 +52,47 @@ pub async fn install(cfg: &Config, payload: &Path) -> anyhow::Result<PathBuf> {
         .arg(&disk))
     .await?;
     run(Command::new("udevadm").arg("settle")).await?;
+    fill_store(&partition(&name, 2)?, payload).await?;
     boot_entry(&name).await;
     tracing::info!(disk = %disk.display(), "installed");
     Ok(disk)
+}
+
+/// Slot A: an erofs of the installed system's closure, streamed from the
+/// installer's own store, which holds it.
+async fn fill_store(slot: &Path, payload: &Path) -> anyhow::Result<()> {
+    let paths = std::fs::read_to_string(payload.join("store-paths"))
+        .context("reading the installer's store paths")?;
+    let names: Vec<&str> = paths
+        .lines()
+        .filter_map(|p| p.strip_prefix("/nix/store/"))
+        .collect();
+    let mut tar = Command::new("tar")
+        .args(["-C", "/nix/store", "-cf", "-", "--"])
+        .args(&names)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .context("running tar")?;
+    let stdout: std::process::Stdio = tar
+        .stdout
+        .take()
+        .context("tar's output")?
+        .try_into()
+        .context("tar's output")?;
+    let mkfs = Command::new("mkfs.erofs")
+        .args(["--tar=f", "-zlz4hc", "-T0", "-Uclear"])
+        .arg(slot)
+        .stdin(stdout)
+        .output();
+    let (mkfs, tar) = tokio::join!(mkfs, tar.wait());
+    let mkfs = mkfs.context("running mkfs.erofs")?;
+    ensure!(
+        mkfs.status.success(),
+        "mkfs.erofs: {}",
+        String::from_utf8_lossy(&mkfs.stderr).trim()
+    );
+    ensure!(tar.context("running tar")?.success(), "tar failed");
+    Ok(())
 }
 
 /// Put the installed disk's systemd-boot first in the firmware's boot order,
