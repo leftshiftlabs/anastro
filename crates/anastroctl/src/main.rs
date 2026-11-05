@@ -108,6 +108,14 @@ enum Cmd {
         #[arg(short = 'n', long = "node")]
         nodes: Vec<String>,
     },
+    /// Each node as its machined sees it (node API, so with apid or Postgres
+    /// down too): its services, and in HA mode its etcd member and Postgres
+    /// replication. What an upgrade waits for (§9.3).
+    Status {
+        /// Only these nodes (default: all in the context).
+        #[arg(short = 'n', long = "node")]
+        nodes: Vec<String>,
+    },
     /// Raw cluster API calls over iroh.
     Api {
         #[command(subcommand)]
@@ -632,6 +640,40 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     Err(e) => {
                         ok = false;
                         println!("{:<8} {:<9} {e:#}", node.name, "error");
+                    }
+                }
+            }
+            session.close().await;
+            Ok(if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Cmd::Status { nodes } => {
+            let session = open(cli.as_operator).await?;
+            let nodes = session.nodes(&nodes)?;
+            let checks = nodes.iter().map(|node| async {
+                let client = session
+                    .client(node, anastro_iroh_transport::NODE_ALPN)
+                    .await?;
+                let resp = client.get("/v1/health").await?;
+                anyhow::Ok(serde_json::from_slice::<anastro_api_types::NodeHealth>(
+                    resp.body(),
+                )?)
+            });
+            let results = futures::future::join_all(checks).await;
+            let mut ok = true;
+            for (node, result) in nodes.iter().zip(results) {
+                match result {
+                    Ok(h) if h.failing.is_empty() => println!("{:<8} ok", node.name),
+                    Ok(h) => {
+                        ok = false;
+                        println!("{:<8} degraded: {}", node.name, h.failing.join(", "));
+                    }
+                    Err(e) => {
+                        ok = false;
+                        println!("{:<8} error: {e:#}", node.name);
                     }
                 }
             }

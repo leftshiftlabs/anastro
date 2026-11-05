@@ -63,8 +63,8 @@ async fn version(State(state): State<NodeState>) -> Json<NodeVersion> {
     operation_id = "node_health",
     extensions(("x-roles" = json!(["cluster:viewer"]))),
     responses(
-        (status = 200, description = "Every service is active", body = NodeHealth),
-        (status = 503, description = "Some service isn't", body = NodeHealth),
+        (status = 200, description = "Every service is active, and in HA mode the node's etcd member is healthy and Patroni ready", body = NodeHealth),
+        (status = 503, description = "Something isn't", body = NodeHealth),
     )
 )]
 async fn health(
@@ -76,6 +76,9 @@ async fn health(
         .filter(|s| s.active_state != "active")
         .map(|s| s.name)
         .collect();
+    if let super::Postgres::Patroni { url, http } = &state.postgres {
+        failing.extend(super::services::failing_ha(url, http).await);
+    }
     // Sealed: nothing that needs a secret runs (§8.4).
     if let (Some(secrets), Some(cfg)) = (&state.secrets, state.config.config())
         && !secrets.missing(&cfg).is_empty()

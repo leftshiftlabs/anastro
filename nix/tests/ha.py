@@ -1,5 +1,6 @@
 import json
 import shlex
+import time
 
 nodes = {"cp1": cp1, "cp2": cp2, "cp3": cp3}
 dsn = "postgres://anastro@192.168.1.1,192.168.1.2,192.168.1.3/anastro?target_session_attrs=read-write&connect_timeout=5"
@@ -251,6 +252,37 @@ with subtest("node API: services, logs and restart work with apid down"):
     assert "serving anastro/api/1 streams from machined" in logs, logs
     out = cp1.fail(anastroctl("stranger", "both", "version -n cp2") + " 2>&1")
     assert "run `anastroctl login`" in out, out
+
+with subtest("health: a replica cut off from the cluster isn't healthy, though its services run"):
+    out = cp1.succeed(anastroctl("operator", "both", "status"))
+    assert out.count(" ok") == 3, out
+    lead = leader(cp1)
+    # Not cp1: the test's operator works from there.
+    name, victim = next((n, m) for n, m in nodes.items() if n not in (lead, "cp1"))
+    peers = [f"192.168.1.{i}" for i in (1, 2, 3) if f"cp{i}" != name]
+    victim.succeed(
+        "nft add table inet cut"
+        " && nft add chain inet cut i '{ type filter hook input priority -10; }'"
+        " && nft add chain inet cut o '{ type filter hook output priority -10; }'"
+    )
+    for p in peers:
+        victim.succeed(
+            f"nft add rule inet cut i ip saddr {p} meta l4proto tcp drop"
+            f" && nft add rule inet cut o ip daddr {p} meta l4proto tcp drop"
+        )
+    # iroh is UDP, so the node API still answers.
+    for _ in range(60):
+        _, out = cp1.execute(anastroctl("operator", "both", f"status -n {name}") + " 2>&1")
+        print(out)
+        if "degraded: etcd-member" in out:
+            break
+        time.sleep(3)
+    else:
+        raise AssertionError(f"{name} never showed its etcd member as unhealthy")
+    victim.succeed("systemctl is-active --quiet etcd.service patroni.service anastro-apid.service")
+    victim.succeed("nft delete table inet cut")
+    cp1.wait_until_succeeds(anastroctl("operator", "both", f"status -n {name}") + f" | grep -qx '{name} *ok'", timeout=300)
+    wait_cluster(cp1, 2)
 
 with subtest("node API: a planned switchover moves the primary without losing writes"):
     old, target = leader(cp1), sync_standby(cp1)

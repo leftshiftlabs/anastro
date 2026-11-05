@@ -582,6 +582,10 @@ pub fn spawn_converge(state: super::NodeState) {
     let Some(layout) = state.layout.clone() else {
         return;
     };
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .expect("HTTP client");
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(CONVERGE).await;
@@ -593,7 +597,7 @@ pub fn spawn_converge(state: super::NodeState) {
             let result = async {
                 let plan = plan(&cfg, &layout)?;
                 converge(&cfg, &plan, &layout).await?;
-                mark_healthy(&plan, &layout).await
+                mark_healthy(&plan, &layout, &http).await
             }
             .await;
             if let Err(e) = result {
@@ -603,9 +607,10 @@ pub fn spawn_converge(state: super::NodeState) {
     });
 }
 
-/// `/run/anastro/healthy` once every service the node runs is active: what
-/// blesses a new version's boot (the image's `anastro-healthy` unit, §9.3).
-async fn mark_healthy(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
+/// `/run/anastro/healthy` once every service the node runs is active and, in
+/// HA mode, the database cluster has it back (`failing_ha`): what blesses a
+/// new version's boot (the image's `anastro-healthy` unit, §9.3).
+async fn mark_healthy(plan: &Plan, layout: &Layout, http: &reqwest::Client) -> anyhow::Result<()> {
     let marker = layout.run_dir.join("healthy");
     if marker.exists() {
         return Ok(());
@@ -620,9 +625,58 @@ async fn mark_healthy(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
             return Ok(());
         }
     }
+    if let Some(url) = plan.patroni_url() {
+        let failing = failing_ha(&url, http).await;
+        if !failing.is_empty() {
+            tracing::info!(
+                failing = failing.join(", "),
+                "services up; waiting on the cluster"
+            );
+            return Ok(());
+        }
+    }
     std::fs::write(&marker, "")?;
-    tracing::info!("every service is up");
+    tracing::info!(
+        ha = plan.ha,
+        "healthy: every service is up, and in HA, etcd and Patroni have the node back"
+    );
     Ok(())
+}
+
+/// What an HA node needs beyond its units running: its etcd member healthy
+/// (it has a leader, so quorum), and Patroni ready (`/readiness`: this node
+/// leads, or its Postgres replicates and isn't far behind). The names of what
+/// isn't.
+pub(super) async fn failing_ha(patroni: &str, http: &reqwest::Client) -> Vec<String> {
+    let etcd = async {
+        let health: serde_json::Value = http
+            .get("http://127.0.0.1:2379/health")
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        (health["health"] == "true").then_some(())
+    };
+    let postgres = async {
+        let resp = http.get(format!("{patroni}/readiness")).send().await.ok()?;
+        resp.status().is_success().then_some(())
+    };
+    let limit = Duration::from_secs(5);
+    let (etcd, postgres) = tokio::join!(
+        tokio::time::timeout(limit, etcd),
+        tokio::time::timeout(limit, postgres)
+    );
+    let (etcd, postgres) = (etcd.ok().flatten(), postgres.ok().flatten());
+    let mut failing = Vec::new();
+    if etcd.is_none() {
+        failing.push("etcd-member".to_owned());
+    }
+    if postgres.is_none() {
+        failing.push("postgres-replication".to_owned());
+    }
+    failing
 }
 
 async fn converge(cfg: &Config, plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
