@@ -4,11 +4,11 @@ use std::path::Path;
 
 use anastro_api_types::{
     ActiveConfig, ConfigApplied, ConfigChange, ConfigPlan, MaintenanceApplied, MaintenanceInfo,
-    NodeHealth, NodeVersion, PostgresMode, PostgresStatus, SignedConfig, UpgradeRequest,
-    UpgradeResult,
+    NodeHealth, NodeVersion, PostgresMode, PostgresStatus, ReleaseSignature, SignedConfig,
+    UpgradeRequest, UpgradeResult,
 };
 use anastro_config::Repo;
-use anastro_config::apply::signed_message;
+use anastro_config::apply::{release_message, signed_message};
 use anastro_iroh_transport::{Method, NODE_ALPN, SecretKey, parse_ticket};
 use anyhow::{Context as _, bail};
 
@@ -43,6 +43,22 @@ pub fn sign_node(
         bail!("the config repo isn't valid");
     }
     Ok(sign(key, toml::to_string(&cfg)?, issued_at))
+}
+
+/// Sign `dir/SHA256SUMS` into `dir/SHA256SUMS.sig` (§9.3).
+pub fn sign_release(key: &SecretKey, dir: &Path) -> anyhow::Result<()> {
+    let sums_path = dir.join("SHA256SUMS");
+    let sums =
+        std::fs::read(&sums_path).with_context(|| format!("reading {}", sums_path.display()))?;
+    let sig = ReleaseSignature {
+        signer: key.public().to_string(),
+        signature: data_encoding::HEXLOWER.encode(&key.sign(&release_message(&sums)).to_bytes()),
+    };
+    let out = dir.join("SHA256SUMS.sig");
+    std::fs::write(&out, serde_json::to_vec_pretty(&sig)?)
+        .with_context(|| format!("writing {}", out.display()))?;
+    println!("signed {} with {}", sums_path.display(), sig.signer);
+    Ok(())
 }
 
 fn sign(key: &SecretKey, config: String, issued_at: i64) -> SignedConfig {

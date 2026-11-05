@@ -169,7 +169,8 @@ enum Cmd {
     /// the version before, and the rollout stops.
     Upgrade {
         /// Where the release is: a directory with anastro_<version>.efi,
-        /// anastro_<version>.store.raw and SHA256SUMS.
+        /// anastro_<version>.store.raw, SHA256SUMS and SHA256SUMS.sig
+        /// (`anastroctl release sign`).
         #[arg(long)]
         url: String,
         #[arg(long)]
@@ -177,6 +178,11 @@ enum Cmd {
         /// Only these nodes (default: all in the context).
         #[arg(short = 'n', long = "node")]
         nodes: Vec<String>,
+    },
+    /// OS image releases (§9.3).
+    Release {
+        #[command(subcommand)]
+        cmd: ReleaseCmd,
     },
     /// The database cluster.
     Postgres {
@@ -293,6 +299,14 @@ enum SecretCmd {
     Ls,
     /// Remove a secret.
     Rm { path: String },
+}
+
+#[derive(Subcommand)]
+enum ReleaseCmd {
+    /// Sign a release directory's SHA256SUMS with the operator key, into
+    /// SHA256SUMS.sig. Nodes upgrade only to releases signed by one of their
+    /// cluster.operator_keys.
+    Sign { dir: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -437,6 +451,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let result = config::upgrade(&session, &nodes, &url, &version).await;
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
+        }
+        Cmd::Release {
+            cmd: ReleaseCmd::Sign { dir },
+        } => {
+            config::sign_release(&config::operator_key(&operator_key_path)?, &dir)?;
+            Ok(ExitCode::SUCCESS)
         }
         Cmd::Unseal { nodes } => {
             let repo = Repo::load(&cli.dir)?;

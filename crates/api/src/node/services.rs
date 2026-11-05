@@ -36,6 +36,9 @@ pub struct Layout {
     pub walg: PathBuf,
     /// systemd-sysupdate, for upgrades (§9.3).
     pub sysupdate: PathBuf,
+    /// Where a release is downloaded and checked before it's written, on
+    /// /var (`/var/lib/anastro-node/release`).
+    pub downloads: PathBuf,
     /// systemd drop-ins (`/run/systemd/system`).
     pub unit_dir: PathBuf,
     /// systemd-networkd runtime files (`/run/systemd/network`).
@@ -701,6 +704,7 @@ mod tests {
             post_bootstrap: "/pb".into(),
             walg: "/walg".into(),
             sysupdate: "/sysupdate".into(),
+            downloads: "/downloads".into(),
             unit_dir: "/run/systemd/system".into(),
             network_dir: "/run/systemd/network".into(),
         }

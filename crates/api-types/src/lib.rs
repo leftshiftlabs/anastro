@@ -147,9 +147,21 @@ pub struct NodeVersion {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct UpgradeRequest {
     /// Where the release is: a directory holding `anastro_<version>.efi`,
-    /// `anastro_<version>.store.raw` and `SHA256SUMS`.
+    /// `anastro_<version>.store.raw`, `SHA256SUMS` and `SHA256SUMS.sig`
+    /// (`anastroctl release sign`).
     pub url: String,
     pub version: String,
+}
+
+/// `SHA256SUMS.sig`: an operator key's signature over a release's
+/// `SHA256SUMS` (§9.3). Nodes take releases signed by one of their
+/// `cluster.operator_keys`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ReleaseSignature {
+    /// The operator key's public half, hex.
+    pub signer: String,
+    /// Ed25519 over `anastro-release/1\n<SHA256SUMS>`, hex.
+    pub signature: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

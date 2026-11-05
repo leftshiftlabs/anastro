@@ -626,6 +626,16 @@
               }
             }
           },
+          "403": {
+            "description": "The release isn't signed by one of the node's operator keys",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "409": {
             "description": "This node can't be upgraded",
             "content": {
@@ -637,7 +647,7 @@
             }
           },
           "502": {
-            "description": "Fetching or writing the release failed",
+            "description": "Fetching, checking or writing the release failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -1225,7 +1235,7 @@
         "properties": {
           "url": {
             "type": "string",
-            "description": "Where the release is: a directory holding `anastro_<version>.efi`,\n`anastro_<version>.store.raw` and `SHA256SUMS`."
+            "description": "Where the release is: a directory holding `anastro_<version>.efi`,\n`anastro_<version>.store.raw`, `SHA256SUMS` and `SHA256SUMS.sig`\n(`anastroctl release sign`)."
           },
           "version": {
             "type": "string"

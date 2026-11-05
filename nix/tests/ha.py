@@ -404,12 +404,18 @@ S3CTL = "anastroctl --anastroconfig /var/lib/operator/s3/client.toml"
 
 with subtest("upgrade: every node moves to image version 2, leader last, and keeps it"):
     for version, port in (("2", 8082), ("3", 8083)):
-        s3.succeed(
-            f"systemd-run --unit=release-{version} python3 -m http.server --directory {RELEASES[version]} {port}"
-        )
+        d = f"/var/lib/operator/release-{version}"
+        s3.succeed(f"mkdir -p {d} && ln -s {RELEASES[version]}/* {d}/")
+        s3.succeed(f"systemd-run --unit=release-{version} python3 -m http.server --directory {d} {port}")
         s3.wait_for_open_port(port)
     for m in nodes.values():
         m.succeed("grep -qE '^IMAGE_VERSION=\"?1\"?$' /etc/os-release")
+    # Nodes take only releases an operator key signed.
+    out = s3.fail(f"{S3CTL} upgrade -n cp1 --url http://192.168.1.4:8082 --version 2 2>&1")
+    assert "the release isn't signed" in out, out
+    for version in ("2", "3"):
+        out = s3.succeed(f"{S3CTL} release sign /var/lib/operator/release-{version}")
+        assert "signed /var/lib/operator/release-" in out, out
     before = leader(cp1)
     out = s3.succeed(f"{S3CTL} upgrade --url http://192.168.1.4:8082 --version 2", timeout=3600)
     print(out)

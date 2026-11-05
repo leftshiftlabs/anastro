@@ -334,28 +334,40 @@ fn check(active: Option<&Active>, node: &str, signed: &SignedConfig) -> Result<C
 
 /// `signed` carries a valid signature by one of `trusted`.
 fn verify(trusted: &[String], signed: &SignedConfig) -> Result<(), ApiError> {
+    verify_signature(
+        trusted,
+        &signed.signer,
+        &signed.signature,
+        &signed_message(signed.issued_at, &signed.config),
+        "config",
+    )
+}
+
+/// `signature` (hex) over `message`, the signed `what`, by `signer`, one of
+/// `trusted`.
+pub(super) fn verify_signature(
+    trusted: &[String],
+    signer: &str,
+    signature: &str,
+    message: &[u8],
+    what: &str,
+) -> Result<(), ApiError> {
     if trusted.is_empty() {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "no operator keys are trusted; list yours in cluster.operator_keys",
         ));
     }
-    if !trusted
-        .iter()
-        .any(|k| k.eq_ignore_ascii_case(&signed.signer))
-    {
+    if !trusted.iter().any(|k| k.eq_ignore_ascii_case(signer)) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            format!(
-                "{} isn't one of this node's operator keys (cluster.operator_keys)",
-                signed.signer
-            ),
+            format!("{signer} isn't one of this node's operator keys (cluster.operator_keys)"),
         ));
     }
-    let key = EndpointId::from_str(&signed.signer)
+    let key = EndpointId::from_str(signer)
         .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("signer: {e}")))?;
     let signature = data_encoding::HEXLOWER_PERMISSIVE
-        .decode(signed.signature.as_bytes())
+        .decode(signature.as_bytes())
         .ok()
         .and_then(|b| <[u8; Signature::LENGTH]>::try_from(b).ok())
         .map(|b| Signature::from_bytes(&b))
@@ -365,14 +377,10 @@ fn verify(trusted: &[String], signed: &SignedConfig) -> Result<(), ApiError> {
                 "signature: expected 64 bytes, hex",
             )
         })?;
-    key.verify(
-        &signed_message(signed.issued_at, &signed.config),
-        &signature,
-    )
-    .map_err(|_| {
+    key.verify(message, &signature).map_err(|_| {
         ApiError::new(
             StatusCode::FORBIDDEN,
-            "the signature doesn't match the config",
+            format!("the signature doesn't match the {what}"),
         )
     })
 }

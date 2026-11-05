@@ -131,6 +131,11 @@ pub fn signed_message(issued_at: i64, config: &str) -> Vec<u8> {
     format!("anastro-config/1\n{issued_at}\n{config}").into_bytes()
 }
 
+/// What an operator key signs for a release (§9.3): its `SHA256SUMS`.
+pub fn release_message(sums: &[u8]) -> Vec<u8> {
+    [b"anastro-release/1\n".as_slice(), sums].concat()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
