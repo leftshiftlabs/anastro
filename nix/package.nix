@@ -27,6 +27,16 @@ rustPlatform.buildRustPackage {
     "-p"
     "anastroctl"
   ];
+  # anastrod for nodes; anastroctl, for operators, on its own.
+  outputs = [
+    "out"
+    "ctl"
+  ];
+  postInstall = ''
+    mkdir -p $ctl/bin
+    mv $out/bin/anastroctl $ctl/bin/
+  '';
+
   # `just check` / CI run the test suite; the package build only compiles.
   doCheck = false;
 

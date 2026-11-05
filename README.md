@@ -88,7 +88,7 @@ mode (§3.4): it prints a ticket and takes a first config signed by an operator 
 the config lists, either over the network
 (`anastroctl apply -n <node> --maintenance <ticket>`, as the single-node VM test does)
 or from a read-only `ANASTROCFG` disk (`anastroctl config sign`, as the HA test
-does). Booted from the installer (`nix build .#vmTests.single.nodes.node1.system.build.installer`,
+does). Booted from the installer (`nix build .#nixosConfigurations.node-aarch64.config.system.build.installer`,
 a raw image for a USB stick), the node installs itself to the config's `node.install_disk`
 first and reboots into it, keeping its key; the single-node VM test installs onto an empty disk. `up` writes it to `.data/dev/seeds/<node>.json`.
 machined renders Patroni, etcd, Postgres, apid and relay settings from it under

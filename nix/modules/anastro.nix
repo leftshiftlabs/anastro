@@ -32,6 +32,37 @@ let
 
   anastrod = lib.getExe' cfg.package "anastrod";
 
+  # Patroni for etcd3 and Postgres only (not Consul, ZooKeeper, Kubernetes or
+  # Raft), and ydiff (patronictl's diffs) without the git, Mercurial,
+  # Subversion and Perforce it would call.
+  patroni =
+    (pkgs.patroni.override {
+      extras = [
+        "psycopg2"
+        "etcd3"
+      ];
+      python3Packages = pkgs.python3Packages // {
+        ydiff = pkgs.python3Packages.ydiff.overridePythonAttrs {
+          patchPhase = ''
+            substituteInPlace ydiff.py --replace-fail "['less'" "['${lib.getExe pkgs.less}'"
+          '';
+          doCheck = false;
+        };
+      };
+    }).overridePythonAttrs
+      (old: {
+        dependencies = lib.filter (d: (d.pname or "") != "py-consul") old.dependencies;
+        pythonRemoveDeps = [ "py-consul" ];
+        doCheck = false;
+        doInstallCheck = false;
+      });
+
+  # The etcd server alone: etcdctl and etcdutl are twice its size again.
+  etcd = pkgs.runCommand "etcd-server-${pkgs.etcd.version}" { meta.mainProgram = "etcd"; } ''
+    mkdir -p $out/bin
+    cp ${lib.getExe' pkgs.etcd "etcd"} $out/bin/
+  '';
+
   # WAL-G with the environment machined renders from the node's config (§7.2).
   # Postgres archives through it; with backups off, WAL is dropped rather than
   # kept until it fills the disk.
@@ -150,8 +181,8 @@ in
     environment.systemPackages = [
       cfg.package
       walg
-      pkgs.patroni
-      pkgs.etcd
+      patroni
+      etcd
       postgresql
     ];
     environment.variables.PATRONICTL_CONFIG_FILE = "${runDir}/patroni/patroni.yml";
@@ -353,7 +384,7 @@ in
       after = [ "network-online.target" ];
       serviceConfig = {
         Type = "notify";
-        ExecStart = lib.getExe' pkgs.etcd "etcd";
+        ExecStart = lib.getExe etcd;
         EnvironmentFile = "${runDir}/etcd.env";
         User = "etcd";
         Group = "etcd";
@@ -379,7 +410,7 @@ in
       ];
       unitConfig.StartLimitIntervalSec = 0;
       serviceConfig = {
-        ExecStart = "${lib.getExe pkgs.patroni} ${runDir}/patroni/patroni.yml";
+        ExecStart = "${lib.getExe patroni} ${runDir}/patroni/patroni.yml";
         # Passwords: rendered by machined from the secrets directory.
         EnvironmentFile = "${runDir}/patroni/patroni.env";
         ExecReload = "${pkgs.coreutils}/bin/kill -s HUP $MAINPID";

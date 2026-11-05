@@ -14,6 +14,26 @@
     }:
     {
       nixosModules.default = ./nix/modules/anastro.nix;
+
+      # The node image as it ships (§3.1), per architecture:
+      # .#nixosConfigurations.node-<arch>.config.system.build.{image,installer,release}.
+      nixosConfigurations = nixpkgs.lib.genAttrs' [ "aarch64-linux" "x86_64-linux" ] (
+        system:
+        nixpkgs.lib.nameValuePair "node-${nixpkgs.lib.head (nixpkgs.lib.splitString "-" system)}" (
+          nixpkgs.lib.nixosSystem {
+            inherit system;
+            modules = [
+              ./nix/modules/anastro.nix
+              ./nix/modules/image.nix
+              {
+                services.anastro.enable = true;
+                networking.hostName = "";
+                system.stateVersion = "25.11";
+              }
+            ];
+          }
+        )
+      );
     }
     // flake-utils.lib.eachDefaultSystem (
       system:

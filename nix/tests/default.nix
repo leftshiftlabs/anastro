@@ -40,7 +40,7 @@ in
         ];
         # Drives the rolling reboot, since every cluster node goes down in it.
         environment.systemPackages = [
-          (pkgs.callPackage ../package.nix { })
+          (pkgs.callPackage ../package.nix { }).ctl
           pkgs.python3
         ];
         environment.etc."anastro-repo".source = ../clusters/ha;

@@ -54,7 +54,7 @@ let
   operatorKeyBytes = lib.concatMapStrings (i: "\\x" + lib.substring (i * 2) 2 operatorKey) (
     lib.range 0 31
   );
-  anastroctl = lib.getExe' (pkgs.callPackage ./package.nix { }) "anastroctl";
+  anastroctl = lib.getExe' (pkgs.callPackage ./package.nix { }).ctl "anastroctl";
   seedDisk =
     node:
     pkgs.runCommand "anastrocfg-${name}-${node}"
@@ -83,6 +83,8 @@ let
       ]
       ++ (if dev then [ ./dev/node.nix ] else [ ./modules/image.nix ]);
       services.anastro.enable = true;
+      # The tests' operator works from the nodes.
+      environment.systemPackages = [ (config.services.anastro.package.ctl or config.services.anastro.package) ];
 
       # Tests boot the node image from a disk (nix/modules/image.nix), the
       # first node's for every node: see bootFromImage. The dev cluster

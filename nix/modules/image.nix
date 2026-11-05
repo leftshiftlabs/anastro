@@ -97,7 +97,10 @@ let
   };
 in
 {
-  imports = [ "${modulesPath}/image/repart.nix" ];
+  imports = [
+    "${modulesPath}/image/repart.nix"
+    ./slim.nix
+  ];
 
   options.anastro.image = {
     version = lib.mkOption {
@@ -156,6 +159,8 @@ in
               Format = "erofs";
               Label = storeLabel;
               Minimize = "best";
+              Compression = "zstd";
+              CompressionLevel = "19";
             }
             // lib.optionalAttrs (!cfg.installer) { SplitName = "store"; };
           };
@@ -239,7 +244,11 @@ in
         services.anastro-machine-id = {
           description = "Machine ID from /var";
           wantedBy = [ "initrd.target" ];
-          after = [ "sysroot-var.mount" ];
+          # /etc is an overlay (perlless): write into it, not under it.
+          after = [
+            "sysroot-var.mount"
+            "sysroot-etc.mount"
+          ];
           requires = [ "sysroot-var.mount" ];
           before = [ "initrd-switch-root.target" ];
           unitConfig.DefaultDependencies = false;
