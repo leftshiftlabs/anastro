@@ -90,7 +90,7 @@ the config lists, either over the network
 or from a read-only `ANASTROCFG` disk (`anastroctl config sign`, as the HA test
 does). Booted from the installer (`nix build .#nixosConfigurations.node-aarch64.config.system.build.installer`,
 a raw image for a USB stick), the node installs itself to the config's `node.install_disk`
-first and reboots into it, keeping its key; the single-node VM test installs onto an empty disk. `up` writes it to `.data/dev/seeds/<node>.json`.
+first (the installer's own dm-verity-checked store, block for block) and reboots into it, keeping its key; the single-node VM test installs onto an empty disk. `up` writes it to `.data/dev/seeds/<node>.json`.
 machined renders Patroni, etcd, Postgres, apid and relay settings from it under
 `/run/anastro` and starts what the node needs. Later configs go through `apply`,
 signed by a key the node's current config lists in `cluster.operator_keys` (§4.4).

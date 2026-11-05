@@ -1,8 +1,10 @@
 //! Installing (§3.4): booted from the installer, a node writes the image to its
 //! `node.install_disk` with systemd-repart (the installer's payload: the ESP,
-//! store slots A and B, and /var holding the node's key and config), fills slot
-//! A with the system's store paths from its own store, makes the disk the first
-//! boot entry, and reboots into it.
+//! store slots A and B, and /var holding the node's key and config). Slot A is
+//! the installer's own store and hash partitions, block for block, under the
+//! UUIDs the installed UKI finds them by; the ESP's files are the installer
+//! ESP's `/anastro`. It then makes the disk the first boot entry, and reboots
+//! into it.
 
 use std::path::{Path, PathBuf};
 
@@ -10,7 +12,7 @@ use anastro_config::Config;
 use anyhow::{Context as _, bail, ensure};
 use tokio::process::Command;
 
-use super::upgrade::store_disk;
+use super::upgrade::{boot_disk, boot_partition};
 
 /// Install to the config's `install_disk`; the disk it went to.
 pub async fn install(cfg: &Config, payload: &Path) -> anyhow::Result<PathBuf> {
@@ -35,64 +37,110 @@ pub async fn install(cfg: &Config, payload: &Path) -> anyhow::Result<PathBuf> {
         !sys.join("partition").exists(),
         "node.install_disk: {wanted} is a partition; give the whole disk"
     );
-    if let Ok(booted) = store_disk().await {
+    if let Ok(booted) = boot_disk() {
         ensure!(
             booted != disk,
             "node.install_disk: {wanted} is the installer's own disk"
         );
     }
 
+    let slot = SlotA::booted()?;
+    let work = std::env::temp_dir().join("anastro-install");
+    std::fs::remove_dir_all(&work).ok();
+    let defs = work.join("repart.d");
+    std::fs::create_dir_all(&defs)?;
+    for entry in std::fs::read_dir(payload.join("repart.d"))? {
+        let entry = entry?;
+        std::fs::copy(entry.path(), defs.join(entry.file_name()))?;
+    }
+    let esp = work.join("esp");
+    std::fs::create_dir_all(&esp)?;
+    append(
+        &defs.join("00-esp.conf"),
+        &format!("CopyFiles={}/anastro:/", esp.display()),
+    )?;
+    append(
+        &defs.join("10-store-verity-a.conf"),
+        &format!(
+            "CopyBlocks=/dev/disk/by-partuuid/{}\nUUID={}",
+            slot.hash_from, slot.hash
+        ),
+    )?;
+    append(
+        &defs.join("20-store-a.conf"),
+        &format!(
+            "CopyBlocks=/dev/disk/by-partuuid/{}\nUUID={}",
+            slot.data_from, slot.data
+        ),
+    )?;
+
     tracing::warn!(disk = %disk.display(), "installing: erasing the disk");
-    run(Command::new("systemd-repart")
-        .arg(format!(
-            "--definitions={}",
-            payload.join("repart.d").display()
-        ))
+    run(Command::new("mount")
+        .args(["-o", "ro"])
+        .arg(boot_partition()?)
+        .arg(&esp))
+    .await?;
+    let written = run(Command::new("systemd-repart")
+        .arg(format!("--definitions={}", defs.display()))
         .args(["--dry-run=no", "--empty=force", "--discard=no"])
         .arg(&disk))
-    .await?;
+    .await;
+    run(Command::new("umount").arg(&esp)).await?;
+    written?;
     run(Command::new("udevadm").arg("settle")).await?;
-    fill_store(&partition(&name, 2)?, payload).await?;
     boot_entry(&name).await;
     tracing::info!(disk = %disk.display(), "installed");
     Ok(disk)
 }
 
-/// Slot A: an erofs of the installed system's closure, streamed from the
-/// installer's own store, which holds it.
-async fn fill_store(slot: &Path, payload: &Path) -> anyhow::Result<()> {
-    let paths = std::fs::read_to_string(payload.join("store-paths"))
-        .context("reading the installer's store paths")?;
-    let names: Vec<&str> = paths
-        .lines()
-        .filter_map(|p| p.strip_prefix("/nix/store/"))
-        .collect();
-    let mut tar = Command::new("tar")
-        .args(["-C", "/nix/store", "-cf", "-", "--"])
-        .args(&names)
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .context("running tar")?;
-    let stdout: std::process::Stdio = tar
-        .stdout
-        .take()
-        .context("tar's output")?
-        .try_into()
-        .context("tar's output")?;
-    let mkfs = Command::new("mkfs.erofs")
-        .args(["--tar=f", "-zlz4hc", "-T0", "-Uclear"])
-        .arg(slot)
-        .stdin(stdout)
-        .output();
-    let (mkfs, tar) = tokio::join!(mkfs, tar.wait());
-    let mkfs = mkfs.context("running mkfs.erofs")?;
-    ensure!(
-        mkfs.status.success(),
-        "mkfs.erofs: {}",
-        String::from_utf8_lossy(&mkfs.stderr).trim()
-    );
-    ensure!(tar.context("running tar")?.success(), "tar failed");
-    Ok(())
+/// Slot A's partitions: the store's (data) and its hash tree's, as the
+/// installer booted them (systemd.verity_usr_{data,hash}=PARTUUID=…) and with
+/// the UUIDs the installed UKI finds them by: its usrhash= halves.
+struct SlotA {
+    data_from: String,
+    hash_from: String,
+    data: String,
+    hash: String,
+}
+
+impl SlotA {
+    fn booted() -> anyhow::Result<Self> {
+        let cmdline = std::fs::read_to_string("/proc/cmdline")?;
+        let arg = |key: &str| {
+            cmdline
+                .split_whitespace()
+                .find_map(|w| w.strip_prefix(key))
+                .map(str::to_owned)
+                .with_context(|| format!("not booted with {key}… on the kernel command line"))
+        };
+        let usrhash = arg("usrhash=")?;
+        ensure!(
+            usrhash.len() == 64 && usrhash.chars().all(|c| c.is_ascii_hexdigit()),
+            "usrhash= isn't a SHA-256 root hash"
+        );
+        let uuid = |h: &str| {
+            format!(
+                "{}-{}-{}-{}-{}",
+                &h[0..8],
+                &h[8..12],
+                &h[12..16],
+                &h[16..20],
+                &h[20..32]
+            )
+        };
+        Ok(Self {
+            data_from: arg("systemd.verity_usr_data=PARTUUID=")?,
+            hash_from: arg("systemd.verity_usr_hash=PARTUUID=")?,
+            data: uuid(&usrhash[..32]),
+            hash: uuid(&usrhash[32..]),
+        })
+    }
+}
+
+fn append(path: &Path, lines: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut f = std::fs::OpenOptions::new().append(true).open(path)?;
+    writeln!(f, "{lines}")
 }
 
 /// Put the installed disk's systemd-boot first in the firmware's boot order,

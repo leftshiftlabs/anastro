@@ -40,6 +40,9 @@ def operator_files():
     node1.succeed(f"{ctl} --operator-key /var/lib/operator/stranger.key operator-key id")
 
 
+# The partitions under /dev/mapper/usr: the store and its hash tree.
+STORE_PARTS = "ls /sys/dev/block/$(mountpoint -d /usr)/slaves"
+
 # Booted from the installer, with an empty disk (vda) to install to.
 node1.start(allow_reboot=True)
 operator_files()
@@ -54,7 +57,8 @@ with subtest("maintenance mode: no config, so only the maintenance API runs"):
     node1.fail("systemctl is-active postgresql.service")
     # Nor its address: machined configures the network from the config.
     node1.fail("ip -4 addr show eth1 | grep -q 192.168.1.1/24")
-    node1.succeed("findmnt -no SOURCE /nix/store | grep -q vdb")
+    # The store runs from the installer's own disk, through dm-verity.
+    node1.succeed(f"{STORE_PARTS} | grep -q vdb")
     info = node1.succeed(f"{ctl} maintenance {ticket}")
     print(info)
     assert node_id in info and "eth1" in info and "vda" in info and "installer:" in info, info
@@ -76,12 +80,15 @@ with subtest("maintenance mode: takes a first config that vouches for itself"):
 with subtest("installing: the node boots from the disk it installed to, as the node it was"):
     node1.wait_for_console_text("reboot: Restarting system")
     reconnect(node1)
-    node1.succeed("findmnt -no SOURCE /nix/store | grep -q vda2")
-    node1.succeed("findmnt -no SOURCE /var | grep -q vda4")
+    # Slot A: the hash partition and the store, checked by dm-verity.
+    node1.succeed(f"[ \"$({STORE_PARTS} | sort | xargs)\" = 'vda2 vda3' ]")
+    node1.succeed("grep -q '^CRYPT-VERITY-' /sys/dev/block/$(mountpoint -d /usr)/dm/uuid")
+    node1.succeed("findmnt -no SOURCE /var | grep -q vda6")
+    node1.succeed("test -x /usr/bin/env")
     assert node_id == node1.succeed("cat /var/lib/anastro-node/iroh.id").strip()
     node1.fail("journalctl -b -u anastro-machined | grep -q 'maintenance mode'")
     # Slot B waits for the first upgrade; systemd-boot is first in line.
-    node1.succeed("[ \"$(lsblk -no PARTLABEL /dev/vda3)\" = _empty ]")
+    node1.succeed("[ \"$(lsblk -no PARTLABEL /dev/vda4 /dev/vda5 | xargs)\" = '_empty _empty' ]")
     node1.succeed("bootctl list --no-pager | grep -q anastro_1")
     node1.succeed("bootctl status --no-pager 2>&1 | grep -q 'Linux Boot Manager'")
     operator_files()
@@ -222,3 +229,9 @@ with subtest("survives a restart"):
     assert max_connections() == "250"
     node1.wait_until_succeeds(f"{ctl} config get -n node1 | grep -qx 'max_connections = 250'", timeout=60)
     assert len(base_backups()) == 2
+
+with subtest("dm-verity: a store block changed on disk reads as an I/O error"):
+    # Last: the node's store is no longer intact afterwards.
+    node1.succeed("dd if=/dev/urandom of=/dev/vda3 bs=4096 seek=100 count=1 conv=notrunc oflag=direct")
+    node1.fail("dd if=/dev/block/$(mountpoint -d /usr) of=/dev/null bs=4096 skip=100 count=1 iflag=direct")
+    node1.succeed("journalctl -k | grep -q 'data block 100 is corrupted'")

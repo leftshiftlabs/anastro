@@ -456,8 +456,8 @@ with subtest("upgrade: every node moves to image version 2, leader last, and kee
     for m in nodes.values():
         reconnect(m)
         m.succeed("grep -qE '^IMAGE_VERSION=\"?2\"?$' /etc/os-release")
-        # The store runs from the slot that was empty.
-        m.succeed("findmnt -no SOURCE /nix/store | grep -q vda3")
+        # The store runs from the slot that was empty, through dm-verity.
+        m.succeed("[ \"$(ls /sys/dev/block/$(mountpoint -d /usr)/slaves | sort | xargs)\" = 'vda4 vda5' ]")
         # Blessed: systemd-bless-boot dropped the boot counter from its name.
         m.succeed("test -e /efi/EFI/Linux/anastro_2.efi")
     wait_cluster(cp1, 2)

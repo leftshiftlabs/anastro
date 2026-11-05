@@ -1,27 +1,22 @@
 # The node image as a disk (§3.1): an ESP with systemd-boot and a UKI, and the
-# Nix store as a read-only erofs partition labeled with the image's version,
-# which that version's UKI mounts. The root filesystem is a tmpfs; /var (STATE)
-# is a partition systemd-repart creates on first boot from the disk's free
-# space.
+# Nix store as a read-only erofs partition checked by dm-verity: a hash
+# partition beside it holds the hash tree, whose root hash the UKI carries
+# (usrhash=). systemd mounts the store at /usr and /nix/store binds
+# /usr/nix/store. The root filesystem is a tmpfs; /var (STATE) is a partition
+# systemd-repart creates on first boot from the disk's free space.
 #
-# The installer (system.build.installer) boots the same system from its own
-# disk (a USB stick, say) with nothing kept: /var is a tmpfs. In maintenance
-# mode, the first config makes machined write this image to the config's
-# node.install_disk (§3.4): the ESP, slot A (from the installer's store, which
-# holds the installed system's closure too), an empty slot B and /var with the
-# node's key and config, so the installed node keeps the identity the operator
-# saw.
-#
-# TODO: dm-verity on the store partition (nixpkgs' verityStore). On this
-# nixpkgs, /dev/mapper/usr never appears in the initrd, in its own
-# appliance-repart-image-verity-store test too.
+# The installer (system.build.installer) is the same store and hash
+# partitions with another ESP: a UKI that boots them with nothing kept (/var on
+# the root's tmpfs) and machined in install mode. In maintenance mode, the
+# first config makes machined write the image to the config's
+# node.install_disk (§3.4): the ESP, slot A (the installer's own store and hash
+# partitions, block for block), an empty slot B and /var with the node's key
+# and config, so the installed node keeps the identity the operator saw.
 {
   config,
   lib,
   pkgs,
   modulesPath,
-  utils,
-  extendModules,
   ...
 }:
 
@@ -29,23 +24,37 @@ let
   cfg = config.anastro.image;
   efiArch = pkgs.stdenv.hostPlatform.efiArch;
   inherit (config.system.boot.loader) ukiFile;
-  storeLabel = if cfg.installer then "anastro-installer_${cfg.version}" else "anastro_${cfg.version}";
-  storeDevice = "/dev/disk/by-partlabel/${storeLabel}";
+  installerUkiFile = "anastro-installer_${cfg.version}.efi";
+  verityLabel = "anastro_${cfg.version}_verity";
+  # The hash tree for a full slot, with room to spare.
+  veritySize = "64M";
 
   loaderConf = pkgs.writeText "loader.conf" ''
     timeout 0
     editor no
   '';
   systemdBoot = "${pkgs.systemd}/lib/systemd/boot/efi/systemd-boot${efiArch}.efi";
-  esp = pkgs.runCommand "anastro-esp-${cfg.version}" { } ''
-    mkdir -p $out/EFI/Linux $out/EFI/BOOT $out/loader
-    cp ${config.system.build.uki}/${ukiFile} $out/EFI/Linux/
-    cp ${systemdBoot} $out/EFI/BOOT/BOOT${lib.toUpper efiArch}.EFI
-    cp ${loaderConf} $out/loader/loader.conf
+  bootEfi = "/EFI/BOOT/BOOT${lib.toUpper efiArch}.EFI";
+
+  # The store and hash partitions' UUIDs, and the root hash, from the image
+  # before its ESP (the UKI needs the root hash, and the ESP the UKI).
+  # systemd finds the partitions by these UUIDs: the root hash's halves.
+  repartOutput = "${config.system.build.intermediateImage}/repart-output.json";
+  verityVars = ''
+    usrhash=$(jq -r '.[] | select(.type | startswith("usr-") and endswith("-verity")) | .roothash' ${repartOutput})
+    datauuid=$(jq -r '.[] | select(.type | startswith("usr-") and (endswith("-verity") | not)) | .uuid' ${repartOutput})
+    hashuuid=$(jq -r '.[] | select(.type | startswith("usr-") and endswith("-verity")) | .uuid' ${repartOutput})
+    # The installer's copies have UUIDs of their own, so an installed node
+    # never mounts its store from an installer left plugged in.
+    installer_uuid() {
+      h=$(printf 'anastro-installer:%s' "$1" | sha256sum | cut -c1-32)
+      echo "''${h:0:8}-''${h:8:4}-''${h:12:4}-''${h:16:4}-''${h:20:12}"
+    }
   '';
 
   # What the installer writes to node.install_disk: systemd-repart definitions
-  # for this image, as first boot would leave it.
+  # for this image, as first boot would leave it. machined adds where the ESP's
+  # files and slot A's blocks come from (the installer's), and slot A's UUIDs.
   payload = pkgs.runCommand "anastro-install-${cfg.version}" { } ''
     mkdir -p $out/repart.d
     cat > $out/repart.d/00-esp.conf <<EOF
@@ -55,11 +64,14 @@ let
     Label=ESP
     SizeMinBytes=512M
     SizeMaxBytes=512M
-    CopyFiles=${esp}:/
     EOF
-    # Slot A starts empty: machined fills it from the installer's own store,
-    # which holds this system's closure (store-paths), rather than the
-    # installer carrying a second copy as an image.
+    cat > $out/repart.d/10-store-verity-a.conf <<EOF
+    [Partition]
+    Type=usr-verity
+    Label=${verityLabel}
+    SizeMinBytes=${veritySize}
+    SizeMaxBytes=${veritySize}
+    EOF
     cat > $out/repart.d/20-store-a.conf <<EOF
     [Partition]
     Type=usr
@@ -67,8 +79,14 @@ let
     SizeMinBytes=${cfg.slotSize}
     SizeMaxBytes=${cfg.slotSize}
     EOF
-    cp ${pkgs.closureInfo { rootPaths = [ config.system.build.toplevel ]; }}/store-paths $out/store-paths
-    cat > $out/repart.d/21-store-b.conf <<EOF
+    cat > $out/repart.d/21-store-verity-b.conf <<EOF
+    [Partition]
+    Type=usr-verity
+    Label=_empty
+    SizeMinBytes=${veritySize}
+    SizeMaxBytes=${veritySize}
+    EOF
+    cat > $out/repart.d/22-store-b.conf <<EOF
     [Partition]
     Type=usr
     Label=_empty
@@ -84,23 +102,54 @@ let
     EOF
   '';
 
-  installerSystem = extendModules {
-    modules = [
+  # The installer's UKI: the same system, from the installer's own copies of
+  # the store and hash partitions, with machined in install mode.
+  installerUki =
+    pkgs.runCommand installerUkiFile
       {
-        anastro.image.installer = true;
-        systemd.services.anastro-machined = {
-          environment.ANASTRO_INSTALL = "${payload}";
-          path = [
-            pkgs.e2fsprogs
-            pkgs.dosfstools
-            pkgs.mtools
-            pkgs.erofs-utils
-            pkgs.gnutar
-          ];
-        };
+        nativeBuildInputs = [
+          pkgs.buildPackages.jq
+          pkgs.buildPackages.systemdUkify
+        ];
       }
-    ];
-  };
+      ''
+        ${verityVars}
+        mkdir $out
+        ukify build \
+          --config=${config.boot.uki.configFile} \
+          --cmdline="init=${config.system.build.toplevel}/init ${toString config.boot.kernelParams} usrhash=$usrhash systemd.verity_usr_data=PARTUUID=$(installer_uuid $datauuid) systemd.verity_usr_hash=PARTUUID=$(installer_uuid $hashuuid) anastro.installer systemd.setenv=ANASTRO_INSTALL=${payload}" \
+          --output=$out/${installerUkiFile}
+      '';
+
+  # The installer's ESP: what it boots, and under /anastro the installed
+  # node's ESP (systemd-boot only looks in /EFI/Linux).
+  installerImage = config.system.build.image.overrideAttrs (
+    _: prev: {
+      pname = "anastro-installer";
+      finalPartitions = prev.finalPartitions // {
+        "00-esp" = prev.finalPartitions."00-esp" // {
+          contents = {
+            ${bootEfi}.source = systemdBoot;
+            "/loader/loader.conf".source = loaderConf;
+            "/EFI/Linux/${installerUkiFile}".source = "${installerUki}/${installerUkiFile}";
+            "/anastro${bootEfi}".source = systemdBoot;
+            "/anastro/loader/loader.conf".source = loaderConf;
+            "/anastro/EFI/Linux/${ukiFile}".source = "${config.system.build.uki}/${ukiFile}";
+          };
+        };
+      };
+      nativeBuildInputs = prev.nativeBuildInputs ++ [ pkgs.buildPackages.jq ];
+      postBuild = ''
+        ${verityVars}
+        # Not "ESP": an installed node mounts its own by that label.
+        sfdisk --part-label ${config.image.baseName}.raw 1 installer
+        sfdisk --part-uuid ${config.image.baseName}.raw 2 "$(installer_uuid $hashuuid)"
+        sfdisk --part-uuid ${config.image.baseName}.raw 3 "$(installer_uuid $datauuid)"
+        sfdisk --part-label ${config.image.baseName}.raw 2 installer_${cfg.version}_verity
+        sfdisk --part-label ${config.image.baseName}.raw 3 installer_${cfg.version}
+      '';
+    }
+  );
 in
 {
   imports = [
@@ -112,14 +161,7 @@ in
     version = lib.mkOption {
       type = lib.types.str;
       default = "1";
-      description = "The image's version: in os-release, the UKI's name and the store partition's label.";
-    };
-
-    installer = lib.mkOption {
-      type = lib.types.bool;
-      default = false;
-      internal = true;
-      description = "This is the installer's system (system.build.installer).";
+      description = "The image's version: in os-release, the UKI's name and the store partitions' labels.";
     };
 
     slotSize = lib.mkOption {
@@ -129,230 +171,268 @@ in
     };
   };
 
-  config = lib.mkMerge [
-    {
-      system.image = {
-        id = "anastro";
-        inherit (cfg) version;
-      };
+  config = {
+    system.image = {
+      id = "anastro";
+      inherit (cfg) version;
+    };
 
-      image.repart = {
+    image.repart = {
+      enable = true;
+      name = "anastro";
+      # anastro_<version>.{store,verity}.raw: the store slot's contents, for
+      # upgrades.
+      split = true;
+      verityStore = {
         enable = true;
-        name = if cfg.installer then "anastro-installer" else "anastro";
-        # anastro_<version>.store.raw: the store slot's contents, for upgrades
-        # and the installer.
-        split = !cfg.installer;
-        partitions = {
-          "00-esp" = {
-            contents = {
-              "/EFI/Linux/${ukiFile}".source = "${config.system.build.uki}/${ukiFile}";
-              "/EFI/BOOT/BOOT${lib.toUpper efiArch}.EFI".source = systemdBoot;
-              "/loader/loader.conf".source = loaderConf;
-            };
-            repartConfig = {
-              Type = "esp";
-              Format = "vfat";
-              # Not "ESP": an installed node mounts its own by that label.
-              Label = if cfg.installer then "installer" else "ESP";
-            }
-            # The installer's only holds what it boots; the installed one, UKIs
-            # for two versions.
-            // {
-              SizeMinBytes = if cfg.installer then "256M" else "512M";
-            };
+        ukiPath = "/EFI/Linux/${ukiFile}";
+      };
+      partitions = {
+        "00-esp" = {
+          contents = {
+            ${bootEfi}.source = systemdBoot;
+            "/loader/loader.conf".source = loaderConf;
           };
-          "20-store" = {
-            storePaths = [ config.system.build.toplevel ];
-            nixStorePrefix = "/";
-            repartConfig = {
-              Type = "usr";
-              Format = "erofs";
-              Label = storeLabel;
-              Minimize = "best";
-              Compression = "zstd";
-              CompressionLevel = "19";
-            }
-            // lib.optionalAttrs (!cfg.installer) { SplitName = "store"; };
+          repartConfig = {
+            Type = "esp";
+            Format = "vfat";
+            Label = "ESP";
+            # UKIs for two versions, or the installer's two.
+            SizeMinBytes = "512M";
+            SizeMaxBytes = "512M";
           };
         };
-      };
-
-      fileSystems = {
-        "/" = {
-          fsType = "tmpfs";
-          options = [ "mode=0755" ];
+        # Fixed size: a later version's hash tree goes in the same slot.
+        "10-store-verity".repartConfig = {
+          Label = verityLabel;
+          Minimize = "off";
+          SizeMinBytes = veritySize;
+          SizeMaxBytes = veritySize;
+          # The sector size otherwise: 512 bytes, eight times the hashing.
+          VerityDataBlockSizeBytes = 4096;
+          VerityHashBlockSizeBytes = 4096;
+          SplitName = "verity";
         };
-        "/nix/store" = {
-          device = storeDevice;
-          fsType = "erofs";
-          options = [ "ro" ];
-          neededForBoot = true;
+        # Last, so the first boot can grow it to the slot's size.
+        "20-store" = {
+          # The installer's payload is in the store its UKI boots.
+          storePaths = [ payload ];
+          # /usr is the store partition: /usr/bin/env too.
+          contents."/bin/env".source = "${pkgs.coreutils}/bin/env";
+          repartConfig = {
+            Label = "anastro_${cfg.version}";
+            Minimize = "best";
+            Compression = "zstd";
+            CompressionLevel = "19";
+            # Without it, systemd-repart (261.3 and later) makes 512-byte
+            # erofs blocks for a 512-byte-sector image, whose checksum
+            # libblkid (2.42) can't check: udev then finds no filesystem on
+            # /dev/mapper/usr and systemd never sees it.
+            FileSystemSectorSize = 4096;
+            SplitName = "store";
+          };
         };
       };
+    };
+    environment.usrbinenv = null;
 
-      boot.loader.grub.enable = false;
-      # Nothing builds or installs on a node: the store is read-only.
-      nix.enable = false;
-    }
+    fileSystems."/" = {
+      fsType = "tmpfs";
+      options = [ "mode=0755" ];
+    };
 
-    (lib.mkIf cfg.installer {
-      # Nothing kept: every boot of the installer is a new node in maintenance
-      # mode, until it installs itself.
-      fileSystems."/var" = {
-        fsType = "tmpfs";
-        options = [ "mode=0755" ];
-        neededForBoot = true;
-      };
-    })
+    boot.loader.grub.enable = false;
+    # Nothing builds or installs on a node: the store is read-only.
+    nix.enable = false;
 
-    (lib.mkIf (!cfg.installer) {
-      # The installer, as a disk image to write to a USB stick.
-      system.build.installer =
-        let
-          inst = installerSystem.config;
-        in
-        pkgs.runCommand "anastro-installer-${cfg.version}" { nativeBuildInputs = [ pkgs.mtools ]; } ''
+    # The installer, as a disk image to write to a USB stick.
+    system.build.installer =
+      pkgs.runCommand "anastro-installer-${cfg.version}" { nativeBuildInputs = [ pkgs.mtools ]; }
+        ''
           # Once, systemd-repart left the UKI off a full-enough ESP without an
-          # error: check it's there.
-          mdir -i ${inst.system.build.image}/${inst.image.filePath}@@1M ::/EFI/Linux/${ukiFile}
+          # error: check they're there.
+          img=${installerImage}/${config.image.filePath}
+          mdir -i $img@@1M ::/EFI/Linux/${installerUkiFile}
+          mdir -i $img@@1M ::/anastro/EFI/Linux/${ukiFile}
           mkdir $out
-          ln -s ${inst.system.build.image}/${inst.image.filePath} $out/anastro-installer.raw
+          ln -s $img $out/anastro-installer.raw
         '';
 
-      # The first boot gives the rest of the disk to /var, on the disk this
-      # version's store is on: whichever the node booted from.
-      boot.initrd.systemd = {
-        repart = {
-          enable = true;
-          device = "/run/anastro-disk";
-        };
-        services.systemd-repart = {
-          requires = lib.mkForce [ "anastro-disk.service" ];
-          after = lib.mkForce [ "anastro-disk.service" ];
-        };
-        services.anastro-disk =
-          let
-            device = "${utils.escapeSystemdPath storeDevice}.device";
-          in
-          {
-            description = "Find the disk the node booted from";
-            requires = [ device ];
-            after = [ device ];
-            unitConfig.DefaultDependencies = false;
-            serviceConfig = {
-              Type = "oneshot";
-              RemainAfterExit = true;
-            };
-            script = ''
-              part=$(readlink -f ${storeDevice})
-              disk=$(readlink -f "/sys/class/block/''${part##*/}")
-              disk=''${disk%/*}
-              ln -sfn "/dev/''${disk##*/}" /run/anastro-disk
-            '';
-          };
-        extraBin."mkfs.ext4" = "${pkgs.e2fsprogs}/bin/mkfs.ext4";
+    # The installer's machined writes the ESP and /var.
+    systemd.services.anastro-machined.path = [
+      pkgs.e2fsprogs
+      pkgs.dosfstools
+      pkgs.mtools
+    ];
 
-        # The root is a tmpfs, so keep the machine ID on /var: otherwise every
-        # boot is a first boot, and systemd-creds won't keep its host key there.
-        services.anastro-machine-id = {
-          description = "Machine ID from /var";
-          wantedBy = [ "initrd.target" ];
-          # /etc is an overlay (perlless): write into it, not under it.
-          after = [
-            "sysroot-var.mount"
-            "sysroot-etc.mount"
-          ];
-          requires = [ "sysroot-var.mount" ];
-          before = [ "initrd-switch-root.target" ];
-          unitConfig.DefaultDependencies = false;
-          serviceConfig.Type = "oneshot";
-          script = ''
-            id=/sysroot/var/lib/machine-id
-            if [ ! -s "$id" ]; then
-              mkdir -p /sysroot/var/lib
-              tr -d - </proc/sys/kernel/random/uuid >"$id"
-            fi
-            mkdir -p /sysroot/etc
-            cp "$id" /sysroot/etc/machine-id
-          '';
-        };
+    # On the installer (anastro.installer on its kernel command line) nothing
+    # below happens: /var stays on the root's tmpfs, and its disk is left as is.
+    boot.initrd.supportedFilesystems.ext4 = true;
+    boot.initrd.systemd = {
+      # /var, from the partition the first boot makes.
+      contents."/etc/systemd/system-generators/anastro-var".source =
+        pkgs.writeScript "anastro-var-generator" ''
+          #!/bin/sh
+          read -r cmdline </proc/cmdline
+          case " $cmdline " in *" anastro.installer "*) exit 0 ;; esac
+          cat >"$1/sysroot-var.mount" <<EOF
+          [Unit]
+          Before=initrd-fs.target
+          [Mount]
+          What=/dev/disk/by-partlabel/var
+          Where=/sysroot/var
+          Type=ext4
+          EOF
+          mkdir -p "$1/initrd-fs.target.requires"
+          ln -s ../sysroot-var.mount "$1/initrd-fs.target.requires/sysroot-var.mount"
+        '';
+
+      # The first boot gives the rest of the disk to /var, on the disk the
+      # node booted from.
+      repart = {
+        enable = true;
+        device = "/run/anastro-disk";
       };
-      # Slot A is the image's store partition, grown to the slot size; slot B
-      # starts empty, for the first upgrade to fill (systemd-sysupdate).
-      systemd.repart.partitions = {
-        "00-esp".Type = "esp";
-        "20-store-a" = {
-          Type = "usr";
-          SizeMinBytes = cfg.slotSize;
-          SizeMaxBytes = cfg.slotSize;
-        };
-        "21-store-b" = {
-          Type = "usr";
-          Label = "_empty";
-          SizeMinBytes = cfg.slotSize;
-          SizeMaxBytes = cfg.slotSize;
-        };
-        "30-var" = {
-          Type = "var";
-          Format = "ext4";
-          Label = "var";
-        };
+      services.systemd-repart = {
+        requires = lib.mkForce [ "anastro-disk.service" ];
+        after = lib.mkForce [ "anastro-disk.service" ];
+        unitConfig.ConditionKernelCommandLine = "!anastro.installer";
       };
-
-      fileSystems = {
-        "/var" = {
-          device = "/dev/disk/by-partlabel/var";
-          fsType = "ext4";
-          neededForBoot = true;
-        };
-        # For systemd-sysupdate's new UKIs and systemd-bless-boot.
-        "/efi" = {
-          device = "/dev/disk/by-partlabel/ESP";
-          fsType = "vfat";
-          options = [
-            "umask=0077"
-            "x-systemd.automount"
-            "noauto"
-          ];
-        };
-      };
-
-      # A release: the UKI and the store slot's contents, as systemd-sysupdate
-      # fetches them (POST /v1/upgrade).
-      system.build.release = pkgs.runCommand "anastro-release-${cfg.version}" { } ''
-        mkdir $out
-        cp ${config.system.build.uki}/${ukiFile} $out/
-        cp ${config.system.build.image}/anastro_${cfg.version}.store.raw $out/
-        (cd $out && sha256sum * > SHA256SUMS)
-      '';
-
-      # A new version boots with three tries (systemd-boot counts them down). It
-      # is blessed once machined reports the node healthy; until then the boot
-      # isn't complete, and a node that doesn't get healthy reboots, until
-      # systemd-boot falls back to the version before.
-      systemd.services.anastro-healthy = {
-        description = "Wait for the node to be healthy before blessing this boot";
-        requiredBy = [ "boot-complete.target" ];
-        before = [ "boot-complete.target" ];
-        after = [ "anastro-machined.service" ];
+      # The disk with the ESP systemd-boot booted from: an installer's store
+      # partitions may be on another.
+      services.anastro-disk = {
+        description = "Find the disk the node booted from";
+        after = [ "systemd-udev-trigger.service" ];
         unitConfig = {
-          # Only on a boot being counted: a blessed version never reboots itself.
-          ConditionPathExists = "/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
-          FailureAction = "reboot";
+          DefaultDependencies = false;
+          ConditionKernelCommandLine = "!anastro.installer";
         };
         serviceConfig = {
           Type = "oneshot";
           RemainAfterExit = true;
         };
         script = ''
-          for _ in $(seq 1 300); do
-            [ -e /run/anastro/healthy ] && exit 0
-            sleep 1
-          done
-          echo "the node didn't get healthy in 5 minutes" >&2
-          exit 1
+          uuid=$(tail -c +5 /sys/firmware/efi/efivars/LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f | tr -d '\000' | tr A-F a-f)
+          udevadm wait --timeout=120 "/dev/disk/by-partuuid/$uuid"
+          part=$(readlink -f "/dev/disk/by-partuuid/$uuid")
+          disk=$(readlink -f "/sys/class/block/''${part##*/}")
+          disk=''${disk%/*}
+          ln -sfn "/dev/''${disk##*/}" /run/anastro-disk
         '';
       };
-    })
-  ];
+      extraBin."mkfs.ext4" = "${pkgs.e2fsprogs}/bin/mkfs.ext4";
+
+      # The root is a tmpfs, so keep the machine ID on /var: otherwise every
+      # boot is a first boot, and systemd-creds won't keep its host key there.
+      services.anastro-machine-id = {
+        description = "Machine ID from /var";
+        wantedBy = [ "initrd.target" ];
+        # /etc is an overlay (perlless): write into it, not under it.
+        after = [ "sysroot-etc.mount" ];
+        before = [ "initrd-switch-root.target" ];
+        unitConfig = {
+          DefaultDependencies = false;
+          RequiresMountsFor = "/sysroot/var";
+          ConditionKernelCommandLine = "!anastro.installer";
+        };
+        serviceConfig.Type = "oneshot";
+        script = ''
+          id=/sysroot/var/lib/machine-id
+          if [ ! -s "$id" ]; then
+            mkdir -p /sysroot/var/lib
+            tr -d - </proc/sys/kernel/random/uuid >"$id"
+          fi
+          mkdir -p /sysroot/etc
+          cp "$id" /sysroot/etc/machine-id
+        '';
+      };
+    };
+    # Slot A is the image's store and hash partitions, the store grown to the
+    # slot size; slot B starts empty, for the first upgrade to fill
+    # (systemd-sysupdate). The same layout as the installer's (payload).
+    systemd.repart.partitions = {
+      "00-esp".Type = "esp";
+      "10-store-verity-a" = {
+        Type = "usr-verity";
+        SizeMinBytes = veritySize;
+        SizeMaxBytes = veritySize;
+      };
+      "20-store-a" = {
+        Type = "usr";
+        SizeMinBytes = cfg.slotSize;
+        SizeMaxBytes = cfg.slotSize;
+      };
+      "21-store-verity-b" = {
+        Type = "usr-verity";
+        Label = "_empty";
+        SizeMinBytes = veritySize;
+        SizeMaxBytes = veritySize;
+      };
+      "22-store-b" = {
+        Type = "usr";
+        Label = "_empty";
+        SizeMinBytes = cfg.slotSize;
+        SizeMaxBytes = cfg.slotSize;
+      };
+      "30-var" = {
+        Type = "var";
+        Format = "ext4";
+        Label = "var";
+      };
+    };
+
+    # For systemd-sysupdate's new UKIs and systemd-bless-boot.
+    fileSystems."/efi" = {
+      device = "/dev/disk/by-partlabel/ESP";
+      fsType = "vfat";
+      options = [
+        "umask=0077"
+        "x-systemd.automount"
+        "noauto"
+      ];
+    };
+
+    # A release: the UKI and the store slot's contents, as systemd-sysupdate
+    # writes them (POST /v1/upgrade). The partition images' names carry the
+    # UUIDs their partitions take, which systemd finds them by.
+    system.build.release =
+      pkgs.runCommand "anastro-release-${cfg.version}" { nativeBuildInputs = [ pkgs.jq ]; }
+        ''
+          ${verityVars}
+          img=${config.system.build.intermediateImage}/${config.image.baseName}
+          mkdir $out
+          cp ${config.system.build.uki}/${ukiFile} $out/
+          cp $img.store.raw $out/anastro_${cfg.version}_$datauuid.store.raw
+          cp $img.verity.raw $out/anastro_${cfg.version}_$hashuuid.verity.raw
+          (cd $out && sha256sum * > SHA256SUMS)
+        '';
+
+    # A new version boots with three tries (systemd-boot counts them down). It
+    # is blessed once machined reports the node healthy; until then the boot
+    # isn't complete, and a node that doesn't get healthy reboots, until
+    # systemd-boot falls back to the version before.
+    systemd.services.anastro-healthy = {
+      description = "Wait for the node to be healthy before blessing this boot";
+      requiredBy = [ "boot-complete.target" ];
+      before = [ "boot-complete.target" ];
+      after = [ "anastro-machined.service" ];
+      unitConfig = {
+        # Only on a boot being counted: a blessed version never reboots itself.
+        ConditionPathExists = "/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+        FailureAction = "reboot";
+      };
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        for _ in $(seq 1 300); do
+          [ -e /run/anastro/healthy ] && exit 0
+          sleep 1
+        done
+        echo "the node didn't get healthy in 5 minutes" >&2
+        exit 1
+      '';
+    };
+  };
 }

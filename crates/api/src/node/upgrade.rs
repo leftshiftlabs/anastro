@@ -1,8 +1,8 @@
 //! A/B upgrades (§9.3): machined downloads a release that one of the
 //! cluster's operator keys signed (`SHA256SUMS.sig` over `SHA256SUMS`) and
 //! checks every file against the sums; systemd-sysupdate then writes the
-//! checked copy's store into the inactive slot and its UKI onto the ESP with
-//! three boot tries, and the node reboots into it. The new version is kept once
+//! checked copy's store and hash partitions into the inactive slot and its
+//! UKI onto the ESP with three boot tries, and the node reboots into it. The new version is kept once
 //! it's healthy (the image's `anastro-healthy` unit); otherwise systemd-boot
 //! falls back on its own.
 
@@ -77,7 +77,7 @@ async fn upgrade(
         }));
     }
 
-    let disk = store_disk().await.map_err(|e| {
+    let disk = boot_disk().map_err(|e| {
         ApiError::new(
             StatusCode::CONFLICT,
             format!("finding the boot disk: {e:#}"),
@@ -115,29 +115,43 @@ async fn upgrade(
     }))
 }
 
-/// The disk holding the store slots: the one under /nix/store (the root is a
-/// tmpfs, so systemd-sysupdate can't find it on its own).
-pub(super) async fn store_disk() -> anyhow::Result<PathBuf> {
-    let source = Command::new("findmnt")
-        .args(["-no", "SOURCE", "/nix/store"])
-        .output()
-        .await?;
-    let source = String::from_utf8(source.stdout)?.trim().to_owned();
-    anyhow::ensure!(!source.is_empty(), "/nix/store isn't a mount");
-    // /sys/class/block/vda2 -> .../block/vda/vda2: the parent is the disk.
-    let part = Path::new(&source)
-        .file_name()
-        .context("the store's source has no name")?;
-    let parent = std::fs::canonicalize(Path::new("/sys/class/block").join(part))?
+/// The partition systemd-boot booted from: its ESP.
+pub(super) fn boot_partition() -> anyhow::Result<PathBuf> {
+    let var = std::fs::read(
+        "/sys/firmware/efi/efivars/LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f",
+    )
+    .context("systemd-boot didn't say which partition it booted from")?;
+    // Four bytes of attributes, then the UUID in UTF-16.
+    let chars: Vec<u16> = var
+        .get(4..)
+        .unwrap_or_default()
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&c| c != 0)
+        .collect();
+    let uuid = String::from_utf16(&chars)?.to_ascii_lowercase();
+    let link = Path::new("/dev/disk/by-partuuid").join(&uuid);
+    std::fs::canonicalize(&link).with_context(|| format!("no partition {uuid}"))
+}
+
+/// The disk the node booted from, which holds its store slots (the root is a
+/// tmpfs, so systemd-sysupdate can't find it on its own; and an installer's
+/// copy of the store may be on another).
+pub(super) fn boot_disk() -> anyhow::Result<PathBuf> {
+    let part = boot_partition()?;
+    // /sys/class/block/vda1 -> .../block/vda/vda1: the parent is the disk.
+    let name = part.file_name().context("the boot partition has no name")?;
+    let parent = std::fs::canonicalize(Path::new("/sys/class/block").join(name))?
         .parent()
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned())
-        .with_context(|| format!("{source} has no parent disk"))?;
+        .with_context(|| format!("{} has no parent disk", part.display()))?;
     Ok(Path::new("/dev").join(parent))
 }
 
 /// Download the release into `dir` and check it: `SHA256SUMS` signed by one
-/// of `trusted`, and the UKI and store image it lists, by their sums.
+/// of `trusted`, and the UKI and the store and hash partitions' images it
+/// lists, by their sums.
 async fn fetch(url: &str, version: &str, dir: &Path, trusted: &[String]) -> Result<(), ApiError> {
     let url = url.trim_end_matches('/');
     let http = reqwest::Client::new();
@@ -177,18 +191,42 @@ async fn fetch(url: &str, version: &str, dir: &Path, trusted: &[String]) -> Resu
     )?;
     let sums = String::from_utf8_lossy(&sums);
 
+    let entries: Vec<(String, &str)> = sums
+        .lines()
+        .filter_map(|l| {
+            let (hash, file) = l.split_once(char::is_whitespace)?;
+            Some((
+                hash.to_ascii_lowercase(),
+                file.trim_start().trim_start_matches('*'),
+            ))
+        })
+        .collect();
+    // The partition images' names carry their partitions' UUIDs:
+    // anastro_<version>_<uuid>.{store,verity}.raw.
+    let prefix = format!("anastro_{version}_");
+    let image = |kind: &str| {
+        let suffix = format!(".{kind}.raw");
+        entries
+            .iter()
+            .find(|(_, f)| {
+                f.strip_prefix(&prefix)
+                    .and_then(|r| r.strip_suffix(&suffix))
+                    .is_some_and(|u| {
+                        u.len() == 36 && u.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+                    })
+            })
+            .map(|(_, f)| f.to_string())
+            .unwrap_or_else(|| format!("{prefix}<uuid>{suffix}"))
+    };
     std::fs::create_dir_all(dir).map_err(internal)?;
     for name in [
         format!("anastro_{version}.efi"),
-        format!("anastro_{version}.store.raw"),
+        image("store"),
+        image("verity"),
     ] {
-        let want = sums
-            .lines()
-            .find_map(|l| {
-                let (hash, file) = l.split_once(char::is_whitespace)?;
-                (file.trim_start().trim_start_matches('*') == name)
-                    .then(|| hash.to_ascii_lowercase())
-            })
+        let want = entries
+            .iter()
+            .find_map(|(hash, file)| (*file == name).then(|| hash.clone()))
             .ok_or_else(|| {
                 ApiError::new(
                     StatusCode::BAD_GATEWAY,
@@ -270,10 +308,20 @@ fn write_transfers(dir: &Path, release: &Path, disk: &Path) -> anyhow::Result<()
         ),
     )?;
     std::fs::write(
+        dir.join("15-verity.transfer"),
+        format!(
+            "[Transfer]\nProtectVersion=%A\n\n\
+             [Source]\nType=regular-file\nPath={release}\nMatchPattern=anastro_@v_@u.verity.raw\n\n\
+             [Target]\nType=partition\nPath={}\nMatchPattern=anastro_@v_verity\n\
+             MatchPartitionType=usr-verity\nReadOnly=1\nInstancesMax=2\n",
+            disk.display()
+        ),
+    )?;
+    std::fs::write(
         dir.join("20-store.transfer"),
         format!(
             "[Transfer]\nProtectVersion=%A\n\n\
-             [Source]\nType=regular-file\nPath={release}\nMatchPattern=anastro_@v.store.raw\n\n\
+             [Source]\nType=regular-file\nPath={release}\nMatchPattern=anastro_@v_@u.store.raw\n\n\
              [Target]\nType=partition\nPath={}\nMatchPattern=anastro_@v\n\
              MatchPartitionType=usr\nReadOnly=1\nInstancesMax=2\n",
             disk.display()
