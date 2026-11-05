@@ -32,9 +32,17 @@ def max_connections():
     return node1.succeed("runuser -u anastro -- psql -d anastro -tAc 'show max_connections'").strip()
 
 
-start_all()
-# The root filesystem is a tmpfs: the test's operator keeps its files on /var.
-node1.succeed("mkdir -p /var/lib/operator")
+def operator_files():
+    # The root filesystem is a tmpfs: the test's operator keeps its files on /var.
+    node1.succeed("mkdir -p /var/lib/operator")
+    raw = "".join(f"\\x{OPERATOR_KEY[i:i + 2]}" for i in range(0, 64, 2))
+    node1.succeed(f"printf '{raw}' > /var/lib/operator/operator.key")
+    node1.succeed(f"{ctl} --operator-key /var/lib/operator/stranger.key operator-key id")
+
+
+# Booted from the installer, with an empty disk (vda) to install to.
+node1.start(allow_reboot=True)
+operator_files()
 
 with subtest("maintenance mode: no config, so only the maintenance API runs"):
     node1.wait_until_succeeds("journalctl -u anastro-machined | grep -q 'maintenance mode'", timeout=120)
@@ -46,21 +54,37 @@ with subtest("maintenance mode: no config, so only the maintenance API runs"):
     node1.fail("systemctl is-active postgresql.service")
     # Nor its address: machined configures the network from the config.
     node1.fail("ip -4 addr show eth1 | grep -q 192.168.1.1/24")
-    raw = "".join(f"\\x{OPERATOR_KEY[i:i + 2]}" for i in range(0, 64, 2))
-    node1.succeed(f"printf '{raw}' > /var/lib/operator/operator.key")
+    node1.succeed("findmnt -no SOURCE /nix/store | grep -q vdb")
     info = node1.succeed(f"{ctl} maintenance {ticket}")
     print(info)
-    assert node_id in info and "eth1" in info and "vda" in info, info
+    assert node_id in info and "eth1" in info and "vda" in info and "installer:" in info, info
 
 with subtest("maintenance mode: takes a first config that vouches for itself"):
-    node1.succeed(f"{ctl} --operator-key /var/lib/operator/stranger.key operator-key id")
     out = node1.fail(
         f"{ctl} -C /etc/anastro-repo --operator-key /var/lib/operator/stranger.key apply -n node1 --maintenance {ticket} 2>&1"
     )
     assert "isn't one of" in out, out
+    # Not onto the installer's own disk; the node keeps no config then.
+    node1.succeed("cp -rL /etc/anastro-repo /tmp/bad && chmod -R u+w /tmp/bad")
+    node1.succeed("sed -i 's|^install_disk = .*|install_disk = \"/dev/vdb\"|' /tmp/bad/nodes/node1.toml")
+    out = node1.fail(f"{ctl} -C /tmp/bad apply -n node1 --maintenance {ticket} 2>&1")
+    assert "/dev/vdb is the installer's own disk" in out, out
     out = node1.succeed(f"{ctl} -C /etc/anastro-repo apply -n node1 --maintenance {ticket}")
     print(out)
-    assert "node1: adopted its config" in out and node_id in out, out
+    assert "node1: adopted its config; installed to /dev/vda, rebooting into it" in out and node_id in out, out
+
+with subtest("installing: the node boots from the disk it installed to, as the node it was"):
+    node1.wait_for_console_text("reboot: Restarting system")
+    reconnect(node1)
+    node1.succeed("findmnt -no SOURCE /nix/store | grep -q vda2")
+    node1.succeed("findmnt -no SOURCE /var | grep -q vda4")
+    assert node_id == node1.succeed("cat /var/lib/anastro-node/iroh.id").strip()
+    node1.fail("journalctl -b -u anastro-machined | grep -q 'maintenance mode'")
+    # Slot B waits for the first upgrade; systemd-boot is first in line.
+    node1.succeed("[ \"$(lsblk -no PARTLABEL /dev/vda3)\" = _empty ]")
+    node1.succeed("bootctl list --no-pager | grep -q anastro_1")
+    node1.succeed("bootctl status --no-pager 2>&1 | grep -q 'Linux Boot Manager'")
+    operator_files()
 
 with subtest("apid comes up on local Postgres"):
     node1.wait_until_succeeds("systemctl is-active postgresql.service", timeout=120)
@@ -74,8 +98,9 @@ with subtest("migrations applied"):
     node1.succeed("runuser -u anastro -- psql -d anastro -c 'select count(*) from core.events'")
 
 with subtest("machined owns the node key; apid registers it"):
-    # The image carries no config: the node took it over the maintenance API.
-    node1.succeed("journalctl -u anastro-machined | grep -q 'adopted a first config over the maintenance API'")
+    # The image carries no config: the installer took it over the maintenance
+    # API and wrote it to /var.
+    node1.succeed("jq -e '.config | contains(\"node1\")' /var/lib/anastro-node/config.json")
     node1.succeed("ip -4 addr show eth1 | grep -q 192.168.1.1/24")
     node1.succeed("grep -q MACAddress=52:54:00:12:01:01 /run/systemd/network/10-anastro-0.network")
     node1.fail("test -e /etc/anastro")

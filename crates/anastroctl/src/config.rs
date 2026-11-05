@@ -3,8 +3,9 @@
 use std::path::Path;
 
 use anastro_api_types::{
-    ActiveConfig, ConfigApplied, ConfigChange, ConfigPlan, MaintenanceInfo, NodeHealth,
-    NodeVersion, PostgresMode, PostgresStatus, SignedConfig, UpgradeRequest, UpgradeResult,
+    ActiveConfig, ConfigApplied, ConfigChange, ConfigPlan, MaintenanceApplied, MaintenanceInfo,
+    NodeHealth, NodeVersion, PostgresMode, PostgresStatus, SignedConfig, UpgradeRequest,
+    UpgradeResult,
 };
 use anastro_config::Repo;
 use anastro_config::apply::signed_message;
@@ -314,6 +315,9 @@ pub async fn maintenance_info(key: SecretKey, ticket: &str) -> anyhow::Result<()
         info.git_sha.map(|s| format!(" ({s})")).unwrap_or_default()
     );
     println!("hostname  {}", info.hostname);
+    if info.installer {
+        println!("installer: a config installs it to its node.install_disk");
+    }
     println!("disks:");
     for d in &info.disks {
         println!(
@@ -365,13 +369,18 @@ pub async fn apply_maintenance(
         if !resp.status().is_success() {
             bail!("{name}: {}", problem(resp.status().as_u16(), resp.body()));
         }
-        Ok(())
+        Ok(serde_json::from_slice::<MaintenanceApplied>(resp.body())?)
     }
     .await;
     session.close().await;
-    result?;
+    let applied = result?;
     let addrs: Vec<String> = node.addrs.iter().map(|a| format!("\"{a}\"")).collect();
-    println!("{name}: adopted its config; starting its services");
+    match &applied.installed_to {
+        Some(disk) => {
+            println!("{name}: adopted its config; installed to {disk}, rebooting into it")
+        }
+        None => println!("{name}: adopted its config; starting its services"),
+    }
     println!("its entry for your client file (§5.5):");
     println!(
         "  {{ name = \"{name}\", node_id = \"{}\"{}, addrs = [{}] }}",

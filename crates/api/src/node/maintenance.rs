@@ -1,11 +1,14 @@
 //! Maintenance mode (§3.4): what `machined` serves while the node has no config.
 //! Anyone who can reach the node may look at it and hand it a first config; the
-//! config has to vouch for itself (§4.4), and the node takes only one.
+//! config has to vouch for itself (§4.4), and the node takes only one. Booted
+//! from the installer, it then installs itself to the config's disk (§3.4).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anastro_api_types::{DiskInfo, InterfaceInfo, MaintenanceInfo, Problem, SignedConfig};
+use anastro_api_types::{
+    DiskInfo, InterfaceInfo, MaintenanceApplied, MaintenanceInfo, Problem, SignedConfig,
+};
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -15,6 +18,8 @@ use utoipa::OpenApi;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use super::ConfigStore;
+use super::config::reboot_soon;
+use super::install::install;
 use crate::ApiError;
 
 #[derive(Clone)]
@@ -23,6 +28,8 @@ pub struct Maintenance {
     pub store: Arc<ConfigStore>,
     /// Woken once the node has adopted a config.
     pub adopted: Arc<Notify>,
+    /// Booted from the installer: what it installs (the image's payload).
+    pub install: Option<PathBuf>,
 }
 
 #[derive(OpenApi)]
@@ -56,11 +63,14 @@ async fn info(State(m): State<Maintenance>) -> Json<MaintenanceInfo> {
         hostname: read("/proc/sys/kernel/hostname").unwrap_or_default(),
         disks: disks(),
         interfaces: interfaces().await,
+        installer: m.install.is_some(),
     })
 }
 
 /// Give the node its first config. It must be signed by one of the operator
 /// keys it lists; the node then leaves maintenance mode and starts its services.
+/// Booted from the installer, it first installs itself to the config's
+/// `node.install_disk` and reboots into it.
 #[utoipa::path(
     post,
     path = "/v1/maintenance/config",
@@ -69,23 +79,48 @@ async fn info(State(m): State<Maintenance>) -> Json<MaintenanceInfo> {
     extensions(("x-roles" = json!(["public"]))),
     request_body = SignedConfig,
     responses(
-        (status = 204, description = "Adopted; the node is starting"),
+        (status = 200, description = "Adopted; the node is starting, or installed and rebooting", body = MaintenanceApplied),
         (status = 403, description = "Not signed by an operator key it lists", body = Problem),
         (status = 409, description = "The node already has a config", body = Problem),
         (status = 422, description = "Not a valid config", body = Problem),
+        (status = 500, description = "Installing failed; the node keeps no config", body = Problem),
     )
 )]
 async fn adopt(
     State(m): State<Maintenance>,
     Json(signed): Json<SignedConfig>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Json<MaintenanceApplied>, ApiError> {
     let cfg = m.store.adopt(signed)?;
-    tracing::info!(
-        node = cfg.node.as_ref().map(|n| n.name.as_str()),
-        "adopted a first config over the maintenance API"
-    );
+    let node = cfg
+        .node
+        .as_ref()
+        .map(|n| n.name.clone())
+        .unwrap_or_default();
+    tracing::info!(node, "adopted a first config over the maintenance API");
+    let installed_to = match &m.install {
+        Some(payload) => match install(&cfg, payload).await {
+            Ok(disk) => Some(disk.display().to_string()),
+            Err(e) => {
+                tracing::error!(error = format!("{e:#}"), "installing");
+                m.store.forget().ok();
+                return Err(ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("installing: {e:#}"),
+                ));
+            }
+        },
+        None => None,
+    };
+    let rebooting = installed_to.is_some();
+    if rebooting {
+        reboot_soon();
+    }
     m.adopted.notify_one();
-    Ok(StatusCode::NO_CONTENT)
+    Ok(Json(MaintenanceApplied {
+        node,
+        installed_to,
+        rebooting,
+    }))
 }
 
 fn read(path: impl AsRef<Path>) -> Option<String> {

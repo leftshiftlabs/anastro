@@ -116,6 +116,18 @@ impl ConfigStore {
     pub fn config(&self) -> Option<Config> {
         self.current().map(|a| a.config)
     }
+
+    /// Drop the config: back to none, as on an installer whose install failed.
+    pub fn forget(&self) -> std::io::Result<()> {
+        let mut active = self.active.lock().expect("config lock");
+        match std::fs::remove_file(&self.path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        *active = None;
+        self.operators.send_replace(operator_set(None));
+        Ok(())
+    }
 }
 
 fn operator_set(active: Option<&Active>) -> EndpointSet {

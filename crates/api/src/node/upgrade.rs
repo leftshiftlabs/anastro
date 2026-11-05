@@ -120,7 +120,7 @@ async fn upgrade(
 
 /// The disk holding the store slots: the one under /nix/store (the root is a
 /// tmpfs, so systemd-sysupdate can't find it on its own).
-async fn store_disk() -> anyhow::Result<PathBuf> {
+pub(super) async fn store_disk() -> anyhow::Result<PathBuf> {
     let source = Command::new("findmnt")
         .args(["-no", "SOURCE", "/nix/store"])
         .output()

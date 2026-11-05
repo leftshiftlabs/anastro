@@ -331,12 +331,14 @@ async fn maintenance_takes_one_self_signed_config() {
         endpoint_id: "e".into(),
         store: store.clone(),
         adopted: adopted.clone(),
+        install: None,
     });
     let anyone = SecretKey::generate().public();
 
     let (status, info) = call(&app, Method::GET, "/v1/maintenance", anyone, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(info["endpoint_id"], "e");
+    assert_eq!(info["installer"], false);
 
     let post = |s: SignedConfig| {
         let app = app.clone();
@@ -355,10 +357,10 @@ async fn maintenance_takes_one_self_signed_config() {
         post(sign(&k2, config(&[&k1], "cp1", ""), 0)).await.0,
         StatusCode::FORBIDDEN
     );
-    assert_eq!(
-        post(sign(&k1, config(&[&k1], "cp1", ""), 0)).await.0,
-        StatusCode::NO_CONTENT
-    );
+    let (status, applied) = post(sign(&k1, config(&[&k1], "cp1", ""), 0)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(applied["node"], "cp1");
+    assert_eq!(applied["rebooting"], false);
     adopted.notified().await;
     assert!(store.config().is_some());
     assert_eq!(

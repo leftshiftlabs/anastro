@@ -38,7 +38,7 @@
         "tags": [
           "maintenance"
         ],
-        "summary": "Give the node its first config. It must be signed by one of the operator\nkeys it lists; the node then leaves maintenance mode and starts its services.",
+        "summary": "Give the node its first config. It must be signed by one of the operator\nkeys it lists; the node then leaves maintenance mode and starts its services.\nBooted from the installer, it first installs itself to the config's\n`node.install_disk` and reboots into it.",
         "operationId": "maintenance_apply",
         "requestBody": {
           "content": {
@@ -51,8 +51,15 @@
           "required": true
         },
         "responses": {
-          "204": {
-            "description": "Adopted; the node is starting"
+          "200": {
+            "description": "Adopted; the node is starting, or installed and rebooting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MaintenanceApplied"
+                }
+              }
+            }
           },
           "403": {
             "description": "Not signed by an operator key it lists",
@@ -76,6 +83,16 @@
           },
           "422": {
             "description": "Not a valid config",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Installing failed; the node keeps no config",
             "content": {
               "application/json": {
                 "schema": {
@@ -157,6 +174,29 @@
           }
         }
       },
+      "MaintenanceApplied": {
+        "type": "object",
+        "description": "What a node did with its first config.",
+        "required": [
+          "node",
+          "rebooting"
+        ],
+        "properties": {
+          "installed_to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The disk the node installed itself to, from the installer."
+          },
+          "node": {
+            "type": "string"
+          },
+          "rebooting": {
+            "type": "boolean"
+          }
+        }
+      },
       "MaintenanceInfo": {
         "type": "object",
         "description": "A node with no config yet (§3.4): enough to write its node file.",
@@ -165,7 +205,8 @@
           "version",
           "hostname",
           "disks",
-          "interfaces"
+          "interfaces",
+          "installer"
         ],
         "properties": {
           "disks": {
@@ -185,6 +226,10 @@
           },
           "hostname": {
             "type": "string"
+          },
+          "installer": {
+            "type": "boolean",
+            "description": "Booted from the installer: a config is installed to its\n`node.install_disk`, which the node then boots from."
           },
           "interfaces": {
             "type": "array",

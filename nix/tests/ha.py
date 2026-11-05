@@ -116,25 +116,6 @@ def block_direct_udp(m):
 OPERATOR_KEY = "12120cf9a51739ba3610e8db086f453293ea695bcf8a4c50119d6e7a4ac1e8a6"
 
 
-def reconnect(m):
-    """The driver lost the shell to a reboot the node did itself. Once the
-    node is up for good, take the new shell, and drain what earlier boots left
-    on the console."""
-    m.connected = False
-    m.connect()
-    # After several reboots the shell's socket still holds what earlier boots
-    # wrote; drop it, or it's taken for the next command's output.
-    m.shell.setblocking(False)
-    try:
-        while m.shell.recv(65536):
-            pass
-    except BlockingIOError:
-        pass
-    finally:
-        m.shell.setblocking(True)
-    m.succeed("true")
-
-
 def write_operator_key(m, path):
     raw = "".join(f"\\x{OPERATOR_KEY[i:i + 2]}" for i in range(0, 64, 2))
     m.succeed(f"printf '{raw}' > {path} && chmod 600 {path}")

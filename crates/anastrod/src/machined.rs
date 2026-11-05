@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anastro_api::auth::{Identities, Snapshot, parse_snapshot};
+use anastro_api::node::install::install;
 use anastro_api::node::maintenance::Maintenance;
 use anastro_api::node::services::{self, Layout};
 use anastro_api::node::{
@@ -113,6 +114,12 @@ pub struct Args {
     )]
     sysupdate: Option<PathBuf>,
 
+    /// Booted from the installer: the image to install (systemd-repart
+    /// definitions) to the first config's `node.install_disk` (§3.4). The
+    /// node then reboots into it rather than starting anything here.
+    #[arg(long, env = "ANASTRO_INSTALL", conflicts_with = "node_name")]
+    install: Option<PathBuf>,
+
     /// Accept iroh connections from endpoints that aren't enrolled. They are still
     /// anonymous to both APIs. Local development only.
     #[arg(long)]
@@ -130,6 +137,13 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     .context("writing endpoint id")?;
 
     let store = Arc::new(ConfigStore::open(args.config_state.clone())?);
+    if args.install.is_some() {
+        // An install that didn't finish: start over.
+        store.forget().context("dropping the config")?;
+        maintenance(&args, &key, &store).await?;
+        crate::shutdown_signal().await;
+        return Ok(());
+    }
     let config = match (store.config(), &args.node_name) {
         (Some(cfg), _) => Some(cfg),
         (None, Some(_)) => None,
@@ -338,7 +352,8 @@ fn node_state(
 }
 
 /// Maintenance mode (§3.4): serve the maintenance API to anyone and say how to
-/// reach it, until a first config arrives over it or from a seed.
+/// reach it, until a first config arrives over it or from a seed. On the
+/// installer, the node installs itself with it and reboots.
 async fn maintenance(
     args: &Args,
     key: &SecretKey,
@@ -359,6 +374,7 @@ async fn maintenance(
         endpoint_id: key.public().to_string(),
         store: store.clone(),
         adopted: adopted.clone(),
+        install: args.install.clone(),
     });
     let router = iroh::serve(
         endpoint.clone(),
@@ -366,9 +382,27 @@ async fn maintenance(
         None,
     );
     announce(&endpoint).await;
-    let config = tokio::select! {
-        () = adopted.notified() => store.config().expect("adopted"),
-        cfg = first_config(store, args.config_seed.as_deref()) => cfg,
+    let config = loop {
+        // Over the API, the handler has installed it already.
+        let cfg = tokio::select! {
+            () = adopted.notified() => break store.config().expect("adopted"),
+            cfg = first_config(store, args.config_seed.as_deref()) => cfg,
+        };
+        let Some(payload) = &args.install else {
+            break cfg;
+        };
+        match install(&cfg, payload).await {
+            Ok(disk) => {
+                tracing::warn!(disk = %disk.display(), "installed; rebooting into it");
+                Command::new("systemctl").arg("reboot").status().await?;
+                break cfg;
+            }
+            Err(e) => {
+                tracing::error!(error = format!("{e:#}"), "installing");
+                store.forget().context("dropping the config")?;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        }
     };
     // Let the reply reach whoever applied it before the endpoint closes.
     tokio::time::sleep(Duration::from_secs(1)).await;

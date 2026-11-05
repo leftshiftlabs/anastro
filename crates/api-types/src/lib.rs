@@ -186,6 +186,18 @@ pub struct MaintenanceInfo {
     pub hostname: String,
     pub disks: Vec<DiskInfo>,
     pub interfaces: Vec<InterfaceInfo>,
+    /// Booted from the installer: a config is installed to its
+    /// `node.install_disk`, which the node then boots from.
+    pub installer: bool,
+}
+
+/// What a node did with its first config.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct MaintenanceApplied {
+    pub node: String,
+    /// The disk the node installed itself to, from the installer.
+    pub installed_to: Option<String>,
+    pub rebooting: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

@@ -12,6 +12,7 @@ in
     testScript = builtins.readFile ./single.py;
     # Starts in maintenance mode; the test applies its config by ticket.
     seedDisks = false;
+    installer = true;
   };
 
   ha = cluster {

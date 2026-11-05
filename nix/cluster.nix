@@ -15,6 +15,9 @@
   testScript ? "",
   dev ? false,
   seedDisks ? true,
+  # Boot each node from the installer (nix/modules/image.nix) with an empty
+  # disk to install to, rather than from a copy of the installed image.
+  installer ? false,
   # Machines besides the cluster's nodes, numbered after them.
   extraNodes ? { },
   # Later image versions to upgrade to (§9.3): version -> a module changing
@@ -159,34 +162,66 @@ pkgs.testers.runNixOSTest {
       import subprocess
 
 
+      INSTALLER = ${if installer then "True" else "False"}
+
+
       def boot_from_image(machine):
           """Boot `machine` from its own copy-on-write copy of the node image,
-          kept across restarts and reboots."""
+          kept across restarts and reboots. With INSTALLER, its disk starts
+          empty and the installer is a second, read-only one, which the firmware
+          boots from until the first holds a system."""
           start = machine.start
 
           def start_from_image(*args, **kwargs):
               disk = machine.state_dir / "disk.qcow2"
               if not disk.exists():
+                  backing = [] if INSTALLER else [
+                      "-F", "raw", "-b", "${first.system.build.image}/${first.image.filePath}",
+                  ]
                   subprocess.run(
-                      [
-                          "${first.virtualisation.qemu.package}/bin/qemu-img",
-                          "create", "-f", "qcow2", "-F", "raw",
-                          "-b", "${first.system.build.image}/${first.image.filePath}",
-                          str(disk), "12G",
-                      ],
+                      ["${first.virtualisation.qemu.package}/bin/qemu-img", "create", "-f", "qcow2"]
+                      + backing
+                      + [str(disk), "12G"],
                       check=True,
                   )
               os.environ["NIX_DISK_IMAGE"] = str(disk)
+              if INSTALLER:
+                  os.environ["QEMU_OPTS"] = (
+                      "-drive if=none,id=installer,format=raw,readonly=on,"
+                      "file=${lib.optionalString installer "${first.system.build.installer}/anastro-installer.raw"}"
+                      " -device virtio-blk-pci,drive=installer,bootindex=2"
+                  )
               try:
                   start(*args, **kwargs)
               finally:
                   del os.environ["NIX_DISK_IMAGE"]
+                  os.environ.pop("QEMU_OPTS", None)
 
           machine.start = start_from_image
 
 
       for machine in [${lib.concatStringsSep ", " nodeNames}]:
           boot_from_image(machine)
+
+
+      def reconnect(m):
+          """The driver lost the shell to a reboot the node did itself. Once the
+          node is up for good, take the new shell, and drain what earlier boots left
+          on the console."""
+          m.connected = False
+          m.connect()
+          # After several reboots the shell's socket still holds what earlier boots
+          # wrote; drop it, or it's taken for the next command's output.
+          m.shell.setblocking(False)
+          try:
+              while m.shell.recv(65536):
+                  pass
+          except BlockingIOError:
+              pass
+          finally:
+              m.shell.setblocking(True)
+          m.succeed("true")
+
 
       RELEASES = {${
         lib.concatStringsSep ", " (
