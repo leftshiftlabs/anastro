@@ -250,7 +250,6 @@ in
       ];
       environment = {
         ANASTRO_IROH_LISTEN = cfg.irohListen;
-        # TODO: the node key belongs on STATE, sealed by the TPM (§3.2, §5.1).
         ANASTRO_IROH_KEY = "${nodeStateDir}/iroh.key";
         ANASTRO_CONFIG_STATE = "${nodeStateDir}/config.json";
         ANASTRO_IDENTITIES_FILE = identitiesFile;

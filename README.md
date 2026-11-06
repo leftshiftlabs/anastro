@@ -97,7 +97,8 @@ signed by a key the node's current config lists in `cluster.operator_keys` (§4.
 `up` writes the dev operator key to `.data/cluster/operator.key`, which
 `nix/clusters/*` trust. Nodes also admit that key to the node API as an admin
 whatever state Postgres is in: `anastroctl --as-operator …`. The node keeps its config in
-`/var/lib/anastro-node/config.json`.
+`/var/lib/anastro-node/config.json`. On an image (not the dev cluster) `/var` is LUKS2,
+its key sealed by the node's TPM to the Secure Boot state (PCR 7), so a node needs a TPM.
 
 Nodes start sealed until they have the secrets their config needs (§8): `up`
 sends them from `nix/clusters/<name>/secrets.age` with `anastroctl unseal` and the

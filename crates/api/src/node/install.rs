@@ -1,6 +1,7 @@
 //! Installing (§3.4): booted from the installer, a node writes the image to its
 //! `node.install_disk` with systemd-repart (the installer's payload: the ESP,
-//! store slots A and B, and /var holding the node's key and config). Slot A is
+//! store slots A and B, and /var holding the node's key and config, encrypted
+//! with a key the machine's TPM seals to the Secure Boot state). Slot A is
 //! the installer's own store and hash partitions, block for block, under the
 //! UUIDs the installed UKI finds them by; the ESP's files are the installer
 //! ESP's `/anastro`. It then makes the disk the first boot entry, and reboots
@@ -44,6 +45,11 @@ pub async fn install(cfg: &Config, payload: &Path) -> anyhow::Result<PathBuf> {
         );
     }
 
+    ensure!(
+        Path::new("/sys/class/tpm/tpm0").exists(),
+        "this machine has no TPM: /var's key is sealed by it"
+    );
+
     let slot = SlotA::booted()?;
     let work = std::env::temp_dir().join("anastro-install");
     std::fs::remove_dir_all(&work).ok();
@@ -82,7 +88,12 @@ pub async fn install(cfg: &Config, payload: &Path) -> anyhow::Result<PathBuf> {
     .await?;
     let written = run(Command::new("systemd-repart")
         .arg(format!("--definitions={}", defs.display()))
-        .args(["--dry-run=no", "--empty=force", "--discard=no"])
+        .args([
+            "--dry-run=no",
+            "--empty=force",
+            "--discard=no",
+            "--tpm2-pcrs=7",
+        ])
         .arg(&disk))
     .await;
     let finished = async {

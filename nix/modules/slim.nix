@@ -69,5 +69,8 @@ in
   fonts.fontconfig.enable = false;
   programs.less.lessopen = null;
   services.lvm.enable = false;
+  # Device-mapper's udev rules, without LVM's services: without them
+  # libcryptsetup waits forever for udev to finish with a new device (/var).
+  services.udev.packages = [ pkgs.lvm2.out ];
   boot.bcache.enable = false;
 }

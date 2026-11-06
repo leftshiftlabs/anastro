@@ -83,7 +83,10 @@ with subtest("installing: the node boots from the disk it installed to, as the n
     # Slot A: the hash partition and the store, checked by dm-verity.
     node1.succeed(f"[ \"$({STORE_PARTS} | sort | xargs)\" = 'vda2 vda3' ]")
     node1.succeed("grep -q '^CRYPT-VERITY-' /sys/dev/block/$(mountpoint -d /usr)/dm/uuid")
-    node1.succeed("findmnt -no SOURCE /var | grep -q vda6")
+    # /var: encrypted, its key sealed by the TPM alone.
+    node1.succeed("[ \"$(ls /sys/dev/block/$(mountpoint -d /var)/slaves)\" = vda6 ]")
+    node1.succeed("grep -q '^CRYPT-LUKS2-' /sys/dev/block/$(mountpoint -d /var)/dm/uuid")
+    node1.succeed("[ \"$(systemd-cryptenroll /dev/vda6 | awk 'NR > 1 { print $2 }' | xargs)\" = tpm2 ]")
     node1.succeed("test -x /usr/bin/env")
     assert node_id == node1.succeed("cat /var/lib/anastro-node/iroh.id").strip()
     node1.fail("journalctl -b -u anastro-machined | grep -q 'maintenance mode'")
@@ -232,6 +235,15 @@ with subtest("survives a restart"):
     assert max_connections() == "250"
     node1.wait_until_succeeds(f"{ctl} config get -n node1 | grep -qx 'max_connections = 250'", timeout=60)
     assert len(base_backups()) == 2
+
+with subtest("/var: its key unseals only in the Secure Boot state it was sealed to"):
+    # A copy of /var's LUKS header and first blocks: /dev/vda6 itself is in use.
+    node1.succeed("dd if=/dev/vda6 of=/tmp/var.img bs=1M count=32")
+    attach = "systemd-cryptsetup attach probe /tmp/var.img - tpm2-device=auto,headless=true"
+    node1.succeed(attach)
+    node1.succeed("systemd-cryptsetup detach probe")
+    node1.succeed("/run/current-system/systemd/lib/systemd/systemd-pcrextend --pcr=7 tampered")
+    node1.fail(attach)
 
 with subtest("dm-verity: a store block changed on disk reads as an I/O error"):
     # Last: the node's store is no longer intact afterwards.

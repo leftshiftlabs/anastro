@@ -196,6 +196,8 @@ with subtest("bootstrap: etcd quorum, Patroni leader + 2 streaming replicas, api
         # systemd-boot enrolled the image's keys on the first boot; the nodes
         # set node.boot.secure_boot, so they're healthy only with it on.
         assert "Secure Boot: enabled (user)" in m.succeed("bootctl status --no-pager 2>&1")
+        # The first boot made /var encrypted, its key sealed by the node's TPM.
+        m.succeed("grep -q '^CRYPT-LUKS2-' /sys/dev/block/$(mountpoint -d /var)/dm/uuid")
     write(cp1)
     cp1.succeed("anastroctl -C /etc/anastro-repo validate")
 

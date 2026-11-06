@@ -182,6 +182,8 @@ pkgs.testers.runNixOSTest {
           start = machine.start
 
           def start_from_image(*args, **kwargs):
+              if machine.booted:
+                  return
               disk = machine.state_dir / "disk.qcow2"
               if not disk.exists():
                   backing = [] if INSTALLER else [
@@ -194,9 +196,26 @@ pkgs.testers.runNixOSTest {
                       check=True,
                   )
               os.environ["NIX_DISK_IMAGE"] = str(disk)
+              # A TPM, for /var's key (virtualisation.tpm would run the guest's
+              # tpm2-tools on the host). It keeps its state across restarts, and
+              # stops when QEMU does.
+              tpm = machine.state_dir / "tpm"
+              tpm.mkdir(exist_ok=True)
+              subprocess.run(
+                  [
+                      "${lib.getExe first.virtualisation.tpm.package}", "socket", "--tpm2", "--daemon",
+                      "--terminate", "--flags", "not-need-init", "--tpmstate", f"dir={tpm}",
+                      "--ctrl", f"type=unixio,path={tpm}/ctrl", "--pid", f"file={tpm}/pid",
+                  ],
+                  check=True,
+              )
+              os.environ["QEMU_OPTS"] = (
+                  f"-chardev socket,id=tpm,path={tpm}/ctrl -tpmdev emulator,id=tpm,chardev=tpm"
+                  " -device ${first.virtualisation.tpm.deviceModel},tpmdev=tpm"
+              )
               if INSTALLER:
-                  os.environ["QEMU_OPTS"] = (
-                      "-drive if=none,id=installer,format=raw,readonly=on,"
+                  os.environ["QEMU_OPTS"] += (
+                      " -drive if=none,id=installer,format=raw,readonly=on,"
                       "file=${lib.optionalString installer "${first.system.build.installer}/anastro-installer.raw"}"
                       " -device virtio-blk-pci,drive=installer,bootindex=2"
                   )

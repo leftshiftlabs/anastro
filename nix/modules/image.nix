@@ -3,7 +3,8 @@
 # partition beside it holds the hash tree, whose root hash the UKI carries
 # (usrhash=). systemd mounts the store at /usr and /nix/store binds
 # /usr/nix/store. The root filesystem is a tmpfs; /var (STATE) is a partition
-# systemd-repart creates on first boot from the disk's free space.
+# systemd-repart creates on first boot from the disk's free space, LUKS2 with
+# its key sealed by the TPM to the Secure Boot state (PCR 7).
 #
 # The installer (system.build.installer) is the same store and hash
 # partitions with another ESP: a UKI that boots them with nothing kept (/var on
@@ -131,6 +132,7 @@ let
     Type=var
     Format=ext4
     Label=var
+    Encrypt=tpm2
     CopyFiles=/var/lib/anastro-node:/lib/anastro-node
     EOF
   '';
@@ -332,6 +334,10 @@ in
     # On the installer (anastro.installer on its kernel command line) nothing
     # below happens: /var stays on the root's tmpfs, and its disk is left as is.
     boot.initrd.supportedFilesystems.ext4 = true;
+    boot.initrd.availableKernelModules = [
+      "dm_crypt"
+      "xts"
+    ];
     boot.initrd.systemd = {
       # /var, from the partition the first boot makes.
       contents."/etc/systemd/system-generators/anastro-var".source =
@@ -339,11 +345,25 @@ in
           #!/bin/sh
           read -r cmdline </proc/cmdline
           case " $cmdline " in *" anastro.installer "*) exit 0 ;; esac
+          # Sealed by the TPM to the Secure Boot state (PCR 7): no passphrase
+          # to fall back to.
+          cat >"$1/systemd-cryptsetup@var.service" <<EOF
+          [Unit]
+          DefaultDependencies=no
+          BindsTo=dev-disk-by\x2dpartlabel-var.device
+          After=dev-disk-by\x2dpartlabel-var.device systemd-repart.service tpm2.target
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/bin/systemd-cryptsetup attach var /dev/disk/by-partlabel/var - tpm2-device=auto,headless=true
+          EOF
           cat >"$1/sysroot-var.mount" <<EOF
           [Unit]
           Before=initrd-fs.target
+          Requires=systemd-cryptsetup@var.service
+          After=systemd-cryptsetup@var.service
           [Mount]
-          What=/dev/disk/by-partlabel/var
+          What=/dev/mapper/var
           Where=/sysroot/var
           Type=ext4
           EOF
@@ -356,6 +376,7 @@ in
       repart = {
         enable = true;
         device = "/run/anastro-disk";
+        extraArgs = [ "--tpm2-pcrs=7" ];
       };
       services.systemd-repart = {
         requires = lib.mkForce [ "anastro-disk.service" ];
@@ -385,6 +406,9 @@ in
         '';
       };
       extraBin."mkfs.ext4" = "${pkgs.e2fsprogs}/bin/mkfs.ext4";
+      extraBin.systemd-cryptsetup = "${config.boot.initrd.systemd.package}/bin/systemd-cryptsetup";
+      # How systemd-cryptsetup unseals a key from the TPM.
+      storePaths = [ "${config.boot.initrd.systemd.package}/lib/cryptsetup/libcryptsetup-token-systemd-tpm2.so" ];
 
       # The root is a tmpfs, so keep the machine ID on /var: otherwise every
       # boot is a first boot, and systemd-creds won't keep its host key there.
@@ -442,6 +466,7 @@ in
         Type = "var";
         Format = "ext4";
         Label = "var";
+        Encrypt = "tpm2";
       };
     };
 
