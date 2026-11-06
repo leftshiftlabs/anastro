@@ -313,6 +313,21 @@ impl PostgresStatus {
     }
 }
 
+/// A member of the control plane's etcd cluster (§2.1).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct EtcdMember {
+    /// The node's name; for a member that never started, the config's name
+    /// for its address.
+    pub name: String,
+    /// etcd's member ID, in hex.
+    pub id: String,
+    pub peer_urls: Vec<String>,
+    pub client_urls: Vec<String>,
+    /// It has joined, at least once. A member added but never started has
+    /// no name of its own yet.
+    pub started: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Switchover {
     /// The member to promote. Default: Patroni picks a healthy sync standby.

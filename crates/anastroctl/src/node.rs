@@ -1,7 +1,7 @@
 //! Node operations over `anastro/node/1` (§5.4).
 
 use anastro_api_types::{
-    BackupStatus, BackupVerification, BaseBackup, LogEntry, NodeVersion, PostgresMode,
+    BackupStatus, BackupVerification, BaseBackup, EtcdMember, LogEntry, NodeVersion, PostgresMode,
     PostgresStatus, RestoreRelease, RestoreRequest, RestoreResult, RestoreStep, ServiceInfo,
     Switchover, SwitchoverResult,
 };
@@ -229,6 +229,42 @@ pub async fn backup_now(session: &Session) -> anyhow::Result<()> {
         b.compressed_size.map_or("-".into(), mib)
     );
     Ok(())
+}
+
+pub async fn etcd_members(session: &Session, node: Option<&str>) -> anyhow::Result<()> {
+    let members: Vec<EtcdMember> = session
+        .call_node(node, Method::GET, "/v1/etcd/members", None)
+        .await?;
+    println!("{:<8} {:<17} {:<8} PEER URLS", "NAME", "ID", "STARTED");
+    for m in members {
+        println!(
+            "{:<8} {:<17} {:<8} {}",
+            m.name,
+            m.id,
+            if m.started { "yes" } else { "no" },
+            m.peer_urls.join(",")
+        );
+    }
+    Ok(())
+}
+
+/// Remove `name`'s etcd member, asking the first other node that answers.
+pub async fn etcd_remove_member(session: &Session, name: &str) -> anyhow::Result<()> {
+    let path = format!("/v1/etcd/members/{name}");
+    let mut last = None;
+    for other in session.nodes(&[])?.into_iter().filter(|n| n.name != name) {
+        match session
+            .call_node::<EtcdMember>(Some(&other.name), Method::DELETE, &path, None)
+            .await
+        {
+            Ok(m) => {
+                println!("{}: removed etcd member {name} ({})", other.name, m.id);
+                return Ok(());
+            }
+            Err(e) => last = Some(e.context(format!("asking {}", other.name))),
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("no other node to ask")))
 }
 
 /// Verify the newest base backup on `node`, by default the node the cluster

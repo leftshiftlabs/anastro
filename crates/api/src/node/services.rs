@@ -83,6 +83,9 @@ pub struct Plan {
     pub firewall: Option<String>,
     /// `node.boot.secure_boot`: the node isn't healthy booted without it.
     pub secure_boot: bool,
+    /// In HA, every control-plane node's name and private address, this one's
+    /// included.
+    pub peers: Vec<(String, String)>,
 }
 
 impl Plan {
@@ -146,6 +149,7 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
     let mut files = Vec::new();
     let mut services = Vec::new();
     let mut apid_env = vec![("ANASTRO_NODE_NAME", node.name.clone())];
+    let mut cluster = Vec::new();
 
     if ha {
         let ip = ip.context("HA mode needs node.network.interfaces[0].addresses")?;
@@ -167,6 +171,7 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
             .map(|n| Ok((n.clone(), addr(n)?.clone())))
             .collect::<anyhow::Result<Vec<_>>>()?;
         let cidr = cidr.context("HA mode needs network.private.cidr")?;
+        cluster.clone_from(&peers);
 
         files.push(File {
             path: run("etcd.env"),
@@ -326,6 +331,7 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         files,
         firewall,
         secure_boot: node.boot.secure_boot,
+        peers: cluster,
     })
 }
 
@@ -555,6 +561,11 @@ pub async fn reconcile(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
     }
     if let Some(script) = &plan.firewall {
         load_firewall(script, layout).await?;
+    }
+    if plan.ha {
+        super::etcd::join(plan, layout)
+            .await
+            .context("joining the etcd cluster")?;
     }
     for (_, unit) in &plan.services {
         if held(unit, layout) {

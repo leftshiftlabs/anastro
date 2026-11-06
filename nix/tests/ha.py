@@ -1,5 +1,6 @@
 import json
 import shlex
+import shutil
 import time
 
 nodes = {"cp1": cp1, "cp2": cp2, "cp3": cp3}
@@ -539,3 +540,52 @@ with subtest("upgrade: a version that never gets healthy falls back on its own")
     wait_cluster(cp1, 2)
     healthy(cp3)
     write(cp1)
+
+
+def etcd_members():
+    out = cp1.succeed(anastroctl("operator", "both", "etcd members"))
+    print(out)
+    return {l.split()[0]: l.split() for l in out.splitlines()[1:]}
+
+
+with subtest("replace: a node with a new disk rejoins as a new etcd member and a new replica"):
+    out = cp1.fail(anastroctl("operator", "both", "etcd remove-member cp3") + " 2>&1")
+    assert "cp3's etcd answers" in out, out
+    old_id = etcd_members()["cp3"][1]
+    # New hardware under cp3's name: an empty disk and another TPM.
+    cp3.crash()
+    (cp3.state_dir / "disk.qcow2").unlink()
+    shutil.rmtree(cp3.state_dir / "tpm")
+    cp3.start(allow_reboot=True)
+    cp3.succeed("mkdir -p /var/lib/operator")
+    # Sealed, and serving the node API to unseal it with.
+    cp3.wait_until_succeeds(
+        "journalctl -u anastro-machined | grep -A5 'sealed: waiting' | grep -q 'machined serving'", timeout=300
+    )
+    ids = node_ids()
+    entries = ", ".join(
+        f'{{ name = "{n}", node_id = "{ids[n]}", addrs = ["192.168.1.{i}:7444"] }}'
+        for i, n in enumerate(nodes, start=1)
+    )
+    client = f'current = "u"\n[contexts.u]\nnodes = [{entries}]\n'
+    cp1.succeed(f"printf %s {shlex.quote(client)} > /var/lib/operator/unseal/client.toml")
+    unseal = "anastroctl --anastroconfig /var/lib/operator/unseal/client.toml -C /var/lib/operator/repo"
+    status, out = cp1.execute(f"{unseal} --identity /etc/anastro-dev/age.key unseal -n cp3 2>&1")
+    print(out)
+    assert status == 0 and "cp3: sent" in out and "unsealed" in out, out
+    cp3.wait_until_succeeds("systemctl is-active etcd.service", timeout=180)
+    cp3.succeed("journalctl -u anastro-machined | grep -q 'replacing its member in the cluster'")
+    status, out = cp1.execute(f"{unseal} apply -n cp3 2>&1")
+    print(out)
+    assert status == 0 and "WAL-G: backups on, to store backups" in out, out
+    wait_cluster(cp1, 2)
+    healthy(cp3)
+    make_client(cp1, "operator")
+    members = etcd_members()
+    assert len(members) == 3 and members["cp3"][1] != old_id and members["cp3"][2] == "yes", members
+    write(cp1)
+    want = sql(cp1, "select count(*) from core.events where subject = 'vm'")
+    cp1.wait_until_succeeds(
+        f"[ \"$(PGPASSWORD=$(cat /run/anastro-secrets/postgres/anastro) psql postgres://anastro@192.168.1.3/anastro -tAc \"select count(*) from core.events where subject = 'vm'\")\" = {want} ]",
+        timeout=60,
+    )

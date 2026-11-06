@@ -428,6 +428,117 @@
         ]
       }
     },
+    "/v1/etcd/members": {
+      "get": {
+        "tags": [
+          "postgres"
+        ],
+        "summary": "The etcd cluster's members, as this node's etcd sees them.",
+        "operationId": "etcd_members",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/EtcdMember"
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Single mode: there's no etcd",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "etcd isn't answering",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:viewer"
+        ]
+      }
+    },
+    "/v1/etcd/members/{name}": {
+      "delete": {
+        "tags": [
+          "postgres"
+        ],
+        "summary": "Remove `name`'s member from the etcd cluster, for a node that won't come\nback: it no longer counts towards quorum. Refused while its etcd answers.\nIf the node does come back, with its data gone, it joins as a new member.",
+        "operationId": "etcd_remove_member",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The node whose member to remove",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The member removed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EtcdMember"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No member by that name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Single mode, the member is this node's, or its etcd answers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "etcd isn't answering",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
     "/v1/health": {
       "get": {
         "tags": [
@@ -1098,6 +1209,43 @@
               "null"
             ],
             "description": "Why applying it would be refused, if it would."
+          }
+        }
+      },
+      "EtcdMember": {
+        "type": "object",
+        "description": "A member of the control plane's etcd cluster (§2.1).",
+        "required": [
+          "name",
+          "id",
+          "peer_urls",
+          "client_urls",
+          "started"
+        ],
+        "properties": {
+          "client_urls": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "id": {
+            "type": "string",
+            "description": "etcd's member ID, in hex."
+          },
+          "name": {
+            "type": "string",
+            "description": "The node's name; for a member that never started, the config's name\nfor its address."
+          },
+          "peer_urls": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "started": {
+            "type": "boolean",
+            "description": "It has joined, at least once. A member added but never started has\nno name of its own yet."
           }
         }
       },

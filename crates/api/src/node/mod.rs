@@ -4,6 +4,7 @@
 
 mod backup;
 mod config;
+mod etcd;
 pub mod install;
 pub mod maintenance;
 mod postgres;
@@ -69,6 +70,7 @@ pub fn router() -> OpenApiRouter<NodeState> {
     OpenApiRouter::with_openapi(NodeDoc::openapi())
         .merge(system::router())
         .merge(config::router())
+        .merge(etcd::router())
         .merge(backup::router())
         .merge(secrets::router())
         .merge(upgrade::router())

@@ -15,6 +15,12 @@ permit (principal in Role::"cluster:operator", action == Action::"backup_verify"
 @id("config_diff:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"config_diff", resource);
 
+@id("etcd_members:cluster:viewer")
+permit (principal in Role::"cluster:viewer", action == Action::"etcd_members", resource);
+
+@id("etcd_remove_member:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"etcd_remove_member", resource);
+
 @id("get_config:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"get_config", resource);
 

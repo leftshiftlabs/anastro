@@ -386,7 +386,12 @@ in
       serviceConfig = {
         Type = "notify";
         ExecStart = lib.getExe etcd;
-        EnvironmentFile = "${runDir}/etcd.env";
+        # machined writes etcd-join.env when the node joins a running
+        # cluster with no etcd data of its own (§9.4).
+        EnvironmentFile = [
+          "${runDir}/etcd.env"
+          "-${runDir}/etcd-join.env"
+        ];
         User = "etcd";
         Group = "etcd";
         StateDirectory = "etcd";

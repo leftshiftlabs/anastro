@@ -202,6 +202,25 @@ enum Cmd {
         #[command(subcommand)]
         cmd: BackupCmd,
     },
+    /// The control plane's etcd cluster (§9.4).
+    Etcd {
+        #[command(subcommand)]
+        cmd: EtcdCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum EtcdCmd {
+    /// The cluster's members.
+    Members {
+        /// Node to ask (default: the first that answers).
+        #[arg(short = 'n', long = "node")]
+        node: Option<String>,
+    },
+    /// Remove a node's member, for a node that won't come back, so it no
+    /// longer counts towards quorum. A node that does come back with its data
+    /// gone joins as a new member on its own.
+    RemoveMember { name: String },
 }
 
 #[derive(Subcommand)]
@@ -582,7 +601,11 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 ExitCode::FAILURE
             })
         }
-        Cmd::Restart { .. } | Cmd::Logs { .. } | Cmd::Postgres { .. } | Cmd::Backup { .. } => {
+        Cmd::Restart { .. }
+        | Cmd::Logs { .. }
+        | Cmd::Postgres { .. }
+        | Cmd::Backup { .. }
+        | Cmd::Etcd { .. } => {
             let session = open(cli.as_operator).await?;
             let result = match cli.cmd {
                 Cmd::Restart { service, node } => node::restart(&session, &node, &service).await,
@@ -604,6 +627,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 Cmd::Backup {
                     cmd: BackupCmd::Now,
                 } => node::backup_now(&session).await,
+                Cmd::Etcd {
+                    cmd: EtcdCmd::Members { node },
+                } => node::etcd_members(&session, node.as_deref()).await,
+                Cmd::Etcd {
+                    cmd: EtcdCmd::RemoveMember { name },
+                } => node::etcd_remove_member(&session, &name).await,
                 Cmd::Backup {
                     cmd: BackupCmd::Verify { node },
                 } => node::verify(&session, node).await,
