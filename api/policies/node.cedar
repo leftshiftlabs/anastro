@@ -9,6 +9,9 @@ permit (principal in Role::"cluster:operator", action == Action::"backup_now", r
 @id("backup_status:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"backup_status", resource);
 
+@id("backup_verify:cluster:operator")
+permit (principal in Role::"cluster:operator", action == Action::"backup_verify", resource);
+
 @id("config_diff:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"config_diff", resource);
 

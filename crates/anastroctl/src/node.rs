@@ -1,8 +1,9 @@
 //! Node operations over `anastro/node/1` (§5.4).
 
 use anastro_api_types::{
-    BackupStatus, BaseBackup, LogEntry, NodeVersion, PostgresMode, PostgresStatus, RestoreRelease,
-    RestoreRequest, RestoreResult, RestoreStep, ServiceInfo, Switchover, SwitchoverResult,
+    BackupStatus, BackupVerification, BaseBackup, LogEntry, NodeVersion, PostgresMode,
+    PostgresStatus, RestoreRelease, RestoreRequest, RestoreResult, RestoreStep, ServiceInfo,
+    Switchover, SwitchoverResult,
 };
 use anastro_iroh_transport::Method;
 use anyhow::bail;
@@ -227,6 +228,48 @@ pub async fn backup_now(session: &Session) -> anyhow::Result<()> {
         b.name,
         b.compressed_size.map_or("-".into(), mib)
     );
+    Ok(())
+}
+
+/// Verify the newest base backup on `node`, by default the node the cluster
+/// verifies on itself.
+pub async fn verify(session: &Session, node: Option<String>) -> anyhow::Result<()> {
+    let node = match node {
+        Some(n) => n,
+        None => {
+            let status: PostgresStatus = session
+                .call_node(None, Method::GET, "/v1/postgres", None)
+                .await?;
+            status
+                .verifier()
+                .ok_or_else(|| anyhow::anyhow!("no Postgres member to verify on"))?
+                .to_owned()
+        }
+    };
+    let v: BackupVerification = session
+        .call_node(Some(&node), Method::POST, "/v1/backups/verify", None)
+        .await?;
+    println!(
+        "{}: {} {}",
+        v.node,
+        v.backup.as_deref().unwrap_or("the newest base backup"),
+        if v.ok {
+            "passed verification"
+        } else {
+            "failed verification"
+        }
+    );
+    for c in &v.checks {
+        println!(
+            "  {} {}: {}",
+            if c.ok { "ok" } else { "FAILED" },
+            c.name,
+            c.detail
+        );
+    }
+    if !v.ok {
+        bail!("{}: the backup failed verification", v.node);
+    }
     Ok(())
 }
 

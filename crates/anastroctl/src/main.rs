@@ -214,6 +214,13 @@ enum BackupCmd {
     },
     /// Take a base backup now, on the Postgres primary.
     Now,
+    /// Restore the newest base backup into a scratch instance on a node and
+    /// check it against the live database (§7.3); fails if a check does.
+    Verify {
+        /// Node to verify on (default: a replica, else the primary).
+        #[arg(short = 'n', long = "node")]
+        node: Option<String>,
+    },
     /// Replace the cluster's database with one restored from the backups
     /// store (§7.4), on this node. In a Patroni cluster every node is held
     /// while it restores, then copies the restored database from it.
@@ -597,6 +604,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 Cmd::Backup {
                     cmd: BackupCmd::Now,
                 } => node::backup_now(&session).await,
+                Cmd::Backup {
+                    cmd: BackupCmd::Verify { node },
+                } => node::verify(&session, node).await,
                 Cmd::Backup {
                     cmd: BackupCmd::Restore { node, target_time },
                 } => node::restore(&session, &node, target_time).await,

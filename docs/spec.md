@@ -710,6 +710,8 @@ When `[backup.verify]` is enabled, on schedule a CP node (preferring a replica):
 3. Emits `BackupVerified` or `BackupVerifyFailed` events; failure alerts.
 4. Destroys the scratch instance.
 
+What's built so far: `machined` verifies on `backup.verify.schedule` (default `weekly sun 05:00`, UTC) on the node `anastroctl backup verify` would pick: the first running replica by name, else the primary. **`anastroctl backup verify [-n <node>]`** (`POST /v1/backups/verify`, `cluster:operator`) runs it now. The newest base backup is fetched into a directory beside the data directory (`<pgdata>.verify`, on `/var`: there's no `EPHEMERAL` yet) and started as a transient unit (`anastro-backup-verify`, capped at 1 GiB of memory and a low CPU and I/O weight) with settings of its own: no TCP, a socket in its directory, no archiving (so it never writes to the store), and the archive's WAL replayed to its end. The checks: it recovers and promotes; amcheck finds nothing wrong with any btree index (`bt_index_check`) or table (`verify_heapam`) in any database; every table of `apid`'s database has its live row count, give or take 10% or 100 rows; and its latest event is at most two `archive_timeout`s older than the live database's (both read before restoring). A missing or damaged WAL segment shows up as a restore that ends early, failing the last two. The result is recorded as a `backup.verified` or `backup.verify_failed` event (subject `node:<name>`, payload the result), written to the primary, and the scratch instance is dropped. The single-node VM test verifies, then takes a segment out of the store and sees the restore miss what was written in it; the HA test verifies on a replica. Not yet: alerting on a failed verification.
+
 ### 7.4 Restore
 
 ```

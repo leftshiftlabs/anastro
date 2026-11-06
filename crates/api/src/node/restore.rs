@@ -463,7 +463,10 @@ async fn timeline(b: &Backups) -> Result<u32, ApiError> {
 }
 
 /// The newest base backup that finished by `target`.
-fn pick(backups: &[BaseBackup], target: Option<OffsetDateTime>) -> Result<&BaseBackup, ApiError> {
+pub(super) fn pick(
+    backups: &[BaseBackup],
+    target: Option<OffsetDateTime>,
+) -> Result<&BaseBackup, ApiError> {
     let found = match target {
         None => backups.last(),
         Some(t) => backups
@@ -560,7 +563,7 @@ fn pg_time(t: OffsetDateTime) -> String {
     )
 }
 
-async fn systemctl(verb: &str, unit: &str) -> Result<(), ApiError> {
+pub(super) async fn systemctl(verb: &str, unit: &str) -> Result<(), ApiError> {
     output(Command::new("systemctl").args([verb, unit]))
         .await
         .map(drop)
@@ -571,7 +574,7 @@ async fn restarts(unit: &str) -> Result<String, ApiError> {
 }
 
 /// The unit's last FATAL (or ERROR) since `since`: why recovery stopped.
-async fn why(unit: &str, since: &str) -> String {
+pub(super) async fn why(unit: &str, since: &str) -> String {
     let log = output(Command::new("journalctl").args(["-u", unit, "-o", "cat", "--since", since]))
         .await
         .unwrap_or_default();

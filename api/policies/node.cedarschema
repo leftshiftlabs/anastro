@@ -10,6 +10,7 @@ entity Cluster;
 action "apply_config",
   "backup_now",
   "backup_status",
+  "backup_verify",
   "config_diff",
   "get_config",
   "list_services",

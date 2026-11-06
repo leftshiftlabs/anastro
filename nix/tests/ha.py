@@ -448,6 +448,17 @@ with subtest("restore: the cluster goes back to a moment; every node copies the 
     out = cp1.succeed(anastroctl("operator", "both", "backup now"))
     assert out.startswith(f"{restorer}: base backup base_"), out
 
+with subtest("backups: verification runs on a replica and records its result on the primary"):
+    out = cp1.succeed(anastroctl("operator", "both", "backup verify"))
+    print(out)
+    verifier = sorted(n for n in nodes if n != leader(cp1))[0]
+    assert out.startswith(f"{verifier}: base_") and "passed verification" in out, out
+    for check in ("restore", "amcheck", "rows", "events"):
+        assert f"  ok {check}:" in out, out
+    nodes[verifier].fail("test -e /var/lib/patroni/pgdata.verify")
+    found = sql(cp1, f"select count(*) from core.events where type = 'backup.verified' and subject = 'node:{verifier}'")
+    assert found == "1", found
+
 with subtest("config: a change that needs a reboot rolls through every node, one reboot at a time"):
     ids = node_ids()
     entries = ", ".join(

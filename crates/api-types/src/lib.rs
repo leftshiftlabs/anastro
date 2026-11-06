@@ -292,6 +292,27 @@ pub struct PostgresStatus {
     pub members: Vec<PostgresMember>,
 }
 
+impl PostgresStatus {
+    /// The member that verifies backups (§7.3): the first running replica by
+    /// name, so the primary isn't loaded, else the primary.
+    pub fn verifier(&self) -> Option<&str> {
+        let mut replicas: Vec<_> = self
+            .members
+            .iter()
+            .filter(|m| m.role != "leader" && m.role != "primary")
+            .filter(|m| m.state == "streaming" || m.state == "running")
+            .map(|m| m.name.as_str())
+            .collect();
+        replicas.sort();
+        replicas.first().copied().or_else(|| {
+            self.members
+                .iter()
+                .find(|m| m.role == "leader" || m.role == "primary")
+                .map(|m| m.name.as_str())
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Switchover {
     /// The member to promote. Default: Patroni picks a healthy sync standby.
@@ -395,6 +416,29 @@ pub struct BaseBackup {
     /// Bytes stored, after compression and encryption.
     pub compressed_size: Option<u64>,
     pub uncompressed_size: Option<u64>,
+}
+
+/// The newest base backup, restored with the WAL archived after it into a
+/// scratch instance, and checked against the live database (§7.3).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct BackupVerification {
+    pub node: String,
+    /// The base backup restored, once the store lists one.
+    pub backup: Option<String>,
+    /// Every check passed.
+    pub ok: bool,
+    /// The last transaction the restore replayed.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub restored_to: Option<OffsetDateTime>,
+    pub checks: Vec<VerifyCheck>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct VerifyCheck {
+    /// `restore`, `amcheck`, `rows` or `events`.
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
 }
 
 /// Replace this node's database with one restored from the backups store (§7.4).

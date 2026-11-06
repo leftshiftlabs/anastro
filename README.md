@@ -60,7 +60,7 @@ just ctl whoami          # this Mac's device is the bootstrap admin
 just ctl devices list    # approve another device: `anastroctl login` there, `just ctl devices approve <code>` here
 just ctl services        # node API (§5.4): also version, restart, logs -f, postgres status|switchover
 just ctl -C nix/clusters/ha apply --dry-run   # edit the repo, then sign and apply it node by node
-just ctl backup status    # WAL-G (§7): `backup now` on the primary, `backup restore -n <node> [--target-time …]`; turn backups on with `apply`
+just ctl backup status    # WAL-G (§7): `backup now` on the primary, `backup verify`, `backup restore -n <node> [--target-time …]`; turn backups on with `apply`
 just cluster ssh cp1     # root shell; e.g. `patronictl list`
 just cluster crash cp1   # hard-kill a VM; `just cluster start cp1` to bring it back
 just cluster down        # keep state; `destroy` to wipe it
@@ -112,7 +112,7 @@ operator key and age identity. They are for local use only.
 VM tests boot the same clusters with the nix-built package:
 
 ```sh
-just vm-test single      # boot, migrate, apply a config, back up, restart, restore to a moment and into a new database
-just vm-test ha          # bootstrap, enrollment, relay-only paths, revocation, node API, switchover, rolling config apply, backups to S3, failover, rejoin, restore
+just vm-test single      # boot, migrate, apply a config, back up, restart, restore to a moment and into a new database, verify backups
+just vm-test ha          # bootstrap, enrollment, relay-only paths, revocation, node API, switchover, rolling config apply, backups to S3, failover, rejoin, restore, verification on a replica
 just vm-repl ha          # same VMs with the NixOS test REPL
 ```

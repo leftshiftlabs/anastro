@@ -12,6 +12,7 @@ mod secrets;
 pub mod services;
 mod system;
 mod upgrade;
+mod verify;
 
 use std::sync::Arc;
 

@@ -205,6 +205,50 @@
         ]
       }
     },
+    "/v1/backups/verify": {
+      "post": {
+        "tags": [
+          "backups"
+        ],
+        "summary": "Restore the newest base backup and the WAL archived after it into a\nscratch instance on this node, check it (amcheck, and row counts and the\nlatest event against the live database), and drop it. Records a\n`backup.verified` or `backup.verify_failed` event.",
+        "operationId": "backup_verify",
+        "responses": {
+          "200": {
+            "description": "What was checked, and whether it passed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupVerification"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Backups are off, or a verification is running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The live database isn't answering",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:operator"
+        ]
+      }
+    },
     "/v1/config": {
       "get": {
         "tags": [
@@ -890,6 +934,45 @@
           }
         }
       },
+      "BackupVerification": {
+        "type": "object",
+        "description": "The newest base backup, restored with the WAL archived after it into a\nscratch instance, and checked against the live database (§7.3).",
+        "required": [
+          "node",
+          "ok",
+          "checks"
+        ],
+        "properties": {
+          "backup": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The base backup restored, once the store lists one."
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VerifyCheck"
+            }
+          },
+          "node": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean",
+            "description": "Every check passed."
+          },
+          "restored_to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The last transaction the restore replayed."
+          }
+        }
+      },
       "BaseBackup": {
         "type": "object",
         "required": [
@@ -1481,6 +1564,26 @@
           },
           "to": {
             "type": "string"
+          }
+        }
+      },
+      "VerifyCheck": {
+        "type": "object",
+        "required": [
+          "name",
+          "ok",
+          "detail"
+        ],
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string",
+            "description": "`restore`, `amcheck`, `rows` or `events`."
+          },
+          "ok": {
+            "type": "boolean"
           }
         }
       },

@@ -290,6 +290,32 @@ with subtest("restore: a new database finds the store holds another's backups, a
     node1.wait_until_succeeds(f"{ctl} whoami | grep -q cluster:admin", timeout=60)
     node1.succeed(f"{ctl} backup now")
 
+with subtest("backups: verification restores the newest into a scratch instance, and finds a gap in the archive"):
+    out = node1.succeed(f"{ctl} backup verify")
+    print(out)
+    assert out.startswith("node1: base_") and "passed verification" in out, out
+    for check in ("restore", "amcheck", "rows", "events"):
+        assert f"  ok {check}:" in out, out
+    node1.fail("test -e /var/lib/postgresql/17.verify")
+    assert psql("select count(*) from core.events where type = 'backup.verified'", db="anastro") == "1"
+    # A table made in one segment and filled in the next; then the first
+    # goes missing from the store, so replay stops short of both.
+    archive_through(psql("select pg_walfile_name(pg_switch_wal())"))
+    psql("create table public.probe (id int)", db="anastro")
+    gap = psql("select pg_walfile_name(pg_switch_wal())")
+    archive_through(gap)
+    psql("insert into public.probe select generate_series(1, 1000)", db="anastro")
+    archive_through(psql("select pg_walfile_name(pg_switch_wal())"))
+    wal = "/var/lib/anastro-objects/backups/c_local_single/wal-g/wal_005"
+    node1.succeed(f"mkdir -p /tmp/gap && mv {wal}/{gap}.* /tmp/gap/")
+    out = node1.fail(f"{ctl} backup verify 2>&1")
+    print(out)
+    assert "failed verification" in out and "FAILED rows: public.probe: 1000 live, missing from the restore" in out, out
+    assert psql("select count(*) from core.events where type = 'backup.verify_failed'", db="anastro") == "1"
+    node1.succeed(f"mv /tmp/gap/* {wal}/")
+    psql("drop table public.probe", db="anastro")
+    node1.succeed(f"{ctl} backup verify")
+
 with subtest("/var: its key unseals only in the Secure Boot state it was sealed to"):
     # A copy of /var's LUKS header and first blocks: /dev/vda6 itself is in use.
     node1.succeed("dd if=/dev/vda6 of=/tmp/var.img bs=1M count=32")

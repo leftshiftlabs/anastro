@@ -43,6 +43,7 @@ pub struct Backups {
     pub pg_socket: String,
     pub pgdata: PathBuf,
     pub(super) running: Mutex<()>,
+    pub(super) verifying: Mutex<()>,
 }
 
 impl Backups {
@@ -62,6 +63,7 @@ impl Backups {
             pg_socket,
             pgdata,
             running: Mutex::new(()),
+            verifying: Mutex::new(()),
         }
     }
 
@@ -214,6 +216,7 @@ pub fn router() -> OpenApiRouter<NodeState> {
     OpenApiRouter::new()
         .routes(routes!(backup_status, backup_now))
         .merge(super::restore::router())
+        .merge(super::verify::router())
 }
 
 /// Base backups in the store, and this node's WAL archiving.
@@ -308,11 +311,12 @@ async fn base_backup(state: &NodeState) -> Result<BaseBackup, ApiError> {
         .ok_or_else(|| internal("WAL-G lists no backups after taking one"))
 }
 
-/// Keep WAL-G's environment current, and take base backups on the primary on
-/// `backup.policy.base_backup`.
+/// Keep WAL-G's environment current, take base backups on the primary on
+/// `backup.policy.base_backup`, and verify them on `backup.verify.schedule`.
 pub fn spawn_scheduler(state: NodeState) {
     tokio::spawn(async move {
-        let mut next: Option<(String, OffsetDateTime)> = None;
+        let mut next_backup = None;
+        let mut next_verify = None;
         let mut last_error = None;
         loop {
             if let (Some(b), Some(cfg)) = (&state.backups, state.config.config()) {
@@ -327,26 +331,36 @@ pub fn spawn_scheduler(state: NodeState) {
                         last_error = Some(e);
                     }
                 }
-                let spec = &cfg.backup.policy.base_backup;
-                match spec.parse::<Schedule>() {
-                    Ok(schedule) if cfg.backup.enabled => {
-                        let now = OffsetDateTime::now_utc();
-                        match &next {
-                            Some((s, at)) if s == spec => {
-                                if now >= *at {
-                                    next = Some((spec.clone(), schedule.next_after(now)));
-                                    scheduled(&state).await;
-                                }
-                            }
-                            _ => next = Some((spec.clone(), schedule.next_after(now))),
-                        }
-                    }
-                    _ => next = None,
+                let on = cfg.backup.enabled;
+                let base = Some(cfg.backup.policy.base_backup.as_str()).filter(|_| on);
+                if due(&mut next_backup, base) {
+                    scheduled(&state).await;
+                }
+                let verify = cfg.backup.verify.enabled && on;
+                let spec = cfg.backup.verify.schedule.as_deref();
+                let spec = spec.unwrap_or(super::verify::DEFAULT_SCHEDULE);
+                if due(&mut next_verify, Some(spec).filter(|_| verify)) {
+                    tokio::spawn(super::verify::scheduled(state.clone()));
                 }
             }
             tokio::time::sleep(TICK).await;
         }
     });
+}
+
+/// Whether `spec`'s next time has come since the last call. A new or changed
+/// schedule starts counting from now.
+fn due(next: &mut Option<(String, OffsetDateTime)>, spec: Option<&str>) -> bool {
+    let Some((spec, schedule)) = spec.and_then(|s| Some((s, s.parse::<Schedule>().ok()?))) else {
+        *next = None;
+        return false;
+    };
+    let now = OffsetDateTime::now_utc();
+    let fire = matches!(next, Some((s, at)) if s == spec && now >= *at);
+    if fire || next.as_ref().is_none_or(|(s, _)| s != spec) {
+        *next = Some((spec.to_owned(), schedule.next_after(now)));
+    }
+    fire
 }
 
 async fn scheduled(state: &NodeState) {
