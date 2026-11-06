@@ -20,6 +20,8 @@ action "apply_config",
   "put_secrets",
   "restart_service",
   "restore",
+  "restore_hold",
+  "restore_release",
   "secrets_status",
   "service_logs",
   "upgrade" appliesTo {

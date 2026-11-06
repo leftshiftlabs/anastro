@@ -113,6 +113,6 @@ VM tests boot the same clusters with the nix-built package:
 
 ```sh
 just vm-test single      # boot, migrate, apply a config, back up, restart, restore to a moment and into a new database
-just vm-test ha          # bootstrap, enrollment, relay-only paths, revocation, node API, switchover, rolling config apply, backups to S3, failover, rejoin
+just vm-test ha          # bootstrap, enrollment, relay-only paths, revocation, node API, switchover, rolling config apply, backups to S3, failover, rejoin, restore
 just vm-repl ha          # same VMs with the NixOS test REPL
 ```

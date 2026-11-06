@@ -214,8 +214,9 @@ enum BackupCmd {
     },
     /// Take a base backup now, on the Postgres primary.
     Now,
-    /// Replace a node's database with one restored from the backups store
-    /// (§7.4). Single mode only, for now.
+    /// Replace the cluster's database with one restored from the backups
+    /// store (§7.4), on this node. In a Patroni cluster every node is held
+    /// while it restores, then copies the restored database from it.
     Restore {
         #[arg(short = 'n', long = "node")]
         node: String,

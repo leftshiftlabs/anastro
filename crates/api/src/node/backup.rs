@@ -81,9 +81,11 @@ impl Backups {
             .map(|(k, v)| format!("{k}={}\n", shell_quote(v)))
             .collect();
 
-        // Postgres owns its data directory: its user and group own everything
-        // WAL-G reads or writes.
+        // Postgres owns its data directory, and the directory above it, which
+        // is all there is while a restore holds the node: its user and group
+        // own everything WAL-G reads or writes.
         let owner = std::fs::metadata(&self.pgdata)
+            .or_else(|_| std::fs::metadata(self.pgdata.parent().unwrap_or(Path::new("/"))))
             .map_err(|e| anyhow::anyhow!("{}: {e}", self.pgdata.display()))?;
         if cfg.backup.enabled
             && let Some(dir) = local_dir(cfg)

@@ -158,6 +158,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         walg: args.walg.clone().expect("required"),
         sysupdate: args.sysupdate.clone().expect("required"),
         downloads: args.config_state.with_file_name("release"),
+        restore_hold: args.config_state.with_file_name("restore-hold"),
         unit_dir: "/run/systemd/system".into(),
         network_dir: "/run/systemd/network".into(),
     });

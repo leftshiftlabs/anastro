@@ -83,12 +83,14 @@ let
     exec ${lib.getExe pkgs.wal-g} "$@"
   '';
 
-  # Patroni runs it once, on the node that bootstraps the cluster.
+  # Patroni runs it once, on the node that bootstraps the cluster: after
+  # initdb, or after restoring a backup, which has both already.
   postBootstrap = pkgs.writeShellScript "anastro-post-bootstrap" ''
     set -eu
     ${lib.getExe' postgresql "psql"} "$1" -v ON_ERROR_STOP=1 -v pw="$ANASTRO_DB_PASSWORD" <<'SQL'
-    CREATE ROLE anastro LOGIN PASSWORD :'pw';
-    CREATE DATABASE anastro OWNER anastro;
+    SELECT 'CREATE ROLE anastro LOGIN' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'anastro') \gexec
+    ALTER ROLE anastro LOGIN PASSWORD :'pw';
+    SELECT 'CREATE DATABASE anastro OWNER anastro' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'anastro') \gexec
     SQL
   '';
 

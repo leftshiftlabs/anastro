@@ -80,7 +80,7 @@
         "tags": [
           "backups"
         ],
-        "summary": "Replace this node's database with one restored from the backups store, as\nit was at `target_time` or at the end of the archived WAL. The database\nbeing replaced is kept until the restored one is up, and put back if it\ndoesn't come up.",
+        "summary": "Replace the database with one restored from the backups store, as it was\nat `target_time` or at the end of the archived WAL. In single mode the\ndatabase being replaced is kept until the restored one is up, and put back\nif it doesn't come up. In a Patroni cluster every node must be held first;\nthis node then bootstraps a new cluster from the backup and leads it.",
         "operationId": "restore",
         "requestBody": {
           "content": {
@@ -104,7 +104,7 @@
             }
           },
           "409": {
-            "description": "Backups are off, the cluster runs Patroni, a backup is running, or no base backup is old enough",
+            "description": "Backups are off, a node isn't held, a backup is running, or no base backup is old enough",
             "content": {
               "application/json": {
                 "schema": {
@@ -114,7 +114,83 @@
             }
           },
           "503": {
-            "description": "Fetching the backup or recovering failed; the previous database is back",
+            "description": "Fetching the backup or recovering failed: in single mode the previous database is back; in a Patroni cluster the node is held again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
+    "/v1/backups/restore/hold": {
+      "post": {
+        "tags": [
+          "backups"
+        ],
+        "summary": "Hold this node for a restore of the Patroni cluster: stop `apid` and\nPatroni and set the database aside, until it's released. In single mode\nthere's nothing to do.",
+        "operationId": "restore_hold",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreStep"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The node can't be held",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
+    "/v1/backups/restore/release": {
+      "post": {
+        "tags": [
+          "backups"
+        ],
+        "summary": "Let a held node run Patroni again: it copies the restored database from the\nnew leader, or, with `abort`, goes back to its previous database.",
+        "operationId": "restore_release",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreRelease"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreStep"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The node can't be released",
             "content": {
               "application/json": {
                 "schema": {
@@ -1133,6 +1209,16 @@
           }
         }
       },
+      "RestoreRelease": {
+        "type": "object",
+        "description": "Let a held node run Patroni again.",
+        "properties": {
+          "abort": {
+            "type": "boolean",
+            "description": "The restore failed: put the node's previous database back, rather\nthan copying the restored one from the new leader."
+          }
+        }
+      },
       "RestoreRequest": {
         "type": "object",
         "description": "Replace this node's database with one restored from the backups store (§7.4).",
@@ -1174,6 +1260,31 @@
             "format": "int32",
             "description": "The timeline the restored database writes on: the archive's next.",
             "minimum": 0
+          }
+        }
+      },
+      "RestoreStep": {
+        "type": "object",
+        "description": "A step of restoring a Patroni cluster, on one node.",
+        "required": [
+          "node",
+          "ha",
+          "actions"
+        ],
+        "properties": {
+          "actions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What the node did, in order."
+          },
+          "ha": {
+            "type": "boolean",
+            "description": "The cluster runs Patroni: every node is held while one restores."
+          },
+          "node": {
+            "type": "string"
           }
         }
       },

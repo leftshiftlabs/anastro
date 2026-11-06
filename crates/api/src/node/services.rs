@@ -39,6 +39,9 @@ pub struct Layout {
     /// Where a release is downloaded and checked before it's written, on
     /// /var (`/var/lib/anastro-node/release`).
     pub downloads: PathBuf,
+    /// While it exists, on /var, the node is held for a restore of the
+    /// Patroni cluster: Patroni and `apid` stay stopped, reboots included.
+    pub restore_hold: PathBuf,
     /// systemd drop-ins (`/run/systemd/system`).
     pub unit_dir: PathBuf,
     /// systemd-networkd runtime files (`/run/systemd/network`).
@@ -554,6 +557,10 @@ pub async fn reconcile(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
         load_firewall(script, layout).await?;
     }
     for (_, unit) in &plan.services {
+        if held(unit, layout) {
+            tracing::warn!(unit, "held for a restore; not starting it");
+            continue;
+        }
         let active = Command::new("systemctl")
             .args(["is-active", "--quiet", unit])
             .status()
@@ -721,6 +728,9 @@ async fn converge(cfg: &Config, plan: &Plan, layout: &Layout) -> anyhow::Result<
         }
     }
     for (_, unit) in &plan.services {
+        if held(unit, layout) {
+            continue;
+        }
         let failed = Command::new("systemctl")
             .args(["is-failed", "--quiet", unit])
             .status()
@@ -733,6 +743,11 @@ async fn converge(cfg: &Config, plan: &Plan, layout: &Layout) -> anyhow::Result<
         }
     }
     Ok(())
+}
+
+/// Patroni and `apid` don't run on a node held for a restore.
+pub(super) fn held(unit: &str, layout: &Layout) -> bool {
+    (unit == PATRONI || unit == APID) && layout.restore_hold.exists()
 }
 
 async fn run(cmd: &mut Command) -> anyhow::Result<()> {
@@ -773,6 +788,7 @@ mod tests {
             walg: "/walg".into(),
             sysupdate: "/sysupdate".into(),
             downloads: "/downloads".into(),
+            restore_hold: "/hold".into(),
             unit_dir: "/run/systemd/system".into(),
             network_dir: "/run/systemd/network".into(),
         }

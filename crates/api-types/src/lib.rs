@@ -405,6 +405,25 @@ pub struct RestoreRequest {
     pub target_time: Option<OffsetDateTime>,
 }
 
+/// A step of restoring a Patroni cluster, on one node.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RestoreStep {
+    pub node: String,
+    /// The cluster runs Patroni: every node is held while one restores.
+    pub ha: bool,
+    /// What the node did, in order.
+    pub actions: Vec<String>,
+}
+
+/// Let a held node run Patroni again.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct RestoreRelease {
+    /// The restore failed: put the node's previous database back, rather
+    /// than copying the restored one from the new leader.
+    #[serde(default)]
+    pub abort: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct RestoreResult {
     pub node: String,

@@ -403,6 +403,51 @@ with subtest("old primary rejoins as a replica"):
     kept = base_backups(cp1)
     assert len(kept) == 2 and first not in kept, kept
 
+def sql(m, query, host=None):
+    url = f"postgres://anastro@{host}/anastro" if host else dsn
+    return m.succeed(
+        f"PGPASSWORD=$(cat /run/anastro-secrets/postgres/anastro) psql {shlex.quote(url)} -tAc {shlex.quote(query)}"
+    ).strip()
+
+
+def events(m, subject, host=None):
+    return sql(m, f"select count(*) from core.events where subject = '{subject}'", host)
+
+
+with subtest("restore: the cluster goes back to a moment; every node copies the restored database"):
+    sql(cp1, "insert into core.events (type, subject, payload) values ('test', 'before', '{}')")
+    target = sql(cp1, "select to_char(clock_timestamp() at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')")
+    time.sleep(1)
+    sql(cp1, "insert into core.events (type, subject, payload) values ('test', 'after', '{}')")
+    primary = leader(cp1)
+    segment = nodes[primary].succeed(
+        "runuser -u patroni -- psql -h /run/patroni -U postgres -tAc 'select pg_walfile_name(pg_switch_wal())'"
+    ).strip()
+    s3.wait_until_succeeds(f"ls {root}/wal_005/ | grep -q {segment}", timeout=60)
+    # Whichever node restores leads the restored cluster: here a replica.
+    restorer = next(n for n in nodes if n != primary)
+    out = cp1.succeed(anastroctl("operator", "both", f"backup restore -n {restorer} --target-time {target}"))
+    print(out)
+    assert out.count("held: stopped apid and Patroni, set its database aside") == 3, out
+    assert f"{restorer}: restored base_" in out, out
+    assert out.count("dropped its previous database, copies the restored database from the leader") == 2, out
+    wait_cluster(cp1, 2)
+    assert leader(cp1) == restorer
+    for m in nodes.values():
+        healthy(m)
+        m.fail("test -e /var/lib/anastro-node/restore-hold || test -e /var/lib/patroni/pgdata.pre-restore")
+    assert (events(cp1, "before"), events(cp1, "after")) == ("1", "0")
+    for i, n in enumerate(nodes, start=1):
+        if n != restorer:
+            cp1.wait_until_succeeds(
+                f"[ \"$(PGPASSWORD=$(cat /run/anastro-secrets/postgres/anastro) psql postgres://anastro@192.168.1.{i}/anastro -tAc \"select count(*) from core.events where subject = 'before'\")\" = 1 ]",
+                timeout=60,
+            )
+            assert events(cp1, "after", f"192.168.1.{i}") == "0"
+    # The restored database is the store's: base backups go on.
+    out = cp1.succeed(anastroctl("operator", "both", "backup now"))
+    assert out.startswith(f"{restorer}: base backup base_"), out
+
 with subtest("config: a change that needs a reboot rolls through every node, one reboot at a time"):
     ids = node_ids()
     entries = ", ".join(

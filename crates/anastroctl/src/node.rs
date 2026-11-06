@@ -1,8 +1,8 @@
 //! Node operations over `anastro/node/1` (§5.4).
 
 use anastro_api_types::{
-    BackupStatus, BaseBackup, LogEntry, NodeVersion, PostgresMode, PostgresStatus, RestoreRequest,
-    RestoreResult, ServiceInfo, Switchover, SwitchoverResult,
+    BackupStatus, BaseBackup, LogEntry, NodeVersion, PostgresMode, PostgresStatus, RestoreRelease,
+    RestoreRequest, RestoreResult, RestoreStep, ServiceInfo, Switchover, SwitchoverResult,
 };
 use anastro_iroh_transport::Method;
 use anyhow::bail;
@@ -230,16 +230,41 @@ pub async fn backup_now(session: &Session) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Replace `node`'s database with one restored from the backups store.
+/// Replace the database with one restored from the backups store, on `node`.
+/// In a Patroni cluster every node is held first, and released once `node`
+/// leads the restored cluster; if the restore fails, each goes back to its
+/// previous database.
 pub async fn restore(
     session: &Session,
     node: &str,
     target_time: Option<time::OffsetDateTime>,
 ) -> anyhow::Result<()> {
+    let first = hold(session, node).await?;
+    let mut held = vec![node.to_owned()];
+    if first.ha {
+        for other in session.nodes(&[])? {
+            if other.name == node {
+                continue;
+            }
+            if let Err(e) = hold(session, &other.name).await {
+                release_all(session, &held, true).await;
+                return Err(e.context(format!("holding {}; released every node again", other.name)));
+            }
+            held.push(other.name);
+        }
+    }
     let body = serde_json::to_value(RestoreRequest { target_time })?;
-    let r: RestoreResult = session
+    let r: RestoreResult = match session
         .call_node(Some(node), Method::POST, "/v1/backups/restore", Some(&body))
-        .await?;
+        .await
+    {
+        Ok(r) => r,
+        Err(e) if first.ha => {
+            release_all(session, &held, true).await;
+            return Err(e.context("restore failed; every node is back on its previous database"));
+        }
+        Err(e) => return Err(e),
+    };
     let to = match r.target_time {
         Some(t) => t.format(&Rfc3339)?,
         None => "the end of the archive".into(),
@@ -248,7 +273,36 @@ pub async fn restore(
         "{}: restored {} to {to}; it writes on timeline {}",
         r.node, r.backup, r.timeline
     );
+    release_all(session, &held[1..], false).await;
     Ok(())
+}
+
+async fn hold(session: &Session, node: &str) -> anyhow::Result<RestoreStep> {
+    let step: RestoreStep = session
+        .call_node(Some(node), Method::POST, "/v1/backups/restore/hold", None)
+        .await?;
+    if step.ha {
+        println!("{node}: held: {}", step.actions.join(", "));
+    }
+    Ok(step)
+}
+
+async fn release_all(session: &Session, nodes: &[String], abort: bool) {
+    let body = serde_json::to_value(RestoreRelease { abort }).expect("serializes");
+    for node in nodes {
+        let step: anyhow::Result<RestoreStep> = session
+            .call_node(
+                Some(node),
+                Method::POST,
+                "/v1/backups/restore/release",
+                Some(&body),
+            )
+            .await;
+        match step {
+            Ok(step) => println!("{node}: released: {}", step.actions.join(", ")),
+            Err(e) => eprintln!("{node}: not released: {e:#}"),
+        }
+    }
 }
 
 fn mib(bytes: u64) -> String {
