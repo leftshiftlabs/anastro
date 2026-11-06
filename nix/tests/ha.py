@@ -286,9 +286,15 @@ with subtest("health: a replica cut off from the cluster isn't healthy, though i
     else:
         raise AssertionError(f"{name} never showed its etcd member as unhealthy")
     victim.succeed("systemctl is-active --quiet etcd.service patroni.service anastro-apid.service")
+    # The primary sees one more loss would stop etcd.
+    cp1.wait_until_succeeds(
+        anastroctl("operator", "both", f"status -n {lead}") + f" | grep -q '^  alert EtcdQuorumAtRisk: 2 of 3 etcd members are healthy ({name} down)'",
+        timeout=120,
+    )
     victim.succeed("nft delete table inet cut")
     cp1.wait_until_succeeds(anastroctl("operator", "both", f"status -n {name}") + f" | grep -qx '{name} *ok'", timeout=300)
     wait_cluster(cp1, 2)
+    cp1.wait_until_succeeds("! " + anastroctl("operator", "both", f"status -n {lead}") + " | grep -q EtcdQuorumAtRisk", timeout=120)
 
 with subtest("node API: a planned switchover moves the primary without losing writes"):
     old, target = leader(cp1), sync_standby(cp1)

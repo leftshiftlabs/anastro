@@ -238,6 +238,19 @@ pub struct NodeHealth {
     pub status: HealthStatus,
     /// Services that aren't active.
     pub failing: Vec<String>,
+    /// What needs an operator, though the node is healthy (§10). Alerts about
+    /// the whole cluster come from the Postgres primary.
+    #[serde(default)]
+    pub alerts: Vec<Alert>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Alert {
+    /// `BackupsDisabled`, `BaseBackupMissed`, `WalArchiveStalled`,
+    /// `BackupVerifyFailed`, `PostgresNoPrimary`, `ReplicationLagHigh` or
+    /// `EtcdQuorumAtRisk`.
+    pub name: String,
+    pub detail: String,
 }
 
 /// A systemd unit `machined` manages.

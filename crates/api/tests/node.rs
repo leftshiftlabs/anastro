@@ -66,6 +66,7 @@ async fn callers_are_identified_from_the_snapshot() {
             ),
             layout: None,
             secrets: None,
+            alerts: Default::default(),
         },
         Identities::Snapshot(rx),
     );

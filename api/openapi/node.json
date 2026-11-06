@@ -998,6 +998,22 @@
           }
         }
       },
+      "Alert": {
+        "type": "object",
+        "required": [
+          "name",
+          "detail"
+        ],
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string",
+            "description": "`BackupsDisabled`, `BaseBackupMissed`, `WalArchiveStalled`,\n`BackupVerifyFailed`, `PostgresNoPrimary`, `ReplicationLagHigh` or\n`EtcdQuorumAtRisk`."
+          }
+        }
+      },
       "BackupStatus": {
         "type": "object",
         "required": [
@@ -1290,6 +1306,13 @@
           "failing"
         ],
         "properties": {
+          "alerts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Alert"
+            },
+            "description": "What needs an operator, though the node is healthy (§10). Alerts about\nthe whole cluster come from the Postgres primary."
+          },
           "failing": {
             "type": "array",
             "items": {

@@ -102,6 +102,7 @@ async fn health(
     Ok((
         code,
         Json(NodeHealth {
+            alerts: state.alerts.lock().expect("alerts lock").clone(),
             node: state.node,
             status,
             failing,

@@ -21,7 +21,7 @@ use crate::ApiError;
 
 /// `ETCD_DATA_DIR`: a member that has started keeps its state in `member/`.
 const DATA: &str = "/var/lib/etcd";
-const LOCAL: &str = "http://127.0.0.1:2379";
+pub(super) const LOCAL: &str = "http://127.0.0.1:2379";
 
 pub fn router() -> OpenApiRouter<NodeState> {
     OpenApiRouter::new()
@@ -191,7 +191,7 @@ async fn add(http: &reqwest::Client, url: &str, peer_url: &str) -> anyhow::Resul
     Ok(resp["members"].as_array().cloned().unwrap_or_default())
 }
 
-async fn list(http: &reqwest::Client, url: &str) -> anyhow::Result<Vec<Value>> {
+pub(super) async fn list(http: &reqwest::Client, url: &str) -> anyhow::Result<Vec<Value>> {
     let resp = call(http, url, "list", &json!({})).await?;
     Ok(resp["members"].as_array().cloned().unwrap_or_default())
 }
@@ -215,7 +215,7 @@ async fn call(http: &reqwest::Client, url: &str, op: &str, body: &Value) -> anyh
 }
 
 /// Members by the names the config gives their addresses, where they have none.
-fn named(members: &[Value], peers: &[(String, String)]) -> Vec<EtcdMember> {
+pub(super) fn named(members: &[Value], peers: &[(String, String)]) -> Vec<EtcdMember> {
     members
         .iter()
         .map(|m| {
@@ -259,7 +259,7 @@ fn hex(m: &Value) -> String {
     id.map(|id| format!("{id:x}")).unwrap_or_default()
 }
 
-fn peers(cfg: &Config) -> Vec<(String, String)> {
+pub(super) fn peers(cfg: &Config) -> Vec<(String, String)> {
     let Some(members) = cfg.network.private.as_ref().map(|p| &p.members) else {
         return Vec::new();
     };
@@ -281,7 +281,7 @@ fn ha_config(state: &NodeState) -> Result<Config, ApiError> {
     Ok(cfg)
 }
 
-fn http() -> reqwest::Client {
+pub(super) fn http() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .build()

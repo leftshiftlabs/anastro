@@ -21,7 +21,8 @@ use anastro_api::node::install::install;
 use anastro_api::node::maintenance::Maintenance;
 use anastro_api::node::services::{self, Layout};
 use anastro_api::node::{
-    Backups, ConfigStore, NodeState, Postgres, Secrets, spawn_converge, spawn_scheduler,
+    Backups, ConfigStore, NodeState, Postgres, Secrets, spawn_alerts, spawn_converge,
+    spawn_scheduler,
 };
 use anastro_api_types::SignedConfig;
 use anastro_config::Config;
@@ -244,6 +245,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         spawn_scheduler(state.clone());
     }
     spawn_converge(state.clone());
+    if state.layout.is_some() {
+        spawn_alerts(state.clone());
+    }
     let router = serve(&args, &net, state, true).await?;
 
     crate::shutdown_signal().await;
@@ -310,6 +314,7 @@ fn node_state(
             backups: None,
             layout: None,
             secrets: None,
+            alerts: Default::default(),
         });
     };
     let postgres = match plan.patroni_url() {
@@ -350,6 +355,7 @@ fn node_state(
         ))),
         layout: Some(Arc::new(layout)),
         secrets: None,
+        alerts: Default::default(),
     })
 }
 

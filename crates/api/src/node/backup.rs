@@ -374,7 +374,7 @@ async fn scheduled(state: &NodeState) {
     }
 }
 
-async fn is_primary(pg: &Postgres) -> Result<bool, ApiError> {
+pub(super) async fn is_primary(pg: &Postgres) -> Result<bool, ApiError> {
     let Postgres::Patroni { url, http } = pg else {
         return Ok(true);
     };
@@ -432,7 +432,7 @@ fn base(v: &Value) -> BaseBackup {
     }
 }
 
-async fn archiver(b: &Backups) -> Result<WalArchiver, ApiError> {
+pub(super) async fn archiver(b: &Backups) -> Result<WalArchiver, ApiError> {
     let out = psql(b, "select row_to_json(a) from pg_stat_archiver a").await?;
     let row: Value =
         serde_json::from_str(out.trim()).map_err(|e| internal(format!("pg_stat_archiver: {e}")))?;

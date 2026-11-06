@@ -469,7 +469,12 @@ async fn record(
 }
 
 /// One query as the Postgres superuser, over the socket in `host`.
-async fn query(b: &Backups, host: &Path, db: &str, sql: &str) -> Result<String, ApiError> {
+pub(super) async fn query(
+    b: &Backups,
+    host: &Path,
+    db: &str,
+    sql: &str,
+) -> Result<String, ApiError> {
     let mut cmd = Command::new("runuser");
     cmd.args(["-u", &b.pg_user, "--", "psql", "-X", "-h"])
         .arg(host)

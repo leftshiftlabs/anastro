@@ -1,0 +1,365 @@
+//! Built-in alerts (§10): what needs an operator though the node runs. Every
+//! node checks itself every half minute and reports what it found in
+//! `GET /v1/health`. Alerts about the whole cluster (its backups, replication
+//! and etcd quorum) come from the Postgres primary, which also records each
+//! alert raised or cleared as an event.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::time::Duration;
+
+use anastro_api_types::{Alert, BaseBackup, WalArchiver};
+use anastro_config::{Config, Schedule};
+use serde_json::Value;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use super::NodeState;
+use super::backup::{self, Backups};
+use super::postgres::{self, Postgres};
+use super::{etcd, services, verify};
+
+const EVERY: Duration = Duration::from_secs(30);
+/// Listing base backups reads the store, so not every round.
+const LIST_EVERY: Duration = Duration::from_secs(600);
+/// Archiving that has failed for this long has stalled.
+const STALLED: time::Duration = time::Duration::minutes(5);
+/// A base backup this late after its schedule's time is missed.
+const LATE: time::Duration = time::Duration::hours(1);
+/// Replication further behind than this is high.
+const LAG: u64 = 16 << 20;
+
+pub fn spawn_alerts(state: NodeState) {
+    tokio::spawn(async move {
+        let mut raised = BTreeSet::new();
+        let mut listed: Option<(std::time::Instant, Vec<BaseBackup>)> = None;
+        loop {
+            if let Some(cfg) = state.config.config() {
+                let (alerts, primary) = check(&state, &cfg, &mut listed).await;
+                let names: BTreeSet<String> = alerts.iter().map(|a| a.name.clone()).collect();
+                // What's raised: an event that couldn't be written is tried
+                // again next round.
+                let mut next = BTreeSet::new();
+                for a in &alerts {
+                    if next.contains(&a.name) {
+                        continue;
+                    }
+                    if raised.contains(&a.name)
+                        || !primary
+                        || record(&state, "alert.raised", a).await
+                    {
+                        if !raised.contains(&a.name) {
+                            tracing::warn!(alert = a.name, detail = a.detail, "alert raised");
+                        }
+                        next.insert(a.name.clone());
+                    }
+                }
+                for name in raised.difference(&names) {
+                    let a = Alert {
+                        name: name.clone(),
+                        detail: String::new(),
+                    };
+                    if !primary || record(&state, "alert.cleared", &a).await {
+                        tracing::info!(alert = name, "alert cleared");
+                    } else {
+                        next.insert(name.clone());
+                    }
+                }
+                raised = next;
+                *state.alerts.lock().expect("alerts lock") = alerts;
+            }
+            tokio::time::sleep(EVERY).await;
+        }
+    });
+}
+
+/// This node's alerts, and whether it's the primary.
+async fn check(
+    state: &NodeState,
+    cfg: &Config,
+    listed: &mut Option<(std::time::Instant, Vec<BaseBackup>)>,
+) -> (Vec<Alert>, bool) {
+    let mut alerts = Vec::new();
+    let mut alert = |name: &str, detail: String| {
+        alerts.push(Alert {
+            name: name.into(),
+            detail,
+        })
+    };
+    let primary = match &state.postgres {
+        Postgres::Single { .. } => true,
+        Postgres::Patroni { url, http } => {
+            let members = postgres::cluster(url, http)
+                .await
+                .map(|c| postgres::members(&c))
+                .unwrap_or_default();
+            let leader = members.iter().find(|m| m.role == "leader");
+            let primary = leader.is_some_and(|m| m.name == state.node);
+            if leader.is_none() {
+                alert(
+                    "PostgresNoPrimary",
+                    "no member leads the Postgres cluster: nothing can write".into(),
+                );
+            }
+            if primary {
+                for m in members
+                    .iter()
+                    .filter(|m| m.lag_bytes.is_some_and(|l| l > LAG))
+                {
+                    alert(
+                        "ReplicationLagHigh",
+                        format!(
+                            "{} is {} MiB behind the primary",
+                            m.name,
+                            m.lag_bytes.unwrap_or_default() >> 20
+                        ),
+                    );
+                }
+                if let Some(detail) = quorum(cfg).await {
+                    alert("EtcdQuorumAtRisk", detail);
+                }
+            }
+            primary
+        }
+    };
+    if !primary {
+        return (alerts, false);
+    }
+    if !cfg.backup.enabled {
+        alert(
+            "BackupsDisabled",
+            if services::ha(cfg) {
+                "backups are off (backup.enabled): losing the cluster loses its state".into()
+            } else {
+                "backups are off (backup.enabled): with one node, a lost disk loses all cluster state"
+                    .into()
+            },
+        );
+        return (alerts, true);
+    }
+    let Some(b) = state.backups.as_deref() else {
+        return (alerts, true);
+    };
+    if let Ok(a) = backup::archiver(b).await
+        && let Some(detail) = stalled(&a, OffsetDateTime::now_utc())
+    {
+        alert("WalArchiveStalled", detail);
+    }
+    if let Ok(schedule) = cfg.backup.policy.base_backup.parse::<Schedule>() {
+        let missing = |listed: &Option<(std::time::Instant, Vec<BaseBackup>)>| {
+            let (_, list) = listed.as_ref()?;
+            missed(list, &schedule, OffsetDateTime::now_utc())
+        };
+        // While it's missed, look again every round: a backup clears it.
+        let stale = listed
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= LIST_EVERY);
+        if (stale || missing(listed).is_some())
+            && let Ok(list) = backup::list(b).await
+        {
+            *listed = Some((std::time::Instant::now(), list));
+        }
+        if let Some(detail) = missing(listed) {
+            alert("BaseBackupMissed", detail);
+        }
+    }
+    // However it ran: on schedule, or by hand.
+    if let Some(detail) = verify_failed(b).await {
+        alert("BackupVerifyFailed", detail);
+    }
+    (alerts, true)
+}
+
+/// Archiving fails, and hasn't worked for `STALLED`.
+fn stalled(a: &WalArchiver, now: OffsetDateTime) -> Option<String> {
+    let failed = a.last_failed_time?;
+    if a.last_archived_time
+        .is_some_and(|t| t >= failed || now - t < STALLED)
+    {
+        return None;
+    }
+    Some(format!(
+        "WAL hasn't archived since {}: {} keeps failing (journalctl -u postgresql or patroni)",
+        show(a.last_archived_time),
+        a.last_failed_wal.as_deref().unwrap_or("a segment")
+    ))
+}
+
+/// The base backup after the newest was due over `LATE` ago.
+fn missed(list: &[BaseBackup], schedule: &Schedule, now: OffsetDateTime) -> Option<String> {
+    let Some(newest) = list.iter().filter_map(|b| b.finished).max() else {
+        return Some(
+            "the store holds no base backup: run `anastroctl backup now`, or point-in-time restore covers nothing"
+                .into(),
+        );
+    };
+    let due = schedule.next_after(newest);
+    (now > due + LATE).then(|| {
+        format!(
+            "the newest base backup finished at {}; the next was due at {}",
+            show(Some(newest)),
+            show(Some(due))
+        )
+    })
+}
+
+/// The latest verification, from the events, if it failed.
+async fn verify_failed(b: &Backups) -> Option<String> {
+    let out = verify::query(
+        b,
+        Path::new(&b.pg_socket),
+        "anastro",
+        "select type, payload::text from core.events \
+         where type in ('backup.verified', 'backup.verify_failed') order by id desc limit 1",
+    )
+    .await
+    .ok()?;
+    let (kind, payload) = out.trim().split_once('|')?;
+    if kind != "backup.verify_failed" {
+        return None;
+    }
+    let v: Value = serde_json::from_str(payload).ok()?;
+    let failed: Vec<String> = v["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["ok"] == false)
+        .map(|c| {
+            format!(
+                "{}: {}",
+                c["name"].as_str().unwrap_or(""),
+                c["detail"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
+    Some(format!(
+        "the last verification, on {}, of {} failed: {}",
+        v["node"].as_str().unwrap_or("?"),
+        v["backup"].as_str().unwrap_or("the newest base backup"),
+        failed.join("; ")
+    ))
+}
+
+/// One more member down and etcd loses quorum.
+async fn quorum(cfg: &Config) -> Option<String> {
+    let http = etcd::http();
+    let members = etcd::named(
+        &etcd::list(&http, etcd::LOCAL).await.ok()?,
+        &etcd::peers(cfg),
+    );
+    let mut down = Vec::new();
+    for m in &members {
+        let mut up = false;
+        for url in &m.client_urls {
+            let h: Option<Value> = async {
+                http.get(format!("{url}/health"))
+                    .send()
+                    .await
+                    .ok()?
+                    .json()
+                    .await
+                    .ok()
+            }
+            .await;
+            up |= h.is_some_and(|h| h["health"] == "true");
+        }
+        if !up {
+            down.push(m.name.clone());
+        }
+    }
+    let healthy = members.len() - down.len();
+    (!down.is_empty() && healthy <= members.len() / 2 + 1).then(|| {
+        format!(
+            "{healthy} of {} etcd members are healthy ({} down): one more and the cluster stops",
+            members.len(),
+            down.join(", ")
+        )
+    })
+}
+
+/// Record an alert raised or cleared, on this node: the primary.
+async fn record(state: &NodeState, kind: &str, a: &Alert) -> bool {
+    let Some(b) = state.backups.as_deref() else {
+        return true;
+    };
+    let payload = serde_json::json!({ "node": state.node, "detail": a.detail }).to_string();
+    let sql = format!(
+        "insert into core.events (type, subject, payload) values ('{kind}', 'alert:{}', '{}'::jsonb)",
+        a.name,
+        payload.replace('\'', "''")
+    );
+    match verify::query(b, Path::new(&b.pg_socket), "anastro", &sql).await {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::debug!(error = ?e.detail, kind, "recording an alert");
+            false
+        }
+    }
+}
+
+fn show(t: Option<OffsetDateTime>) -> String {
+    t.and_then(|t| t.replace_nanosecond(0).ok()?.format(&Rfc3339).ok())
+        .unwrap_or_else(|| "never".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(t: &str) -> OffsetDateTime {
+        OffsetDateTime::parse(t, &Rfc3339).unwrap()
+    }
+
+    #[test]
+    fn archiving_stalls_once_it_has_failed_for_five_minutes() {
+        let now = at("2026-11-06T12:00:00Z");
+        let a = |archived: Option<&str>, failed: Option<&str>| WalArchiver {
+            last_archived_wal: None,
+            last_archived_time: archived.map(at),
+            failed_count: 1,
+            last_failed_wal: Some("000000010000000000000009".into()),
+            last_failed_time: failed.map(at),
+        };
+        assert!(stalled(&a(Some("2026-11-06T11:59:00Z"), None), now).is_none());
+        assert!(
+            stalled(
+                &a(Some("2026-11-06T11:58:00Z"), Some("2026-11-06T11:59:00Z")),
+                now
+            )
+            .is_none()
+        );
+        assert!(
+            stalled(
+                &a(Some("2026-11-06T11:50:00Z"), Some("2026-11-06T11:40:00Z")),
+                now
+            )
+            .is_none()
+        );
+        let s = stalled(
+            &a(Some("2026-11-06T11:50:00Z"), Some("2026-11-06T11:59:00Z")),
+            now,
+        )
+        .unwrap();
+        assert!(
+            s.contains("since 2026-11-06T11:50:00Z: 000000010000000000000009"),
+            "{s}"
+        );
+        assert!(stalled(&a(None, Some("2026-11-06T11:59:00Z")), now).is_some());
+    }
+
+    #[test]
+    fn a_base_backup_is_missed_an_hour_after_it_was_due() {
+        let daily: Schedule = "daily 03:15".parse().unwrap();
+        let b = |t: &str| BaseBackup {
+            name: "base".into(),
+            finished: Some(at(t)),
+            compressed_size: None,
+            uncompressed_size: None,
+        };
+        let list = [b("2026-11-05T03:16:00Z")];
+        assert!(missed(&list, &daily, at("2026-11-06T04:00:00Z")).is_none());
+        let m = missed(&list, &daily, at("2026-11-06T04:16:00Z")).unwrap();
+        assert!(m.contains("next was due at 2026-11-06T03:15:00Z"), "{m}");
+        assert!(missed(&[], &daily, at("2026-11-06T04:00:00Z")).is_some());
+    }
+}

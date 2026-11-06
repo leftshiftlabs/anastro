@@ -723,10 +723,16 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let mut ok = true;
             for (node, result) in nodes.iter().zip(results) {
                 match result {
-                    Ok(h) if h.failing.is_empty() => println!("{:<8} ok", node.name),
                     Ok(h) => {
-                        ok = false;
-                        println!("{:<8} degraded: {}", node.name, h.failing.join(", "));
+                        if h.failing.is_empty() {
+                            println!("{:<8} ok", node.name);
+                        } else {
+                            ok = false;
+                            println!("{:<8} degraded: {}", node.name, h.failing.join(", "));
+                        }
+                        for a in &h.alerts {
+                            println!("  alert {}: {}", a.name, a.detail);
+                        }
                     }
                     Err(e) => {
                         ok = false;

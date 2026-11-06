@@ -143,6 +143,14 @@ with subtest("config: a signed change restarts Postgres with it"):
     assert "restarted postgresql.service" in out, out
     assert max_connections() == "250"
 
+with subtest("alerts: a node without backups says so; turning them on clears it"):
+    node1.wait_until_succeeds(f"{ctl} status | grep -q '^  alert BackupsDisabled: backups are off'", timeout=90)
+    # Recorded once Postgres takes it, the round after if not this one.
+    node1.wait_until_succeeds(
+        "[ \"$(runuser -u postgres -- psql -d anastro -tAc \"select count(*) from core.events where type = 'alert.raised' and subject = 'alert:BackupsDisabled'\")\" = 1 ]",
+        timeout=90,
+    )
+
 with subtest("backups: on by config; a base backup plus archived WAL restore to a new instance"):
     node1.succeed("sed -i '/^\\[backup\\]/,/^$/d' /var/lib/operator/repo/anastro.toml")
     node1.succeed(f"printf %s {shlex.quote(BACKUPS)} >> /var/lib/operator/repo/anastro.toml")
@@ -155,6 +163,9 @@ with subtest("backups: on by config; a base backup plus archived WAL restore to 
     assert "WAL-G: backups on, to store backups, base backups daily 03:15 UTC" in out, out
     out = node1.succeed(f"{ctl} backup now")
     assert out.startswith("node1: base backup base_"), out
+    node1.wait_until_succeeds(f"{ctl} status | grep -qx 'node1 *ok'", timeout=90)
+    node1.wait_until_succeeds(f"! {ctl} status | grep -q alert", timeout=90)
+    assert psql("select count(*) from core.events where type = 'alert.cleared' and subject = 'alert:BackupsDisabled'", db="anastro") == "1"
     psql("insert into core.events (type, subject, payload) values ('test', 'canary', '{}')", db="anastro")
     segment = psql("select pg_walfile_name(pg_switch_wal())")
     node1.wait_until_succeeds(
@@ -312,9 +323,11 @@ with subtest("backups: verification restores the newest into a scratch instance,
     print(out)
     assert "failed verification" in out and "FAILED rows: public.probe: 1000 live, missing from the restore" in out, out
     assert psql("select count(*) from core.events where type = 'backup.verify_failed'", db="anastro") == "1"
+    node1.wait_until_succeeds(f"{ctl} status | grep -q '^  alert BackupVerifyFailed: .*public.probe: 1000 live'", timeout=90)
     node1.succeed(f"mv /tmp/gap/* {wal}/")
     psql("drop table public.probe", db="anastro")
     node1.succeed(f"{ctl} backup verify")
+    node1.wait_until_succeeds(f"! {ctl} status | grep -q BackupVerifyFailed", timeout=90)
 
 with subtest("/var: its key unseals only in the Secure Boot state it was sealed to"):
     # A copy of /var's LUKS header and first blocks: /dev/vda6 itself is in use.

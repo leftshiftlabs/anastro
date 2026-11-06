@@ -2,6 +2,7 @@
 //! `machined` on each node. Unlike the cluster API it needs neither Postgres nor
 //! `apid`: it's how you look at a node whose cluster services are down.
 
+mod alerts;
 mod backup;
 mod config;
 mod etcd;
@@ -20,6 +21,7 @@ use std::sync::Arc;
 use utoipa::OpenApi;
 use utoipa_axum::router::OpenApiRouter;
 
+pub use alerts::spawn_alerts;
 pub use backup::{Backups, spawn_scheduler};
 pub use config::ConfigStore;
 pub use postgres::Postgres;
@@ -55,6 +57,8 @@ pub struct NodeState {
     pub layout: Option<Arc<services::Layout>>,
     /// Set when `machined` manages the node's secrets (§8).
     pub secrets: Option<Arc<Secrets>>,
+    /// What `spawn_alerts` last found.
+    pub alerts: Arc<std::sync::Mutex<Vec<anastro_api_types::Alert>>>,
 }
 
 impl NodeState {
