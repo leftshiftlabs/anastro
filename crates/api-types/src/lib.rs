@@ -397,6 +397,25 @@ pub struct BaseBackup {
     pub uncompressed_size: Option<u64>,
 }
 
+/// Replace this node's database with one restored from the backups store (§7.4).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct RestoreRequest {
+    /// Recover to this moment; without it, to the end of the archived WAL.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub target_time: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RestoreResult {
+    pub node: String,
+    /// The base backup it started from.
+    pub backup: String,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub target_time: Option<OffsetDateTime>,
+    /// The timeline the restored database writes on: the archive's next.
+    pub timeline: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct WalArchiver {
     pub last_archived_wal: Option<String>,

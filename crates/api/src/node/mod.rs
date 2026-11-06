@@ -7,6 +7,7 @@ mod config;
 pub mod install;
 pub mod maintenance;
 mod postgres;
+mod restore;
 mod secrets;
 pub mod services;
 mod system;

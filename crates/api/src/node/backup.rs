@@ -42,7 +42,7 @@ pub struct Backups {
     /// Postgres's Unix socket directory.
     pub pg_socket: String,
     pub pgdata: PathBuf,
-    running: Mutex<()>,
+    pub(super) running: Mutex<()>,
 }
 
 impl Backups {
@@ -107,7 +107,7 @@ impl Backups {
         Ok(true)
     }
 
-    fn walg(&self, args: &[&str]) -> Command {
+    pub(super) fn walg(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new("runuser");
         cmd.args(["-u", &self.pg_user, "--"])
             .arg(&self.walg)
@@ -178,6 +178,9 @@ fn env(cfg: &Config, secrets: &Path) -> anyhow::Result<Vec<(String, String)>> {
             }
         }
     }
+    // A database that isn't the one in the store (a new cluster's, before it
+    // restores) must not replace the WAL a restore needs.
+    set("WALG_PREVENT_WAL_OVERWRITE", "true".into());
     if let Some(key) = &cfg.backup.policy.encryption_key {
         set("WALG_LIBSODIUM_KEY", read_secret(secrets, key)?);
         set("WALG_LIBSODIUM_KEY_TRANSFORM", "hex".into());
@@ -206,7 +209,9 @@ fn shell_quote(s: &str) -> String {
 }
 
 pub fn router() -> OpenApiRouter<NodeState> {
-    OpenApiRouter::new().routes(routes!(backup_status, backup_now))
+    OpenApiRouter::new()
+        .routes(routes!(backup_status, backup_now))
+        .merge(super::restore::router())
 }
 
 /// Base backups in the store, and this node's WAL archiving.
@@ -249,7 +254,7 @@ async fn backup_status(State(state): State<NodeState>) -> Result<Json<BackupStat
     extensions(("x-roles" = json!(["cluster:operator"]))),
     responses(
         (status = 200, description = "The new backup", body = BaseBackup),
-        (status = 409, description = "Backups are off, this node isn't the primary, or a backup is running", body = Problem),
+        (status = 409, description = "Backups are off, this node isn't the primary, a backup is running, or the store holds another database's backups", body = Problem),
     )
 )]
 async fn backup_now(State(state): State<NodeState>) -> Result<Json<BaseBackup>, ApiError> {
@@ -276,6 +281,21 @@ async fn base_backup(state: &NodeState) -> Result<BaseBackup, ApiError> {
         .try_lock()
         .map_err(|_| ApiError::new(StatusCode::CONFLICT, "a base backup is already running"))?;
     b.render(&cfg).map_err(internal)?;
+    // Retention would delete them: they're what a restore needs.
+    let ours = system_identifier(b).await?;
+    if let Some(theirs) = stored(b)
+        .await?
+        .iter()
+        .filter_map(|v| v["system_identifier"].as_u64())
+        .find(|id| *id != ours)
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "the store holds base backups of another database (system identifier {theirs}; this one is {ours}): restore from them with `anastroctl backup restore`, or point backup.store elsewhere"
+            ),
+        ));
+    }
     tracing::info!("base backup");
     output(&mut b.walg(&["backup-push", &b.pgdata.to_string_lossy()])).await?;
     let keep = cfg.backup.policy.retain_full.max(1).to_string();
@@ -353,16 +373,36 @@ async fn is_primary(pg: &Postgres) -> Result<bool, ApiError> {
     Ok(matches!(me["role"].as_str(), Some("primary" | "master")))
 }
 
-async fn list(b: &Backups) -> Result<Vec<BaseBackup>, ApiError> {
+/// Oldest first.
+pub(super) async fn list(b: &Backups) -> Result<Vec<BaseBackup>, ApiError> {
+    let mut backups: Vec<BaseBackup> = stored(b).await?.iter().map(base).collect();
+    backups.sort_by_key(|b| b.finished);
+    Ok(backups)
+}
+
+/// WAL-G's details of every base backup in the store.
+async fn stored(b: &Backups) -> Result<Vec<Value>, ApiError> {
     let out = output(&mut b.walg(&["backup-list", "--json", "--detail"])).await?;
     if out.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let list: Vec<Value> =
-        serde_json::from_str(&out).map_err(|e| internal(format!("wal-g backup-list: {e}")))?;
-    let mut backups: Vec<BaseBackup> = list.iter().map(base).collect();
-    backups.sort_by_key(|b| b.finished);
-    Ok(backups)
+    serde_json::from_str(&out).map_err(|e| internal(format!("wal-g backup-list: {e}")))
+}
+
+async fn system_identifier(b: &Backups) -> Result<u64, ApiError> {
+    let out = psql(b, "select system_identifier from pg_control_system()").await?;
+    out.trim()
+        .parse()
+        .map_err(|e| internal(format!("pg_control_system: {e}")))
+}
+
+/// One query as the Postgres superuser, over the local socket.
+pub(super) async fn psql(b: &Backups, sql: &str) -> Result<String, ApiError> {
+    let mut cmd = Command::new("runuser");
+    cmd.args(["-u", &b.pg_user, "--", "psql", "-X", "-h", &b.pg_socket])
+        .args(["-U", "postgres", "-d", "postgres", "-tAc"])
+        .arg(sql);
+    output(&mut cmd).await
 }
 
 fn base(v: &Value) -> BaseBackup {
@@ -377,12 +417,9 @@ fn base(v: &Value) -> BaseBackup {
 }
 
 async fn archiver(b: &Backups) -> Result<WalArchiver, ApiError> {
-    let mut cmd = Command::new("runuser");
-    cmd.args(["-u", &b.pg_user, "--", "psql", "-X", "-h", &b.pg_socket])
-        .args(["-U", "postgres", "-d", "postgres", "-tAc"])
-        .arg("select row_to_json(a) from pg_stat_archiver a");
-    let row: Value = serde_json::from_str(output(&mut cmd).await?.trim())
-        .map_err(|e| internal(format!("pg_stat_archiver: {e}")))?;
+    let out = psql(b, "select row_to_json(a) from pg_stat_archiver a").await?;
+    let row: Value =
+        serde_json::from_str(out.trim()).map_err(|e| internal(format!("pg_stat_archiver: {e}")))?;
     Ok(archived(&row))
 }
 
@@ -402,11 +439,23 @@ fn archived(row: &Value) -> WalArchiver {
     }
 }
 
-async fn output(cmd: &mut Command) -> Result<String, ApiError> {
+pub(super) async fn output(cmd: &mut Command) -> Result<String, ApiError> {
+    // What runs, past `runuser -u <user> --`.
+    let std = cmd.as_std();
+    let name = std
+        .get_args()
+        .skip_while(|a| *a != "--")
+        .nth(1)
+        .unwrap_or(std.get_program());
+    let name = Path::new(name)
+        .file_name()
+        .unwrap_or(name)
+        .to_string_lossy()
+        .into_owned();
     let out = cmd
         .output()
         .await
-        .map_err(|e| internal(format!("runuser: {e}")))?;
+        .map_err(|e| internal(format!("{name}: {e}")))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let line = err
@@ -416,13 +465,13 @@ async fn output(cmd: &mut Command) -> Result<String, ApiError> {
             .unwrap_or("");
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            format!("wal-g: {}", line.trim()),
+            format!("{name}: {}", line.trim()),
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn backups(state: &NodeState) -> Result<&Backups, ApiError> {
+pub(super) fn backups(state: &NodeState) -> Result<&Backups, ApiError> {
     state.backups.as_deref().ok_or_else(|| {
         ApiError::new(
             StatusCode::NOT_FOUND,
@@ -431,7 +480,7 @@ fn backups(state: &NodeState) -> Result<&Backups, ApiError> {
     })
 }
 
-fn internal(e: impl std::fmt::Display) -> ApiError {
+pub(super) fn internal(e: impl std::fmt::Display) -> ApiError {
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
 
@@ -493,10 +542,13 @@ mod tests {
         let vars = env(&local, &dir).unwrap();
         assert_eq!(
             vars,
-            [(
-                "WALG_FILE_PREFIX".to_owned(),
-                "/var/lib/anastro-backups/c_1/wal-g".to_owned()
-            )]
+            [
+                (
+                    "WALG_FILE_PREFIX".to_owned(),
+                    "/var/lib/anastro-backups/c_1/wal-g".to_owned()
+                ),
+                ("WALG_PREVENT_WAL_OVERWRITE".to_owned(), "true".to_owned())
+            ]
         );
         std::fs::remove_dir_all(dir).ok();
     }

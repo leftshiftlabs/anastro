@@ -1,8 +1,8 @@
 //! Node operations over `anastro/node/1` (§5.4).
 
 use anastro_api_types::{
-    BackupStatus, BaseBackup, LogEntry, NodeVersion, PostgresMode, PostgresStatus, ServiceInfo,
-    Switchover, SwitchoverResult,
+    BackupStatus, BaseBackup, LogEntry, NodeVersion, PostgresMode, PostgresStatus, RestoreRequest,
+    RestoreResult, ServiceInfo, Switchover, SwitchoverResult,
 };
 use anastro_iroh_transport::Method;
 use anyhow::bail;
@@ -226,6 +226,27 @@ pub async fn backup_now(session: &Session) -> anyhow::Result<()> {
         "{primary}: base backup {} ({})",
         b.name,
         b.compressed_size.map_or("-".into(), mib)
+    );
+    Ok(())
+}
+
+/// Replace `node`'s database with one restored from the backups store.
+pub async fn restore(
+    session: &Session,
+    node: &str,
+    target_time: Option<time::OffsetDateTime>,
+) -> anyhow::Result<()> {
+    let body = serde_json::to_value(RestoreRequest { target_time })?;
+    let r: RestoreResult = session
+        .call_node(Some(node), Method::POST, "/v1/backups/restore", Some(&body))
+        .await?;
+    let to = match r.target_time {
+        Some(t) => t.format(&Rfc3339)?,
+        None => "the end of the archive".into(),
+    };
+    println!(
+        "{}: restored {} to {to}; it writes on timeline {}",
+        r.node, r.backup, r.timeline
     );
     Ok(())
 }

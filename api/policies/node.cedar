@@ -36,6 +36,9 @@ permit (principal in Role::"cluster:admin", action == Action::"put_secrets", res
 @id("restart_service:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"restart_service", resource);
 
+@id("restore:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"restore", resource);
+
 @id("secrets_status:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"secrets_status", resource);
 

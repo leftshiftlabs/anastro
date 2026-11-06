@@ -214,6 +214,20 @@ enum BackupCmd {
     },
     /// Take a base backup now, on the Postgres primary.
     Now,
+    /// Replace a node's database with one restored from the backups store
+    /// (§7.4). Single mode only, for now.
+    Restore {
+        #[arg(short = 'n', long = "node")]
+        node: String,
+        /// Recover to this moment (RFC 3339); default: the end of the archive.
+        #[arg(long, value_parser = rfc3339)]
+        target_time: Option<time::OffsetDateTime>,
+    },
+}
+
+fn rfc3339(s: &str) -> Result<time::OffsetDateTime, String> {
+    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+        .map_err(|e| format!("not an RFC 3339 time: {e}"))
 }
 
 #[derive(Subcommand)]
@@ -582,6 +596,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 Cmd::Backup {
                     cmd: BackupCmd::Now,
                 } => node::backup_now(&session).await,
+                Cmd::Backup {
+                    cmd: BackupCmd::Restore { node, target_time },
+                } => node::restore(&session, &node, target_time).await,
                 _ => unreachable!(),
             };
             session.close().await;

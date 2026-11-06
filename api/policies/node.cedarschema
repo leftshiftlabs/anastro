@@ -19,6 +19,7 @@ action "apply_config",
   "postgres_switchover",
   "put_secrets",
   "restart_service",
+  "restore",
   "secrets_status",
   "service_logs",
   "upgrade" appliesTo {

@@ -60,7 +60,7 @@
             }
           },
           "409": {
-            "description": "Backups are off, this node isn't the primary, or a backup is running",
+            "description": "Backups are off, this node isn't the primary, a backup is running, or the store holds another database's backups",
             "content": {
               "application/json": {
                 "schema": {
@@ -72,6 +72,60 @@
         },
         "x-roles": [
           "cluster:operator"
+        ]
+      }
+    },
+    "/v1/backups/restore": {
+      "post": {
+        "tags": [
+          "backups"
+        ],
+        "summary": "Replace this node's database with one restored from the backups store, as\nit was at `target_time` or at the end of the archived WAL. The database\nbeing replaced is kept until the restored one is up, and put back if it\ndoesn't come up.",
+        "operationId": "restore",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The database is restored and running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreResult"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Backups are off, the cluster runs Patroni, a backup is running, or no base backup is old enough",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Fetching the backup or recovering failed; the previous database is back",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
         ]
       }
     },
@@ -1076,6 +1130,50 @@
           },
           "type": {
             "type": "string"
+          }
+        }
+      },
+      "RestoreRequest": {
+        "type": "object",
+        "description": "Replace this node's database with one restored from the backups store (§7.4).",
+        "properties": {
+          "target_time": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Recover to this moment; without it, to the end of the archived WAL."
+          }
+        }
+      },
+      "RestoreResult": {
+        "type": "object",
+        "required": [
+          "node",
+          "backup",
+          "timeline"
+        ],
+        "properties": {
+          "backup": {
+            "type": "string",
+            "description": "The base backup it started from."
+          },
+          "node": {
+            "type": "string"
+          },
+          "target_time": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "timeline": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The timeline the restored database writes on: the archive's next.",
+            "minimum": 0
           }
         }
       },

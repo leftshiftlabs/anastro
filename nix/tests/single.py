@@ -236,6 +236,60 @@ with subtest("survives a restart"):
     node1.wait_until_succeeds(f"{ctl} config get -n node1 | grep -qx 'max_connections = 250'", timeout=60)
     assert len(base_backups()) == 2
 
+def events(subject):
+    return psql(f"select count(*) from core.events where subject = '{subject}'", db="anastro")
+
+
+def archive_through(segment):
+    node1.wait_until_succeeds(
+        f"[ \"$(runuser -u postgres -- psql -tAc 'select last_archived_wal >= $${segment}$$ from pg_stat_archiver')\" = t ]",
+        timeout=60,
+    )
+
+
+def apid_up():
+    node1.wait_until_succeeds(
+        "curl -sf http://127.0.0.1:7443/healthz | jq -e '.database == \"ok\"'", timeout=120
+    )
+
+
+with subtest("restore: back to a moment, then archiving on a new timeline"):
+    psql("insert into core.events (type, subject, payload) values ('test', 'before', '{}')", db="anastro")
+    target = psql("select to_char(clock_timestamp() at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')")
+    node1.succeed("sleep 1")
+    psql("insert into core.events (type, subject, payload) values ('test', 'after', '{}')", db="anastro")
+    archive_through(psql("select pg_walfile_name(pg_switch_wal())"))
+    out = node1.fail(f"{ctl} backup restore -n node1 --target-time 2001-01-01T00:00:00Z 2>&1")
+    assert "no base backup finished by 2001-01-01T00:00:00Z" in out, out
+    out = node1.succeed(f"{ctl} backup restore -n node1 --target-time {target}")
+    print(out)
+    assert out.startswith("node1: restored base_") and "it writes on timeline 2" in out, out
+    assert (events("canary"), events("before"), events("after")) == ("1", "1", "0")
+    psql("insert into core.events (type, subject, payload) values ('test', 'restored', '{}')", db="anastro")
+    segment = psql("select pg_walfile_name(pg_switch_wal())")
+    assert segment.startswith("00000002"), segment
+    archive_through(segment)
+    node1.fail("test -e /var/lib/postgresql/17.pre-restore")
+    assert psql("show restore_command") == ""
+    apid_up()
+
+with subtest("restore: a new database finds the store holds another's backups, and restores them"):
+    # As on new hardware with the same config: an empty database.
+    node1.succeed("systemctl stop anastro-apid postgresql && rm -rf /var/lib/postgresql/17")
+    node1.succeed("systemctl start postgresql anastro-apid")
+    apid_up()
+    assert events("canary") == "0"
+    # The new database doesn't know the operator's device: the operator key does.
+    out = node1.fail(f"{ctl} --as-operator backup now 2>&1")
+    assert "the store holds base backups of another database" in out, out
+    out = node1.succeed(f"{ctl} --as-operator backup restore -n node1")
+    print(out)
+    assert "to the end of the archive; it writes on timeline 3" in out, out
+    assert (events("canary"), events("after"), events("restored")) == ("1", "0", "1")
+    apid_up()
+    node1.wait_until_succeeds(f"{ctl} whoami | grep -q cluster:admin", timeout=60)
+    node1.succeed(f"{ctl} backup now")
+
 with subtest("/var: its key unseals only in the Secure Boot state it was sealed to"):
     # A copy of /var's LUKS header and first blocks: /dev/vda6 itself is in use.
     node1.succeed("dd if=/dev/vda6 of=/tmp/var.img bs=1M count=32")
