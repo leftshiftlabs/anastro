@@ -92,6 +92,13 @@ let
       virtualisation.directBoot.enable = lib.mkIf (!dev) false;
       virtualisation.mountHostNixStore = lib.mkIf (!dev) false;
       virtualisation.useEFIBoot = lib.mkIf (!dev) true;
+      # Signed with the dev keys (public: VMs only); systemd-boot enrolls them
+      # on the first boot, the firmware being in setup mode.
+      anastro.image.secureBoot = lib.mkIf (!dev) {
+        keys = ./dev/secureboot;
+        # systemd-boot doesn't tell an aarch64 VM from hardware.
+        enroll = "force";
+      };
       virtualisation.fileSystems = lib.mkIf (!dev) (lib.mkVMOverride { });
 
       assertions = [

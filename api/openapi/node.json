@@ -263,7 +263,7 @@
         "operationId": "node_health",
         "responses": {
           "200": {
-            "description": "Every service is active, and in HA mode the node's etcd member is healthy and Patroni ready",
+            "description": "Every service is active, in HA mode the node's etcd member is healthy and Patroni ready, and with node.boot.secure_boot it booted with Secure Boot",
             "content": {
               "application/json": {
                 "schema": {

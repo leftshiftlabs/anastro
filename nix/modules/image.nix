@@ -12,6 +12,9 @@
 # node.install_disk (§3.4): the ESP, slot A (the installer's own store and hash
 # partitions, block for block), an empty slot B and /var with the node's key
 # and config, so the installed node keeps the identity the operator saw.
+#
+# With anastro.image.secureBoot.keys, systemd-boot and the UKIs are signed for
+# Secure Boot (§3.3), and the ESPs carry the keys for systemd-boot to enroll.
 {
   config,
   lib,
@@ -29,12 +32,42 @@ let
   # The hash tree for a full slot, with room to spare.
   veritySize = "64M";
 
-  loaderConf = pkgs.writeText "loader.conf" ''
-    timeout 0
-    editor no
-  '';
-  systemdBoot = "${pkgs.systemd}/lib/systemd/boot/efi/systemd-boot${efiArch}.efi";
+  keys = cfg.secureBoot.keys;
+  sbsign = src: dst: "sbsign --key ${keys}/db.key --cert ${keys}/db.crt --output ${dst} ${src}";
+
+  loaderConf = pkgs.writeText "loader.conf" (
+    ''
+      timeout 0
+      editor no
+    ''
+    + lib.optionalString (keys != null) ''
+      secure-boot-enroll ${cfg.secureBoot.enroll}
+    ''
+  );
+  systemdBoot =
+    let
+      unsigned = "${pkgs.systemd}/lib/systemd/boot/efi/systemd-boot${efiArch}.efi";
+    in
+    if keys == null then
+      unsigned
+    else
+      pkgs.runCommand "systemd-boot${efiArch}.efi" {
+        nativeBuildInputs = [ pkgs.buildPackages.sbsigntool ];
+      } (sbsign unsigned "$out");
   bootEfi = "/EFI/BOOT/BOOT${lib.toUpper efiArch}.EFI";
+  # An ESP's files: systemd-boot, its settings and the Secure Boot keys it
+  # enrolls, under `prefix`.
+  espFiles =
+    prefix:
+    {
+      "${prefix}${bootEfi}".source = systemdBoot;
+      "${prefix}/loader/loader.conf".source = loaderConf;
+    }
+    // lib.optionalAttrs (keys != null) (
+      lib.genAttrs' [ "PK" "KEK" "db" ] (
+        k: lib.nameValuePair "${prefix}/loader/keys/auto/${k}.auth" { source = "${keys}/${k}.auth"; }
+      )
+    );
 
   # The store and hash partitions' UUIDs, and the root hash, from the image
   # before its ESP (the UKI needs the root hash, and the ESP the UKI).
@@ -102,24 +135,30 @@ let
     EOF
   '';
 
-  # The installer's UKI: the same system, from the installer's own copies of
-  # the store and hash partitions, with machined in install mode.
-  installerUki =
-    pkgs.runCommand installerUkiFile
+  # A UKI for this store: its root hash on the command line, and `extra`.
+  mkUki =
+    file: extra:
+    pkgs.runCommand file
       {
         nativeBuildInputs = [
           pkgs.buildPackages.jq
           pkgs.buildPackages.systemdUkify
-        ];
+        ]
+        ++ lib.optional (keys != null) pkgs.buildPackages.sbsigntool;
       }
       ''
         ${verityVars}
         mkdir $out
         ukify build \
           --config=${config.boot.uki.configFile} \
-          --cmdline="init=${config.system.build.toplevel}/init ${toString config.boot.kernelParams} usrhash=$usrhash systemd.verity_usr_data=PARTUUID=$(installer_uuid $datauuid) systemd.verity_usr_hash=PARTUUID=$(installer_uuid $hashuuid) anastro.installer systemd.setenv=ANASTRO_INSTALL=${payload}" \
-          --output=$out/${installerUkiFile}
+          --cmdline="init=${config.system.build.toplevel}/init ${toString config.boot.kernelParams} usrhash=$usrhash ${extra}" \
+          --output=uki.efi
+        ${if keys == null then "mv uki.efi $out/${file}" else sbsign "uki.efi" "$out/${file}"}
       '';
+
+  # The installer's UKI: the same system, from the installer's own copies of
+  # the store and hash partitions, with machined in install mode.
+  installerUki = mkUki installerUkiFile "systemd.verity_usr_data=PARTUUID=$(installer_uuid $datauuid) systemd.verity_usr_hash=PARTUUID=$(installer_uuid $hashuuid) anastro.installer systemd.setenv=ANASTRO_INSTALL=${payload}";
 
   # The installer's ESP: what it boots, and under /anastro the installed
   # node's ESP (systemd-boot only looks in /EFI/Linux).
@@ -128,14 +167,13 @@ let
       pname = "anastro-installer";
       finalPartitions = prev.finalPartitions // {
         "00-esp" = prev.finalPartitions."00-esp" // {
-          contents = {
-            ${bootEfi}.source = systemdBoot;
-            "/loader/loader.conf".source = loaderConf;
-            "/EFI/Linux/${installerUkiFile}".source = "${installerUki}/${installerUkiFile}";
-            "/anastro${bootEfi}".source = systemdBoot;
-            "/anastro/loader/loader.conf".source = loaderConf;
-            "/anastro/EFI/Linux/${ukiFile}".source = "${config.system.build.uki}/${ukiFile}";
-          };
+          contents =
+            espFiles ""
+            // espFiles "/anastro"
+            // {
+              "/EFI/Linux/${installerUkiFile}".source = "${installerUki}/${installerUkiFile}";
+              "/anastro/EFI/Linux/${ukiFile}".source = "${config.system.build.uki}/${ukiFile}";
+            };
         };
       };
       nativeBuildInputs = prev.nativeBuildInputs ++ [ pkgs.buildPackages.jq ];
@@ -169,6 +207,33 @@ in
       default = "3G";
       description = "Size of each store slot (A and B): room for the largest release.";
     };
+
+    secureBoot.keys = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = ''
+        A directory from `nix run .#secureboot-keys`: systemd-boot and the UKIs
+        are signed with its db.key and db.crt, and the ESPs carry its PK.auth,
+        KEK.auth and db.auth for systemd-boot to enroll. db.key ends up in the
+        Nix store of the machine that builds the image.
+      '';
+    };
+
+    secureBoot.enroll = lib.mkOption {
+      type = lib.types.enum [
+        "off"
+        "manual"
+        "if-safe"
+        "force"
+      ];
+      default = "if-safe";
+      description = ''
+        When systemd-boot enrolls the keys, the firmware being in setup mode
+        (loader.conf's secure-boot-enroll): if-safe, on its own only where it
+        knows it runs in a VM, and from its menu otherwise; force, on its own
+        always.
+      '';
+    };
   };
 
   config = {
@@ -189,10 +254,7 @@ in
       };
       partitions = {
         "00-esp" = {
-          contents = {
-            ${bootEfi}.source = systemdBoot;
-            "/loader/loader.conf".source = loaderConf;
-          };
+          contents = espFiles "";
           repartConfig = {
             Type = "esp";
             Format = "vfat";
@@ -235,6 +297,8 @@ in
       };
     };
     environment.usrbinenv = null;
+    # The root hash's UKI, signed with the image's key if it has one.
+    system.build.uki = lib.mkForce (mkUki ukiFile "");
 
     fileSystems."/" = {
       fsType = "tmpfs";
@@ -396,14 +460,27 @@ in
     # writes them (POST /v1/upgrade). The partition images' names carry the
     # UUIDs their partitions take, which systemd finds them by.
     system.build.release =
-      pkgs.runCommand "anastro-release-${cfg.version}" { nativeBuildInputs = [ pkgs.jq ]; }
+      pkgs.runCommand "anastro-release-${cfg.version}"
+        {
+          nativeBuildInputs = [
+            pkgs.jq
+            pkgs.python3
+          ];
+        }
         ''
           ${verityVars}
           img=${config.system.build.intermediateImage}/${config.image.baseName}
           mkdir $out
           cp ${config.system.build.uki}/${ukiFile} $out/
           cp $img.store.raw $out/anastro_${cfg.version}_$datauuid.store.raw
-          cp $img.verity.raw $out/anastro_${cfg.version}_$hashuuid.verity.raw
+          # The hash partition's image without the zeros after its hash tree,
+          # which fills a few MB of it: dm-verity reads no further.
+          python3 - $img.verity.raw $out/anastro_${cfg.version}_$hashuuid.verity.raw <<'EOF'
+          import sys
+          data = open(sys.argv[1], "rb").read()
+          end = -(-len(data.rstrip(b"\0")) // 4096) * 4096
+          open(sys.argv[2], "wb").write(data[:end])
+          EOF
           (cd $out && sha256sum * > SHA256SUMS)
         '';
 

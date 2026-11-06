@@ -85,10 +85,15 @@ pub async fn install(cfg: &Config, payload: &Path) -> anyhow::Result<PathBuf> {
         .args(["--dry-run=no", "--empty=force", "--discard=no"])
         .arg(&disk))
     .await;
+    let finished = async {
+        written?;
+        run(Command::new("udevadm").arg("settle")).await?;
+        boot_entry(&name, &esp.join("anastro")).await;
+        anyhow::Ok(())
+    }
+    .await;
     run(Command::new("umount").arg(&esp)).await?;
-    written?;
-    run(Command::new("udevadm").arg("settle")).await?;
-    boot_entry(&name).await;
+    finished?;
     tracing::info!(disk = %disk.display(), "installed");
     Ok(disk)
 }
@@ -144,17 +149,40 @@ fn append(path: &Path, lines: &str) -> std::io::Result<()> {
 }
 
 /// Put the installed disk's systemd-boot first in the firmware's boot order,
-/// ahead of the installer. Without EFI variables the disk still boots by the
-/// removable-media path, so that's only a warning.
-async fn boot_entry(disk: &str) {
+/// ahead of the installer. bootctl copies the system's own systemd-boot,
+/// which isn't signed for Secure Boot, so the image's (from `image_esp`, the
+/// installed ESP's files) goes back over it. Without EFI variables the disk
+/// still boots by the removable-media path, so that's only a warning.
+async fn boot_entry(disk: &str, image_esp: &Path) {
     let result = async {
         let esp = partition(disk, 1)?;
         let dir = std::env::temp_dir().join("anastro-esp");
         std::fs::create_dir_all(&dir)?;
         run(Command::new("mount").arg(&esp).arg(&dir)).await?;
-        let installed = run(Command::new("bootctl")
-            .arg(format!("--esp-path={}", dir.display()))
-            .arg("install"))
+        let installed = async {
+            run(Command::new("bootctl")
+                .arg(format!("--esp-path={}", dir.display()))
+                .arg("install"))
+            .await?;
+            for entry in std::fs::read_dir(image_esp.join("EFI/BOOT"))? {
+                let name = entry?.file_name().to_string_lossy().into_owned();
+                // BOOTAA64.EFI: systemd-bootaa64.efi.
+                let Some(arch) = name
+                    .strip_prefix("BOOT")
+                    .and_then(|n| n.strip_suffix(".EFI"))
+                else {
+                    continue;
+                };
+                let from = image_esp.join("EFI/BOOT").join(&name);
+                std::fs::copy(&from, dir.join("EFI/BOOT").join(&name))?;
+                std::fs::copy(
+                    &from,
+                    dir.join("EFI/systemd")
+                        .join(format!("systemd-boot{}.efi", arch.to_ascii_lowercase())),
+                )?;
+            }
+            anyhow::Ok(())
+        }
         .await;
         run(Command::new("umount").arg(&dir)).await?;
         installed

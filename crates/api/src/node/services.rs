@@ -78,6 +78,8 @@ pub struct Plan {
     pub files: Vec<File>,
     /// nftables script for `machined`'s own table.
     pub firewall: Option<String>,
+    /// `node.boot.secure_boot`: the node isn't healthy booted without it.
+    pub secure_boot: bool,
 }
 
 impl Plan {
@@ -320,6 +322,7 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         services,
         files,
         firewall,
+        secure_boot: node.boot.secure_boot,
     })
 }
 
@@ -625,6 +628,10 @@ async fn mark_healthy(plan: &Plan, layout: &Layout, http: &reqwest::Client) -> a
             return Ok(());
         }
     }
+    if plan.secure_boot && !secure_boot_on() {
+        tracing::warn!("node.boot.secure_boot is set, but the node booted without Secure Boot");
+        return Ok(());
+    }
     if let Some(url) = plan.patroni_url() {
         let failing = failing_ha(&url, http).await;
         if !failing.is_empty() {
@@ -641,6 +648,13 @@ async fn mark_healthy(plan: &Plan, layout: &Layout, http: &reqwest::Client) -> a
         "healthy: every service is up, and in HA, etcd and Patroni have the node back"
     );
     Ok(())
+}
+
+/// The firmware enforces Secure Boot: it booted only signed code (§3.3).
+pub(super) fn secure_boot_on() -> bool {
+    // Four bytes of attributes, then 1 for on.
+    std::fs::read("/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c")
+        .is_ok_and(|v| v.get(4) == Some(&1))
 }
 
 /// What an HA node needs beyond its units running: its etcd member healthy

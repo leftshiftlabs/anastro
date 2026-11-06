@@ -64,8 +64,14 @@
         ) (lib.filterAttrs (_: t: t == "directory") (builtins.readDir ./nix/clusters));
       in
       {
-        packages.default = pkgs.callPackage ./nix/package.nix {
-          gitRev = self.shortRev or self.dirtyShortRev or null;
+        packages = {
+          default = pkgs.callPackage ./nix/package.nix {
+            gitRev = self.shortRev or self.dirtyShortRev or null;
+          };
+        }
+        # Linux only: efitools.
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          secureboot-keys = pkgs.callPackage ./nix/secureboot-keys.nix { };
         };
 
         legacyPackages = { inherit vmTests devClusters; };

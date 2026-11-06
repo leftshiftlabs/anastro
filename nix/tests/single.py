@@ -91,6 +91,9 @@ with subtest("installing: the node boots from the disk it installed to, as the n
     node1.succeed("[ \"$(lsblk -no PARTLABEL /dev/vda4 /dev/vda5 | xargs)\" = '_empty _empty' ]")
     node1.succeed("bootctl list --no-pager | grep -q anastro_1")
     node1.succeed("bootctl status --no-pager 2>&1 | grep -q 'Linux Boot Manager'")
+    # Signed: systemd-boot enrolled the image's keys from the installer, and
+    # the installed disk's systemd-boot and UKI boot with Secure Boot on.
+    node1.succeed("bootctl status --no-pager 2>&1 | grep -q 'Secure Boot: enabled (user)'")
     operator_files()
 
 with subtest("apid comes up on local Postgres"):
