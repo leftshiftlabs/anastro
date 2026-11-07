@@ -739,3 +739,169 @@ with subtest("lose everything: bootstrap --restore-from brings the cluster back 
     # Bootstrapping it again finds nothing to restore.
     out = s3.fail(f"{boot} --restore-from backups 2>&1", timeout=1200)
     assert "there's nothing to restore it from" in out, out
+
+
+S3UP = f"{S3CTL} --as-operator postgres upgrade"
+IPS = {n: f"192.168.1.{i}" for i, n in enumerate(nodes, start=1)}
+OTHER = "patronictl -c /run/anastro/patroni-other/patroni.yml list -f json"
+
+
+def pg_major(m, host=None):
+    return sql(m, "show server_version_num", host)[:2]
+
+
+def other_leader(m):
+    members = json.loads(m.succeed(OTHER))
+    return next(x["Member"] for x in members if x["Role"] == "Leader")
+
+
+def copied():
+    s3.wait_until_succeeds(f"{S3UP} status | grep -qE 'tables copied: ([1-9][0-9]*)/\\1;'", timeout=300)
+    # Green is HA before it takes writes: a Patroni cluster of its own on every node.
+    cp1.wait_until_succeeds(f"{OTHER} | jq -e '[.[] | select(.State == \"streaming\")] | length == 2'", timeout=300)
+
+
+# Requests through cp1's apid during a switch: a write (an unauthenticated
+# device login) and a read (/healthz). Slower than single mode's: device
+# logins are capped, and an HA switch restarts every Patroni.
+HA_APID_CLIENT = """
+while true; do
+  curl -s -m 60 -o /dev/null -w '%{http_code} %{time_total}\\n' -X POST -H 'content-type: application/json' \\
+    -d '{"endpoint_id": "'"$1"'", "name": "probe"}' http://127.0.0.1:7443/v1/auth/device-logins >> /tmp/apid-writes
+  curl -s -m 60 -o /dev/null -w '%{http_code} %{time_total}\\n' http://127.0.0.1:7443/healthz >> /tmp/apid-reads
+  sleep 1
+done
+"""
+ha_switches = 0
+
+
+def through_apid(switch):
+    """Run `switch` under requests through apid: they wait out the pause, none fails."""
+    global ha_switches
+    ha_switches += 1
+    probe = s3.succeed(f"{S3CTL} --operator-key /var/lib/operator/s3/probe.key operator-key id").strip()
+    cp1.succeed(f"printf %s {shlex.quote(HA_APID_CLIENT)} > /tmp/apid-client.sh && rm -f /tmp/apid-writes /tmp/apid-reads")
+    cp1.succeed(
+        f"systemd-run --unit=apid-client-{ha_switches} -p Environment=PATH=/run/current-system/sw/bin sh /tmp/apid-client.sh {probe}"
+    )
+    cp1.wait_until_succeeds("test -s /tmp/apid-reads")
+    out = switch()
+    print(out)
+    time.sleep(2)
+    cp1.succeed(f"systemctl stop apid-client-{ha_switches}")
+    for path, ok in (("/tmp/apid-writes", "201"), ("/tmp/apid-reads", "200")):
+        results = [line.split() for line in cp1.succeed(f"cat {path}").splitlines()]
+        results = [r for r in results if len(r) == 2]
+        failed = [r for r in results if r[0] != ok]
+        slowest = max((float(r[1]) for r in results), default=0.0)
+        print(f"{path}: {len(results)} requests, {len(failed)} failed, slowest {slowest:.3f}s")
+        assert len(results) > 5 and not failed, (path, len(results), failed)
+    sql(cp1, "delete from auth.device_logins")
+    return out
+
+
+def cutover():
+    out = through_apid(lambda: s3.succeed(f"{S3UP} cutover", timeout=900))
+    assert "writes moved from Postgres 17 to 18" in out, out
+    assert "'s Postgres 17 follows " in out, out
+    wait_cluster(cp1, 2)
+    for m in nodes.values():
+        healthy(m)
+    assert pg_major(cp1) == "18"
+    return out
+
+
+with subtest("postgres upgrade: the Patroni cluster moves from 17 to 18 online, rolls back, again, and finishes; no acknowledged write lost; failover on 18"):
+    out = s3.succeed(f"{S3UP} plan --to 18")
+    print(out)
+    assert out.count("Postgres 17 -> 18: ready") == 3, out
+    # Writes throughout, through the cluster's DSN; each one Postgres
+    # acknowledged is recorded.
+    writer = (
+        "export PGPASSWORD=$(cat /run/anastro-secrets/postgres/anastro)\n"
+        f"while true; do psql {shlex.quote(dsn)} -tAc "
+        "\"insert into core.events (type, subject, payload) values ('test', 'writer', '{}') returning id\" "
+        ">> /tmp/acked 2>/dev/null; sleep 0.1; done\n"
+    )
+    cp1.succeed(f"printf %s {shlex.quote(writer)} > /tmp/writer.sh && : > /tmp/acked")
+    cp1.succeed("systemd-run --unit=writer -p Environment=PATH=/run/current-system/sw/bin sh /tmp/writer.sh")
+
+    out = s3.succeed(f"{S3UP} start --to 18", timeout=1200)
+    print(out)
+    assert "cp1: Postgres 18 leads green (pg18-" in out, out
+    assert out.count("joined green, copying from cp1") == 2, out
+    assert "Postgres 18 follows 17" in out, out
+    copied()
+    for m in nodes.values():
+        m.succeed("systemctl is-active patroni-other.service")
+    cutover()
+    out = s3.succeed(f"{S3UP} status")
+    assert "cut over: writes go to 18; 17 follows it for a rollback" in out, out
+    for n in nodes:
+        assert pg_major(cp1, IPS[n]) == "18", n
+    # Blue follows green: a write on 18 reaches 17, on 5433.
+    sql(cp1, "insert into core.events (type, subject, payload) values ('test', 'on18', '{}')")
+    blue = IPS[other_leader(cp1)]
+    cp1.wait_until_succeeds(
+        f"[ \"$(PGPASSWORD=$(cat /run/anastro-secrets/postgres/anastro) psql postgres://anastro@{blue}:5433/anastro -tAc \"select count(*) from core.events where subject = 'on18'\")\" = 1 ]",
+        timeout=60,
+    )
+    assert sql(cp1, "show server_version_num", f"{blue}:5433")[:2] == "17"
+    # Green archives under its own prefix, from a base backup of its own.
+    s3.wait_until_succeeds(
+        "ls /var/lib/s3/anastro-backups/pg/c_local_ha/pg18-*/wal-g/basebackups_005/ | grep -q base_", timeout=300
+    )
+
+    out = through_apid(lambda: s3.succeed(f"{S3UP} rollback", timeout=900))
+    assert "writes moved from Postgres 18 to 17" in out, out
+    wait_cluster(cp1, 2)
+    for m in nodes.values():
+        healthy(m)
+    s3.wait_until_succeeds(f"{S3UP} status | grep -q 'Postgres 17; no major upgrade under way'", timeout=60)
+    assert pg_major(cp1) == "17"
+    # What was written on 18 came back with it.
+    assert events(cp1, "on18") == "1"
+    for m in nodes.values():
+        m.fail("systemctl is-active patroni-other.service")
+        m.fail("ls -d /var/lib/patroni/pg18-*")
+    write(cp1)
+
+    # Again, under a prefix (and Patroni scope) of its own; then finished.
+    out = s3.succeed(f"{S3UP} start --to 18", timeout=1200)
+    print(out)
+    copied()
+    cutover()
+    out = s3.succeed(f"{S3UP} finish", timeout=600)
+    print(out)
+    assert out.count("dropped the old major") == 3, out
+    assert "Postgres 18; no major upgrade under way" in out, out
+    for n, m in nodes.items():
+        m.fail("systemctl is-active patroni-other.service")
+        m.fail("test -e /var/lib/patroni/pgdata")
+        assert pg_major(cp1, IPS[n]) == "18", n
+
+    cp1.succeed("systemctl stop writer")
+    acked = cp1.succeed("grep -xE '[0-9]+' /tmp/acked | sort -u").split()
+    assert len(acked) > 100, len(acked)
+    found = sql(cp1, f"select count(*) from core.events where id in ({','.join(acked)})")
+    assert found == str(len(acked)), (found, len(acked))
+    # Once the base backup the cutover left due is done.
+    out = s3.wait_until_succeeds(f"{S3CTL} --as-operator backup now", timeout=180)
+    assert ": base backup base_" in out, out
+
+    # Patroni fails over on 18 as it did on 17.
+    old = leader(cp1)
+    survivors = [m for n, m in nodes.items() if n != old]
+    nodes[old].crash()
+    wait_cluster(survivors[0], 1)
+    assert leader(survivors[0]) != old
+    for m in survivors:
+        healthy(m)
+    write(survivors[0])
+    assert pg_major(survivors[0]) == "18"
+    nodes[old].start(allow_reboot=True)
+    wait_cluster(survivors[0], 2)
+    healthy(nodes[old])
+    assert pg_major(survivors[0], IPS[old]) == "18"
+    nodes[old].fail("systemctl is-active patroni-other.service")
+    assert sql(survivors[0], f"select count(*) from core.events where id in ({','.join(acked)})") == str(len(acked))

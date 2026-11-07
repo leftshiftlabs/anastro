@@ -129,6 +129,8 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "anastro-${name}";
+  # The HA suite upgrades the OS, restores from scratch and upgrades Postgres.
+  globalTimeout = 2 * 60 * 60;
 
   defaults =
     { config, pkgs, ... }:
