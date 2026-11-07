@@ -71,9 +71,15 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             let db = anastro_db::connect(url, password.as_deref())
                 .await
                 .context("connecting to postgres")?;
-            anastro_db::migrate(&db)
+            if !anastro_db::migrate(&db)
                 .await
-                .context("running migrations")?;
+                .context("running migrations")?
+            {
+                tracing::warn!(
+                    "a Postgres major upgrade is under way: migrations wait until it's over"
+                );
+                tokio::spawn(migrate_later(db.clone()));
+            }
             tracing::info!("database ready");
             Some(db)
         }
@@ -134,6 +140,21 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         task.abort();
     }
     Ok(())
+}
+
+/// Run the migrations a major upgrade held back, once it's over (§6.5).
+async fn migrate_later(db: anastro_db::Db) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        match anastro_db::migrate(&db).await {
+            Ok(true) => {
+                tracing::info!("ran the migrations the major upgrade held back");
+                return;
+            }
+            Ok(false) => {}
+            Err(e) => tracing::error!(error = %e, "running migrations"),
+        }
+    }
 }
 
 /// A Unix socket only apid's user and root can reach.

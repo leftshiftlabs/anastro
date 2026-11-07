@@ -32,6 +32,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use super::NodeState;
 use super::backup::{Backups, backups, internal, list, output, psql};
+use super::pg_upgrade;
 use super::services::{self, APID, Layout, PATRONI, POSTGRESQL};
 use crate::ApiError;
 
@@ -155,14 +156,24 @@ async fn run(state: NodeState, req: RestoreRequest) -> Result<RestoreResult, Api
         .running
         .try_lock()
         .map_err(|_| conflict("a base backup is running"))?;
+    let ha = services::ha(&cfg);
+    if !ha && pg_upgrade::under_way(layout) {
+        return Err(conflict(
+            "a Postgres major upgrade is under way: finish, roll back or abort it first",
+        ));
+    }
     b.render(&cfg).map_err(internal)?;
     let backup = pick(&list(b).await?, req.target_time)?.name.clone();
 
     tracing::warn!(backup, target = ?req.target_time, "restoring the database");
-    let timeline = if services::ha(&cfg) {
+    let timeline = if ha {
         restore_ha(b, layout, &cfg, &state.node, &backup, req.target_time).await?
     } else {
-        restore_single(b, &backup, req.target_time).await?
+        let timeline = restore_single(b, &backup, req.target_time).await?;
+        if let Err(e) = pg_upgrade::restored(b).await {
+            tracing::error!(error = ?e.detail, "clearing a major upgrade from the restored database");
+        }
+        timeline
     };
     systemctl("start", APID).await?;
     tracing::warn!(backup, timeline, "restored the database");

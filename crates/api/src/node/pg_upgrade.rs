@@ -16,7 +16,7 @@ use anastro_api_types::{
     PgUpgradeCutover, PgUpgradePhase, PgUpgradePlan, PgUpgradeRequest, PgUpgradeStatus, Problem,
     VerifyCheck,
 };
-use anastro_db::control;
+use anastro_db::{MIGRATION_LOCK, MIGRATIONS_SETTING, control};
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -89,6 +89,11 @@ fn write(layout: &Layout, st: &PgState) -> Result<(), ApiError> {
 /// Where the running database archives under the cluster's WAL-G prefix.
 pub(super) fn prefix(layout: &Layout) -> Option<String> {
     read(layout).prefix
+}
+
+/// Whether a major upgrade is under way.
+pub(super) fn under_way(layout: &Layout) -> bool {
+    read(layout).upgrade.is_some()
 }
 
 /// The major the node runs.
@@ -541,6 +546,7 @@ async fn start(state: &NodeState, to: u32) -> Result<PgUpgradeStatus, ApiError> 
         let [encoding, collate, ctype, checksums] = cols[..] else {
             return Err(internal(format!("template1: {out}")));
         };
+        migrations(b, PORT, true).await?;
         let mut initdb = Command::new("runuser");
         initdb
             .args(["-u", "postgres", "--"])
@@ -574,6 +580,7 @@ async fn start(state: &NodeState, to: u32) -> Result<PgUpgradeStatus, ApiError> 
             ))
             .await?;
         }
+        migrations(b, OTHER_PORT, true).await?;
         for db in &dbs {
             let name = names(db, Direction::Forward);
             sql(b, PORT, db, &format!("create publication {name} for all tables with (publish_via_partition_root = true)")).await?;
@@ -629,6 +636,30 @@ async fn shell(script: &str) -> Result<String, ApiError> {
     .await
 }
 
+/// Freeze `apid`'s migrations in every database on the instance at `port`, or
+/// thaw them: logical replication carries no DDL (§6.5). Freezing waits out
+/// a migration under way.
+async fn migrations(b: &Backups, port: u16, frozen: bool) -> Result<(), ApiError> {
+    for db in databases(b, port).await? {
+        let set = if frozen {
+            format!("set {MIGRATIONS_SETTING} = 'frozen'")
+        } else {
+            format!("reset {MIGRATIONS_SETTING}")
+        };
+        sql(b, port, "postgres", &format!("alter database {db} {set}")).await?;
+        if frozen {
+            sql(
+                b,
+                port,
+                &db,
+                &format!("select pg_advisory_lock({MIGRATION_LOCK}), pg_advisory_unlock({MIGRATION_LOCK})"),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 /// Undo `start`: subscriptions (and so their slots on blue), publications,
 /// the other instance and green's data.
 async fn drop_green(b: &Backups, layout: &Layout, to: u32) {
@@ -653,6 +684,9 @@ async fn drop_green(b: &Backups, layout: &Layout, to: u32) {
     }
     systemctl("stop", OTHER).await.ok();
     std::fs::remove_dir_all(single_pgdata(to)).ok();
+    if let Err(e) = migrations(b, PORT, false).await {
+        tracing::error!(error = ?e.detail, "thawing migrations");
+    }
     let mut st = read(layout);
     st.upgrade = None;
     write(layout, &st).ok();
@@ -950,6 +984,9 @@ async fn switch(state: &NodeState, dir: Direction) -> Result<PgUpgradeCutover, A
         }
         Direction::Back => {
             std::fs::remove_dir_all(single_pgdata(from)).ok();
+            if let Err(e) = migrations(b, PORT, false).await {
+                tracing::error!(error = ?e.detail, "thawing migrations");
+            }
         }
     }
     if let Some(c) = &mut apid
@@ -1020,6 +1057,7 @@ async fn finish(state: &NodeState) -> Result<PgUpgradeStatus, ApiError> {
     }
     systemctl("stop", OTHER).await?;
     std::fs::remove_dir_all(single_pgdata(u.from)).map_err(internal)?;
+    migrations(b, PORT, false).await?;
     st.upgrade = None;
     write(layout, &st)?;
     tracing::warn!(
@@ -1043,6 +1081,25 @@ async fn abort(state: &NodeState) -> Result<PgUpgradeStatus, ApiError> {
     drop_green(b, layout, u.to).await;
     tracing::warn!(from = u.from, to = u.to, "aborted the major upgrade");
     status(b, layout).await
+}
+
+/// A restored database has no upgrade under way, though it may come from a
+/// moment one was: thaw its migrations and drop the upgrade's publications.
+pub(super) async fn restored(b: &Backups) -> Result<(), ApiError> {
+    migrations(b, PORT, false).await?;
+    for db in databases(b, PORT).await? {
+        let pubs = sql(
+            b,
+            PORT,
+            &db,
+            "select pubname from pg_publication where pubname like 'anastro\\_upgrade\\_%' or pubname like 'anastro\\_rollback\\_%'",
+        )
+        .await?;
+        for name in pubs.lines().filter(|l| !l.is_empty()) {
+            sql(b, PORT, &db, &format!("drop publication {name}")).await?;
+        }
+    }
+    Ok(())
 }
 
 /// After the reply: machined starts again, with the major it now runs.
