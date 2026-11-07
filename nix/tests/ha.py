@@ -259,23 +259,28 @@ with subtest("node API: services, logs and restart work with apid down"):
     out = cp1.fail(anastroctl("stranger", "both", "version -n cp2") + " 2>&1")
     assert "run `anastroctl login`" in out, out
 
+def cut_off(name):
+    """Drop a node's TCP to and from its peers."""
+    m = nodes[name]
+    m.succeed(
+        "nft add table inet cut"
+        " && nft add chain inet cut i '{ type filter hook input priority -10; }'"
+        " && nft add chain inet cut o '{ type filter hook output priority -10; }'"
+    )
+    for p in (f"192.168.1.{i}" for i in (1, 2, 3) if f"cp{i}" != name):
+        m.succeed(
+            f"nft add rule inet cut i ip saddr {p} meta l4proto tcp drop"
+            f" && nft add rule inet cut o ip daddr {p} meta l4proto tcp drop"
+        )
+
+
 with subtest("health: a replica cut off from the cluster isn't healthy, though its services run"):
     out = cp1.succeed(anastroctl("operator", "both", "status"))
     assert out.count(" ok") == 3, out
     lead = leader(cp1)
     # Not cp1: the test's operator works from there.
     name, victim = next((n, m) for n, m in nodes.items() if n not in (lead, "cp1"))
-    peers = [f"192.168.1.{i}" for i in (1, 2, 3) if f"cp{i}" != name]
-    victim.succeed(
-        "nft add table inet cut"
-        " && nft add chain inet cut i '{ type filter hook input priority -10; }'"
-        " && nft add chain inet cut o '{ type filter hook output priority -10; }'"
-    )
-    for p in peers:
-        victim.succeed(
-            f"nft add rule inet cut i ip saddr {p} meta l4proto tcp drop"
-            f" && nft add rule inet cut o ip daddr {p} meta l4proto tcp drop"
-        )
+    cut_off(name)
     # iroh is UDP, so the node API still answers.
     for _ in range(60):
         _, out = cp1.execute(anastroctl("operator", "both", f"status -n {name}") + " 2>&1")
@@ -489,7 +494,21 @@ with subtest("config: a change that needs a reboot rolls through every node, one
     s3ctl = "anastroctl --anastroconfig /var/lib/operator/s3/client.toml -C /var/lib/operator/repo"
     out = s3.fail(f"{s3ctl} apply 2>&1")
     assert "apply with --reboot" in out, out
+    # With one etcd member cut off, rebooting another would cost etcd its
+    # quorum: refused before anything changes.
     before = leader(cp1)
+    target, victim = [n for n in nodes if n != before]
+    boot = nodes[target].succeed("cat /proc/sys/kernel/random/boot_id")
+    cut_off(victim)
+    out = s3.fail(f"{s3ctl} apply --reboot -n {target} 2>&1", timeout=300)
+    print(out)
+    assert f"rebooting {target} would leave etcd without quorum: 2 of its 3 members must be healthy, and without it 1 would be" in out, out
+    nodes[victim].succeed("nft delete table inet cut")
+    assert nodes[target].succeed("cat /proc/sys/kernel/random/boot_id") == boot
+    nodes[target].fail(f"ip -4 addr show eth1 | grep -q 192.168.1.{list(nodes).index(target) + 11}/24")
+    cp1.wait_until_succeeds(anastroctl("operator", "both", f"status -n {victim}") + f" | grep -qx '{victim} *ok'", timeout=300)
+    wait_cluster(cp1, 2)
+    kept = events(cp1, "vm")
     out = s3.succeed(f"{s3ctl} apply --reboot", timeout=1800)
     print(out)
     assert out.count("rebooting into the new config") == 3 and out.count("back up") == 3, out
@@ -500,6 +519,10 @@ with subtest("config: a change that needs a reboot rolls through every node, one
     wait_cluster(cp1, 2)
     for m in nodes.values():
         healthy(m)
+    # Every node kept its data and its key.
+    assert node_ids() == ids
+    for i in (1, 2, 3):
+        assert events(cp1, "vm", f"192.168.1.{i}") == kept
     write(cp1)
 
 S3CTL = "anastroctl --anastroconfig /var/lib/operator/s3/client.toml"

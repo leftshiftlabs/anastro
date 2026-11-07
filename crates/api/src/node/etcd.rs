@@ -339,7 +339,7 @@ pub(super) async fn quorum_without(cfg: &Config, node: &str, doing: &str) -> Res
     }
     keeps_quorum(members.len(), up).map_err(|need| {
         format!(
-            "{doing} {node} would leave etcd without quorum: {up} other members are healthy, and {need} of {} must be",
+            "{doing} {node} would leave etcd without quorum: {need} of its {} members must be healthy, and without it {up} would be",
             members.len()
         )
     })
