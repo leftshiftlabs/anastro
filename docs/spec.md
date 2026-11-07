@@ -140,7 +140,7 @@ flowchart TB
 | Storage | VM rootfs, `fs` layer cache, and microVM snapshots go on `node.worker.vm_disk`. If unset (allowed only in single-node mode), they use a capped directory on `EPHEMERAL` with a disk quota. |
 | Scheduling | Converged nodes carry the taint `controlplane:trusted-only` by default and are scored **last**, so multi-node clusters prefer dedicated workers. Single-node clusters drop the taint automatically. |
 | Devices | No GPU/USB passthrough on converged nodes in v1. |
-| Upgrades | Draining a converged node also drains its machines: running machines are stopped after their current `Bash` completes (or a timeout) and can be recreated elsewhere from their last `fs_head`. On a single-node cluster, upgrades interrupt all machines. |
+| Upgrades | A node that reboots (an upgrade, a config change, a reset) is drained first: its running machines **live-move** to other hosts and keep running, and it takes none until it's back (§9.6). On a single-node cluster there's nowhere to move them: they're paused and saved to `vm_disk` across the reboot, and resume where they were. |
 
 **Security note:** a VM escape on a converged node reaches the database, the in-memory KEK, and the cluster CA. Use converged mode for trusted workloads and testing; run untrusted workloads on dedicated workers.
 
@@ -334,6 +334,13 @@ default_access = "supervised"           # or "full"
 idle_spin_down        = "15m"           # checkpoint and stop a machine with no activity
 destroy_after_archive = "7d"            # machines a thread created, after the thread is archived
 
+[machines.drain]                        # §9.6: before a node reboots
+parallel        = 2                     # live moves at a time per draining host
+max_pause       = "1s"                  # longest a machine may be paused in a live move
+timeout         = "30m"                 # for the whole drain; the rollout halts after it
+on_no_capacity  = "wait"                # or "stop": checkpoint and stop what doesn't fit
+rebalance       = true                  # after a rollout, even out hosts with live moves
+
 [machines.history]                      # snapshots every machine keeps regardless of threads (§13.11)
 keep_last = 50
 keep_age  = "30d"
@@ -487,6 +494,7 @@ A node has one iroh identity (§5.1), so one endpoint, owned by `machined`. It s
 | `dwfs/1` | `apid` | DWFS control API for runners: leases, head CAS, locations, retain sets, temp credentials (§13.10). |
 | `dwfs-key/1` | `keyd` | Lease-bound key unwrap, only with the built-in key provider (§13.13). |
 | `iroh-blobs` | Runners (not CP) | DWFS pack sharing between runners (§13.8). Listed for completeness. |
+| `anastro/migrate/1` | Host agents (not CP) | A live move's VM state, between the two hosts' Cloud Hypervisors (§9.6). Listed for completeness. |
 
 ### 5.3 API definition: OpenAPI is the contract
 
@@ -941,7 +949,7 @@ sequenceDiagram
     Op->>N: Upgrade(image v1.5.0)
     N->>N: verify cosign signature
     N->>N: write UKI to inactive slot, set boot-once + boot counter (3 tries)
-    N->>N: drain: if Postgres primary → switchover to a replica
+    N->>N: drain (§9.6): live-move running machines away; if Postgres primary → switchover to a replica
     N->>N: reboot into new slot
     N->>N: health: services up, Postgres replicating, etcd member healthy, unsealed
     alt healthy within 10 min
@@ -985,6 +993,41 @@ What's built so far: a node whose etcd data is gone (`/var/lib/etcd/member` miss
 Boot new hardware from the ISO, then `anastroctl bootstrap --restore-from r2 --secrets secrets.age` (§7.4). Workers reconnect automatically: their configs point at CP iroh node IDs — if new hardware has new node IDs, re-issue the cluster endpoint list via `anastroctl hosts reconfigure --all` (workers accept it because it's signed by the cluster CA in `secrets.age`).
 
 What's built so far: **`anastroctl bootstrap [--restore-from <store> [--target-time <RFC 3339>] [-n <node>]]`** brings up every node in the client file's context from the config repo, connecting with the operator key. It sends each node that isn't sealed the secrets its config needs (as `unseal` does), applies every node its config, pinned to the context's endpoints (§8.4; a sealed node stores it and starts with it), sends the sealed nodes their secrets, and waits, up to 15 minutes, until no node's `GET /v1/health` lists anything failing. A node one of its peers unseals meanwhile is left as it is. The secrets come from the repo's `secrets.age`, decrypted with `--identity`, so there's no `--secrets`. Nodes in maintenance mode get their first config from `apply --maintenance` beforehand, and changes that need a reboot are refused, as `apply` refuses them. With `--restore-from`, the store must be the repo's `backup.store`, with backups on: a cluster restores from the store it backs up to, and goes on archiving there. Once the new cluster is healthy, Patroni has created an empty database, which takes no base backups because the store holds another database's (§7.2). `bootstrap` checks that the store holds base backups and that they belong to another database than the cluster's (`GET /v1/backups` reports this as `other_database`; a cluster whose own backups they are goes back to a moment with `backup restore`). It then runs `backup restore` on `-n <node>` (default: the first node in the context), which leads the restored cluster, waits for every node again, and takes a base backup. The HA VM test wipes all three nodes' disks and TPMs, boots them from their seed configs (backups off, sealed), and runs `bootstrap --restore-from backups -n cp2` from the S3 node. What was written before is back on every node, `cp2` leads, base backups go on, and a second `bootstrap --restore-from` finds nothing to restore. Not yet: restoring on the first boot without creating an empty database first, the KEK (§8.5), and `anastroctl hosts reconfigure`.
+
+### 9.6 Draining a node: machines keep running
+
+A rolling upgrade or reboot never stops a machine. The pattern is a Kubernetes node drain (cordon, evict, reboot, uncordon) with KubeVirt's `LiveMigrate` eviction: a machine isn't evicted, it **live-moves**, with its memory, processes, open files and page cache, to another host, and is paused there only for the final copy (`max_pause`, 1 s by default; Cloud Hypervisor aims for 300 ms).
+
+**Sequence**, for each node `anastroctl apply --reboot`, `upgrade` or `reset` takes down, and for `anastroctl hosts drain <host>` on a worker:
+
+1. **Capacity check.** `schedd` places every running machine on the node on another host in its migration group (below), within that host's `max_cpu`/`max_memory`. If they don't all fit, `on_no_capacity` decides: `wait` (the default) holds the drain until they do (machines elsewhere spin down, or a host is added), up to `timeout`; `stop` checkpoints and stops the ones that don't fit, which resume on next use (§14.2). The rollout reports which machines it's waiting on or stopping.
+2. **Cordon.** The host gets the taint `draining:NoSchedule`: no new machine lands on it, and no stopped machine resumes on it.
+3. **Live-move** each running machine, `parallel` at a time (§13.7, "Live move"). A move that fails is cancelled with the machine still running on the source, and tried once more on another target; a machine that can't be moved holds the drain like `wait`, then halts the rollout: nothing is stopped without `on_no_capacity = "stop"` or `--allow-stop`.
+4. **Reboot**, once the host runs no machines: the node's checks before a reboot (etcd quorum, Postgres switchover; §9.3) and the reboot itself.
+5. **Uncordon** when the node is healthy again (§9.3's health checks, and the host agent registered), before the next node is drained.
+6. **Rebalance**, after the last node, with `rebalance`: `schedd` live-moves machines, `parallel` at a time per host, until no host's load is more than one machine's share above the mean. Not after each node, which would move machines back and forth; idle spin-down and resume (§14.2) spread the rest.
+
+**What a live move keeps, and what it doesn't**
+
+| | Across a live move |
+|---|---|
+| Processes, memory, page cache, open files, locks | Kept: the guest doesn't notice beyond the pause |
+| A running `bash` call, terminals, port forwards | Kept: the guest agent holds each command and terminal session by ID and buffers its output; the host agent's vsock connections reset in the move and reconnect from the new host, resuming each stream at its last offset. A command is never re-run (§14.10). |
+| The machine's address and inbound traffic | Kept: the address is the machine's, not the host's; the new host routes it and announces it (virtio-net `GUEST_ANNOUNCE`), and inbound paths (previews, ingress, terminals) reach the machine through `apid` and the host agent by machine ID, not by host |
+| The workspace and its RW lease | Kept: `dwfsd`'s state moves with the machine, and the lease moves with an epoch bump (§13.7) |
+| The guest's own outbound TCP connections | **Reset:** the old host's NAT state doesn't move. Retrying clients (git, package managers, the model APIs) carry on. Keeping them needs an egress path that doesn't change host (an egress gateway); not in v1. |
+
+**Migration groups.** Cloud Hypervisor passes the host's CPU features to the guest, so a machine moves only between hosts that report the same CPU model and feature set (the host agent reports it in its inventory) and the same architecture. Each such set is a migration group; capacity is checked per group.
+
+**Versions.** Cloud Hypervisor accepts migrations from its two previous versions and never from a newer one. So a machine never moves to a host with an older Cloud Hypervisor than its own, and during a rollout `schedd` prefers targets already on the new version, so each machine moves forward once. A release may not move Cloud Hypervisor more than two versions past the release it upgrades from (a build-time check against the previous release), and a VM test live-moves a machine from the previous release to the new one (§16.3).
+
+**Transport.** The source host agent connects its Cloud Hypervisor (`send-migration`, over a local Unix socket) to the target's (`receive-migration`) over iroh (`anastro/migrate/1`, between the two host agents' keys, which `schedd` names in the move), so the VM state is encrypted and authenticated without a separate TLS setup.
+
+**Single-node clusters** have no other host, so each running machine is paused and saved (Cloud Hypervisor `snapshot`, its memory to `vm_disk`) before the reboot and restored after it, on the same host. Its processes survive; it's paused for the reboot, and its connections may time out in that time.
+
+**Mac hosts** aren't live-moved (Virtualization.framework's saved state restores only on the Mac that saved it): draining a Mac host moves its machines gracefully (§13.7), each paused for its checkpoint and remount.
+
+Nothing of this is built yet: there are no machines or host agents so far. What's needed beyond Cloud Hypervisor's own migration is moving virtio-fs state (§13.15: Cloud Hypervisor doesn't migrate vhost-user devices' state yet), the guest agent's resumable sessions, and per-machine addresses.
 
 ---
 
@@ -1378,6 +1421,7 @@ A move is `Machine.Move(m_id, selector)`; the scheduler picks the target host an
 
 - **Graceful move:** the old runner checkpoints and releases; the new runner acquires and mounts. The handoff completes when **either** the snapshot is Portable **or** the new runner has verified it holds every referenced pack, fetched directly from the old runner over iroh. In the second case, **upload duty transfers with the lease**: the new writer finishes uploading before any of its own snapshots can become Portable. The old runner keeps serving packs until the handoff is confirmed.
 - **Prefetch hints:** each snapshot records the inodes read or written since its parent; the new runner fetches those first, then the rest in the background at lower priority than demand reads.
+- **Live move** (a running microVM machine, §9.6): the machine keeps running, so the old runner neither checkpoints nor unmounts. While Cloud Hypervisor copies the guest's memory, the new runner fetches the open tree's packs and journal from the old runner over iroh, the same way as above. In the final pause, with the guest stopped and nothing in flight, the old runner seals the open tree (no flush barrier is needed: the guest's dirty pages are in the memory being moved), hands over the sealed tree; the new runner acquires the lease under a new epoch and mounts it at the same path, and the two `virtiofsd`s move the device's state (§13.15), so the guest's inodes and open files stay valid. Upload duty transfers with the lease, as in a graceful move. The seal counts towards `max_pause`; its p99 budget (250 ms) fits.
 - **Forced move** (old host `Lost`, §17): the new runner waits for the lease to expire and acquires at the last Portable snapshot. Pi Durable resumes from the latest checkpoint whose snapshot is Portable.
 - **Portability lag:** after large writes from a slow uplink (a Mac at home), Portable can lag by minutes. Runners report `portability_lag_seconds`, and the UI shows how far back a forced move would resume ("if this host dies, auth-repro resumes 6 min back"). Planned moves never lose work: they always use the graceful handoff above, pulling unuploaded packs straight from the old host.
 
@@ -1551,6 +1595,7 @@ A Pi Durable log stored outside the restored database may still reference post-*
 - libfuse3 through the `fuser` crate, with `writeback_cache`, `default_permissions` and `parallel_dirops` where available; long entry and attribute timeouts (single writer; rollbacks remount); passthrough for clean cached files.
 - The flush barrier uses `syncfs()` on an fd opened on the mount root.
 - **microVMs:** the FUSE mount lives on the host and is exported into the guest by one `virtiofsd` per machine, with `cache=auto` and DAX off, so guest dirty pages reach the host only through `syncfs()` (§13.7). The guest sees ordinary files; xattrs pass through as `user.*`.
+- **Live moves** (§13.7): `virtiofsd` runs with `--migration-mode=file-handles`, so its state (the guest's inodes and open files) moves as file handles, which the new host's `virtiofsd` opens on the same tree mounted at the same path. The FUSE mount exports handles of `{ino, generation}` (`name_to_handle_at` works on it, as the NFS handles above), which stay valid on any runner holding the tree, unlinked-but-open files included. Cloud Hypervisor doesn't yet move a vhost-user device's state (QEMU does, through vhost-user's device state transfer, which `virtiofsd` implements); Anastro adds it to the Cloud Hypervisor it ships, to be upstreamed. **Open risk:** until then, a machine with a mounted workspace can't live-move, and a drain falls back to a graceful move.
 
 **FSKit (future).** A third macOS frontend once FSKit supports byte-range locks, flock, xattrs and change notifications with competitive per-operation overhead. The engine API needs no changes.
 
@@ -1609,7 +1654,7 @@ stateDiagram-v2
     Destroyed --> [*]
 ```
 
-- **Running** machines hold a host slot, an RW lease and a mount. **Stopped** machines hold nothing but their head snapshot, so they cost only storage. Resuming may land on a different host; prefetch hints (§13.7) keep the first commands fast.
+- **Running** machines hold a host slot, an RW lease and a mount. A live move (§9.6) keeps a machine running: it changes host without passing through Stopped. **Stopped** machines hold nothing but their head snapshot, so they cost only storage. Resuming may land on a different host; prefetch hints (§13.7) keep the first commands fast.
 - **Attach and detach** are independent of the state: a detached machine keeps running until it's spun down, and a stopped machine can be attached and resumed later.
 - **Idle spin-down:** any running machine with no command, terminal or service activity for `[machines] idle_spin_down` (default 15 min) is checkpointed and stopped automatically, attached or not.
 - **Archived threads** detach all their machines and stop them. Machines a thread created are destroyed `[machines] destroy_after_archive` (default 7 days) after the thread is archived, unless someone kept or pinned them. Machines created outside a thread are never destroyed automatically.
@@ -1888,6 +1933,7 @@ The TOML schema is generated from the Rust config types and published as JSON Sc
 | Sidecar | Vitest; a fake `anastrod` generated from the spec; crash-and-resume tests against real Postgres | Pi adapter correctness, idempotency keys, replay flags |
 | UI | Vitest + Testing Library; Playwright end-to-end against a VM test cluster; visual snapshots | Threads, steering, approvals, rollback, diff and terminal flows |
 | Integration | NixOS VM tests: bootstrap, 3-node failover, upgrade and rollback, PITR restore with DWFS, converged node, thread rollback across a host move | The appliance behaves as specified |
+| Live moves | NixOS VM test (nested KVM): a converged 3-node cluster running machines with a writer loop, an open terminal and a long `bash` call goes through `upgrade` from the previous release; then a drain with too little capacity, under `wait` and `stop` | No machine's processes restart, no write is lost, every pause stays under `max_pause`, the `bash` call completes once, the rollout waits or stops as configured |
 | Online major upgrade | NixOS VM test: `postgres upgrade` under pgbench plus a live Anastro workload (threads running, runners checkpointing); forced aborts at each phase; rollback after cutover | No acknowledged write lost (linearizability check), write pause stays under `max_write_pause` or the cutover aborts cleanly, rollback loses nothing |
 | Fault injection | Process kills, partitions, disk full, clock skew in VM tests; a Jepsen-style linearizability check of leases and head CAS | No acknowledged write is lost under faults |
 
@@ -1897,6 +1943,7 @@ The TOML schema is generated from the Rust config types and published as JSON Sc
 - after a rollback, every machine attached to the thread has mounted the snapshot of its latest reachable checkpoint link;
 - no pack referenced by a restorable catalog is ever deleted;
 - a `bash` step is never executed twice for the same idempotency key;
+- a drain never stops a running machine unless `on_no_capacity = "stop"` or `--allow-stop` says it may, and a live move never runs a machine on two hosts at once;
 - a Postgres major upgrade never loses an acknowledged write, and never pauses writes past `max_write_pause` without aborting;
 - secret values never appear in logs, events or traces (log-scrubbing test);
 - no token issued before a principal's `revoked_before` is ever accepted, and a thread's permissions never exceed its acting-as user's;
