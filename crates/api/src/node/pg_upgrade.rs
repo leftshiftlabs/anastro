@@ -3,12 +3,12 @@
 //! made beside it (its own data directory, a transient unit on port 5433,
 //! archiving under its own WAL-G prefix from a base backup of its own),
 //! given blue's roles and schema, and subscribed to a publication of every
-//! table. At cutover `apid`'s writes pause (§6.2),
-//! blue turns read-only, green applies up to blue's last LSN and takes its
-//! sequences, and `postgresql.service` restarts on green, archiving under its
-//! own WAL-G prefix, while `apid` holds its reads too. Blue then runs on
-//! 5433, subscribed to green, so a rollback loses nothing written since;
-//! `finish` drops it.
+//! table; `apid`'s migrations are frozen meanwhile. At cutover `apid`'s
+//! writes pause (§6.2), blue turns read-only, green applies up to blue's last
+//! LSN and takes its sequences, and `postgresql.service` restarts on green
+//! while `apid` holds its reads too. Blue then runs on 5433, subscribed to
+//! green, so a rollback loses nothing written since; `finish`, or the end of
+//! the rollback window, drops it.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -1125,9 +1125,9 @@ async fn finish(state: &NodeState) -> Result<PgUpgradeStatus, ApiError> {
         .await?;
         sql(b, PORT, &db, &format!("drop publication if exists {name}")).await?;
     }
+    migrations(b, PORT, false).await?;
     systemctl("stop", OTHER).await?;
     std::fs::remove_dir_all(single_pgdata(u.from)).map_err(internal)?;
-    migrations(b, PORT, false).await?;
     st.upgrade = None;
     write(layout, &st)?;
     tracing::warn!(
