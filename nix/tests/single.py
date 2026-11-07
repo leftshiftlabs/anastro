@@ -694,7 +694,9 @@ with subtest("/var: its key unseals only for a UKI the image's PCR key signed, o
             "/run/current-system/systemd/lib/systemd/systemd-measure sign --current --phase=: --bank=sha256"
             f" --private-key={key} --policyref=anastro-epoch-{epoch} > {sig}"
         )
-        return attach.format(img) + f",tpm2-signature={sig}"
+        # Without token modules: the systemd-tpm2 one never sees
+        # tpm2-signature=, and takes the booted UKI's signatures instead.
+        return "SYSTEMD_CRYPTSETUP_USE_TOKEN_MODULE=0 " + attach.format(img) + f",tpm2-signature={sig}"
 
     dev_key = "/etc/anastro-dev/tpm2-pcr-private-key.pem"
     # With the booted UKI's own signatures.
