@@ -217,3 +217,24 @@ fn empty_sections_mean_defaults() {
         assert!(changes.is_empty(), "[{section}]: {changes:?}");
     }
 }
+
+#[test]
+fn upgrade_durations() {
+    let cfg = |window: &str| -> Config {
+        toml::from_str(&format!(
+            "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"a\"]\n[postgres.upgrade]\nmax_write_pause = \"5s\"\nrollback_window = \"{window}\"\nauto_cutover = false"
+        ))
+        .unwrap()
+    };
+    let ok = cfg("90s");
+    assert!(validate(&ok).is_empty());
+    assert_eq!(
+        ok.postgres.upgrade.rollback_window(),
+        Some(std::time::Duration::from_secs(90))
+    );
+    let paths: Vec<_> = validate(&cfg("a day"))
+        .into_iter()
+        .map(|i| i.path)
+        .collect();
+    assert_eq!(paths, ["postgres.upgrade.rollback_window"]);
+}

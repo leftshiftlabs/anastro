@@ -1102,6 +1102,44 @@ pub(super) async fn restored(b: &Backups) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Finish a cutover once `postgres.upgrade.rollback_window` has passed (§6.5).
+async fn finish_when_due(state: NodeState) {
+    let mut failed = None;
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let (Some(layout), Some(cfg)) = (state.layout.as_deref(), state.config.config()) else {
+            continue;
+        };
+        let Some(window) = cfg.postgres.upgrade.rollback_window() else {
+            continue;
+        };
+        let cut_over_at = read(layout)
+            .upgrade
+            .filter(|u| u.phase == PgUpgradePhase::CutOver)
+            .and_then(|u| u.cut_over_at);
+        if services::ha(&cfg)
+            || cut_over_at.is_none_or(|at| OffsetDateTime::now_utc() < at + window)
+        {
+            continue;
+        }
+        if failed.is_none() {
+            tracing::warn!(
+                rollback_window = cfg.postgres.upgrade.rollback_window,
+                "the rollback window has passed: finishing the major upgrade"
+            );
+        }
+        match finish(&state).await {
+            Ok(_) => failed = None,
+            Err(e) => {
+                if failed.as_ref() != e.detail.as_ref() {
+                    tracing::error!(error = ?e.detail, "finishing the major upgrade");
+                }
+                failed = e.detail;
+            }
+        }
+    }
+}
+
 /// After the reply: machined starts again, with the major it now runs.
 fn restart_machined() {
     tokio::spawn(async {
@@ -1117,6 +1155,7 @@ pub async fn resume(state: &NodeState) {
     let (Some(layout), Some(b)) = (state.layout.as_deref(), state.backups.as_deref()) else {
         return;
     };
+    tokio::spawn(finish_when_due(state.clone()));
     let st = read(layout);
     if let Some(u) = &st.upgrade {
         let (major, dir) = match u.phase {

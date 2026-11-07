@@ -273,6 +273,14 @@ pub struct PostgresUpgrade {
     pub auto_cutover: bool,
 }
 
+impl PostgresUpgrade {
+    /// How long a rollback stays possible after a cutover; then the upgrade
+    /// finishes on its own (§6.5).
+    pub fn rollback_window(&self) -> Option<std::time::Duration> {
+        humantime::parse_duration(&self.rollback_window).ok()
+    }
+}
+
 impl Default for PostgresUpgrade {
     fn default() -> Self {
         Self {
