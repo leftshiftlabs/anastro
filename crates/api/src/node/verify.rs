@@ -515,7 +515,7 @@ fn literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-fn epoch(s: &str) -> Option<OffsetDateTime> {
+pub(super) fn epoch(s: &str) -> Option<OffsetDateTime> {
     let secs: f64 = s.trim().parse().ok()?;
     OffsetDateTime::from_unix_timestamp_nanos((secs * 1e9) as i128).ok()
 }

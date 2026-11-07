@@ -75,6 +75,37 @@ fn cross_field_rules() {
 }
 
 #[test]
+fn otlp_rules() {
+    let issues = |observability: &str| -> Vec<String> {
+        let toml = format!(
+            "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"a\"]\n[observability]\n{observability}"
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        validate(&cfg).into_iter().map(|i| i.path).collect()
+    };
+    assert!(
+        issues(
+            "otlp_endpoint = \"https://otel.example.com:4318\"\notlp_headers = { authorization = \"secret:observability/otlp_token\" }"
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        issues("otlp_endpoint = \"otel.example.com:4318\""),
+        ["observability.otlp_endpoint"]
+    );
+    assert_eq!(
+        issues("otlp_headers = { x-token = \"secret:observability/otlp_token\" }"),
+        ["observability.otlp_headers"]
+    );
+    assert_eq!(
+        issues(
+            "otlp_endpoint = \"http://otel:4318\"\notlp_headers = { \"x token\" = \"secret:observability/otlp_token\" }"
+        ),
+        ["observability.otlp_headers.x token"]
+    );
+}
+
+#[test]
 fn node_file_wins_on_merge() {
     let mut base: toml::Table = "[postgres]\nmax_connections = 200\nmemory = \"auto\""
         .parse()

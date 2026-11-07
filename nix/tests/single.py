@@ -1,4 +1,6 @@
+import json
 import shlex
+import time
 
 # The dev operator key (cluster.operator_keys in nix/clusters/*): publicly known, VMs only.
 OPERATOR_KEY = "12120cf9a51739ba3610e8db086f453293ea695bcf8a4c50119d6e7a4ac1e8a6"
@@ -16,6 +18,55 @@ retain_full    = 2
 pitr_window    = "7d"
 encryption_key = "secret:backup/encryption_key"
 """
+
+
+OBSERVABILITY = """
+[observability]
+otlp_endpoint = "http://192.168.1.2:4318"
+otlp_headers  = { authorization = "secret:observability/otlp_token" }
+"""
+
+# What the collector on `otel` got (nix/tests/default.nix), one export per line.
+OTEL = "/var/lib/opentelemetry-collector"
+
+
+def otel_attrs(o):
+    return {a["key"]: a["value"].get("stringValue") for a in o.get("attributes", [])}
+
+
+def otel_metric(name, **attrs):
+    """The newest point of metric `name` with `attrs`: (resource attributes, value)."""
+    found = (None, None)
+    for line in otel.succeed(f"cat {OTEL}/metrics.json 2>/dev/null || true").splitlines():
+        for rm in json.loads(line)["resourceMetrics"]:
+            for sm in rm["scopeMetrics"]:
+                for m in sm["metrics"]:
+                    if m["name"] != name:
+                        continue
+                    for p in (m.get("gauge") or m.get("sum"))["dataPoints"]:
+                        if all(otel_attrs(p).get(k) == v for k, v in attrs.items()):
+                            found = (otel_attrs(rm["resource"]), p["asInt"])
+    return found
+
+
+def otel_alerts():
+    """Each alert record: (event, alert name)."""
+    out = otel.succeed(f"cat {OTEL}/logs.json 2>/dev/null || true")
+    return [
+        (r["eventName"], otel_attrs(r)["alert.name"])
+        for line in out.splitlines()
+        for rl in json.loads(line)["resourceLogs"]
+        for sl in rl["scopeLogs"]
+        for r in sl["logRecords"]
+    ]
+
+
+def otel_wait(check, timeout=120):
+    """Until `check()` holds for what the collector has: a round is 30 s."""
+    deadline = time.monotonic() + timeout
+    while not check():
+        assert time.monotonic() < deadline, "timed out waiting for the collector"
+        time.sleep(5)
 
 
 def psql(sql, db="postgres"):
@@ -45,6 +96,7 @@ STORE_PARTS = "ls /sys/dev/block/$(mountpoint -d /usr)/slaves"
 
 # Booted from the installer, with an empty disk (vda) to install to.
 node1.start(allow_reboot=True)
+otel.start()
 operator_files()
 
 with subtest("maintenance mode: no config, so only the maintenance API runs"):
@@ -151,6 +203,38 @@ with subtest("alerts: a node without backups says so; turning them on clears it"
         timeout=90,
     )
 
+with subtest("otlp: a live config change exports metrics and alerts, with a header from a secret"):
+    otel.wait_for_open_port(4318)
+    node1.succeed(
+        f"printf %s 'Bearer otlp-test-token' | {ctl} -C /var/lib/operator/repo secret set observability/otlp_token"
+    )
+    node1.succeed(f"printf %s {shlex.quote(OBSERVABILITY)} >> /var/lib/operator/repo/anastro.toml")
+    out = node1.fail(f"{ctl} -C /var/lib/operator/repo apply 2>&1")
+    assert "needs secrets this node doesn't have: observability/otlp_token" in out, out
+    node1.succeed(f"{ctl} -C /var/lib/operator/repo unseal")
+    out = node1.succeed(f"{ctl} -C /var/lib/operator/repo apply")
+    print(out)
+    assert "OTLP: metrics to http://192.168.1.2:4318/v1/metrics every 30 s" in out, out
+    otel_wait(lambda: otel_metric("anastro.alert.active", alert="BackupsDisabled")[1] == "1")
+    res, _ = otel_metric("anastro.alert.active", alert="BackupsDisabled")
+    print(res)
+    assert res["service.name"] == "anastro-machined" and res["anastro.node.name"] == "node1", res
+    assert res["anastro.cluster.id"] == "c_local_single", res
+    assert res["test.authorization"] == "Bearer otlp-test-token", res
+    assert otel_metric("anastro.alert.active", alert="WalArchiveStalled")[1] == "0"
+    assert otel_metric("anastro.node.healthy")[1] in ("0", "1")
+    assert otel_metric("anastro.node.sealed")[1] == "0"
+    assert otel_metric("anastro.postgres.primary")[1] == "1"
+    # Raised before the export was on, so not a record.
+    assert otel_alerts() == [], otel_alerts()
+    # A collector that's down is logged once, and again once it's back.
+    otel.succeed("systemctl stop opentelemetry-collector")
+    node1.wait_until_succeeds("journalctl -u anastro-machined | grep -q 'OTLP export failed'", timeout=60)
+    node1.succeed("sleep 35")
+    assert node1.succeed("journalctl -u anastro-machined | grep -c 'OTLP export failed'").strip() == "1"
+    otel.succeed("systemctl start opentelemetry-collector")
+    node1.wait_until_succeeds("journalctl -u anastro-machined | grep -q 'OTLP export works again'", timeout=60)
+
 with subtest("backups: on by config; a base backup plus archived WAL restore to a new instance"):
     node1.succeed("sed -i '/^\\[backup\\]/,/^$/d' /var/lib/operator/repo/anastro.toml")
     node1.succeed(f"printf %s {shlex.quote(BACKUPS)} >> /var/lib/operator/repo/anastro.toml")
@@ -158,7 +242,7 @@ with subtest("backups: on by config; a base backup plus archived WAL restore to 
     out = node1.fail(f"{ctl} -C /var/lib/operator/repo apply 2>&1")
     assert "needs secrets this node doesn't have: backup/encryption_key" in out, out
     out = node1.succeed(f"{ctl} -C /var/lib/operator/repo unseal")
-    assert "node1: sent 1 secrets; unsealed" in out, out
+    assert "node1: sent 2 secrets; unsealed" in out, out
     out = node1.succeed(f"{ctl} -C /var/lib/operator/repo apply")
     assert "WAL-G: backups on, to store backups, base backups daily 03:15 UTC" in out, out
     out = node1.succeed(f"{ctl} backup now")
@@ -328,6 +412,25 @@ with subtest("backups: verification restores the newest into a scratch instance,
     psql("drop table public.probe", db="anastro")
     node1.succeed(f"{ctl} backup verify")
     node1.wait_until_succeeds(f"! {ctl} status | grep -q BackupVerifyFailed", timeout=90)
+
+with subtest("otlp: backups' metrics, and alerts raised and cleared as log records"):
+    otel_wait(lambda: ("anastro.alert.cleared", "BackupVerifyFailed") in otel_alerts())
+    alerts = otel_alerts()
+    print(alerts)
+    for record in [
+        ("anastro.alert.cleared", "BackupsDisabled"),
+        ("anastro.alert.raised", "BackupVerifyFailed"),
+    ]:
+        assert record in alerts, alerts
+    otel_wait(lambda: otel_metric("anastro.alert.active", alert="BackupVerifyFailed")[1] == "0")
+    assert otel_metric("anastro.alert.active", alert="BackupsDisabled")[1] == "0"
+    otel_wait(lambda: otel_metric("anastro.node.healthy")[1] == "1")
+    assert otel_metric("anastro.backup.verify_ok")[1] == "1"
+    assert int(otel_metric("anastro.backup.verify_age_seconds")[1]) < 300
+    assert int(otel_metric("anastro.backup.base_backups")[1]) >= 1
+    assert int(otel_metric("anastro.backup.base_backup_age_seconds")[1]) >= 0
+    assert int(otel_metric("anastro.backup.wal_archive_age_seconds")[1]) < 3600
+    assert otel_metric("anastro.backup.wal_archive_failures")[1] is not None
 
 def server_major():
     return psql("show server_version_num")[:2]

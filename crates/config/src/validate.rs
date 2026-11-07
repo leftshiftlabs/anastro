@@ -125,6 +125,31 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
         );
     }
 
+    let otlp = &cfg.observability;
+    match &otlp.otlp_endpoint {
+        Some(url) if !(url.starts_with("https://") || url.starts_with("http://")) => err(
+            "observability.otlp_endpoint",
+            format!("{url:?} must be an http(s) URL, e.g. https://otel.example.com:4318"),
+        ),
+        None if !otlp.otlp_headers.is_empty() => err(
+            "observability.otlp_headers",
+            "set without observability.otlp_endpoint".into(),
+        ),
+        _ => {}
+    }
+    for name in otlp.otlp_headers.keys() {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            err(
+                &format!("observability.otlp_headers.{name}"),
+                format!("{name:?} is not an HTTP header name"),
+            );
+        }
+    }
+
     if cfg.backup.enabled && cfg.filesystem.enabled {
         match (
             duration(

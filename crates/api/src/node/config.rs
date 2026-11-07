@@ -559,9 +559,19 @@ async fn take_effect(
             _ => "WAL-G: backups off".into(),
         });
     }
+    if changes.iter().any(|c| c.path.starts_with("observability.")) {
+        actions.push(match &new.observability.otlp_endpoint {
+            Some(endpoint) => format!(
+                "OTLP: metrics to {}/v1/metrics every 30 s",
+                endpoint.trim_end_matches('/')
+            ),
+            None => "OTLP: export off".into(),
+        });
+    }
     for c in changes {
         match c.path.as_str() {
             p if backups(p) && state.backups.is_some() => {}
+            p if p.starts_with("observability.") => {}
             "cluster.operator_keys" => actions.push(
                 "operator keys: the next config must be signed by one of the new ones".into(),
             ),

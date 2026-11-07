@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
-use anastro_api_types::{Alert, BaseBackup, WalArchiver};
+use anastro_api_types::{Alert, BaseBackup, PostgresMember, WalArchiver};
 use anastro_config::{Config, Schedule};
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -17,7 +17,7 @@ use time::format_description::well_known::Rfc3339;
 use super::NodeState;
 use super::backup::{self, Backups};
 use super::postgres::{self, Postgres};
-use super::{etcd, services, verify};
+use super::{etcd, otlp, services, verify};
 
 const EVERY: Duration = Duration::from_secs(30);
 /// Listing base backups reads the store, so not every round.
@@ -29,13 +29,30 @@ const LATE: time::Duration = time::Duration::hours(1);
 /// Replication further behind than this is high.
 const LAG: u64 = 16 << 20;
 
+/// What a round found besides its alerts, for the metrics (§10).
+#[derive(Debug, Default)]
+pub(super) struct Facts {
+    /// This node leads the database cluster, or runs the only Postgres.
+    pub primary: bool,
+    /// HA: this node's Patroni member.
+    pub member: Option<PostgresMember>,
+    /// HA, on the primary: each etcd member, and whether it's healthy.
+    pub etcd: Vec<(String, bool)>,
+    /// On the primary, with backups on.
+    pub archiver: Option<WalArchiver>,
+    /// The latest verification: whether it passed, and when.
+    pub verified: Option<(bool, OffsetDateTime)>,
+}
+
 pub fn spawn_alerts(state: NodeState) {
     tokio::spawn(async move {
         let mut raised = BTreeSet::new();
         let mut listed: Option<(std::time::Instant, Vec<BaseBackup>)> = None;
+        let mut exporter = otlp::Exporter::new();
         loop {
             if let Some(cfg) = state.config.config() {
-                let (alerts, primary) = check(&state, &cfg, &mut listed).await;
+                let (alerts, facts) = check(&state, &cfg, &mut listed).await;
+                let primary = facts.primary;
                 let names: BTreeSet<String> = alerts.iter().map(|a| a.name.clone()).collect();
                 // What's raised: an event that couldn't be written is tried
                 // again next round.
@@ -50,6 +67,7 @@ pub fn spawn_alerts(state: NodeState) {
                     {
                         if !raised.contains(&a.name) {
                             tracing::warn!(alert = a.name, detail = a.detail, "alert raised");
+                            exporter.raised(&cfg, a);
                         }
                         next.insert(a.name.clone());
                     }
@@ -61,32 +79,41 @@ pub fn spawn_alerts(state: NodeState) {
                     };
                     if !primary || record(&state, "alert.cleared", &a).await {
                         tracing::info!(alert = name, "alert cleared");
+                        exporter.cleared(&cfg, &a);
                     } else {
                         next.insert(name.clone());
                     }
                 }
                 raised = next;
-                *state.alerts.lock().expect("alerts lock") = alerts;
+                *state.alerts.lock().expect("alerts lock") = alerts.clone();
+                let base_backups = listed
+                    .as_ref()
+                    .filter(|_| primary && cfg.backup.enabled)
+                    .map(|(_, list)| list.as_slice());
+                exporter
+                    .export(&state, &cfg, &alerts, &facts, base_backups)
+                    .await;
             }
             tokio::time::sleep(EVERY).await;
         }
     });
 }
 
-/// This node's alerts, and whether it's the primary.
+/// This node's alerts, and what else it found.
 async fn check(
     state: &NodeState,
     cfg: &Config,
     listed: &mut Option<(std::time::Instant, Vec<BaseBackup>)>,
-) -> (Vec<Alert>, bool) {
+) -> (Vec<Alert>, Facts) {
     let mut alerts = Vec::new();
+    let mut facts = Facts::default();
     let mut alert = |name: &str, detail: String| {
         alerts.push(Alert {
             name: name.into(),
             detail,
         })
     };
-    let primary = match &state.postgres {
+    facts.primary = match &state.postgres {
         Postgres::Single { .. } => true,
         Postgres::Patroni { url, http } => {
             let members = postgres::cluster(url, http)
@@ -95,6 +122,7 @@ async fn check(
                 .unwrap_or_default();
             let leader = members.iter().find(|m| m.role == "leader");
             let primary = leader.is_some_and(|m| m.name == state.node);
+            facts.member = members.iter().find(|m| m.name == state.node).cloned();
             if leader.is_none() {
                 alert(
                     "PostgresNoPrimary",
@@ -115,15 +143,16 @@ async fn check(
                         ),
                     );
                 }
-                if let Some(detail) = quorum(cfg).await {
+                facts.etcd = etcd_health(cfg).await;
+                if let Some(detail) = quorum(&facts.etcd) {
                     alert("EtcdQuorumAtRisk", detail);
                 }
             }
             primary
         }
     };
-    if !primary {
-        return (alerts, false);
+    if !facts.primary {
+        return (alerts, facts);
     }
     if !cfg.backup.enabled {
         alert(
@@ -135,15 +164,16 @@ async fn check(
                     .into()
             },
         );
-        return (alerts, true);
+        return (alerts, facts);
     }
     let Some(b) = state.backups.as_deref() else {
-        return (alerts, true);
+        return (alerts, facts);
     };
-    if let Ok(a) = backup::archiver(b).await
-        && let Some(detail) = stalled(&a, OffsetDateTime::now_utc())
-    {
-        alert("WalArchiveStalled", detail);
+    if let Ok(a) = backup::archiver(b).await {
+        if let Some(detail) = stalled(&a, OffsetDateTime::now_utc()) {
+            alert("WalArchiveStalled", detail);
+        }
+        facts.archiver = Some(a);
     }
     if let Ok(schedule) = cfg.backup.policy.base_backup.parse::<Schedule>() {
         let missing = |listed: &Option<(std::time::Instant, Vec<BaseBackup>)>| {
@@ -164,10 +194,13 @@ async fn check(
         }
     }
     // However it ran: on schedule, or by hand.
-    if let Some(detail) = verify_failed(b).await {
-        alert("BackupVerifyFailed", detail);
+    if let Some((ok, at, payload)) = verification(b).await {
+        if !ok {
+            alert("BackupVerifyFailed", verify_failed(&payload));
+        }
+        facts.verified = Some((ok, at));
     }
-    (alerts, true)
+    (alerts, facts)
 }
 
 /// Archiving fails, and hasn't worked for `STALLED`.
@@ -203,22 +236,29 @@ fn missed(list: &[BaseBackup], schedule: &Schedule, now: OffsetDateTime) -> Opti
     })
 }
 
-/// The latest verification, from the events, if it failed.
-async fn verify_failed(b: &Backups) -> Option<String> {
+/// The latest verification, from the events: whether it passed, when, and
+/// what it found.
+async fn verification(b: &Backups) -> Option<(bool, OffsetDateTime, Value)> {
     let out = verify::query(
         b,
         Path::new(&b.pg_socket),
         "anastro",
-        "select type, payload::text from core.events \
+        "select type, extract(epoch from created_at), payload::text from core.events \
          where type in ('backup.verified', 'backup.verify_failed') order by id desc limit 1",
     )
     .await
     .ok()?;
-    let (kind, payload) = out.trim().split_once('|')?;
-    if kind != "backup.verify_failed" {
-        return None;
-    }
-    let v: Value = serde_json::from_str(payload).ok()?;
+    let mut fields = out.trim().splitn(3, '|');
+    let (kind, at, payload) = (fields.next()?, fields.next()?, fields.next()?);
+    Some((
+        kind == "backup.verified",
+        verify::epoch(at)?,
+        serde_json::from_str(payload).ok()?,
+    ))
+}
+
+/// What a failed verification found.
+fn verify_failed(v: &Value) -> String {
     let failed: Vec<String> = v["checks"]
         .as_array()
         .into_iter()
@@ -232,23 +272,23 @@ async fn verify_failed(b: &Backups) -> Option<String> {
             )
         })
         .collect();
-    Some(format!(
+    format!(
         "the last verification, on {}, of {} failed: {}",
         v["node"].as_str().unwrap_or("?"),
         v["backup"].as_str().unwrap_or("the newest base backup"),
         failed.join("; ")
-    ))
+    )
 }
 
-/// One more member down and etcd loses quorum.
-async fn quorum(cfg: &Config) -> Option<String> {
+/// Each etcd member, and whether it answers healthy; none if the local
+/// member can't list them.
+async fn etcd_health(cfg: &Config) -> Vec<(String, bool)> {
     let http = etcd::http();
-    let members = etcd::named(
-        &etcd::list(&http, etcd::LOCAL).await.ok()?,
-        &etcd::peers(cfg),
-    );
-    let mut down = Vec::new();
-    for m in &members {
+    let Ok(listed) = etcd::list(&http, etcd::LOCAL).await else {
+        return Vec::new();
+    };
+    let mut health = Vec::new();
+    for m in etcd::named(&listed, &etcd::peers(cfg)) {
         let mut up = false;
         for url in &m.client_urls {
             let h: Option<Value> = async {
@@ -263,10 +303,18 @@ async fn quorum(cfg: &Config) -> Option<String> {
             .await;
             up |= h.is_some_and(|h| h["health"] == "true");
         }
-        if !up {
-            down.push(m.name.clone());
-        }
+        health.push((m.name, up));
     }
+    health
+}
+
+/// One more member down and etcd loses quorum.
+fn quorum(members: &[(String, bool)]) -> Option<String> {
+    let down: Vec<&str> = members
+        .iter()
+        .filter(|(_, up)| !up)
+        .map(|(name, _)| name.as_str())
+        .collect();
     let healthy = members.len() - down.len();
     (!down.is_empty() && healthy <= members.len() / 2 + 1).then(|| {
         format!(
@@ -345,6 +393,25 @@ mod tests {
             "{s}"
         );
         assert!(stalled(&a(None, Some("2026-11-06T11:59:00Z")), now).is_some());
+    }
+
+    #[test]
+    fn quorum_is_at_risk_when_one_more_member_down_loses_it() {
+        let members = |up: &[bool]| -> Vec<(String, bool)> {
+            up.iter()
+                .enumerate()
+                .map(|(i, up)| (format!("cp{}", i + 1), *up))
+                .collect()
+        };
+        assert!(quorum(&members(&[true, true, true])).is_none());
+        let q = quorum(&members(&[true, false, true])).unwrap();
+        assert!(
+            q.starts_with("2 of 3 etcd members are healthy (cp2 down)"),
+            "{q}"
+        );
+        assert!(quorum(&members(&[true, false, true, true, true])).is_none());
+        assert!(quorum(&members(&[true, false, false, true, true])).is_some());
+        assert!(quorum(&[]).is_none());
     }
 
     #[test]

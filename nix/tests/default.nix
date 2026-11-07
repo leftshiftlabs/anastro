@@ -13,6 +13,50 @@ in
     # Starts in maintenance mode; the test applies its config by ticket.
     seedDisks = false;
     installer = true;
+    # An OpenTelemetry Collector at 192.168.1.2 for the node's OTLP export
+    # (§10), writing what it gets to files, with the authorization header the
+    # node sends as a resource attribute.
+    extraNodes.otel = {
+      networking.firewall.allowedTCPPorts = [ 4318 ];
+      services.opentelemetry-collector = {
+        enable = true;
+        settings = {
+          receivers.otlp.protocols.http = {
+            endpoint = "0.0.0.0:4318";
+            include_metadata = true;
+          };
+          processors.resource.attributes = [
+            {
+              key = "test.authorization";
+              from_context = "metadata.authorization";
+              action = "upsert";
+            }
+          ];
+          exporters = {
+            "file/metrics" = {
+              path = "/var/lib/opentelemetry-collector/metrics.json";
+              append = true;
+            };
+            "file/logs" = {
+              path = "/var/lib/opentelemetry-collector/logs.json";
+              append = true;
+            };
+          };
+          service.pipelines = {
+            metrics = {
+              receivers = [ "otlp" ];
+              processors = [ "resource" ];
+              exporters = [ "file/metrics" ];
+            };
+            logs = {
+              receivers = [ "otlp" ];
+              processors = [ "resource" ];
+              exporters = [ "file/logs" ];
+            };
+          };
+        };
+      };
+    };
   };
 
   ha = cluster {

@@ -70,7 +70,27 @@ async fn version(State(state): State<NodeState>) -> Json<NodeVersion> {
 async fn health(
     State(state): State<NodeState>,
 ) -> Result<(StatusCode, Json<NodeHealth>), ApiError> {
-    let mut failing: Vec<String> = services(&state)
+    let failing = failing(&state).await?;
+    let (code, status) = if failing.is_empty() {
+        (StatusCode::OK, HealthStatus::Ok)
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, HealthStatus::Degraded)
+    };
+    Ok((
+        code,
+        Json(NodeHealth {
+            alerts: state.alerts.lock().expect("alerts lock").clone(),
+            node: state.node,
+            status,
+            failing,
+        }),
+    ))
+}
+
+/// The checks the node fails, as `GET /v1/health` names them: its services
+/// that aren't active, and the rest.
+pub(super) async fn failing(state: &NodeState) -> Result<Vec<String>, ApiError> {
+    let mut failing: Vec<String> = services(state)
         .await?
         .into_iter()
         .filter(|s| s.active_state != "active")
@@ -94,20 +114,7 @@ async fn health(
     {
         failing.push("secrets".into());
     }
-    let (code, status) = if failing.is_empty() {
-        (StatusCode::OK, HealthStatus::Ok)
-    } else {
-        (StatusCode::SERVICE_UNAVAILABLE, HealthStatus::Degraded)
-    };
-    Ok((
-        code,
-        Json(NodeHealth {
-            alerts: state.alerts.lock().expect("alerts lock").clone(),
-            node: state.node,
-            status,
-            failing,
-        }),
-    ))
+    Ok(failing)
 }
 
 #[utoipa::path(
