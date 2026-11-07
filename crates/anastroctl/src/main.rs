@@ -274,6 +274,35 @@ enum PostgresCmd {
         #[arg(short = 'n', long = "node")]
         node: Option<String>,
     },
+    /// Move to a new Postgres major online, blue/green (§6.5). Single mode so far.
+    Upgrade {
+        #[command(subcommand)]
+        cmd: PgUpgradeCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum PgUpgradeCmd {
+    /// What would stop an upgrade to this major.
+    Plan {
+        #[arg(long)]
+        to: u32,
+    },
+    /// Build the new major beside the running one and replicate into it.
+    Start {
+        #[arg(long)]
+        to: u32,
+    },
+    /// How far the new major has got.
+    Status,
+    /// Move writes to the new major.
+    Cutover,
+    /// Move writes back to the old major, losing nothing written since.
+    Rollback,
+    /// Drop the old major.
+    Finish,
+    /// Before cutover: drop the new major.
+    Abort,
 }
 
 #[derive(Subcommand)]
@@ -633,6 +662,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     cmd: PostgresCmd::Status { node },
                 } => node::postgres_status(&session, node.as_deref()).await,
                 Cmd::Postgres {
+                    cmd: PostgresCmd::Upgrade { cmd },
+                } => node::pg_upgrade(&session, cmd.into()).await,
+                Cmd::Postgres {
                     cmd: PostgresCmd::Switchover { to, node },
                 } => node::switchover(&session, node.as_deref(), to).await,
                 Cmd::Backup {
@@ -784,6 +816,20 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 eprintln!("{}", resp.status());
                 ExitCode::FAILURE
             })
+        }
+    }
+}
+
+impl From<PgUpgradeCmd> for node::PgUpgrade {
+    fn from(c: PgUpgradeCmd) -> Self {
+        match c {
+            PgUpgradeCmd::Plan { to } => Self::Plan(to),
+            PgUpgradeCmd::Start { to } => Self::Start(to),
+            PgUpgradeCmd::Status => Self::Status,
+            PgUpgradeCmd::Cutover => Self::Cutover,
+            PgUpgradeCmd::Rollback => Self::Rollback,
+            PgUpgradeCmd::Finish => Self::Finish,
+            PgUpgradeCmd::Abort => Self::Abort,
         }
     }
 }

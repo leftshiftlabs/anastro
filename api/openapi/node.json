@@ -659,6 +659,277 @@
         ]
       }
     },
+    "/v1/postgres/upgrade": {
+      "get": {
+        "tags": [
+          "postgres"
+        ],
+        "summary": "The major upgrade under way, if any, and how far green has got.",
+        "operationId": "pg_upgrade_status",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PgUpgradeStatus"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A Patroni cluster",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:viewer"
+        ]
+      },
+      "post": {
+        "tags": [
+          "postgres"
+        ],
+        "summary": "Build green: a new major beside the running one, given its roles and\nschema and subscribed to every table. Returns once it's replicating.",
+        "operationId": "pg_upgrade_start",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PgUpgradeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PgUpgradeStatus"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Preflight failed, or an upgrade is under way",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
+    "/v1/postgres/upgrade/abort": {
+      "post": {
+        "tags": [
+          "postgres"
+        ],
+        "summary": "Before cutover: drop green, and the publication on blue.",
+        "operationId": "pg_upgrade_abort",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PgUpgradeStatus"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Nothing to abort, or already cut over: roll back instead",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
+    "/v1/postgres/upgrade/cutover": {
+      "post": {
+        "tags": [
+          "postgres"
+        ],
+        "summary": "Move the node onto green: writes pause until green has everything blue\ncommitted, then resume on green, with blue following it for a rollback.",
+        "operationId": "pg_upgrade_cutover",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PgUpgradeCutover"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Nothing to cut over to, or green isn't caught up",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Green didn't catch up in time: back on blue, nothing changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
+    "/v1/postgres/upgrade/finish": {
+      "post": {
+        "tags": [
+          "postgres"
+        ],
+        "summary": "End the rollback window: stop following green with blue, and drop blue.",
+        "operationId": "pg_upgrade_finish",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PgUpgradeStatus"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No cutover to finish",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
+    "/v1/postgres/upgrade/plan": {
+      "get": {
+        "tags": [
+          "postgres"
+        ],
+        "summary": "Preflight for a major upgrade to `to`: what would stop it.",
+        "operationId": "pg_upgrade_plan",
+        "parameters": [
+          {
+            "name": "to",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PgUpgradePlan"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A Patroni cluster",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:viewer"
+        ]
+      }
+    },
+    "/v1/postgres/upgrade/rollback": {
+      "post": {
+        "tags": [
+          "postgres"
+        ],
+        "summary": "Back onto blue, within the rollback window: the same cutover, reversed.",
+        "operationId": "pg_upgrade_rollback",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PgUpgradeCutover"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No cutover to roll back",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Blue didn't catch up in time: still on green",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
     "/v1/secrets": {
       "get": {
         "tags": [
@@ -1364,6 +1635,174 @@
           },
           "version": {
             "type": "string"
+          }
+        }
+      },
+      "PgUpgradeCutover": {
+        "type": "object",
+        "required": [
+          "from",
+          "to",
+          "lsn",
+          "pause_ms"
+        ],
+        "properties": {
+          "from": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "lsn": {
+            "type": "string",
+            "description": "The last LSN written before the switch."
+          },
+          "pause_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long writes paused.",
+            "minimum": 0
+          },
+          "to": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "PgUpgradePhase": {
+        "type": "string",
+        "description": "Where a Postgres major upgrade is (§6.5).",
+        "enum": [
+          "replicating",
+          "cut_over"
+        ]
+      },
+      "PgUpgradePlan": {
+        "type": "object",
+        "description": "What would stop a major upgrade.",
+        "required": [
+          "from",
+          "to",
+          "ok",
+          "checks"
+        ],
+        "properties": {
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VerifyCheck"
+            }
+          },
+          "from": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "ok": {
+            "type": "boolean",
+            "description": "Every check passed."
+          },
+          "to": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "PgUpgradeRequest": {
+        "type": "object",
+        "required": [
+          "to"
+        ],
+        "properties": {
+          "to": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The major to upgrade to.",
+            "minimum": 0
+          }
+        }
+      },
+      "PgUpgradeStatus": {
+        "type": "object",
+        "required": [
+          "active",
+          "tables",
+          "tables_ready",
+          "differing"
+        ],
+        "properties": {
+          "active": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The major writes go to.",
+            "minimum": 0
+          },
+          "cut_over_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "differing": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Tables whose row counts differ between the two."
+          },
+          "from": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "lag_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How far the following instance is behind, in WAL bytes."
+          },
+          "phase": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PgUpgradePhase"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "tables": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tables the following instance subscribes to, and those it has copied.",
+            "minimum": 0
+          },
+          "tables_ready": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "to": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
           }
         }
       },

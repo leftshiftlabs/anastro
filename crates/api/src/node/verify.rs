@@ -99,7 +99,7 @@ pub(super) async fn verify(state: &NodeState) -> Result<BackupVerification, ApiE
     };
     let scratch = b.pgdata.with_extension("verify");
     tracing::info!("verifying the newest base backup");
-    if let Err(e) = check(b, layout, &live, &scratch, &mut v).await {
+    if let Err(e) = check(b, &live, &scratch, &mut v).await {
         v.checks.push(VerifyCheck {
             name: "restore".into(),
             ok: false,
@@ -133,7 +133,6 @@ pub(super) async fn verify(state: &NodeState) -> Result<BackupVerification, ApiE
 /// Restore into `scratch` and run the checks. An error is a failed restore.
 async fn check(
     b: &Backups,
-    layout: &Layout,
     live: &Live,
     scratch: &Path,
     v: &mut BackupVerification,
@@ -191,7 +190,7 @@ async fn check(
                 "-p",
                 "IOWeight=20",
             ])
-            .arg(layout.postgres_bin.join("postgres"))
+            .arg(b.pg_bin.join("postgres"))
             .arg("-D")
             .arg(scratch),
     )
@@ -297,10 +296,21 @@ const LATEST_EVENT: &str = "select extract(epoch from max(created_at)) from core
 
 /// Rows in every table of `apid`'s database, by `schema.table`.
 async fn counts(b: &Backups, host: &Path) -> Result<BTreeMap<String, i64>, ApiError> {
-    let out = query(
+    counts_at(b, host, 5432, "anastro").await
+}
+
+/// Rows in every table of `db`, on the instance at `port`.
+pub(super) async fn counts_at(
+    b: &Backups,
+    host: &Path,
+    port: u16,
+    db: &str,
+) -> Result<BTreeMap<String, i64>, ApiError> {
+    let out = query_at(
         b,
         host,
-        "anastro",
+        port,
+        db,
         "select n.nspname || '.' || c.relname, \
            (xpath('/row/n/text()', query_to_xml(format('select count(*) as n from %I.%I', n.nspname, c.relname), false, true, '')))[1]::text \
          from pg_class c join pg_namespace n on n.oid = c.relnamespace \
@@ -475,10 +485,29 @@ pub(super) async fn query(
     db: &str,
     sql: &str,
 ) -> Result<String, ApiError> {
+    query_at(b, host, 5432, db, sql).await
+}
+
+async fn query_at(
+    b: &Backups,
+    host: &Path,
+    port: u16,
+    db: &str,
+    sql: &str,
+) -> Result<String, ApiError> {
     let mut cmd = Command::new("runuser");
     cmd.args(["-u", &b.pg_user, "--", "psql", "-X", "-h"])
         .arg(host)
-        .args(["-U", "postgres", "-d", db, "-tAc", sql]);
+        .args([
+            "-p",
+            &port.to_string(),
+            "-U",
+            "postgres",
+            "-d",
+            db,
+            "-tAc",
+            sql,
+        ]);
     output(&mut cmd).await
 }
 

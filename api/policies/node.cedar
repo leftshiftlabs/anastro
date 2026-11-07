@@ -33,6 +33,27 @@ permit (principal in Role::"cluster:viewer", action == Action::"node_health", re
 @id("node_version:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"node_version", resource);
 
+@id("pg_upgrade_abort:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"pg_upgrade_abort", resource);
+
+@id("pg_upgrade_cutover:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"pg_upgrade_cutover", resource);
+
+@id("pg_upgrade_finish:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"pg_upgrade_finish", resource);
+
+@id("pg_upgrade_plan:cluster:viewer")
+permit (principal in Role::"cluster:viewer", action == Action::"pg_upgrade_plan", resource);
+
+@id("pg_upgrade_rollback:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"pg_upgrade_rollback", resource);
+
+@id("pg_upgrade_start:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"pg_upgrade_start", resource);
+
+@id("pg_upgrade_status:cluster:viewer")
+permit (principal in Role::"cluster:viewer", action == Action::"pg_upgrade_status", resource);
+
 @id("postgres_status:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"postgres_status", resource);
 

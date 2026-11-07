@@ -329,6 +329,81 @@ with subtest("backups: verification restores the newest into a scratch instance,
     node1.succeed(f"{ctl} backup verify")
     node1.wait_until_succeeds(f"! {ctl} status | grep -q BackupVerifyFailed", timeout=90)
 
+def server_major():
+    return psql("show server_version_num")[:2]
+
+
+def copied():
+    node1.wait_until_succeeds(f"{ctl} postgres upgrade status | grep -qE 'tables copied: ([1-9][0-9]*)/\\1;'", timeout=120)
+
+
+def cutover():
+    out = node1.succeed(f"{ctl} postgres upgrade cutover")
+    print(out)
+    # machined restarts with the major it now runs.
+    node1.wait_until_succeeds(f"{ctl} postgres upgrade status", timeout=60)
+    apid_up()
+    return out
+
+
+with subtest("postgres upgrade: 17 to 18 online, rolled back, again, and finished; no acknowledged write lost"):
+    out = node1.succeed(f"{ctl} postgres upgrade plan --to 18")
+    print(out)
+    assert "Postgres 17 -> 18: ready" in out, out
+    assert "FAILED" in node1.fail(f"{ctl} postgres upgrade plan --to 16 2>&1")
+    # Writes throughout; each insert Postgres acknowledged is recorded.
+    writer = (
+        "while true; do psql -h /run/postgresql -d anastro -tAc "
+        "\"insert into core.events (type, subject, payload) values ('test', 'writer', '{}') returning id\" "
+        ">> /tmp/acked 2>/dev/null; sleep 0.1; done\n"
+    )
+    node1.succeed(f"printf %s {shlex.quote(writer)} > /tmp/writer.sh && touch /tmp/acked && chmod 666 /tmp/acked")
+    node1.succeed("systemd-run --unit=writer -p User=postgres -p Environment=PATH=/run/current-system/sw/bin sh /tmp/writer.sh")
+
+    out = node1.succeed(f"{ctl} postgres upgrade start --to 18")
+    print(out)
+    assert "Postgres 18 follows 17" in out, out
+    copied()
+    out = cutover()
+    assert "writes moved from Postgres 17 to 18" in out, out
+    assert server_major() == "18"
+    out = node1.succeed(f"{ctl} postgres upgrade status")
+    assert "cut over: writes go to 18; 17 follows it" in out, out
+    # Green archives under its own prefix, from a base backup of its own.
+    pg18 = "/var/lib/anastro-objects/backups/c_local_single/pg18/wal-g"
+    node1.wait_until_succeeds(f"ls {pg18}/basebackups_005 | grep -q base_", timeout=120)
+    out = node1.succeed(f"{ctl} backup verify")
+    print(out)
+    assert "passed verification" in out, out
+
+    out = node1.succeed(f"{ctl} postgres upgrade rollback")
+    print(out)
+    assert "writes moved from Postgres 18 to 17" in out, out
+    node1.wait_until_succeeds(f"{ctl} postgres upgrade status | grep -q 'Postgres 17; no major upgrade under way'", timeout=60)
+    apid_up()
+    assert server_major() == "17"
+    node1.fail("test -e /var/lib/postgresql/18")
+
+    node1.succeed(f"{ctl} postgres upgrade start --to 18")
+    copied()
+    cutover()
+    out = node1.succeed(f"{ctl} postgres upgrade finish")
+    print(out)
+    assert "Postgres 18; no major upgrade under way" in out, out
+    node1.fail("test -e /var/lib/postgresql/17/PG_VERSION")
+
+    node1.succeed("systemctl stop writer")
+    acked = node1.succeed("grep -xE '[0-9]+' /tmp/acked | sort -u").split()
+    assert len(acked) > 50, len(acked)
+    found = psql(f"select count(*) from core.events where id in ({','.join(acked)})", db="anastro")
+    assert found == str(len(acked)), (found, len(acked))
+    # The next major survives a reboot: machined puts it back in place.
+    node1.shutdown()
+    node1.start()
+    apid_up()
+    assert server_major() == "18"
+    assert int(psql("select count(*) from core.events where subject = 'writer'", db="anastro")) >= len(acked)
+
 with subtest("/var: its key unseals only in the Secure Boot state it was sealed to"):
     # A copy of /var's LUKS header and first blocks: /dev/vda6 itself is in use.
     node1.succeed("dd if=/dev/vda6 of=/tmp/var.img bs=1M count=32")

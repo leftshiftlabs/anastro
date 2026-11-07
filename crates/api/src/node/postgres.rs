@@ -23,6 +23,7 @@ pub fn router() -> OpenApiRouter<NodeState> {
     OpenApiRouter::new()
         .routes(routes!(postgres_status))
         .routes(routes!(postgres_switchover))
+        .merge(super::pg_upgrade::router())
 }
 
 /// Every member as this node's Patroni sees it.

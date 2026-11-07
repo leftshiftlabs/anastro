@@ -21,6 +21,35 @@ let
   cfg = config.services.anastro;
 
   postgresql = pkgs.postgresql_17;
+  # Every major the image ships: the running one, and the next, to upgrade
+  # to online (§6.5).
+  postgresMajors = [
+    postgresql
+    pkgs.postgresql_18
+  ];
+
+  # The image's Postgres settings as one file, as the NixOS module writes
+  # them, for a major other than the one its unit runs.
+  postgresConf =
+    let
+      toStr =
+        v:
+        if true == v then
+          "yes"
+        else if false == v then
+          "no"
+        else if lib.isString v then
+          "'${lib.replaceStrings [ "'" ] [ "''" ] v}'"
+        else
+          toString v;
+    in
+    pkgs.writeText "postgresql.conf" (
+      lib.concatStringsSep "\n" (
+        lib.mapAttrsToList (n: v: "${n} = ${toStr v}") (
+          lib.filterAttrs (_: v: v != null) config.services.postgresql.settings
+        )
+      )
+    );
 
   # machined owns the node's iroh key and config (§5.1) in a directory only root can write.
   nodeStateDir = "/var/lib/anastro-node";
@@ -260,6 +289,10 @@ in
         ANASTRO_RUN_DIR = runDir;
         ANASTRO_SECRETS_DIR = cfg.secretsDir;
         ANASTRO_POSTGRES_BIN = "${postgresql}/bin";
+        ANASTRO_POSTGRES_MAJORS = lib.concatMapStringsSep "," (
+          p: "${lib.versions.major p.version}=${p}/bin"
+        ) postgresMajors;
+        ANASTRO_POSTGRES_CONF = "${postgresConf}";
         ANASTRO_POST_BOOTSTRAP = "${postBootstrap}";
         ANASTRO_WALG = lib.getExe walg;
         ANASTRO_SYSUPDATE = "${config.systemd.package}/lib/systemd/systemd-sysupdate";
@@ -373,6 +406,8 @@ in
         archive_mode = "on";
         archive_timeout = 60;
         archive_command = "${lib.getExe walg} wal-push %p";
+        # A major upgrade replicates logically into the new major (§6.5).
+        wal_level = "logical";
         include_if_exists = "${runDir}/postgresql.conf";
       };
     };

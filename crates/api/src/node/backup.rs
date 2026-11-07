@@ -42,11 +42,18 @@ pub struct Backups {
     /// Postgres's Unix socket directory.
     pub pg_socket: String,
     pub pgdata: PathBuf,
+    /// The binaries of the Postgres major it runs.
+    pub pg_bin: PathBuf,
+    /// A major other than the image's own archives under its own prefix
+    /// (`<cluster id>/pg<major>/wal-g`): a new cluster's WAL would clash
+    /// with the old one's (§6.5). Changes at a major upgrade's cutover.
+    pub(super) major: std::sync::Mutex<Option<u32>>,
     pub(super) running: Mutex<()>,
     pub(super) verifying: Mutex<()>,
 }
 
 impl Backups {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         walg: PathBuf,
         env_file: PathBuf,
@@ -54,6 +61,8 @@ impl Backups {
         pg_user: String,
         pg_socket: String,
         pgdata: PathBuf,
+        pg_bin: PathBuf,
+        major: Option<u32>,
     ) -> Self {
         Self {
             walg,
@@ -62,6 +71,8 @@ impl Backups {
             pg_user,
             pg_socket,
             pgdata,
+            pg_bin,
+            major: std::sync::Mutex::new(major),
             running: Mutex::new(()),
             verifying: Mutex::new(()),
         }
@@ -73,8 +84,9 @@ impl Backups {
             ("PGHOST".to_owned(), self.pg_socket.clone()),
             ("PGUSER".to_owned(), "postgres".to_owned()),
         ];
+        let major = *self.major.lock().expect("major lock");
         if cfg.backup.enabled {
-            vars.extend(env(cfg, &self.secrets_dir)?);
+            vars.extend(env(cfg, &self.secrets_dir, major)?);
         } else {
             vars.push(("ANASTRO_BACKUP".into(), "off".into()));
         }
@@ -90,7 +102,7 @@ impl Backups {
             .or_else(|_| std::fs::metadata(self.pgdata.parent().unwrap_or(Path::new("/"))))
             .map_err(|e| anyhow::anyhow!("{}: {e}", self.pgdata.display()))?;
         if cfg.backup.enabled
-            && let Some(dir) = local_dir(cfg)
+            && let Some(dir) = local_dir(cfg, major)
         {
             std::fs::create_dir_all(&dir)?;
             chown(&dir, Some(owner.uid()), Some(owner.gid()))?;
@@ -123,7 +135,7 @@ impl Backups {
 
 /// WAL-G's settings for the backups store (§7.2, §12.2): objects go under
 /// `<prefix><cluster id>/wal-g/`.
-fn env(cfg: &Config, secrets: &Path) -> anyhow::Result<Vec<(String, String)>> {
+fn env(cfg: &Config, secrets: &Path, major: Option<u32>) -> anyhow::Result<Vec<(String, String)>> {
     let name = cfg
         .backup
         .store
@@ -133,13 +145,16 @@ fn env(cfg: &Config, secrets: &Path) -> anyhow::Result<Vec<(String, String)>> {
         .storage
         .get(name)
         .ok_or_else(|| anyhow::anyhow!("no [storage.{name}]"))?;
-    let id = &cfg.cluster.id;
+    let id = match major {
+        Some(m) => format!("{}/pg{m}", cfg.cluster.id),
+        None => cfg.cluster.id.clone(),
+    };
     let mut vars: Vec<(String, String)> = Vec::new();
     let mut set = |k: &str, v: String| vars.push((k.to_owned(), v));
     match store.provider {
         StoreProvider::Local => set(
             "WALG_FILE_PREFIX",
-            local_dir(cfg)
+            local_dir(cfg, major)
                 .expect("local store")
                 .to_string_lossy()
                 .into_owned(),
@@ -192,13 +207,17 @@ fn env(cfg: &Config, secrets: &Path) -> anyhow::Result<Vec<(String, String)>> {
     Ok(vars)
 }
 
-fn local_dir(cfg: &Config) -> Option<PathBuf> {
+fn local_dir(cfg: &Config, major: Option<u32>) -> Option<PathBuf> {
     let store = cfg.storage.get(cfg.backup.store.as_deref()?)?;
     let path = store
         .path
         .as_deref()
         .filter(|_| store.provider == StoreProvider::Local)?;
-    Some(PathBuf::from(path).join(&cfg.cluster.id).join("wal-g"))
+    let mut dir = PathBuf::from(path).join(&cfg.cluster.id);
+    if let Some(m) = major {
+        dir = dir.join(format!("pg{m}"));
+    }
+    Some(dir.join("wal-g"))
 }
 
 fn read_secret(dir: &Path, secret: &SecretRef) -> anyhow::Result<String> {
@@ -266,7 +285,7 @@ async fn backup_now(State(state): State<NodeState>) -> Result<Json<BaseBackup>, 
     Ok(Json(base_backup(&state).await?))
 }
 
-async fn base_backup(state: &NodeState) -> Result<BaseBackup, ApiError> {
+pub(super) async fn base_backup(state: &NodeState) -> Result<BaseBackup, ApiError> {
     let b = backups(state)?;
     let cfg = state.config.config().ok_or_else(super::config::no_config)?;
     if !cfg.backup.enabled {
@@ -538,7 +557,8 @@ mod tests {
             pitr_window = "7d"
             encryption_key = "secret:key"
         "#);
-        let vars: std::collections::BTreeMap<_, _> = env(&s3, &dir).unwrap().into_iter().collect();
+        let vars: std::collections::BTreeMap<_, _> =
+            env(&s3, &dir, None).unwrap().into_iter().collect();
         assert_eq!(vars["WALG_S3_PREFIX"], "s3://b/pg/c_1/wal-g");
         assert_eq!(vars["AWS_ENDPOINT"], "http://10.0.0.9:9000");
         assert_eq!(vars["AWS_REGION"], "us-east-1");
@@ -555,7 +575,7 @@ mod tests {
             enabled = true
             store = "backups"
         "#);
-        let vars = env(&local, &dir).unwrap();
+        let vars = env(&local, &dir, None).unwrap();
         assert_eq!(
             vars,
             [

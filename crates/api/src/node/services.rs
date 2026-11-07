@@ -4,7 +4,7 @@
 //! etcd, `apid` and the relay are installed but dormant. `machined` renders
 //! their settings from the config it holds and starts the ones this node needs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::os::unix::fs::{PermissionsExt, chown};
 use std::path::{Path, PathBuf};
@@ -28,8 +28,15 @@ pub struct Layout {
     pub run_dir: PathBuf,
     /// Secrets as files: `secret:a/b` is `a/b` (§8).
     pub secrets_dir: PathBuf,
-    /// Postgres binaries, for Patroni.
+    /// The image's own Postgres binaries, for Patroni.
     pub postgres_bin: PathBuf,
+    /// Every Postgres major the image ships, and its binaries (§6.5).
+    pub postgres_majors: BTreeMap<u32, PathBuf>,
+    /// The image's Postgres settings (`postgresql.conf`), for a major the
+    /// stock unit wasn't built for.
+    pub postgres_conf: PathBuf,
+    /// Which major the node runs, and any major upgrade under way (on /var).
+    pub postgres_state: PathBuf,
     /// Creates `apid`'s role and database once Patroni has bootstrapped.
     pub post_bootstrap: PathBuf,
     /// Postgres's archive command runs it: `<walg> wal-push %p`.
@@ -50,8 +57,11 @@ pub struct Layout {
 
 /// Postgres's data directory under Patroni.
 pub const PATRONI_PGDATA: &str = "/var/lib/patroni/pgdata";
-/// Postgres's data directory in single mode (the NixOS default).
-pub const SINGLE_PGDATA: &str = "/var/lib/postgresql/17";
+/// Postgres's data directories in single mode: one per major, as NixOS lays
+/// them out.
+pub fn single_pgdata(major: u32) -> PathBuf {
+    PathBuf::from(format!("/var/lib/postgresql/{major}"))
+}
 
 /// Ports reachable from `network.private.cidr` only (§11.1).
 const PRIVATE_PORTS: &str = "5432, 8008, 2379, 2380, 3340";
@@ -86,6 +96,10 @@ pub struct Plan {
     /// In HA, every control-plane node's name and private address, this one's
     /// included.
     pub peers: Vec<(String, String)>,
+    /// The Postgres major it runs, its binaries and data directory.
+    pub major: u32,
+    pub pg_bin: PathBuf,
+    pub pgdata: PathBuf,
 }
 
 impl Plan {
@@ -106,13 +120,15 @@ impl Plan {
             "/run/postgresql"
         }
     }
+}
 
-    pub fn pgdata(&self) -> &'static str {
-        if self.ha {
-            PATRONI_PGDATA
-        } else {
-            SINGLE_PGDATA
-        }
+impl Layout {
+    /// The major the image's own unit runs.
+    pub fn default_major(&self) -> u32 {
+        self.postgres_majors
+            .iter()
+            .find(|(_, bin)| **bin == self.postgres_bin)
+            .map_or(0, |(m, _)| *m)
     }
 }
 
@@ -149,6 +165,17 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
     let mut files = Vec::new();
     let mut services = Vec::new();
     let mut apid_env = vec![("ANASTRO_NODE_NAME", node.name.clone())];
+    // Major upgrades are single-mode only so far: Patroni runs the image's.
+    let major = if ha {
+        layout.default_major()
+    } else {
+        super::pg_upgrade::active(layout)
+    };
+    let pg_bin = layout
+        .postgres_majors
+        .get(&major)
+        .cloned()
+        .unwrap_or_else(|| layout.postgres_bin.clone());
     let mut cluster = Vec::new();
 
     if ha {
@@ -264,6 +291,30 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
             "postgres:///anastro?host=/run/postgresql&user=anastro".into(),
         ));
         services.push(("postgres".into(), POSTGRESQL.into()));
+        // The stock unit runs the image's own major. Another one, after a
+        // major upgrade (§6.5), runs from its own binaries and data
+        // directory, with the image's settings; its pre-start (initdb of the
+        // stock major) is dropped.
+        let content = if major == layout.default_major() {
+            "# The image's own Postgres major.\n".to_owned()
+        } else {
+            let dir = single_pgdata(major);
+            format!(
+                "[Unit]\nRequiresMountsFor={dir}\n[Service]\nEnvironment=PGDATA={dir}\nStateDirectory=postgresql/{major}\nExecStartPre=\nExecStart=\nExecStart={bin} -c config_file={conf}\n",
+                dir = dir.display(),
+                bin = pg_bin.join("postgres").display(),
+                conf = layout.postgres_conf.display(),
+            )
+        };
+        files.push(File {
+            path: layout
+                .unit_dir
+                .join(format!("{POSTGRESQL}.d/60-anastro-major.conf")),
+            content,
+            mode: 0o644,
+            group: None,
+            unit: Some(POSTGRESQL),
+        });
     }
 
     files.push(File {
@@ -332,6 +383,13 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         firewall,
         secure_boot: node.boot.secure_boot,
         peers: cluster,
+        major,
+        pg_bin,
+        pgdata: if ha {
+            PATRONI_PGDATA.into()
+        } else {
+            single_pgdata(major)
+        },
     })
 }
 
@@ -795,6 +853,9 @@ mod tests {
             run_dir: "/run/anastro".into(),
             secrets_dir: secrets.into(),
             postgres_bin: "/pg/bin".into(),
+            postgres_majors: BTreeMap::from([(17, "/pg/bin".into()), (18, "/pg18/bin".into())]),
+            postgres_conf: "/pg.conf".into(),
+            postgres_state: "/nonexistent/postgres.json".into(),
             post_bootstrap: "/pb".into(),
             walg: "/walg".into(),
             sysupdate: "/sysupdate".into(),

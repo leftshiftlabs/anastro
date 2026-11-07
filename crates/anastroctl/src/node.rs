@@ -1,7 +1,8 @@
 //! Node operations over `anastro/node/1` (§5.4).
 
 use anastro_api_types::{
-    BackupStatus, BackupVerification, BaseBackup, EtcdMember, LogEntry, NodeVersion, PostgresMode,
+    BackupStatus, BackupVerification, BaseBackup, EtcdMember, LogEntry, NodeVersion,
+    PgUpgradeCutover, PgUpgradePlan, PgUpgradeRequest, PgUpgradeStatus, PostgresMode,
     PostgresStatus, RestoreRelease, RestoreRequest, RestoreResult, RestoreStep, ServiceInfo,
     Switchover, SwitchoverResult,
 };
@@ -265,6 +266,109 @@ pub async fn etcd_remove_member(session: &Session, name: &str) -> anyhow::Result
         }
     }
     Err(last.unwrap_or_else(|| anyhow::anyhow!("no other node to ask")))
+}
+
+pub enum PgUpgrade {
+    Plan(u32),
+    Start(u32),
+    Status,
+    Cutover,
+    Rollback,
+    Finish,
+    Abort,
+}
+
+/// A Postgres major upgrade (§6.5), on the one node of a single-mode cluster.
+pub async fn pg_upgrade(session: &Session, cmd: PgUpgrade) -> anyhow::Result<()> {
+    let path = "/v1/postgres/upgrade";
+    let post = |sub: &'static str| format!("{path}/{sub}");
+    match cmd {
+        PgUpgrade::Plan(to) => {
+            let p: PgUpgradePlan = session
+                .call_node(None, Method::GET, &format!("{path}/plan?to={to}"), None)
+                .await?;
+            println!(
+                "Postgres {} -> {}: {}",
+                p.from,
+                p.to,
+                if p.ok { "ready" } else { "not ready" }
+            );
+            for c in &p.checks {
+                println!(
+                    "  {} {}: {}",
+                    if c.ok { "ok" } else { "FAILED" },
+                    c.name,
+                    c.detail
+                );
+            }
+            if !p.ok {
+                bail!("preflight failed");
+            }
+        }
+        PgUpgrade::Start(to) => {
+            let body = serde_json::to_value(PgUpgradeRequest { to })?;
+            let s: PgUpgradeStatus = session
+                .call_node(None, Method::POST, path, Some(&body))
+                .await?;
+            print_pg_upgrade(&s);
+        }
+        PgUpgrade::Status => {
+            let s: PgUpgradeStatus = session.call_node(None, Method::GET, path, None).await?;
+            print_pg_upgrade(&s);
+        }
+        PgUpgrade::Cutover | PgUpgrade::Rollback => {
+            let sub = if matches!(cmd, PgUpgrade::Cutover) {
+                "cutover"
+            } else {
+                "rollback"
+            };
+            let c: PgUpgradeCutover = session
+                .call_node(None, Method::POST, &post(sub), None)
+                .await?;
+            println!(
+                "writes moved from Postgres {} to {} at {}; they paused {} ms",
+                c.from, c.to, c.lsn, c.pause_ms
+            );
+        }
+        PgUpgrade::Finish | PgUpgrade::Abort => {
+            let sub = if matches!(cmd, PgUpgrade::Finish) {
+                "finish"
+            } else {
+                "abort"
+            };
+            let s: PgUpgradeStatus = session
+                .call_node(None, Method::POST, &post(sub), None)
+                .await?;
+            print_pg_upgrade(&s);
+        }
+    }
+    Ok(())
+}
+
+fn print_pg_upgrade(s: &PgUpgradeStatus) {
+    match (s.from, s.to, s.phase) {
+        (Some(from), Some(to), Some(phase)) => {
+            let phase = match phase {
+                anastro_api_types::PgUpgradePhase::Replicating => {
+                    format!("Postgres {to} follows {from}")
+                }
+                anastro_api_types::PgUpgradePhase::CutOver => {
+                    format!("cut over: writes go to {to}; {from} follows it for a rollback")
+                }
+            };
+            println!("{phase}");
+            println!(
+                "  tables copied: {}/{}; lag: {}",
+                s.tables_ready,
+                s.tables,
+                s.lag_bytes.map_or("-".into(), |l| format!("{l} bytes"))
+            );
+            for d in &s.differing {
+                println!("  differs: {d}");
+            }
+        }
+        _ => println!("Postgres {}; no major upgrade under way", s.active),
+    }
 }
 
 /// Verify the newest base backup on `node`, by default the node the cluster

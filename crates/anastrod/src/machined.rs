@@ -95,6 +95,18 @@ pub struct Args {
     )]
     postgres_bin: Option<PathBuf>,
 
+    /// Every Postgres major the image ships: `17=/nix/store/…/bin,18=…` (§6.5).
+    #[arg(long, env = "ANASTRO_POSTGRES_MAJORS", value_parser = majors, default_value = "")]
+    postgres_majors: std::collections::BTreeMap<u32, PathBuf>,
+
+    /// The image's Postgres settings, for a major its stock unit wasn't built for.
+    #[arg(
+        long,
+        env = "ANASTRO_POSTGRES_CONF",
+        required_if_eq("manage_services", "true")
+    )]
+    postgres_conf: Option<PathBuf>,
+
     /// Run by Patroni once it has bootstrapped: creates `apid`'s role.
     #[arg(
         long,
@@ -156,6 +168,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         run_dir: args.run_dir.clone(),
         secrets_dir: args.secrets_dir.clone(),
         postgres_bin: args.postgres_bin.clone().expect("required"),
+        postgres_majors: args.postgres_majors.clone(),
+        postgres_conf: args.postgres_conf.clone().expect("required"),
+        postgres_state: args.config_state.with_file_name("postgres.json"),
         post_bootstrap: args.post_bootstrap.clone().expect("required"),
         walg: args.walg.clone().expect("required"),
         sysupdate: args.sysupdate.clone().expect("required"),
@@ -260,6 +275,10 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     spawn_converge(state.clone());
     if state.layout.is_some() {
         spawn_alerts(state.clone());
+        tokio::spawn({
+            let state = state.clone();
+            async move { anastro_api::node::resume_pg_upgrade(&state).await }
+        });
     }
     let router = serve(&args, &net, state, true).await?;
 
@@ -369,7 +388,9 @@ fn node_state(
             layout.secrets_dir.clone(),
             plan.pg_user().into(),
             plan.pg_socket().into(),
-            plan.pgdata().into(),
+            plan.pgdata.clone(),
+            plan.pg_bin.clone(),
+            Some(plan.major).filter(|m| *m != layout.default_major()),
         ))),
         layout: Some(Arc::new(layout)),
         secrets: None,
@@ -596,4 +617,14 @@ fn follow(path: PathBuf) -> (watch::Receiver<Arc<Snapshot>>, watch::Receiver<End
         }
     });
     (ids_rx, set_rx)
+}
+
+fn majors(s: &str) -> Result<std::collections::BTreeMap<u32, PathBuf>, String> {
+    s.split(',')
+        .filter(|e| !e.is_empty())
+        .map(|e| {
+            let (m, bin) = e.split_once('=').ok_or("<major>=<bin dir>,…")?;
+            Ok((m.parse().map_err(|e| format!("{m}: {e}"))?, bin.into()))
+        })
+        .collect()
 }

@@ -475,6 +475,62 @@ pub struct VerifyCheck {
     pub detail: String,
 }
 
+/// Where a Postgres major upgrade is (§6.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PgUpgradePhase {
+    /// Green follows blue; writes go to blue.
+    Replicating,
+    /// Writes go to green; blue follows it, for a rollback.
+    CutOver,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PgUpgradeRequest {
+    /// The major to upgrade to.
+    pub to: u32,
+}
+
+/// What would stop a major upgrade.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PgUpgradePlan {
+    pub from: u32,
+    pub to: u32,
+    /// Every check passed.
+    pub ok: bool,
+    pub checks: Vec<VerifyCheck>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PgUpgradeStatus {
+    /// The major writes go to.
+    pub active: u32,
+    pub from: Option<u32>,
+    pub to: Option<u32>,
+    pub phase: Option<PgUpgradePhase>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub started_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub cut_over_at: Option<OffsetDateTime>,
+    /// Tables the following instance subscribes to, and those it has copied.
+    pub tables: u64,
+    pub tables_ready: u64,
+    /// How far the following instance is behind, in WAL bytes.
+    pub lag_bytes: Option<i64>,
+    /// Tables whose row counts differ between the two.
+    pub differing: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PgUpgradeCutover {
+    pub from: u32,
+    pub to: u32,
+    /// The last LSN written before the switch.
+    pub lsn: String,
+    /// How long writes paused.
+    pub pause_ms: u64,
+}
+
 /// Replace this node's database with one restored from the backups store (§7.4).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct RestoreRequest {

@@ -83,8 +83,18 @@ ctl *args:
     ANASTROCONFIG="${ANASTROCONFIG:-{{justfile_directory()}}/.data/cluster/anastroconfig.toml}" cargo run -q -p anastroctl -- {{args}}
 
 # Run a NixOS VM test from nix/tests (single, ha).
+# Each run has its own temp dir (VM state and the VLAN's sockets), so several
+# can run at once; the driver is rooted so a GC can't take it mid-run; and on
+# macOS the host stays awake, since VM clocks drift apart across a sleep.
+# Run one VM test (nix/tests/<name>.py), safely beside others.
 vm-test name:
-    nix run .#vmTests.{{name}}.driver
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/anastro-vm-{{name}}.XXXXXX")
+    trap 'rm -rf "$dir"' EXIT
+    nix build .#vmTests.{{name}}.driver -o "$dir/driver"
+    awake=$(command -v caffeinate >/dev/null && echo "caffeinate -i" || true)
+    TMPDIR="$dir" $awake "$dir/driver/bin/nixos-test-driver" --no-interactive
 
 # Same VMs with a Python REPL: start_all(), cp1.shell_interact(), cp1.crash(), test_script() ...
 vm-repl name:
