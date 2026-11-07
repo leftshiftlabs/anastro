@@ -125,6 +125,10 @@ let
       # The dev age identity, which decrypts the clusters' secrets.age for
       # `anastroctl unseal` (§8). Publicly known: VMs only.
       environment.etc."anastro-dev/age.key".source = ./dev/age.key;
+      # The dev PCR key, for tests that sign PCR 11 values as a UKI would.
+      environment.etc."anastro-dev/tpm2-pcr-private-key.pem" = lib.mkIf (!dev) {
+        source = ./dev/secureboot/tpm2-pcr-private-key.pem;
+      };
     };
 in
 pkgs.testers.runNixOSTest {
@@ -141,6 +145,9 @@ pkgs.testers.runNixOSTest {
       environment.systemPackages = [
         pkgs.curl
         pkgs.jq
+        # For checking /var's LUKS header and TPM policy.
+        pkgs.cryptsetup
+        pkgs.openssl
       ];
     };
 

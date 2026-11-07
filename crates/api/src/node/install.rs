@@ -1,7 +1,8 @@
 //! Installing (§3.4): booted from the installer, a node writes the image to its
 //! `node.install_disk` with systemd-repart (the installer's payload: the ESP,
 //! store slots A and B, and /var holding the node's key and config, encrypted
-//! with a key the machine's TPM seals to the Secure Boot state). Slot A is
+//! with a key the machine's TPM seals to the Secure Boot state and the image's
+//! signed PCR 11 policy). Slot A is
 //! the installer's own store and hash partitions, block for block, under the
 //! UUIDs the installed UKI finds them by; the ESP's files are the installer
 //! ESP's `/anastro`. It then makes the disk the first boot entry, and reboots
@@ -80,6 +81,11 @@ pub async fn install(cfg: &Config, payload: &Path) -> anyhow::Result<PathBuf> {
         ),
     )?;
 
+    // How /var's key is sealed: to PCR 7, and to the image's signed PCR 11
+    // policy when it has one (the payload's systemd-repart options).
+    let tpm2 = std::fs::read_to_string(payload.join("tpm2-args"))
+        .context("reading the payload's tpm2-args")?;
+
     tracing::warn!(disk = %disk.display(), "installing: erasing the disk");
     run(Command::new("mount")
         .args(["-o", "ro"])
@@ -88,12 +94,8 @@ pub async fn install(cfg: &Config, payload: &Path) -> anyhow::Result<PathBuf> {
     .await?;
     let written = run(Command::new("systemd-repart")
         .arg(format!("--definitions={}", defs.display()))
-        .args([
-            "--dry-run=no",
-            "--empty=force",
-            "--discard=no",
-            "--tpm2-pcrs=7",
-        ])
+        .args(["--dry-run=no", "--empty=force", "--discard=no"])
+        .args(tpm2.lines())
         .arg(&disk))
     .await;
     let finished = async {
