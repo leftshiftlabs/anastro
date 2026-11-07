@@ -1015,7 +1015,7 @@ A rolling upgrade or reboot never stops a machine. The pattern is a Kubernetes n
 | A running `bash` call, terminals, port forwards | Kept: the guest agent holds each command and terminal session by ID and buffers its output; the host agent's vsock connections reset in the move and reconnect from the new host, resuming each stream at its last offset. A command is never re-run (§14.10). |
 | The machine's address and inbound traffic | Kept: the address is the machine's, not the host's; the new host routes it and announces it (virtio-net `GUEST_ANNOUNCE`), and inbound paths (previews, ingress, terminals) reach the machine through `apid` and the host agent by machine ID, not by host |
 | The workspace and its RW lease | Kept: `dwfsd`'s state moves with the machine, and the lease moves with an epoch bump (§13.7) |
-| The guest's own outbound TCP connections | **Reset:** the old host's NAT state doesn't move. Retrying clients (git, package managers, the model APIs) carry on. Keeping them needs an egress path that doesn't change host (an egress gateway); not in v1. |
+| The guest's own outbound TCP connections | **Reset:** the old host's NAT state doesn't move. Retrying clients (git, package managers, the model APIs) carry on. Keeping them needs an egress path that doesn't change host (an egress gateway); not in v1 (§21). |
 
 **Migration groups.** Cloud Hypervisor passes the host's CPU features to the guest, so a machine moves only between hosts that report the same CPU model and feature set (the host agent reports it in its inventory) and the same architecture. Each such set is a migration group; capacity is checked per group.
 
@@ -2508,5 +2508,6 @@ anastroctl secrets list <project>                         # names, sources, last
 - **Other git hosts:** GitHub Enterprise Server, GitLab, Gitea. v1 supports GitHub.com through the GitHub App; the integration interface stays generic.
 - **Bring-your-own bucket per org.** One workspaces bucket per cluster in v1; the store abstraction and object layout already allow an org → store mapping later without format changes.
 - **Offline LAN moves.** Moving a machine always needs the control plane (lease) and the key provider (keys), even when data goes directly between two hosts.
+- **Egress gateway for live moves.** A machine's outbound TCP connections reset when it live-moves (§9.6), because the old host's NAT state stays behind. Keeping them needs an egress path that doesn't change host: a gateway the machine's traffic leaves through, or NAT state moved along with the machine.
 - **Witness nodes.** Control planes are 1, 3 or 5 full nodes; no etcd-only tie-breaker role.
 - **Per-platform layers** (§13.16) and **FSKit** (§13.15).
