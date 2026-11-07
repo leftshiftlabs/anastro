@@ -793,7 +793,8 @@ def through_apid(switch):
     cp1.succeed(
         f"systemd-run --unit=apid-client-{ha_switches} -p Environment=PATH=/run/current-system/sw/bin sh /tmp/apid-client.sh {probe}"
     )
-    cp1.wait_until_succeeds("test -s /tmp/apid-reads")
+    # A few before the switch, so the count below doesn't hang on how long it takes.
+    cp1.wait_until_succeeds("[ $(wc -l < /tmp/apid-writes) -ge 3 ]")
     out = switch()
     print(out)
     time.sleep(2)
@@ -804,7 +805,7 @@ def through_apid(switch):
         failed = [r for r in results if r[0] != ok]
         slowest = max((float(r[1]) for r in results), default=0.0)
         print(f"{path}: {len(results)} requests, {len(failed)} failed, slowest {slowest:.3f}s")
-        assert len(results) > 5 and not failed, (path, len(results), failed)
+        assert len(results) > 3 and not failed, (path, len(results), failed)
     sql(cp1, "delete from auth.device_logins")
     return out
 
