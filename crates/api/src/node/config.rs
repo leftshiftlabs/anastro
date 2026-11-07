@@ -21,8 +21,8 @@ use tokio::sync::{Mutex, watch};
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use super::NodeState;
 use super::postgres::{self, Postgres};
+use super::{NodeState, etcd, services};
 use crate::ApiError;
 
 /// The config a node runs.
@@ -237,7 +237,7 @@ async fn config_diff(
     responses(
         (status = 200, body = ConfigApplied),
         (status = 403, description = "Not signed by a trusted operator key", body = Problem),
-        (status = 409, description = "Older than the node's config, or a change it can't apply", body = Problem),
+        (status = 409, description = "Older than the node's config, a change it can't apply, or a reboot that would cost etcd its quorum", body = Problem),
         (status = 422, description = "Not a valid config for this node", body = Problem),
     )
 )]
@@ -300,10 +300,16 @@ async fn apply_config(
     }))
 }
 
-/// Before rebooting: if this node's Postgres is the primary, switch over so
-/// the cluster doesn't wait out a failover. Everything else takes the new
-/// config as the node boots.
+/// Before rebooting: refuse if etcd would lose quorum while this node is
+/// down; if this node's Postgres is the primary, switch over so the cluster
+/// doesn't wait out a failover. Everything else takes the new config as the
+/// node boots.
 pub(super) async fn hand_off(state: &NodeState) -> Result<Vec<String>, ApiError> {
+    if let Some(cfg) = state.config.config().filter(services::ha) {
+        etcd::quorum_without(&cfg, &state.node, "rebooting")
+            .await
+            .map_err(|why| ApiError::new(StatusCode::CONFLICT, why))?;
+    }
     let mut actions = Vec::new();
     if let Postgres::Patroni { url, http } = &state.postgres {
         let me = member(url, http).await?;

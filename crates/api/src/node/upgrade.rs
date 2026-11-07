@@ -40,7 +40,7 @@ pub fn router() -> OpenApiRouter<NodeState> {
     responses(
         (status = 200, body = UpgradeResult),
         (status = 403, description = "The release isn't signed by one of the node's operator keys", body = Problem),
-        (status = 409, description = "This node can't be upgraded", body = Problem),
+        (status = 409, description = "This node can't be upgraded, or etcd would lose quorum while it reboots", body = Problem),
         (status = 502, description = "Fetching, checking or writing the release failed", body = Problem),
     )
 )]

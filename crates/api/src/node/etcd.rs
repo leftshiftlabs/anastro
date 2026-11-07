@@ -299,6 +299,59 @@ pub(super) fn peers(cfg: &Config) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The other etcd members keep quorum without this node's: enough of them
+/// are healthy. Asks this node's etcd for the members, or a peer's.
+pub(super) async fn quorum_without(cfg: &Config, node: &str, doing: &str) -> Result<(), String> {
+    let peers = peers(cfg);
+    let mine = peers
+        .iter()
+        .find(|(n, _)| n == node)
+        .map(|(_, a)| format!("http://{a}:2380"));
+    let http = http();
+    let urls = std::iter::once(LOCAL.to_owned()).chain(
+        peers
+            .iter()
+            .filter(|(n, _)| n != node)
+            .map(|(_, a)| format!("http://{a}:2379")),
+    );
+    let mut members = None;
+    for url in urls {
+        if let Ok(m) = list(&http, &url).await {
+            members = Some(m);
+            break;
+        }
+    }
+    let members = named(
+        &members.ok_or("no etcd member answers, so its quorum can't be checked")?,
+        &peers,
+    );
+    let mut up = 0;
+    let others = members
+        .iter()
+        .filter(|m| m.name != node && !mine.as_ref().is_some_and(|u| m.peer_urls.contains(u)));
+    for m in others {
+        for url in &m.client_urls {
+            if healthy(&http, url).await {
+                up += 1;
+                break;
+            }
+        }
+    }
+    keeps_quorum(members.len(), up).map_err(|need| {
+        format!(
+            "{doing} {node} would leave etcd without quorum: {up} other members are healthy, and {need} of {} must be",
+            members.len()
+        )
+    })
+}
+
+/// With `members` in the cluster, `healthy` others are enough for quorum, or
+/// how many it takes.
+fn keeps_quorum(members: usize, healthy: usize) -> Result<(), usize> {
+    let need = members / 2 + 1;
+    if healthy >= need { Ok(()) } else { Err(need) }
+}
+
 fn ha_config(state: &NodeState) -> Result<Config, ApiError> {
     let cfg = state.config.config().ok_or_else(super::config::no_config)?;
     if !services::ha(&cfg) {
@@ -324,6 +377,14 @@ fn unavailable(e: anyhow::Error) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quorum_without_this_member() {
+        assert_eq!(keeps_quorum(3, 2), Ok(()));
+        assert_eq!(keeps_quorum(3, 1), Err(2));
+        assert_eq!(keeps_quorum(5, 3), Ok(()));
+        assert_eq!(keeps_quorum(1, 0), Err(1));
+    }
 
     #[test]
     fn names_members_that_never_started_by_address() {

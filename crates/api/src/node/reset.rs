@@ -9,7 +9,6 @@
 use std::path::{Path, PathBuf};
 
 use anastro_api_types::{Problem, ResetRequest, ResetResult};
-use anastro_config::Config;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -86,7 +85,7 @@ async fn run(state: NodeState, req: ResetRequest) -> Result<ResetResult, ApiErro
     let _applying = state.config.applying.lock().await;
     let mut actions = Vec::new();
     if let Some(cfg) = state.config.config().filter(services::ha) {
-        match quorum(&cfg, &state.node).await {
+        match etcd::quorum_without(&cfg, &state.node, "resetting").await {
             Ok(()) => {}
             Err(why) if req.force => actions.push(format!("{why}; resetting it anyway")),
             Err(why) => return Err(conflict(format!("{why}; pass --force to reset it anyway"))),
@@ -156,59 +155,6 @@ async fn run(state: NodeState, req: ResetRequest) -> Result<ResetResult, ApiErro
         actions,
         rebooting: true,
     })
-}
-
-/// The other etcd members keep quorum without this node's: enough of them
-/// are healthy. Asks this node's etcd for the members, or a peer's.
-async fn quorum(cfg: &Config, node: &str) -> Result<(), String> {
-    let peers = etcd::peers(cfg);
-    let mine = peers
-        .iter()
-        .find(|(n, _)| n == node)
-        .map(|(_, a)| format!("http://{a}:2380"));
-    let http = etcd::http();
-    let urls = std::iter::once(etcd::LOCAL.to_owned()).chain(
-        peers
-            .iter()
-            .filter(|(n, _)| n != node)
-            .map(|(_, a)| format!("http://{a}:2379")),
-    );
-    let mut members = None;
-    for url in urls {
-        if let Ok(m) = etcd::list(&http, &url).await {
-            members = Some(m);
-            break;
-        }
-    }
-    let members = etcd::named(
-        &members.ok_or("no etcd member answers, so its quorum can't be checked")?,
-        &peers,
-    );
-    let mut healthy = 0;
-    let others = members
-        .iter()
-        .filter(|m| m.name != node && !mine.as_ref().is_some_and(|u| m.peer_urls.contains(u)));
-    for m in others {
-        for url in &m.client_urls {
-            if etcd::healthy(&http, url).await {
-                healthy += 1;
-                break;
-            }
-        }
-    }
-    keeps_quorum(members.len(), healthy).map_err(|need| {
-        format!(
-            "resetting {node} would leave etcd without quorum: {healthy} other members are healthy, and {need} of {} must be",
-            members.len()
-        )
-    })
-}
-
-/// With `members` in the cluster, `healthy` others are enough for quorum, or
-/// how many it takes.
-fn keeps_quorum(members: usize, healthy: usize) -> Result<(), usize> {
-    let need = members / 2 + 1;
-    if healthy >= need { Ok(()) } else { Err(need) }
 }
 
 /// Switch over if this node's Postgres is the primary. A Patroni that
@@ -387,14 +333,6 @@ mod tests {
         erase(&reset, true).unwrap();
         assert!(std::fs::read_dir(&state).unwrap().next().is_none());
         std::fs::remove_dir_all(dir).ok();
-    }
-
-    #[test]
-    fn quorum_without_this_member() {
-        assert_eq!(keeps_quorum(3, 2), Ok(()));
-        assert_eq!(keeps_quorum(3, 1), Err(2));
-        assert_eq!(keeps_quorum(5, 3), Ok(()));
-        assert_eq!(keeps_quorum(1, 0), Err(1));
     }
 
     #[test]
