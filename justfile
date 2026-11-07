@@ -79,8 +79,18 @@ cluster *args:
     nix/dev/cluster.sh {{args}}
 
 # anastroctl against the local VM cluster (or $ANASTROCONFIG): `just ctl health`.
+# Its config repo is the cluster's, nix/clusters/<name>, unless -C or $ANASTRO_CONFIG_DIR says otherwise.
 ctl *args:
-    ANASTROCONFIG="${ANASTROCONFIG:-{{justfile_directory()}}/.data/cluster/anastroconfig.toml}" cargo run -q -p anastroctl -- {{args}}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    state="{{justfile_directory()}}/.data/cluster"
+    if [ -z "${ANASTROCONFIG:-}" ]; then
+      export ANASTROCONFIG="$state/anastroconfig.toml"
+      if [ -z "${ANASTRO_CONFIG_DIR:-}" ] && [ -f "$state/name" ]; then
+        export ANASTRO_CONFIG_DIR="{{justfile_directory()}}/nix/clusters/$(cat "$state/name")"
+      fi
+    fi
+    exec cargo run -q -p anastroctl -- {{args}}
 
 # Run a NixOS VM test from nix/tests (single, ha).
 # Each run has its own temp dir (VM state and the VLAN's sockets), so several

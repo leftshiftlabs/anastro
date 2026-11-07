@@ -28,7 +28,7 @@ usage: just cluster <command>
 
 Ports on 127.0.0.1, node n (1-based, name order): ssh 2220+n, apid 8440+n, iroh 7450+n/udp.
 `just ctl health` talks to the nodes over iroh via .data/cluster/anastroconfig.toml.
-`just ctl -C nix/clusters/<name> apply` signs configs with the dev operator key.
+`just ctl apply` signs nix/clusters/<name>'s configs with the dev operator key.
 EOF
 }
 

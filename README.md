@@ -59,7 +59,7 @@ just ctl health          # anastroctl over iroh to every node
 just ctl whoami          # this Mac's device is the bootstrap admin
 just ctl devices list    # approve another device: `anastroctl login` there, `just ctl devices approve <code>` here
 just ctl services        # node API (§5.4): also version, restart, logs -f, postgres status|switchover
-just ctl -C nix/clusters/ha apply --dry-run   # edit the repo, then sign and apply it node by node
+just ctl apply --dry-run   # edit the repo, then sign and apply it node by node
 just ctl backup status    # WAL-G (§7): `backup now` on the primary, `backup verify`, `backup restore -n <node> [--target-time …]`; turn backups on with `apply`
 just cluster ssh cp1     # root shell; e.g. `patronictl list`
 just cluster crash cp1   # hard-kill a VM; `just cluster start cp1` to bring it back
