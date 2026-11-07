@@ -148,7 +148,7 @@ async fn migrate_later(db: anastro_db::Db) {
         tokio::time::sleep(std::time::Duration::from_secs(15)).await;
         match anastro_db::migrate(&db).await {
             Ok(true) => {
-                tracing::info!("ran the migrations the major upgrade held back");
+                tracing::info!("migrations are up to date");
                 return;
             }
             Ok(false) => {}

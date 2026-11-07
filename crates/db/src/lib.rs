@@ -52,10 +52,10 @@ pub const MIGRATIONS_SETTING: &str = "anastro.migrations";
 /// to wait out one under way.
 pub const MIGRATION_LOCK: i64 = 0x616e_6173_7472_6f00;
 
-/// Run pending migrations, unless a major upgrade has frozen them. Returns
-/// whether they're done: false while some wait for the upgrade to end. sqlx
-/// holds a Postgres advisory lock while migrating, so concurrent `apid`
-/// instances are safe (§6.4).
+/// Run pending migrations, unless a major upgrade has frozen them: then none
+/// runs. Returns whether the schema is current: false while migrations wait
+/// for the upgrade to end. sqlx holds a Postgres advisory lock while
+/// migrating, so concurrent `apid` instances are safe (§6.4).
 pub async fn migrate(db: &Db) -> Result<bool, sqlx::migrate::MigrateError> {
     let mut conn = db.pool().acquire().await?;
     sqlx::query("select pg_advisory_lock($1)")
@@ -63,8 +63,8 @@ pub async fn migrate(db: &Db) -> Result<bool, sqlx::migrate::MigrateError> {
         .execute(&mut *conn)
         .await?;
     let result = async {
-        if frozen(&mut conn).await? && pending(&mut conn).await {
-            return Ok(false);
+        if frozen(&mut conn).await? {
+            return Ok(!pending(&mut conn).await);
         }
         // `run` on a borrowed connection can't be spawned: sqlx's "Acquire
         // is not general enough".
