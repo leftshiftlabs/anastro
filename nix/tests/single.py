@@ -225,6 +225,14 @@ with subtest("otlp: a live config change exports metrics and alerts, with a head
     assert otel_metric("anastro.node.healthy")[1] in ("0", "1")
     assert otel_metric("anastro.node.sealed")[1] == "0"
     assert otel_metric("anastro.postgres.primary")[1] == "1"
+    # Postgres's own, from its statistics views, labeled with its role.
+    otel_wait(lambda: otel_metric("anastro.postgres.commits", database="anastro", role="primary")[1] is not None)
+    assert int(otel_metric("anastro.postgres.commits", database="anastro", role="primary")[1]) > 0
+    assert int(otel_metric("anastro.postgres.database_size_bytes", database="anastro", role="primary")[1]) > 0
+    assert otel_metric("anastro.postgres.max_connections")[1] == "250"
+    assert int(otel_metric("anastro.postgres.xid_headroom")[1]) > 2_000_000_000
+    assert int(otel_metric("anastro.postgres.wal_bytes")[1]) > 0
+    assert otel_metric("anastro.postgres.replica_lag_bytes") == (None, None)
     # Raised before the export was on, so not a record.
     assert otel_alerts() == [], otel_alerts()
     # A collector that's down is logged once, and again once it's back.
