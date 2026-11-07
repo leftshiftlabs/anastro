@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anastro_db::PgPool;
+use anastro_db::Db;
 use anastro_db::auth::Identity;
 use anastro_iroh_transport::{EndpointId, render_enrolled, write_atomic};
 
@@ -14,7 +14,7 @@ use anastro_iroh_transport::{EndpointId, render_enrolled, write_atomic};
 const POLL: Duration = Duration::from_secs(2);
 
 pub struct Follow {
-    pub pool: PgPool,
+    pub db: Db,
     /// Who each enrolled endpoint is, for `machined` (`--identities`).
     pub identities_file: Option<PathBuf>,
     /// Where the local relay reads the set (`anastrod relay --enrolled`).
@@ -32,7 +32,7 @@ pub fn follow(f: Follow) {
             if !bootstrapped {
                 bootstrapped = bootstrap(&f).await;
             }
-            match anastro_db::auth::identities(&f.pool).await {
+            match anastro_db::auth::identities(&f.db).await {
                 Ok(current) if last.as_ref() != Some(&current) => {
                     tracing::info!(count = current.len(), "enrolled endpoints changed");
                     publish(&f, &current);
@@ -76,14 +76,14 @@ fn publish(f: &Follow, identities: &BTreeMap<String, Identity>) {
 }
 
 /// Register this node's endpoint ID once `machined` has written it.
-pub fn register_node(pool: PgPool, name: String, id_file: PathBuf) {
+pub fn register_node(db: Db, name: String, id_file: PathBuf) {
     tokio::spawn(async move {
         let mut waiting_logged = false;
         loop {
             match std::fs::read_to_string(&id_file) {
                 Ok(text) => match text.trim().parse::<EndpointId>() {
                     Ok(id) => {
-                        match anastro_db::auth::register_node(&pool, &name, &id.to_string()).await {
+                        match anastro_db::auth::register_node(&db, &name, &id.to_string()).await {
                             Ok(()) => {
                                 tracing::info!(node = name, endpoint_id = %id, "registered this node");
                                 return;
@@ -131,7 +131,7 @@ async fn bootstrap(f: &Follow) -> bool {
             return false;
         }
     };
-    match anastro_db::auth::bootstrap_admin(&f.pool, "admin", &id.to_string()).await {
+    match anastro_db::auth::bootstrap_admin(&f.db, "admin", &id.to_string()).await {
         Ok(true) => {
             tracing::info!(device = %id.fmt_short(), "created the first cluster admin");
             true

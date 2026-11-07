@@ -1,9 +1,12 @@
 //! Postgres access shared by every `anastrod` role (§6).
 
 pub mod auth;
+pub mod control;
+mod pause;
 
 use std::time::Duration;
 
+pub use pause::{Conn, Db, MAX_WAIT, Pause};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions, Connection};
 pub use sqlx::{Error, PgPool};
@@ -17,11 +20,8 @@ const FOLLOW_INTERVAL: Duration = Duration::from_secs(2);
 /// (`postgres://u@cp1:5432,cp2:5432/db?target_session_attrs=read-write`, §6.2):
 /// the first server that satisfies `target_session_attrs` wins, and with
 /// `read-write` a background task repoints the pool after a failover.
-pub async fn connect(url: &str, password: Option<&str>) -> Result<PgPool, sqlx::Error> {
-    let mut target = Target::parse(url)?;
-    if let Some(pw) = password {
-        target.hosts = target.hosts.into_iter().map(|o| o.password(pw)).collect();
-    }
+pub async fn connect(url: &str, password: Option<&str>) -> Result<Db, sqlx::Error> {
+    let target = Target::parse(url)?.with_password(password);
     let primary = target.find().await?;
     let mut opts = PgPoolOptions::new()
         .max_connections(16)
@@ -39,20 +39,22 @@ pub async fn connect(url: &str, password: Option<&str>) -> Result<PgPool, sqlx::
         });
     }
     let pool = opts.connect_with(primary).await?;
-    if target.read_write && target.hosts.len() > 1 {
-        tokio::spawn(follow_primary(pool.clone(), target));
-    }
-    Ok(pool)
+    let db = Db::new(pool, Some(target), password.map(str::to_owned));
+    tokio::spawn(follow_primary(db.clone()));
+    Ok(db)
 }
 
 /// Run pending migrations. sqlx holds a Postgres advisory lock while migrating,
 /// so concurrent `apid` instances are safe (§6.4).
-pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
-    MIGRATOR.run(pool).await
+pub async fn migrate(db: &Db) -> Result<(), sqlx::migrate::MigrateError> {
+    MIGRATOR.run(db.pool()).await
 }
 
-pub async fn ping(pool: &PgPool) -> bool {
-    sqlx::query("select 1").execute(pool).await.is_ok()
+pub async fn ping(db: &Db) -> bool {
+    match db.read().await {
+        Ok(mut conn) => sqlx::query("select 1").execute(&mut *conn).await.is_ok(),
+        Err(_) => false,
+    }
 }
 
 /// Append an event (§6.7). Call inside the same transaction as the state change.
@@ -124,6 +126,13 @@ impl Target {
         Ok(Self { hosts, read_write })
     }
 
+    fn with_password(mut self, password: Option<&str>) -> Self {
+        if let Some(pw) = password {
+            self.hosts = self.hosts.into_iter().map(|o| o.password(pw)).collect();
+        }
+        self
+    }
+
     async fn find(&self) -> Result<PgConnectOptions, sqlx::Error> {
         let mut errors = Vec::new();
         for opts in &self.hosts {
@@ -156,10 +165,14 @@ async fn in_recovery(conn: &mut sqlx::PgConnection) -> Result<bool, sqlx::Error>
 
 /// Patroni may promote another node at any time; keep new pool connections
 /// pointed at whichever host is currently the read-write primary.
-async fn follow_primary(pool: PgPool, target: Target) {
+async fn follow_primary(db: Db) {
+    let pool = db.pool();
     let mut interval = tokio::time::interval(FOLLOW_INTERVAL);
     while !pool.is_closed() {
         interval.tick().await;
+        let Some(target) = db.target().filter(|t| t.read_write && t.hosts.len() > 1) else {
+            continue;
+        };
         let healthy = tokio::time::timeout(PROBE_TIMEOUT, async {
             let mut conn = pool.acquire().await?;
             in_recovery(&mut conn).await

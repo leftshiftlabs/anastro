@@ -6,7 +6,7 @@ pub mod policy;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use anastro_db::PgPool;
+use anastro_db::Db;
 use anastro_db::auth::Identity;
 use anastro_iroh_transport::{EndpointId, EndpointSet, Peer};
 use axum::extract::{MatchedPath, Request, State};
@@ -79,7 +79,7 @@ pub type Snapshot = HashMap<EndpointId, Identity>;
 #[derive(Clone)]
 pub enum Identities {
     /// Look each caller up in Postgres (`apid`).
-    Db(PgPool),
+    Db(Db),
     /// Follow the snapshot `apid` writes (`machined`), so node operations keep
     /// working while Postgres or `apid` is down.
     Snapshot(watch::Receiver<Arc<Snapshot>>),
@@ -108,7 +108,7 @@ pub fn parse_snapshot(text: &str) -> anyhow::Result<Snapshot> {
 pub(crate) struct Gate {
     pub identities: Identities,
     /// Where audit events go; without a database they are logged (§18.7).
-    pub audit: Option<PgPool>,
+    pub audit: Option<Db>,
     pub policies: Arc<Policies>,
     /// The node's operator keys (`machined` only).
     pub operators: Option<watch::Receiver<EndpointSet>>,
@@ -212,8 +212,11 @@ async fn audit(
         "status": status,
         "device": device,
     });
-    if let Err(e) = anastro_db::emit_event(db, "audit.request", &principal.subject(), payload).await
-    {
+    let written = async {
+        let mut conn = db.write().await?;
+        anastro_db::emit_event(&mut *conn, "audit.request", &principal.subject(), payload).await
+    };
+    if let Err(e) = written.await {
         tracing::warn!(error = %e, operation, "writing audit event");
     }
 }

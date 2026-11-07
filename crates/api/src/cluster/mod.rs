@@ -4,7 +4,7 @@ mod auth;
 mod nodes;
 mod system;
 
-use anastro_db::PgPool;
+use anastro_db::Db;
 use axum::http::StatusCode;
 use utoipa::OpenApi;
 use utoipa_axum::router::OpenApiRouter;
@@ -30,7 +30,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(nodes::router())
 }
 
-fn db(state: &AppState) -> Result<&PgPool, ApiError> {
+fn db(state: &AppState) -> Result<&Db, ApiError> {
     state
         .db
         .as_ref()

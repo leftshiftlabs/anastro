@@ -2,7 +2,7 @@
 //! Requests carry a `Peer` extension the way the iroh transport sets it.
 
 use anastro_api::{AppState, ServeOptions, app};
-use anastro_db::PgPool;
+use anastro_db::{Db, PgPool};
 use anastro_iroh_transport::{EndpointId, Peer, SecretKey};
 use axum::Router;
 use axum::body::Body;
@@ -16,7 +16,9 @@ struct Api(Router);
 impl Api {
     fn new(pool: PgPool) -> Self {
         Self(app(
-            AppState { db: Some(pool) },
+            AppState {
+                db: Some(pool.into()),
+            },
             ServeOptions { ui_dir: None },
         ))
     }
@@ -64,13 +66,14 @@ async fn count_events(pool: &PgPool, type_: &str) -> i64 {
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn callers_get_what_their_roles_allow(pool: PgPool) {
+    let db = Db::from(pool.clone());
     let admin = key();
     let node = key();
     let stranger = key();
-    anastro_db::auth::bootstrap_admin(&pool, "admin", &admin.to_string())
+    anastro_db::auth::bootstrap_admin(&db, "admin", &admin.to_string())
         .await
         .unwrap();
-    anastro_db::auth::register_node(&pool, "cp1", &node.to_string())
+    anastro_db::auth::register_node(&db, "cp1", &node.to_string())
         .await
         .unwrap();
     let api = Api::new(pool.clone());
@@ -121,9 +124,10 @@ async fn callers_get_what_their_roles_allow(pool: PgPool) {
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn new_device_login_approval_and_revocation(pool: PgPool) {
+    let db = Db::from(pool.clone());
     let laptop = key();
     let phone = key();
-    anastro_db::auth::bootstrap_admin(&pool, "admin", &laptop.to_string())
+    anastro_db::auth::bootstrap_admin(&db, "admin", &laptop.to_string())
         .await
         .unwrap();
     let api = Api::new(pool.clone());
@@ -238,9 +242,10 @@ async fn new_device_login_approval_and_revocation(pool: PgPool) {
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn users_cannot_revoke_each_others_devices(pool: PgPool) {
+    let db = Db::from(pool.clone());
     let admin = key();
     let other = key();
-    anastro_db::auth::bootstrap_admin(&pool, "admin", &admin.to_string())
+    anastro_db::auth::bootstrap_admin(&db, "admin", &admin.to_string())
         .await
         .unwrap();
     let mut tx = pool.begin().await.unwrap();

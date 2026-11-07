@@ -53,6 +53,8 @@ pub struct Layout {
     pub unit_dir: PathBuf,
     /// systemd-networkd runtime files (`/run/systemd/network`).
     pub network_dir: PathBuf,
+    /// `apid`'s control socket: a cutover pauses its writes through it (§6.2).
+    pub apid_control: PathBuf,
 }
 
 /// Postgres's data directory under Patroni.
@@ -863,6 +865,7 @@ mod tests {
             restore_hold: "/hold".into(),
             unit_dir: "/run/systemd/system".into(),
             network_dir: "/run/systemd/network".into(),
+            apid_control: "/run/anastro-apid/control.sock".into(),
         }
     }
 

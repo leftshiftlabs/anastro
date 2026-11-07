@@ -2,11 +2,12 @@
 //! Single mode so far. Blue is the running major; green, the new one, is
 //! made beside it (its own data directory, a transient unit on port 5433,
 //! not archiving), given blue's roles and schema, and subscribed to a
-//! publication of every table. At cutover `apid` stops, blue turns
-//! read-only, green applies up to blue's last LSN and takes its sequences,
-//! and `postgresql.service` restarts on green, archiving under its own WAL-G
-//! prefix. Blue then runs on 5433, subscribed to green, so a rollback loses
-//! nothing written since; `finish` drops it.
+//! publication of every table. At cutover `apid`'s writes pause (§6.2),
+//! blue turns read-only, green applies up to blue's last LSN and takes its
+//! sequences, and `postgresql.service` restarts on green, archiving under its
+//! own WAL-G prefix, while `apid` holds its reads too. Blue then runs on
+//! 5433, subscribed to green, so a rollback loses nothing written since;
+//! `finish` drops it.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -15,6 +16,7 @@ use anastro_api_types::{
     PgUpgradeCutover, PgUpgradePhase, PgUpgradePlan, PgUpgradeRequest, PgUpgradeStatus, Problem,
     VerifyCheck,
 };
+use anastro_db::control;
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -26,7 +28,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use super::NodeState;
 use super::backup::{Backups, backups, internal, output};
 use super::restore::{systemctl, why};
-use super::services::{self, APID, Layout, POSTGRESQL, single_pgdata};
+use super::services::{self, Layout, POSTGRESQL, single_pgdata};
 use crate::ApiError;
 
 /// Whichever of blue and green isn't `postgresql.service`.
@@ -759,7 +761,7 @@ async fn switch(state: &NodeState, dir: Direction) -> Result<PgUpgradeCutover, A
 
     tracing::warn!(from, to, "cutting Postgres over: writes pause");
     let paused = Instant::now();
-    systemctl("stop", APID).await?;
+    let mut apid = pause_apid(layout).await?;
     let read_only_at = |port: u16, on: bool| {
         let q = if on {
             "alter system set default_transaction_read_only = on"
@@ -774,6 +776,12 @@ async fn switch(state: &NodeState, dir: Direction) -> Result<PgUpgradeCutover, A
     let read_only = |on: bool| read_only_at(PORT, on);
     let caught_up = async {
         read_only(true).await?;
+        // apid closes its own sessions, so no read of its is cut off.
+        if let Some(c) = &mut apid
+            && let Err(e) = c.hold().await
+        {
+            tracing::warn!(error = %e, "holding apid's reads");
+        }
         // Nothing can commit after this: the sessions left are ended.
         sql(
             b,
@@ -782,6 +790,11 @@ async fn switch(state: &NodeState, dir: Direction) -> Result<PgUpgradeCutover, A
             "select count(pg_terminate_backend(pid)) from pg_stat_activity where backend_type = 'client backend' and pid <> pg_backend_pid()",
         )
         .await?;
+        if let Some(c) = &mut apid
+            && let Err(e) = c.repoint(None).await
+        {
+            tracing::warn!(error = %e, "letting apid's reads go on");
+        }
         let last = sql(b, PORT, "postgres", "select pg_current_wal_lsn()").await?;
         let last = last.trim().to_owned();
         let deadline = Instant::now() + MAX_WRITE_PAUSE;
@@ -820,7 +833,9 @@ async fn switch(state: &NodeState, dir: Direction) -> Result<PgUpgradeCutover, A
         Ok(last) => last,
         Err(e) => {
             read_only(false).await.ok();
-            systemctl("start", APID).await.ok();
+            if let Some(c) = &mut apid {
+                c.resume().await.ok();
+            }
             return Err(e);
         }
     };
@@ -868,6 +883,12 @@ async fn switch(state: &NodeState, dir: Direction) -> Result<PgUpgradeCutover, A
         Direction::Back => st.upgrade = None,
     }
     write(layout, &st)?;
+    // Its reads wait while no Postgres is on 5432.
+    if let Some(c) = &mut apid
+        && let Err(e) = c.hold().await
+    {
+        tracing::warn!(error = %e, "holding apid's reads");
+    }
     systemctl("stop", OTHER).await?;
     systemctl("stop", POSTGRESQL).await?;
     *b.major.lock().expect("major lock") = Some(to).filter(|m| *m != layout.default_major());
@@ -878,6 +899,13 @@ async fn switch(state: &NodeState, dir: Direction) -> Result<PgUpgradeCutover, A
     output(Command::new("systemctl").arg("daemon-reload")).await?;
     systemctl("start", POSTGRESQL).await?;
     wait_ready(b, PORT).await?;
+    // Reads go on, on the instance writes now go to; writes wait for it to
+    // take them.
+    if let Some(c) = &mut apid
+        && let Err(e) = c.repoint(None).await
+    {
+        tracing::warn!(error = %e, "repointing apid");
+    }
 
     match dir {
         // Blue follows green from here, for a rollback.
@@ -901,7 +929,12 @@ async fn switch(state: &NodeState, dir: Direction) -> Result<PgUpgradeCutover, A
             std::fs::remove_dir_all(single_pgdata(from)).ok();
         }
     }
-    systemctl("start", APID).await?;
+    if let Some(c) = &mut apid
+        && let Err(e) = c.resume().await
+    {
+        tracing::warn!(error = %e, "resuming apid's writes");
+    }
+    drop(apid);
     let pause = paused.elapsed();
     tracing::warn!(
         from,
@@ -917,6 +950,26 @@ async fn switch(state: &NodeState, dir: Direction) -> Result<PgUpgradeCutover, A
         lsn: last,
         pause_ms: pause.as_millis() as u64,
     })
+}
+
+/// Pause `apid`'s writes for a cutover (§6.2): they wait rather than fail.
+/// Dropping the client resumes them, so every early return does. None when
+/// `apid` isn't answering: there's nothing to pause.
+async fn pause_apid(layout: &Layout) -> Result<Option<control::Client>, ApiError> {
+    let mut client = match control::Client::connect(&layout.apid_control).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "apid takes no pause: its writes fail during the cutover");
+            return Ok(None);
+        }
+    };
+    client.pause().await.map_err(|e| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("couldn't pause apid's writes ({e}): nothing changed"),
+        )
+    })?;
+    Ok(Some(client))
 }
 
 async fn finish(state: &NodeState) -> Result<PgUpgradeStatus, ApiError> {

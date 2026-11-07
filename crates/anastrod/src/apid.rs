@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anastro_api::{AppState, ServeOptions};
 use anastro_iroh_transport as iroh;
@@ -24,6 +24,11 @@ pub struct Args {
     /// first line of each stream says which peer it came from.
     #[arg(long, env = "ANASTRO_API_SOCKET")]
     socket: Option<PathBuf>,
+
+    /// Unix socket `machined` pauses and repoints the database pool through
+    /// (§6.2). Only root may use it.
+    #[arg(long, env = "ANASTRO_CONTROL_SOCKET")]
+    control_socket: Option<PathBuf>,
 
     /// This node's name; its endpoint ID is registered under it (§11.4).
     #[arg(long, env = "ANASTRO_NODE_NAME", requires = "node_id_file")]
@@ -63,14 +68,14 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 ),
                 None => None,
             };
-            let pool = anastro_db::connect(url, password.as_deref())
+            let db = anastro_db::connect(url, password.as_deref())
                 .await
                 .context("connecting to postgres")?;
-            anastro_db::migrate(&pool)
+            anastro_db::migrate(&db)
                 .await
                 .context("running migrations")?;
             tracing::info!("database ready");
-            Some(pool)
+            Some(db)
         }
         None => {
             tracing::warn!("no database configured");
@@ -85,32 +90,33 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         },
     );
 
-    if let Some(pool) = &db {
+    if let Some(db) = &db {
         if let (Some(name), Some(id_file)) = (&args.node_name, &args.node_id_file) {
-            crate::enrollment::register_node(pool.clone(), name.clone(), id_file.clone());
+            crate::enrollment::register_node(db.clone(), name.clone(), id_file.clone());
         }
         crate::enrollment::follow(crate::enrollment::Follow {
-            pool: pool.clone(),
+            db: db.clone(),
             identities_file: args.identities_file.clone(),
             relay_file: args.relay_enrolled.clone(),
             bootstrap_admin_file: args.bootstrap_admin_file.clone(),
         });
     }
 
+    let control = match (&args.control_socket, &db) {
+        (Some(path), Some(db)) => {
+            let listener = bind_private(path)?;
+            tracing::info!(socket = %path.display(), "taking pause and repoint requests from machined");
+            Some(tokio::spawn(anastro_db::control::serve(
+                listener,
+                db.clone(),
+            )))
+        }
+        _ => None,
+    };
+
     let forwarded = match &args.socket {
         Some(path) => {
-            match std::fs::remove_file(path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
-            }
-            let listener = tokio::net::UnixListener::bind(path)
-                .with_context(|| format!("binding {}", path.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-            }
+            let listener = bind_private(path)?;
             tracing::info!(socket = %path.display(), "serving anastro/api/1 streams from machined");
             Some(tokio::spawn(iroh::serve_forwarded(listener, app.clone())))
         }
@@ -124,8 +130,25 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(crate::shutdown_signal())
         .await?;
-    if let Some(task) = forwarded {
+    for task in [forwarded, control].into_iter().flatten() {
         task.abort();
     }
     Ok(())
+}
+
+/// A Unix socket only apid's user and root can reach.
+fn bind_private(path: &Path) -> anyhow::Result<tokio::net::UnixListener> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
+    }
+    let listener = tokio::net::UnixListener::bind(path)
+        .with_context(|| format!("binding {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(listener)
 }

@@ -56,6 +56,14 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_API_SOCKET")]
     apid_socket: Option<PathBuf>,
 
+    /// `apid`'s control socket, to pause its writes at a Postgres cutover (§6.2).
+    #[arg(
+        long,
+        env = "ANASTRO_APID_CONTROL_SOCKET",
+        default_value = "/run/anastro-apid/control.sock"
+    )]
+    apid_control_socket: PathBuf,
+
     /// Where the node keeps the last config applied to it.
     #[arg(long, env = "ANASTRO_CONFIG_STATE")]
     config_state: PathBuf,
@@ -187,6 +195,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         restore_hold: args.config_state.with_file_name("restore-hold"),
         unit_dir: "/run/systemd/system".into(),
         network_dir: "/run/systemd/network".into(),
+        apid_control: args.apid_control_socket.clone(),
     });
     // The network first: a sealed node must be reachable to be unsealed.
     if let (Some(cfg), Some(layout)) = (&config, &layout) {

@@ -3,11 +3,11 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::emit_event;
+use crate::{Db, emit_event};
 
 pub const CLUSTER_ROLES: [&str; 3] = ["cluster:admin", "cluster:operator", "cluster:viewer"];
 pub const LOGIN_TTL: time::Duration = time::Duration::minutes(10);
@@ -35,11 +35,12 @@ macro_rules! active_device {
     };
 }
 
-pub async fn identify(pool: &PgPool, endpoint_id: &str) -> Result<Option<Identity>, sqlx::Error> {
+pub async fn identify(db: &Db, endpoint_id: &str) -> Result<Option<Identity>, sqlx::Error> {
+    let mut conn = db.read().await?;
     let node: Option<(String,)> =
         sqlx::query_as("select name from auth.nodes where endpoint_id = $1")
             .bind(endpoint_id)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *conn)
             .await?;
     if let Some((name,)) = node {
         return Ok(Some(Identity::Node { name }));
@@ -50,7 +51,7 @@ pub async fn identify(pool: &PgPool, endpoint_id: &str) -> Result<Option<Identit
         active_device!()
     ))
     .bind(endpoint_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
     Ok(user.map(|(id, name, cluster_role)| Identity::User {
         id,
@@ -62,16 +63,17 @@ pub async fn identify(pool: &PgPool, endpoint_id: &str) -> Result<Option<Identit
 
 /// Every endpoint allowed past the iroh handshake and the relays, and who it
 /// is (§11.4): nodes and active devices.
-pub async fn identities(pool: &PgPool) -> Result<BTreeMap<String, Identity>, sqlx::Error> {
+pub async fn identities(db: &Db) -> Result<BTreeMap<String, Identity>, sqlx::Error> {
+    let mut conn = db.read().await?;
     let devices: Vec<(String, Uuid, String, Option<String>)> = sqlx::query_as(concat!(
         "select d.endpoint_id, u.id, u.name, u.cluster_role from auth.devices d \
          join auth.users u on u.id = d.user_id where ",
         active_device!()
     ))
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     let nodes: Vec<(String, String)> = sqlx::query_as("select endpoint_id, name from auth.nodes")
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await?;
     let mut out = BTreeMap::new();
     for (device, id, name, cluster_role) in devices {
@@ -90,12 +92,9 @@ pub async fn identities(pool: &PgPool) -> Result<BTreeMap<String, Identity>, sql
     Ok(out)
 }
 
-pub async fn register_node(
-    pool: &PgPool,
-    name: &str,
-    endpoint_id: &str,
-) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+pub async fn register_node(db: &Db, name: &str, endpoint_id: &str) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
     let previous: Option<(String,)> =
         sqlx::query_as("select endpoint_id from auth.nodes where name = $1")
             .bind(name)
@@ -129,20 +128,18 @@ pub struct Node {
     pub registered_at: OffsetDateTime,
 }
 
-pub async fn list_nodes(pool: &PgPool) -> Result<Vec<Node>, sqlx::Error> {
+pub async fn list_nodes(db: &Db) -> Result<Vec<Node>, sqlx::Error> {
+    let mut conn = db.read().await?;
     sqlx::query_as("select name, endpoint_id, registered_at from auth.nodes order by name")
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await
 }
 
 /// Create the first user, a cluster admin, with `endpoint_id` as their first device
 /// (§18.3). Does nothing once any user exists; returns whether it created one.
-pub async fn bootstrap_admin(
-    pool: &PgPool,
-    name: &str,
-    endpoint_id: &str,
-) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+pub async fn bootstrap_admin(db: &Db, name: &str, endpoint_id: &str) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
     sqlx::query("select pg_advisory_xact_lock(hashtext('auth.bootstrap_admin'))")
         .execute(&mut *tx)
         .await?;
@@ -221,23 +218,21 @@ pub struct Device {
     pub revoked_at: Option<OffsetDateTime>,
 }
 
-pub async fn list_devices(pool: &PgPool, user_id: Uuid) -> Result<Vec<Device>, sqlx::Error> {
+pub async fn list_devices(db: &Db, user_id: Uuid) -> Result<Vec<Device>, sqlx::Error> {
+    let mut conn = db.read().await?;
     sqlx::query_as(
         "select endpoint_id, name, approved_at, expires_at, revoked_at from auth.devices \
          where user_id = $1 order by approved_at",
     )
     .bind(user_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
 }
 
 /// Revoke one of `user_id`'s devices. False if it isn't theirs or is already revoked.
-pub async fn revoke_device(
-    pool: &PgPool,
-    user_id: Uuid,
-    endpoint_id: &str,
-) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+pub async fn revoke_device(db: &Db, user_id: Uuid, endpoint_id: &str) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
     let revoked = sqlx::query(
         "update auth.devices set revoked_at = now() \
          where user_id = $1 and endpoint_id = $2 and revoked_at is null",
@@ -275,11 +270,12 @@ pub enum StartLogin {
 /// Record a device's request to be approved (§18.3). Anyone may call this: the
 /// request grants nothing until a signed-in user approves its code.
 pub async fn start_device_login(
-    pool: &PgPool,
+    db: &Db,
     endpoint_id: &str,
     name: &str,
 ) -> Result<StartLogin, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
     sqlx::query("select pg_advisory_xact_lock(hashtext('auth.device_logins'))")
         .execute(&mut *tx)
         .await?;
@@ -339,12 +335,13 @@ pub enum LoginStatus {
     Expired,
 }
 
-pub async fn device_login_status(pool: &PgPool, id: Uuid) -> Result<LoginStatus, sqlx::Error> {
+pub async fn device_login_status(db: &Db, id: Uuid) -> Result<LoginStatus, sqlx::Error> {
+    let mut conn = db.read().await?;
     let row: Option<(bool, bool)> = sqlx::query_as(
         "select approved_at is not null, expires_at > now() from auth.device_logins where id = $1",
     )
     .bind(id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
     Ok(match row {
         Some((true, _)) => LoginStatus::Approved,
@@ -362,7 +359,7 @@ pub enum Approve {
 
 /// Approve a pending login as a device of `user_id`.
 pub async fn approve_device_login(
-    pool: &PgPool,
+    db: &Db,
     code: &str,
     user_id: Uuid,
     expires_at: Option<OffsetDateTime>,
@@ -370,7 +367,8 @@ pub async fn approve_device_login(
     let Some(code) = normalize_code(code) else {
         return Ok(Approve::NotFound);
     };
-    let mut tx = pool.begin().await?;
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
     let row: Option<(Uuid, String, String)> = sqlx::query_as(
         "select id, endpoint_id, name from auth.device_logins \
          where code = $1 and approved_at is null and expires_at > now() for update",

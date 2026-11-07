@@ -8,7 +8,7 @@ mod problem;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anastro_db::PgPool;
+use anastro_db::Db;
 use axum::Router;
 use tower_http::{services::ServeDir, trace::TraceLayer};
 use utoipa::openapi::OpenApi;
@@ -18,7 +18,7 @@ pub use problem::ApiError;
 
 #[derive(Clone)]
 pub struct AppState {
-    pub db: Option<PgPool>,
+    pub db: Option<Db>,
 }
 
 pub struct ServeOptions {

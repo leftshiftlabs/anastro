@@ -440,16 +440,58 @@ def copied():
     node1.wait_until_succeeds(f"{ctl} postgres upgrade status | grep -qE 'tables copied: ([1-9][0-9]*)/\\1;'", timeout=120)
 
 
-def cutover():
-    out = node1.succeed(f"{ctl} postgres upgrade cutover")
-    print(out)
-    # machined restarts with the major it now runs.
-    node1.wait_until_succeeds(f"{ctl} postgres upgrade status", timeout=60)
-    apid_up()
+# Requests through apid during a switch: a write (an unauthenticated device
+# login) and a read (/healthz), each logged with its status and duration.
+APID_CLIENT = """
+while true; do
+  curl -s -m 60 -o /dev/null -w '%{http_code} %{time_total}\\n' -X POST -H 'content-type: application/json' \\
+    -d '{"endpoint_id": "'"$1"'", "name": "probe"}' http://127.0.0.1:7443/v1/auth/device-logins >> /tmp/apid-writes
+  curl -s -m 60 -o /dev/null -w '%{http_code} %{time_total}\\n' http://127.0.0.1:7443/healthz >> /tmp/apid-reads
+  sleep 0.05
+done
+"""
+switches = 0
+
+
+def through_apid(switch):
+    """Run `switch`, a cutover or a rollback, under requests through apid.
+    apid pauses rather than stops, so none of them fail: they wait."""
+    global switches
+    switches += 1
+    stranger = node1.succeed(f"{ctl} --operator-key /var/lib/operator/stranger.key operator-key id").strip()
+    node1.succeed(f"printf %s {shlex.quote(APID_CLIENT)} > /tmp/apid-client.sh && rm -f /tmp/apid-writes /tmp/apid-reads")
+    node1.succeed(
+        f"systemd-run --unit=apid-client-{switches} -p Environment=PATH=/run/current-system/sw/bin sh /tmp/apid-client.sh {stranger}"
+    )
+    node1.wait_until_succeeds("test -s /tmp/apid-reads")
+    out = switch()
+    node1.succeed("sleep 1")
+    node1.succeed(f"systemctl stop apid-client-{switches}")
+    for path, ok in (("/tmp/apid-writes", "201"), ("/tmp/apid-reads", "200")):
+        results = [line.split() for line in node1.succeed(f"cat {path}").splitlines()]
+        results = [r for r in results if len(r) == 2]
+        failed = [r for r in results if r[0] != ok]
+        assert len(results) > 5 and not failed, (path, len(results), failed)
+        slowest = max(float(r[1]) for r in results)
+        print(f"{path}: {len(results)} requests, none failed, slowest {slowest:.3f}s")
+    # Device logins are capped; these were only ever probes.
+    psql("delete from auth.device_logins", db="anastro")
     return out
 
 
-with subtest("postgres upgrade: 17 to 18 online, rolled back, again, and finished; no acknowledged write lost"):
+def cutover():
+    def switch():
+        out = node1.succeed(f"{ctl} postgres upgrade cutover")
+        print(out)
+        # machined restarts with the major it now runs.
+        node1.wait_until_succeeds(f"{ctl} postgres upgrade status", timeout=60)
+        apid_up()
+        return out
+
+    return through_apid(switch)
+
+
+with subtest("postgres upgrade: 17 to 18 online, rolled back, again, and finished; no acknowledged write lost, no request through apid failed"):
     out = node1.succeed(f"{ctl} postgres upgrade plan --to 18")
     print(out)
     assert "Postgres 17 -> 18: ready" in out, out
@@ -479,7 +521,7 @@ with subtest("postgres upgrade: 17 to 18 online, rolled back, again, and finishe
     print(out)
     assert "passed verification" in out, out
 
-    out = node1.succeed(f"{ctl} postgres upgrade rollback")
+    out = through_apid(lambda: node1.succeed(f"{ctl} postgres upgrade rollback"))
     print(out)
     assert "writes moved from Postgres 18 to 17" in out, out
     node1.wait_until_succeeds(f"{ctl} postgres upgrade status | grep -q 'Postgres 17; no major upgrade under way'", timeout=60)

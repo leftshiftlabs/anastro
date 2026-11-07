@@ -56,6 +56,8 @@ let
   runDir = "/run/anastro";
   identitiesFile = "${cfg.stateDir}/identities.json";
   apiSocket = "/run/anastro-apid/api.sock";
+  # machined pauses apid's writes through it at a Postgres cutover (§6.2).
+  apidControlSocket = "/run/anastro-apid/control.sock";
   # `local` stores (§12.1) live here: Postgres archives into the backups one.
   objectsDir = "/var/lib/anastro-objects";
 
@@ -285,6 +287,7 @@ in
         ANASTRO_CONFIG_STATE = "${nodeStateDir}/config.json";
         ANASTRO_IDENTITIES_FILE = identitiesFile;
         ANASTRO_API_SOCKET = apiSocket;
+        ANASTRO_APID_CONTROL_SOCKET = apidControlSocket;
         ANASTRO_MANAGE_SERVICES = "true";
         ANASTRO_RUN_DIR = runDir;
         ANASTRO_SECRETS_DIR = cfg.secretsDir;
@@ -340,6 +343,7 @@ in
       environment = {
         ANASTRO_LISTEN = cfg.apid.listen;
         ANASTRO_API_SOCKET = apiSocket;
+        ANASTRO_CONTROL_SOCKET = apidControlSocket;
         ANASTRO_NODE_ID_FILE = "${nodeStateDir}/iroh.id";
         ANASTRO_IDENTITIES_FILE = identitiesFile;
         ANASTRO_BOOTSTRAP_ADMIN_FILE = cfg.bootstrapAdminFile;
@@ -355,8 +359,8 @@ in
         Group = "anastro";
         Restart = "always";
         RestartSec = 2;
-        # Only machined (root) can reach the socket: whoever can connect may
-        # claim to be any iroh peer.
+        # Only machined (root) can reach the sockets: whoever can connect to
+        # one may claim to be any iroh peer, or pause the API's writes.
         RuntimeDirectory = "anastro-apid";
         RuntimeDirectoryMode = "0700";
         ReadWritePaths = [
