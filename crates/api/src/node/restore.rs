@@ -32,6 +32,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use super::NodeState;
 use super::backup::{Backups, backups, internal, list, output, psql};
+use super::pg_upgrade;
 use super::services::{self, APID, Layout, PATRONI, POSTGRESQL};
 use crate::ApiError;
 
@@ -155,16 +156,52 @@ async fn run(state: NodeState, req: RestoreRequest) -> Result<RestoreResult, Api
         .running
         .try_lock()
         .map_err(|_| conflict("a base backup is running"))?;
-    b.render(&cfg).map_err(internal)?;
-    let backup = pick(&list(b).await?, req.target_time)?.name.clone();
-
-    tracing::warn!(backup, target = ?req.target_time, "restoring the database");
-    let timeline = if services::ha(&cfg) {
-        restore_ha(b, layout, &cfg, &state.node, &backup, req.target_time).await?
+    let ha = services::ha(&cfg);
+    if !ha && pg_upgrade::under_way(layout) {
+        return Err(conflict(
+            "a Postgres major upgrade is under way: finish, roll back or abort it first",
+        ));
+    }
+    // Before a major upgrade's cutover: the backups of the major it left.
+    let era = if ha {
+        None
     } else {
-        restore_single(b, &backup, req.target_time).await?
+        pg_upgrade::era(layout, req.target_time)
     };
+    let prefix = b.prefix.lock().expect("prefix lock").clone();
+    if let Some(e) = &era {
+        if !layout.postgres_majors.contains_key(&e.major) {
+            return Err(conflict(format!(
+                "that's before the cutover from Postgres {}, which this image no longer ships",
+                e.major
+            )));
+        }
+        *b.prefix.lock().expect("prefix lock") = e.prefix.clone();
+    }
+    let result = async {
+        b.render(&cfg).map_err(internal)?;
+        let backup = pick(&list(b).await?, req.target_time)?.name.clone();
+        tracing::warn!(backup, target = ?req.target_time, major = era.as_ref().map(|e| e.major), "restoring the database");
+        let timeline = if ha {
+            restore_ha(b, layout, &cfg, &state.node, &backup, req.target_time).await?
+        } else {
+            restore_single(b, layout, &cfg, era.as_ref(), &backup, req.target_time).await?
+        };
+        Ok::<_, ApiError>((backup, timeline))
+    }
+    .await;
+    if result.is_err() && era.is_some() {
+        *b.prefix.lock().expect("prefix lock") = prefix;
+        b.render(&cfg).ok();
+    }
+    let (backup, timeline) = result?;
+    if !ha && let Err(e) = pg_upgrade::restored(b).await {
+        tracing::error!(error = ?e.detail, "clearing a major upgrade from the restored database");
+    }
     systemctl("start", APID).await?;
+    if era.is_some() {
+        pg_upgrade::restart_machined();
+    }
     tracing::warn!(backup, timeline, "restored the database");
     Ok(RestoreResult {
         node: state.node.clone(),
@@ -174,8 +211,13 @@ async fn run(state: NodeState, req: RestoreRequest) -> Result<RestoreResult, Api
     })
 }
 
+/// Restore `backup`, of the running major or of `era`'s, which the node then
+/// runs from its own data directory.
 async fn restore_single(
     b: &Backups,
+    layout: &Layout,
+    cfg: &Config,
+    era: Option<&pg_upgrade::Era>,
     backup: &str,
     target: Option<OffsetDateTime>,
 ) -> Result<u32, ApiError> {
@@ -186,7 +228,20 @@ async fn restore_single(
         std::fs::remove_dir_all(&previous).map_err(internal)?;
     }
     std::fs::rename(&b.pgdata, &previous).map_err(internal)?;
-    match recover(b, &previous, backup, target).await {
+    let pgdata = era.map_or_else(|| b.pgdata.clone(), |e| services::single_pgdata(e.major));
+    let mut undo = None;
+    let result = async {
+        if let Some(e) = era {
+            if pgdata.exists() {
+                std::fs::remove_dir_all(&pgdata).map_err(internal)?;
+            }
+            undo = Some(pg_upgrade::enter(layout, e)?);
+            units(cfg, layout).await?;
+        }
+        recover(b, &pgdata, &previous, backup, target).await
+    }
+    .await;
+    match result {
         Ok(timeline) => {
             std::fs::remove_dir_all(&previous).ok();
             Ok(timeline)
@@ -194,7 +249,13 @@ async fn restore_single(
         Err(e) => {
             tracing::error!(error = ?e.detail, "restoring failed; putting the previous database back");
             systemctl("stop", POSTGRESQL).await.ok();
-            std::fs::remove_dir_all(&b.pgdata).ok();
+            std::fs::remove_dir_all(&pgdata).ok();
+            // Before Postgres archives again.
+            if let Some(st) = &undo {
+                pg_upgrade::put_back(layout, b, st);
+                b.render(cfg).ok();
+                units(cfg, layout).await.ok();
+            }
             std::fs::rename(&previous, &b.pgdata).map_err(internal)?;
             systemctl("start", POSTGRESQL).await?;
             systemctl("start", APID).await?;
@@ -487,24 +548,33 @@ pub(super) fn pick(
     })
 }
 
-/// Fetch `backup` into an empty data directory owned like `previous`, replay
-/// the archive to `target`, and wait for the promotion. Returns the timeline
-/// the database now writes on.
+/// Render the node's units for the major it now runs.
+async fn units(cfg: &Config, layout: &Layout) -> Result<(), ApiError> {
+    let plan = services::plan(cfg, layout).map_err(internal)?;
+    services::write(&plan.files).map_err(internal)?;
+    output(Command::new("systemctl").arg("daemon-reload"))
+        .await
+        .map(drop)
+}
+
+/// Fetch `backup` into `pgdata`, a new directory owned like `previous`,
+/// replay the archive to `target`, and wait for the promotion. Returns the
+/// timeline the database now writes on.
 async fn recover(
     b: &Backups,
+    pgdata: &Path,
     previous: &Path,
     backup: &str,
     target: Option<OffsetDateTime>,
 ) -> Result<u32, ApiError> {
     let owner = std::fs::metadata(previous).map_err(internal)?;
     let own = |path: &Path| chown(path, Some(owner.uid()), Some(owner.gid())).map_err(internal);
-    std::fs::create_dir(&b.pgdata).map_err(internal)?;
-    own(&b.pgdata)?;
-    std::fs::set_permissions(&b.pgdata, std::fs::Permissions::from_mode(0o700))
-        .map_err(internal)?;
-    output(&mut b.walg(&["backup-fetch", &b.pgdata.to_string_lossy(), backup])).await?;
+    std::fs::create_dir(pgdata).map_err(internal)?;
+    own(pgdata)?;
+    std::fs::set_permissions(pgdata, std::fs::Permissions::from_mode(0o700)).map_err(internal)?;
+    output(&mut b.walg(&["backup-fetch", &pgdata.to_string_lossy(), backup])).await?;
 
-    let conf = b.pgdata.join("postgresql.auto.conf");
+    let conf = pgdata.join("postgresql.auto.conf");
     let mut settings = format!(
         "restore_command = '{} wal-fetch %f %p'\nrecovery_target_action = 'promote'\nrecovery_target_timeline = 'latest'\n",
         b.walg.display()
@@ -519,7 +589,7 @@ async fn recover(
         .and_then(|mut f| f.write_all(settings.as_bytes()))
         .map_err(internal)?;
     own(&conf)?;
-    let signal = b.pgdata.join("recovery.signal");
+    let signal = pgdata.join("recovery.signal");
     std::fs::write(&signal, "").map_err(internal)?;
     own(&signal)?;
 

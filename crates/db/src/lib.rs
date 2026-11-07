@@ -44,10 +44,69 @@ pub async fn connect(url: &str, password: Option<&str>) -> Result<Db, sqlx::Erro
     Ok(db)
 }
 
-/// Run pending migrations. sqlx holds a Postgres advisory lock while migrating,
-/// so concurrent `apid` instances are safe (§6.4).
-pub async fn migrate(db: &Db) -> Result<(), sqlx::migrate::MigrateError> {
-    MIGRATOR.run(db.pool()).await
+/// A database setting `machined` puts on each database while a major upgrade
+/// replicates it (§6.5): `anastro.migrations = 'frozen'`. Logical replication
+/// carries no DDL, so a migration would leave the two majors' schemas apart.
+pub const MIGRATIONS_SETTING: &str = "anastro.migrations";
+/// Held while migrating. `machined` takes it once it has frozen migrations,
+/// to wait out one under way.
+pub const MIGRATION_LOCK: i64 = 0x616e_6173_7472_6f00;
+
+/// Run pending migrations, unless a major upgrade has frozen them: then none
+/// runs. Returns whether the schema is current: false while migrations wait
+/// for the upgrade to end. sqlx holds a Postgres advisory lock while
+/// migrating, so concurrent `apid` instances are safe (§6.4).
+pub async fn migrate(db: &Db) -> Result<bool, sqlx::migrate::MigrateError> {
+    let mut conn = db.pool().acquire().await?;
+    sqlx::query("select pg_advisory_lock($1)")
+        .bind(MIGRATION_LOCK)
+        .execute(&mut *conn)
+        .await?;
+    let result = async {
+        if frozen(&mut conn).await? {
+            return Ok(!pending(&mut conn).await);
+        }
+        // `run` on a borrowed connection can't be spawned: sqlx's "Acquire
+        // is not general enough".
+        MIGRATOR
+            .run_direct(None, &mut *conn, false)
+            .await
+            .map(|()| true)
+    }
+    .await;
+    sqlx::query("select pg_advisory_unlock($1)")
+        .bind(MIGRATION_LOCK)
+        .execute(&mut *conn)
+        .await
+        .ok();
+    result
+}
+
+async fn frozen(conn: &mut sqlx::PgConnection) -> Result<bool, sqlx::Error> {
+    // The catalog, not current_setting: a session keeps the settings it
+    // started with.
+    let (frozen,): (bool,) = sqlx::query_as(
+        "select exists (select from pg_db_role_setting s join pg_database d on d.oid = s.setdatabase \
+         where d.datname = current_database() and s.setrole = 0 and $1 = any(s.setconfig))",
+    )
+    .bind(format!("{MIGRATIONS_SETTING}=frozen"))
+    .fetch_one(conn)
+    .await?;
+    Ok(frozen)
+}
+
+/// Whether a migration isn't applied yet. Reads the table only: creating it
+/// would be DDL.
+async fn pending(conn: &mut sqlx::PgConnection) -> bool {
+    let applied: Vec<i64> =
+        sqlx::query_scalar("select version from _sqlx_migrations where success")
+            .fetch_all(conn)
+            .await
+            .unwrap_or_default();
+    MIGRATOR
+        .iter()
+        .filter(|m| !m.migration_type.is_down_migration())
+        .any(|m| !applied.contains(&m.version))
 }
 
 pub async fn ping(db: &Db) -> bool {

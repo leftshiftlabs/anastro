@@ -448,6 +448,30 @@ def copied():
     node1.wait_until_succeeds(f"{ctl} postgres upgrade status | grep -qE 'tables copied: ([1-9][0-9]*)/\\1;'", timeout=120)
 
 
+def green_backed_up():
+    """The newest attempt's own prefix (pg18-<started>) holds a base backup."""
+    store = "/var/lib/anastro-objects/backups/c_local_single"
+    node1.succeed(f"ls $(ls -d {store}/pg18-* | sort | tail -1)/wal-g/basebackups_005 | grep -q base_")
+
+
+def frozen(port=5432):
+    """Whether apid's migrations are frozen in its database on the instance at `port`."""
+    q = (
+        "select count(*) from pg_db_role_setting s join pg_database d on d.oid = s.setdatabase"
+        " where d.datname = 'anastro' and 'anastro.migrations=frozen' = any(s.setconfig)"
+    )
+    return node1.succeed(f"runuser -u postgres -- psql -p {port} -tAc {shlex.quote(q)}").strip() == "1"
+
+
+# A short rollback window, so the second upgrade finishes on its own.
+ROLLBACK_WINDOW = """
+[postgres.upgrade]
+max_write_pause = "5s"
+rollback_window = "20s"
+auto_cutover    = false
+"""
+
+
 # Requests through apid during a switch: a write (an unauthenticated device
 # login) and a read (/healthz), each logged with its status and duration.
 APID_CLIENT = """
@@ -499,7 +523,7 @@ def cutover():
     return through_apid(switch)
 
 
-with subtest("postgres upgrade: 17 to 18 online, rolled back, again, and finished; no acknowledged write lost, no request through apid failed"):
+with subtest("postgres upgrade: 17 to 18 online, rolled back, again, and finished once its rollback window passed; no acknowledged write lost, no request through apid failed"):
     out = node1.succeed(f"{ctl} postgres upgrade plan --to 18")
     print(out)
     assert "Postgres 17 -> 18: ready" in out, out
@@ -516,16 +540,37 @@ with subtest("postgres upgrade: 17 to 18 online, rolled back, again, and finishe
     out = node1.succeed(f"{ctl} postgres upgrade start --to 18")
     print(out)
     assert "Postgres 18 follows 17" in out, out
+    # Green archives under its own prefix, from a base backup of its own taken
+    # before it takes any write. Each attempt its own (pg18-<started>), so a
+    # second can't clash with it.
+    green_backed_up()
+    # Migrations wait for the upgrade: logical replication carries no DDL.
+    # apid, restarted with one pending, comes up without running it.
+    assert frozen() and frozen(5433)
+    last = psql("select max(version) from _sqlx_migrations", db="anastro")
+    row = psql(
+        "select format('(%L, %L, %L, %L, %L, %L)', version, description, installed_on, success, checksum, execution_time)"
+        f" from _sqlx_migrations where version = {last}",
+        db="anastro",
+    )
+    psql(f"delete from _sqlx_migrations where version = {last}", db="anastro")
+    node1.succeed("systemctl restart anastro-apid")
+    apid_up()
+    node1.wait_until_succeeds("journalctl -u anastro-apid | grep -q 'a Postgres major upgrade is under way: migrations wait'", timeout=30)
+    assert psql(f"select count(*) from _sqlx_migrations where version = {last}", db="anastro") == "0"
+    # As if it had run, on both.
+    psql(
+        "insert into _sqlx_migrations (version, description, installed_on, success, checksum, execution_time)"
+        f" values {row}",
+        db="anastro",
+    )
     copied()
     out = cutover()
     assert "writes moved from Postgres 17 to 18" in out, out
     assert server_major() == "18"
     out = node1.succeed(f"{ctl} postgres upgrade status")
     assert "cut over: writes go to 18; 17 follows it" in out, out
-    # Green archives under its own prefix, from a base backup of its own.
-    # Each attempt its own (pg18-<started>), so a second can't clash with it.
-    pg18 = "/var/lib/anastro-objects/backups/c_local_single/pg18-*/wal-g"
-    node1.wait_until_succeeds(f"ls {pg18}/basebackups_005 | grep -q base_", timeout=120)
+    assert frozen() and frozen(5433)
     out = node1.succeed(f"{ctl} backup verify")
     print(out)
     assert "passed verification" in out, out
@@ -537,14 +582,27 @@ with subtest("postgres upgrade: 17 to 18 online, rolled back, again, and finishe
     apid_up()
     assert server_major() == "17"
     node1.fail("test -e /var/lib/postgresql/18")
+    assert not frozen()
+    # The base backup a rollback leaves due.
+    node1.wait_until_succeeds("jq -e '.base_backup_due == false' /var/lib/anastro-node/postgres.json", timeout=120)
 
+    node1.succeed(f"printf %s {shlex.quote(ROLLBACK_WINDOW)} >> /var/lib/operator/repo/anastro.toml")
+    node1.succeed(f"{ctl} -C /var/lib/operator/repo apply")
     node1.succeed(f"{ctl} postgres upgrade start --to 18")
+    green_backed_up()
+    # A moment on 17 before this cutover, to restore to once 18 runs.
+    psql("insert into core.events (type, subject, payload) values ('test', 'on-17', '{}')", db="anastro")
+    on_17 = psql("select to_char(clock_timestamp() at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')")
+    node1.succeed("sleep 1")
+    psql("insert into core.events (type, subject, payload) values ('test', 'later-on-17', '{}')", db="anastro")
+    archive_through(psql("select pg_walfile_name(pg_switch_wal())"))
     copied()
     cutover()
-    out = node1.succeed(f"{ctl} postgres upgrade finish")
-    print(out)
-    assert "Postgres 18; no major upgrade under way" in out, out
+    node1.wait_until_succeeds(f"{ctl} postgres upgrade status | grep -q 'Postgres 18; no major upgrade under way'", timeout=120)
+    node1.succeed("journalctl -u anastro-machined | grep -q 'the rollback window has passed'")
+    assert "no cutover to finish" in node1.fail(f"{ctl} postgres upgrade finish 2>&1")
     node1.fail("test -e /var/lib/postgresql/17/PG_VERSION")
+    assert not frozen()
 
     node1.succeed("systemctl stop writer")
     acked = node1.succeed("grep -xE '[0-9]+' /tmp/acked | sort -u").split()
@@ -558,6 +616,25 @@ with subtest("postgres upgrade: 17 to 18 online, rolled back, again, and finishe
     assert server_major() == "18"
     assert int(psql("select count(*) from core.events where subject = 'writer'", db="anastro")) >= len(acked)
     # The second attempt archives too: its WAL doesn't clash with the first's.
+    archive_through(psql("select pg_walfile_name(pg_switch_wal())"))
+    assert psql("select failed_count from pg_stat_archiver") == "0"
+
+with subtest("restore: to before a cutover, from the old major's backups and with its binaries"):
+    machined = node1.succeed("systemctl show -p MainPID --value anastro-machined").strip()
+    out = node1.succeed(f"{ctl} backup restore -n node1 --target-time {on_17}")
+    print(out)
+    assert out.startswith("node1: restored base_"), out
+    # machined starts again with the major the node now runs.
+    node1.wait_until_succeeds(f"[ \"$(systemctl show -p MainPID --value anastro-machined)\" != {machined} ]", timeout=60)
+    node1.wait_until_succeeds(f"{ctl} postgres upgrade status | grep -q 'Postgres 17; no major upgrade under way'", timeout=60)
+    apid_up()
+    assert server_major() == "17"
+    assert (events("on-17"), events("later-on-17")) == ("1", "0")
+    node1.fail("test -e /var/lib/postgresql/18")
+    # Restored to a moment the upgrade was under way: none of it is left.
+    assert not frozen()
+    assert psql("select count(*) from pg_publication", db="anastro") == "0"
+    # Archiving goes on under 17's prefix, on a new timeline.
     archive_through(psql("select pg_walfile_name(pg_switch_wal())"))
     assert psql("select failed_count from pg_stat_archiver") == "0"
 

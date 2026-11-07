@@ -171,6 +171,19 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
         }
     }
 
+    for (path, value) in [
+        (
+            "postgres.upgrade.max_write_pause",
+            &cfg.postgres.upgrade.max_write_pause,
+        ),
+        (
+            "postgres.upgrade.rollback_window",
+            &cfg.postgres.upgrade.rollback_window,
+        ),
+    ] {
+        duration(path, value, &mut err);
+    }
+
     let schedules = [
         (
             "backup.policy.base_backup",
