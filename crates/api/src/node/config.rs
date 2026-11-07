@@ -690,7 +690,7 @@ fn pending(member: &Value) -> bool {
     member["pending_restart"].as_bool() == Some(true)
 }
 
-async fn member(url: &str, http: &reqwest::Client) -> Result<Value, ApiError> {
+pub(super) async fn member(url: &str, http: &reqwest::Client) -> Result<Value, ApiError> {
     // `/patroni` answers 200 on every member, whatever its role.
     http.get(format!("{url}/patroni"))
         .send()

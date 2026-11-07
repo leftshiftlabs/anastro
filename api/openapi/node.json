@@ -930,6 +930,50 @@
         ]
       }
     },
+    "/v1/reset": {
+      "post": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Make the node forget its cluster and reboot into maintenance mode. In HA\nmode it first hands off the Postgres primary if it holds it, and refuses\nif the other etcd members wouldn't keep quorum without it, unless `force`.",
+        "operationId": "reset",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Erased; the node is rebooting into maintenance mode",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResetResult"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "machined doesn't manage this node, the cluster would lose etcd quorum, or the primary can't be handed off",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
     "/v1/secrets": {
       "get": {
         "tags": [
@@ -1899,6 +1943,50 @@
           },
           "type": {
             "type": "string"
+          }
+        }
+      },
+      "ResetRequest": {
+        "type": "object",
+        "description": "Make a node forget its cluster and reboot into maintenance mode (§9.4).",
+        "properties": {
+          "force": {
+            "type": "boolean",
+            "description": "Reset it even if the other etcd members wouldn't keep quorum without\nit, or its Postgres primary can't be handed off."
+          },
+          "full": {
+            "type": "boolean",
+            "description": "Also forget the node's key, so it comes back as a new endpoint, and\nmake `/var` again on the next boot, with a new key sealed to the TPM:\nthe node is as new."
+          }
+        }
+      },
+      "ResetResult": {
+        "type": "object",
+        "required": [
+          "node",
+          "actions",
+          "rebooting"
+        ],
+        "properties": {
+          "actions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What the node did, in order."
+          },
+          "endpoint_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The endpoint it comes back as, in maintenance mode; `None` after a full\nreset, which makes a new one (its ticket is on its console)."
+          },
+          "node": {
+            "type": "string"
+          },
+          "rebooting": {
+            "type": "boolean"
           }
         }
       },

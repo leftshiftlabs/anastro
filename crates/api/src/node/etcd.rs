@@ -122,18 +122,7 @@ pub(super) async fn join(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
     let mut running = None;
     for (name, addr) in plan.peers.iter().filter(|(n, _)| *n != plan.node) {
         let url = format!("http://{addr}:2379");
-        let healthy = async {
-            let h: Value = http
-                .get(format!("{url}/health"))
-                .send()
-                .await
-                .ok()?
-                .json()
-                .await
-                .ok()?;
-            (h["health"] == "true").then_some(())
-        };
-        if healthy.await.is_some() {
+        if healthy(&http, &url).await {
             running = Some((name, url));
             break;
         }
@@ -188,6 +177,22 @@ pub(super) async fn join(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
         "joining the running etcd cluster"
     );
     Ok(())
+}
+
+/// The member at client URL `url` is healthy: it sees a leader.
+pub(super) async fn healthy(http: &reqwest::Client, url: &str) -> bool {
+    let health = async {
+        let h: Value = http
+            .get(format!("{url}/health"))
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        (h["health"] == "true").then_some(())
+    };
+    health.await.is_some()
 }
 
 /// etcd refuses a membership change for a while after the last one, and while

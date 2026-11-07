@@ -174,6 +174,31 @@ pub struct UpgradeResult {
     pub rebooting: bool,
 }
 
+/// Make a node forget its cluster and reboot into maintenance mode (§9.4).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct ResetRequest {
+    /// Also forget the node's key, so it comes back as a new endpoint, and
+    /// make `/var` again on the next boot, with a new key sealed to the TPM:
+    /// the node is as new.
+    #[serde(default)]
+    pub full: bool,
+    /// Reset it even if the other etcd members wouldn't keep quorum without
+    /// it, or its Postgres primary can't be handed off.
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ResetResult {
+    pub node: String,
+    /// The endpoint it comes back as, in maintenance mode; `None` after a full
+    /// reset, which makes a new one (its ticket is on its console).
+    pub endpoint_id: Option<String>,
+    /// What the node did, in order.
+    pub actions: Vec<String>,
+    pub rebooting: bool,
+}
+
 /// Which secrets a node's config needs (§8), and which it lacks.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SecretsStatus {

@@ -324,11 +324,13 @@ in
           ln -s $img $out/anastro-installer.raw
         '';
 
-    # The installer's machined writes the ESP and /var.
+    # The installer's machined writes the ESP and /var; a full reset
+    # destroys /var's key slots (§9.4).
     systemd.services.anastro-machined.path = [
       pkgs.e2fsprogs
       pkgs.dosfstools
       pkgs.mtools
+      pkgs.cryptsetup
     ];
 
     # On the installer (anastro.installer on its kernel command line) nothing

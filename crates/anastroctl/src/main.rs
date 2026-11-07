@@ -187,6 +187,25 @@ enum Cmd {
         #[arg(short = 'n', long = "node")]
         nodes: Vec<String>,
     },
+    /// Make a node forget its cluster (its config, secrets, etcd and Postgres
+    /// data) and reboot into maintenance mode, keeping its key, for
+    /// `apply -n <node> --maintenance <ticket>` (§9.4). In HA mode it hands
+    /// off the Postgres primary first, and rejoins like a replaced node.
+    Reset {
+        #[arg(short = 'n', long = "node")]
+        node: String,
+        /// Also forget its key and make /var again, with a new key sealed to
+        /// the TPM: it comes back as a new machine would, as a new endpoint.
+        #[arg(long)]
+        full: bool,
+        /// Reset it even if the other etcd members wouldn't keep quorum
+        /// without it, or its Postgres primary can't be handed off.
+        #[arg(long)]
+        force: bool,
+        /// Yes, erase it.
+        #[arg(long)]
+        yes: bool,
+    },
     /// OS image releases (§9.3).
     Release {
         #[command(subcommand)]
@@ -527,6 +546,24 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             // Upgrading takes an admin; the operator key is one on every node.
             let session = open(true).await?;
             let result = config::upgrade(&session, &nodes, &url, &version).await;
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
+        Cmd::Reset {
+            node,
+            full,
+            force,
+            yes,
+        } => {
+            if !yes {
+                anyhow::bail!(
+                    "this erases {node}'s config, secrets, etcd and Postgres data{}; pass --yes to reset it",
+                    if full { ", and its key" } else { "" }
+                );
+            }
+            // Like applying a first config after it, it takes the operator key.
+            let session = open(true).await?;
+            let result = node::reset(&session, &node, full, force).await;
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
         }

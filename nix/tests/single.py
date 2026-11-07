@@ -404,6 +404,40 @@ with subtest("postgres upgrade: 17 to 18 online, rolled back, again, and finishe
     assert server_major() == "18"
     assert int(psql("select count(*) from core.events where subject = 'writer'", db="anastro")) >= len(acked)
 
+with subtest("reset --full: the node forgets everything, /var too, and comes back as a new machine"):
+    old_id = node1.succeed("cat /var/lib/anastro-node/iroh.id").strip()
+    machine_id = node1.succeed("cat /etc/machine-id").strip()
+    luks = node1.succeed("cat /sys/dev/block/$(mountpoint -d /var)/dm/uuid").strip()
+    out = node1.fail(f"{ctl} reset -n node1 --full 2>&1")
+    assert "pass --yes" in out, out
+    out = node1.succeed(f"{ctl} reset -n node1 --full --yes")
+    print(out)
+    assert "erased /var's key slots and dropped its partition (/dev/vda6)" in out, out
+    assert "comes back in maintenance mode as a new endpoint" in out, out
+    reconnect(node1)
+    node1.wait_until_succeeds("journalctl -b -u anastro-machined | grep -q 'maintenance mode'", timeout=120)
+    ticket = node1.succeed(
+        "journalctl -b -u anastro-machined -o cat | grep -oE '[0-9a-f]{64}@[^ \"]+' | head -1"
+    ).strip()
+    node_id = ticket.split("@")[0]
+    assert node_id != old_id and node_id == node1.succeed("cat /var/lib/anastro-node/iroh.id").strip()
+    # The first boot's systemd-repart made /var again: another LUKS volume,
+    # its only key sealed by the TPM, and a new machine ID on it.
+    node1.succeed("[ \"$(ls /sys/dev/block/$(mountpoint -d /var)/slaves)\" = vda6 ]")
+    assert node1.succeed("cat /sys/dev/block/$(mountpoint -d /var)/dm/uuid").strip() != luks
+    node1.succeed("[ \"$(systemd-cryptenroll /dev/vda6 | awk 'NR > 1 { print $2 }' | xargs)\" = tpm2 ]")
+    assert node1.succeed("cat /etc/machine-id").strip() != machine_id
+    node1.fail("test -e /var/lib/operator || test -e /var/lib/postgresql/18")
+    node1.fail("systemctl is-active postgresql.service")
+    operator_files()
+    out = node1.succeed(f"{ctl} -C /etc/anastro-repo apply -n node1 --maintenance {ticket}")
+    print(out)
+    assert "node1: adopted its config; starting its services" in out and node_id in out, out
+    apid_up()
+    # A new database, on the image's Postgres.
+    assert server_major() == "17"
+    assert events("canary") == "0"
+
 with subtest("/var: its key unseals only in the Secure Boot state it was sealed to"):
     # A copy of /var's LUKS header and first blocks: /dev/vda6 itself is in use.
     node1.succeed("dd if=/dev/vda6 of=/tmp/var.img bs=1M count=32")

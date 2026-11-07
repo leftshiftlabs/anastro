@@ -296,6 +296,20 @@ in
         ANASTRO_POST_BOOTSTRAP = "${postBootstrap}";
         ANASTRO_WALG = lib.getExe walg;
         ANASTRO_SYSUPDATE = "${config.systemd.package}/lib/systemd/systemd-sysupdate";
+        # What `anastroctl reset` erases besides machined's own directory
+        # (all but the node's key) and the secrets (§9.4): what apid keeps,
+        # `local` stores, and the services' data.
+        ANASTRO_RESET_ERASE = lib.concatStringsSep "," (
+          [
+            cfg.stateDir
+            (builtins.dirOf cfg.enrolledFile)
+            objectsDir
+            "/var/lib/etcd"
+            "/var/lib/patroni"
+            "/var/lib/postgresql"
+          ]
+          ++ lib.optional (lib.hasPrefix "/var/" cfg.bootstrapAdminFile) cfg.bootstrapAdminFile
+        );
         RUST_LOG = "info";
       };
       # It serves the node API: never left down for restarting too often.

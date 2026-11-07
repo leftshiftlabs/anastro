@@ -21,7 +21,7 @@ use anastro_api::node::install::install;
 use anastro_api::node::maintenance::Maintenance;
 use anastro_api::node::services::{self, Layout};
 use anastro_api::node::{
-    Backups, ConfigStore, NodeState, Postgres, Secrets, spawn_alerts, spawn_converge,
+    Backups, ConfigStore, NodeState, Postgres, Reset, Secrets, spawn_alerts, spawn_converge,
     spawn_scheduler,
 };
 use anastro_api_types::SignedConfig;
@@ -133,6 +133,11 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_INSTALL", conflicts_with = "node_name")]
     install: Option<PathBuf>,
 
+    /// What `anastroctl reset` erases besides `machined`'s own directory and
+    /// the secrets: files, and directories whose contents go (§9.4).
+    #[arg(long, env = "ANASTRO_RESET_ERASE", value_delimiter = ',')]
+    reset_erase: Vec<PathBuf>,
+
     /// Accept iroh connections from endpoints that aren't enrolled. They are still
     /// anonymous to both APIs. Local development only.
     #[arg(long)]
@@ -161,7 +166,11 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let config = match (store.config(), &args.node_name) {
         (Some(cfg), _) => Some(cfg),
         (None, Some(_)) => None,
-        (None, None) => Some(maintenance(&args, &key, &store).await?),
+        (None, None) => {
+            let cfg = maintenance(&args, &key, &store).await?;
+            std::fs::remove_file(Reset::marker(state_dir(&args))).ok();
+            Some(cfg)
+        }
     };
 
     let layout = args.manage_services.then(|| Layout {
@@ -351,6 +360,7 @@ fn node_state(
             backups: None,
             layout: None,
             secrets: None,
+            reset: reset(args),
             alerts: Default::default(),
         });
     };
@@ -394,7 +404,26 @@ fn node_state(
         ))),
         layout: Some(Arc::new(layout)),
         secrets: None,
+        reset: reset(args),
         alerts: Default::default(),
+    })
+}
+
+/// `machined`'s directory on `/var`, where it keeps the config.
+fn state_dir(args: &Args) -> &Path {
+    args.config_state.parent().unwrap_or(Path::new("/"))
+}
+
+/// What a reset erases (§9.4), when `machined` manages the node.
+fn reset(args: &Args) -> Option<Arc<Reset>> {
+    args.manage_services.then(|| {
+        Arc::new(Reset {
+            key: args.iroh_key.clone(),
+            state_dir: state_dir(args).to_owned(),
+            erase: std::iter::once(args.secrets_dir.clone())
+                .chain(args.reset_erase.iter().cloned())
+                .collect(),
+        })
     })
 }
 
@@ -429,11 +458,24 @@ async fn maintenance(
         None,
     );
     announce(&endpoint).await;
+    let seeds = !Reset::marker(state_dir(args)).exists();
+    if !seeds {
+        tracing::warn!(
+            "reset: taking a config over the maintenance API only, not from an ANASTROCFG disk"
+        );
+    }
     let config = loop {
+        let seed = async {
+            if seeds {
+                first_config(store, args.config_seed.as_deref()).await
+            } else {
+                std::future::pending().await
+            }
+        };
         // Over the API, the handler has installed it already.
         let cfg = tokio::select! {
             () = adopted.notified() => break store.config().expect("adopted"),
-            cfg = first_config(store, args.config_seed.as_deref()) => cfg,
+            cfg = seed => cfg,
         };
         let Some(payload) = &args.install else {
             break cfg;

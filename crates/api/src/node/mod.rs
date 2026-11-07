@@ -10,6 +10,7 @@ pub mod install;
 pub mod maintenance;
 mod pg_upgrade;
 mod postgres;
+mod reset;
 mod restore;
 mod secrets;
 pub mod services;
@@ -28,6 +29,7 @@ pub use backup::{Backups, spawn_scheduler};
 pub use config::ConfigStore;
 pub use pg_upgrade::resume as resume_pg_upgrade;
 pub use postgres::Postgres;
+pub use reset::Reset;
 pub use secrets::Secrets;
 pub use services::spawn_converge;
 
@@ -60,6 +62,8 @@ pub struct NodeState {
     pub layout: Option<Arc<services::Layout>>,
     /// Set when `machined` manages the node's secrets (§8).
     pub secrets: Option<Arc<Secrets>>,
+    /// What `POST /v1/reset` erases; set when `machined` manages the node.
+    pub reset: Option<Arc<Reset>>,
     /// What `spawn_alerts` last found.
     pub alerts: Arc<std::sync::Mutex<Vec<anastro_api_types::Alert>>>,
 }
@@ -81,5 +85,6 @@ pub fn router() -> OpenApiRouter<NodeState> {
         .merge(backup::router())
         .merge(secrets::router())
         .merge(upgrade::router())
+        .merge(reset::router())
         .merge(postgres::router())
 }

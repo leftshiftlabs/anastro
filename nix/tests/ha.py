@@ -604,3 +604,74 @@ with subtest("replace: a node with a new disk rejoins as a new etcd member and a
         f"[ \"$(PGPASSWORD=$(cat /run/anastro-secrets/postgres/anastro) psql postgres://anastro@192.168.1.3/anastro -tAc \"select count(*) from core.events where subject = 'vm'\")\" = {want} ]",
         timeout=60,
     )
+
+with subtest("reset: a replica forgets its cluster, comes back by its ticket, and replicates again"):
+    lead = leader(cp1)
+    # Not cp1: the test's operator works from there.
+    name, node = next((n, m) for n, m in nodes.items() if n not in (lead, "cp1"))
+    old_id = node.succeed("cat /var/lib/anastro-node/iroh.id").strip()
+    old_member = etcd_members()[name][1]
+    reset = anastroctl("operator", "both", f"reset -n {name}")
+    out = cp1.fail(f"{reset} 2>&1")
+    assert "pass --yes" in out, out
+    out = cp1.succeed(f"{reset} --yes")
+    print(out)
+    assert "erased its config, secrets, etcd and Postgres data; kept its key" in out, out
+    assert f"comes back in maintenance mode as endpoint {old_id}" in out, out
+    reconnect(node)
+    # Its ANASTROCFG disk holds the config it was told to forget: ignored.
+    node.wait_until_succeeds(
+        "journalctl -b -u anastro-machined | grep -q 'not from an ANASTROCFG disk'", timeout=180
+    )
+    ticket = node.succeed(
+        "journalctl -b -u anastro-machined -o cat | grep -oE '[0-9a-f]{64}@[^ \"]+' | head -1"
+    ).strip()
+    assert ticket.split("@")[0] == old_id, ticket
+    for gone in (
+        "/var/lib/anastro-node/config.json",
+        "/var/lib/anastro-node/secrets",
+        "/var/lib/anastro-node/postgres.json",
+        "/var/lib/anastro/identities.json",
+        "/var/lib/etcd/member",
+        "/var/lib/patroni/pgdata",
+    ):
+        node.fail(f"test -e {gone}")
+    node.fail("systemctl is-active patroni.service")
+    # Without a config it has no address on the cluster's network (there's no
+    # DHCP on it), so the operator works from the node itself, as on a fresh
+    # machine's console.
+    ids = node_ids()
+    entries = ", ".join(
+        f'{{ name = "{n}", node_id = "{ids[n]}", addrs = ["192.168.1.{i}:7444"] }}'
+        for i, n in enumerate(nodes, start=1)
+    )
+    client = f'current = "r"\n[contexts.r]\nnodes = [{entries}]\n'
+    node.succeed(f"mkdir -p /var/lib/operator/reset && printf %s {shlex.quote(client)} > /var/lib/operator/reset/client.toml")
+    write_operator_key(node, "/var/lib/operator/reset/operator.key")
+    node.succeed("rm -rf /var/lib/operator/repo && cp -rL /etc/anastro-repo /var/lib/operator/repo && chmod -R u+w /var/lib/operator/repo")
+    current = cp1.succeed("cat /var/lib/operator/repo/anastro.toml")
+    node.succeed(f"printf %s {shlex.quote(current)} > /var/lib/operator/repo/anastro.toml")
+    here = "anastroctl --anastroconfig /var/lib/operator/reset/client.toml -C /var/lib/operator/repo"
+    out = node.succeed(f"{here} apply -n {name} --maintenance {ticket}")
+    print(out)
+    assert f"{name}: adopted its config; starting its services" in out, out
+    # The config pins its endpoint, so its peers send it its secrets (§8.4).
+    node.wait_until_succeeds("journalctl -b -u anastro-machined | grep -q 'unsealed by a peer'", timeout=120)
+    node.wait_until_succeeds("systemctl is-active etcd.service", timeout=180)
+    node.succeed("journalctl -b -u anastro-machined | grep -q 'replacing its member in the cluster'")
+    wait_cluster(cp1, 2)
+    healthy(node)
+    # The same endpoint: the operator's client file still reaches it.
+    cp1.wait_until_succeeds(
+        anastroctl("operator", "both", f"config get -n {name}") + " | grep -qx 'max_connections = 250'", timeout=120
+    )
+    node.fail("test -e /var/lib/anastro-node/reset")
+    members = etcd_members()
+    assert len(members) == 3 and members[name][1] != old_member and members[name][2] == "yes", members
+    write(cp1)
+    want = sql(cp1, "select count(*) from core.events where subject = 'vm'")
+    ip = f"192.168.1.{list(nodes).index(name) + 1}"
+    cp1.wait_until_succeeds(
+        f"[ \"$(PGPASSWORD=$(cat /run/anastro-secrets/postgres/anastro) psql postgres://anastro@{ip}/anastro -tAc \"select count(*) from core.events where subject = 'vm'\")\" = {want} ]",
+        timeout=60,
+    )

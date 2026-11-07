@@ -3,8 +3,8 @@
 use anastro_api_types::{
     BackupStatus, BackupVerification, BaseBackup, EtcdMember, LogEntry, NodeVersion,
     PgUpgradeCutover, PgUpgradePlan, PgUpgradeRequest, PgUpgradeStatus, PostgresMode,
-    PostgresStatus, RestoreRelease, RestoreRequest, RestoreResult, RestoreStep, ServiceInfo,
-    Switchover, SwitchoverResult,
+    PostgresStatus, ResetRequest, ResetResult, RestoreRelease, RestoreRequest, RestoreResult,
+    RestoreStep, ServiceInfo, Switchover, SwitchoverResult,
 };
 use anastro_iroh_transport::Method;
 use anyhow::bail;
@@ -486,6 +486,27 @@ async fn release_all(session: &Session, nodes: &[String], abort: bool) {
             Err(e) => eprintln!("{node}: not released: {e:#}"),
         }
     }
+}
+
+/// Reset `node` into maintenance mode (§9.4).
+pub async fn reset(session: &Session, node: &str, full: bool, force: bool) -> anyhow::Result<()> {
+    let body = serde_json::to_value(ResetRequest { full, force })?;
+    let r: ResetResult = session
+        .call_node(Some(node), Method::POST, "/v1/reset", Some(&body))
+        .await?;
+    println!("{}: reset", r.node);
+    for action in &r.actions {
+        println!("  {action}");
+    }
+    let id = match &r.endpoint_id {
+        Some(id) => format!("as endpoint {id}"),
+        None => "as a new endpoint".into(),
+    };
+    println!(
+        "{}: comes back in maintenance mode {id}; bring it back with `anastroctl apply -n {} --maintenance <ticket>`, the ticket on its console",
+        r.node, r.node
+    );
+    Ok(())
 }
 
 fn mib(bytes: u64) -> String {
