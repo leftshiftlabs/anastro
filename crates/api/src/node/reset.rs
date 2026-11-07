@@ -121,8 +121,10 @@ async fn run(state: NodeState, req: ResetRequest) -> Result<ResetResult, ApiErro
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|_| !req.full);
+    // The config goes with the rest of the state directory. The one in
+    // memory stays until the reboot: dropping it would revoke the operator
+    // key this request came with before the reply is out.
     erase(reset, req.full).map_err(internal)?;
-    state.config.forget().map_err(internal)?;
     actions.push(if req.full {
         "erased its config, secrets, key, etcd and Postgres data".into()
     } else {

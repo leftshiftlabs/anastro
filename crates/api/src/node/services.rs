@@ -102,6 +102,9 @@ pub struct Plan {
     pub major: u32,
     pub pg_bin: PathBuf,
     pub pgdata: PathBuf,
+    /// Where it archives under the cluster's WAL-G prefix, after a major
+    /// upgrade (§6.5).
+    pub walg_prefix: Option<String>,
 }
 
 impl Plan {
@@ -391,6 +394,11 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
             PATRONI_PGDATA.into()
         } else {
             single_pgdata(major)
+        },
+        walg_prefix: if ha {
+            None
+        } else {
+            super::pg_upgrade::prefix(layout)
         },
     })
 }

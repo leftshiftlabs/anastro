@@ -317,7 +317,7 @@ with subtest("survives a restart"):
     machine_id = node1.succeed("cat /etc/machine-id").strip()
     node1.succeed("test -s /var/lib/systemd/credential.secret")
     node1.shutdown()
-    node1.start()
+    node1.start(allow_reboot=True)
     # The root is a tmpfs; the node's identity lives on /var.
     assert node1.succeed("cat /etc/machine-id").strip() == machine_id
     node1.wait_until_succeeds(
@@ -515,7 +515,8 @@ with subtest("postgres upgrade: 17 to 18 online, rolled back, again, and finishe
     out = node1.succeed(f"{ctl} postgres upgrade status")
     assert "cut over: writes go to 18; 17 follows it" in out, out
     # Green archives under its own prefix, from a base backup of its own.
-    pg18 = "/var/lib/anastro-objects/backups/c_local_single/pg18/wal-g"
+    # Each attempt its own (pg18-<started>), so a second can't clash with it.
+    pg18 = "/var/lib/anastro-objects/backups/c_local_single/pg18-*/wal-g"
     node1.wait_until_succeeds(f"ls {pg18}/basebackups_005 | grep -q base_", timeout=120)
     out = node1.succeed(f"{ctl} backup verify")
     print(out)
@@ -544,10 +545,13 @@ with subtest("postgres upgrade: 17 to 18 online, rolled back, again, and finishe
     assert found == str(len(acked)), (found, len(acked))
     # The next major survives a reboot: machined puts it back in place.
     node1.shutdown()
-    node1.start()
+    node1.start(allow_reboot=True)
     apid_up()
     assert server_major() == "18"
     assert int(psql("select count(*) from core.events where subject = 'writer'", db="anastro")) >= len(acked)
+    # The second attempt archives too: its WAL doesn't clash with the first's.
+    archive_through(psql("select pg_walfile_name(pg_switch_wal())"))
+    assert psql("select failed_count from pg_stat_archiver") == "0"
 
 with subtest("reset --full: the node forgets everything, /var too, and comes back as a new machine"):
     old_id = node1.succeed("cat /var/lib/anastro-node/iroh.id").strip()
@@ -559,7 +563,7 @@ with subtest("reset --full: the node forgets everything, /var too, and comes bac
     print(out)
     assert "erased /var's key slots and dropped its partition (/dev/vda6)" in out, out
     assert "comes back in maintenance mode as a new endpoint" in out, out
-    reconnect(node1)
+    rebooted(node1)
     node1.wait_until_succeeds("journalctl -b -u anastro-machined | grep -q 'maintenance mode'", timeout=120)
     ticket = node1.succeed(
         "journalctl -b -u anastro-machined -o cat | grep -oE '[0-9a-f]{64}@[^ \"]+' | head -1"

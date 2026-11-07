@@ -409,7 +409,7 @@ fn node_state(
             plan.pg_socket().into(),
             plan.pgdata.clone(),
             plan.pg_bin.clone(),
-            Some(plan.major).filter(|m| *m != layout.default_major()),
+            plan.walg_prefix.clone(),
         ))),
         layout: Some(Arc::new(layout)),
         secrets: None,

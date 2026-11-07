@@ -48,6 +48,11 @@ struct PgState {
     /// all in the store (§6.5).
     #[serde(default)]
     base_backup_due: bool,
+    /// Where the running database archives, under the cluster's WAL-G prefix:
+    /// none for the image's first, `pg<major>-<started>` for one a major
+    /// upgrade made.
+    #[serde(default)]
+    prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +64,10 @@ struct Upgrade {
     started_at: OffsetDateTime,
     #[serde(default, with = "time::serde::rfc3339::option")]
     cut_over_at: Option<OffsetDateTime>,
+    /// Blue's and green's WAL-G prefixes.
+    #[serde(default)]
+    from_prefix: Option<String>,
+    to_prefix: String,
 }
 
 fn read(layout: &Layout) -> PgState {
@@ -75,6 +84,11 @@ fn write(layout: &Layout, st: &PgState) -> Result<(), ApiError> {
         0o644,
     )
     .map_err(internal)
+}
+
+/// Where the running database archives under the cluster's WAL-G prefix.
+pub(super) fn prefix(layout: &Layout) -> Option<String> {
+    read(layout).prefix
 }
 
 /// The major the node runs.
@@ -571,6 +585,8 @@ async fn start(state: &NodeState, to: u32) -> Result<PgUpgradeStatus, ApiError> 
             )
             .await?;
         }
+        let st = read(layout);
+        let started_at = OffsetDateTime::now_utc();
         write(
             layout,
             &PgState {
@@ -579,10 +595,13 @@ async fn start(state: &NodeState, to: u32) -> Result<PgUpgradeStatus, ApiError> 
                     from,
                     to,
                     phase: PgUpgradePhase::Replicating,
-                    started_at: OffsetDateTime::now_utc(),
+                    started_at,
                     cut_over_at: None,
+                    from_prefix: st.prefix.clone(),
+                    to_prefix: format!("pg{to}-{}", started_at.unix_timestamp()),
                 }),
-                base_backup_due: read(layout).base_backup_due,
+                base_backup_due: st.base_backup_due,
+                prefix: st.prefix,
             },
         )?;
         Ok(())
@@ -876,11 +895,15 @@ async fn switch(state: &NodeState, dir: Direction) -> Result<PgUpgradeCutover, A
     st.base_backup_due = true;
     match dir {
         Direction::Forward => {
+            st.prefix = Some(u.to_prefix.clone());
             u.phase = PgUpgradePhase::CutOver;
             u.cut_over_at = Some(OffsetDateTime::now_utc());
             st.upgrade = Some(u.clone());
         }
-        Direction::Back => st.upgrade = None,
+        Direction::Back => {
+            st.prefix = u.from_prefix.clone();
+            st.upgrade = None;
+        }
     }
     write(layout, &st)?;
     // Its reads wait while no Postgres is on 5432.
@@ -891,7 +914,7 @@ async fn switch(state: &NodeState, dir: Direction) -> Result<PgUpgradeCutover, A
     }
     systemctl("stop", OTHER).await?;
     systemctl("stop", POSTGRESQL).await?;
-    *b.major.lock().expect("major lock") = Some(to).filter(|m| *m != layout.default_major());
+    *b.prefix.lock().expect("prefix lock") = st.prefix.clone();
     let cfg = state.config.config().ok_or_else(super::config::no_config)?;
     b.render(&cfg).map_err(internal)?;
     let plan = services::plan(&cfg, layout).map_err(internal)?;
@@ -1082,8 +1105,11 @@ mod tests {
                 phase: PgUpgradePhase::CutOver,
                 started_at: OffsetDateTime::UNIX_EPOCH,
                 cut_over_at: None,
+                from_prefix: None,
+                to_prefix: "pg18-0".into(),
             }),
             base_backup_due: true,
+            prefix: None,
         };
         let back: PgState = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
         assert_eq!(back.upgrade.unwrap().phase, PgUpgradePhase::CutOver);

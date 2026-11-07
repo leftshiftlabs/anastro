@@ -114,6 +114,11 @@ pub(super) async fn failing(state: &NodeState) -> Result<Vec<String>, ApiError> 
     {
         failing.push("secrets".into());
     }
+    // The API a sealed node serves runs nothing yet, unsealed or not: the
+    // node starts its services once it's served its last request.
+    if state.secrets.is_some() && state.layout.is_none() {
+        failing.push("starting".into());
+    }
     Ok(failing)
 }
 

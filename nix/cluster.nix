@@ -251,6 +251,27 @@ pkgs.testers.runNixOSTest {
           m.succeed("true")
 
 
+      def rebooted(m):
+          """The node was told to reboot and replied first: wait until the reboot
+          takes its shell, then take the new one."""
+          import time
+          while True:
+              try:
+                  m.execute("true", timeout=5)
+              except Exception:
+                  break
+              time.sleep(0.5)
+          # The shell answers again once the new boot is up: until then a
+          # connect sees it closed.
+          for _ in range(300):
+              try:
+                  reconnect(m)
+                  return
+              except Exception:
+                  time.sleep(1)
+          reconnect(m)
+
+
       RELEASES = {${
         lib.concatStringsSep ", " (
           lib.mapAttrsToList (v: _: ''"${v}": "${nodes."v${v}".system.build.release}"'') releases

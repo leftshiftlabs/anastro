@@ -618,7 +618,7 @@ with subtest("reset: a replica forgets its cluster, comes back by its ticket, an
     print(out)
     assert "erased its config, secrets, etcd and Postgres data; kept its key" in out, out
     assert f"comes back in maintenance mode as endpoint {old_id}" in out, out
-    reconnect(node)
+    rebooted(node)
     # Its ANASTROCFG disk holds the config it was told to forget: ignored.
     node.wait_until_succeeds(
         "journalctl -b -u anastro-machined | grep -q 'not from an ANASTROCFG disk'", timeout=180

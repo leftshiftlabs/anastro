@@ -44,10 +44,11 @@ pub struct Backups {
     pub pgdata: PathBuf,
     /// The binaries of the Postgres major it runs.
     pub pg_bin: PathBuf,
-    /// A major other than the image's own archives under its own prefix
-    /// (`<cluster id>/pg<major>/wal-g`): a new cluster's WAL would clash
-    /// with the old one's (§6.5). Changes at a major upgrade's cutover.
-    pub(super) major: std::sync::Mutex<Option<u32>>,
+    /// A database a major upgrade made archives under its own prefix
+    /// (`<cluster id>/<prefix>/wal-g`, e.g. `pg18-1794043000`): a new
+    /// cluster's WAL would clash with the old one's, and with an earlier
+    /// attempt's (§6.5). Changes at a major upgrade's cutover.
+    pub(super) prefix: std::sync::Mutex<Option<String>>,
     pub(super) running: Mutex<()>,
     pub(super) verifying: Mutex<()>,
 }
@@ -62,7 +63,7 @@ impl Backups {
         pg_socket: String,
         pgdata: PathBuf,
         pg_bin: PathBuf,
-        major: Option<u32>,
+        prefix: Option<String>,
     ) -> Self {
         Self {
             walg,
@@ -72,7 +73,7 @@ impl Backups {
             pg_socket,
             pgdata,
             pg_bin,
-            major: std::sync::Mutex::new(major),
+            prefix: std::sync::Mutex::new(prefix),
             running: Mutex::new(()),
             verifying: Mutex::new(()),
         }
@@ -84,7 +85,8 @@ impl Backups {
             ("PGHOST".to_owned(), self.pg_socket.clone()),
             ("PGUSER".to_owned(), "postgres".to_owned()),
         ];
-        let major = *self.major.lock().expect("major lock");
+        let prefix = self.prefix.lock().expect("prefix lock").clone();
+        let major = prefix.as_deref();
         if cfg.backup.enabled {
             vars.extend(env(cfg, &self.secrets_dir, major)?);
         } else {
@@ -135,7 +137,7 @@ impl Backups {
 
 /// WAL-G's settings for the backups store (§7.2, §12.2): objects go under
 /// `<prefix><cluster id>/wal-g/`.
-fn env(cfg: &Config, secrets: &Path, major: Option<u32>) -> anyhow::Result<Vec<(String, String)>> {
+fn env(cfg: &Config, secrets: &Path, major: Option<&str>) -> anyhow::Result<Vec<(String, String)>> {
     let name = cfg
         .backup
         .store
@@ -146,7 +148,7 @@ fn env(cfg: &Config, secrets: &Path, major: Option<u32>) -> anyhow::Result<Vec<(
         .get(name)
         .ok_or_else(|| anyhow::anyhow!("no [storage.{name}]"))?;
     let id = match major {
-        Some(m) => format!("{}/pg{m}", cfg.cluster.id),
+        Some(m) => format!("{}/{m}", cfg.cluster.id),
         None => cfg.cluster.id.clone(),
     };
     let mut vars: Vec<(String, String)> = Vec::new();
@@ -207,7 +209,7 @@ fn env(cfg: &Config, secrets: &Path, major: Option<u32>) -> anyhow::Result<Vec<(
     Ok(vars)
 }
 
-fn local_dir(cfg: &Config, major: Option<u32>) -> Option<PathBuf> {
+fn local_dir(cfg: &Config, major: Option<&str>) -> Option<PathBuf> {
     let store = cfg.storage.get(cfg.backup.store.as_deref()?)?;
     let path = store
         .path
@@ -215,7 +217,7 @@ fn local_dir(cfg: &Config, major: Option<u32>) -> Option<PathBuf> {
         .filter(|_| store.provider == StoreProvider::Local)?;
     let mut dir = PathBuf::from(path).join(&cfg.cluster.id);
     if let Some(m) = major {
-        dir = dir.join(format!("pg{m}"));
+        dir = dir.join(m);
     }
     Some(dir.join("wal-g"))
 }
