@@ -675,3 +675,67 @@ with subtest("reset: a replica forgets its cluster, comes back by its ticket, an
         f"[ \"$(PGPASSWORD=$(cat /run/anastro-secrets/postgres/anastro) psql postgres://anastro@{ip}/anastro -tAc \"select count(*) from core.events where subject = 'vm'\")\" = {want} ]",
         timeout=60,
     )
+
+with subtest("lose everything: bootstrap --restore-from brings the cluster back from S3 onto new disks"):
+    sql(cp1, "insert into core.events (type, subject, payload) values ('test', 'lost', '{}')")
+    want = sql(cp1, "select count(*) from core.events where subject = 'vm'")
+    primary = leader(cp1)
+    segment = nodes[primary].succeed(
+        "runuser -u patroni -- psql -h /run/patroni -U postgres -tAc 'select pg_walfile_name(pg_switch_wal())'"
+    ).strip()
+    s3.wait_until_succeeds(f"ls {root}/wal_005/ | grep -q {segment}", timeout=60)
+    assert base_backups(cp1)
+    # New hardware under every name: empty disks, other TPMs. They boot from
+    # their seed configs (backups off), sealed.
+    for m in nodes.values():
+        m.crash()
+    for m in nodes.values():
+        (m.state_dir / "disk.qcow2").unlink()
+        shutil.rmtree(m.state_dir / "tpm")
+        m.start(allow_reboot=True)
+    for m in nodes.values():
+        m.wait_until_succeeds(
+            "journalctl -u anastro-machined | grep -A5 'sealed: waiting' | grep -q 'machined serving'", timeout=300
+        )
+    # The operator has the config repo, secrets.age and its keys: here, on s3.
+    ids = node_ids()
+    entries = ", ".join(
+        f'{{ name = "{n}", node_id = "{ids[n]}", addrs = ["192.168.1.{i}:7444"] }}'
+        for i, n in enumerate(nodes, start=1)
+    )
+    client = f'current = "s"\n[contexts.s]\nnodes = [{entries}]\n'
+    s3.succeed(f"printf %s {shlex.quote(client)} > /var/lib/operator/s3/client.toml")
+    s3.succeed("cp -rL /etc/anastro-repo /var/lib/operator/lost && chmod -R u+w /var/lib/operator/lost")
+    s3.succeed("sed -i '/^\\[backup\\]/,/^$/d' /var/lib/operator/lost/anastro.toml")
+    s3.succeed(f"printf %s {shlex.quote(BACKUPS)} >> /var/lib/operator/lost/anastro.toml")
+    boot = f"{S3CTL} --identity /etc/anastro-dev/age.key -C /var/lib/operator/lost bootstrap"
+    # A cluster restores from the store it backs up to.
+    out = s3.fail(f"{boot} --restore-from elsewhere 2>&1")
+    assert "anastro.toml has no [storage.elsewhere]" in out, out
+    out = s3.succeed(f"{boot} --restore-from backups -n cp2", timeout=2400)
+    print(out)
+    assert out.count("stored: the node is sealed") == 3, out
+    assert out.count("held: stopped apid and Patroni, set its database aside") == 3, out
+    assert "cp2: restored base_" in out, out
+    assert out.count("dropped its previous database, copies the restored database from the leader") == 2, out
+    assert "cp2: base backup base_" in out, out
+    assert out.rstrip().endswith("the cluster is back, from store backups"), out
+    wait_cluster(cp1, 2)
+    assert leader(cp1) == "cp2"
+    for m in nodes.values():
+        healthy(m)
+    assert (events(cp1, "lost"), events(cp1, "vm")) == ("1", want)
+    for i, n in enumerate(nodes, start=1):
+        if n != "cp2":
+            cp1.wait_until_succeeds(
+                f"[ \"$(PGPASSWORD=$(cat /run/anastro-secrets/postgres/anastro) psql postgres://anastro@192.168.1.{i}/anastro -tAc \"select count(*) from core.events where subject = 'lost'\")\" = 1 ]",
+                timeout=60,
+            )
+    # Base backups go on, and it's the store's database again.
+    status = s3.succeed(f"{S3CTL} --as-operator backup status -n cp2")
+    print(status)
+    assert "another database" not in status, status
+    write(cp1)
+    # Bootstrapping it again finds nothing to restore.
+    out = s3.fail(f"{boot} --restore-from backups 2>&1", timeout=1200)
+    assert "there's nothing to restore it from" in out, out

@@ -146,6 +146,35 @@ pub fn init(bundle: &mut Bundle) -> anyhow::Result<Vec<&'static str>> {
     Ok(added)
 }
 
+/// The secrets `node`'s config (from the repo) needs, from the bundle.
+pub fn values(repo: &Repo, bundle: &Bundle, node: &str) -> anyhow::Result<SecretValues> {
+    let required = required_secrets(&repo.node_config(node)?);
+    let missing: Vec<&str> = required
+        .iter()
+        .filter(|p| !bundle.contains_key(*p))
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() {
+        bail!(
+            "{node}: {BUNDLE} has no {} (set with `anastroctl secret set`{})",
+            missing.join(", "),
+            if missing.iter().any(|m| m.starts_with("postgres/")) {
+                ", or `anastroctl secret init` for postgres/*"
+            } else {
+                ""
+            }
+        );
+    }
+    let values = required
+        .into_iter()
+        .map(|p| {
+            let v = bundle[&p].clone();
+            (p, v)
+        })
+        .collect();
+    Ok(SecretValues { values })
+}
+
 /// Send each node the secrets its config (from the repo) needs.
 pub async fn unseal(
     session: &Session,
@@ -154,36 +183,10 @@ pub async fn unseal(
     names: &[String],
 ) -> anyhow::Result<()> {
     let nodes = session.nodes(names)?;
-    let mut sends = Vec::new();
-    for node in &nodes {
-        let required = required_secrets(&repo.node_config(&node.name)?);
-        let missing: Vec<&String> = required
-            .iter()
-            .filter(|p| !bundle.contains_key(*p))
-            .collect();
-        if !missing.is_empty() {
-            let missing: Vec<&str> = missing.iter().map(|s| s.as_str()).collect();
-            bail!(
-                "{}: {} has no {} (set with `anastroctl secret set`{})",
-                node.name,
-                BUNDLE,
-                missing.join(", "),
-                if missing.iter().any(|m| m.starts_with("postgres/")) {
-                    ", or `anastroctl secret init` for postgres/*"
-                } else {
-                    ""
-                }
-            );
-        }
-        let values = required
-            .into_iter()
-            .map(|p| {
-                let v = bundle[&p].clone();
-                (p, v)
-            })
-            .collect();
-        sends.push(SecretValues { values });
-    }
+    let sends = nodes
+        .iter()
+        .map(|node| values(repo, bundle, &node.name))
+        .collect::<anyhow::Result<Vec<_>>>()?;
     for (node, body) in nodes.iter().zip(sends) {
         let count = body.values.len();
         let status: SecretsStatus = session

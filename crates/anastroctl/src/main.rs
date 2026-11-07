@@ -1,6 +1,7 @@
 //! `anastroctl`: operator CLI.
 
 mod auth;
+mod bootstrap;
 mod config;
 mod node;
 mod remote;
@@ -96,6 +97,24 @@ enum Cmd {
         /// Only these nodes (default: all in the context).
         #[arg(short = 'n', long = "node")]
         nodes: Vec<String>,
+    },
+    /// Bring the cluster up from the config repo (§9.1): send every node the
+    /// secrets its config needs and apply it the config (a sealed node takes
+    /// the config first, so it starts with it), and wait until every node is
+    /// healthy. With --restore-from, then replace the new cluster's database
+    /// with one restored from the store's backups (§7.4), and take a base
+    /// backup.
+    Bootstrap {
+        /// Restore from this store's backups: the repo's backup.store.
+        #[arg(long, value_name = "STORE")]
+        restore_from: Option<String>,
+        /// Recover to this moment (RFC 3339); default: the end of the archive.
+        #[arg(long, value_parser = rfc3339, requires = "restore_from")]
+        target_time: Option<time::OffsetDateTime>,
+        /// The node that restores, and leads the restored cluster (default:
+        /// the first in the context).
+        #[arg(short = 'n', long = "node", requires = "restore_from")]
+        node: Option<String>,
     },
     /// The key that signs configs.
     OperatorKey {
@@ -578,6 +597,24 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let bundle = secrets::load(&repo, &secrets::identity(&identity_path)?)?;
             let session = open(true).await?;
             let result = secrets::unseal(&session, &repo, &bundle, &nodes).await;
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
+        Cmd::Bootstrap {
+            restore_from,
+            target_time,
+            node,
+        } => {
+            let repo = Repo::load(&cli.dir)?;
+            let bundle = secrets::load(&repo, &secrets::identity(&identity_path)?)?;
+            let key = config::operator_key(&operator_key_path)?;
+            let restore = restore_from.map(|store| bootstrap::Restore {
+                store,
+                node,
+                target_time,
+            });
+            let session = open(true).await?;
+            let result = bootstrap::run(&session, &repo, &key, &bundle, restore).await;
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
         }

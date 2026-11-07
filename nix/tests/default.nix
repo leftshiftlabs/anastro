@@ -44,6 +44,8 @@ in
           pkgs.python3
         ];
         environment.etc."anastro-repo".source = ../clusters/ha;
+        # The operator brings the cluster back from here once every node is lost.
+        environment.etc."anastro-dev/age.key".source = ../dev/age.key;
         systemd.tmpfiles.rules = [ "d /var/lib/s3/anastro-backups 0755 root root -" ];
         systemd.services.versitygw = {
           wantedBy = [ "multi-user.target" ];

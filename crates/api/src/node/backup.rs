@@ -253,18 +253,23 @@ pub fn router() -> OpenApiRouter<NodeState> {
 async fn backup_status(State(state): State<NodeState>) -> Result<Json<BackupStatus>, ApiError> {
     let b = backups(&state)?;
     let cfg = state.config.config().ok_or_else(super::config::no_config)?;
-    let backups = if cfg.backup.enabled {
-        list(b).await?
+    let stored = if cfg.backup.enabled {
+        stored(b).await?
     } else {
         Vec::new()
+    };
+    let other_database = match system_identifier(b).await {
+        Ok(ours) => Some(other_database(&stored, ours).is_some()),
+        Err(_) => None,
     };
     Ok(Json(BackupStatus {
         node: state.node.clone(),
         enabled: cfg.backup.enabled,
         store: cfg.backup.store.clone(),
         primary: is_primary(&state.postgres).await?,
-        backups,
+        backups: sorted(&stored),
         archiver: archiver(b).await.ok(),
+        other_database,
     }))
 }
 
@@ -307,12 +312,7 @@ pub(super) async fn base_backup(state: &NodeState) -> Result<BaseBackup, ApiErro
     b.render(&cfg).map_err(internal)?;
     // Retention would delete them: they're what a restore needs.
     let ours = system_identifier(b).await?;
-    if let Some(theirs) = stored(b)
-        .await?
-        .iter()
-        .filter_map(|v| v["system_identifier"].as_u64())
-        .find(|id| *id != ours)
-    {
+    if let Some(theirs) = other_database(&stored(b).await?, ours) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             format!(
@@ -410,9 +410,22 @@ pub(super) async fn is_primary(pg: &Postgres) -> Result<bool, ApiError> {
 
 /// Oldest first.
 pub(super) async fn list(b: &Backups) -> Result<Vec<BaseBackup>, ApiError> {
-    let mut backups: Vec<BaseBackup> = stored(b).await?.iter().map(base).collect();
+    Ok(sorted(&stored(b).await?))
+}
+
+fn sorted(stored: &[Value]) -> Vec<BaseBackup> {
+    let mut backups: Vec<BaseBackup> = stored.iter().map(base).collect();
     backups.sort_by_key(|b| b.finished);
-    Ok(backups)
+    backups
+}
+
+/// The system identifier of a database other than `ours` that the store holds
+/// base backups of.
+fn other_database(stored: &[Value], ours: u64) -> Option<u64> {
+    stored
+        .iter()
+        .filter_map(|v| v["system_identifier"].as_u64())
+        .find(|id| *id != ours)
 }
 
 /// WAL-G's details of every base backup in the store.
@@ -613,5 +626,17 @@ mod tests {
         );
         assert!(a.last_archived_time.is_some());
         assert_eq!(a.failed_count, 0);
+    }
+
+    #[test]
+    fn tells_another_databases_backups() {
+        let stored = [
+            json!({"backup_name": "base_1", "system_identifier": 7u64}),
+            json!({"backup_name": "base_2", "system_identifier": 7u64}),
+        ];
+        assert_eq!(other_database(&stored, 7), None);
+        assert_eq!(other_database(&stored, 8), Some(7));
+        assert_eq!(other_database(&[], 8), None);
+        assert_eq!(sorted(&stored).len(), 2);
     }
 }

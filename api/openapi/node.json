@@ -1363,6 +1363,13 @@
           "node": {
             "type": "string"
           },
+          "other_database": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the store holds base backups of another database than this\nnode's (a new cluster's, before it restores), which takes none (§7.2).\nUnknown when Postgres doesn't answer."
+          },
           "primary": {
             "type": "boolean",
             "description": "Whether this node runs the Postgres primary, the only one that archives\nand takes base backups."

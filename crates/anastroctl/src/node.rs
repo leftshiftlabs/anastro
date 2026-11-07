@@ -181,6 +181,11 @@ pub async fn backup_status(session: &Session, node: Option<&str>) -> anyhow::Res
         (Some(store), true) => println!("backups on, to store {store} (asked {})", s.node),
         _ => println!("backups off (backup.enabled; asked {})", s.node),
     }
+    if s.other_database == Some(true) {
+        println!(
+            "the store holds another database's base backups: this one takes none until it's restored from them"
+        );
+    }
     if !s.backups.is_empty() {
         println!("{:<32} {:<22} SIZE", "BASE BACKUP", "FINISHED");
     }

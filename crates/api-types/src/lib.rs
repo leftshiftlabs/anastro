@@ -465,6 +465,11 @@ pub struct BackupStatus {
     pub backups: Vec<BaseBackup>,
     /// This node's WAL archiving, from `pg_stat_archiver`.
     pub archiver: Option<WalArchiver>,
+    /// Whether the store holds base backups of another database than this
+    /// node's (a new cluster's, before it restores), which takes none (§7.2).
+    /// Unknown when Postgres doesn't answer.
+    #[serde(default)]
+    pub other_database: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
