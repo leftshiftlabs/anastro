@@ -1,8 +1,9 @@
 //! Postgres major upgrades, blue/green with logical replication (§6.5).
 //! Single mode so far. Blue is the running major; green, the new one, is
 //! made beside it (its own data directory, a transient unit on port 5433,
-//! not archiving), given blue's roles and schema, and subscribed to a
-//! publication of every table. At cutover `apid`'s writes pause (§6.2),
+//! archiving under its own WAL-G prefix from a base backup of its own),
+//! given blue's roles and schema, and subscribed to a publication of every
+//! table. At cutover `apid`'s writes pause (§6.2),
 //! blue turns read-only, green applies up to blue's last LSN and takes its
 //! sequences, and `postgresql.service` restarts on green, archiving under its
 //! own WAL-G prefix, while `apid` holds its reads too. Blue then runs on
@@ -68,6 +69,10 @@ struct Upgrade {
     #[serde(default)]
     from_prefix: Option<String>,
     to_prefix: String,
+    /// Green has a base backup under its prefix, so it's backed up from
+    /// the cutover on.
+    #[serde(default)]
+    backed_up: bool,
 }
 
 fn read(layout: &Layout) -> PgState {
@@ -458,7 +463,8 @@ fn free_bytes(path: &Path) -> Option<u64> {
         .ok()
 }
 
-/// Run `major` from `dir` as the other instance: port 5433, not archiving.
+/// Run `major` from `dir` as the other instance: port 5433, archiving with
+/// the environment `render_other` wrote.
 async fn start_other(b: &Backups, layout: &Layout, major: u32, dir: &Path) -> Result<(), ApiError> {
     systemctl("stop", OTHER).await.ok();
     systemctl("reset-failed", OTHER).await.ok();
@@ -472,9 +478,14 @@ async fn start_other(b: &Backups, layout: &Layout, major: u32, dir: &Path) -> Re
             .arg("-D")
             .arg(dir)
             .arg(format!("--config_file={}", layout.postgres_conf.display()))
+            .arg(format!(
+                "--archive_command=ANASTRO_WALG_ENV={} {} wal-push %p",
+                b.other_env().display(),
+                b.walg.display()
+            ))
             .args([
                 &format!("--port={OTHER_PORT}"),
-                "--archive_mode=off",
+                "--archive_mode=on",
                 "--wal_level=logical",
                 // So green confirms what it has applied quickly at cutover.
                 "--wal_receiver_status_interval=1",
@@ -528,6 +539,8 @@ async fn start(state: &NodeState, to: u32) -> Result<PgUpgradeStatus, ApiError> 
     }
     let from = plan.from;
     let dir = single_pgdata(to);
+    let started_at = OffsetDateTime::now_utc();
+    let to_prefix = format!("pg{to}-{}", started_at.unix_timestamp());
     tracing::warn!(from, to, "building green for a major upgrade");
     let result = async {
         if dir.exists() {
@@ -561,6 +574,7 @@ async fn start(state: &NodeState, to: u32) -> Result<PgUpgradeStatus, ApiError> 
                 "--no-data-checksums"
             });
         output(&mut initdb).await?;
+        render_other(state, Some(&to_prefix))?;
         start_other(b, layout, to, &dir).await?;
 
         // Roles, then each database's schema, with the new major's tools.
@@ -592,25 +606,23 @@ async fn start(state: &NodeState, to: u32) -> Result<PgUpgradeStatus, ApiError> 
             )
             .await?;
         }
-        let st = read(layout);
-        let started_at = OffsetDateTime::now_utc();
-        write(
-            layout,
-            &PgState {
-                active: Some(from),
-                upgrade: Some(Upgrade {
-                    from,
-                    to,
-                    phase: PgUpgradePhase::Replicating,
-                    started_at,
-                    cut_over_at: None,
-                    from_prefix: st.prefix.clone(),
-                    to_prefix: format!("pg{to}-{}", started_at.unix_timestamp()),
-                }),
-                base_backup_due: st.base_backup_due,
-                prefix: st.prefix,
-            },
-        )?;
+        let mut st = read(layout);
+        let mut u = Upgrade {
+            from,
+            to,
+            phase: PgUpgradePhase::Replicating,
+            started_at,
+            cut_over_at: None,
+            from_prefix: st.prefix.clone(),
+            to_prefix: to_prefix.clone(),
+            backed_up: false,
+        };
+        st.active = Some(from);
+        st.upgrade = Some(u.clone());
+        write(layout, &st)?;
+        u.backed_up = green_backup(state, &u).await?;
+        st.upgrade = Some(u);
+        write(layout, &st)?;
         Ok(())
     }
     .await;
@@ -621,6 +633,37 @@ async fn start(state: &NodeState, to: u32) -> Result<PgUpgradeStatus, ApiError> 
     }
     tracing::warn!(from, to, "green replicates from blue");
     status(b, layout).await
+}
+
+/// WAL-G's environment for the instance on 5433, archiving under `prefix`.
+fn render_other(state: &NodeState, prefix: Option<&str>) -> Result<(), ApiError> {
+    let b = backups(state)?;
+    let cfg = state.config.config().ok_or_else(super::config::no_config)?;
+    b.render_to(&cfg, &b.other_env(), prefix, Some(OTHER_PORT))
+        .map(drop)
+        .map_err(internal)
+}
+
+/// Green's first base backup, under its own prefix (§6.5), so it's backed up
+/// from its first write. False with backups off.
+async fn green_backup(state: &NodeState, u: &Upgrade) -> Result<bool, ApiError> {
+    let b = backups(state)?;
+    let cfg = state.config.config().ok_or_else(super::config::no_config)?;
+    if !cfg.backup.enabled {
+        return Ok(false);
+    }
+    render_other(state, Some(&u.to_prefix))?;
+    tracing::info!(prefix = u.to_prefix, "base backup of green");
+    let mut cmd = b.walg(&["backup-push", &single_pgdata(u.to).to_string_lossy()]);
+    output(cmd.env("ANASTRO_WALG_ENV", b.other_env()))
+        .await
+        .map_err(|e| {
+            ApiError::new(
+                e.status,
+                format!("green's base backup: {}", e.detail.unwrap_or_default()),
+            )
+        })?;
+    Ok(true)
 }
 
 /// A shell pipeline as `postgres`.
@@ -810,6 +853,12 @@ async fn switch(state: &NodeState, dir: Direction) -> Result<PgUpgradeCutover, A
                 s.tables_ready, s.tables
             )));
         }
+        // Backups were off when it started.
+        if !u.backed_up {
+            u.backed_up = green_backup(state, &u).await?;
+            st.upgrade = Some(u.clone());
+            write(layout, &st)?;
+        }
     }
 
     tracing::warn!(from, to, "cutting Postgres over: writes pause");
@@ -926,7 +975,8 @@ async fn switch(state: &NodeState, dir: Direction) -> Result<PgUpgradeCutover, A
 
     // The instance on 5433 becomes postgresql.service.
     st.active = Some(to);
-    st.base_backup_due = true;
+    // Green archived from a base backup of its own.
+    st.base_backup_due = dir == Direction::Back || !u.backed_up;
     match dir {
         Direction::Forward => {
             st.prefix = Some(u.to_prefix.clone());
@@ -967,6 +1017,7 @@ async fn switch(state: &NodeState, dir: Direction) -> Result<PgUpgradeCutover, A
     match dir {
         // Blue follows green from here, for a rollback.
         Direction::Forward => {
+            render_other(state, u.from_prefix.as_deref())?;
             start_other(b, layout, from, &single_pgdata(from)).await?;
             read_only_at(OTHER_PORT, false).await?;
             for db in &dbs {
@@ -1158,13 +1209,15 @@ pub async fn resume(state: &NodeState) {
     tokio::spawn(finish_when_due(state.clone()));
     let st = read(layout);
     if let Some(u) = &st.upgrade {
-        let (major, dir) = match u.phase {
-            PgUpgradePhase::Replicating => (u.to, single_pgdata(u.to)),
-            PgUpgradePhase::CutOver => (u.from, single_pgdata(u.from)),
+        let (major, prefix) = match u.phase {
+            PgUpgradePhase::Replicating => (u.to, Some(u.to_prefix.as_str())),
+            PgUpgradePhase::CutOver => (u.from, u.from_prefix.as_deref()),
         };
+        let dir = single_pgdata(major);
         if systemctl("is-active", OTHER).await.is_err()
             && let Err(e) = async {
                 wait_ready(b, PORT).await?;
+                render_other(state, prefix)?;
                 start_other(b, layout, major, &dir).await
             }
             .await
@@ -1203,6 +1256,7 @@ mod tests {
                 cut_over_at: None,
                 from_prefix: None,
                 to_prefix: "pg18-0".into(),
+                backed_up: true,
             }),
             base_backup_due: true,
             prefix: None,
