@@ -14,7 +14,7 @@ use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 use crate::Target;
 
 /// Longest a query waits out a pause before it fails.
-pub const MAX_WAIT: Duration = Duration::from_secs(30);
+const MAX_WAIT: Duration = Duration::from_secs(30);
 /// Longest a pause waits for the transactions, or queries, in flight.
 const DRAIN: Duration = Duration::from_secs(10);
 
@@ -83,7 +83,7 @@ impl Db {
     }
 
     /// Pause writes, once the write connections out come back. New ones wait
-    /// until the pause is dropped (or fail after [`MAX_WAIT`]); reads go on.
+    /// until the pause is dropped (or fail after 30 s); reads go on.
     pub async fn pause(&self) -> Result<Pause, sqlx::Error> {
         let writes = drain(&self.shared.writes, "write transactions").await?;
         Ok(Pause {

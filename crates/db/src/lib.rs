@@ -6,7 +6,7 @@ mod pause;
 
 use std::time::Duration;
 
-pub use pause::{Conn, Db, MAX_WAIT, Pause};
+pub use pause::{Conn, Db, Pause};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions, Connection};
 pub use sqlx::{Error, PgPool};
