@@ -804,12 +804,24 @@ pub(super) async fn switch(
     let following = dir;
     let publisher = h.leader(false).await?;
     let follower = h.leader(true).await?;
+    let dbs = h.databases(&publisher).await?;
     if dir == Direction::Forward {
-        let s = status(state).await?;
-        if s.tables == 0 || s.tables_ready < s.tables {
+        let (mut tables, mut ready) = (0, 0);
+        for db in &dbs {
+            let out = h
+                .sql(
+                    &follower,
+                    db,
+                    "select count(*), count(*) filter (where srsubstate = 'r') from pg_subscription_rel",
+                )
+                .await?;
+            let (all, done) = out.trim().split_once('|').unwrap_or_default();
+            tables += all.parse::<u64>().unwrap_or_default();
+            ready += done.parse::<u64>().unwrap_or_default();
+        }
+        if tables == 0 || ready < tables {
             return Err(conflict(format!(
-                "green has copied {} of {} tables: wait for `anastroctl postgres upgrade status`",
-                s.tables_ready, s.tables
+                "green has copied {ready} of {tables} tables: wait for `anastroctl postgres upgrade status`"
             )));
         }
         // Green is HA before it takes writes.
@@ -821,7 +833,6 @@ pub(super) async fn switch(
             )));
         }
     }
-    let dbs = h.databases(&publisher).await?;
 
     tracing::warn!(from, to, "cutting the Patroni cluster over: writes stop");
     let paused = Instant::now();

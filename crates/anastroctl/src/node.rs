@@ -430,6 +430,14 @@ async fn pg_upgrade_ha(session: &Session, cmd: PgUpgrade) -> anyhow::Result<()> 
                 .await?;
             let to = if forward { s.to } else { s.from }
                 .ok_or_else(|| anyhow::anyhow!("no major upgrade under way"))?;
+            // Before anything pauses.
+            if forward && (s.tables == 0 || s.tables_ready < s.tables) {
+                bail!(
+                    "green has copied {} of {} tables: wait for `anastroctl postgres upgrade status`",
+                    s.tables_ready,
+                    s.tables
+                );
+            }
             let on_every = |step| {
                 futures::future::join_all(nodes.iter().map(move |n| pg_step(session, n, step, to)))
             };
