@@ -225,28 +225,19 @@ impl Ha<'_> {
             .collect())
     }
 
-    /// Clients' sessions on every member of a cluster read-only, or not, so a
-    /// member that takes over has it too. The leader must take it; members
-    /// that don't answer are left.
+    /// New client sessions on a cluster's databases read-only, or not. A
+    /// setting of each database, so every member has it, a member that takes
+    /// over included, and none keeps it after.
     async fn read_only(&self, other: bool, on: bool) -> Result<(), ApiError> {
-        let q = if on {
-            "alter system set default_transaction_read_only = on"
+        let leader = self.leader(other).await?;
+        let set = if on {
+            "set default_transaction_read_only = on"
         } else {
-            "alter system reset default_transaction_read_only"
+            "reset default_transaction_read_only"
         };
-        for m in self.members(other).await? {
-            let set = async {
-                self.sql(&m, "postgres", q).await?;
-                self.sql(&m, "postgres", "select pg_reload_conf()").await
-            }
-            .await;
-            match set {
-                Err(e) if m.leads() => return Err(e),
-                Err(e) => {
-                    tracing::warn!(member = m.name, error = ?e.detail, on, "setting a member read-only")
-                }
-                Ok(_) => {}
-            }
+        for db in self.databases(&leader).await? {
+            self.sql(&leader, "postgres", &format!("alter database {db} {set}"))
+                .await?;
         }
         Ok(())
     }
