@@ -39,6 +39,11 @@ const NOT_ENROLLED: VarInt = VarInt::from_u32(403);
 pub const API_ALPN: &[u8] = b"anastro/api/1";
 /// Node API (§5.4).
 pub const NODE_ALPN: &[u8] = b"anastro/node/1";
+/// Quorum unseal (§8.4): a sealed control-plane node asks a peer for its
+/// secrets. Open to endpoints that aren't enrolled, since a replaced node's
+/// new key isn't yet: the one request it serves proves who may ask with an
+/// operator-signed config pinned to the caller's key.
+pub const UNSEAL_ALPN: &[u8] = b"anastro/unseal/1";
 
 /// The authenticated iroh peer of a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,7 +157,7 @@ struct RequireEnrolled(Enrolled);
 impl EndpointHooks for RequireEnrolled {
     async fn after_handshake(&self, conn: &Connection) -> AfterHandshakeOutcome {
         let id = conn.remote_id();
-        if self.0.contains(&id) {
+        if self.0.contains(&id) || conn.alpn() == UNSEAL_ALPN {
             AfterHandshakeOutcome::accept()
         } else {
             tracing::info!(peer = %id.fmt_short(), "rejected unenrolled iroh peer");
@@ -186,7 +191,7 @@ pub fn serve(
             alpn,
             Http {
                 handler,
-                enrolled: enrolled.clone(),
+                enrolled: enrolled.clone().filter(|_| alpn != UNSEAL_ALPN),
             },
         );
     }

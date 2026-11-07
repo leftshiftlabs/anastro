@@ -1,5 +1,6 @@
 //! Signed config delivery over the node API (§4.4, §4.5).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anastro_api_types::{
@@ -27,12 +28,15 @@ pub fn operator_key(path: &Path) -> anyhow::Result<SecretKey> {
 }
 
 /// A node's config from the repo, validated and signed: what `ANASTROCFG`
-/// disks carry and `apply` sends.
+/// disks carry and `apply` sends. With `endpoints` (the control-plane nodes'
+/// endpoint IDs), it's pinned to the node's, and the node may ask the others
+/// for its secrets while it's sealed (§8.4).
 pub fn sign_node(
     repo: &Repo,
     key: &SecretKey,
     node: &str,
     issued_at: i64,
+    endpoints: &BTreeMap<String, String>,
 ) -> anyhow::Result<SignedConfig> {
     let cfg = repo.node_config(node)?;
     let issues = anastro_config::validate(&cfg);
@@ -42,7 +46,13 @@ pub fn sign_node(
         }
         bail!("the config repo isn't valid");
     }
-    Ok(sign(key, toml::to_string(&cfg)?, issued_at))
+    // Only the control plane: peers that hold the cluster's secrets.
+    let endpoints = endpoints
+        .iter()
+        .filter(|(n, _)| cfg.cluster.control_plane.contains(n))
+        .map(|(n, id)| (n.clone(), id.clone()))
+        .collect();
+    Ok(sign(key, toml::to_string(&cfg)?, issued_at, endpoints))
 }
 
 /// Sign `dir/SHA256SUMS` into `dir/SHA256SUMS.sig` (§9.3).
@@ -61,13 +71,19 @@ pub fn sign_release(key: &SecretKey, dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn sign(key: &SecretKey, config: String, issued_at: i64) -> SignedConfig {
-    let signature = key.sign(&signed_message(issued_at, &config));
+fn sign(
+    key: &SecretKey,
+    config: String,
+    issued_at: i64,
+    endpoints: BTreeMap<String, String>,
+) -> SignedConfig {
+    let signature = key.sign(&signed_message(issued_at, &endpoints, &config));
     SignedConfig {
         config,
         issued_at,
         signer: key.public().to_string(),
         signature: data_encoding::HEXLOWER.encode(&signature.to_bytes()),
+        endpoints,
     }
 }
 
@@ -99,9 +115,14 @@ pub async fn apply(
     let query = if reboot { "?reboot=true" } else { "" };
     let nodes = leader_last(session, session.nodes(names)?).await;
     let issued_at = time::OffsetDateTime::now_utc().unix_timestamp();
+    let endpoints: BTreeMap<String, String> = session
+        .nodes(&[])?
+        .into_iter()
+        .map(|n| (n.name, n.node_id.to_string()))
+        .collect();
     let signed = nodes
         .iter()
-        .map(|node| sign_node(repo, key, &node.name, issued_at))
+        .map(|node| sign_node(repo, key, &node.name, issued_at, &endpoints))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
     let mut ok = true;
@@ -366,10 +387,13 @@ pub async fn apply_maintenance(
     key: SecretKey,
     name: &str,
     ticket: &str,
+    mut endpoints: BTreeMap<String, String>,
 ) -> anyhow::Result<()> {
     let node = by_ticket(name, ticket)?;
     let issued_at = time::OffsetDateTime::now_utc().unix_timestamp();
-    let signed = sign_node(repo, &key, name, issued_at)?;
+    // The ticket's endpoint, whatever the client file says: new hardware.
+    endpoints.insert(name.to_owned(), node.node_id.to_string());
+    let signed = sign_node(repo, &key, name, issued_at, &endpoints)?;
     let relay = repo.node_config(name)?.node.and_then(|n| n.iroh.relay_url);
     let session = Session::detached(key).await?;
     let result = async {

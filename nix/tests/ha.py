@@ -369,6 +369,8 @@ with subtest("backups: a live config change turns them on; WAL and base backups 
     out = cp1.succeed(anastroctl("operator", "both", "-C /var/lib/operator/repo apply"))
     print(out)
     assert out.count("WAL-G: backups on, to store backups") == 3, out
+    # The next subtest may crash cp1: its edits to the repo must be on disk.
+    cp1.succeed("sync")
     out = cp1.succeed(anastroctl("operator", "both", "backup now"))
     primary = leader(cp1)
     assert out.startswith(f"{primary}: base backup base_"), out
@@ -575,18 +577,25 @@ with subtest("replace: a node with a new disk rejoins as a new etcd member and a
     )
     client = f'current = "u"\n[contexts.u]\nnodes = [{entries}]\n'
     cp1.succeed(f"printf %s {shlex.quote(client)} > /var/lib/operator/unseal/client.toml")
-    unseal = "anastroctl --anastroconfig /var/lib/operator/unseal/client.toml -C /var/lib/operator/repo"
-    status, out = cp1.execute(f"{unseal} --identity /etc/anastro-dev/age.key unseal -n cp3 2>&1")
+    operator = "anastroctl --anastroconfig /var/lib/operator/unseal/client.toml -C /var/lib/operator/repo"
+    # Its seed config names no endpoints, so it waits for the operator, who
+    # vouches for its new key with a config pinned to it. It then asks its
+    # peers for its secrets (§8.4): no age identity needed.
+    cp1.fail("journalctl -u anastro-machined | grep -q 'sent a sealed peer its secrets'")
+    status, out = cp1.execute(f"{operator} apply -n cp3 2>&1")
     print(out)
-    assert status == 0 and "cp3: sent" in out and "unsealed" in out, out
+    assert status == 0 and "stored: the node is sealed" in out, out
+    cp3.wait_until_succeeds("journalctl -u anastro-machined | grep -q 'unsealed by a peer'", timeout=120)
+    assert any(
+        m.execute("journalctl -u anastro-machined | grep -q 'sent a sealed peer its secrets'")[0] == 0
+        for m in (cp1, cp2)
+    )
     cp3.wait_until_succeeds("systemctl is-active etcd.service", timeout=180)
     cp3.succeed("journalctl -u anastro-machined | grep -q 'replacing its member in the cluster'")
-    status, out = cp1.execute(f"{unseal} apply -n cp3 2>&1")
-    print(out)
-    assert status == 0 and "WAL-G: backups on, to store backups" in out, out
     wait_cluster(cp1, 2)
     healthy(cp3)
     make_client(cp1, "operator")
+    cp1.succeed(anastroctl("operator", "both", "config get -n cp3") + " | grep -qx 'max_connections = 250'")
     members = etcd_members()
     assert len(members) == 3 and members["cp3"][1] != old_id and members["cp3"][2] == "yes", members
     write(cp1)

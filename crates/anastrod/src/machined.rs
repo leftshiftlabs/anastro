@@ -138,6 +138,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     .context("writing endpoint id")?;
 
     let store = Arc::new(ConfigStore::open(args.config_state.clone())?);
+    store.pin(id.to_string());
     if args.install.is_some() {
         // An install that didn't finish: start over.
         store.forget().context("dropping the config")?;
@@ -221,7 +222,17 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             let mut state = node_state(&args, Some(cfg), None, None, store.clone())?;
             state.secrets = Some(secrets.clone());
             let router = serve(&args, &net, state, false).await?;
+            // Peers may unseal it too, if its config names them (§8.4).
+            let asking = tokio::spawn({
+                let endpoint = router.endpoint().clone();
+                let (store, secrets) = (store.clone(), secrets.clone());
+                let port = args.iroh_listen.port();
+                async move {
+                    anastro_api::node::unseal::ask_peers(endpoint, &store, &secrets, port).await
+                }
+            });
             secrets.unsealed.notified().await;
+            asking.abort();
             // Let the reply reach whoever unsealed it before the endpoint closes.
             tokio::time::sleep(Duration::from_secs(1)).await;
             router.shutdown().await.ok();
@@ -229,6 +240,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         }
     }
 
+    // A config applied while it was sealed.
+    let config = store.config().or(config);
     let plan = match (&config, &layout) {
         (Some(cfg), Some(layout)) => Some(services::plan(cfg, layout)?),
         _ => None,
@@ -282,10 +295,15 @@ async fn serve(
     .await
     .context("binding iroh endpoint")?;
     let node = state.node.clone();
+    let unseal = anastro_api::node::unseal::app(state.clone());
     let app = anastro_api::node_app(state, Identities::Snapshot(net.identities.clone()));
     let mut handlers = vec![(iroh::NODE_ALPN, Handler::Router(app))];
     if let Some(socket) = args.apid_socket.clone().filter(|_| with_apid) {
         handlers.push((iroh::API_ALPN, Handler::Forward(socket)));
+    }
+    // Unsealed, it can unseal its peers (§8.4).
+    if with_apid {
+        handlers.push((iroh::UNSEAL_ALPN, Handler::Router(unseal)));
     }
     let router = iroh::serve(endpoint, handlers, net.enrolled.clone());
     tracing::info!(node, addr = %args.iroh_listen, endpoint_id = %net.key.public(), home_relay = ?net.home_relay, "machined serving anastro/node/1");

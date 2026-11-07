@@ -336,8 +336,7 @@ pub struct EtcdMember {
     pub id: String,
     pub peer_urls: Vec<String>,
     pub client_urls: Vec<String>,
-    /// It has joined, at least once. A member added but never started has
-    /// no name of its own yet.
+    /// It has run, at least once: it published its client URLs.
     pub started: bool,
 }
 
@@ -365,8 +364,15 @@ pub struct SignedConfig {
     pub issued_at: i64,
     /// The operator key's public half, hex (one of `cluster.operator_keys`).
     pub signer: String,
-    /// Ed25519 over `anastro-config/1\n<issued_at>\n<config>`, hex.
+    /// Ed25519 over `anastro-config/1\n<issued_at>\n<config>`, hex; with
+    /// `endpoints`, over `anastro-config/2\n<issued_at>\n<name>=<id>\n…\n\n<config>`.
     pub signature: String,
+    /// The control-plane nodes' endpoint IDs, as the operator's client knows
+    /// them, signed with the config. This node's entry pins the config to its
+    /// key; the others are the peers it may ask for its secrets while it's
+    /// sealed (§8.4).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub endpoints: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

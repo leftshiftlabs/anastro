@@ -265,6 +265,8 @@ in
         ANASTRO_SYSUPDATE = "${config.systemd.package}/lib/systemd/systemd-sysupdate";
         RUST_LOG = "info";
       };
+      # It serves the node API: never left down for restarting too often.
+      startLimitIntervalSec = 0;
       serviceConfig = {
         ExecStart = "${anastrod} machined";
         Restart = "always";

@@ -127,8 +127,21 @@ fn flatten(cfg: &Config) -> BTreeMap<String, String> {
 
 /// The bytes an operator key signs: a config for one node, issued at a time
 /// (seconds since the epoch). Nodes refuse configs issued before the one they run.
-pub fn signed_message(issued_at: i64, config: &str) -> Vec<u8> {
-    format!("anastro-config/1\n{issued_at}\n{config}").into_bytes()
+/// With `endpoints` (node name -> endpoint ID), the config is pinned to the
+/// node's key, and names the peers a sealed node may ask for its secrets (§8.4).
+pub fn signed_message(
+    issued_at: i64,
+    endpoints: &BTreeMap<String, String>,
+    config: &str,
+) -> Vec<u8> {
+    if endpoints.is_empty() {
+        return format!("anastro-config/1\n{issued_at}\n{config}").into_bytes();
+    }
+    let lines: String = endpoints
+        .iter()
+        .map(|(n, id)| format!("{n}={id}\n"))
+        .collect();
+    format!("anastro-config/2\n{issued_at}\n{lines}\n{config}").into_bytes()
 }
 
 /// What an operator key signs for a release (§9.3): its `SHA256SUMS`.
@@ -139,6 +152,20 @@ pub fn release_message(sums: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_configs_sign_their_endpoints_too() {
+        let none = BTreeMap::new();
+        assert_eq!(signed_message(7, &none, "x"), b"anastro-config/1\n7\nx");
+        let pins = BTreeMap::from([
+            ("cp1".to_owned(), "aa".to_owned()),
+            ("cp2".into(), "bb".into()),
+        ]);
+        assert_eq!(
+            signed_message(7, &pins, "x"),
+            b"anastro-config/2\n7\ncp1=aa\ncp2=bb\n\nx"
+        );
+    }
 
     fn cfg(extra: &str) -> Config {
         toml::from_str(&format!(

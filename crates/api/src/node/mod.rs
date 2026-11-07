@@ -13,6 +13,7 @@ mod restore;
 mod secrets;
 pub mod services;
 mod system;
+pub mod unseal;
 mod upgrade;
 mod verify;
 

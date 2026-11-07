@@ -1261,7 +1261,7 @@
           },
           "started": {
             "type": "boolean",
-            "description": "It has joined, at least once. A member added but never started has\nno name of its own yet."
+            "description": "It has run, at least once: it published its client URLs."
           }
         }
       },
@@ -1643,6 +1643,16 @@
             "type": "string",
             "description": "TOML."
           },
+          "endpoints": {
+            "type": "object",
+            "description": "The control-plane nodes' endpoint IDs, as the operator's client knows\nthem, signed with the config. This node's entry pins the config to its\nkey; the others are the peers it may ask for its secrets while it's\nsealed (§8.4).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "issued_at": {
             "type": "integer",
             "format": "int64",
@@ -1650,7 +1660,7 @@
           },
           "signature": {
             "type": "string",
-            "description": "Ed25519 over `anastro-config/1\\n<issued_at>\\n<config>`, hex."
+            "description": "Ed25519 over `anastro-config/1\\n<issued_at>\\n<config>`, hex; with\n`endpoints`, over `anastro-config/2\\n<issued_at>\\n<name>=<id>\\n…\\n\\n<config>`."
           },
           "signer": {
             "type": "string",

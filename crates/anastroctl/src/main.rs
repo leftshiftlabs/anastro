@@ -529,7 +529,16 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             };
             let repo = Repo::load(&cli.dir)?;
             let key = config::operator_key(&operator_key_path)?;
-            config::apply_maintenance(&repo, key, node, &ticket).await?;
+            // The other nodes, as the client file knows them, if there is one.
+            let peers = remote::load_context(&client_file, cli.context.as_deref())
+                .map(|c| {
+                    c.nodes
+                        .into_iter()
+                        .map(|n| (n.name, n.node_id.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            config::apply_maintenance(&repo, key, node, &ticket, peers).await?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Apply {
@@ -563,8 +572,13 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let key = config::operator_key(&operator_key_path)?;
             let issued_at =
                 issued_at.unwrap_or_else(|| time::OffsetDateTime::now_utc().unix_timestamp());
-            let json =
-                serde_json::to_string_pretty(&config::sign_node(&repo, &key, &node, issued_at)?)?;
+            let json = serde_json::to_string_pretty(&config::sign_node(
+                &repo,
+                &key,
+                &node,
+                issued_at,
+                &Default::default(),
+            )?)?;
             match output {
                 Some(path) => std::fs::write(&path, json + "\n")?,
                 None => println!("{json}"),

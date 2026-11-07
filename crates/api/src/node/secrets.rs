@@ -82,6 +82,32 @@ impl Secrets {
         Ok(n)
     }
 
+    /// A secret the node holds, in plaintext.
+    pub fn read(&self, path: &str) -> Option<String> {
+        valid_secret_path(path)
+            .then(|| std::fs::read_to_string(self.dir.join(path)).ok())
+            .flatten()
+    }
+
+    /// Store `values` sent by a peer (§8.4), and wake the node if that's all
+    /// `cfg` needs.
+    pub async fn put(
+        &self,
+        values: &BTreeMap<String, String>,
+        cfg: &Config,
+    ) -> anyhow::Result<bool> {
+        if let Some(bad) = values.keys().find(|p| !valid_secret_path(p)) {
+            bail!("invalid secret path {bad:?}");
+        }
+        let _storing = self.storing.lock().await;
+        store_all(self, values).await?;
+        let unsealed = self.missing(cfg).is_empty();
+        if unsealed {
+            self.unsealed.notify_one();
+        }
+        Ok(unsealed)
+    }
+
     /// What `cfg` needs that the node doesn't have.
     pub fn missing(&self, cfg: &Config) -> Vec<String> {
         required_secrets(cfg)

@@ -34,6 +34,8 @@ pub struct ConfigStore {
     /// The running config's `cluster.operator_keys`: admitted to the node API
     /// as admins, whether or not the cluster's database is up.
     operators: watch::Sender<EndpointSet>,
+    /// This node's endpoint ID: a config pinned to another is refused.
+    endpoint: std::sync::OnceLock<String>,
 }
 
 #[derive(Clone)]
@@ -68,7 +70,19 @@ impl ConfigStore {
             active: std::sync::Mutex::new(active),
             applying: Mutex::new(()),
             operators,
+            endpoint: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Refuse configs pinned to any endpoint but `id`, this node's.
+    pub fn pin(&self, id: String) {
+        self.endpoint.set(id).ok();
+    }
+
+    /// The config the node runs, as signed: what a sealed node shows its
+    /// peers (§8.4).
+    pub fn signed(&self) -> Option<SignedConfig> {
+        self.current().map(|a| a.signed)
     }
 
     /// Take a first config, when the node has none (§4.4). Nothing vouches for
@@ -84,6 +98,12 @@ impl ConfigStore {
         }
         let config = parse(&signed, None)?;
         verify(&config.cluster.operator_keys, &signed)?;
+        let name = config
+            .node
+            .as_ref()
+            .map(|n| n.name.as_str())
+            .unwrap_or_default();
+        pinned(&signed, name, self.endpoint.get().map(String::as_str))?;
         write_atomic(
             &self.path,
             &serde_json::to_vec_pretty(&signed).expect("config serializes"),
@@ -193,7 +213,7 @@ async fn config_diff(
     Query(q): Query<ApplyQuery>,
     Json(signed): Json<SignedConfig>,
 ) -> Result<Json<ConfigPlan>, ApiError> {
-    let checked = check(state.config.current().as_ref(), &state.node, &signed)?;
+    let checked = check(&state.config, &state.node, &signed)?;
     Ok(Json(ConfigPlan {
         node: state.node.clone(),
         refused: refusal(&state, &checked.changes, q.reboot)
@@ -227,7 +247,7 @@ async fn apply_config(
     Json(signed): Json<SignedConfig>,
 ) -> Result<Json<ConfigApplied>, ApiError> {
     let _applying = state.config.applying.lock().await;
-    let checked = check(state.config.current().as_ref(), &state.node, &signed)?;
+    let checked = check(&state.config, &state.node, &signed)?;
     if let Some(why) =
         refusal(&state, &checked.changes, q.reboot).or_else(|| lacking(&state, &checked.config))
     {
@@ -240,7 +260,11 @@ async fn apply_config(
         "applying config"
     );
     let rebooting = checked.changes.iter().any(|c| c.mode == Mode::Reboot);
-    let actions = if rebooting {
+    let actions = if sealed(&state) {
+        // Nothing runs to take it into effect: the node starts with it once
+        // it's unsealed.
+        vec!["stored: the node is sealed, and starts with this config once unsealed".into()]
+    } else if rebooting {
         let mut actions = hand_off(&state).await?;
         actions.push("rebooting into the new config".into());
         actions
@@ -313,9 +337,10 @@ struct Checked {
     changes: Vec<Change>,
 }
 
-fn check(active: Option<&Active>, node: &str, signed: &SignedConfig) -> Result<Checked, ApiError> {
-    let active = active.ok_or_else(no_config)?;
+fn check(store: &ConfigStore, node: &str, signed: &SignedConfig) -> Result<Checked, ApiError> {
+    let active = store.current().ok_or_else(no_config)?;
     verify(&active.config.cluster.operator_keys, signed)?;
+    pinned(signed, node, store.endpoint.get().map(String::as_str))?;
     if signed.issued_at < active.signed.issued_at {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -338,7 +363,7 @@ fn verify(trusted: &[String], signed: &SignedConfig) -> Result<(), ApiError> {
         trusted,
         &signed.signer,
         &signed.signature,
-        &signed_message(signed.issued_at, &signed.config),
+        &signed_message(signed.issued_at, &signed.endpoints, &signed.config),
         "config",
     )
 }
@@ -412,7 +437,58 @@ fn parse(signed: &SignedConfig, node: Option<&str>) -> Result<Config, ApiError> 
 }
 
 /// Secrets `cfg` needs that the node doesn't have (§8).
+/// A config pinned to an endpoint (§8.4) is for that endpoint only.
+fn pinned(signed: &SignedConfig, node: &str, own: Option<&str>) -> Result<(), ApiError> {
+    if signed.endpoints.is_empty() {
+        return Ok(());
+    }
+    match signed.endpoints.get(node) {
+        Some(id) if own.is_none_or(|own| own == id) => Ok(()),
+        Some(id) => Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "this config is for {node} at endpoint {id}; this node is {}",
+                own.unwrap_or_default()
+            ),
+        )),
+        None => Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("this config's endpoints name no {node}"),
+        )),
+    }
+}
+
+/// Verify a config another node shows (§8.4): signed by one of this node's
+/// operator keys, for a node of this cluster. Returns it parsed.
+pub(super) fn peer_config(own: &Config, signed: &SignedConfig) -> Result<Config, ApiError> {
+    verify(&own.cluster.operator_keys, signed)?;
+    let cfg = parse(signed, None)?;
+    if cfg.cluster.id != own.cluster.id {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            format!(
+                "that config is for cluster {}, not {}",
+                cfg.cluster.id, own.cluster.id
+            ),
+        ));
+    }
+    Ok(cfg)
+}
+
+/// Sealed: the config the node runs needs secrets it doesn't have, so
+/// nothing that needs one runs (§8.4).
+fn sealed(state: &NodeState) -> bool {
+    match (&state.secrets, state.config.config()) {
+        (Some(secrets), Some(cfg)) => !secrets.missing(&cfg).is_empty(),
+        _ => false,
+    }
+}
+
 fn lacking(state: &NodeState, cfg: &Config) -> Option<String> {
+    if sealed(state) {
+        // It stays sealed until it has them, whatever its config.
+        return None;
+    }
     let missing = state.secrets.as_ref()?.missing(cfg);
     (!missing.is_empty()).then(|| {
         format!(
@@ -694,4 +770,30 @@ pub(super) fn no_config() -> ApiError {
         StatusCode::NOT_FOUND,
         "this node has no config: it was started without one",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pinned_config_is_for_its_endpoint_only() {
+        let mut signed = SignedConfig {
+            config: String::new(),
+            issued_at: 0,
+            signer: String::new(),
+            signature: String::new(),
+            endpoints: Default::default(),
+        };
+        assert!(pinned(&signed, "cp1", Some("aa")).is_ok());
+        signed.endpoints.insert("cp1".into(), "aa".into());
+        assert!(pinned(&signed, "cp1", Some("aa")).is_ok());
+        assert!(pinned(&signed, "cp1", None).is_ok());
+        let e = pinned(&signed, "cp1", Some("bb")).unwrap_err();
+        assert_eq!(
+            e.detail.as_deref(),
+            Some("this config is for cp1 at endpoint aa; this node is bb")
+        );
+        assert!(pinned(&signed, "cp2", Some("aa")).is_err());
+    }
 }

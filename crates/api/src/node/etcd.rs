@@ -149,16 +149,20 @@ pub(super) async fn join(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
         .find(|m| urls(m, "peerURLs").contains(&mine))
         .cloned();
     match ours {
-        Some(m) if !m["name"].as_str().unwrap_or_default().is_empty() => {
+        // It has run (it published its client URLs), so this is the member
+        // whose data is gone. Members of the initial cluster have names
+        // before they start, so a name doesn't tell.
+        Some(m) if !urls(&m, "clientURLs").is_empty() => {
             tracing::warn!(
                 id = hex(&m),
                 "this node's etcd data is gone: replacing its member in the cluster"
             );
-            call(&http, &url, "remove", &json!({ "ID": m["ID"] })).await?;
-            members = add(&http, &url, &mine).await?;
+            let id = json!({ "ID": m["ID"] });
+            retrying(|| call(&http, &url, "remove", &id)).await;
+            members = retrying(|| add(&http, &url, &mine)).await;
         }
         Some(_) => {}
-        None => members = add(&http, &url, &mine).await?,
+        None => members = retrying(|| add(&http, &url, &mine)).await,
     }
     let initial: Vec<String> = named(&members, &plan.peers)
         .iter()
@@ -184,6 +188,25 @@ pub(super) async fn join(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
         "joining the running etcd cluster"
     );
     Ok(())
+}
+
+/// etcd refuses a membership change for a while after the last one, and while
+/// a member that just went down still counts as connected: try until it takes.
+async fn retrying<T, F: Future<Output = anyhow::Result<T>>>(f: impl Fn() -> F) -> T {
+    let mut last = String::new();
+    loop {
+        match f().await {
+            Ok(v) => return v,
+            Err(e) => {
+                let e = format!("{e:#}");
+                if e != last {
+                    tracing::warn!(error = e, "etcd refused a membership change; trying again");
+                }
+                last = e;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
 }
 
 async fn add(http: &reqwest::Client, url: &str, peer_url: &str) -> anyhow::Result<Vec<Value>> {
@@ -230,12 +253,13 @@ pub(super) fn named(members: &[Value], peers: &[(String, String)]) -> Vec<EtcdMe
             } else {
                 own.to_owned()
             };
+            let client_urls = urls(m, "clientURLs");
             EtcdMember {
                 name,
                 id: hex(m),
                 peer_urls,
-                client_urls: urls(m, "clientURLs"),
-                started: !own.is_empty(),
+                started: !client_urls.is_empty(),
+                client_urls,
             }
         })
         .collect()
@@ -311,6 +335,9 @@ mod tests {
         assert_eq!(named[0].name, "cp1");
         assert_eq!(named[0].id, "a1b9dbf2c71580e6");
         assert!(named[0].started);
+        // In the initial cluster, but not started yet: named, with no client URLs.
+        let initial = json!({"ID": "2", "name": "cp2", "peerURLs": ["http://10.0.0.2:2380"]});
+        assert!(!super::named(&[initial], &peers)[0].started);
         assert_eq!(named[1].name, "cp3");
         assert!(!named[1].started && named[1].client_urls.is_empty());
     }

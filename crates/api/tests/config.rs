@@ -30,11 +30,14 @@ fn config(keys: &[&SecretKey], node: &str, extra: &str) -> String {
 
 fn sign(key: &SecretKey, config: String, issued_at: i64) -> SignedConfig {
     SignedConfig {
-        signature: data_encoding::HEXLOWER
-            .encode(&key.sign(&signed_message(issued_at, &config)).to_bytes()),
+        signature: data_encoding::HEXLOWER.encode(
+            &key.sign(&signed_message(issued_at, &Default::default(), &config))
+                .to_bytes(),
+        ),
         signer: key.public().to_string(),
         config,
         issued_at,
+        endpoints: Default::default(),
     }
 }
 
