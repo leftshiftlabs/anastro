@@ -1,5 +1,6 @@
 //! Postgres major upgrades, blue/green with logical replication (§6.5).
-//! Single mode so far. Blue is the running major; green, the new one, is
+//! This is single mode; a Patroni cluster's is in `ha`, with the same state
+//! and replication. Blue is the running major; green, the new one, is
 //! made beside it (its own data directory, a transient unit on port 5433,
 //! not archiving), given blue's roles and schema, and subscribed to a
 //! publication of every table. At cutover `apid`'s writes pause (§6.2),
@@ -30,6 +31,8 @@ use super::backup::{Backups, backups, internal, output};
 use super::restore::{systemctl, why};
 use super::services::{self, Layout, POSTGRESQL, single_pgdata};
 use crate::ApiError;
+
+pub(super) mod ha;
 
 /// Whichever of blue and green isn't `postgresql.service`.
 const OTHER: &str = "anastro-postgres-other.service";
@@ -107,6 +110,7 @@ pub fn router() -> OpenApiRouter<NodeState> {
         .routes(routes!(upgrade_rollback))
         .routes(routes!(upgrade_finish))
         .routes(routes!(upgrade_abort))
+        .merge(ha::router())
 }
 
 fn conflict(msg: impl Into<String>) -> ApiError {
@@ -117,7 +121,7 @@ fn layout(state: &NodeState) -> Result<&Layout, ApiError> {
     let cfg = state.config.config().ok_or_else(super::config::no_config)?;
     if services::ha(&cfg) {
         return Err(conflict(
-            "major upgrades of a Patroni cluster aren't built yet: single mode only",
+            "a Patroni cluster upgrades through `ha`, not single mode's steps",
         ));
     }
     state
@@ -135,10 +139,13 @@ fn layout(state: &NodeState) -> Result<&Layout, ApiError> {
     extensions(("x-roles" = json!(["cluster:viewer"]))),
     responses(
         (status = 200, body = PgUpgradeStatus),
-        (status = 409, description = "A Patroni cluster", body = Problem),
+        (status = 409, description = "machined doesn't manage this node's Postgres", body = Problem),
     )
 )]
 async fn upgrade_status(State(state): State<NodeState>) -> Result<Json<PgUpgradeStatus>, ApiError> {
+    if ha::on(&state) {
+        return ha::status(&state).await.map(Json);
+    }
     let layout = layout(&state)?;
     let b = backups(&state)?;
     status(b, layout).await.map(Json)
@@ -159,20 +166,25 @@ struct PlanQuery {
     params(PlanQuery),
     responses(
         (status = 200, body = PgUpgradePlan),
-        (status = 409, description = "A Patroni cluster", body = Problem),
+        (status = 409, description = "machined doesn't manage this node's Postgres", body = Problem),
     )
 )]
 async fn upgrade_plan(
     State(state): State<NodeState>,
     Query(q): Query<PlanQuery>,
 ) -> Result<Json<PgUpgradePlan>, ApiError> {
+    if ha::on(&state) {
+        return ha::plan(&state, q.to).await.map(Json);
+    }
     let layout = layout(&state)?;
     let b = backups(&state)?;
     Ok(Json(preflight(b, layout, q.to).await))
 }
 
 /// Build green: a new major beside the running one, given its roles and
-/// schema and subscribed to every table. Returns once it's replicating.
+/// schema and subscribed to every table. Returns once it's replicating. In a
+/// Patroni cluster, the first node's green leads (and subscribes); each
+/// other node then joins its `attempt`, copying from it.
 #[utoipa::path(
     post,
     path = "/v1/postgres/upgrade",
@@ -189,6 +201,12 @@ async fn upgrade_start(
     State(state): State<NodeState>,
     Json(req): Json<PgUpgradeRequest>,
 ) -> Result<Json<PgUpgradeStatus>, ApiError> {
+    if ha::on(&state) {
+        return tokio::spawn(async move { ha::start(&state, req).await })
+            .await
+            .map_err(internal)?
+            .map(Json);
+    }
     tokio::spawn(async move { start(&state, req.to).await })
         .await
         .map_err(internal)?
@@ -197,6 +215,8 @@ async fn upgrade_start(
 
 /// Move the node onto green: writes pause until green has everything blue
 /// committed, then resume on green, with blue following it for a rollback.
+/// In a Patroni cluster, the part that waits for green, once every node's
+/// `apid` is paused (`step`).
 #[utoipa::path(
     post,
     path = "/v1/postgres/upgrade/cutover",
@@ -212,6 +232,12 @@ async fn upgrade_start(
 async fn upgrade_cutover(
     State(state): State<NodeState>,
 ) -> Result<Json<PgUpgradeCutover>, ApiError> {
+    if ha::on(&state) {
+        return tokio::spawn(async move { ha::switch(&state, Direction::Forward).await })
+            .await
+            .map_err(internal)?
+            .map(Json);
+    }
     tokio::spawn(async move { switch(&state, Direction::Forward).await })
         .await
         .map_err(internal)?
@@ -234,6 +260,12 @@ async fn upgrade_cutover(
 async fn upgrade_rollback(
     State(state): State<NodeState>,
 ) -> Result<Json<PgUpgradeCutover>, ApiError> {
+    if ha::on(&state) {
+        return tokio::spawn(async move { ha::switch(&state, Direction::Back).await })
+            .await
+            .map_err(internal)?
+            .map(Json);
+    }
     tokio::spawn(async move { switch(&state, Direction::Back).await })
         .await
         .map_err(internal)?
@@ -253,6 +285,12 @@ async fn upgrade_rollback(
     )
 )]
 async fn upgrade_finish(State(state): State<NodeState>) -> Result<Json<PgUpgradeStatus>, ApiError> {
+    if ha::on(&state) {
+        return tokio::spawn(async move { ha::finish(&state).await })
+            .await
+            .map_err(internal)?
+            .map(Json);
+    }
     tokio::spawn(async move { finish(&state).await })
         .await
         .map_err(internal)?
@@ -272,6 +310,12 @@ async fn upgrade_finish(State(state): State<NodeState>) -> Result<Json<PgUpgrade
     )
 )]
 async fn upgrade_abort(State(state): State<NodeState>) -> Result<Json<PgUpgradeStatus>, ApiError> {
+    if ha::on(&state) {
+        return tokio::spawn(async move { ha::abort(&state).await })
+            .await
+            .map_err(internal)?
+            .map(Json);
+    }
     tokio::spawn(async move { abort(&state).await })
         .await
         .map_err(internal)?
@@ -671,10 +715,12 @@ async fn status(b: &Backups, layout: &Layout) -> Result<PgUpgradeStatus, ApiErro
         tables_ready: 0,
         lag_bytes: None,
         differing: Vec::new(),
+        attempt: None,
     };
     let Some(u) = st.upgrade else {
         return Ok(s);
     };
+    s.attempt = Some(u.to_prefix.clone());
     s.from = Some(u.from);
     s.to = Some(u.to);
     s.phase = Some(u.phase);
@@ -1057,6 +1103,9 @@ fn restart_machined() {
 /// On machined's start: run the other instance an upgrade needs, and take
 /// the base backup a cutover left due.
 pub async fn resume(state: &NodeState) {
+    if ha::on(state) {
+        return ha::resume(state).await;
+    }
     let (Some(layout), Some(b)) = (state.layout.as_deref(), state.backups.as_deref()) else {
         return;
     };

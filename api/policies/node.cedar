@@ -54,6 +54,9 @@ permit (principal in Role::"cluster:admin", action == Action::"pg_upgrade_start"
 @id("pg_upgrade_status:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"pg_upgrade_status", resource);
 
+@id("pg_upgrade_step:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"pg_upgrade_step", resource);
+
 @id("postgres_status:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"postgres_status", resource);
 

@@ -18,6 +18,8 @@ use tokio::process::Command;
 pub const APID: &str = "anastro-apid.service";
 pub const RELAY: &str = "anastro-relay.service";
 pub const PATRONI: &str = "patroni.service";
+/// The Patroni cluster of the other major, while a major upgrade runs (§6.5).
+pub const PATRONI_OTHER: &str = "patroni-other.service";
 pub const POSTGRESQL: &str = "postgresql.service";
 pub const ETCD: &str = "etcd.service";
 
@@ -59,6 +61,20 @@ pub struct Layout {
 
 /// Postgres's data directory under Patroni.
 pub const PATRONI_PGDATA: &str = "/var/lib/patroni/pgdata";
+/// Under Patroni, a database a major upgrade made has a data directory and a
+/// scope of its own, named for its WAL-G prefix (`pg18-<started>`, §6.5).
+pub fn patroni_pgdata(prefix: Option<&str>) -> PathBuf {
+    match prefix {
+        None => PATRONI_PGDATA.into(),
+        Some(p) => Path::new("/var/lib/patroni").join(p),
+    }
+}
+pub fn scope(cfg: &Config, prefix: Option<&str>) -> String {
+    match prefix {
+        None => cfg.cluster.name.clone(),
+        Some(p) => format!("{}-{p}", cfg.cluster.name),
+    }
+}
 /// Postgres's data directories in single mode: one per major, as NixOS lays
 /// them out.
 pub fn single_pgdata(major: u32) -> PathBuf {
@@ -66,7 +82,9 @@ pub fn single_pgdata(major: u32) -> PathBuf {
 }
 
 /// Ports reachable from `network.private.cidr` only (§11.1).
-const PRIVATE_PORTS: &str = "5432, 8008, 2379, 2380, 3340";
+/// 5433 and 8009 are the other major's Postgres and Patroni during a major
+/// upgrade.
+const PRIVATE_PORTS: &str = "5432, 5433, 8008, 8009, 2379, 2380, 3340";
 /// Packets `machined`'s table marks for the image's firewall to accept.
 pub const PRIVATE_MARK: &str = "0x414e";
 
@@ -170,17 +188,17 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
     let mut files = Vec::new();
     let mut services = Vec::new();
     let mut apid_env = vec![("ANASTRO_NODE_NAME", node.name.clone())];
-    // Major upgrades are single-mode only so far: Patroni runs the image's.
-    let major = if ha {
-        layout.default_major()
-    } else {
-        super::pg_upgrade::active(layout)
+    let major = super::pg_upgrade::active(layout);
+    let prefix = super::pg_upgrade::prefix(layout);
+    let bin = |major: u32| {
+        layout
+            .postgres_majors
+            .get(&major)
+            .cloned()
+            .unwrap_or_else(|| layout.postgres_bin.clone())
     };
-    let pg_bin = layout
-        .postgres_majors
-        .get(&major)
-        .cloned()
-        .unwrap_or_else(|| layout.postgres_bin.clone());
+    let pg_bin = bin(major);
+    let other = super::pg_upgrade::ha::other(layout).filter(|_| ha);
     let mut cluster = Vec::new();
 
     if ha {
@@ -235,13 +253,31 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
             group: None,
             unit: Some(ETCD),
         });
+        let instance = |prefix: Option<&str>, bin_dir: PathBuf, other: bool| Instance {
+            scope: scope(cfg, prefix),
+            data_dir: patroni_pgdata(prefix),
+            bin_dir,
+            other,
+        };
+        let active = instance(prefix.as_deref(), pg_bin.clone(), false);
         files.push(File {
             path: run("patroni/patroni.yml"),
-            content: patroni(cfg, layout, &node.name, ip, &peers, cidr),
+            content: patroni(cfg, layout, &node.name, ip, &peers, cidr, &active),
             mode: 0o644,
             group: None,
             unit: Some(PATRONI),
         });
+        // During a major upgrade, the other major's cluster beside it.
+        if let Some((major, prefix)) = &other {
+            let other = instance(prefix.as_deref(), bin(*major), true);
+            files.push(File {
+                path: run("patroni-other/patroni.yml"),
+                content: patroni(cfg, layout, &node.name, ip, &peers, cidr, &other),
+                mode: 0o644,
+                group: None,
+                unit: Some(PATRONI_OTHER),
+            });
+        }
         files.push(File {
             path: run("patroni/patroni.env"),
             content: env_file(&[
@@ -266,23 +302,16 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
             group: Some("anastro"),
             unit: Some(APID),
         });
-        apid_env.push((
-            "ANASTRO_DATABASE_URL",
-            format!(
-                "postgres://anastro@{}/anastro?target_session_attrs=read-write",
-                peers
-                    .iter()
-                    .map(|(_, a)| format!("{a}:5432"))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-        ));
+        apid_env.push(("ANASTRO_DATABASE_URL", ha_dsn(&peers)));
         apid_env.push((
             "ANASTRO_DATABASE_PASSWORD_FILE",
             run("apid/db-password").to_string_lossy().into_owned(),
         ));
         services.push(("etcd".into(), ETCD.into()));
         services.push(("postgres".into(), PATRONI.into()));
+        if other.is_some() {
+            services.push(("postgres-other".into(), PATRONI_OTHER.into()));
+        }
     } else {
         files.push(File {
             path: run("postgresql.conf"),
@@ -391,16 +420,42 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         major,
         pg_bin,
         pgdata: if ha {
-            PATRONI_PGDATA.into()
+            patroni_pgdata(prefix.as_deref())
         } else {
             single_pgdata(major)
         },
-        walg_prefix: if ha {
-            None
-        } else {
-            super::pg_upgrade::prefix(layout)
-        },
+        walg_prefix: prefix,
     })
+}
+
+/// `apid`'s DSN in HA mode: whichever node's Postgres takes writes (§6.2).
+pub(super) fn ha_dsn(peers: &[(String, String)]) -> String {
+    format!(
+        "postgres://anastro@{}/anastro?target_session_attrs=read-write",
+        peers
+            .iter()
+            .map(|(_, a)| format!("{a}:5432"))
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
+/// A Patroni cluster's Postgres and REST API ports: 5432 and 8008 for the
+/// one writes go to, the next ones up for the other major's.
+pub fn patroni_ports(other: bool) -> (u16, u16) {
+    if other { (5433, 8009) } else { (5432, 8008) }
+}
+
+/// A Patroni cluster on this node: the one writes go to, or the other major's
+/// beside it during a major upgrade (§6.5). That one doesn't archive, take
+/// the watchdog (only one Patroni can hold it) or create `apid`'s database
+/// (it's given blue's schema), and has a socket directory and pgpass of its
+/// own.
+struct Instance {
+    scope: String,
+    data_dir: PathBuf,
+    bin_dir: PathBuf,
+    other: bool,
 }
 
 fn patroni(
@@ -410,14 +465,21 @@ fn patroni(
     ip: IpAddr,
     peers: &[(String, String)],
     cidr: &str,
+    inst: &Instance,
 ) -> String {
     let replicas = peers.len().saturating_sub(1);
     let sync = cfg.postgres.synchronous;
-    let doc = json!({
-        "scope": cfg.cluster.name,
+    let (port, api) = patroni_ports(inst.other);
+    let (socket, pgpass) = if inst.other {
+        ("/run/patroni-other", "/var/lib/patroni/pgpass-other")
+    } else {
+        ("/run/patroni", "/var/lib/patroni/pgpass")
+    };
+    let mut doc = json!({
+        "scope": inst.scope,
         "name": node,
         "namespace": "/service",
-        "restapi": { "listen": format!("{ip}:8008"), "connect_address": format!("{ip}:8008") },
+        "restapi": { "listen": format!("{ip}:{api}"), "connect_address": format!("{ip}:{api}") },
         "etcd3": { "hosts": peers.iter().map(|(_, a)| format!("{a}:2379")).collect::<Vec<_>>() },
         "bootstrap": {
             "dcs": {
@@ -428,12 +490,15 @@ fn patroni(
                 // §6.1: quorum = commit waits for at least one replica.
                 "synchronous_mode": sync != SyncMode::Off,
                 "synchronous_node_count": if sync == SyncMode::All { replicas } else { 1 },
+                // A major upgrade replicates logically (§6.5): Patroni would
+                // drop its slots as unknown.
+                "ignore_slots": [{ "type": "logical" }],
                 "postgresql": {
                     "use_pg_rewind": true,
                     "use_slots": true,
                     "parameters": {
                         "max_connections": cfg.postgres.max_connections,
-                        "wal_level": "replica",
+                        "wal_level": "logical",
                         "wal_log_hints": "on",
                         "hot_standby": "on",
                     },
@@ -443,11 +508,11 @@ fn patroni(
             "post_bootstrap": layout.post_bootstrap,
         },
         "postgresql": {
-            "listen": format!("{ip}:5432"),
-            "connect_address": format!("{ip}:5432"),
-            "data_dir": PATRONI_PGDATA,
-            "bin_dir": layout.postgres_bin,
-            "pgpass": "/var/lib/patroni/pgpass",
+            "listen": format!("{ip}:{port}"),
+            "connect_address": format!("{ip}:{port}"),
+            "data_dir": inst.data_dir,
+            "bin_dir": inst.bin_dir,
+            "pgpass": pgpass,
             "authentication": {
                 "superuser": { "username": "postgres" },
                 "replication": { "username": "replicator" },
@@ -455,11 +520,13 @@ fn patroni(
             },
             "parameters": {
                 "listen_addresses": format!("{ip},127.0.0.1"),
-                "unix_socket_directories": "/run/patroni",
+                "unix_socket_directories": socket,
                 "password_encryption": "scram-sha-256",
-                "archive_mode": "on",
+                "archive_mode": if inst.other { "off" } else { "on" },
                 "archive_timeout": 60,
                 "archive_command": format!("{} wal-push %p", layout.walg.display()),
+                // So a subscriber confirms what it applied quickly, at a cutover.
+                "wal_receiver_status_interval": if inst.other { 1 } else { 10 },
             },
             "pg_hba": [
                 "local all postgres peer map=patroni",
@@ -474,6 +541,12 @@ fn patroni(
         },
         "watchdog": { "mode": "required", "device": "/dev/watchdog", "safety_margin": 5 },
     });
+    if inst.other {
+        doc["watchdog"] = json!({ "mode": "off" });
+        if let Some(b) = doc["bootstrap"].as_object_mut() {
+            b.remove("post_bootstrap");
+        }
+    }
     // YAML is a superset of JSON.
     serde_json::to_string_pretty(&doc).expect("patroni config serializes")
 }
@@ -978,6 +1051,83 @@ mod tests {
                 .unwrap()
                 .contains("ip saddr 10.0.0.0/24")
         );
+        assert_eq!(yml["scope"], "prod");
+        assert_eq!(yml["postgresql"]["data_dir"], "/var/lib/patroni/pgdata");
+        assert!(
+            plan.files
+                .iter()
+                .all(|f| !f.path.ends_with("patroni-other/patroni.yml"))
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn ha_node_during_a_major_upgrade() {
+        let dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(dir.join("postgres")).unwrap();
+        for s in ["superuser", "replication", "rewind", "restapi", "anastro"] {
+            std::fs::write(dir.join("postgres").join(s), "pw").unwrap();
+        }
+        let mut layout = layout(&dir);
+        layout.postgres_state = dir.join("postgres.json");
+        let cfg = cfg(r#""cp1", "cp2", "cp3""#, "cp2", "");
+        let state = |phase: &str, active: u32, prefix: &str| {
+            format!(
+                r#"{{"active": {active}, "prefix": {prefix}, "upgrade": {{"from": 17, "to": 18, "phase": "{phase}",
+                   "started_at": "2026-11-07T00:00:00Z", "to_prefix": "pg18-1794009600"}}}}"#
+            )
+        };
+        let yml = |plan: &Plan, name: &str| -> serde_json::Value {
+            serde_json::from_str(&file(plan, name).content).unwrap()
+        };
+
+        // Green beside blue: its own scope, data, binaries and ports.
+        std::fs::write(&layout.postgres_state, state("replicating", 17, "null")).unwrap();
+        let plan = plan(&cfg, &layout).unwrap();
+        let names: Vec<_> = plan.services.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["etcd", "postgres", "postgres-other", "apid"]);
+        let blue = yml(&plan, "patroni/patroni.yml");
+        let green = yml(&plan, "patroni-other/patroni.yml");
+        assert_eq!(blue["postgresql"]["listen"], "10.0.0.2:5432");
+        assert_eq!(green["scope"], "prod-pg18-1794009600");
+        assert_eq!(green["postgresql"]["listen"], "10.0.0.2:5433");
+        assert_eq!(green["restapi"]["listen"], "10.0.0.2:8009");
+        assert_eq!(green["postgresql"]["bin_dir"], "/pg18/bin");
+        assert_eq!(
+            green["postgresql"]["data_dir"],
+            "/var/lib/patroni/pg18-1794009600"
+        );
+        assert_eq!(green["postgresql"]["parameters"]["archive_mode"], "off");
+        assert_eq!(
+            green["postgresql"]["parameters"]["unix_socket_directories"],
+            "/run/patroni-other"
+        );
+        assert_eq!(green["watchdog"]["mode"], "off");
+        assert!(green["bootstrap"].get("post_bootstrap").is_none());
+        assert_eq!(
+            green["bootstrap"]["dcs"]["postgresql"]["parameters"]["wal_level"],
+            "logical"
+        );
+        assert!(plan.walg_prefix.is_none());
+
+        // Cut over: green on 5432, archiving under its prefix; blue beside it.
+        std::fs::write(
+            &layout.postgres_state,
+            state("cut_over", 18, r#""pg18-1794009600""#),
+        )
+        .unwrap();
+        let plan = super::plan(&cfg, &layout).unwrap();
+        let green = yml(&plan, "patroni/patroni.yml");
+        let blue = yml(&plan, "patroni-other/patroni.yml");
+        assert_eq!(green["scope"], "prod-pg18-1794009600");
+        assert_eq!(green["postgresql"]["listen"], "10.0.0.2:5432");
+        assert_eq!(green["postgresql"]["parameters"]["archive_mode"], "on");
+        assert_eq!(blue["scope"], "prod");
+        assert_eq!(blue["postgresql"]["listen"], "10.0.0.2:5433");
+        assert_eq!(blue["postgresql"]["bin_dir"], "/pg/bin");
+        assert_eq!(plan.pgdata, Path::new("/var/lib/patroni/pg18-1794009600"));
+        assert_eq!(plan.walg_prefix.as_deref(), Some("pg18-1794009600"));
+        assert_eq!(plan.major, 18);
         std::fs::remove_dir_all(dir).ok();
     }
 

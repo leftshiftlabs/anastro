@@ -239,7 +239,8 @@ async fn restore_ha(
             running.join(", ")
         )));
     }
-    wipe_dcs(cfg, &http).await?;
+    let scope = services::scope(cfg, plan.walg_prefix.as_deref());
+    wipe_dcs(&scope, &http).await?;
     let mut bootstrap = plan
         .files
         .iter()
@@ -290,7 +291,7 @@ async fn restore_ha(
             tracing::error!(error = ?e.detail, "restoring failed; holding the node again");
             std::fs::write(&layout.restore_hold, "").map_err(internal)?;
             systemctl("stop", PATRONI).await.ok();
-            wipe_dcs(cfg, &http).await.ok();
+            wipe_dcs(&scope, &http).await.ok();
             services::write(&plan.files).ok();
             // Patroni moves the data directory of a failed bootstrap aside.
             let parent = b.pgdata.parent().unwrap_or(Path::new("/"));
@@ -433,10 +434,10 @@ async fn running_peers(cfg: &Config, me: &str, http: &reqwest::Client) -> Vec<St
     running
 }
 
-/// Delete the cluster's keys from etcd (Patroni's `/service/<scope>/`), so a
+/// Delete a cluster's keys from etcd (Patroni's `/service/<scope>/`), so a
 /// Patroni that starts finds no cluster to join and bootstraps one.
-async fn wipe_dcs(cfg: &Config, http: &reqwest::Client) -> Result<(), ApiError> {
-    let key = format!("/service/{}/", cfg.cluster.name).into_bytes();
+pub(super) async fn wipe_dcs(scope: &str, http: &reqwest::Client) -> Result<(), ApiError> {
+    let key = format!("/service/{scope}/").into_bytes();
     let mut end = key.clone();
     *end.last_mut().expect("not empty") += 1;
     let b64 = |b: &[u8]| data_encoding::BASE64.encode(b);

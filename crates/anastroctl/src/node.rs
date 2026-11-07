@@ -2,9 +2,10 @@
 
 use anastro_api_types::{
     BackupStatus, BackupVerification, BaseBackup, EtcdMember, LogEntry, NodeVersion,
-    PgUpgradeCutover, PgUpgradePlan, PgUpgradeRequest, PgUpgradeStatus, PostgresMode,
-    PostgresStatus, ResetRequest, ResetResult, RestoreRelease, RestoreRequest, RestoreResult,
-    RestoreStep, ServiceInfo, Switchover, SwitchoverResult,
+    PgUpgradeCutover, PgUpgradePlan, PgUpgradeRequest, PgUpgradeStatus, PgUpgradeStep,
+    PgUpgradeStepRequest, PgUpgradeStepResult, PostgresMode, PostgresStatus, ResetRequest,
+    ResetResult, RestoreRelease, RestoreRequest, RestoreResult, RestoreStep, ServiceInfo,
+    Switchover, SwitchoverResult,
 };
 use anastro_iroh_transport::Method;
 use anyhow::bail;
@@ -283,35 +284,27 @@ pub enum PgUpgrade {
     Abort,
 }
 
-/// A Postgres major upgrade (§6.5), on the one node of a single-mode cluster.
+/// A Postgres major upgrade (§6.5): on the one node of a single-mode cluster,
+/// or across every node of a Patroni cluster.
 pub async fn pg_upgrade(session: &Session, cmd: PgUpgrade) -> anyhow::Result<()> {
     let path = "/v1/postgres/upgrade";
     let post = |sub: &'static str| format!("{path}/{sub}");
+    if !matches!(cmd, PgUpgrade::Status) {
+        let pg: PostgresStatus = session
+            .call_node(None, Method::GET, "/v1/postgres", None)
+            .await?;
+        if pg.mode == PostgresMode::Ha {
+            return pg_upgrade_ha(session, cmd).await;
+        }
+    }
     match cmd {
         PgUpgrade::Plan(to) => {
-            let p: PgUpgradePlan = session
-                .call_node(None, Method::GET, &format!("{path}/plan?to={to}"), None)
-                .await?;
-            println!(
-                "Postgres {} -> {}: {}",
-                p.from,
-                p.to,
-                if p.ok { "ready" } else { "not ready" }
-            );
-            for c in &p.checks {
-                println!(
-                    "  {} {}: {}",
-                    if c.ok { "ok" } else { "FAILED" },
-                    c.name,
-                    c.detail
-                );
-            }
-            if !p.ok {
+            if !pg_plan(session, None, to).await? {
                 bail!("preflight failed");
             }
         }
         PgUpgrade::Start(to) => {
-            let body = serde_json::to_value(PgUpgradeRequest { to })?;
+            let body = serde_json::to_value(PgUpgradeRequest { to, attempt: None })?;
             let s: PgUpgradeStatus = session
                 .call_node(None, Method::POST, path, Some(&body))
                 .await?;
@@ -348,6 +341,201 @@ pub async fn pg_upgrade(session: &Session, cmd: PgUpgrade) -> anyhow::Result<()>
         }
     }
     Ok(())
+}
+
+/// Print `node`'s preflight for an upgrade to `to`. Whether it passed.
+async fn pg_plan(session: &Session, node: Option<&str>, to: u32) -> anyhow::Result<bool> {
+    let p: PgUpgradePlan = session
+        .call_node(
+            node,
+            Method::GET,
+            &format!("/v1/postgres/upgrade/plan?to={to}"),
+            None,
+        )
+        .await?;
+    println!(
+        "{}Postgres {} -> {}: {}",
+        node.map(|n| format!("{n}: ")).unwrap_or_default(),
+        p.from,
+        p.to,
+        if p.ok { "ready" } else { "not ready" }
+    );
+    for c in &p.checks {
+        println!(
+            "  {} {}: {}",
+            if c.ok { "ok" } else { "FAILED" },
+            c.name,
+            c.detail
+        );
+    }
+    Ok(p.ok)
+}
+
+/// A Patroni cluster's upgrade: green on every node, the first node's leading
+/// it; a cutover or rollback is a step on each node in turn (§6.5).
+async fn pg_upgrade_ha(session: &Session, cmd: PgUpgrade) -> anyhow::Result<()> {
+    let path = "/v1/postgres/upgrade";
+    let nodes: Vec<String> = session.nodes(&[])?.into_iter().map(|n| n.name).collect();
+    let first = nodes
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("no nodes in this context"))?
+        .clone();
+    match cmd {
+        PgUpgrade::Plan(to) => {
+            let mut ok = true;
+            for n in &nodes {
+                ok &= pg_plan(session, Some(n), to).await?;
+            }
+            if !ok {
+                bail!("preflight failed");
+            }
+        }
+        PgUpgrade::Start(to) => {
+            for n in &nodes {
+                if !pg_plan(session, Some(n), to).await? {
+                    bail!("{n}: preflight failed");
+                }
+            }
+            let body = serde_json::to_value(PgUpgradeRequest { to, attempt: None })?;
+            let mut s: PgUpgradeStatus = session
+                .call_node(Some(&first), Method::POST, path, Some(&body))
+                .await?;
+            let attempt = s.attempt.clone();
+            println!(
+                "{first}: Postgres {to} leads green ({})",
+                attempt.as_deref().unwrap_or("-")
+            );
+            for n in &nodes[1..] {
+                let body = serde_json::to_value(PgUpgradeRequest {
+                    to,
+                    attempt: attempt.clone(),
+                })?;
+                s = session
+                    .call_node(Some(n), Method::POST, path, Some(&body))
+                    .await
+                    .map_err(|e| {
+                        e.context(format!(
+                            "{n}: joining green; `anastroctl postgres upgrade abort` drops it"
+                        ))
+                    })?;
+                println!("{n}: joined green, copying from {first}");
+            }
+            print_pg_upgrade(&s);
+        }
+        PgUpgrade::Status => unreachable!("the same in both modes"),
+        PgUpgrade::Cutover | PgUpgrade::Rollback => {
+            let forward = matches!(cmd, PgUpgrade::Cutover);
+            let s: PgUpgradeStatus = session
+                .call_node(Some(&first), Method::GET, path, None)
+                .await?;
+            let to = if forward { s.to } else { s.from }
+                .ok_or_else(|| anyhow::anyhow!("no major upgrade under way"))?;
+            let on_every = |step| {
+                futures::future::join_all(nodes.iter().map(move |n| pg_step(session, n, step, to)))
+            };
+            let started = std::time::Instant::now();
+            let mut failed = Vec::new();
+            let paused = on_every(PgUpgradeStep::Pause).await;
+            print_steps(&paused, &mut failed);
+            let sub = if forward { "cutover" } else { "rollback" };
+            let c: anyhow::Result<PgUpgradeCutover> = if failed.is_empty() {
+                session
+                    .call_node(Some(&first), Method::POST, &format!("{path}/{sub}"), None)
+                    .await
+            } else {
+                Err(anyhow::anyhow!("not every node paused"))
+            };
+            let c = match c {
+                Ok(c) => c,
+                Err(e) => {
+                    print_steps(&on_every(PgUpgradeStep::Resume).await, &mut failed);
+                    return Err(e.context("nothing changed: writes resumed where they were"));
+                }
+            };
+            print_steps(&on_every(PgUpgradeStep::Move).await, &mut failed);
+            print_steps(
+                &[pg_step(session, &first, PgUpgradeStep::Open, to).await],
+                &mut failed,
+            );
+            print_steps(&on_every(PgUpgradeStep::Resume).await, &mut failed);
+            println!(
+                "writes moved from Postgres {} to {} at {}; they paused {} ms",
+                c.from,
+                c.to,
+                c.lsn,
+                started.elapsed().as_millis()
+            );
+            if forward && failed.is_empty() {
+                // Its machined restarts after resuming.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+                let followed = loop {
+                    match pg_step(session, &first, PgUpgradeStep::Follow, to).await {
+                        Err(_) if std::time::Instant::now() < deadline => {
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await
+                        }
+                        r => break r,
+                    }
+                };
+                print_steps(&[followed], &mut failed);
+            }
+            if !failed.is_empty() {
+                bail!(
+                    "{}; `anastroctl postgres upgrade status` shows where it is",
+                    failed.join("; ")
+                );
+            }
+        }
+        PgUpgrade::Finish | PgUpgrade::Abort => {
+            let (sub, done) = if matches!(cmd, PgUpgrade::Finish) {
+                ("finish", "dropped the old major")
+            } else {
+                ("abort", "dropped the new major")
+            };
+            let mut last = None;
+            for n in &nodes {
+                let s: PgUpgradeStatus = session
+                    .call_node(Some(n), Method::POST, &format!("{path}/{sub}"), None)
+                    .await
+                    .map_err(|e| e.context(format!("{n}: {sub}")))?;
+                println!("{n}: {done}");
+                last = Some(s);
+            }
+            if let Some(s) = last {
+                print_pg_upgrade(&s);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn pg_step(
+    session: &Session,
+    node: &str,
+    step: PgUpgradeStep,
+    to: u32,
+) -> anyhow::Result<PgUpgradeStepResult> {
+    let body = serde_json::to_value(PgUpgradeStepRequest { step, to })?;
+    session
+        .call_node(
+            Some(node),
+            Method::POST,
+            "/v1/postgres/upgrade/step",
+            Some(&body),
+        )
+        .await
+        .map_err(|e| e.context(format!("{node}: {step:?}")))
+}
+
+fn print_steps(results: &[anyhow::Result<PgUpgradeStepResult>], failed: &mut Vec<String>) {
+    for r in results {
+        match r {
+            Ok(r) => println!("{}: {}", r.node, r.actions.join(", ")),
+            Err(e) => {
+                eprintln!("{e:#}");
+                failed.push(format!("{e:#}"));
+            }
+        }
+    }
 }
 
 fn print_pg_upgrade(s: &PgUpgradeStatus) {

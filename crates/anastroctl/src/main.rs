@@ -312,7 +312,8 @@ enum PostgresCmd {
         #[arg(short = 'n', long = "node")]
         node: Option<String>,
     },
-    /// Move to a new Postgres major online, blue/green (§6.5). Single mode so far.
+    /// Move to a new Postgres major online, blue/green (§6.5): on every node
+    /// of a Patroni cluster.
     Upgrade {
         #[command(subcommand)]
         cmd: PgUpgradeCmd,

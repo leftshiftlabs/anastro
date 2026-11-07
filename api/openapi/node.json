@@ -677,7 +677,7 @@
             }
           },
           "409": {
-            "description": "A Patroni cluster",
+            "description": "machined doesn't manage this node's Postgres",
             "content": {
               "application/json": {
                 "schema": {
@@ -695,7 +695,7 @@
         "tags": [
           "postgres"
         ],
-        "summary": "Build green: a new major beside the running one, given its roles and\nschema and subscribed to every table. Returns once it's replicating.",
+        "summary": "Build green: a new major beside the running one, given its roles and\nschema and subscribed to every table. Returns once it's replicating. In a\nPatroni cluster, the first node's green leads (and subscribes); each\nother node then joins its `attempt`, copying from it.",
         "operationId": "pg_upgrade_start",
         "requestBody": {
           "content": {
@@ -771,7 +771,7 @@
         "tags": [
           "postgres"
         ],
-        "summary": "Move the node onto green: writes pause until green has everything blue\ncommitted, then resume on green, with blue following it for a rollback.",
+        "summary": "Move the node onto green: writes pause until green has everything blue\ncommitted, then resume on green, with blue following it for a rollback.\nIn a Patroni cluster, the part that waits for green, once every node's\n`apid` is paused (`step`).",
         "operationId": "pg_upgrade_cutover",
         "responses": {
           "200": {
@@ -872,7 +872,7 @@
             }
           },
           "409": {
-            "description": "A Patroni cluster",
+            "description": "machined doesn't manage this node's Postgres",
             "content": {
               "application/json": {
                 "schema": {
@@ -916,6 +916,59 @@
           },
           "503": {
             "description": "Blue didn't catch up in time: still on green",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
+    "/v1/postgres/upgrade/step": {
+      "post": {
+        "tags": [
+          "postgres"
+        ],
+        "summary": "One node's part of a Patroni cluster's cutover or rollback, which\n`anastroctl` runs on every node in turn.",
+        "operationId": "pg_upgrade_step",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PgUpgradeStepRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PgUpgradeStepResult"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Single mode, or the upgrade isn't where the step needs it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A Patroni cluster or apid didn't do its part in time",
             "content": {
               "application/json": {
                 "schema": {
@@ -1766,6 +1819,13 @@
           "to"
         ],
         "properties": {
+          "attempt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "In a Patroni cluster, the attempt the other nodes join, as the first\nnode's `start` returned it. Without it, this node starts one: green's\nleader."
+          },
           "to": {
             "type": "integer",
             "format": "int32",
@@ -1788,6 +1848,13 @@
             "format": "int32",
             "description": "The major writes go to.",
             "minimum": 0
+          },
+          "attempt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The upgrade under way (`pg<major>-<started>`): green's WAL-G prefix,\nand in a Patroni cluster its scope and data directory."
           },
           "cut_over_at": {
             "type": [
@@ -1854,6 +1921,54 @@
             ],
             "format": "int32",
             "minimum": 0
+          }
+        }
+      },
+      "PgUpgradeStep": {
+        "type": "string",
+        "description": "One node's part of a Patroni cluster's cutover or rollback (§6.5), in the\norder `anastroctl` runs them: `pause` on every node, the cutover itself on\none, `move` on every node, `open` on one, `resume` on every node, then\n(after a cutover) `follow` on one.",
+        "enum": [
+          "pause",
+          "move",
+          "open",
+          "resume",
+          "follow"
+        ]
+      },
+      "PgUpgradeStepRequest": {
+        "type": "object",
+        "required": [
+          "step",
+          "to"
+        ],
+        "properties": {
+          "step": {
+            "$ref": "#/components/schemas/PgUpgradeStep"
+          },
+          "to": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The major writes go to once the cutover or rollback is done.",
+            "minimum": 0
+          }
+        }
+      },
+      "PgUpgradeStepResult": {
+        "type": "object",
+        "required": [
+          "node",
+          "actions"
+        ],
+        "properties": {
+          "actions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What the node did, in order."
+          },
+          "node": {
+            "type": "string"
           }
         }
       },

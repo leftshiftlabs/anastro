@@ -519,6 +519,11 @@ pub enum PgUpgradePhase {
 pub struct PgUpgradeRequest {
     /// The major to upgrade to.
     pub to: u32,
+    /// In a Patroni cluster, the attempt the other nodes join, as the first
+    /// node's `start` returned it. Without it, this node starts one: green's
+    /// leader.
+    #[serde(default)]
+    pub attempt: Option<String>,
 }
 
 /// What would stop a major upgrade.
@@ -549,6 +554,10 @@ pub struct PgUpgradeStatus {
     pub lag_bytes: Option<i64>,
     /// Tables whose row counts differ between the two.
     pub differing: Vec<String>,
+    /// The upgrade under way (`pg<major>-<started>`): green's WAL-G prefix,
+    /// and in a Patroni cluster its scope and data directory.
+    #[serde(default)]
+    pub attempt: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -559,6 +568,41 @@ pub struct PgUpgradeCutover {
     pub lsn: String,
     /// How long writes paused.
     pub pause_ms: u64,
+}
+
+/// One node's part of a Patroni cluster's cutover or rollback (§6.5), in the
+/// order `anastroctl` runs them: `pause` on every node, the cutover itself on
+/// one, `move` on every node, `open` on one, `resume` on every node, then
+/// (after a cutover) `follow` on one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PgUpgradeStep {
+    /// Pause `apid`'s writes and hold its reads, until `resume` (or a minute).
+    Pause,
+    /// Restart both Patroni instances swapped: the major writes go to on
+    /// 5432, the other on 5433.
+    Move,
+    /// The major writes go to takes them, once it leads again; after a
+    /// cutover, from a slot that keeps them for the old major.
+    Open,
+    /// Repoint `apid` at the cluster and resume its writes.
+    Resume,
+    /// After a cutover: the old major follows the new one, for a rollback.
+    Follow,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PgUpgradeStepRequest {
+    pub step: PgUpgradeStep,
+    /// The major writes go to once the cutover or rollback is done.
+    pub to: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PgUpgradeStepResult {
+    pub node: String,
+    /// What the node did, in order.
+    pub actions: Vec<String>,
 }
 
 /// Replace this node's database with one restored from the backups store (§7.4).

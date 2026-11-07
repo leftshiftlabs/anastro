@@ -125,6 +125,35 @@ let
     SQL
   '';
 
+  # A Patroni cluster's unit; machined renders its config into ${runDir}/<name>.
+  patroniUnit = name: description: {
+    inherit description;
+    wants = [
+      "etcd.service"
+      "network-online.target"
+    ];
+    after = [
+      "etcd.service"
+      "network-online.target"
+    ];
+    unitConfig.StartLimitIntervalSec = 0;
+    serviceConfig = {
+      ExecStart = "${lib.getExe patroni} ${runDir}/${name}/patroni.yml";
+      # Passwords: rendered by machined from the secrets directory.
+      EnvironmentFile = "${runDir}/patroni/patroni.env";
+      ExecReload = "${pkgs.coreutils}/bin/kill -s HUP $MAINPID";
+      KillMode = "process";
+      User = "patroni";
+      Group = "patroni";
+      Restart = "always";
+      RestartSec = 2;
+      TimeoutSec = 30;
+      RuntimeDirectory = name;
+      StateDirectory = "patroni";
+      StateDirectoryMode = "0750";
+    };
+  };
+
   hardening = {
     CapabilityBoundingSet = "";
     LockPersonality = true;
@@ -459,32 +488,9 @@ in
       };
     };
 
-    systemd.services.patroni = {
-      description = "Patroni (high-availability Postgres)";
-      wants = [
-        "etcd.service"
-        "network-online.target"
-      ];
-      after = [
-        "etcd.service"
-        "network-online.target"
-      ];
-      unitConfig.StartLimitIntervalSec = 0;
-      serviceConfig = {
-        ExecStart = "${lib.getExe patroni} ${runDir}/patroni/patroni.yml";
-        # Passwords: rendered by machined from the secrets directory.
-        EnvironmentFile = "${runDir}/patroni/patroni.env";
-        ExecReload = "${pkgs.coreutils}/bin/kill -s HUP $MAINPID";
-        KillMode = "process";
-        User = "patroni";
-        Group = "patroni";
-        Restart = "always";
-        RestartSec = 2;
-        TimeoutSec = 30;
-        RuntimeDirectory = "patroni";
-        StateDirectory = "patroni";
-        StateDirectoryMode = "0750";
-      };
-    };
+    systemd.services.patroni = patroniUnit "patroni" "Patroni (high-availability Postgres)";
+    # During a major upgrade, the other major's Patroni cluster beside it, on
+    # 5433 (§6.5).
+    systemd.services.patroni-other = patroniUnit "patroni-other" "Patroni (the other Postgres major, during an upgrade)";
   };
 }
