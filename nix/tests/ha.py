@@ -530,6 +530,13 @@ with subtest("upgrade: every node moves to image version 2, leader last, and kee
         m.succeed("[ \"$(ls /sys/dev/block/$(mountpoint -d /usr)/slaves | sort | xargs)\" = 'vda4 vda5' ]")
         # Blessed: systemd-bless-boot dropped the boot counter from its name.
         m.succeed("test -e /efi/EFI/Linux/anastro_2.efi")
+        # Of epoch 2: once healthy, /var's key is sealed again for it, so
+        # version 1's UKI no longer opens /var.
+        m.wait_until_succeeds(
+            "cryptsetup luksDump --dump-json-metadata /dev/disk/by-partlabel/var"
+            " | jq -e '[.tokens[] | .tpm2_pubkey_ref] == [\"anastro-epoch-2\"]'",
+            timeout=120,
+        )
     wait_cluster(cp1, 2)
     for m in nodes.values():
         healthy(m)

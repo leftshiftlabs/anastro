@@ -1,3 +1,4 @@
+import base64
 import json
 import shlex
 import time
@@ -672,14 +673,60 @@ with subtest("reset --full: the node forgets everything, /var too, and comes bac
     assert server_major() == "17"
     assert events("canary") == "0"
 
-with subtest("/var: its key unseals only in the Secure Boot state it was sealed to"):
+with subtest("/var: its key unseals only for a UKI the image's PCR key signed, of its epoch, in the Secure Boot state it was sealed to"):
     # A copy of /var's LUKS header and first blocks: /dev/vda6 itself is in use.
     node1.succeed("dd if=/dev/vda6 of=/tmp/var.img bs=1M count=32")
-    attach = "systemd-cryptsetup attach probe /tmp/var.img - tpm2-device=auto,headless=true"
-    node1.succeed(attach)
-    node1.succeed("systemd-cryptsetup detach probe")
+    # Its one key slot: PCR 7, and PCR 11 as signed for epoch 1 by the key the
+    # booted UKI carries.
+    [token] = json.loads(node1.succeed("cryptsetup luksDump --dump-json-metadata /tmp/var.img"))["tokens"].values()
+    assert token["type"] == "systemd-tpm2" and token["tpm2-pcrs"] == [7], token
+    assert token["tpm2_pubkey_pcrs"] == [11] and token["tpm2_pubkey_ref"] == "anastro-epoch-1", token
+    pubkey = node1.succeed("cat /run/systemd/tpm2-pcr-public-key.pem")
+    assert base64.b64decode(token["tpm2_pubkey"]).decode().strip("\0\n") == pubkey.strip("\0\n")
+    attach = "systemd-cryptsetup attach probe {} - tpm2-device=auto,headless=true"
+    detach = "systemd-cryptsetup detach probe"
+
+    def signed(img, key, epoch=1):
+        """Attaching `img` with PCR 11's current value signed by `key` for
+        `epoch`, as a UKI signed with it would carry it."""
+        sig = f"/tmp/pcr-{node1.succeed('date +%s%N').strip()}.json"
+        node1.succeed(
+            "/run/current-system/systemd/lib/systemd/systemd-measure sign --current --phase=: --bank=sha256"
+            f" --private-key={key} --policyref=anastro-epoch-{epoch} > {sig}"
+        )
+        return attach.format(img) + f",tpm2-signature={sig}"
+
+    dev_key = "/etc/anastro-dev/tpm2-pcr-private-key.pem"
+    # With the booted UKI's own signatures.
+    node1.succeed(attach.format("/tmp/var.img"))
+    node1.succeed(detach)
+    # Not signed with the image's PCR key: no.
+    node1.succeed("openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out /tmp/stranger.pem")
+    node1.fail(signed("/tmp/var.img", "/tmp/stranger.pem"))
+    node1.succeed(signed("/tmp/var.img", dev_key))
+    node1.succeed(detach)
+    # Sealed again for epoch 2, as anastro-var-epoch does once a release of
+    # epoch 2 is healthy: this UKI, of epoch 1, no longer opens it; one signed
+    # for epoch 2 does.
+    node1.succeed("cp /tmp/var.img /tmp/var-2.img")
+    node1.succeed(
+        "systemd-cryptenroll /tmp/var-2.img --unlock-tpm2-device=auto --tpm2-device=auto --tpm2-pcrs=7"
+        " --tpm2-public-key=/run/systemd/tpm2-pcr-public-key.pem --tpm2-public-key-pcrs=11"
+        " --tpm2-public-key-policyref=anastro-epoch-2 --wipe-slot=tpm2"
+    )
+    node1.succeed("[ \"$(systemd-cryptenroll /tmp/var-2.img | awk 'NR > 1 { print $2 }' | xargs)\" = tpm2 ]")
+    node1.fail(attach.format("/tmp/var-2.img"))
+    node1.fail(signed("/tmp/var-2.img", dev_key, epoch=1))
+    node1.succeed(signed("/tmp/var-2.img", dev_key, epoch=2))
+    node1.succeed(detach)
+    # PCR 11 changed: the UKI's signatures no longer apply.
+    node1.succeed("/run/current-system/systemd/lib/systemd/systemd-pcrextend --pcr=11 tampered")
+    node1.fail(attach.format("/tmp/var.img"))
+    node1.succeed(signed("/tmp/var.img", dev_key))
+    node1.succeed(detach)
+    # PCR 7 changed: not even a signature for PCR 11 as it is now opens it.
     node1.succeed("/run/current-system/systemd/lib/systemd/systemd-pcrextend --pcr=7 tampered")
-    node1.fail(attach)
+    node1.fail(signed("/tmp/var.img", dev_key))
 
 with subtest("dm-verity: a store block changed on disk reads as an I/O error"):
     # Last: the node's store is no longer intact afterwards.

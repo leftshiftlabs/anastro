@@ -4,7 +4,8 @@
 # (usrhash=). systemd mounts the store at /usr and /nix/store binds
 # /usr/nix/store. The root filesystem is a tmpfs; /var (STATE) is a partition
 # systemd-repart creates on first boot from the disk's free space, LUKS2 with
-# its key sealed by the TPM to the Secure Boot state (PCR 7).
+# its key sealed by the TPM to the Secure Boot state (PCR 7) and, with Secure
+# Boot keys, to PCR 11 as measured by a UKI the image's PCR key signed.
 #
 # The installer (system.build.installer) is the same store and hash
 # partitions with another ESP: a UKI that boots them with nothing kept (/var on
@@ -16,6 +17,9 @@
 #
 # With anastro.image.secureBoot.keys, systemd-boot and the UKIs are signed for
 # Secure Boot (§3.3), and the ESPs carry the keys for systemd-boot to enroll.
+# The installed UKI (not the installer's) also carries its PCR 11 values signed
+# with the keys' PCR key, once for each epoch up to the image's: /var's key is
+# sealed to one epoch's signatures, so a UKI of an earlier epoch can't open it.
 {
   config,
   lib,
@@ -35,6 +39,37 @@ let
 
   keys = cfg.secureBoot.keys;
   sbsign = src: dst: "sbsign --key ${keys}/db.key --cert ${keys}/db.crt --output ${dst} ${src}";
+
+  # /var's TPM policy: PCR 7, and PCR 11 as any UKI measures it whose PCR 11
+  # values the PCR key signed for this epoch (policy reference
+  # anastro-epoch-<n>). The public key on its own: the node's store must not
+  # hold the keys directory.
+  pcrPublicKey = pkgs.runCommand "tpm2-pcr-public-key.pem" { } ''
+    cp ${keys}/tpm2-pcr-public-key.pem $out
+  '';
+  policyref = epoch: "anastro-epoch-${toString epoch}";
+  tpm2Args = [
+    "--tpm2-pcrs=7"
+  ]
+  ++ lib.optionals (keys != null) [
+    "--tpm2-public-key=${pcrPublicKey}"
+    "--tpm2-public-key-pcrs=11"
+    "--tpm2-public-key-policyref=${policyref cfg.epoch}"
+  ];
+  # ukify's: the PCR 11 values for each boot phase from entering the initrd
+  # on, signed for every epoch up to this one, so a node sealed to any of them
+  # opens /var with this UKI.
+  pcrSign = toString (
+    [
+      "--pcr-banks=sha256"
+      "--pcrpkey=${pcrPublicKey}"
+    ]
+    ++ lib.concatMap (epoch: [
+      "--pcr-private-key=${keys}/tpm2-pcr-private-key.pem"
+      "--pcr-public-key=${pcrPublicKey}"
+      "--policyref=${policyref epoch}"
+    ]) (lib.range 1 cfg.epoch)
+  );
 
   loaderConf = pkgs.writeText "loader.conf" (
     ''
@@ -135,11 +170,14 @@ let
     Encrypt=tpm2
     CopyFiles=/var/lib/anastro-node:/lib/anastro-node
     EOF
+    # How /var's key is sealed: systemd-repart's options.
+    printf '%s\n' ${lib.escapeShellArgs tpm2Args} > $out/tpm2-args
   '';
 
-  # A UKI for this store: its root hash on the command line, and `extra`.
+  # A UKI for this store: its root hash on the command line, and `extra`;
+  # with `pcr`, its PCR 11 values signed.
   mkUki =
-    file: extra:
+    file: extra: pcr:
     pkgs.runCommand file
       {
         nativeBuildInputs = [
@@ -154,13 +192,16 @@ let
         ukify build \
           --config=${config.boot.uki.configFile} \
           --cmdline="init=${config.system.build.toplevel}/init ${toString config.boot.kernelParams} usrhash=$usrhash ${extra}" \
+          ${lib.optionalString (pcr && keys != null) pcrSign} \
           --output=uki.efi
         ${if keys == null then "mv uki.efi $out/${file}" else sbsign "uki.efi" "$out/${file}"}
       '';
 
   # The installer's UKI: the same system, from the installer's own copies of
-  # the store and hash partitions, with machined in install mode.
-  installerUki = mkUki installerUkiFile "systemd.verity_usr_data=PARTUUID=$(installer_uuid $datauuid) systemd.verity_usr_hash=PARTUUID=$(installer_uuid $hashuuid) anastro.installer systemd.setenv=ANASTRO_INSTALL=${payload}";
+  # the store and hash partitions, with machined in install mode. Its PCR 11
+  # values aren't signed: signed with the same db key, it would otherwise open
+  # an installed node's /var.
+  installerUki = mkUki installerUkiFile "systemd.verity_usr_data=PARTUUID=$(installer_uuid $datauuid) systemd.verity_usr_hash=PARTUUID=$(installer_uuid $hashuuid) anastro.installer systemd.setenv=ANASTRO_INSTALL=${payload}" false;
 
   # The installer's ESP: what it boots, and under /anastro the installed
   # node's ESP (systemd-boot only looks in /EFI/Linux).
@@ -210,14 +251,28 @@ in
       description = "Size of each store slot (A and B): room for the largest release.";
     };
 
+    epoch = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 1;
+      description = ''
+        The image's epoch, raised by a release that older ones mustn't come
+        back after (a security fix). Once a node has booted a release of this
+        epoch and found it healthy, /var's key is sealed again so that only a
+        UKI signed for this epoch or a later one opens it: an earlier release
+        no longer boots there. Releases of one epoch can replace each other.
+      '';
+    };
+
     secureBoot.keys = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
       description = ''
         A directory from `nix run .#secureboot-keys`: systemd-boot and the UKIs
-        are signed with its db.key and db.crt, and the ESPs carry its PK.auth,
-        KEK.auth and db.auth for systemd-boot to enroll. db.key ends up in the
-        Nix store of the machine that builds the image.
+        are signed with its db.key and db.crt, the installed UKI's PCR 11
+        values with its tpm2-pcr-private-key.pem, and the ESPs carry its
+        PK.auth, KEK.auth and db.auth for systemd-boot to enroll. db.key and
+        tpm2-pcr-private-key.pem end up in the Nix store of the machine that
+        builds the image.
       '';
     };
 
@@ -239,6 +294,13 @@ in
   };
 
   config = {
+    assertions = [
+      {
+        assertion = keys == null || builtins.pathExists "${keys}/tpm2-pcr-private-key.pem";
+        message = "anastro.image.secureBoot.keys has no tpm2-pcr-private-key.pem: add one with `nix run .#secureboot-keys -- <dir>`";
+      }
+    ];
+
     system.image = {
       id = "anastro";
       inherit (cfg) version;
@@ -300,7 +362,7 @@ in
     };
     environment.usrbinenv = null;
     # The root hash's UKI, signed with the image's key if it has one.
-    system.build.uki = lib.mkForce (mkUki ukiFile "");
+    system.build.uki = lib.mkForce (mkUki ukiFile "" true);
 
     fileSystems."/" = {
       fsType = "tmpfs";
@@ -347,13 +409,21 @@ in
           #!/bin/sh
           read -r cmdline </proc/cmdline
           case " $cmdline " in *" anastro.installer "*) exit 0 ;; esac
-          # Sealed by the TPM to the Secure Boot state (PCR 7): no passphrase
-          # to fall back to.
+          # A new version (a counted boot) that can't open /var reboots, so
+          # systemd-boot falls back to the one before.
+          failure=
+          if [ -e /sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f ]; then
+            failure=FailureAction=reboot
+          fi
+          # Sealed by the TPM to the Secure Boot state (PCR 7) and the signed
+          # PCR 11 policy, once enter-initrd is measured: no passphrase to fall
+          # back to.
           cat >"$1/systemd-cryptsetup@var.service" <<EOF
           [Unit]
           DefaultDependencies=no
           BindsTo=dev-disk-by\x2dpartlabel-var.device
-          After=dev-disk-by\x2dpartlabel-var.device systemd-repart.service tpm2.target
+          After=dev-disk-by\x2dpartlabel-var.device systemd-repart.service tpm2.target systemd-pcrphase-initrd.service
+          $failure
           [Service]
           Type=oneshot
           RemainAfterExit=yes
@@ -378,7 +448,7 @@ in
       repart = {
         enable = true;
         device = "/run/anastro-disk";
-        extraArgs = [ "--tpm2-pcrs=7" ];
+        extraArgs = tpm2Args;
       };
       services.systemd-repart = {
         requires = lib.mkForce [ "anastro-disk.service" ];
@@ -410,7 +480,26 @@ in
       extraBin."mkfs.ext4" = "${pkgs.e2fsprogs}/bin/mkfs.ext4";
       extraBin.systemd-cryptsetup = "${config.boot.initrd.systemd.package}/bin/systemd-cryptsetup";
       # How systemd-cryptsetup unseals a key from the TPM.
-      storePaths = [ "${config.boot.initrd.systemd.package}/lib/cryptsetup/libcryptsetup-token-systemd-tpm2.so" ];
+      storePaths = [
+        "${config.boot.initrd.systemd.package}/lib/cryptsetup/libcryptsetup-token-systemd-tpm2.so"
+      ]
+      ++ lib.optional (keys != null) pcrPublicKey;
+
+      # PCR 11 gets enter-initrd, and leave-initrd at the switch to the
+      # system, as the signed policy has them. The UKI's signatures and public
+      # key, which systemd-stub put in /.extra, are copied to /run/systemd for
+      # the system too (anastro-var-epoch unlocks with them).
+      tpm2.pcrphases.enable = keys != null;
+      tmpfiles.settings."20-systemd-stub" = lib.mkIf (keys != null) {
+        "/run/systemd/tpm2-pcr-signature.json".C = {
+          mode = "0444";
+          argument = "/.extra/tpm2-pcr-signature.json";
+        };
+        "/run/systemd/tpm2-pcr-public-key.pem".C = {
+          mode = "0444";
+          argument = "/.extra/tpm2-pcr-public-key.pem";
+        };
+      };
 
       # The root is a tmpfs, so keep the machine ID on /var: otherwise every
       # boot is a first boot, and systemd-creds won't keep its host key there.
@@ -536,6 +625,54 @@ in
         done
         echo "the node didn't get healthy in 5 minutes" >&2
         exit 1
+      '';
+    };
+
+    # Downgrades: once this boot is complete (blessed, or not a new version),
+    # /var's key sealed for an earlier epoch is sealed again for this one,
+    # which no earlier release's UKI is signed for. systemd-cryptenroll checks
+    # the new slot opens with this UKI's signatures before the old one goes.
+    # Also moves a /var sealed to PCR 7 alone onto the signed policy.
+    systemd.services.anastro-var-epoch = lib.mkIf (keys != null) {
+      description = "Seal /var's key to this image's epoch";
+      wantedBy = [ "multi-user.target" ];
+      requires = [ "boot-complete.target" ];
+      after = [
+        "boot-complete.target"
+        "systemd-bless-boot.service"
+        "local-fs.target"
+        "tpm2.target"
+      ];
+      conflicts = [ "shutdown.target" ];
+      before = [ "shutdown.target" ];
+      unitConfig = {
+        # Else multi-user.target waits for it, so for the node to be healthy.
+        DefaultDependencies = false;
+        ConditionKernelCommandLine = "!anastro.installer";
+      };
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      path = [
+        pkgs.cryptsetup
+        pkgs.jq
+        config.systemd.package
+      ];
+      script = ''
+        var=/dev/disk/by-partlabel/var
+        # The lowest epoch a TPM key slot is sealed to; 0 for PCR 7 alone.
+        sealed=$(cryptsetup luksDump --dump-json-metadata "$var" | jq '
+          [.tokens[] | select(.type == "systemd-tpm2")
+            | (.tpm2_pubkey_ref // "") | ltrimstr("anastro-epoch-") | tonumber? // 0]
+          | min // 0')
+        if [ "$sealed" -ge ${toString cfg.epoch} ]; then
+          exit 0
+        fi
+        echo "sealing /var's key to epoch ${toString cfg.epoch} (from $sealed): no earlier release opens it now"
+        systemd-cryptenroll "$var" --unlock-tpm2-device=auto --tpm2-device=auto \
+          ${lib.escapeShellArgs tpm2Args} \
+          --tpm2-signature=/run/systemd/tpm2-pcr-signature.json --wipe-slot=tpm2
       '';
     };
   };

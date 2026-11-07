@@ -64,10 +64,12 @@ in
     name = "ha";
     configDir = ../clusters/ha;
     testScript = builtins.readFile ./ha.py;
-    # Image versions to upgrade to: 3 never gets healthy, so it rolls back.
+    # Image versions to upgrade to: 2 of a later epoch, so version 1 can't
+    # come back; 3 never gets healthy, so it rolls back.
     releases = {
-      "2" = { };
+      "2".anastro.image.epoch = 2;
       "3" = {
+        anastro.image.epoch = 2;
         systemd.services.anastro-healthy.script = pkgs.lib.mkForce "exit 1";
       };
     };
