@@ -81,12 +81,32 @@ impl Backups {
 
     /// Write WAL-G's environment for `cfg`. Returns whether it changed.
     pub fn render(&self, cfg: &Config) -> anyhow::Result<bool> {
+        let prefix = self.prefix.lock().expect("prefix lock").clone();
+        self.render_to(cfg, &self.env_file, prefix.as_deref(), None)
+    }
+
+    /// WAL-G's environment for the other instance of a major upgrade (§6.5),
+    /// which archives under a prefix of its own.
+    pub(super) fn other_env(&self) -> PathBuf {
+        self.env_file.with_file_name("walg-other.env")
+    }
+
+    /// Write WAL-G's environment to `file`: archiving under `major`, for the
+    /// Postgres on `port` (default 5432).
+    pub(super) fn render_to(
+        &self,
+        cfg: &Config,
+        file: &Path,
+        major: Option<&str>,
+        port: Option<u16>,
+    ) -> anyhow::Result<bool> {
         let mut vars = vec![
             ("PGHOST".to_owned(), self.pg_socket.clone()),
             ("PGUSER".to_owned(), "postgres".to_owned()),
         ];
-        let prefix = self.prefix.lock().expect("prefix lock").clone();
-        let major = prefix.as_deref();
+        if let Some(port) = port {
+            vars.push(("PGPORT".to_owned(), port.to_string()));
+        }
         if cfg.backup.enabled {
             vars.extend(env(cfg, &self.secrets_dir, major)?);
         } else {
@@ -110,18 +130,18 @@ impl Backups {
             chown(&dir, Some(owner.uid()), Some(owner.gid()))?;
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         }
-        if std::fs::read_to_string(&self.env_file).ok().as_deref() == Some(text.as_str()) {
+        if std::fs::read_to_string(file).ok().as_deref() == Some(text.as_str()) {
             return Ok(false);
         }
-        let dir = self.env_file.parent().unwrap_or(Path::new("/"));
+        let dir = file.parent().unwrap_or(Path::new("/"));
         std::fs::create_dir_all(dir)?;
         chown(dir, Some(0), Some(owner.gid()))?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750))?;
-        let tmp = self.env_file.with_extension("tmp");
+        let tmp = file.with_extension("tmp");
         std::fs::write(&tmp, &text)?;
         chown(&tmp, Some(0), Some(owner.gid()))?;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o640))?;
-        std::fs::rename(&tmp, &self.env_file)?;
+        std::fs::rename(&tmp, file)?;
         Ok(true)
     }
 

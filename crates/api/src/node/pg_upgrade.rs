@@ -2,13 +2,14 @@
 //! This is single mode; a Patroni cluster's is in `ha`, with the same state
 //! and replication. Blue is the running major; green, the new one, is
 //! made beside it (its own data directory, a transient unit on port 5433,
-//! not archiving), given blue's roles and schema, and subscribed to a
-//! publication of every table. At cutover `apid`'s writes pause (§6.2),
-//! blue turns read-only, green applies up to blue's last LSN and takes its
-//! sequences, and `postgresql.service` restarts on green, archiving under its
-//! own WAL-G prefix, while `apid` holds its reads too. Blue then runs on
-//! 5433, subscribed to green, so a rollback loses nothing written since;
-//! `finish` drops it.
+//! archiving under its own WAL-G prefix from a base backup of its own),
+//! given blue's roles and schema, and subscribed to a publication of every
+//! table; `apid`'s migrations are frozen meanwhile. At cutover `apid`'s
+//! writes pause (§6.2), blue turns read-only, green applies up to blue's last
+//! LSN and takes its sequences, and `postgresql.service` restarts on green
+//! while `apid` holds its reads too. Blue then runs on 5433, subscribed to
+//! green, so a rollback loses nothing written since; `finish`, or the end of
+//! the rollback window, drops it.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -17,7 +18,7 @@ use anastro_api_types::{
     PgUpgradeCutover, PgUpgradePhase, PgUpgradePlan, PgUpgradeRequest, PgUpgradeStatus, Problem,
     VerifyCheck,
 };
-use anastro_db::control;
+use anastro_db::{MIGRATION_LOCK, MIGRATIONS_SETTING, control};
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -44,7 +45,7 @@ const MAX_WRITE_PAUSE: Duration = Duration::from_secs(30);
 
 /// What's kept on /var: the major the node runs, and an upgrade under way.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct PgState {
+pub(super) struct PgState {
     active: Option<u32>,
     upgrade: Option<Upgrade>,
     /// A base backup is due: the WAL the node wrote since its last one isn't
@@ -56,6 +57,20 @@ struct PgState {
     /// upgrade made.
     #[serde(default)]
     prefix: Option<String>,
+    /// What the node ran before each cutover, oldest first.
+    #[serde(default)]
+    history: Vec<Era>,
+}
+
+/// A major the node ran until a cutover, and where it archived: what a
+/// restore to a moment before `until` needs (§6.5).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Era {
+    pub(super) major: u32,
+    #[serde(default)]
+    pub(super) prefix: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub(super) until: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +86,10 @@ struct Upgrade {
     #[serde(default)]
     from_prefix: Option<String>,
     to_prefix: String,
+    /// Green has a base backup under its prefix, so it's backed up from
+    /// the cutover on.
+    #[serde(default)]
+    backed_up: bool,
 }
 
 fn read(layout: &Layout) -> PgState {
@@ -92,6 +111,11 @@ fn write(layout: &Layout, st: &PgState) -> Result<(), ApiError> {
 /// Where the running database archives under the cluster's WAL-G prefix.
 pub(super) fn prefix(layout: &Layout) -> Option<String> {
     read(layout).prefix
+}
+
+/// Whether a major upgrade is under way.
+pub(super) fn under_way(layout: &Layout) -> bool {
+    read(layout).upgrade.is_some()
 }
 
 /// The major the node runs.
@@ -497,7 +521,8 @@ fn free_bytes(path: &Path) -> Option<u64> {
         .ok()
 }
 
-/// Run `major` from `dir` as the other instance: port 5433, not archiving.
+/// Run `major` from `dir` as the other instance: port 5433, archiving with
+/// the environment `render_other` wrote.
 async fn start_other(b: &Backups, layout: &Layout, major: u32, dir: &Path) -> Result<(), ApiError> {
     systemctl("stop", OTHER).await.ok();
     systemctl("reset-failed", OTHER).await.ok();
@@ -511,9 +536,14 @@ async fn start_other(b: &Backups, layout: &Layout, major: u32, dir: &Path) -> Re
             .arg("-D")
             .arg(dir)
             .arg(format!("--config_file={}", layout.postgres_conf.display()))
+            .arg(format!(
+                "--archive_command=ANASTRO_WALG_ENV={} {} wal-push %p",
+                b.other_env().display(),
+                b.walg.display()
+            ))
             .args([
                 &format!("--port={OTHER_PORT}"),
-                "--archive_mode=off",
+                "--archive_mode=on",
                 "--wal_level=logical",
                 // So green confirms what it has applied quickly at cutover.
                 "--wal_receiver_status_interval=1",
@@ -567,6 +597,8 @@ async fn start(state: &NodeState, to: u32) -> Result<PgUpgradeStatus, ApiError> 
     }
     let from = plan.from;
     let dir = single_pgdata(to);
+    let started_at = OffsetDateTime::now_utc();
+    let to_prefix = format!("pg{to}-{}", started_at.unix_timestamp());
     tracing::warn!(from, to, "building green for a major upgrade");
     let result = async {
         if dir.exists() {
@@ -585,6 +617,7 @@ async fn start(state: &NodeState, to: u32) -> Result<PgUpgradeStatus, ApiError> 
         let [encoding, collate, ctype, checksums] = cols[..] else {
             return Err(internal(format!("template1: {out}")));
         };
+        migrations(b, PORT, true).await?;
         let mut initdb = Command::new("runuser");
         initdb
             .args(["-u", "postgres", "--"])
@@ -599,6 +632,7 @@ async fn start(state: &NodeState, to: u32) -> Result<PgUpgradeStatus, ApiError> 
                 "--no-data-checksums"
             });
         output(&mut initdb).await?;
+        render_other(state, Some(&to_prefix))?;
         start_other(b, layout, to, &dir).await?;
 
         // Roles, then each database's schema, with the new major's tools.
@@ -618,6 +652,7 @@ async fn start(state: &NodeState, to: u32) -> Result<PgUpgradeStatus, ApiError> 
             ))
             .await?;
         }
+        migrations(b, OTHER_PORT, true).await?;
         for db in &dbs {
             let name = names(db, Direction::Forward);
             sql(b, PORT, db, &format!("create publication {name} for all tables with (publish_via_partition_root = true)")).await?;
@@ -629,25 +664,23 @@ async fn start(state: &NodeState, to: u32) -> Result<PgUpgradeStatus, ApiError> 
             )
             .await?;
         }
-        let st = read(layout);
-        let started_at = OffsetDateTime::now_utc();
-        write(
-            layout,
-            &PgState {
-                active: Some(from),
-                upgrade: Some(Upgrade {
-                    from,
-                    to,
-                    phase: PgUpgradePhase::Replicating,
-                    started_at,
-                    cut_over_at: None,
-                    from_prefix: st.prefix.clone(),
-                    to_prefix: format!("pg{to}-{}", started_at.unix_timestamp()),
-                }),
-                base_backup_due: st.base_backup_due,
-                prefix: st.prefix,
-            },
-        )?;
+        let mut st = read(layout);
+        let mut u = Upgrade {
+            from,
+            to,
+            phase: PgUpgradePhase::Replicating,
+            started_at,
+            cut_over_at: None,
+            from_prefix: st.prefix.clone(),
+            to_prefix: to_prefix.clone(),
+            backed_up: false,
+        };
+        st.active = Some(from);
+        st.upgrade = Some(u.clone());
+        write(layout, &st)?;
+        u.backed_up = green_backup(state, &u).await?;
+        st.upgrade = Some(u);
+        write(layout, &st)?;
         Ok(())
     }
     .await;
@@ -658,6 +691,37 @@ async fn start(state: &NodeState, to: u32) -> Result<PgUpgradeStatus, ApiError> 
     }
     tracing::warn!(from, to, "green replicates from blue");
     status(b, layout).await
+}
+
+/// WAL-G's environment for the instance on 5433, archiving under `prefix`.
+fn render_other(state: &NodeState, prefix: Option<&str>) -> Result<(), ApiError> {
+    let b = backups(state)?;
+    let cfg = state.config.config().ok_or_else(super::config::no_config)?;
+    b.render_to(&cfg, &b.other_env(), prefix, Some(OTHER_PORT))
+        .map(drop)
+        .map_err(internal)
+}
+
+/// Green's first base backup, under its own prefix (§6.5), so it's backed up
+/// from its first write. False with backups off.
+async fn green_backup(state: &NodeState, u: &Upgrade) -> Result<bool, ApiError> {
+    let b = backups(state)?;
+    let cfg = state.config.config().ok_or_else(super::config::no_config)?;
+    if !cfg.backup.enabled {
+        return Ok(false);
+    }
+    render_other(state, Some(&u.to_prefix))?;
+    tracing::info!(prefix = u.to_prefix, "base backup of green");
+    let mut cmd = b.walg(&["backup-push", &single_pgdata(u.to).to_string_lossy()]);
+    output(cmd.env("ANASTRO_WALG_ENV", b.other_env()))
+        .await
+        .map_err(|e| {
+            ApiError::new(
+                e.status,
+                format!("green's base backup: {}", e.detail.unwrap_or_default()),
+            )
+        })?;
+    Ok(true)
 }
 
 /// A shell pipeline as `postgres`.
@@ -671,6 +735,30 @@ async fn shell(script: &str) -> Result<String, ApiError> {
         &format!("set -o pipefail; {script}"),
     ]))
     .await
+}
+
+/// Freeze `apid`'s migrations in every database on the instance at `port`, or
+/// thaw them: logical replication carries no DDL (§6.5). Freezing waits out
+/// a migration under way.
+async fn migrations(b: &Backups, port: u16, frozen: bool) -> Result<(), ApiError> {
+    for db in databases(b, port).await? {
+        let set = if frozen {
+            format!("set {MIGRATIONS_SETTING} = 'frozen'")
+        } else {
+            format!("reset {MIGRATIONS_SETTING}")
+        };
+        sql(b, port, "postgres", &format!("alter database {db} {set}")).await?;
+        if frozen {
+            sql(
+                b,
+                port,
+                &db,
+                &format!("select pg_advisory_lock({MIGRATION_LOCK}), pg_advisory_unlock({MIGRATION_LOCK})"),
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 /// Undo `start`: subscriptions (and so their slots on blue), publications,
@@ -697,6 +785,9 @@ async fn drop_green(b: &Backups, layout: &Layout, to: u32) {
     }
     systemctl("stop", OTHER).await.ok();
     std::fs::remove_dir_all(single_pgdata(to)).ok();
+    if let Err(e) = migrations(b, PORT, false).await {
+        tracing::error!(error = ?e.detail, "thawing migrations");
+    }
     let mut st = read(layout);
     st.upgrade = None;
     write(layout, &st).ok();
@@ -822,6 +913,12 @@ async fn switch(state: &NodeState, dir: Direction) -> Result<PgUpgradeCutover, A
                 s.tables_ready, s.tables
             )));
         }
+        // Backups were off when it started.
+        if !u.backed_up {
+            u.backed_up = green_backup(state, &u).await?;
+            st.upgrade = Some(u.clone());
+            write(layout, &st)?;
+        }
     }
 
     tracing::warn!(from, to, "cutting Postgres over: writes pause");
@@ -937,8 +1034,14 @@ async fn switch(state: &NodeState, dir: Direction) -> Result<PgUpgradeCutover, A
     }
 
     // The instance on 5433 becomes postgresql.service.
+    st.history.push(Era {
+        major: from,
+        prefix: st.prefix.clone(),
+        until: OffsetDateTime::now_utc(),
+    });
     st.active = Some(to);
-    st.base_backup_due = true;
+    // Green archived from a base backup of its own.
+    st.base_backup_due = dir == Direction::Back || !u.backed_up;
     match dir {
         Direction::Forward => {
             st.prefix = Some(u.to_prefix.clone());
@@ -979,6 +1082,7 @@ async fn switch(state: &NodeState, dir: Direction) -> Result<PgUpgradeCutover, A
     match dir {
         // Blue follows green from here, for a rollback.
         Direction::Forward => {
+            render_other(state, u.from_prefix.as_deref())?;
             start_other(b, layout, from, &single_pgdata(from)).await?;
             read_only_at(OTHER_PORT, false).await?;
             for db in &dbs {
@@ -996,6 +1100,9 @@ async fn switch(state: &NodeState, dir: Direction) -> Result<PgUpgradeCutover, A
         }
         Direction::Back => {
             std::fs::remove_dir_all(single_pgdata(from)).ok();
+            if let Err(e) = migrations(b, PORT, false).await {
+                tracing::error!(error = ?e.detail, "thawing migrations");
+            }
         }
     }
     if let Some(c) = &mut apid
@@ -1064,6 +1171,7 @@ async fn finish(state: &NodeState) -> Result<PgUpgradeStatus, ApiError> {
         .await?;
         sql(b, PORT, &db, &format!("drop publication if exists {name}")).await?;
     }
+    migrations(b, PORT, false).await?;
     systemctl("stop", OTHER).await?;
     std::fs::remove_dir_all(single_pgdata(u.from)).map_err(internal)?;
     st.upgrade = None;
@@ -1091,8 +1199,99 @@ async fn abort(state: &NodeState) -> Result<PgUpgradeStatus, ApiError> {
     status(b, layout).await
 }
 
+/// A restored database has no upgrade under way, though it may come from a
+/// moment one was: thaw its migrations and drop the upgrade's publications.
+pub(super) async fn restored(b: &Backups) -> Result<(), ApiError> {
+    migrations(b, PORT, false).await?;
+    for db in databases(b, PORT).await? {
+        let pubs = sql(
+            b,
+            PORT,
+            &db,
+            "select pubname from pg_publication where pubname like 'anastro\\_upgrade\\_%' or pubname like 'anastro\\_rollback\\_%'",
+        )
+        .await?;
+        for name in pubs.lines().filter(|l| !l.is_empty()) {
+            sql(b, PORT, &db, &format!("drop publication {name}")).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Finish a cutover once `postgres.upgrade.rollback_window` has passed (§6.5).
+async fn finish_when_due(state: NodeState) {
+    let mut failed = None;
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let (Some(layout), Some(cfg)) = (state.layout.as_deref(), state.config.config()) else {
+            continue;
+        };
+        let Some(window) = cfg.postgres.upgrade.rollback_window() else {
+            continue;
+        };
+        let cut_over_at = read(layout)
+            .upgrade
+            .filter(|u| u.phase == PgUpgradePhase::CutOver)
+            .and_then(|u| u.cut_over_at);
+        if cut_over_at.is_none_or(|at| OffsetDateTime::now_utc() < at + window) {
+            continue;
+        }
+        if failed.is_none() {
+            tracing::warn!(
+                rollback_window = cfg.postgres.upgrade.rollback_window,
+                "the rollback window has passed: finishing the major upgrade"
+            );
+        }
+        // In a Patroni cluster, each node finishes on its own.
+        let finished = if services::ha(&cfg) {
+            ha::finish(&state).await
+        } else {
+            finish(&state).await
+        };
+        match finished {
+            Ok(_) => failed = None,
+            Err(e) => {
+                if failed.as_ref() != e.detail.as_ref() {
+                    tracing::error!(error = ?e.detail, "finishing the major upgrade");
+                }
+                failed = e.detail;
+            }
+        }
+    }
+}
+
+/// The major and prefix a restore to `target` needs, if not the running
+/// one's: `target` is before a cutover, so it's in the backups of the major
+/// the node ran then.
+pub(super) fn era(layout: &Layout, target: Option<OffsetDateTime>) -> Option<Era> {
+    let t = target?;
+    read(layout).history.into_iter().find(|e| t < e.until)
+}
+
+/// Run `era`'s major and archive under its prefix from here on, as a restore
+/// into its backups leaves the node: the cutovers since are history no more.
+/// Returns the state `put_back` restores if the restore fails.
+pub(super) fn enter(layout: &Layout, era: &Era) -> Result<PgState, ApiError> {
+    let before = read(layout);
+    let mut st = before.clone();
+    st.active = Some(era.major);
+    st.prefix = era.prefix.clone();
+    st.history.retain(|e| e.until < era.until);
+    st.base_backup_due = false;
+    write(layout, &st)?;
+    Ok(before)
+}
+
+/// Undo `enter`, and archive where the node did before.
+pub(super) fn put_back(layout: &Layout, b: &Backups, st: &PgState) {
+    if let Err(e) = write(layout, st) {
+        tracing::error!(error = ?e.detail, "putting the Postgres state back");
+    }
+    *b.prefix.lock().expect("prefix lock") = st.prefix.clone();
+}
+
 /// After the reply: machined starts again, with the major it now runs.
-fn restart_machined() {
+pub(super) fn restart_machined() {
     tokio::spawn(async {
         tokio::time::sleep(Duration::from_secs(1)).await;
         tracing::warn!("restarting machined for the Postgres major it now runs");
@@ -1109,15 +1308,18 @@ pub async fn resume(state: &NodeState) {
     let (Some(layout), Some(b)) = (state.layout.as_deref(), state.backups.as_deref()) else {
         return;
     };
+    tokio::spawn(finish_when_due(state.clone()));
     let st = read(layout);
     if let Some(u) = &st.upgrade {
-        let (major, dir) = match u.phase {
-            PgUpgradePhase::Replicating => (u.to, single_pgdata(u.to)),
-            PgUpgradePhase::CutOver => (u.from, single_pgdata(u.from)),
+        let (major, prefix) = match u.phase {
+            PgUpgradePhase::Replicating => (u.to, Some(u.to_prefix.as_str())),
+            PgUpgradePhase::CutOver => (u.from, u.from_prefix.as_deref()),
         };
+        let dir = single_pgdata(major);
         if systemctl("is-active", OTHER).await.is_err()
             && let Err(e) = async {
                 wait_ready(b, PORT).await?;
+                render_other(state, prefix)?;
                 start_other(b, layout, major, &dir).await
             }
             .await
@@ -1156,12 +1358,19 @@ mod tests {
                 cut_over_at: None,
                 from_prefix: None,
                 to_prefix: "pg18-0".into(),
+                backed_up: true,
             }),
             base_backup_due: true,
             prefix: None,
+            history: vec![Era {
+                major: 17,
+                prefix: None,
+                until: OffsetDateTime::UNIX_EPOCH,
+            }],
         };
         let back: PgState = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
         assert_eq!(back.upgrade.unwrap().phase, PgUpgradePhase::CutOver);
+        assert_eq!(back.history[0].until, OffsetDateTime::UNIX_EPOCH);
         assert_eq!(
             names("anastro", Direction::Back),
             "anastro_rollback_anastro"

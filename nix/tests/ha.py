@@ -530,6 +530,13 @@ with subtest("upgrade: every node moves to image version 2, leader last, and kee
         m.succeed("[ \"$(ls /sys/dev/block/$(mountpoint -d /usr)/slaves | sort | xargs)\" = 'vda4 vda5' ]")
         # Blessed: systemd-bless-boot dropped the boot counter from its name.
         m.succeed("test -e /efi/EFI/Linux/anastro_2.efi")
+        # Of epoch 2: once healthy, /var's key is sealed again for it, so
+        # version 1's UKI no longer opens /var.
+        m.wait_until_succeeds(
+            "cryptsetup luksDump --dump-json-metadata /dev/disk/by-partlabel/var"
+            " | jq -e '[.tokens[] | .tpm2_pubkey_ref] == [\"anastro-epoch-2\"]'",
+            timeout=120,
+        )
     wait_cluster(cp1, 2)
     for m in nodes.values():
         healthy(m)
@@ -744,6 +751,8 @@ with subtest("lose everything: bootstrap --restore-from brings the cluster back 
 S3UP = f"{S3CTL} --as-operator postgres upgrade"
 IPS = {n: f"192.168.1.{i}" for i, n in enumerate(nodes, start=1)}
 OTHER = "patronictl -c /run/anastro/patroni-other/patroni.yml list -f json"
+# apid's migrations wait while an upgrade is under way.
+migrations = "select coalesce(current_setting('anastro.migrations', true), '')"
 
 
 def pg_major(m, host=None):
@@ -834,6 +843,7 @@ with subtest("postgres upgrade: the Patroni cluster moves from 17 to 18 online, 
     copied()
     for m in nodes.values():
         m.succeed("systemctl is-active patroni-other.service")
+    assert sql(cp1, migrations) == "frozen"
     cutover()
     out = s3.succeed(f"{S3UP} status")
     assert "cut over: writes go to 18; 17 follows it for a rollback" in out, out
@@ -861,6 +871,7 @@ with subtest("postgres upgrade: the Patroni cluster moves from 17 to 18 online, 
     assert pg_major(cp1) == "17"
     # What was written on 18 came back with it.
     assert events(cp1, "on18") == "1"
+    assert sql(cp1, migrations) == ""
     for m in nodes.values():
         m.fail("systemctl is-active patroni-other.service")
         m.fail("ls -d /var/lib/patroni/pg18-*")
@@ -875,6 +886,7 @@ with subtest("postgres upgrade: the Patroni cluster moves from 17 to 18 online, 
     print(out)
     assert out.count("dropped the old major") == 3, out
     assert "Postgres 18; no major upgrade under way" in out, out
+    assert sql(cp1, migrations) == ""
     for n, m in nodes.items():
         m.fail("systemctl is-active patroni-other.service")
         m.fail("test -e /var/lib/patroni/pgdata")

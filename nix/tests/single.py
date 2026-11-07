@@ -1,3 +1,4 @@
+import base64
 import json
 import shlex
 import time
@@ -225,6 +226,14 @@ with subtest("otlp: a live config change exports metrics and alerts, with a head
     assert otel_metric("anastro.node.healthy")[1] in ("0", "1")
     assert otel_metric("anastro.node.sealed")[1] == "0"
     assert otel_metric("anastro.postgres.primary")[1] == "1"
+    # Postgres's own, from its statistics views, labeled with its role.
+    otel_wait(lambda: otel_metric("anastro.postgres.commits", database="anastro", role="primary")[1] is not None)
+    assert int(otel_metric("anastro.postgres.commits", database="anastro", role="primary")[1]) > 0
+    assert int(otel_metric("anastro.postgres.database_size_bytes", database="anastro", role="primary")[1]) > 0
+    assert otel_metric("anastro.postgres.max_connections")[1] == "250"
+    assert int(otel_metric("anastro.postgres.xid_headroom")[1]) > 2_000_000_000
+    assert int(otel_metric("anastro.postgres.wal_bytes")[1]) > 0
+    assert otel_metric("anastro.postgres.replica_lag_bytes") == (None, None)
     # Raised before the export was on, so not a record.
     assert otel_alerts() == [], otel_alerts()
     # A collector that's down is logged once, and again once it's back.
@@ -440,6 +449,30 @@ def copied():
     node1.wait_until_succeeds(f"{ctl} postgres upgrade status | grep -qE 'tables copied: ([1-9][0-9]*)/\\1;'", timeout=120)
 
 
+def green_backed_up():
+    """The newest attempt's own prefix (pg18-<started>) holds a base backup."""
+    store = "/var/lib/anastro-objects/backups/c_local_single"
+    node1.succeed(f"ls $(ls -d {store}/pg18-* | sort | tail -1)/wal-g/basebackups_005 | grep -q base_")
+
+
+def frozen(port=5432):
+    """Whether apid's migrations are frozen in its database on the instance at `port`."""
+    q = (
+        "select count(*) from pg_db_role_setting s join pg_database d on d.oid = s.setdatabase"
+        " where d.datname = 'anastro' and 'anastro.migrations=frozen' = any(s.setconfig)"
+    )
+    return node1.succeed(f"runuser -u postgres -- psql -p {port} -tAc {shlex.quote(q)}").strip() == "1"
+
+
+# A short rollback window, so the second upgrade finishes on its own.
+ROLLBACK_WINDOW = """
+[postgres.upgrade]
+max_write_pause = "5s"
+rollback_window = "20s"
+auto_cutover    = false
+"""
+
+
 # Requests through apid during a switch: a write (an unauthenticated device
 # login) and a read (/healthz), each logged with its status and duration.
 APID_CLIENT = """
@@ -491,7 +524,7 @@ def cutover():
     return through_apid(switch)
 
 
-with subtest("postgres upgrade: 17 to 18 online, rolled back, again, and finished; no acknowledged write lost, no request through apid failed"):
+with subtest("postgres upgrade: 17 to 18 online, rolled back, again, and finished once its rollback window passed; no acknowledged write lost, no request through apid failed"):
     out = node1.succeed(f"{ctl} postgres upgrade plan --to 18")
     print(out)
     assert "Postgres 17 -> 18: ready" in out, out
@@ -508,16 +541,37 @@ with subtest("postgres upgrade: 17 to 18 online, rolled back, again, and finishe
     out = node1.succeed(f"{ctl} postgres upgrade start --to 18")
     print(out)
     assert "Postgres 18 follows 17" in out, out
+    # Green archives under its own prefix, from a base backup of its own taken
+    # before it takes any write. Each attempt its own (pg18-<started>), so a
+    # second can't clash with it.
+    green_backed_up()
+    # Migrations wait for the upgrade: logical replication carries no DDL.
+    # apid, restarted with one pending, comes up without running it.
+    assert frozen() and frozen(5433)
+    last = psql("select max(version) from _sqlx_migrations", db="anastro")
+    row = psql(
+        "select format('(%L, %L, %L, %L, %L, %L)', version, description, installed_on, success, checksum, execution_time)"
+        f" from _sqlx_migrations where version = {last}",
+        db="anastro",
+    )
+    psql(f"delete from _sqlx_migrations where version = {last}", db="anastro")
+    node1.succeed("systemctl restart anastro-apid")
+    apid_up()
+    node1.wait_until_succeeds("journalctl -u anastro-apid | grep -q 'a Postgres major upgrade is under way: migrations wait'", timeout=30)
+    assert psql(f"select count(*) from _sqlx_migrations where version = {last}", db="anastro") == "0"
+    # As if it had run, on both.
+    psql(
+        "insert into _sqlx_migrations (version, description, installed_on, success, checksum, execution_time)"
+        f" values {row}",
+        db="anastro",
+    )
     copied()
     out = cutover()
     assert "writes moved from Postgres 17 to 18" in out, out
     assert server_major() == "18"
     out = node1.succeed(f"{ctl} postgres upgrade status")
     assert "cut over: writes go to 18; 17 follows it" in out, out
-    # Green archives under its own prefix, from a base backup of its own.
-    # Each attempt its own (pg18-<started>), so a second can't clash with it.
-    pg18 = "/var/lib/anastro-objects/backups/c_local_single/pg18-*/wal-g"
-    node1.wait_until_succeeds(f"ls {pg18}/basebackups_005 | grep -q base_", timeout=120)
+    assert frozen() and frozen(5433)
     out = node1.succeed(f"{ctl} backup verify")
     print(out)
     assert "passed verification" in out, out
@@ -529,14 +583,27 @@ with subtest("postgres upgrade: 17 to 18 online, rolled back, again, and finishe
     apid_up()
     assert server_major() == "17"
     node1.fail("test -e /var/lib/postgresql/18")
+    assert not frozen()
+    # The base backup a rollback leaves due.
+    node1.wait_until_succeeds("jq -e '.base_backup_due == false' /var/lib/anastro-node/postgres.json", timeout=120)
 
+    node1.succeed(f"printf %s {shlex.quote(ROLLBACK_WINDOW)} >> /var/lib/operator/repo/anastro.toml")
+    node1.succeed(f"{ctl} -C /var/lib/operator/repo apply")
     node1.succeed(f"{ctl} postgres upgrade start --to 18")
+    green_backed_up()
+    # A moment on 17 before this cutover, to restore to once 18 runs.
+    psql("insert into core.events (type, subject, payload) values ('test', 'on-17', '{}')", db="anastro")
+    on_17 = psql("select to_char(clock_timestamp() at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')")
+    node1.succeed("sleep 1")
+    psql("insert into core.events (type, subject, payload) values ('test', 'later-on-17', '{}')", db="anastro")
+    archive_through(psql("select pg_walfile_name(pg_switch_wal())"))
     copied()
     cutover()
-    out = node1.succeed(f"{ctl} postgres upgrade finish")
-    print(out)
-    assert "Postgres 18; no major upgrade under way" in out, out
+    node1.wait_until_succeeds(f"{ctl} postgres upgrade status | grep -q 'Postgres 18; no major upgrade under way'", timeout=120)
+    node1.succeed("journalctl -u anastro-machined | grep -q 'the rollback window has passed'")
+    assert "no cutover to finish" in node1.fail(f"{ctl} postgres upgrade finish 2>&1")
     node1.fail("test -e /var/lib/postgresql/17/PG_VERSION")
+    assert not frozen()
 
     node1.succeed("systemctl stop writer")
     acked = node1.succeed("grep -xE '[0-9]+' /tmp/acked | sort -u").split()
@@ -550,6 +617,25 @@ with subtest("postgres upgrade: 17 to 18 online, rolled back, again, and finishe
     assert server_major() == "18"
     assert int(psql("select count(*) from core.events where subject = 'writer'", db="anastro")) >= len(acked)
     # The second attempt archives too: its WAL doesn't clash with the first's.
+    archive_through(psql("select pg_walfile_name(pg_switch_wal())"))
+    assert psql("select failed_count from pg_stat_archiver") == "0"
+
+with subtest("restore: to before a cutover, from the old major's backups and with its binaries"):
+    machined = node1.succeed("systemctl show -p MainPID --value anastro-machined").strip()
+    out = node1.succeed(f"{ctl} backup restore -n node1 --target-time {on_17}")
+    print(out)
+    assert out.startswith("node1: restored base_"), out
+    # machined starts again with the major the node now runs.
+    node1.wait_until_succeeds(f"[ \"$(systemctl show -p MainPID --value anastro-machined)\" != {machined} ]", timeout=60)
+    node1.wait_until_succeeds(f"{ctl} postgres upgrade status | grep -q 'Postgres 17; no major upgrade under way'", timeout=60)
+    apid_up()
+    assert server_major() == "17"
+    assert (events("on-17"), events("later-on-17")) == ("1", "0")
+    node1.fail("test -e /var/lib/postgresql/18")
+    # Restored to a moment the upgrade was under way: none of it is left.
+    assert not frozen()
+    assert psql("select count(*) from pg_publication", db="anastro") == "0"
+    # Archiving goes on under 17's prefix, on a new timeline.
     archive_through(psql("select pg_walfile_name(pg_switch_wal())"))
     assert psql("select failed_count from pg_stat_archiver") == "0"
 
@@ -587,14 +673,60 @@ with subtest("reset --full: the node forgets everything, /var too, and comes bac
     assert server_major() == "17"
     assert events("canary") == "0"
 
-with subtest("/var: its key unseals only in the Secure Boot state it was sealed to"):
+with subtest("/var: its key unseals only for a UKI the image's PCR key signed, of its epoch, in the Secure Boot state it was sealed to"):
     # A copy of /var's LUKS header and first blocks: /dev/vda6 itself is in use.
     node1.succeed("dd if=/dev/vda6 of=/tmp/var.img bs=1M count=32")
-    attach = "systemd-cryptsetup attach probe /tmp/var.img - tpm2-device=auto,headless=true"
-    node1.succeed(attach)
-    node1.succeed("systemd-cryptsetup detach probe")
+    # Its one key slot: PCR 7, and PCR 11 as signed for epoch 1 by the key the
+    # booted UKI carries.
+    [token] = json.loads(node1.succeed("cryptsetup luksDump --dump-json-metadata /tmp/var.img"))["tokens"].values()
+    assert token["type"] == "systemd-tpm2" and token["tpm2-pcrs"] == [7], token
+    assert token["tpm2_pubkey_pcrs"] == [11] and token["tpm2_pubkey_ref"] == "anastro-epoch-1", token
+    pubkey = node1.succeed("cat /run/systemd/tpm2-pcr-public-key.pem")
+    assert base64.b64decode(token["tpm2_pubkey"]).decode().strip("\0\n") == pubkey.strip("\0\n")
+    attach = "systemd-cryptsetup attach probe {} - tpm2-device=auto,headless=true"
+    detach = "systemd-cryptsetup detach probe"
+
+    def signed(img, key, epoch=1):
+        """Attaching `img` with PCR 11's current value signed by `key` for
+        `epoch`, as a UKI signed with it would carry it."""
+        sig = f"/tmp/pcr-{node1.succeed('date +%s%N').strip()}.json"
+        node1.succeed(
+            "/run/current-system/systemd/lib/systemd/systemd-measure sign --current --phase=: --bank=sha256"
+            f" --private-key={key} --policyref=anastro-epoch-{epoch} > {sig}"
+        )
+        return attach.format(img) + f",tpm2-signature={sig}"
+
+    dev_key = "/etc/anastro-dev/tpm2-pcr-private-key.pem"
+    # With the booted UKI's own signatures.
+    node1.succeed(attach.format("/tmp/var.img"))
+    node1.succeed(detach)
+    # Not signed with the image's PCR key: no.
+    node1.succeed("openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out /tmp/stranger.pem")
+    node1.fail(signed("/tmp/var.img", "/tmp/stranger.pem"))
+    node1.succeed(signed("/tmp/var.img", dev_key))
+    node1.succeed(detach)
+    # Sealed again for epoch 2, as anastro-var-epoch does once a release of
+    # epoch 2 is healthy: this UKI, of epoch 1, no longer opens it; one signed
+    # for epoch 2 does.
+    node1.succeed("cp /tmp/var.img /tmp/var-2.img")
+    node1.succeed(
+        "systemd-cryptenroll /tmp/var-2.img --unlock-tpm2-device=auto --tpm2-device=auto --tpm2-pcrs=7"
+        " --tpm2-public-key=/run/systemd/tpm2-pcr-public-key.pem --tpm2-public-key-pcrs=11"
+        " --tpm2-public-key-policyref=anastro-epoch-2 --wipe-slot=tpm2"
+    )
+    node1.succeed("[ \"$(systemd-cryptenroll /tmp/var-2.img | awk 'NR > 1 { print $2 }' | xargs)\" = tpm2 ]")
+    node1.fail(attach.format("/tmp/var-2.img"))
+    node1.fail(signed("/tmp/var-2.img", dev_key, epoch=1))
+    node1.succeed(signed("/tmp/var-2.img", dev_key, epoch=2))
+    node1.succeed(detach)
+    # PCR 11 changed: the UKI's signatures no longer apply.
+    node1.succeed("/run/current-system/systemd/lib/systemd/systemd-pcrextend --pcr=11 tampered")
+    node1.fail(attach.format("/tmp/var.img"))
+    node1.succeed(signed("/tmp/var.img", dev_key))
+    node1.succeed(detach)
+    # PCR 7 changed: not even a signature for PCR 11 as it is now opens it.
     node1.succeed("/run/current-system/systemd/lib/systemd/systemd-pcrextend --pcr=7 tampered")
-    node1.fail(attach)
+    node1.fail(signed("/tmp/var.img", dev_key))
 
 with subtest("dm-verity: a store block changed on disk reads as an I/O error"):
     # Last: the node's store is no longer intact afterwards.

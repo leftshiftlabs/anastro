@@ -24,7 +24,7 @@ use anastro_api_types::{
     PgUpgradeStep, PgUpgradeStepRequest, PgUpgradeStepResult, Problem, VerifyCheck,
 };
 use anastro_config::Config;
-use anastro_db::control;
+use anastro_db::{MIGRATION_LOCK, MIGRATIONS_SETTING, control};
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -540,6 +540,8 @@ pub(super) async fn start(
         cut_over_at: None,
         from_prefix: st.prefix.clone(),
         to_prefix: to_prefix.clone(),
+        // Green archives once it takes writes, and backs up then.
+        backed_up: false,
     });
     write(layout, &st)?;
     tracing::warn!(
@@ -575,6 +577,7 @@ pub(super) async fn start(
             role: "leader".into(),
             state: "running".into(),
         };
+        migrations(&h, &blue, true).await?;
         // Roles, then each database's schema, with the new major's tools.
         let tools = bin(layout, to)?.display().to_string();
         let src = |db: &str| conninfo(&blue.host, blue.port, db);
@@ -598,6 +601,7 @@ pub(super) async fn start(
             )
             .await?;
         }
+        migrations(&h, &green, true).await?;
         for db in &dbs {
             let name = names(db, Direction::Forward);
             h.sql(&blue, db, &format!("create publication {name} for all tables with (publish_via_partition_root = true)")).await?;
@@ -654,10 +658,37 @@ async fn drop_green(h: &Ha<'_>, cluster: bool, actions: &mut Vec<String>) {
             for db in h.databases(&blue).await.unwrap_or_default() {
                 drop_publication(h, &blue, &db, Direction::Forward).await;
             }
+            if let Err(e) = migrations(h, &blue, false).await {
+                tracing::error!(error = ?e.detail, "thawing migrations");
+            }
         }
         h.forget(&services::scope(&h.cfg, Some(&u.to_prefix)), actions)
             .await;
     }
+}
+
+/// Freeze `apid`'s migrations in every database of the cluster `m` leads, or
+/// thaw them: logical replication carries no DDL. Like `read_only`, a setting
+/// of each database. Freezing waits out a migration under way.
+async fn migrations(h: &Ha<'_>, m: &Member, frozen: bool) -> Result<(), ApiError> {
+    for db in h.databases(m).await? {
+        let set = if frozen {
+            format!("set {MIGRATIONS_SETTING} = 'frozen'")
+        } else {
+            format!("reset {MIGRATIONS_SETTING}")
+        };
+        h.sql(m, "postgres", &format!("alter database {db} {set}"))
+            .await?;
+        if frozen {
+            h.sql(
+                m,
+                &db,
+                &format!("select pg_advisory_lock({MIGRATION_LOCK}), pg_advisory_unlock({MIGRATION_LOCK})"),
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 /// A publication and its slot, once nothing reads from it.
@@ -1118,6 +1149,10 @@ async fn open(h: &Ha<'_>, to: u32, actions: &mut Vec<String>) -> Result<(), ApiE
     }
     h.read_only(false, false).await?;
     actions.push(format!("Postgres {to} takes writes"));
+    // Rolled back: the upgrade is over.
+    if !forward {
+        migrations(h, &leader, false).await?;
+    }
     Ok(())
 }
 
@@ -1202,6 +1237,9 @@ pub(super) async fn finish(state: &NodeState) -> Result<PgUpgradeStatus, ApiErro
             for db in h.databases(&green).await.unwrap_or_default() {
                 drop_publication(&h, &green, &db, Direction::Back).await;
             }
+            if let Err(e) = migrations(&h, &green, false).await {
+                tracing::error!(error = ?e.detail, "thawing migrations");
+            }
         }
         h.forget(
             &services::scope(&h.cfg, u.from_prefix.as_deref()),
@@ -1243,12 +1281,14 @@ pub(super) async fn abort(state: &NodeState) -> Result<PgUpgradeStatus, ApiError
     s
 }
 
-/// On machined's start: the base backup a cutover left due, on the primary.
-/// Patroni runs the other cluster: it's in the node's services.
+/// On machined's start: the finish once the rollback window has passed, and
+/// the base backup a cutover left due, on the primary. Patroni runs the other
+/// cluster: it's in the node's services.
 pub(super) async fn resume(state: &NodeState) {
     let Some(layout) = state.layout.as_deref() else {
         return;
     };
+    tokio::spawn(super::finish_when_due(state.clone()));
     let st = read(layout);
     if !st.base_backup_due || !state.config.config().is_some_and(|c| c.backup.enabled) {
         return;

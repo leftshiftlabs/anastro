@@ -96,15 +96,17 @@ let
 
   # WAL-G with the environment machined renders from the node's config (§7.2).
   # Postgres archives through it; with backups off, WAL is dropped rather than
-  # kept until it fills the disk.
+  # kept until it fills the disk. The other instance of a major upgrade
+  # (§6.5) names an environment of its own in ANASTRO_WALG_ENV.
   walgEnv = "/run/anastro-backup/walg.env";
   walg = pkgs.writeShellScriptBin "anastro-walg" ''
-    if [ ! -r ${walgEnv} ]; then
-      echo "anastro-walg: ${walgEnv} isn't written yet (machined)" >&2
+    env=''${ANASTRO_WALG_ENV:-${walgEnv}}
+    if [ ! -r "$env" ]; then
+      echo "anastro-walg: $env isn't written yet (machined)" >&2
       exit 1
     fi
     set -a
-    . ${walgEnv}
+    . "$env"
     set +a
     if [ "''${ANASTRO_BACKUP:-}" = off ]; then
       [ "$1" = wal-push ] && exit 0
