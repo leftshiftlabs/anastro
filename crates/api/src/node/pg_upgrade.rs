@@ -42,7 +42,7 @@ const MAX_WRITE_PAUSE: Duration = Duration::from_secs(30);
 
 /// What's kept on /var: the major the node runs, and an upgrade under way.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct PgState {
+pub(super) struct PgState {
     active: Option<u32>,
     upgrade: Option<Upgrade>,
     /// A base backup is due: the WAL the node wrote since its last one isn't
@@ -54,6 +54,20 @@ struct PgState {
     /// upgrade made.
     #[serde(default)]
     prefix: Option<String>,
+    /// What the node ran before each cutover, oldest first.
+    #[serde(default)]
+    history: Vec<Era>,
+}
+
+/// A major the node ran until a cutover, and where it archived: what a
+/// restore to a moment before `until` needs (§6.5).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Era {
+    pub(super) major: u32,
+    #[serde(default)]
+    pub(super) prefix: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub(super) until: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -974,6 +988,11 @@ async fn switch(state: &NodeState, dir: Direction) -> Result<PgUpgradeCutover, A
     }
 
     // The instance on 5433 becomes postgresql.service.
+    st.history.push(Era {
+        major: from,
+        prefix: st.prefix.clone(),
+        until: OffsetDateTime::now_utc(),
+    });
     st.active = Some(to);
     // Green archived from a base backup of its own.
     st.base_backup_due = dir == Direction::Back || !u.backed_up;
@@ -1191,8 +1210,38 @@ async fn finish_when_due(state: NodeState) {
     }
 }
 
+/// The major and prefix a restore to `target` needs, if not the running
+/// one's: `target` is before a cutover, so it's in the backups of the major
+/// the node ran then.
+pub(super) fn era(layout: &Layout, target: Option<OffsetDateTime>) -> Option<Era> {
+    let t = target?;
+    read(layout).history.into_iter().find(|e| t < e.until)
+}
+
+/// Run `era`'s major and archive under its prefix from here on, as a restore
+/// into its backups leaves the node: the cutovers since are history no more.
+/// Returns the state `put_back` restores if the restore fails.
+pub(super) fn enter(layout: &Layout, era: &Era) -> Result<PgState, ApiError> {
+    let before = read(layout);
+    let mut st = before.clone();
+    st.active = Some(era.major);
+    st.prefix = era.prefix.clone();
+    st.history.retain(|e| e.until < era.until);
+    st.base_backup_due = false;
+    write(layout, &st)?;
+    Ok(before)
+}
+
+/// Undo `enter`, and archive where the node did before.
+pub(super) fn put_back(layout: &Layout, b: &Backups, st: &PgState) {
+    if let Err(e) = write(layout, st) {
+        tracing::error!(error = ?e.detail, "putting the Postgres state back");
+    }
+    *b.prefix.lock().expect("prefix lock") = st.prefix.clone();
+}
+
 /// After the reply: machined starts again, with the major it now runs.
-fn restart_machined() {
+pub(super) fn restart_machined() {
     tokio::spawn(async {
         tokio::time::sleep(Duration::from_secs(1)).await;
         tracing::warn!("restarting machined for the Postgres major it now runs");
@@ -1260,9 +1309,15 @@ mod tests {
             }),
             base_backup_due: true,
             prefix: None,
+            history: vec![Era {
+                major: 17,
+                prefix: None,
+                until: OffsetDateTime::UNIX_EPOCH,
+            }],
         };
         let back: PgState = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
         assert_eq!(back.upgrade.unwrap().phase, PgUpgradePhase::CutOver);
+        assert_eq!(back.history[0].until, OffsetDateTime::UNIX_EPOCH);
         assert_eq!(
             names("anastro", Direction::Back),
             "anastro_rollback_anastro"
