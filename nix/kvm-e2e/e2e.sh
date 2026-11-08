@@ -139,12 +139,17 @@ unseal() {
     printf "current = \"e2e\"\n[contexts.e2e]\nnodes = [{ name = \"node1\", node_id = \"%s\", addrs = [\"127.0.0.1:7444\"] }]\n" "$1" \
       >/var/lib/operator/client.toml
   ' sh "$id"
+  # Until machined has adopted its seed, the node API has no config (404).
+  local out
   for _ in $(seq 1 30); do
-    docker exec "$name" anastroctl --anastroconfig /var/lib/operator/client.toml \
-      -C /anastro-e2e/repo unseal && return
+    out=$(docker exec "$name" anastroctl --anastroconfig /var/lib/operator/client.toml \
+      -C /anastro-e2e/repo unseal 2>&1) && {
+      log "$out"
+      return
+    }
     sleep 2
   done
-  die "couldn't unseal $name"
+  die "couldn't unseal $name: $out"
 }
 
 up() {
