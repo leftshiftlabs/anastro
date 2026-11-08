@@ -22,15 +22,10 @@ pub enum GuestRequest {
     Exec(ExecRequest),
     /// On an exec's connection, to its process group. As a request of its
     /// own, to every running exec's, answered by [`GuestEvent::Done`].
-    Signal {
-        signal: i32,
-    },
+    Signal { signal: i32 },
     /// A login shell on a PTY: then raw bytes both ways. The host agent sends
     /// window sizes as `\x1b[8;<rows>;<cols>t` in its byte stream.
-    Terminal {
-        rows: u16,
-        cols: u16,
-    },
+    Terminal { rows: u16, cols: u16 },
     /// Flush every filesystem (`syncfs`), for checkpoints (§13.7). Answered by
     /// [`GuestEvent::Done`] once they're flushed.
     Sync,

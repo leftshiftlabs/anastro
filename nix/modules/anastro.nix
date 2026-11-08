@@ -258,6 +258,17 @@ in
       description = "UDP address of the node's iroh endpoint, owned by machined (§5.2, §11.1).";
     };
 
+    guestImage = mkOption {
+      type = types.nullOr types.path;
+      default = "/etc/anastro/guest-base";
+      description = ''
+        The directory the host agent boots machines from (§14): `kernel`,
+        `rootfs.img` (attached read-only), and optionally `initrd` and
+        `cmdline`. Defaults to `guestBase`. Without it, a worker node's host
+        agent runs but can't start machines.
+      '';
+    };
+
     apid = {
       listen = mkOption {
         type = types.str;
@@ -278,6 +289,8 @@ in
       patroni
       etcd
       postgresql
+      # The worker stack is in every image: converged mode is config (§2.3).
+      pkgs.cloud-hypervisor
     ];
     environment.variables.PATRONICTL_CONFIG_FILE = "${runDir}/patroni/patroni.yml";
     environment.etc."anastro/guest-base".source = cfg.guestBase;
@@ -293,7 +306,11 @@ in
     networking.useNetworkd = true;
     networking.useDHCP = true;
     systemd.network.wait-online.anyInterface = true;
-    networking.firewall.allowedUDPPorts = [ 7444 ];
+    # 7445: a worker node's host agent (anastro/host/1).
+    networking.firewall.allowedUDPPorts = [
+      7444
+      7445
+    ];
     networking.firewall.extraInputRules = "meta mark 0x414e accept";
 
     users.users.anastro = {
@@ -323,6 +340,13 @@ in
       group = "etcd";
     };
     users.groups.etcd = { };
+    # Cloud Hypervisor runs as it, not root (§2.3).
+    users.users.anastro-vm = {
+      isSystemUser = true;
+      group = "anastro-vm";
+      extraGroups = [ "kvm" ];
+    };
+    users.groups.anastro-vm = { };
 
     systemd.tmpfiles.rules = [
       "d ${cfg.stateDir} 0750 anastro anastro -"
@@ -387,6 +411,9 @@ in
             "/var/lib/etcd"
             "/var/lib/patroni"
             "/var/lib/postgresql"
+            # Machines' disks (§2.3), and the capped image without vm_disk.
+            "/var/lib/anastro-vms"
+            "/var/lib/anastro-vms.img"
           ]
           ++ lib.optional (lib.hasPrefix "/var/" cfg.bootstrapAdminFile) cfg.bootstrapAdminFile
         );
@@ -605,6 +632,52 @@ in
           "@system-service"
           "~@privileged"
         ];
+      };
+    };
+
+    # §2.3: machines, and the host agent that runs them. machined caps it from
+    # node.worker.max_cpu/max_memory in a drop-in.
+    systemd.slices.workloads.description = "Anastro machines";
+
+    # A worker node's host agent (§2.3). Root: it makes taps, the machines'
+    # firewall and transient units. Each machine's cloud-hypervisor and
+    # virtiofsd are units of their own in workloads.slice, so they outlive
+    # it, and a restarted host agent adopts them.
+    systemd.services.anastro-hostagent = {
+      description = "Anastro host agent";
+      wants = [ "network-online.target" ];
+      after = [
+        "network-online.target"
+        "nftables.service"
+      ];
+      unitConfig.StartLimitIntervalSec = 0;
+      path = [
+        config.systemd.package
+        pkgs.iproute2
+        pkgs.nftables
+        pkgs.e2fsprogs
+        pkgs.util-linux
+        pkgs.coreutils
+      ];
+      environment = {
+        ANASTRO_CLOUD_HYPERVISOR = lib.getExe' pkgs.cloud-hypervisor "cloud-hypervisor";
+        ANASTRO_VIRTIOFSD = lib.getExe pkgs.virtiofsd;
+        ANASTRO_VM_USER = "anastro-vm";
+        RUST_LOG = "info";
+      }
+      // lib.optionalAttrs (cfg.guestImage != null) { ANASTRO_GUEST_IMAGE = "${cfg.guestImage}"; };
+      serviceConfig = {
+        ExecStart = "${anastrod} hostagent";
+        # vm_disk and the caps: rendered by machined.
+        EnvironmentFile = "${runDir}/hostagent.env";
+        Slice = "workloads.slice";
+        Restart = "always";
+        RestartSec = 2;
+        # Its key; machined reads the endpoint ID next to it.
+        StateDirectory = "anastro-hostagent";
+        StateDirectoryMode = "0755";
+        ProtectHome = true;
+        PrivateTmp = true;
       };
     };
 

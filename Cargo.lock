@@ -269,6 +269,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "anastro-hostagent"
+version = "0.1.0"
+dependencies = [
+ "anastro-agent-proto",
+ "anastro-iroh-transport",
+ "anyhow",
+ "axum",
+ "bytes",
+ "clap",
+ "data-encoding",
+ "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "anastro-inference"
 version = "0.1.0"
 dependencies = [
@@ -418,6 +443,7 @@ dependencies = [
  "anastro-config",
  "anastro-db",
  "anastro-dwfs-control",
+ "anastro-hostagent",
  "anastro-inference",
  "anastro-iroh-transport",
  "anastro-keyd",

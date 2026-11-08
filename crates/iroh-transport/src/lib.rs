@@ -268,6 +268,7 @@ where
         req.extensions_mut().insert(peer);
         router.clone().oneshot(req)
     });
+    // Upgrades: terminals take over their stream (`anastro/host/1`).
     if let Err(e) = hyper::server::conn::http1::Builder::new()
         .serve_connection(TokioIo::new(io), service)
         .with_upgrades()
@@ -374,7 +375,8 @@ impl Client {
     }
 
     /// Send a request on a fresh stream; the body arrives as it is written
-    /// (Server-Sent Events).
+    /// (Server-Sent Events). A `101` response can be taken over with
+    /// `hyper::upgrade::on`.
     pub async fn send_streaming(
         &self,
         req: hyper::Request<Full<Bytes>>,

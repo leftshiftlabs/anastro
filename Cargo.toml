@@ -19,6 +19,7 @@ anastro-inference = { path = "crates/inference" }
 anastro-dwfs-control = { path = "crates/dwfs-control" }
 anastro-fakehost = { path = "crates/fakehost" }
 anastro-guest = { path = "crates/guest" }
+anastro-hostagent = { path = "crates/hostagent" }
 anastro-iroh-transport = { path = "crates/iroh-transport" }
 anastro-keyd = { path = "crates/keyd" }
 anastro-objstore = { path = "crates/objstore" }

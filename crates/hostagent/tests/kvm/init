@@ -1,0 +1,32 @@
+#!/bin/sh
+# PID 1 of the KVM test's guest (an Alpine rootfs): what the host agent
+# promises a guest (crates/hostagent/src/vm.rs), set up just enough for
+# the stand-in guest agent.
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t tmpfs tmp /tmp
+mkdir -p /tmp/rw
+mount -t ext4 /dev/vdb /rw || echo "init: no /dev/vdb"
+mount -t virtiofs workspace /workspace || echo "init: no workspace"
+
+# ip=<address>::<gateway>:<netmask>:<hostname>:<device>:off:<dns0>:<dns1>
+for arg in $(cat /proc/cmdline); do
+	case "$arg" in
+	ip=*)
+		IFS=: read -r addr _ gw mask host dev _ dns0 dns1 <<EOF
+${arg#ip=}
+EOF
+		eval "$(ipcalc -p "$addr" "$mask")"
+		ip link set lo up
+		ip link set "$dev" up
+		ip addr add "$addr/$PREFIX" dev "$dev" 2>/dev/null
+		ip route add default via "$gw" 2>/dev/null
+		hostname "$host"
+		for d in $dns0 $dns1; do echo "nameserver $d"; done >/tmp/resolv.conf
+		;;
+	esac
+done
+
+echo "init: up"
+exec socat VSOCK-LISTEN:1024,reuseaddr,fork EXEC:/usr/local/bin/guest_stub
