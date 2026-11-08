@@ -187,6 +187,55 @@ pub(super) async fn caller(
 ) -> Result<Caller, Refused> {
     let unauthorized =
         |detail: &str| Refused::new(StatusCode::UNAUTHORIZED, "invalid_token", detail);
+    // A thread token (§17.4), which the gate already checked: the sidecar's
+    // model calls for the thread, as its acting-as user, in its org.
+    if let Principal::Thread {
+        id,
+        project,
+        acting_as,
+    } = principal
+    {
+        let token = presented(headers).unwrap_or_default();
+        let (issued_at, org) = anastro_db::threads::token_grant(db, token)
+            .await?
+            .ok_or_else(|| unauthorized("invalid or expired token"))?;
+        let subjects = [
+            format!("user:{acting_as}"),
+            format!("project:{project}"),
+            format!("thread:{id}"),
+        ];
+        match store::check_token(
+            db,
+            org,
+            Some(*project),
+            *acting_as,
+            &subjects,
+            issued_at,
+            None,
+        )
+        .await?
+        {
+            Ok(()) => {}
+            Err(Refusal::NotMember) => {
+                return Err(Refused::new(
+                    StatusCode::FORBIDDEN,
+                    "not_member",
+                    "the thread's user is no longer in its org or project",
+                ));
+            }
+            Err(Refusal::Revoked) => return Err(unauthorized("token revoked")),
+        }
+        return Ok(Caller {
+            org,
+            user: *acting_as,
+            principal: principal.subject(),
+            project: Some(*project),
+            thread: Some(*id),
+            machine: None,
+            accounts: Vec::new(),
+            models: Vec::new(),
+        });
+    }
     if let Some(token) = presented(headers) {
         if !token::looks_like_token(token) {
             return Err(unauthorized(

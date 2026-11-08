@@ -4,8 +4,13 @@
 //! machine tolerates (`draining:NoSchedule` never is), and it has room: CPUs
 //! and memory free among machines that run, disk among all it holds. Of
 //! those, dedicated workers come before converged nodes, hosts that already
-//! have the machine's environment before ones that would build it, and then
-//! the one with the most memory left, so load spreads.
+//! have the machine's environment before ones that would build it, the
+//! host a stopped machine last ran on (its disk is there), and then the one
+//! with the most memory left, so load spreads.
+//!
+//! A machine with a workspace resumes on any host from its head snapshot
+//! (§14.2); one without is pinned to the host its files are on, and so is
+//! one whose host still holds its branch's lease (it's still unmounting).
 
 use std::cmp::Reverse;
 
@@ -54,9 +59,11 @@ pub struct Need {
     pub disk: i64,
     pub tolerations: Vec<String>,
     pub environment: String,
-    /// It must go here: its disk is on this host (no snapshot to move with
-    /// yet, §13.7).
+    /// It must go here: its files are only on this host, or the host still
+    /// holds its workspace's lease.
     pub pinned: Option<Uuid>,
+    /// Its last host, preferred and needing no disk: its own disk is there.
+    pub previous: Option<Uuid>,
 }
 
 impl Need {
@@ -68,11 +75,20 @@ impl Need {
         Self {
             cpus: m.cpus.into(),
             memory: m.memory_bytes,
-            // A machine back on its own host already has its disk there.
-            disk: if m.host_id.is_some() { 0 } else { m.disk_bytes },
+            disk: m.disk_bytes,
             tolerations: m.tolerations.clone(),
             environment,
-            pinned: m.host_id,
+            pinned: m.host_id.filter(|_| m.workspace_id.is_none()),
+            previous: m.host_id,
+        }
+    }
+
+    /// The disk it needs on `host`: none on the one that has it already.
+    pub fn disk_on(&self, host: Uuid) -> i64 {
+        if self.previous == Some(host) {
+            0
+        } else {
+            self.disk
         }
     }
 }
@@ -116,12 +132,15 @@ pub fn place(need: &Need, hosts: &[Candidate]) -> Result<Uuid, String> {
     tolerated
         .iter()
         .filter(|h| {
-            h.free_cpus >= need.cpus && h.free_memory >= need.memory && h.free_disk >= need.disk
+            h.free_cpus >= need.cpus
+                && h.free_memory >= need.memory
+                && h.free_disk >= need.disk_on(h.id)
         })
         .min_by_key(|h| {
             (
                 h.controlplane,
                 !h.environments.contains(&need.environment),
+                need.previous != Some(h.id),
                 Reverse(h.free_memory - need.memory),
                 h.node.clone(),
             )
@@ -142,7 +161,7 @@ pub fn reserve(hosts: &mut [Candidate], host: Uuid, need: &Need) {
     if let Some(h) = hosts.iter_mut().find(|h| h.id == host) {
         h.free_cpus -= need.cpus;
         h.free_memory -= need.memory;
-        h.free_disk -= need.disk;
+        h.free_disk -= need.disk_on(host);
     }
 }
 
@@ -174,6 +193,7 @@ mod tests {
             tolerations: Vec::new(),
             environment: "base".into(),
             pinned: None,
+            previous: None,
         }
     }
 
@@ -248,13 +268,31 @@ mod tests {
         let b = host("w2");
         let pinned = Need {
             pinned: Some(a.id),
-            disk: 0,
+            previous: Some(a.id),
             ..need()
         };
         assert_eq!(place(&pinned, &[a.clone(), b.clone()]), Ok(a.id));
         let mut full = a.clone();
         full.free_memory = 0;
         assert!(place(&pinned, &[full, b]).is_err());
+    }
+
+    #[test]
+    fn stopped_machines_with_workspaces_prefer_their_last_host() {
+        let mut a = host("w1");
+        a.free_disk = 0;
+        let b = host("w2");
+        let back = Need {
+            previous: Some(a.id),
+            ..need()
+        };
+        assert_eq!(
+            place(&back, &[a.clone(), b.clone()]),
+            Ok(a.id),
+            "its disk is there"
+        );
+        a.free_memory = 0;
+        assert_eq!(place(&back, &[a, b.clone()]), Ok(b.id), "and anywhere else");
     }
 
     #[test]

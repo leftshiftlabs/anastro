@@ -1,15 +1,24 @@
-//! Running things in machines (§14.3, §14.9, §14.10): `apid` looks up the
-//! machine's host and proxies to its host agent's `anastro/host/1`.
+//! Running things in machines (§14.3, §14.5, §14.6, §14.9, §14.10): `apid`
+//! looks up the machine's host and proxies to its host agent's
+//! `anastro/host/1`.
 //!
 //! A bash call is recorded under its idempotency key before it runs, and its
 //! result when it ends; a retry with the same key gets the record back and the
 //! command never runs twice. A call whose host or connection goes away first
-//! is recorded as interrupted, and isn't run again either.
+//! is recorded as interrupted, and isn't run again either. A caller that goes
+//! away (an interrupt-mode steer aborts its request) interrupts the command:
+//! SIGINT, then SIGKILL after `steer_grace`. A committing call then
+//! checkpoints the machine's workspace, interrupted or not, so the thread's
+//! log matches its files; from a thread, the checkpoint links the call's
+//! entry in the head CAS's transaction.
 
 use std::convert::Infallible;
+use std::sync::Arc;
 use std::time::Duration;
 
-use anastro_agent_proto::{ExecEvent, ExecRequest, SignalRequest};
+use anastro_agent_proto::{
+    CheckpointLink, CheckpointRequest, Checkpointed, ExecEvent, ExecRequest, SignalRequest,
+};
 use anastro_api_types::Problem;
 use anastro_api_types::machines::{
     BashEvent, BashRequest, BashResult, MachineState, OutputStream, SignalMachine,
@@ -17,6 +26,7 @@ use anastro_api_types::machines::{
 use anastro_db::Db;
 use anastro_db::machines::{self as db, BashRun, Request, RunResult, StartRun};
 use anastro_iroh_transport::{Method, send_over};
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, Sse};
@@ -28,9 +38,9 @@ use tokio::sync::{mpsc, oneshot};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
-use super::access::ProjectRole;
 use super::db as database;
-use super::machines::{authorized, state};
+use super::machines::{machine_for, state};
+use crate::agent::HostLink;
 use crate::auth::Principal;
 use crate::{ApiError, AppState};
 
@@ -39,6 +49,17 @@ const START_WAIT: Duration = Duration::from_secs(180);
 /// Longest a retry waits for the run it repeats to end.
 const REPLAY_WAIT: Duration = Duration::from_secs(600);
 const POLL: Duration = Duration::from_millis(250);
+/// `[pidurable] steer_grace` unless configured.
+const STEER_GRACE: Duration = Duration::from_secs(5);
+/// How long a command has to end after SIGKILL before the call gives up on it.
+const KILL_WAIT: Duration = Duration::from_secs(30);
+const SIGINT: i32 = 2;
+const SIGKILL: i32 = 9;
+
+/// The idempotency key the agents sidecar sends with every tool call (§14.9).
+pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
+/// `<conversation>/<task>`: the thread entry a tool call's checkpoint links (§14.5).
+pub const THREAD_ENTRY: &str = "x-anastro-thread-entry";
 
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
@@ -46,24 +67,52 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(signal_machine))
 }
 
+/// The checkpoint link for a call from a thread naming its entry. Other
+/// callers' checkpoints link nothing.
+pub(super) fn link(
+    principal: &Principal,
+    headers: &HeaderMap,
+    machine: Uuid,
+) -> Option<CheckpointLink> {
+    let Principal::Thread { id, .. } = principal else {
+        return None;
+    };
+    let entry = headers.get(THREAD_ENTRY)?.to_str().ok()?.trim();
+    (!entry.is_empty() && entry.len() <= 128).then(|| CheckpointLink {
+        thread: *id,
+        entry: entry.to_owned(),
+        machine,
+    })
+}
+
 /// Run a command in a machine: `bash -lc <cmd>`. A stopped machine is resumed
 /// first. With `Accept: text/event-stream` the output streams as it comes
 /// (`output` events, then a `result`); otherwise the call returns the result
-/// once the command ends. The command keeps running, and its result is
-/// recorded, if the caller goes away.
+/// once the command ends. If the caller goes away first, the command is
+/// interrupted (SIGINT, then SIGKILL after `steer_grace`) and its result
+/// recorded. With `commit` the machine's workspace is checkpointed after
+/// it. The key is `idempotency_key`, or the `Idempotency-Key` header.
 #[utoipa::path(
     post,
     path = "/v1/machines/{id}/bash",
     tag = "machines",
     operation_id = "bash",
-    extensions(("x-roles" = json!(["authenticated"]))),
-    params(("id" = Uuid, Path)),
+    extensions(
+        ("x-roles" = json!(["project:editor", "thread"])),
+        ("x-resource" = json!({ "kind": "machine", "path": "id" })),
+    ),
+    params(
+        ("id" = Uuid, Path),
+        ("Idempotency-Key" = Option<String>, Header, description = "A retry with the same key gets the recorded result"),
+        ("X-Anastro-Thread-Entry" = Option<String>, Header, description = "`<conversation>/<task>`: the thread entry the checkpoint links (thread tokens only)"),
+    ),
     request_body = BashRequest,
     responses(
         (status = 200, content(
             (BashResult = "application/json"),
             (BashEvent = "text/event-stream"),
         )),
+        (status = 403, description = "A thread may only use machines attached to it", body = Problem),
         (status = 404, body = Problem),
         (status = 409, description = "The machine is destroyed or failed", body = Problem),
         (status = 503, description = "The machine didn't start, or its host can't be reached", body = Problem),
@@ -77,14 +126,7 @@ async fn bash(
     Json(req): Json<BashRequest>,
 ) -> Result<Response, ApiError> {
     let db = database(&app)?;
-    authorized(
-        db,
-        &principal,
-        id,
-        ProjectRole::Editor,
-        "run commands in it",
-    )
-    .await?;
+    machine_for(db, &principal, id).await?;
     let stream = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
@@ -92,52 +134,83 @@ async fn bash(
     let key = req
         .idempotency_key
         .clone()
+        .or_else(|| {
+            headers
+                .get(IDEMPOTENCY_KEY)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        })
         .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let link = link(&principal, &headers, id);
 
     // A retry gets the record, whatever the machine does now.
     if let Some(run) = db::find_run(db, id, &key).await? {
         return replay(db, *run, stream).await;
     }
     let m = running(db, id, &principal).await?;
-    let host = db::get_host(db, m.host_id.expect("running on a host"))
-        .await?
-        .ok_or_else(|| unavailable("the machine's host is gone"))?;
-    let link = app
-        .hosts
-        .clone()
-        .ok_or_else(|| unavailable("this apid can't reach host agents"))?;
+    let host = Host::of(&app, &m).await?;
     let run = match db::start_run(db, id, &key, &req.cmd, req.commit, Some(host.id)).await? {
         StartRun::Started(run) => run,
         StartRun::Existing(run) => return replay(db, *run, stream).await,
     };
 
-    let addrs = host.inventory().map(|i| i.addrs).unwrap_or_default();
     let exec = ExecRequest {
         command: req.cmd,
         env: req.env,
         cwd: req.cwd,
         timeout_secs: req.timeout_secs,
     };
+    let commit = req.commit && m.workspace_id.is_some();
+    let grace = app.steer_grace.unwrap_or(STEER_GRACE);
     let (events, rx) = mpsc::channel(64);
-    let (done, result) = oneshot::channel();
+    let (mut done, result) = oneshot::channel();
     tokio::spawn({
         let db = db.clone();
         async move {
-            let ended = proxy(&*link, &host.endpoint_id, &addrs, id, &exec, &events).await;
+            let proxied = proxy(&host, id, &exec, &events);
+            tokio::pin!(proxied);
+            let gone = async {
+                if stream {
+                    events.closed().await
+                } else {
+                    done.closed().await
+                }
+            };
+            let first = tokio::select! {
+                ended = &mut proxied => Some(ended),
+                () = gone => None,
+            };
+            let mut ended = match first {
+                Some(ended) => ended,
+                None => interrupt(&host, id, grace, proxied.as_mut()).await,
+            };
+            if commit {
+                match host.checkpoint(id, link).await {
+                    Ok(c) => {
+                        ended.fs_before = c.parent;
+                        ended.fs_after = Some(c.snapshot);
+                    }
+                    Err(e) => {
+                        tracing::warn!(machine = %id, %run, error = %e, "checkpoint after bash");
+                        ended.checkpoint_error = Some(e.to_string());
+                    }
+                }
+            }
+            if let Err(e) = db::finish_run(&db, run, &ended).await {
+                tracing::error!(error = %e, %run, "recording a bash run");
+            }
             let result = BashResult {
                 run,
                 exit_code: ended.exit_code,
                 signal: ended.signal,
-                output: ended.output.clone(),
+                output: ended.output,
                 interrupted: !ended.exited,
-                error: ended.error.clone(),
+                error: ended.error,
                 replayed: false,
-                fs_before: None,
-                fs_after: None,
+                fs_before: ended.fs_before,
+                fs_after: ended.fs_after,
+                checkpoint_error: ended.checkpoint_error,
             };
-            if let Err(e) = db::finish_run(&db, run, &ended).await {
-                tracing::error!(error = %e, %run, "recording a bash run");
-            }
             events.send(BashEvent::Result(result.clone())).await.ok();
             done.send(result).ok();
         }
@@ -153,12 +226,151 @@ async fn bash(
     }
 }
 
+/// The caller went away: SIGINT, SIGKILL after `grace`, and the run is
+/// recorded as interrupted however it ends (§14.6).
+async fn interrupt(
+    host: &Host,
+    machine: Uuid,
+    grace: Duration,
+    mut proxied: std::pin::Pin<&mut impl Future<Output = RunResult>>,
+) -> RunResult {
+    tracing::info!(%machine, "caller went away: interrupting its command");
+    if let Err(e) = host.signal(machine, SIGINT).await {
+        tracing::warn!(%machine, error = %e, "sending SIGINT");
+    }
+    let mut ended = match tokio::time::timeout(grace, &mut proxied).await {
+        Ok(ended) => ended,
+        Err(_) => {
+            if let Err(e) = host.signal(machine, SIGKILL).await {
+                tracing::warn!(%machine, error = %e, "sending SIGKILL");
+            }
+            tokio::time::timeout(KILL_WAIT, &mut proxied)
+                .await
+                .unwrap_or_else(|_| RunResult {
+                    error: Some("the command didn't end after SIGKILL".into()),
+                    ..RunResult::default()
+                })
+        }
+    };
+    ended.exited = false;
+    ended
+        .error
+        .get_or_insert_with(|| "interrupted: the caller went away".into());
+    ended
+}
+
 fn unavailable(detail: &str) -> ApiError {
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, detail)
 }
 
+/// A machine's host agent, and the way to it.
+pub(super) struct Host {
+    pub id: Uuid,
+    endpoint: String,
+    addrs: Vec<String>,
+    link: Arc<dyn HostLink>,
+}
+
+impl Host {
+    /// The host `m` is on.
+    pub async fn of(app: &AppState, m: &db::Machine) -> Result<Self, ApiError> {
+        let db = database(app)?;
+        let id = m
+            .host_id
+            .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "the machine has no host"))?;
+        let host = db::get_host(db, id)
+            .await?
+            .ok_or_else(|| unavailable("the machine's host is gone"))?;
+        let link = app
+            .hosts
+            .clone()
+            .ok_or_else(|| unavailable("this apid can't reach host agents"))?;
+        Ok(Self {
+            id,
+            addrs: host.inventory().map(|i| i.addrs).unwrap_or_default(),
+            endpoint: host.endpoint_id,
+            link,
+        })
+    }
+
+    /// One request on `anastro/host/1`.
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> anyhow::Result<axum::http::Response<anastro_iroh_transport::Incoming>> {
+        let io = self.link.open(&self.endpoint, &self.addrs).await?;
+        let req = anastro_iroh_transport::build(method, path, body)?;
+        send_over(io, req).await
+    }
+
+    /// Signal every process a running bash call in the machine started.
+    pub async fn signal(&self, machine: Uuid, signal: i32) -> Result<(), ApiError> {
+        let body = serde_json::to_vec(&SignalRequest { signal }).expect("serializes");
+        let resp = self
+            .call(
+                Method::POST,
+                &format!("/v1/machines/{machine}/signal"),
+                Some(body),
+            )
+            .await
+            .map_err(|e| unavailable(&format!("signalling the machine: {e:#}")))?;
+        if !resp.status().is_success() {
+            return Err(unavailable(&format!(
+                "signalling the machine: the host answered {}",
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Checkpoint the machine's workspace (§13.7): the guest flushes, the
+    /// host's `dwfsd` seals and commits, writing `link` with the head CAS.
+    pub async fn checkpoint(
+        &self,
+        machine: Uuid,
+        link: Option<CheckpointLink>,
+    ) -> Result<Checkpointed, ApiError> {
+        let body = serde_json::to_vec(&CheckpointRequest { link }).expect("serializes");
+        let resp = self
+            .call(
+                Method::POST,
+                &format!("/v1/machines/{machine}/checkpoint"),
+                Some(body),
+            )
+            .await
+            .map_err(|e| unavailable(&format!("checkpointing: reaching the host: {e:#}")))?;
+        let status = resp.status();
+        let bytes: Bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .map(|b| b.to_bytes())
+            .map_err(|e| unavailable(&format!("checkpointing: the host's answer broke: {e}")))?;
+        if !status.is_success() {
+            let detail = serde_json::from_slice::<Problem>(&bytes)
+                .ok()
+                .and_then(|p| p.detail)
+                .unwrap_or_else(|| String::from_utf8_lossy(&bytes).trim().to_owned());
+            let status = if status == StatusCode::CONFLICT {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            return Err(ApiError::new(status, format!("checkpointing: {detail}")));
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|e| unavailable(&format!("checkpointing: the host's answer: {e}")))
+    }
+}
+
 /// Wait until the machine runs, resuming it if it's stopped (§15.4).
-async fn running(db: &Db, id: Uuid, principal: &Principal) -> Result<db::Machine, ApiError> {
+pub(super) async fn running(
+    db: &Db,
+    id: Uuid,
+    principal: &Principal,
+) -> Result<db::Machine, ApiError> {
     let deadline = tokio::time::Instant::now() + START_WAIT;
     let mut resumed = false;
     loop {
@@ -207,9 +419,7 @@ async fn running(db: &Db, id: Uuid, principal: &Principal) -> Result<db::Machine
 /// Run `exec` on the host and pass its output on, collecting it for the
 /// record. Never retried: a broken connection is an interrupted run.
 async fn proxy(
-    link: &dyn crate::agent::HostLink,
-    endpoint: &str,
-    addrs: &[String],
+    host: &Host,
     machine: Uuid,
     exec: &ExecRequest,
     events: &mpsc::Sender<BashEvent>,
@@ -219,21 +429,17 @@ async fn proxy(
         result.error = Some(why);
         result
     };
-    let io = match link.open(endpoint, addrs).await {
-        Ok(io) => io,
+    let body = serde_json::to_vec(exec).expect("exec serializes");
+    let resp = match host
+        .call(
+            Method::POST,
+            &format!("/v1/machines/{machine}/exec"),
+            Some(body),
+        )
+        .await
+    {
+        Ok(r) => r,
         Err(e) => return interrupted(result, format!("reaching the host: {e:#}")),
-    };
-    let req = match anastro_iroh_transport::build(
-        Method::POST,
-        &format!("/v1/machines/{machine}/exec"),
-        Some(serde_json::to_vec(exec).expect("exec serializes")),
-    ) {
-        Ok(r) => r,
-        Err(e) => return interrupted(result, e.to_string()),
-    };
-    let resp = match send_over(io, req).await {
-        Ok(r) => r,
-        Err(e) => return interrupted(result, format!("sending to the host: {e:#}")),
     };
     if !resp.status().is_success() {
         let status = resp.status();
@@ -290,7 +496,6 @@ async fn proxy(
             if result.output.len() < db::MAX_OUTPUT {
                 result.output.push_str(&data);
             }
-            // A caller that went away doesn't stop the command.
             events.send(BashEvent::Output { stream, data }).await.ok();
         }
     }
@@ -315,8 +520,9 @@ async fn replay(db: &Db, mut run: BashRun, stream: bool) -> Result<Response, Api
         interrupted: run.status == "interrupted",
         error: run.error,
         replayed: true,
-        fs_before: None,
-        fs_after: None,
+        fs_before: run.fs_before,
+        fs_after: run.fs_after,
+        checkpoint_error: run.checkpoint_error,
         output: run.output,
     };
     if !stream {
@@ -357,7 +563,10 @@ fn sse(rx: mpsc::Receiver<BashEvent>) -> Sse<impl Stream<Item = Result<Event, In
     path = "/v1/machines/{id}/signal",
     tag = "machines",
     operation_id = "signal_machine",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(
+        ("x-roles" = json!(["project:editor", "thread"])),
+        ("x-resource" = json!({ "kind": "machine", "path": "id" })),
+    ),
     params(("id" = Uuid, Path)),
     request_body = SignalMachine,
     responses(
@@ -374,39 +583,14 @@ async fn signal_machine(
     Json(req): Json<SignalMachine>,
 ) -> Result<StatusCode, ApiError> {
     let db = database(&app)?;
-    let (m, _) = authorized(db, &principal, id, ProjectRole::Editor, "signal it").await?;
-    let (Some(host), "running") = (m.host_id, m.state.as_str()) else {
+    let m = machine_for(db, &principal, id).await?;
+    if m.host_id.is_none() || m.state != "running" {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "the machine isn't running",
         ));
-    };
-    let host = db::get_host(db, host)
-        .await?
-        .ok_or_else(|| unavailable("the machine's host is gone"))?;
-    let link = app
-        .hosts
-        .clone()
-        .ok_or_else(|| unavailable("this apid can't reach host agents"))?;
-    let addrs = host.inventory().map(|i| i.addrs).unwrap_or_default();
-    let sent = async {
-        let io = link.open(&host.endpoint_id, &addrs).await?;
-        let body = serde_json::to_vec(&SignalRequest { signal: req.signal })?;
-        let req = anastro_iroh_transport::build(
-            Method::POST,
-            &format!("/v1/machines/{id}/signal"),
-            Some(body),
-        )?;
-        let resp = send_over(io, req).await?;
-        anyhow::ensure!(
-            resp.status().is_success(),
-            "the host answered {}",
-            resp.status()
-        );
-        anyhow::Ok(())
-    };
-    sent.await
-        .map_err(|e| unavailable(&format!("signalling the machine: {e:#}")))?;
+    }
+    Host::of(&app, &m).await?.signal(id, req.signal).await?;
     db::touch(db, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

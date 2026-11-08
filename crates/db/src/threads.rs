@@ -301,6 +301,23 @@ pub async fn identify_token(db: &Db, token: &str) -> Result<Option<ThreadIdentit
     }))
 }
 
+/// When a thread token was issued, and the org of its thread's project: what
+/// the inference gateway checks revocations against (§17.4).
+pub async fn token_grant(
+    db: &Db,
+    token: &str,
+) -> Result<Option<(OffsetDateTime, Uuid)>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(
+        "select k.issued_at, p.org_id from threads.tokens k \
+         join threads.threads t on t.id = k.thread_id \
+         join auth.projects p on p.id = t.project_id where k.hash = $1",
+    )
+    .bind(hash(token))
+    .fetch_optional(&mut *conn)
+    .await
+}
+
 /// Record a checkpoint link (§14.5). Call it in the transaction of the
 /// machine's head CAS, with the `(conversation, entry)` the tool call names
 /// (`X-Anastro-Thread-Entry`). Retries of the same call are no-ops.

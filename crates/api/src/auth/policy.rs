@@ -10,7 +10,13 @@
 //! there, each group is in the next lesser role's, and an org's admins are in
 //! its projects' owners. The resource names its groups in attributes
 //! (`org_admin`, `project_editor`), so `x-roles = ["project:editor"]`
-//! becomes `principal in resource.project_editor`.
+//! becomes `principal in resource.project_editor`, for users and service
+//! accounts.
+//!
+//! `thread` next to scoped roles admits thread tokens on the same terms
+//! (§18.6): a thread is in the groups of the project roles its acting-as user
+//! holds, in its own project only, and never in an org's. Without an
+//! `x-resource`, `thread` admits any thread, and the handler decides.
 
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
@@ -30,6 +36,8 @@ use super::resource::{Access, Kind, ORG_ROLE_OWNING_PROJECTS, Resource, SCOPED_R
 pub const PUBLIC: &str = "public";
 /// Any signed-in user or service account, whatever their roles.
 pub const AUTHENTICATED: &str = "authenticated";
+/// Thread tokens (§18.6).
+pub const THREAD: &str = "thread";
 /// Cluster and machine roles that can appear in `x-roles`, each with the role
 /// it implies. Org and project roles are [`SCOPED_ROLES`].
 pub const ROLES: &[(&str, Option<&str>)] = &[
@@ -38,7 +46,8 @@ pub const ROLES: &[(&str, Option<&str>)] = &[
     ("cluster:viewer", None),
     ("node", None),
     ("runner", None),
-    // Thread tokens (§18.6), only where an operation lists it.
+    // Thread tokens (§18.6), only where an operation lists it: with an
+    // x-resource, as their acting-as user in their own project.
     ("thread", None),
     // The agents sidecar on this node (§14.9).
     ("agents", None),
@@ -170,6 +179,10 @@ pub fn operations(spec: &OpenApi) -> anyhow::Result<Vec<Operation>> {
                     || scoped(role);
                 if !known {
                     problems.push(format!("{name}: unknown role {role:?}"));
+                } else if role == THREAD && resource.is_some() && !roles.iter().any(|r| scoped(r)) {
+                    problems.push(format!(
+                        "{name}: thread on a resource needs the project role threads act with"
+                    ));
                 } else if scoped(role) {
                     match &resource {
                         None => problems.push(format!("{name}: {role} needs an x-resource")),
@@ -205,27 +218,42 @@ pub fn operations(spec: &OpenApi) -> anyhow::Result<Vec<Operation>> {
 pub fn policies(ops: &[Operation], source: &str) -> String {
     let mut out = header(source);
     for op in ops {
-        for role in &op.roles {
-            let (principal, when) = match role.as_str() {
-                PUBLIC => ("principal".to_owned(), String::new()),
-                AUTHENTICATED => (
-                    "principal".to_owned(),
-                    "\nwhen { principal is User || principal is ServiceAccount }".to_owned(),
-                ),
-                role if scoped(role) => (
-                    "principal".to_owned(),
-                    format!(
-                        "\nwhen {{ resource has {a} && principal in resource.{a} }}",
-                        a = attr(role)
-                    ),
-                ),
-                role => (format!("principal in Role::{role:?}"), String::new()),
-            };
+        let threads = op.roles.iter().any(|r| r == THREAD);
+        let mut permit = |id: String, principal: &str, when: String| {
             out += &format!(
-                "\n@id({:?})\npermit ({principal}, action == Action::{:?}, resource){when};\n",
-                format!("{}:{role}", op.id),
+                "\n@id({id:?})\npermit ({principal}, action == Action::{:?}, resource){when};\n",
                 op.id
             );
+        };
+        for role in &op.roles {
+            let id = format!("{}:{role}", op.id);
+            match role.as_str() {
+                PUBLIC => permit(id, "principal", String::new()),
+                AUTHENTICATED => permit(
+                    id,
+                    "principal",
+                    "\nwhen { principal is User || principal is ServiceAccount }".to_owned(),
+                ),
+                THREAD if op.resource.is_some() => {}
+                role if scoped(role) => {
+                    let a = attr(role);
+                    permit(
+                        id,
+                        "principal",
+                        format!(
+                            "\nwhen {{ (principal is User || principal is ServiceAccount) && resource has {a} && principal in resource.{a} }}"
+                        ),
+                    );
+                    if threads {
+                        permit(
+                            format!("{}:thread:{role}", op.id),
+                            "principal is Thread",
+                            format!("\nwhen {{ resource has {a} && principal in resource.{a} }}"),
+                        );
+                    }
+                }
+                role => permit(id, &format!("principal in Role::{role:?}"), String::new()),
+            }
         }
     }
     out
@@ -293,7 +321,7 @@ action {} appliesTo {{
     {org}{project}}};
     entity Machine in [Project] {{
     {org}{project}}};
-    entity Thread in [Project, Role] {{
+    entity Thread in [Project, Role, Group] {{
     {org}{project}}};
     {actions}",
         header(source),
@@ -437,10 +465,13 @@ impl Policies {
                 for (group, group_parents) in groups.hierarchy() {
                     entities.entry(group).or_default().1.extend(group_parents);
                 }
-                // Only users and service accounts are members of anything.
+                // Threads are in their acting-as user's project groups
+                // (`access` holds those); nothing else is a member.
                 if matches!(
                     principal,
-                    Principal::User { .. } | Principal::ServiceAccount { .. }
+                    Principal::User { .. }
+                        | Principal::ServiceAccount { .. }
+                        | Principal::Thread { .. }
                 ) {
                     parents.extend(groups.held(access));
                 }

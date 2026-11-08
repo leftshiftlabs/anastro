@@ -4,7 +4,8 @@
 use std::process::ExitCode;
 
 use anastro_api_types::machines::{
-    BashEvent, BashResult, CreateMachine, Environment, Host, Machine, MachineState, OutputStream,
+    BashEvent, BashResult, Checkpoint, CreateMachine, Environment, Host, Machine, MachineSnapshot,
+    MachineState, OutputStream,
 };
 use anastro_iroh_transport::{API_ALPN, Method, build, header};
 use anyhow::{Context as _, bail};
@@ -45,6 +46,9 @@ pub enum MachineCmd {
         /// `KEY=VALUE` in every process's environment.
         #[arg(long = "env", value_parser = env_pair)]
         env: Vec<(String, String)>,
+        /// Start from this snapshot (an `fs_id`) instead of an empty workspace.
+        #[arg(long)]
+        from: Option<String>,
     },
     /// Machines in the projects you can see.
     List {
@@ -77,6 +81,16 @@ pub enum MachineCmd {
     },
     /// Let go of it; it keeps running until it's spun down.
     Detach { machine: String },
+    /// Snapshot its workspace now.
+    Checkpoint { machine: String },
+    /// Its snapshots, newest first.
+    History {
+        machine: String,
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+    },
+    /// Remount an earlier snapshot, on a new branch (the current one is kept).
+    Restore { machine: String, fs_id: String },
     /// Send a signal to the commands running in it.
     Signal {
         machine: String,
@@ -185,6 +199,10 @@ fn print_machine(m: &Machine) -> anyhow::Result<()> {
         m.created_by.id
     );
     println!("ip           {}", m.ip.as_deref().unwrap_or("-"));
+    if let Some(w) = m.workspace {
+        println!("workspace    {w}");
+        println!("head         {}", m.head.as_deref().unwrap_or("-"));
+    }
     if let Some(e) = &m.error {
         println!("error        {e}");
     }
@@ -220,6 +238,7 @@ pub async fn machine(session: &Session, cmd: MachineCmd) -> anyhow::Result<()> {
             thread,
             tolerations,
             env,
+            from,
         } => {
             let req = CreateMachine {
                 project,
@@ -231,6 +250,7 @@ pub async fn machine(session: &Session, cmd: MachineCmd) -> anyhow::Result<()> {
                 env: env.into_iter().collect(),
                 tolerations,
                 thread,
+                from,
             };
             let m: Machine = session
                 .call(
@@ -320,6 +340,58 @@ pub async fn machine(session: &Session, cmd: MachineCmd) -> anyhow::Result<()> {
                 )
                 .await?;
             println!("{}: attached to {thread}", m.name);
+        }
+        MachineCmd::Checkpoint { machine } => {
+            let id = resolve(session, &machine).await?;
+            let c: Checkpoint = session
+                .call(
+                    None,
+                    Method::POST,
+                    &format!("/v1/machines/{id}/checkpoint"),
+                    Some(&json!({})),
+                )
+                .await?;
+            println!("{}", c.fs_id);
+        }
+        MachineCmd::History { machine, limit } => {
+            let id = resolve(session, &machine).await?;
+            let snapshots: Vec<MachineSnapshot> = session
+                .call(
+                    None,
+                    Method::GET,
+                    &format!("/v1/machines/{id}/history?limit={limit}"),
+                    None,
+                )
+                .await?;
+            println!("{:<64}  {:<9} {:<20} HEAD", "FS_ID", "STATE", "COMMITTED");
+            for s in snapshots {
+                println!(
+                    "{:<64}  {:<9} {:<20} {}",
+                    s.fs_id,
+                    s.state,
+                    s.committed_at
+                        .map(|t| t.format(&Rfc3339))
+                        .transpose()?
+                        .unwrap_or_else(|| "-".into()),
+                    if s.head { "*" } else { "" }
+                );
+            }
+        }
+        MachineCmd::Restore { machine, fs_id } => {
+            let id = resolve(session, &machine).await?;
+            let m: Machine = session
+                .call(
+                    None,
+                    Method::POST,
+                    &format!("/v1/machines/{id}/restore"),
+                    Some(&json!({ "fs_id": fs_id })),
+                )
+                .await?;
+            println!(
+                "{}: restored {fs_id} on branch {}",
+                m.name,
+                m.branch.map_or("-".into(), |b| b.to_string())
+            );
         }
         MachineCmd::Signal { machine, signal } => {
             let id = resolve(session, &machine).await?;
@@ -434,6 +506,9 @@ fn finish(r: &BashResult) -> ExitCode {
     }
     if let Some(fs) = &r.fs_after {
         eprintln!("fs_after {fs}");
+    }
+    if let Some(e) = &r.checkpoint_error {
+        eprintln!("no checkpoint: {e}");
     }
     if r.interrupted {
         eprintln!(

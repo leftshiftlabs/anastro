@@ -22,9 +22,8 @@ use utoipa::openapi::extensions::Extensions;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
-use super::access::ProjectRole;
 use super::db as database;
-use super::machines::authorized;
+use super::machines::machine_for;
 use crate::auth::Principal;
 use crate::{ApiError, AppState};
 
@@ -70,7 +69,10 @@ enum Control {
     path = "/v1/machines/{id}/terminal",
     tag = "machines",
     operation_id = "machine_terminal",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "machine", "path": "id" })),
+    ),
     params(("id" = Uuid, Path), TerminalQuery),
     responses(
         (status = 101, description = "Switching to the WebSocket"),
@@ -87,7 +89,7 @@ async fn terminal(
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     let db = database(&app)?;
-    let (m, _) = authorized(db, &principal, id, ProjectRole::Editor, "open a terminal").await?;
+    let m = machine_for(db, &principal, id).await?;
     let (Some(host), "running") = (m.host_id, m.state.as_str()) else {
         return Err(ApiError::new(
             StatusCode::CONFLICT,

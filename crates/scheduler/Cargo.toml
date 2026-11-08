@@ -8,9 +8,12 @@ publish.workspace = true
 
 [dependencies]
 anastro-agent-proto.workspace = true
+anastro-api-types.workspace = true
 anastro-db.workspace = true
+anastro-dwfs-control.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true

@@ -26,22 +26,38 @@ struct Cluster {
     link: FakeLink,
     /// A project member with `editor`.
     alice: EndpointId,
+    alice_id: Uuid,
     project: Uuid,
 }
 
 impl Cluster {
     async fn new(pool: PgPool, node_config: Option<std::path::PathBuf>) -> Self {
+        Self::with(pool, node_config, false).await
+    }
+
+    /// With the filesystem on: machines get workspaces (§13.11).
+    async fn with_workspaces(pool: PgPool) -> Self {
+        Self::with(pool, None, true).await
+    }
+
+    async fn with(pool: PgPool, node_config: Option<std::path::PathBuf>, workspaces: bool) -> Self {
         let db = Db::from(pool.clone());
         let alice = SecretKey::generate().public();
         anastro_db::auth::bootstrap_admin(&db, "alice", &alice.to_string())
             .await
             .unwrap();
         let project = project(&pool, "alice", "editor").await;
+        let (alice_id,): (Uuid,) = sqlx::query_as("select id from auth.users where name = 'alice'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         let link = FakeLink::default();
         let state = AppState {
             db: Some(db.clone()),
             hosts: Some(Arc::new(link.clone())),
             node_config,
+            workspaces,
+            steer_grace: Some(Duration::from_millis(200)),
             ..Default::default()
         };
         Self {
@@ -51,8 +67,14 @@ impl Cluster {
             db,
             link,
             alice,
+            alice_id,
             project,
         }
+    }
+
+    /// A thread in the project, acting as alice.
+    async fn thread(&self) -> Uuid {
+        thread_in(&self.db, self.project, self.alice_id).await
     }
 
     /// A host agent on `node`, vouched for by `node_key`.
@@ -86,12 +108,31 @@ impl Cluster {
         body: Option<Value>,
         accept: Option<&str>,
     ) -> (StatusCode, String, Vec<u8>) {
+        self.send(
+            method,
+            path,
+            peer,
+            body,
+            &[("accept", accept.unwrap_or(""))],
+        )
+        .await
+    }
+
+    /// A request with headers (an empty value is left out).
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        peer: Option<EndpointId>,
+        body: Option<Value>,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, String, Vec<u8>) {
         let mut req = Request::builder().method(method).uri(path);
+        for (k, v) in headers.iter().filter(|(_, v)| !v.is_empty()) {
+            req = req.header(*k, *v);
+        }
         if body.is_some() {
             req = req.header("content-type", "application/json");
-        }
-        if let Some(accept) = accept {
-            req = req.header("accept", accept);
         }
         let mut req = req
             .body(body.map_or(Body::empty(), |b| Body::from(b.to_string())))
@@ -180,6 +221,23 @@ async fn project(pool: &PgPool, user: &str, role: &str) -> Uuid {
         .await
         .unwrap();
     project
+}
+
+async fn thread_in(db: &Db, project: Uuid, user: Uuid) -> Uuid {
+    anastro_db::threads::create(
+        db,
+        anastro_db::threads::NewThread {
+            project_id: project,
+            title: "t",
+            user,
+            access: "full",
+            model: None,
+            forked_from: None,
+        },
+    )
+    .await
+    .unwrap()
+    .id
 }
 
 async fn user(pool: &PgPool, name: &str) -> (Uuid, EndpointId) {
@@ -339,13 +397,15 @@ async fn a_machine_from_create_to_destroy(pool: PgPool) {
     assert_eq!(c.machine(&id).await["state"], "running");
 
     // Attach and detach.
-    let thread = Uuid::now_v7();
+    let thread = c.thread().await;
     let attach = format!("/v1/machines/{}/attach", id.as_str().unwrap());
     let (status, m) = c.post(&attach, json!({ "thread": thread })).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(m["thread"], json!(thread));
-    let (status, _) = c.post(&attach, json!({ "thread": Uuid::now_v7() })).await;
+    let (status, _) = c.post(&attach, json!({ "thread": c.thread().await })).await;
     assert_eq!(status, StatusCode::CONFLICT, "held by another thread");
+    let (status, _) = c.post(&attach, json!({ "thread": Uuid::now_v7() })).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "no such thread");
     let attached = c
         .get(&format!("/v1/machines?project={}&attached=true", c.project))
         .await;
@@ -416,7 +476,30 @@ async fn project_roles_decide(pool: PgPool) {
     );
     assert_eq!(
         c.call(Method::GET, &path, Some(stranger), None).await.0,
+        StatusCode::FORBIDDEN,
+        "the machine resolves, and the stranger holds nothing in its project"
+    );
+    assert_eq!(
+        c.call(
+            Method::GET,
+            &format!("/v1/machines/{}", Uuid::now_v7()),
+            Some(stranger),
+            None
+        )
+        .await
+        .0,
         StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        c.call(
+            Method::GET,
+            &format!("/v1/machines?project={}", c.project),
+            Some(stranger),
+            None
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
     );
     assert!(
         c.call(Method::GET, "/v1/machines", Some(stranger), None)
@@ -442,18 +525,29 @@ async fn project_roles_decide(pool: PgPool) {
         StatusCode::FORBIDDEN
     );
     // Taking a machine from another thread is for project owners.
-    c.post(
-        &format!("{path}/attach"),
-        json!({ "thread": Uuid::now_v7() }),
-    )
-    .await;
     let (status, _) = c
         .post(
             &format!("{path}/attach"),
-            json!({ "thread": Uuid::now_v7(), "force": true }),
+            json!({ "thread": c.thread().await }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = c
+        .post(
+            &format!("{path}/attach"),
+            json!({ "thread": c.thread().await, "force": true }),
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    // A thread of another project isn't one to attach to.
+    let elsewhere = project(&pool, "alice", "editor").await;
+    let (status, _) = c
+        .post(
+            &format!("{path}/attach"),
+            json!({ "thread": thread_in(&c.db, elsewhere, c.alice_id).await }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     // Hosts are cluster resources: cluster roles.
     assert_eq!(
         c.call(Method::GET, "/v1/hosts", Some(viewer), None).await.0,
@@ -778,4 +872,558 @@ async fn terminals_reach_the_machine_through_its_host(pool: PgPool) {
     }
     assert_eq!(got, b"\x1b[8;40;120T", "resizes go to the PTY in band");
     ws.close(None).await.ok();
+}
+
+/// Two control-plane nodes, each a host with a fake `dwfsd` on the catalog.
+/// Machines tolerate `controlplane:trusted-only` to land on either.
+async fn two_hosts(c: &Cluster) -> (FakeHost, FakeHost) {
+    let mut hosts = Vec::new();
+    for node in ["cp1", "cp2"] {
+        let key = cp_node(&c.db, node).await;
+        let host = c
+            .host_with(
+                FakeHost::new(node, key, c.agent.clone())
+                    .with_dwfs(c.db.clone())
+                    .with_scripts(|cmd| match cmd {
+                        "sleep 600" => Script::Hang {
+                            stdout: "sleeping\n".into(),
+                        },
+                        "stubborn" => Script::IgnoreSigint {
+                            stdout: "ignoring\n".into(),
+                        },
+                        cmd => Script::Exit {
+                            stdout: format!("ran: {cmd}\n"),
+                            stderr: String::new(),
+                            code: 0,
+                        },
+                    }),
+            )
+            .await;
+        hosts.push(host);
+    }
+    let h2 = hosts.pop().unwrap();
+    (hosts.pop().unwrap(), h2)
+}
+
+const TRUSTED: &str = "controlplane:trusted-only";
+
+fn id_of(v: &Value) -> Uuid {
+    v.as_str().unwrap().parse().unwrap()
+}
+
+impl Cluster {
+    async fn grants(&self, workspace: &Value) -> Vec<String> {
+        sqlx::query_scalar(
+            "select runner from dwfs.grants where workspace_id = $1 and mode = 'rw' order by runner",
+        )
+        .bind(id_of(workspace))
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn bash_with(&self, id: &Value, body: Value, headers: &[(&str, &str)]) -> Value {
+        let mut all = vec![("content-type", "application/json")];
+        all.extend_from_slice(headers);
+        let (status, _, bytes) = self
+            .send(
+                Method::POST,
+                &format!("/v1/machines/{}/bash", id.as_str().unwrap()),
+                Some(self.alice),
+                Some(body),
+                &all,
+            )
+            .await;
+        let r: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        assert_eq!(status, StatusCode::OK, "{r}");
+        r
+    }
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn workspaces_follow_their_machines(pool: PgPool) {
+    let c = Cluster::with_workspaces(pool).await;
+    let (h1, h2) = two_hosts(&c).await;
+
+    let m = c
+        .create(json!({ "name": "ws", "tolerations": [TRUSTED] }))
+        .await;
+    let id = m["id"].clone();
+    let path = format!("/v1/machines/{}", id.as_str().unwrap());
+    assert!(m["workspace"].is_string() && m["branch"].is_string(), "{m}");
+    assert_eq!(m["head"], Value::Null);
+    let first_branch = m["branch"].clone();
+
+    // Placed: the host may lease the workspace, and mounts it before it runs.
+    c.pass().await;
+    assert_eq!(c.machine(&id).await["node"], "cp1");
+    assert_eq!(
+        c.grants(&m["workspace"]).await,
+        [h1.endpoint_id().to_string()]
+    );
+    let hb = h1.heartbeat().await.unwrap();
+    let ws = hb.desired[0].spec.workspace.clone().expect("a workspace");
+    assert_eq!(ws.branch, id_of(&first_branch));
+    h1.heartbeat().await.unwrap();
+    assert_eq!(c.machine(&id).await["state"], "running");
+    assert!(h1.mount(id_of(&id)).is_some());
+
+    // A committing call returns the snapshots around it; one that doesn't
+    // commit leaves its changes for the next checkpoint.
+    let r = c.bash_with(&id, json!({ "cmd": "touch a" }), &[]).await;
+    assert_eq!(r["fs_before"], Value::Null);
+    let x = r["fs_after"].as_str().unwrap().to_owned();
+    assert_eq!(c.machine(&id).await["head"], x.as_str());
+    let r = c
+        .bash_with(&id, json!({ "cmd": "touch b", "commit": false }), &[])
+        .await;
+    assert_eq!(
+        (&r["fs_before"], &r["fs_after"]),
+        (&Value::Null, &Value::Null)
+    );
+    let (status, cp) = c.post(&format!("{path}/checkpoint"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{cp}");
+    assert_eq!(cp["fs_before"], x.as_str());
+    let y = cp["fs_id"].as_str().unwrap().to_owned();
+    assert_ne!(x, y);
+    let (_, again) = c.post(&format!("{path}/checkpoint"), json!({})).await;
+    assert_eq!(
+        (again["fs_id"].as_str(), again["fs_before"].as_str()),
+        (Some(y.as_str()), Some(y.as_str())),
+        "nothing changed"
+    );
+
+    // The sidecar's idempotency key replays the recorded result, snapshots
+    // and all, without running anything.
+    let key = [("idempotency-key", "t/5")];
+    let r = c.bash_with(&id, json!({ "cmd": "touch c" }), &key).await;
+    let z = r["fs_after"].as_str().unwrap().to_owned();
+    let ran = h1.ran().len();
+    let again = c.bash_with(&id, json!({ "cmd": "touch c" }), &key).await;
+    assert_eq!(again["replayed"], true);
+    assert_eq!(
+        (again["fs_before"].as_str(), again["fs_after"].as_str()),
+        (Some(y.as_str()), Some(z.as_str()))
+    );
+    assert_eq!(h1.ran().len(), ran);
+
+    let history = c.get(&format!("{path}/history")).await;
+    let ids: Vec<&str> = history
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["fs_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [z.as_str(), y.as_str(), x.as_str()]);
+    assert_eq!(history[0]["head"], true);
+    assert_eq!(history[0]["state"], "portable");
+
+    // A restore remounts an earlier snapshot on a new branch; the old one
+    // stays in the history.
+    let (status, r) = c
+        .post(&format!("{path}/restore"), json!({ "fs_id": x }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    assert_ne!(r["branch"], first_branch);
+    assert_eq!(r["head"], x.as_str());
+    let hb = h1.heartbeat().await.unwrap();
+    assert_eq!(
+        hb.desired[0].spec.workspace.as_ref().unwrap().branch,
+        id_of(&r["branch"])
+    );
+    assert_eq!(
+        h1.mount(id_of(&id)).unwrap().head.as_deref(),
+        Some(x.as_str())
+    );
+    let r = c.bash_with(&id, json!({ "cmd": "touch d" }), &[]).await;
+    assert_eq!(r["fs_before"], x.as_str());
+    assert_eq!(
+        c.get(&format!("{path}/history"))
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    let (status, _) = c
+        .post(
+            &format!("{path}/restore"),
+            json!({ "fs_id": "0".repeat(64) }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "not this machine's");
+
+    // A new machine can start from a snapshot: its own workspace, the files
+    // of the one it forked.
+    let fork = c
+        .create(json!({ "name": "fork", "from": y, "tolerations": [TRUSTED] }))
+        .await;
+    assert_ne!(fork["workspace"], m["workspace"]);
+    assert_eq!(fork["head"], y.as_str());
+    let (status, _) = c
+        .post(
+            "/v1/machines",
+            json!({ "project": c.project, "from": "f".repeat(64) }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Spin-down checkpoints first; stopped, it holds no lease, and it
+    // resumes on another host from its head.
+    c.bash_with(&id, json!({ "cmd": "touch e", "commit": false }), &[])
+        .await;
+    let checkpoints = h1.checkpoints().len();
+    let (status, _) = c.post(&format!("{path}/spin-down"), json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(h1.checkpoints().len(), checkpoints + 1);
+    let head = c.machine(&id).await["head"].as_str().unwrap().to_owned();
+    h1.heartbeat().await.unwrap();
+    h1.heartbeat().await.unwrap();
+    assert_eq!(c.machine(&id).await["state"], "stopped");
+    assert!(h1.mount(id_of(&id)).is_none());
+    let (status, _) = c.post(&format!("{path}/checkpoint"), json!({})).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a stopped machine's head is its checkpoint"
+    );
+    c.post("/v1/hosts/cp1/cordon", json!({})).await;
+    c.post(&format!("{path}/resume"), json!({})).await;
+    let pass = c.pass().await;
+    assert_eq!(c.machine(&id).await["node"], "cp2", "{pass:?}");
+    assert_eq!(
+        c.grants(&m["workspace"]).await,
+        [h2.endpoint_id().to_string()],
+        "the old host's grant goes"
+    );
+    h2.heartbeat().await.unwrap();
+    assert_eq!(
+        h2.mount(id_of(&id)).unwrap().head.as_deref(),
+        Some(head.as_str())
+    );
+    assert!(
+        h1.heartbeat()
+            .await
+            .unwrap()
+            .desired
+            .iter()
+            .all(|d| d.machine_id != id_of(&id))
+    );
+
+    // Destroyed: a last checkpoint, then its branches stop being roots.
+    h2.heartbeat().await.unwrap();
+    let (status, _) = c.call(Method::DELETE, &path, Some(c.alice), None).await;
+    assert_eq!(status, StatusCode::OK);
+    h2.heartbeat().await.unwrap();
+    h2.heartbeat().await.unwrap();
+    assert_eq!(c.machine(&id).await["state"], "destroyed");
+    let pass = c.pass().await;
+    assert_eq!(pass.retired.len(), 2, "both branches: {pass:?}");
+    let (live,): (i64,) = sqlx::query_as(
+        "select count(*) from dwfs.branches where workspace_id = $1 and retired_at is null",
+    )
+    .bind(id_of(&m["workspace"]))
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    assert_eq!(live, 0);
+    assert_eq!(c.events("machine.restored").await, 1);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_machine_moved_off_a_lost_host_resumes_from_its_last_snapshot(pool: PgPool) {
+    let c = Cluster::with_workspaces(pool).await;
+    let (h1, h2) = two_hosts(&c).await;
+    let m = c.create(json!({ "tolerations": [TRUSTED] })).await;
+    let id = m["id"].clone();
+    c.pass().await;
+    h1.heartbeat().await.unwrap();
+    h1.heartbeat().await.unwrap();
+    let x = c.bash_with(&id, json!({ "cmd": "touch a" }), &[]).await["fs_after"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.bash_with(&id, json!({ "cmd": "touch b", "commit": false }), &[])
+        .await;
+    let mut stale = h1.mount(id_of(&id)).unwrap();
+
+    // cp1 goes silent; its dwfsd's lease would still hold the branch.
+    h1.kill();
+    sqlx::query(
+        "update machines.hosts set last_heartbeat = now() - interval '2 minutes' where node = 'cp1'",
+    )
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    let pass = c.pass().await;
+    assert_eq!(pass.hosts[0].state, "lost");
+    assert_eq!(pass.fenced, [id_of(&m["branch"])], "{pass:?}");
+    assert_eq!(c.machine(&id).await["node"], "cp2");
+    h2.heartbeat().await.unwrap();
+    assert_eq!(
+        h2.mount(id_of(&id)).unwrap().head.as_deref(),
+        Some(x.as_str()),
+        "the last committed snapshot"
+    );
+    h2.heartbeat().await.unwrap();
+    assert_eq!(c.machine(&id).await["state"], "running");
+
+    // The old writer is fenced: what it hadn't committed can't land.
+    let old = anastro_fakehost::dwfsd::Dwfsd {
+        db: c.db.clone(),
+        runner: h1.endpoint_id().to_string(),
+    };
+    let fenced = old.checkpoint(&mut stale, None, 999).await.unwrap();
+    assert!(fenced.is_err(), "{fenced:?}");
+    let r = c.bash_with(&id, json!({ "cmd": "touch c" }), &[]).await;
+    assert_eq!(r["fs_before"], x.as_str());
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_caller_going_away_interrupts_and_checkpoints(pool: PgPool) {
+    let c = Cluster::with_workspaces(pool).await;
+    let (h1, _h2) = two_hosts(&c).await;
+    let m = c.create(json!({ "tolerations": [TRUSTED] })).await;
+    let id = m["id"].clone();
+    c.pass().await;
+    h1.heartbeat().await.unwrap();
+    h1.heartbeat().await.unwrap();
+
+    for (cmd, key, signals) in [
+        ("sleep 600", "steer:1", vec![2]),
+        ("stubborn", "steer:2", vec![2, 9]),
+    ] {
+        let before = h1.signals().len();
+        let call = tokio::spawn({
+            let (api, alice) = (c.api.clone(), c.alice);
+            let bash = format!("/v1/machines/{}/bash", id.as_str().unwrap());
+            let body = json!({ "cmd": cmd, "idempotency_key": key }).to_string();
+            async move {
+                let mut req = Request::post(&bash)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap();
+                req.extensions_mut().insert(Peer(alice));
+                api.oneshot(req).await.unwrap()
+            }
+        });
+        while !h1.ran().iter().any(|(_, c)| c == cmd) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // An interrupt-mode steer aborts the request.
+        call.abort();
+        let run = loop {
+            let run = anastro_db::machines::find_run(&c.db, id_of(&id), key)
+                .await
+                .unwrap()
+                .unwrap();
+            if run.status != "running" {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(run.status, "interrupted");
+        assert_eq!(run.signal, signals.last().copied());
+        assert!(
+            run.fs_after.is_some(),
+            "a checkpoint of what it left: {run:?}"
+        );
+        let sent: Vec<i32> = h1.signals()[before..].iter().map(|(_, s)| *s).collect();
+        assert_eq!(sent, signals, "SIGINT, then SIGKILL after steer_grace");
+        // A retry is answered from the record.
+        let r = c
+            .bash_with(&id, json!({ "cmd": cmd, "idempotency_key": key }), &[])
+            .await;
+        assert_eq!(
+            (&r["interrupted"], &r["replayed"]),
+            (&json!(true), &json!(true))
+        );
+        assert_eq!(r["fs_after"].as_str(), run.fs_after.as_deref());
+    }
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn threads_work_on_their_own_machines_as_their_user(pool: PgPool) {
+    let c = Cluster::with_workspaces(pool.clone()).await;
+    let (h1, _h2) = two_hosts(&c).await;
+    let t = c.thread().await;
+    let other = c.thread().await;
+    let (token, _) = anastro_db::threads::mint_token(&c.db, t)
+        .await
+        .unwrap()
+        .unwrap();
+    let auth = format!("Bearer {token}");
+    let as_thread =
+        async |method: Method, path: &str, body: Option<Value>, extra: &[(&str, &str)]| {
+            let mut headers = vec![
+                ("authorization", auth.as_str()),
+                ("content-type", "application/json"),
+            ];
+            headers.extend_from_slice(extra);
+            let (status, _, bytes) = c.send(method, path, None, body, &headers).await;
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
+            )
+        };
+
+    // It makes machines in its project, for itself, owned by its user.
+    let (status, m) = as_thread(
+        Method::POST,
+        "/v1/machines",
+        Some(json!({ "project": c.project, "thread": t, "tolerations": [TRUSTED] })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{m}");
+    assert_eq!(m["created_by"], json!({ "kind": "thread", "id": t }));
+    assert_eq!(m["owner"], json!(c.alice_id));
+    assert_eq!(m["thread"], json!(t));
+    let (status, _) = as_thread(
+        Method::POST,
+        "/v1/machines",
+        Some(json!({ "project": c.project, "thread": other })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "only for itself");
+    let elsewhere = project(&pool, "alice", "owner").await;
+    let (status, _) = as_thread(
+        Method::POST,
+        "/v1/machines",
+        Some(json!({ "project": elsewhere })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "only in its own project");
+    let (status, list) = as_thread(Method::GET, "/v1/machines", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    let (status, _) = as_thread(
+        Method::GET,
+        &format!("/v1/machines?project={elsewhere}"),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Its committing calls link the snapshot to the tool call's entry, in
+    // the head CAS's transaction (§14.5).
+    c.pass().await;
+    h1.heartbeat().await.unwrap();
+    h1.heartbeat().await.unwrap();
+    let bash = format!("/v1/machines/{}/bash", m["id"].as_str().unwrap());
+    let (status, r) = as_thread(
+        Method::POST,
+        &bash,
+        Some(json!({ "cmd": "pnpm test" })),
+        &[
+            ("idempotency-key", "t/5"),
+            ("x-anastro-thread-entry", "1/5"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    let (status, _) = as_thread(
+        Method::POST,
+        &bash,
+        Some(json!({ "cmd": "pnpm build", "commit": false })),
+        &[("x-anastro-thread-entry", "1/5")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, cp) = as_thread(
+        Method::POST,
+        &format!("/v1/machines/{}/checkpoint", m["id"].as_str().unwrap()),
+        None,
+        &[("x-anastro-thread-entry", "1/6")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cp}");
+    let links: Vec<(i64, i64, String)> = sqlx::query_as(
+        "select conversation_id, entry_id, snapshot_id from threads.checkpoint_links \
+         where thread_id = $1 order by entry_id",
+    )
+    .bind(t)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        links,
+        [
+            (1, 5, r["fs_after"].as_str().unwrap().to_owned()),
+            (1, 6, cp["fs_id"].as_str().unwrap().to_owned()),
+        ]
+    );
+    assert_eq!(h1.checkpoints()[0].1.as_ref().unwrap().entry, "1/5");
+
+    // Other machines it may only attach, for itself, and never take.
+    let free = c.create(json!({ "tolerations": [TRUSTED] })).await;
+    let held = c.create(json!({ "thread": other })).await;
+    let free_bash = format!("/v1/machines/{}/bash", free["id"].as_str().unwrap());
+    let (status, _) = as_thread(Method::POST, &free_bash, Some(json!({ "cmd": "ls" })), &[]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "not attached to it");
+    let attach = |m: &Value| format!("/v1/machines/{}/attach", m["id"].as_str().unwrap());
+    let (status, _) = as_thread(
+        Method::POST,
+        &attach(&free),
+        Some(json!({ "thread": other })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = as_thread(
+        Method::POST,
+        &attach(&held),
+        Some(json!({ "thread": t, "force": true })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = as_thread(
+        Method::POST,
+        &attach(&held),
+        Some(json!({ "thread": t })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, a) = as_thread(
+        Method::POST,
+        &attach(&free),
+        Some(json!({ "thread": t })),
+        &[],
+    )
+    .await;
+    assert_eq!((status, &a["thread"]), (StatusCode::OK, &json!(t)));
+    let (status, _) = as_thread(
+        Method::POST,
+        &format!("/v1/machines/{}/detach", free["id"].as_str().unwrap()),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // No terminals for threads.
+    let (status, _) = as_thread(
+        Method::GET,
+        &format!("/v1/machines/{}/terminal", m["id"].as_str().unwrap()),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Its user loses editor: its token stops working.
+    sqlx::query(
+        "update auth.project_members set role = 'viewer' where project_id = $1 and user_id = $2",
+    )
+    .bind(c.project)
+    .bind(c.alice_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (status, _) = as_thread(Method::GET, "/v1/machines", None, &[]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
