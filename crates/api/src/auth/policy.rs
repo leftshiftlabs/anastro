@@ -3,6 +3,14 @@
 //! The committed copies in `api/policies/` are written by `cargo xtask codegen`
 //! so authorization changes show up in review; `apid` generates the same text at
 //! startup from the same spec.
+//!
+//! Cluster roles are `Role` entities the principal is in. Org and project
+//! roles are `Group` entities, one per role per org or project, built for the
+//! request's resource: the principal is in the group of the role it holds
+//! there, each group is in the next lesser role's, and an org's admins are in
+//! its projects' owners. The resource names its groups in attributes
+//! (`org_admin`, `project_editor`), so `x-roles = ["project:editor"]`
+//! becomes `principal in resource.project_editor`.
 
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
@@ -11,17 +19,19 @@ use anyhow::{Context as _, bail};
 use axum::http::Method;
 use cedar_policy::{
     Authorizer, Context, Decision, Entities, Entity, EntityId, EntityTypeName, EntityUid,
-    PolicySet, Request, Schema, ValidationMode, Validator,
+    PolicySet, Request, RestrictedExpression, Schema, ValidationMode, Validator,
 };
 use utoipa::openapi::OpenApi;
 
 use super::Principal;
+use super::resource::{Access, Kind, ORG_ROLE_OWNING_PROJECTS, Resource, SCOPED_ROLES};
 
 /// Anyone, including unauthenticated callers.
 pub const PUBLIC: &str = "public";
-/// Any signed-in user, whatever their roles.
+/// Any signed-in user or service account, whatever their roles.
 pub const AUTHENTICATED: &str = "authenticated";
-/// Roles that can appear in `x-roles`, each with the role it implies.
+/// Cluster and machine roles that can appear in `x-roles`, each with the role
+/// it implies. Org and project roles are [`SCOPED_ROLES`].
 pub const ROLES: &[(&str, Option<&str>)] = &[
     ("cluster:admin", Some("cluster:operator")),
     ("cluster:operator", Some("cluster:viewer")),
@@ -29,8 +39,26 @@ pub const ROLES: &[(&str, Option<&str>)] = &[
     ("node", None),
 ];
 
+/// Hand-written rules for the cluster API, added to the generated ones and
+/// validated with them (§18.5).
+pub const CLUSTER_RULES: &str = include_str!("cluster.rules.cedar");
+
 fn header(source: &str) -> String {
     format!("// Generated from the x-roles in {source} by `cargo xtask codegen`. Do not edit.\n")
+}
+
+/// Where an operation's `x-resource` key comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    Path(String),
+    Query(String),
+    Body(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceSpec {
+    pub kind: Kind,
+    pub from: Source,
 }
 
 #[derive(Debug, Clone)]
@@ -39,10 +67,49 @@ pub struct Operation {
     pub method: Method,
     pub path: String,
     pub roles: Vec<String>,
+    /// The resource it acts on (`x-resource`); `None` acts on the cluster.
+    pub resource: Option<ResourceSpec>,
 }
 
-/// Every operation in the spec. Fails on a missing `operationId` or `x-roles`, or a
-/// role nobody can hold: deny by default is enforced here, at build time.
+impl Operation {
+    fn entity_type(&self) -> &'static str {
+        self.resource
+            .as_ref()
+            .map_or("Cluster", |r| r.kind.entity_type())
+    }
+}
+
+fn scoped(role: &str) -> bool {
+    SCOPED_ROLES.iter().any(|(r, _)| *r == role)
+}
+
+/// `org:admin` → `org_admin`, the resource attribute naming its group.
+fn attr(role: &str) -> String {
+    role.replace(':', "_")
+}
+
+fn parse_resource(value: &serde_json::Value) -> Result<ResourceSpec, String> {
+    let kind = value["kind"]
+        .as_str()
+        .ok_or("x-resource has no kind")?
+        .parse::<Kind>()?;
+    let sources: Vec<Source> = [
+        ("path", Source::Path as fn(String) -> Source),
+        ("query", Source::Query),
+        ("body", Source::Body),
+    ]
+    .into_iter()
+    .filter_map(|(k, f)| value[k].as_str().map(|v| f(v.to_owned())))
+    .collect();
+    match <[Source; 1]>::try_from(sources) {
+        Ok([from]) => Ok(ResourceSpec { kind, from }),
+        Err(_) => Err("x-resource needs exactly one of path, query or body".into()),
+    }
+}
+
+/// Every operation in the spec. Fails on a missing `operationId` or `x-roles`, a
+/// role nobody can hold, or an org or project role without an `x-resource` it
+/// applies to: deny by default is enforced here, at build time.
 pub fn operations(spec: &OpenApi) -> anyhow::Result<Vec<Operation>> {
     let value = serde_json::to_value(spec)?;
     let mut ops = Vec::new();
@@ -65,10 +132,41 @@ pub fn operations(spec: &OpenApi) -> anyhow::Result<Vec<Operation>> {
             if roles.is_empty() {
                 problems.push(format!("{name}: empty x-roles"));
             }
+            let resource = match op.get("x-resource") {
+                None => None,
+                Some(v) => match parse_resource(v) {
+                    Ok(r) => Some(r),
+                    Err(e) => {
+                        problems.push(format!("{name}: {e}"));
+                        None
+                    }
+                },
+            };
+            if let Some(ResourceSpec {
+                from: Source::Path(param),
+                ..
+            }) = &resource
+                && !path.contains(&format!("{{{param}}}"))
+            {
+                problems.push(format!(
+                    "{name}: x-resource names no path parameter {param:?}"
+                ));
+            }
             for role in &roles {
-                if role != PUBLIC && role != AUTHENTICATED && !ROLES.iter().any(|(r, _)| r == role)
-                {
+                let known = role == PUBLIC
+                    || role == AUTHENTICATED
+                    || ROLES.iter().any(|(r, _)| r == role)
+                    || scoped(role);
+                if !known {
                     problems.push(format!("{name}: unknown role {role:?}"));
+                } else if scoped(role) {
+                    match &resource {
+                        None => problems.push(format!("{name}: {role} needs an x-resource")),
+                        Some(r) if role.starts_with("project:") && !r.kind.in_project() => {
+                            problems.push(format!("{name}: {role} can't apply to a {}", r.kind))
+                        }
+                        Some(_) => {}
+                    }
                 }
             }
             ops.push(Operation {
@@ -76,6 +174,7 @@ pub fn operations(spec: &OpenApi) -> anyhow::Result<Vec<Operation>> {
                 method: Method::from_str(&method.to_uppercase())?,
                 path: path.clone(),
                 roles,
+                resource,
             });
         }
     }
@@ -96,13 +195,23 @@ pub fn policies(ops: &[Operation], source: &str) -> String {
     let mut out = header(source);
     for op in ops {
         for role in &op.roles {
-            let principal = match role.as_str() {
-                PUBLIC => "principal".to_owned(),
-                AUTHENTICATED => "principal is User".to_owned(),
-                role => format!("principal in Role::{role:?}"),
+            let (principal, when) = match role.as_str() {
+                PUBLIC => ("principal".to_owned(), String::new()),
+                AUTHENTICATED => (
+                    "principal".to_owned(),
+                    "\nwhen { principal is User || principal is ServiceAccount }".to_owned(),
+                ),
+                role if scoped(role) => (
+                    "principal".to_owned(),
+                    format!(
+                        "\nwhen {{ resource has {a} && principal in resource.{a} }}",
+                        a = attr(role)
+                    ),
+                ),
+                role => (format!("principal in Role::{role:?}"), String::new()),
             };
             out += &format!(
-                "\n@id({:?})\npermit ({principal}, action == Action::{:?}, resource);\n",
+                "\n@id({:?})\npermit ({principal}, action == Action::{:?}, resource){when};\n",
                 format!("{}:{role}", op.id),
                 op.id
             );
@@ -111,24 +220,70 @@ pub fn policies(ops: &[Operation], source: &str) -> String {
     out
 }
 
+/// The generated policies followed by hand-written `rules`, as committed.
+pub fn policies_with_rules(ops: &[Operation], source: &str, rules: &str) -> String {
+    let mut out = policies(ops, source);
+    if !rules.is_empty() {
+        out += "\n// Hand-written rules (crates/api/src/auth/cluster.rules.cedar).\n\n";
+        out += rules;
+    }
+    out
+}
+
 pub fn schema(ops: &[Operation], source: &str) -> String {
-    let actions: Vec<String> = ops.iter().map(|op| format!("{:?}", op.id)).collect();
+    let groups = |prefix: &str| -> String {
+        SCOPED_ROLES
+            .iter()
+            .filter(|(r, _)| r.starts_with(prefix))
+            .map(|(r, _)| format!("  {}?: Group,\n", attr(r)))
+            .collect()
+    };
+    let (org, project) = (groups("org:"), groups("project:"));
+    let mut by_type: Vec<(&str, Vec<String>)> = Vec::new();
+    for op in ops {
+        let ty = op.entity_type();
+        let id = format!("{:?}", op.id);
+        match by_type.iter_mut().find(|(t, _)| *t == ty) {
+            Some((_, ids)) => ids.push(id),
+            None => by_type.push((ty, vec![id])),
+        }
+    }
+    by_type.sort();
+    let actions: String = by_type
+        .into_iter()
+        .map(|(ty, ids)| {
+            format!(
+                "
+action {} appliesTo {{
+  principal: [User, ServiceAccount, Node, Operator, Anonymous],
+  resource: [{ty}],
+}};
+",
+                ids.join(",\n  ")
+            )
+        })
+        .collect();
     format!(
         "{}
 entity Role in [Role];
-entity User in [Role];
+entity Group in [Group];
+entity User in [Role, Group];
 entity Node in [Role];
 entity Operator in [Role];
 entity Anonymous;
 entity Cluster;
-
-action {} appliesTo {{
-  principal: [User, Node, Operator, Anonymous],
-  resource: [Cluster],
-}};
-",
+entity Org {{
+{org}}};
+entity Project in [Org] {{
+{org}{project}}};
+entity ServiceAccount in [Role, Group] {{
+{org}{project}}};
+entity Machine in [Project] {{
+{org}{project}}};
+entity Thread in [Project] {{
+{org}{project}}};
+{actions}",
         header(source),
-        actions.join(",\n  ")
     )
 }
 
@@ -137,15 +292,29 @@ pub struct Policies {
     schema: Schema,
     roles: Vec<Entity>,
     routes: HashMap<(Method, String), String>,
+    ops: HashMap<String, Operation>,
     authorizer: Authorizer,
+}
+
+/// A resolved resource and what the principal holds there, for a decision.
+pub struct Scope<'a> {
+    pub resource: &'a Resource,
+    pub access: &'a Access,
 }
 
 impl Policies {
     pub fn from_spec(spec: &OpenApi) -> anyhow::Result<Self> {
+        Self::from_spec_with_rules(spec, "")
+    }
+
+    /// The spec's generated policies plus hand-written `rules` (Cedar), all
+    /// validated against the generated schema.
+    pub fn from_spec_with_rules(spec: &OpenApi, rules: &str) -> anyhow::Result<Self> {
         let ops = operations(spec)?;
         let (schema, _) =
             Schema::from_cedarschema_str(&schema(&ops, "")).context("cedar schema")?;
-        let set = PolicySet::from_str(&policies(&ops, "")).context("cedar policies")?;
+        let set =
+            PolicySet::from_str(&policies_with_rules(&ops, "", rules)).context("cedar policies")?;
         let result = Validator::new(schema.clone()).validate(&set, ValidationMode::Strict);
         if !result.validation_passed() {
             bail!("cedar policies don't validate: {result}");
@@ -160,14 +329,16 @@ impl Policies {
             })
             .collect();
         let routes = ops
-            .into_iter()
-            .map(|op| ((op.method, op.path), op.id))
+            .iter()
+            .map(|op| ((op.method.clone(), op.path.clone()), op.id.clone()))
             .collect();
+        let ops = ops.into_iter().map(|op| (op.id.clone(), op)).collect();
         Ok(Self {
             set,
             schema,
             roles,
             routes,
+            ops,
             authorizer: Authorizer::new(),
         })
     }
@@ -179,54 +350,179 @@ impl Policies {
             .map(String::as_str)
     }
 
+    pub fn get(&self, operation: &str) -> Option<&Operation> {
+        self.ops.get(operation)
+    }
+
+    /// Decide an operation that acts on the cluster.
     pub fn allows(&self, principal: &Principal, operation: &str) -> bool {
-        let (who, entity) = match principal {
-            Principal::Anonymous => (uid("Anonymous", "anonymous"), None),
+        self.decide(principal, operation, None)
+    }
+
+    /// Decide `operation` for `principal`, on the cluster or, with `scope`, on
+    /// a resolved resource. Operations that name a resource are denied
+    /// without one.
+    pub fn decide(&self, principal: &Principal, operation: &str, scope: Option<Scope>) -> bool {
+        match self.try_decide(principal, operation, scope) {
+            Ok(allowed) => allowed,
+            Err(e) => {
+                tracing::error!(error = %e, operation, "cedar decision");
+                false
+            }
+        }
+    }
+
+    fn try_decide(
+        &self,
+        principal: &Principal,
+        operation: &str,
+        scope: Option<Scope>,
+    ) -> anyhow::Result<bool> {
+        let Some(op) = self.ops.get(operation) else {
+            return Ok(false);
+        };
+        let mut parents = HashSet::new();
+        let who = match principal {
+            Principal::Anonymous => uid("Anonymous", "anonymous"),
             Principal::User {
                 id, cluster_role, ..
             } => {
-                let who = uid("User", &id.to_string());
-                let parents = cluster_role.iter().map(|r| uid("Role", r)).collect();
-                (who.clone(), Some(Entity::new_no_attrs(who, parents)))
+                parents.extend(cluster_role.iter().map(|r| uid("Role", r)));
+                uid("User", &id.to_string())
             }
+            Principal::ServiceAccount { id, .. } => uid("ServiceAccount", &id.to_string()),
             Principal::Node { name } => {
-                let who = uid("Node", name);
-                let parents = HashSet::from([uid("Role", "node")]);
-                (who.clone(), Some(Entity::new_no_attrs(who, parents)))
+                parents.insert(uid("Role", "node"));
+                uid("Node", name)
             }
             Principal::Operator { key } => {
-                let who = uid("Operator", key);
-                let parents = HashSet::from([uid("Role", "cluster:admin")]);
-                (who.clone(), Some(Entity::new_no_attrs(who, parents)))
+                parents.insert(uid("Role", "cluster:admin"));
+                uid("Operator", key)
             }
         };
-        let entities = match Entities::from_entities(
-            self.roles.iter().cloned().chain(entity),
-            Some(&self.schema),
-        ) {
-            Ok(e) => e,
-            Err(e) => {
-                tracing::error!(error = %e, "building cedar entities");
-                return false;
+
+        let mut entities: HashMap<
+            EntityUid,
+            (HashMap<String, RestrictedExpression>, HashSet<EntityUid>),
+        > = HashMap::new();
+        let resource = match (&op.resource, scope) {
+            (None, _) => uid("Cluster", "cluster"),
+            (Some(spec), Some(Scope { resource, access })) if spec.kind == resource.kind => {
+                let groups = Groups::new(resource);
+                for (group, group_parents) in groups.hierarchy() {
+                    entities.entry(group).or_default().1.extend(group_parents);
+                }
+                // Only users and service accounts are members of anything.
+                if matches!(
+                    principal,
+                    Principal::User { .. } | Principal::ServiceAccount { .. }
+                ) {
+                    parents.extend(groups.held(access));
+                }
+                let res = uid(resource.kind.entity_type(), &resource.id.to_string());
+                let entry = entities.entry(res.clone()).or_default();
+                entry.0.extend(groups.attrs());
+                match resource.kind {
+                    Kind::Org | Kind::ServiceAccount => {}
+                    Kind::Project => {
+                        entry.1.insert(uid("Org", &resource.org.to_string()));
+                    }
+                    Kind::Machine | Kind::Thread => {
+                        if let Some(p) = resource.project {
+                            entry.1.insert(uid("Project", &p.to_string()));
+                        }
+                    }
+                }
+                res
             }
+            (Some(_), _) => return Ok(false),
         };
-        let request = match Request::new(
+        if !matches!(principal, Principal::Anonymous) || !parents.is_empty() {
+            entities.entry(who.clone()).or_default().1.extend(parents);
+        }
+
+        let built = entities
+            .into_iter()
+            .map(|(uid, (attrs, parents))| Entity::new(uid, attrs, parents).map_err(Box::new))
+            .collect::<Result<Vec<_>, _>>()?;
+        let entities =
+            Entities::from_entities(self.roles.iter().cloned().chain(built), Some(&self.schema))?;
+        let request = Request::new(
             who,
             uid("Action", operation),
-            uid("Cluster", "cluster"),
+            resource,
             Context::empty(),
             Some(&self.schema),
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::error!(error = %e, operation, "building cedar request");
-                return false;
-            }
-        };
-        self.authorizer
+        )?;
+        Ok(self
+            .authorizer
             .is_authorized(&request, &self.set, &entities)
             .decision()
-            == Decision::Allow
+            == Decision::Allow)
+    }
+}
+
+/// The role groups of a resource's org and project.
+struct Groups<'a> {
+    resource: &'a Resource,
+}
+
+impl<'a> Groups<'a> {
+    fn new(resource: &'a Resource) -> Self {
+        Self { resource }
+    }
+
+    /// `Group::"org:<id>:admin"` for `org:admin`; `None` for a project role
+    /// when the resource has no project.
+    fn group(&self, role: &str) -> Option<EntityUid> {
+        let (scope, name) = role.split_once(':')?;
+        let id = match scope {
+            "org" => self.resource.org,
+            "project" => self.resource.project?,
+            _ => return None,
+        };
+        Some(uid("Group", &format!("{scope}:{id}:{name}")))
+    }
+
+    fn hierarchy(&self) -> Vec<(EntityUid, HashSet<EntityUid>)> {
+        SCOPED_ROLES
+            .iter()
+            .filter_map(|(role, implies)| {
+                let group = self.group(role)?;
+                let mut parents: HashSet<EntityUid> =
+                    implies.iter().filter_map(|r| self.group(r)).collect();
+                if *role == ORG_ROLE_OWNING_PROJECTS {
+                    parents.extend(self.group("project:owner"));
+                }
+                Some((group, parents))
+            })
+            .collect()
+    }
+
+    fn attrs(&self) -> Vec<(String, RestrictedExpression)> {
+        SCOPED_ROLES
+            .iter()
+            .filter(|(role, _)| self.resource.kind.in_project() || role.starts_with("org:"))
+            .filter_map(|(role, _)| {
+                Some((
+                    attr(role),
+                    RestrictedExpression::new_entity_uid(self.group(role)?),
+                ))
+            })
+            .collect()
+    }
+
+    /// The groups of the roles `access` holds directly; the hierarchy gives
+    /// the rest.
+    fn held(&self, access: &Access) -> Vec<EntityUid> {
+        let org = access.org.as_ref().map(|r| format!("org:{r}"));
+        let project = access.project.as_ref().map(|r| format!("project:{r}"));
+        [org, project]
+            .into_iter()
+            .flatten()
+            .filter(|r| scoped(r))
+            .filter_map(|r| self.group(&r))
+            .collect()
     }
 }
 

@@ -1,29 +1,90 @@
-//! Every operation × every kind of principal, against the meaning of `x-roles`
-//! (§16.3): `public` is anyone, `authenticated` is any user, and a role is
-//! granted by holding it or a role that implies it.
+//! Every operation × every kind of principal × every role it can hold at the
+//! resource, against the meaning of `x-roles` (§16.3): `public` is anyone,
+//! `authenticated` is any user or service account, and a role is granted by
+//! holding it or a role that implies it, at the cluster or at the resource's
+//! org or project.
 
-use anastro_api::auth::Principal;
-use anastro_api::auth::policy::{AUTHENTICATED, Operation, PUBLIC, Policies, ROLES, operations};
-use anastro_api::{cluster_openapi, node_openapi};
+use anastro_api::auth::policy::{
+    AUTHENTICATED, CLUSTER_RULES, Operation, PUBLIC, Policies, ROLES, Scope, operations,
+};
+use anastro_api::auth::resource::SCOPED_ROLES;
+use anastro_api::auth::{Access, Kind, Principal, Resource};
+use anastro_api::{cluster_openapi, maintenance_openapi, node_openapi};
+use uuid::Uuid;
 
-fn principals() -> Vec<(Principal, Vec<&'static str>)> {
-    let user = |role: Option<&str>| Principal::User {
-        id: uuid::Uuid::now_v7(),
+fn user(role: Option<&str>) -> Principal {
+    Principal::User {
+        id: Uuid::now_v7(),
         name: "u".into(),
         cluster_role: role.map(Into::into),
         device: "d".into(),
-    };
+    }
+}
+
+fn service_account() -> Principal {
+    Principal::ServiceAccount {
+        id: Uuid::now_v7(),
+        name: "ci".into(),
+        org: Uuid::now_v7(),
+        project: None,
+        role: "member".into(),
+    }
+}
+
+fn principals() -> Vec<(Principal, Vec<&'static str>)> {
     vec![
         (Principal::Anonymous, vec![]),
         (Principal::Node { name: "cp1".into() }, vec!["node"]),
+        (
+            Principal::Operator { key: "k".into() },
+            vec!["cluster:admin"],
+        ),
         (user(None), vec![]),
         (user(Some("cluster:viewer")), vec!["cluster:viewer"]),
         (user(Some("cluster:operator")), vec!["cluster:operator"]),
         (user(Some("cluster:admin")), vec!["cluster:admin"]),
+        (service_account(), vec![]),
     ]
 }
 
-/// The roles `held` grants, following implications.
+/// What a principal can hold at a resource: nothing, one role, or an org role
+/// with a project role.
+fn accesses(in_project: bool) -> Vec<Access> {
+    let mut out = vec![Access {
+        in_project,
+        ..Access::default()
+    }];
+    let orgs = ["owner", "admin", "member", "viewer"];
+    let projects: &[&str] = if in_project {
+        &["owner", "editor", "viewer"]
+    } else {
+        &[]
+    };
+    for o in orgs {
+        out.push(Access {
+            org: Some(o.into()),
+            project: None,
+            in_project,
+        });
+        for p in projects {
+            out.push(Access {
+                org: Some(o.into()),
+                project: Some((*p).into()),
+                in_project,
+            });
+        }
+    }
+    for p in projects {
+        out.push(Access {
+            org: None,
+            project: Some((*p).into()),
+            in_project,
+        });
+    }
+    out
+}
+
+/// The cluster roles `held` grants, following implications.
 fn closure(held: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = held.iter().map(|r| r.to_string()).collect();
     let mut i = 0;
@@ -36,24 +97,61 @@ fn closure(held: &[&str]) -> Vec<String> {
     out
 }
 
-fn expected(op: &Operation, principal: &Principal, held: &[&str]) -> bool {
+fn scoped(role: &str) -> bool {
+    SCOPED_ROLES.iter().any(|(r, _)| *r == role)
+}
+
+fn expected(op: &Operation, principal: &Principal, held: &[&str], access: &Access) -> bool {
+    // The hand-written rule: a service account mints no tokens.
+    if matches!(principal, Principal::ServiceAccount { .. })
+        && op.id == "create_service_account_token"
+    {
+        return false;
+    }
     let roles = closure(held);
     op.roles.iter().any(|r| match r.as_str() {
         PUBLIC => true,
-        AUTHENTICATED => matches!(principal, Principal::User { .. }),
+        AUTHENTICATED => matches!(
+            principal,
+            Principal::User { .. } | Principal::ServiceAccount { .. }
+        ),
+        r if scoped(r) => {
+            matches!(
+                principal,
+                Principal::User { .. } | Principal::ServiceAccount { .. }
+            ) && access.has(r)
+        }
         r => roles.iter().any(|h| h == r),
     })
 }
 
-#[test]
-fn every_role_on_every_operation() {
-    for spec in [cluster_openapi(), node_openapi()] {
-        check_spec(&spec);
+fn resource(kind: Kind, in_project: bool) -> Resource {
+    let org = Uuid::now_v7();
+    Resource {
+        kind,
+        id: if kind == Kind::Org {
+            org
+        } else {
+            Uuid::now_v7()
+        },
+        org,
+        project: (in_project && kind.in_project()).then(Uuid::now_v7),
     }
 }
 
-fn check_spec(spec: &utoipa::openapi::OpenApi) {
-    let policies = Policies::from_spec(spec).unwrap();
+#[test]
+fn every_role_on_every_operation() {
+    for (spec, rules) in [
+        (cluster_openapi(), CLUSTER_RULES),
+        (node_openapi(), ""),
+        (maintenance_openapi(), ""),
+    ] {
+        check_spec(&spec, rules);
+    }
+}
+
+fn check_spec(spec: &utoipa::openapi::OpenApi, rules: &str) {
+    let policies = Policies::from_spec_with_rules(spec, rules).unwrap();
     let ops = operations(spec).unwrap();
     assert!(!ops.is_empty());
     for op in &ops {
@@ -62,12 +160,41 @@ fn check_spec(spec: &utoipa::openapi::OpenApi) {
             Some(op.id.as_str())
         );
         for (principal, held) in principals() {
-            assert_eq!(
-                policies.allows(&principal, &op.id),
-                expected(op, &principal, &held),
-                "{} as {principal:?}",
+            let Some(spec) = &op.resource else {
+                assert_eq!(
+                    policies.allows(&principal, &op.id),
+                    expected(op, &principal, &held, &Access::default()),
+                    "{} as {principal:?}",
+                    op.id
+                );
+                continue;
+            };
+            assert!(
+                !policies.allows(&principal, &op.id),
+                "{} needs its resource",
                 op.id
             );
+            // Service accounts belong to an org or a project.
+            let shapes: &[bool] = if spec.kind == Kind::ServiceAccount {
+                &[false, true]
+            } else {
+                &[true]
+            };
+            for &in_project in shapes {
+                let resource = resource(spec.kind, in_project);
+                for access in accesses(resource.project.is_some()) {
+                    let scope = Scope {
+                        resource: &resource,
+                        access: &access,
+                    };
+                    assert_eq!(
+                        policies.decide(&principal, &op.id, Some(scope)),
+                        expected(op, &principal, &held, &access),
+                        "{} as {principal:?} holding {access:?} on {resource:?}",
+                        op.id
+                    );
+                }
+            }
         }
     }
 }
@@ -84,4 +211,119 @@ fn unknown_operations_are_denied() {
 fn node_role_does_not_grant_cluster_roles() {
     let policies = Policies::from_spec(&cluster_openapi()).unwrap();
     assert!(!policies.allows(&Principal::Node { name: "cp1".into() }, "list_nodes"));
+}
+
+/// A role at one resource says nothing about another of the same kind.
+#[test]
+fn roles_stay_with_their_resource() {
+    let policies = Policies::from_spec(&cluster_openapi()).unwrap();
+    let mine = resource(Kind::Project, true);
+    let owner = Access {
+        org: None,
+        project: Some("owner".into()),
+        in_project: true,
+    };
+    let alice = user(None);
+    let scope = |resource| Scope {
+        resource,
+        access: &owner,
+    };
+    assert!(policies.decide(&alice, "delete_project", Some(scope(&mine))));
+    // Cluster admins get nothing inside an org without membership (§18.8).
+    let none = Access {
+        in_project: true,
+        ..Access::default()
+    };
+    let admin = user(Some("cluster:admin"));
+    assert!(!policies.decide(
+        &admin,
+        "get_project",
+        Some(Scope {
+            resource: &mine,
+            access: &none
+        })
+    ));
+}
+
+fn spec(path: &str, extensions: serde_json::Value) -> utoipa::openapi::OpenApi {
+    let mut op = serde_json::json!({ "operationId": "op", "responses": {} });
+    op.as_object_mut()
+        .unwrap()
+        .extend(extensions.as_object().unwrap().clone());
+    serde_json::from_value(serde_json::json!({
+        "openapi": "3.1.0",
+        "info": { "title": "t", "version": "1" },
+        "paths": { path: { "post": op } },
+    }))
+    .unwrap()
+}
+
+/// Machines and threads resolve to their project, so the machines and threads
+/// APIs declare `project:` roles on them the way projects' operations do.
+#[test]
+fn machines_take_their_projects_roles() {
+    let spec = spec(
+        "/v1/machines/{id}/bash",
+        serde_json::json!({
+            "x-roles": ["project:editor"],
+            "x-resource": { "kind": "machine", "path": "id" },
+        }),
+    );
+    let policies = Policies::from_spec(&spec).unwrap();
+    let machine = resource(Kind::Machine, true);
+    let decide = |org: Option<&str>, project: Option<&str>| {
+        let access = Access {
+            org: org.map(Into::into),
+            project: project.map(Into::into),
+            in_project: true,
+        };
+        let scope = Scope {
+            resource: &machine,
+            access: &access,
+        };
+        policies.decide(&user(None), "op", Some(scope))
+    };
+    assert!(decide(None, Some("editor")));
+    assert!(decide(None, Some("owner")));
+    assert!(decide(Some("admin"), None), "org admins own its projects");
+    assert!(!decide(None, Some("viewer")));
+    assert!(!decide(Some("member"), None));
+}
+
+#[test]
+fn scoped_roles_need_a_resource_they_apply_to() {
+    for (path, ext, problem) in [
+        (
+            "/v1/x",
+            serde_json::json!({ "x-roles": ["org:admin"] }),
+            "needs an x-resource",
+        ),
+        (
+            "/v1/orgs/{org}",
+            serde_json::json!({
+                "x-roles": ["project:editor"],
+                "x-resource": { "kind": "org", "path": "org" },
+            }),
+            "can't apply to a org",
+        ),
+        (
+            "/v1/orgs/{org}",
+            serde_json::json!({
+                "x-roles": ["org:admin"],
+                "x-resource": { "kind": "org", "path": "id" },
+            }),
+            "no path parameter",
+        ),
+        (
+            "/v1/x",
+            serde_json::json!({
+                "x-roles": ["org:admin"],
+                "x-resource": { "kind": "planet", "body": "id" },
+            }),
+            "unknown resource kind",
+        ),
+    ] {
+        let err = operations(&spec(path, ext)).unwrap_err().to_string();
+        assert!(err.contains(problem), "{err}");
+    }
 }

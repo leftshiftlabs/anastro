@@ -2,6 +2,7 @@
 
 mod auth;
 mod nodes;
+mod orgs;
 mod system;
 
 use anastro_db::Db;
@@ -18,6 +19,9 @@ use crate::{ApiError, AppState};
         (name = "system", description = "Health and version"),
         (name = "auth", description = "Who you are, and your devices"),
         (name = "cluster", description = "Control-plane nodes"),
+        (name = "orgs", description = "Orgs, their members and audit log"),
+        (name = "projects", description = "Projects and their members"),
+        (name = "service-accounts", description = "Service accounts and their tokens"),
     ),
     components(schemas(anastro_api_types::Problem))
 )]
@@ -28,6 +32,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(system::router())
         .merge(auth::router())
         .merge(nodes::router())
+        .merge(orgs::router())
 }
 
 fn db(state: &AppState) -> Result<&Db, ApiError> {

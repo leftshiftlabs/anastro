@@ -1,5 +1,7 @@
 //! Request and response types shared by the server and generated clients.
 
+pub mod orgs;
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -62,6 +64,16 @@ pub enum WhoAmI {
         cluster_role: Option<String>,
         /// Endpoint ID of the device key this request came from.
         device: String,
+    },
+    /// A service account, by one of its tokens (§18.4).
+    ServiceAccount {
+        id: Uuid,
+        name: String,
+        org: Uuid,
+        /// Set when it belongs to a project rather than the whole org.
+        project: Option<Uuid>,
+        /// Its org role, or its project role when it belongs to a project.
+        role: String,
     },
     Node {
         name: String,

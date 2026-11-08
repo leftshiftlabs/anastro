@@ -968,6 +968,59 @@ pub async fn service_account_for_token(
     .await
 }
 
+/// What to list from the audit log (§18.7).
+#[derive(Debug, Clone, Default)]
+pub struct AuditFilter {
+    /// Only records about this org: its changes, and requests on its resources.
+    pub org: Option<Uuid>,
+    pub project: Option<Uuid>,
+    /// Who acted: `user:<id>`, `service_account:<id>`, ...
+    pub actor: Option<String>,
+    /// An operation ID (`create_project`) or an event type (`org.member.added`).
+    pub action: Option<String>,
+    pub since: Option<OffsetDateTime>,
+    /// Only records before this ID, for paging back.
+    pub before: Option<i64>,
+    pub limit: i64,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Event {
+    pub id: i64,
+    #[sqlx(rename = "type")]
+    pub type_: String,
+    pub subject: String,
+    pub payload: serde_json::Value,
+    pub created_at: OffsetDateTime,
+}
+
+/// Audit records and the identity and membership changes they cover, newest
+/// first.
+pub async fn audit_events(db: &Db, f: &AuditFilter) -> Result<Vec<Event>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(
+        "select id, type, subject, payload, created_at from core.events \
+         where (type = 'audit.request' or split_part(type, '.', 1) in \
+                ('org', 'project', 'service_account', 'device', 'user')) \
+         and ($1::uuid is null or payload->>'org' = $1::text) \
+         and ($2::uuid is null or payload->>'project' = $2::text) \
+         and ($3::text is null or subject = $3 or payload->>'by' = $3) \
+         and ($4::text is null or type = $4 or payload->>'action' = $4) \
+         and ($5::timestamptz is null or created_at >= $5) \
+         and ($6::bigint is null or id < $6) \
+         order by id desc limit $7",
+    )
+    .bind(f.org)
+    .bind(f.project)
+    .bind(&f.actor)
+    .bind(&f.action)
+    .bind(f.since)
+    .bind(f.before)
+    .bind(f.limit)
+    .fetch_all(&mut *conn)
+    .await
+}
+
 fn unique_violation(e: &sqlx::Error) -> bool {
     matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some("23505"))
 }
