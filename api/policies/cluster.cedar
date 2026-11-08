@@ -159,6 +159,9 @@ when { (principal is User || principal is ServiceAccount) && resource has org_me
 permit (principal, action == Action::"fork_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("fs_gc:cluster:operator")
+permit (principal in Role::"cluster:operator", action == Action::"fs_gc", resource);
+
 @id("fs_reindex:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"fs_reindex", resource);
 

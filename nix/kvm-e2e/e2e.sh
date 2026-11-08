@@ -6,10 +6,14 @@
 # operator has unsealed it (the DWFS keys, from repo/secrets.age) starts
 # Postgres, apid, keyd, schedd, dwfsd and the host agent, which boots real
 # machines under Cloud Hypervisor with their workspaces mounted by dwfsd;
-# test.sh drives them with anastroctl from inside.
+# test.sh drives them with anastroctl from inside. The workspaces store is
+# S3 (RustFS on the node, with its credentials from secrets.age), or with
+# --local-store a directory on the node.
 #
-#   e2e.sh [--dev] [--keep]  boot the node, run test.sh, remove the node
-#   e2e.sh up [--dev]        boot the node and leave it running
+#   e2e.sh [--dev] [--local-store] [--keep]
+#                            boot the node, run test.sh, remove the node
+#   e2e.sh up [--dev] [--local-store]
+#                            boot the node and leave it running
 #   e2e.sh test              run test.sh against the running node
 #   e2e.sh shell [cmd...]    a root shell (or a command) in it
 #   e2e.sh down              remove the node
@@ -108,14 +112,24 @@ root_image() {
 
 # The node's first config, and what the operator inside needs to unseal it:
 # the repo (with secrets.age), the dev age identity and the operator key.
+# With the local store, filesystem.store names the directory instead; test.sh
+# reads which from /anastro-e2e/store.
 seed() {
+  local store=$1
   mkdir -p "$share"
   printf '%s' "$operator_key" | xxd -r -p >"$state/operator.key"
   chmod 600 "$state/operator.key"
-  host_ctl -C "$here/repo" --operator-key "$state/operator.key" \
-    config sign -n node1 -o "$share/seed.json" >/dev/null
   rm -rf "${share:?}/repo"
   cp -R "$here/repo" "$share/repo"
+  if [ "$store" = local ]; then
+    sed -i.bak 's/^store   = "workspaces"$/store   = "local-workspaces"/' "$share/repo/anastro.toml"
+    rm "$share/repo/anastro.toml.bak"
+    grep -q '^store   = "local-workspaces"$' "$share/repo/anastro.toml" ||
+      die "couldn't point filesystem.store at the local store"
+  fi
+  echo "$store" >"$share/store"
+  host_ctl -C "$share/repo" --operator-key "$state/operator.key" \
+    config sign -n node1 -o "$share/seed.json" >/dev/null
   cp "$state/operator.key" "$share/operator.key"
   cp "$root/nix/dev/age.key" "$share/age.key"
 }
@@ -153,14 +167,20 @@ unseal() {
 }
 
 up() {
-  local dev=0
-  [ "${1:-}" = --dev ] && dev=1
+  local dev=0 store=s3 a
+  for a in "$@"; do
+    case "$a" in
+    --dev) dev=1 ;;
+    --local-store) store=local ;;
+    *) die "unknown option $a" ;;
+    esac
+  done
   mkdir -p "$state"
   docker rm -f "$name" >/dev/null 2>&1 || true
   build "$dev"
   sync_store
   root_image
-  seed
+  seed "$store"
   docker network inspect "$net" >/dev/null 2>&1 ||
     docker network create --subnet "$subnet" "$net" >/dev/null
   # Privileged: the host agent makes bridges, taps and nftables tables, mounts
@@ -215,16 +235,15 @@ clean)
   docker network rm "$net" >/dev/null 2>&1 || true
   rm -rf "$state"
   ;;
-"" | --dev | --keep)
-  dev="" keep=0
+"" | --*)
+  opts=() keep=0
   for a in "$@"; do
     case "$a" in
-    --dev) dev=--dev ;;
     --keep) keep=1 ;;
-    *) die "unknown option $a" ;;
+    *) opts+=("$a") ;;
     esac
   done
-  up $dev
+  up ${opts[@]+"${opts[@]}"}
   status=0
   "$here/test.sh" "$name" || status=$?
   if [ "$status" -ne 0 ]; then

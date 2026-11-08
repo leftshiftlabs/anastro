@@ -405,6 +405,10 @@ pub struct FsStatus {
     pub reindex_since: Option<OffsetDateTime>,
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub last_gc_at: Option<OffsetDateTime>,
+    /// A pass asked for (`anastroctl fs gc --now`) that hasn't started yet:
+    /// the latest request, cleared by a pass that starts after it.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub gc_requested_at: Option<OffsetDateTime>,
     /// The last GC pass's report.
     #[schema(value_type = Option<Object>)]
     pub last_gc: Option<serde_json::Value>,
