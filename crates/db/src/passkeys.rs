@@ -1,0 +1,293 @@
+//! Passkeys (§18.2): WebAuthn credentials, and the ceremonies that register
+//! and use them. What a credential holds (`passkey`, webauthn-rs's `Passkey`)
+//! is opaque here; `apid` verifies with it and writes back its counter.
+
+use sqlx::{Postgres, Transaction};
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::{Db, emit_event};
+
+/// How long a ceremony may take, from the challenge to the browser's answer.
+pub const CHALLENGE_TTL: Duration = Duration::minutes(5);
+/// At most this many unfinished ceremonies, since starting a sign-in needs no
+/// credentials.
+pub const MAX_PENDING_CHALLENGES: i64 = 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ceremony {
+    Register,
+    SignIn,
+    Reauth,
+    /// Registering with an invite or recovery link (§18.3).
+    Enroll,
+}
+
+impl Ceremony {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Register => "register",
+            Self::SignIn => "sign_in",
+            Self::Reauth => "reauth",
+            Self::Enroll => "enroll",
+        }
+    }
+}
+
+/// The server's half of a ceremony.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct Challenge {
+    pub user_id: Option<Uuid>,
+    pub session_id: Option<Uuid>,
+    pub enrollment_id: Option<Uuid>,
+    pub rp_id: String,
+    pub state: serde_json::Value,
+}
+
+/// Keep a ceremony's state; its ID is what the browser answers with. None
+/// when too many are pending.
+pub async fn put_challenge(
+    db: &Db,
+    kind: Ceremony,
+    user: Option<Uuid>,
+    session: Option<Uuid>,
+    rp_id: &str,
+    state: serde_json::Value,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    put(db, kind, user, session, None, rp_id, state).await
+}
+
+/// A registration for whoever holds invite or recovery link `enrollment`.
+pub async fn put_enroll_challenge(
+    db: &Db,
+    enrollment: Uuid,
+    rp_id: &str,
+    state: serde_json::Value,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    put(
+        db,
+        Ceremony::Enroll,
+        None,
+        None,
+        Some(enrollment),
+        rp_id,
+        state,
+    )
+    .await
+}
+
+async fn put(
+    db: &Db,
+    kind: Ceremony,
+    user: Option<Uuid>,
+    session: Option<Uuid>,
+    enrollment: Option<Uuid>,
+    rp_id: &str,
+    state: serde_json::Value,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    sqlx::query("delete from auth.webauthn_challenges where expires_at <= now()")
+        .execute(&mut *tx)
+        .await?;
+    let (pending,): (i64,) = sqlx::query_as("select count(*) from auth.webauthn_challenges")
+        .fetch_one(&mut *tx)
+        .await?;
+    if pending >= MAX_PENDING_CHALLENGES {
+        return Ok(None);
+    }
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "insert into auth.webauthn_challenges (id, kind, user_id, session_id, enrollment_id, rp_id, state, expires_at) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(id)
+    .bind(kind.as_str())
+    .bind(user)
+    .bind(session)
+    .bind(enrollment)
+    .bind(rp_id)
+    .bind(state)
+    .bind(OffsetDateTime::now_utc() + CHALLENGE_TTL)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(id))
+}
+
+/// Take a live ceremony of `kind`, once: whoever answers it first uses it up.
+pub async fn take_challenge(
+    db: &Db,
+    id: Uuid,
+    kind: Ceremony,
+) -> Result<Option<Challenge>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query_as(
+        "delete from auth.webauthn_challenges where id = $1 and kind = $2 and expires_at > now() \
+         returning user_id, session_id, enrollment_id, rp_id, state",
+    )
+    .bind(id)
+    .bind(kind.as_str())
+    .fetch_optional(&mut *conn)
+    .await
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Passkey {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub name: String,
+    pub rp_id: String,
+    pub created_at: OffsetDateTime,
+    pub last_used_at: Option<OffsetDateTime>,
+    pub passkey: serde_json::Value,
+}
+
+/// `user`'s passkeys, oldest first; for `rp_id` only, with one.
+pub async fn list(db: &Db, user: Uuid, rp_id: Option<&str>) -> Result<Vec<Passkey>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(
+        "select id, user_id, name, rp_id, created_at, last_used_at, passkey from auth.passkeys \
+         where user_id = $1 and ($2::text is null or rp_id = $2) order by created_at, id",
+    )
+    .bind(user)
+    .bind(rp_id)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Add {
+    Added(Uuid),
+    /// That credential is registered already.
+    Duplicate,
+    UserGone,
+}
+
+/// Register a passkey for `user`.
+pub async fn add(
+    db: &Db,
+    user: Uuid,
+    rp_id: &str,
+    name: &str,
+    credential_id: &[u8],
+    passkey: serde_json::Value,
+) -> Result<Add, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let added = add_in(&mut tx, user, rp_id, name, credential_id, passkey).await?;
+    if matches!(added, Add::Added(_)) {
+        tx.commit().await?;
+    }
+    Ok(added)
+}
+
+/// [`add`], in `tx`.
+pub async fn add_in(
+    tx: &mut Transaction<'_, Postgres>,
+    user: Uuid,
+    rp_id: &str,
+    name: &str,
+    credential_id: &[u8],
+    passkey: serde_json::Value,
+) -> Result<Add, sqlx::Error> {
+    if !crate::sessions::enabled(tx, user).await? {
+        return Ok(Add::UserGone);
+    }
+    let id = Uuid::now_v7();
+    let added = sqlx::query(
+        "insert into auth.passkeys (id, user_id, credential_id, rp_id, name, passkey) \
+         values ($1, $2, $3, $4, $5, $6) on conflict (credential_id) do nothing",
+    )
+    .bind(id)
+    .bind(user)
+    .bind(credential_id)
+    .bind(rp_id)
+    .bind(name)
+    .bind(passkey)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if added == 0 {
+        return Ok(Add::Duplicate);
+    }
+    emit_event(
+        &mut **tx,
+        "passkey.registered",
+        &format!("user:{user}"),
+        serde_json::json!({ "passkey": id, "name": name, "rp_id": rp_id }),
+    )
+    .await?;
+    Ok(Add::Added(id))
+}
+
+/// The passkey with this credential ID, locked until `tx` ends so two
+/// sign-ins with it can't both pass the counter check.
+pub async fn lock_by_credential(
+    tx: &mut Transaction<'_, Postgres>,
+    credential_id: &[u8],
+) -> Result<Option<Passkey>, sqlx::Error> {
+    sqlx::query_as(
+        "select id, user_id, name, rp_id, created_at, last_used_at, passkey from auth.passkeys \
+         where credential_id = $1 for update",
+    )
+    .bind(credential_id)
+    .fetch_optional(&mut **tx)
+    .await
+}
+
+/// Record a use, with the credential's new state (its counter).
+pub async fn used(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    passkey: Option<serde_json::Value>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update auth.passkeys set last_used_at = now(), passkey = coalesce($2, passkey) where id = $1",
+    )
+    .bind(id)
+    .bind(passkey)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Rename one of `user`'s passkeys. False if it isn't theirs.
+pub async fn rename(db: &Db, user: Uuid, id: Uuid, name: &str) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    Ok(
+        sqlx::query("update auth.passkeys set name = $3 where id = $1 and user_id = $2")
+            .bind(id)
+            .bind(user)
+            .bind(name)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected()
+            == 1,
+    )
+}
+
+/// Remove one of `user`'s passkeys. False if it isn't theirs.
+pub async fn remove(db: &Db, user: Uuid, id: Uuid) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let name: Option<String> = sqlx::query_scalar(
+        "delete from auth.passkeys where id = $1 and user_id = $2 returning name",
+    )
+    .bind(id)
+    .bind(user)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(name) = name else {
+        return Ok(false);
+    };
+    emit_event(
+        &mut *tx,
+        "passkey.removed",
+        &format!("user:{user}"),
+        serde_json::json!({ "passkey": id, "name": name }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}

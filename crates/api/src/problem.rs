@@ -7,14 +7,41 @@ use axum::response::{IntoResponse, Response};
 pub struct ApiError {
     pub status: StatusCode,
     pub detail: Option<String>,
+    /// The problem's `type`, when a client should act on it.
+    pub type_: Option<&'static str>,
 }
+
+/// The problem type of a sensitive action refused for want of a recent
+/// passkey or OIDC sign-in (§18.2): the UI asks to sign in again.
+pub const STEP_UP_REQUIRED: &str = "urn:anastro:problem:step-up-required";
 
 impl ApiError {
     pub fn new(status: StatusCode, detail: impl Into<String>) -> Self {
         Self {
             status,
             detail: Some(detail.into()),
+            type_: None,
         }
+    }
+
+    pub fn step_up(step_up: std::time::Duration) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            detail: Some(format!(
+                "this needs a passkey or OIDC sign-in in the last {}: sign in again to confirm it's you",
+                humantime(step_up)
+            )),
+            type_: Some(STEP_UP_REQUIRED),
+        }
+    }
+}
+
+fn humantime(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    if s >= 60 && s.is_multiple_of(60) {
+        format!("{} min", s / 60)
+    } else {
+        format!("{s} s")
     }
 }
 
@@ -30,7 +57,7 @@ impl std::fmt::Display for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let body = Problem {
-            type_: "about:blank".into(),
+            type_: self.type_.unwrap_or("about:blank").into(),
             title: self
                 .status
                 .canonical_reason()

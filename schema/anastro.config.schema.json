@@ -177,6 +177,9 @@
       "$ref": "#/$defs/Auth",
       "default": {
         "passkeys": true,
+        "session_idle": "2h",
+        "session_max": "7d",
+        "step_up": "5m",
         "oidc": []
       }
     },
@@ -1198,11 +1201,27 @@
       ]
     },
     "Auth": {
+      "description": "Web sign-in (§18.2, §18.9).",
       "type": "object",
       "properties": {
         "passkeys": {
           "type": "boolean",
           "default": true
+        },
+        "session_idle": {
+          "description": "A web session ends after this long unused.",
+          "type": "string",
+          "default": "2h"
+        },
+        "session_max": {
+          "description": "And this long after it started, however busy.",
+          "type": "string",
+          "default": "7d"
+        },
+        "step_up": {
+          "description": "How recent a passkey or OIDC sign-in must be for sensitive actions.",
+          "type": "string",
+          "default": "5m"
         },
         "oidc": {
           "type": "array",
@@ -1215,9 +1234,11 @@
       "additionalProperties": false
     },
     "OidcProvider": {
+      "description": "An OpenID Connect provider users sign in with (§18.2).",
       "type": "object",
       "properties": {
         "name": {
+          "description": "1–40 lowercase letters, digits and inner dashes.",
           "type": "string"
         },
         "issuer": {
@@ -1230,9 +1251,45 @@
           "$ref": "#/$defs/SecretRef"
         },
         "allowed_domains": {
+          "description": "Email domains whose verified addresses sign in as the user with that\nemail, or provision one. Empty: an identity signs in only once its\nuser has linked it.",
           "type": "array",
           "items": {
             "type": "string"
+          },
+          "default": []
+        },
+        "org": {
+          "description": "The org this provider's users join with `auto_provision.role`, and\nwhere `org:*` role mappings apply.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "auto_provision": {
+          "description": "Create users for verified emails in `allowed_domains` that have none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AutoProvision"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "group_claim": {
+          "description": "The ID token claim listing the user's groups. Default `groups`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "role_mappings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RoleMapping"
           },
           "default": []
         }
@@ -1243,6 +1300,34 @@
         "issuer",
         "client_id",
         "client_secret"
+      ]
+    },
+    "AutoProvision": {
+      "type": "object",
+      "properties": {
+        "role": {
+          "description": "Their role in the provider's `org`. Default `member`.",
+          "type": "string",
+          "default": "member"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RoleMapping": {
+      "description": "Members of `group` get `role` (`org:<role>` in the provider's org, or\n`cluster:<role>`) when they sign in.",
+      "type": "object",
+      "properties": {
+        "group": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "group",
+        "role"
       ]
     },
     "Integrations": {

@@ -575,6 +575,20 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         });
     }
 
+    // §18.9: [auth], the UI's hostname and the OIDC client secrets.
+    let auth = crate::auth::web::AuthFile::from_config(cfg, |p| secret(p))?;
+    files.push(File {
+        path: run("apid/auth.json"),
+        content: serde_json::to_string_pretty(&auth)? + "\n",
+        mode: 0o640,
+        group: Some("anastro"),
+        unit: Some(APID),
+    });
+    apid_env.push((
+        "ANASTRO_AUTH_CONFIG",
+        run("apid/auth.json").to_string_lossy().into_owned(),
+    ));
+
     files.push(File {
         path: run("apid/apid.env"),
         content: env_file(&apid_env),
@@ -1692,6 +1706,29 @@ mod tests {
         assert!(
             with.files.iter().all(|f| f.content != "onepassword-kek"),
             "opd's key reaches only opd"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn auth_settings_go_to_apid() {
+        let dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(dir.join("auth/oidc")).unwrap();
+        std::fs::write(dir.join("auth/oidc/okta"), "s3cret\n").unwrap();
+        let extra = "[api]\nui_hostname = \"ui.example.com\"\n[auth]\nsession_idle = \"30m\"\n[[auth.oidc]]\nname = \"okta\"\nissuer = \"https://acme.okta.com\"\nclient_id = \"id\"\nclient_secret = \"secret:auth/oidc/okta\"";
+        let plan = plan(&cfg(r#""cp1""#, "cp1", extra), &layout(&dir)).unwrap();
+        let f = file(&plan, "apid/auth.json");
+        assert_eq!((f.mode, f.group), (0o640, Some("anastro")));
+        let auth: crate::auth::web::AuthFile = serde_json::from_str(&f.content).unwrap();
+        assert_eq!(auth.session_idle_secs, 1800);
+        assert_eq!(auth.step_up_secs, 300);
+        assert_eq!(auth.ui_hostname.as_deref(), Some("ui.example.com"));
+        assert_eq!(auth.oidc[0].client_secret, "s3cret");
+        assert_eq!(auth.oidc[0].group_claim, "groups");
+        assert!(
+            file(&plan, "apid.env")
+                .content
+                .contains("ANASTRO_AUTH_CONFIG=")
         );
         std::fs::remove_dir_all(dir).ok();
     }

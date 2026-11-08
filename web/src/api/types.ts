@@ -18,3 +18,6 @@ export type MachineState = S["MachineState"];
 export type Host = S["Host"];
 export type WebLogin = S["WebLogin"];
 export type WebSession = S["WebSession"];
+export type AuthMethods = S["AuthMethods"];
+export type Passkey = S["Passkey"];
+export type OidcIdentity = S["OidcIdentity"];

@@ -152,6 +152,8 @@ async fn device_login_status(
 }
 
 /// Approve a pending device login by its code, as one of your own devices.
+/// From a web session, a sensitive action: it needs a recent passkey or OIDC
+/// sign-in (§18.2).
 #[utoipa::path(
     post,
     path = "/v1/auth/device-logins/approve",
@@ -170,13 +172,6 @@ async fn approve_device_login(
     Extension(principal): Extension<Principal>,
     Json(req): Json<ApproveDevice>,
 ) -> Result<Json<Device>, ApiError> {
-    if principal.web_session().is_some() {
-        // Approving from the web needs a fresh passkey or OIDC sign-in (§18.3).
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "approve devices from another device: anastroctl devices approve <code>",
-        ));
-    }
     let Principal::User { id: user, .. } = principal else {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,

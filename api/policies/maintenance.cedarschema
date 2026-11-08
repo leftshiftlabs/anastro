@@ -51,9 +51,15 @@
   project_editor?: Group,
   project_viewer?: Group,
 };
+    type AuthContext = {
+      auth_method: String,
+      auth_age_seconds: Long,
+      step_up_seconds: Long,
+    };
     
 action "maintenance_apply",
   "maintenance_info" appliesTo {
   principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
   resource: [Cluster],
+  context: AuthContext,
 };

@@ -6,17 +6,35 @@
 use axum::http::{HeaderMap, HeaderValue, header};
 
 pub const COOKIE: &str = "anastro_session";
+/// Binds an OIDC sign-in to the browser that started it (§18.2). `Lax`, so
+/// it comes back with the provider's redirect, and only to the callback.
+pub const OIDC_COOKIE: &str = "anastro_oidc";
+pub const OIDC_CALLBACK: &str = "/v1/auth/oidc/callback";
 
 /// The session token in the request's cookies.
 pub fn token(headers: &HeaderMap) -> Option<String> {
+    cookie(headers, COOKIE)
+}
+
+/// A cookie's value.
+pub fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|kv| kv.trim().split_once('='))
-        .find(|(k, _)| *k == COOKIE)
+        .find(|(k, _)| *k == name)
         .map(|(_, v)| v.to_owned())
+}
+
+/// `Set-Cookie` for an OIDC sign-in's binding secret; empty drops it.
+pub fn oidc_binding(headers: &HeaderMap, binding: &str, max_age: i64) -> HeaderValue {
+    let secure = if loopback(headers) { "" } else { "; Secure" };
+    HeaderValue::from_str(&format!(
+        "{OIDC_COOKIE}={binding}; Path={OIDC_CALLBACK}; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
+    ))
+    .expect("binding is a valid header value")
 }
 
 /// Whether the request's `Origin`, if it has one, is the host it was sent to.
@@ -37,10 +55,11 @@ fn loopback(headers: &HeaderMap) -> bool {
     let host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     let name = match host.rsplit_once(':') {
         Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
-        _ => host,
+        _ => host.as_str(),
     };
     matches!(name, "localhost" | "127.0.0.1" | "[::1]")
 }

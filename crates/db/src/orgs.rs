@@ -119,7 +119,7 @@ pub fn slug(name: &str) -> String {
     if out.is_empty() { "user".into() } else { out }
 }
 
-async fn add_org_member(
+pub(crate) async fn add_org_member(
     tx: &mut Transaction<'_, Postgres>,
     org: Uuid,
     user: Uuid,

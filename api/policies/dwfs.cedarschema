@@ -51,6 +51,11 @@
   project_editor?: Group,
   project_viewer?: Group,
 };
+    type AuthContext = {
+      auth_method: String,
+      auth_age_seconds: Long,
+      step_up_seconds: Long,
+    };
     
 action "acquire_lease",
   "adopt_orphan",
@@ -70,4 +75,5 @@ action "acquire_lease",
   "usage" appliesTo {
   principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
   resource: [Cluster],
+  context: AuthContext,
 };

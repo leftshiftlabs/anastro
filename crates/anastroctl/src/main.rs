@@ -182,6 +182,24 @@ enum Cmd {
         #[command(subcommand)]
         cmd: SessionsCmd,
     },
+    /// Your passkeys: list, rename, remove. Add them in the web UI (§18.2).
+    #[command(visible_alias = "passkey")]
+    Passkeys {
+        #[command(subcommand)]
+        cmd: PasskeysCmd,
+    },
+    /// Invite people to the current org, and recover users (§18.3).
+    #[command(visible_alias = "user")]
+    Users {
+        #[command(subcommand)]
+        cmd: UsersCmd,
+    },
+    /// The OIDC identities that sign you in (§18.2).
+    #[command(visible_alias = "identity")]
+    Identities {
+        #[command(subcommand)]
+        cmd: IdentitiesCmd,
+    },
     /// Inference accounts, gateway tokens and the local gateway proxy (§17).
     Inference {
         #[command(subcommand)]
@@ -503,6 +521,47 @@ enum SessionsCmd {
     List,
     /// Sign a browser out, by its session ID.
     Revoke { id: String },
+}
+
+#[derive(Subcommand)]
+enum PasskeysCmd {
+    /// List your passkeys.
+    List,
+    /// Rename one, by its ID.
+    Rename { id: String, name: String },
+    /// Remove one, by its ID.
+    Remove { id: String },
+}
+
+#[derive(Subcommand)]
+enum UsersCmd {
+    /// Invite someone by email to the current org: prints the link to send them.
+    Invite {
+        email: String,
+        /// Their org role: admin, member or viewer.
+        #[arg(long)]
+        role: Option<String>,
+        /// A project of the org to add them to.
+        #[arg(long)]
+        project: Option<String>,
+        /// Their role there: owner, editor or viewer.
+        #[arg(long)]
+        project_role: Option<String>,
+    },
+    /// The current org's pending invites.
+    Invites,
+    /// Withdraw a pending invite, by its ID.
+    Uninvite { id: String },
+    /// A recovery link for a user who lost every passkey and device.
+    Recover { user: String },
+}
+
+#[derive(Subcommand)]
+enum IdentitiesCmd {
+    /// List your linked OIDC identities.
+    List,
+    /// Unlink one, by its ID.
+    Unlink { id: String },
 }
 
 #[derive(Subcommand)]
@@ -917,6 +976,54 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 SessionsCmd::Approve { code } => auth::approve_session(&session, &code).await,
                 SessionsCmd::List => auth::list_sessions(&session).await,
                 SessionsCmd::Revoke { id } => auth::revoke_session(&session, &id).await,
+            };
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
+        Cmd::Passkeys { cmd } => {
+            let session = open(cli.as_operator).await?;
+            let result = match cmd {
+                PasskeysCmd::List => auth::list_passkeys(&session).await,
+                PasskeysCmd::Rename { id, name } => {
+                    auth::rename_passkey(&session, &id, &name).await
+                }
+                PasskeysCmd::Remove { id } => auth::remove_passkey(&session, &id).await,
+            };
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
+        Cmd::Users { cmd } => {
+            let session = open(cli.as_operator).await?;
+            let org = cli.org.as_deref();
+            let result = match cmd {
+                UsersCmd::Invite {
+                    email,
+                    role,
+                    project,
+                    project_role,
+                } => {
+                    auth::invite(
+                        &session,
+                        org,
+                        &email,
+                        role.as_deref(),
+                        project.as_deref(),
+                        project_role.as_deref(),
+                    )
+                    .await
+                }
+                UsersCmd::Invites => auth::list_invites(&session, org).await,
+                UsersCmd::Uninvite { id } => auth::revoke_invite(&session, org, &id).await,
+                UsersCmd::Recover { user } => auth::recover(&session, &user).await,
+            };
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
+        Cmd::Identities { cmd } => {
+            let session = open(cli.as_operator).await?;
+            let result = match cmd {
+                IdentitiesCmd::List => auth::list_identities(&session).await,
+                IdentitiesCmd::Unlink { id } => auth::unlink_identity(&session, &id).await,
             };
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)

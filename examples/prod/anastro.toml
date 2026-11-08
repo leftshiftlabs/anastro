@@ -152,7 +152,10 @@ default_daily_budget = { tokens = "unlimited" }
 enabled = true                          # sign-in methods are configured under [auth] (§18.9)
 
 [auth]
-passkeys = true
+passkeys     = true
+session_idle = "2h"
+session_max  = "7d"
+step_up      = "5m"                     # how recent a passkey or OIDC sign-in must be for sensitive actions
 
 [[auth.oidc]]                           # optional; any number of providers
 name            = "google"
@@ -160,6 +163,10 @@ issuer          = "https://accounts.google.com"
 client_id       = "1234.apps.googleusercontent.com"
 client_secret   = "secret:auth/oidc/google"
 allowed_domains = ["example.com"]
+org             = "acme"                # where auto-provisioned users join, and org:* mappings apply
+auto_provision  = { role = "member" }
+group_claim     = "groups"
+role_mappings   = [{ group = "anastro-admins@example.com", role = "org:admin" }]
 
 # ---- Integrations (§19). Installations, connections and bindings are managed in the UI / CLI. ----
 
