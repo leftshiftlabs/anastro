@@ -280,13 +280,15 @@ async fn authorize(
     Ok(response)
 }
 
-/// Who is calling: a bearer token if there is one, else the iroh peer.
+/// Who is calling: a service account's bearer token if there is one, else the
+/// iroh peer. Other bearer tokens (the inference gateway's, §17.4) are left to
+/// the operation that takes them.
 async fn authenticate(
     gate: &Gate,
     bearer: Option<String>,
     peer: Option<EndpointId>,
 ) -> Result<Principal, ApiError> {
-    if let Some(bearer) = bearer {
+    if let Some(bearer) = bearer.filter(|b| b.starts_with(token::PREFIX)) {
         let Identities::Db(db) = &gate.identities else {
             return Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
