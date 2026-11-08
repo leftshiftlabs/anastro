@@ -730,10 +730,19 @@ mod tests {
         let resp = client.send_streaming(req).await.unwrap();
         let mut io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
         io.write_all(b"echo topsecretvalue\r").await.unwrap();
-        let want = b"ECHO [secret:UPPER]\r";
-        let mut got = vec![0u8; want.len()];
-        io.read_exact(&mut got).await.unwrap();
-        assert_eq!(String::from_utf8_lossy(&got), String::from_utf8_lossy(want));
+        // The fake guest prints the terminal's environment, then echoes.
+        let want = "ECHO [secret:UPPER]\r";
+        let mut got = String::new();
+        while !got.contains(want) {
+            let mut buf = [0u8; 256];
+            let n = tokio::time::timeout(std::time::Duration::from_secs(5), io.read(&mut buf))
+                .await
+                .expect("terminal output")
+                .unwrap();
+            assert!(n > 0, "terminal closed: {got:?}");
+            got.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+        assert!(!got.contains("topsecretvalue"), "{got:?}");
         drop(io);
 
         // Stopped: the values and file secrets go.
