@@ -4,11 +4,12 @@ entity Role in [Role];
 entity User in [Role];
 entity Node in [Role];
 entity Operator in [Role];
+entity Runner in [Role];
 entity Anonymous;
 entity Cluster;
 
 action "maintenance_apply",
   "maintenance_info" appliesTo {
-  principal: [User, Node, Operator, Anonymous],
+  principal: [User, Node, Operator, Runner, Anonymous],
   resource: [Cluster],
 };

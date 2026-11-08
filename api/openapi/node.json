@@ -329,7 +329,7 @@
             }
           },
           "409": {
-            "description": "Older than the node's config, or a change it can't apply",
+            "description": "Older than the node's config, a change it can't apply, or a reboot that would cost etcd its quorum",
             "content": {
               "application/json": {
                 "schema": {
@@ -1290,7 +1290,7 @@
             }
           },
           "409": {
-            "description": "This node can't be upgraded",
+            "description": "This node can't be upgraded, or etcd would lose quorum while it reboots",
             "content": {
               "application/json": {
                 "schema": {

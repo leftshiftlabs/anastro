@@ -3,8 +3,9 @@
 //! router, and the peer's endpoint ID is injected into every request as [`Peer`].
 //!
 //! A node has one iroh identity and one endpoint, owned by `machined`. It serves
-//! `anastro/node/1` itself and hands each `anastro/api/1` stream to `apid` over a
-//! Unix socket, prefixed with the peer's endpoint ID ([`Handler::Forward`]).
+//! `anastro/node/1` itself and hands each `anastro/api/1` (and `dwfs/1`) stream to
+//! `apid` over a Unix socket, prefixed with the peer's endpoint ID
+//! ([`Handler::Forward`]).
 
 mod enrolled;
 mod relay;
@@ -39,6 +40,8 @@ const NOT_ENROLLED: VarInt = VarInt::from_u32(403);
 pub const API_ALPN: &[u8] = b"anastro/api/1";
 /// Node API (§5.4).
 pub const NODE_ALPN: &[u8] = b"anastro/node/1";
+/// DWFS control API for runners (§13.10), served by `apid`.
+pub const DWFS_ALPN: &[u8] = b"dwfs/1";
 /// Quorum unseal (§8.4): a sealed control-plane node asks a peer for its
 /// secrets. Open to endpoints that aren't enrolled, since a replaced node's
 /// new key isn't yet: the one request it serves proves who may ask with an

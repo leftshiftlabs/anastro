@@ -4,6 +4,7 @@ entity Role in [Role];
 entity User in [Role];
 entity Node in [Role];
 entity Operator in [Role];
+entity Runner in [Role];
 entity Anonymous;
 entity Cluster;
 
@@ -37,6 +38,6 @@ action "apply_config",
   "secrets_status",
   "service_logs",
   "upgrade" appliesTo {
-  principal: [User, Node, Operator, Anonymous],
+  principal: [User, Node, Operator, Runner, Anonymous],
   resource: [Cluster],
 };

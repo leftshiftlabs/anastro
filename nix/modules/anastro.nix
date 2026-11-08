@@ -56,6 +56,8 @@ let
   runDir = "/run/anastro";
   identitiesFile = "${cfg.stateDir}/identities.json";
   apiSocket = "/run/anastro-apid/api.sock";
+  # machined forwards dwfs/1 streams to apid here (§13.10).
+  dwfsSocket = "/run/anastro-apid/dwfs.sock";
   # machined pauses apid's writes through it at a Postgres cutover (§6.2).
   apidControlSocket = "/run/anastro-apid/control.sock";
   # `local` stores (§12.1) live here: Postgres archives into the backups one.
@@ -318,6 +320,7 @@ in
         ANASTRO_CONFIG_STATE = "${nodeStateDir}/config.json";
         ANASTRO_IDENTITIES_FILE = identitiesFile;
         ANASTRO_API_SOCKET = apiSocket;
+        ANASTRO_DWFS_SOCKET = dwfsSocket;
         ANASTRO_APID_CONTROL_SOCKET = apidControlSocket;
         ANASTRO_MANAGE_SERVICES = "true";
         ANASTRO_RUN_DIR = runDir;
@@ -374,6 +377,7 @@ in
       environment = {
         ANASTRO_LISTEN = cfg.apid.listen;
         ANASTRO_API_SOCKET = apiSocket;
+        ANASTRO_DWFS_SOCKET = dwfsSocket;
         ANASTRO_CONTROL_SOCKET = apidControlSocket;
         ANASTRO_NODE_ID_FILE = "${nodeStateDir}/iroh.id";
         ANASTRO_IDENTITIES_FILE = identitiesFile;

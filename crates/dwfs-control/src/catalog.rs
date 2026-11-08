@@ -483,7 +483,9 @@ pub async fn revoke_grant(conn: &mut PgConnection, workspace: Uuid, runner: &str
     )
 }
 
-async fn check_grant(
+/// Whether `runner` may take `want` leases on the workspace (an RW grant
+/// allows RO too).
+pub async fn check_grant(
     conn: &mut PgConnection,
     workspace: Uuid,
     runner: &str,

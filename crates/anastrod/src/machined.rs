@@ -56,6 +56,10 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_API_SOCKET")]
     apid_socket: Option<PathBuf>,
 
+    /// Forward `dwfs/1` streams to `apid` on this Unix socket (§13.10).
+    #[arg(long, env = "ANASTRO_DWFS_SOCKET")]
+    apid_dwfs_socket: Option<PathBuf>,
+
     /// `apid`'s control socket, to pause its writes at a Postgres cutover (§6.2).
     #[arg(
         long,
@@ -337,6 +341,9 @@ async fn serve(
     let mut handlers = vec![(iroh::NODE_ALPN, Handler::Router(app))];
     if let Some(socket) = args.apid_socket.clone().filter(|_| with_apid) {
         handlers.push((iroh::API_ALPN, Handler::Forward(socket)));
+    }
+    if let Some(socket) = args.apid_dwfs_socket.clone().filter(|_| with_apid) {
+        handlers.push((iroh::DWFS_ALPN, Handler::Forward(socket)));
     }
     // Unsealed, it can unseal its peers (§8.4).
     if with_apid {

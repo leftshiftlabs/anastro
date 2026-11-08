@@ -40,6 +40,11 @@ pub enum Principal {
     Operator {
         key: String,
     },
+    /// Any enrolled iroh peer on `dwfs/1`: what it may touch is decided per
+    /// lease and grant (§13.10).
+    Runner {
+        endpoint: String,
+    },
 }
 
 impl From<Identity> for Principal {
@@ -62,12 +67,13 @@ impl From<Identity> for Principal {
 }
 
 impl Principal {
-    fn subject(&self) -> String {
+    pub fn subject(&self) -> String {
         match self {
             Self::Anonymous => "anonymous".into(),
             Self::User { id, .. } => format!("user:{id}"),
             Self::Node { name } => format!("node:{name}"),
             Self::Operator { key } => format!("operator:{key}"),
+            Self::Runner { endpoint } => format!("runner:{endpoint}"),
         }
     }
 }

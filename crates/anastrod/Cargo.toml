@@ -10,12 +10,14 @@ anastro-api.workspace = true
 anastro-api-types.workspace = true
 anastro-config.workspace = true
 anastro-db.workspace = true
+anastro-dwfs-control.workspace = true
 anastro-iroh-transport.workspace = true
 anastro-telemetry.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
 data-encoding = "2"
+humantime = "2"
 reqwest = { version = "0.13", default-features = false }
 serde_json.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

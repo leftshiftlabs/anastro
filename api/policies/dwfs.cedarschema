@@ -1,0 +1,29 @@
+// Generated from the x-roles in api/openapi/dwfs.json by `cargo xtask codegen`. Do not edit.
+
+entity Role in [Role];
+entity User in [Role];
+entity Node in [Role];
+entity Operator in [Role];
+entity Runner in [Role];
+entity Anonymous;
+entity Cluster;
+
+action "acquire_lease",
+  "adopt_orphan",
+  "commit_snapshot",
+  "create_branch",
+  "get_snapshot",
+  "lookup_locations",
+  "mark_portable",
+  "pin",
+  "presign_puts",
+  "put_retain_set",
+  "register_locations",
+  "release_lease",
+  "renew_lease",
+  "report_provider",
+  "unpin",
+  "usage" appliesTo {
+  principal: [User, Node, Operator, Runner, Anonymous],
+  resource: [Cluster],
+};

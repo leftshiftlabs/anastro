@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 pub use schedule::Schedule;
-pub use secrets::{POSTGRES_HA, postgres_ha, required_secrets, valid_secret_path};
+pub use secrets::{DWFS_LEASE_KEY, POSTGRES_HA, postgres_ha, required_secrets, valid_secret_path};
 
 /// Where `local` stores (§12.1) live: a directory the image lets Postgres write.
 pub const LOCAL_STORE_ROOT: &str = "/var/lib/anastro-objects/";

@@ -1,0 +1,1622 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Anastro dwfs/1",
+    "description": "DWFS control API for runners, served by apid over iroh (dwfs/1, §13.10).",
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    },
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/v1/branches": {
+      "post": {
+        "tags": [
+          "snapshots"
+        ],
+        "summary": "A new branch whose head is the snapshot: time travel, rollback and fork\n(§13.7). Needs an RW grant on the workspace.",
+        "operationId": "create_branch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateBranch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Branch"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The snapshot is no longer retained",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "runner"
+        ]
+      }
+    },
+    "/v1/branches/{id}/adopt": {
+      "post": {
+        "tags": [
+          "snapshots"
+        ],
+        "summary": "Move the branch head to an Orphaned snapshot, once every pack it reaches is\nverified to exist (§13.14). A snapshot the catalog lacks is read from the\nstore.",
+        "operationId": "adopt_orphan",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The branch",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AdoptOrphan"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdoptResult"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Fenced, or a manifest isn't in the store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No store access",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "runner"
+        ]
+      }
+    },
+    "/v1/branches/{id}/commit": {
+      "post": {
+        "tags": [
+          "snapshots"
+        ],
+        "summary": "The head CAS (§13.9): `ok`, `conflict` or `fenced`, in one transaction with\nthe lease check and the checkpoint link. A conflicting or fenced snapshot\nis kept as Orphaned.",
+        "operationId": "commit_snapshot",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The branch",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CommitSnapshot"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommitResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Checkpoint links aren't available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "runner"
+        ]
+      }
+    },
+    "/v1/leases": {
+      "post": {
+        "tags": [
+          "leases"
+        ],
+        "summary": "Lease a branch read-write or a Portable snapshot read-only, under a grant.\nRW bumps the branch's epoch, fencing whoever held it.",
+        "operationId": "acquire_lease",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AcquireLease"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Lease"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No grant for this runner",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another runner holds the branch, or the snapshot isn't Portable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No lease-signing key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "runner"
+        ]
+      }
+    },
+    "/v1/leases/{id}": {
+      "delete": {
+        "tags": [
+          "leases"
+        ],
+        "operationId": "release_lease",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Released"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "runner"
+        ]
+      }
+    },
+    "/v1/leases/{id}/presign": {
+      "post": {
+        "tags": [
+          "leases"
+        ],
+        "summary": "One presigned PUT URL per pack (and snapshot object) the RW lease uploads\n(§12.3). Runners never get credentials that can delete or overwrite.",
+        "operationId": "presign_puts",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PresignPuts"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PresignedPut"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an RW lease",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Fenced, or a pack is being deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No credential issuer for the store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "runner"
+        ]
+      }
+    },
+    "/v1/leases/{id}/renew": {
+      "post": {
+        "tags": [
+          "leases"
+        ],
+        "summary": "Extend a lease by the TTL, with a fresh token and credentials.",
+        "operationId": "renew_lease",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Lease"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Released, or fenced by a newer lease",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "runner"
+        ]
+      }
+    },
+    "/v1/locations": {
+      "post": {
+        "tags": [
+          "locations"
+        ],
+        "operationId": "register_locations",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegisterLocations"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Registered"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A pack is being deleted: upload it again shortly",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "runner"
+        ]
+      }
+    },
+    "/v1/locations/lookup": {
+      "post": {
+        "tags": [
+          "locations"
+        ],
+        "summary": "For dedup and stale `pack_hint`s: only IDs whose pack is live.",
+        "operationId": "lookup_locations",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LookupLocations"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Locations"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "runner"
+        ]
+      }
+    },
+    "/v1/snapshots/{id}": {
+      "get": {
+        "tags": [
+          "snapshots"
+        ],
+        "summary": "A snapshot's public fields, state and provider hints, for runners with a\ngrant or lease in its lineage.",
+        "operationId": "get_snapshot",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Snapshot"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "runner"
+        ]
+      }
+    },
+    "/v1/snapshots/{id}/pin": {
+      "put": {
+        "tags": [
+          "retention"
+        ],
+        "summary": "Pin a snapshot as this runner (`runner:<endpoint>`), a retention root\nuntil unpinned (§13.11).",
+        "operationId": "pin",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Pin"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Pinned"
+          },
+          "409": {
+            "description": "No longer retained",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "runner"
+        ]
+      },
+      "delete": {
+        "tags": [
+          "retention"
+        ],
+        "operationId": "unpin",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Unpinned"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "runner"
+        ]
+      }
+    },
+    "/v1/snapshots/{id}/portable": {
+      "post": {
+        "tags": [
+          "snapshots"
+        ],
+        "summary": "Its packs, ref manifest and object are in the store. Never before its\nparent; emits `snapshot.portable`.",
+        "operationId": "mark_portable",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WithLease"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Portable"
+          },
+          "409": {
+            "description": "Its parent isn't Portable, or its object isn't uploaded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "runner"
+        ]
+      }
+    },
+    "/v1/snapshots/{id}/providers": {
+      "post": {
+        "tags": [
+          "snapshots"
+        ],
+        "summary": "\"I hold these packs\", for peer fetches (§13.8).",
+        "operationId": "report_provider",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WithLease"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Recorded"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "runner"
+        ]
+      }
+    },
+    "/v1/usage": {
+      "get": {
+        "tags": [
+          "retention"
+        ],
+        "summary": "Referenced, exclusive and tombstoned bytes as of the last GC pass\n(§13.12). Org-wide usage is on the cluster API.",
+        "operationId": "usage",
+        "parameters": [
+          {
+            "name": "workspace",
+            "in": "query",
+            "description": "A workspace this runner has a grant on.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Usage"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not computed yet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "runner"
+        ]
+      }
+    },
+    "/v1/workspaces/{id}/retain-sets/{publisher}": {
+      "put": {
+        "tags": [
+          "retention"
+        ],
+        "summary": "Retain sets from Pi Durable deployments outside Anastro (§13.11). A\npublication at or below the stored `seq` is rejected.",
+        "operationId": "put_retain_set",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The workspace",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "publisher",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutRetainSet"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Stored"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`seq` isn't above the stored one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "runner"
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AcquireLease": {
+        "type": "object",
+        "description": "`AcquireLease(branch | snapshot, mode)`. RW needs a branch; RO takes a\nsnapshot, or a branch for its head.",
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/LeaseMode"
+          },
+          "snapshot": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "AdoptOrphan": {
+        "type": "object",
+        "description": "`AdoptOrphan(snapshot_id, branch)`.",
+        "required": [
+          "lease",
+          "snapshot"
+        ],
+        "properties": {
+          "lease": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "snapshot": {
+            "type": "string"
+          }
+        }
+      },
+      "AdoptOutcome": {
+        "type": "string",
+        "enum": [
+          "ok",
+          "missing_packs"
+        ]
+      },
+      "AdoptResult": {
+        "type": "object",
+        "required": [
+          "outcome",
+          "missing_objects",
+          "missing_packs"
+        ],
+        "properties": {
+          "missing_objects": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Object IDs the snapshot references with no location, or whose pack is\ngone (at most 100). Run a reindex (§13.14) or upload them, then retry."
+          },
+          "missing_packs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/AdoptOutcome"
+          }
+        }
+      },
+      "Branch": {
+        "type": "object",
+        "required": [
+          "id",
+          "workspace",
+          "lineage",
+          "epoch"
+        ],
+        "properties": {
+          "epoch": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "forked_from": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "head": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "lineage": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "workspace": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "CheckpointLink": {
+        "type": "object",
+        "description": "Ties a thread's log entry to the snapshot a tool call produced (§14.5).",
+        "required": [
+          "thread",
+          "entry",
+          "machine"
+        ],
+        "properties": {
+          "entry": {
+            "type": "string"
+          },
+          "machine": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "thread": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "CommitOutcome": {
+        "type": "string",
+        "enum": [
+          "ok",
+          "conflict",
+          "fenced"
+        ]
+      },
+      "CommitResult": {
+        "type": "object",
+        "required": [
+          "outcome",
+          "epoch"
+        ],
+        "properties": {
+          "epoch": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The branch epoch after the call."
+          },
+          "head": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The branch head after the call."
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/CommitOutcome"
+          }
+        }
+      },
+      "CommitSnapshot": {
+        "type": "object",
+        "description": "`CommitSnapshot(branch, expected_parent, epoch, snapshot_id, manifest_key, checkpoint_link?)`.",
+        "required": [
+          "lease",
+          "epoch",
+          "snapshot",
+          "manifest_key"
+        ],
+        "properties": {
+          "checkpoint_link": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CheckpointLink"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "expected_parent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Null for a branch's first snapshot."
+          },
+          "format_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lease": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "manifest_key": {
+            "type": "string",
+            "description": "Where the snapshot object and its ref manifest are: `o/<org>/snap/<snapshot>`."
+          },
+          "snapshot": {
+            "type": "string"
+          }
+        }
+      },
+      "CreateBranch": {
+        "type": "object",
+        "description": "`CreateBranch(from_snapshot)`: time travel and forks (§13.7).",
+        "required": [
+          "from_snapshot"
+        ],
+        "properties": {
+          "from_snapshot": {
+            "type": "string"
+          },
+          "workspace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Defaults to the snapshot's own workspace; must share its lineage."
+          }
+        }
+      },
+      "Lease": {
+        "type": "object",
+        "required": [
+          "id",
+          "mode",
+          "epoch",
+          "org",
+          "workspace",
+          "lineage",
+          "expires_at",
+          "token",
+          "token_key",
+          "providers",
+          "renew_every_secs",
+          "pause_after_secs"
+        ],
+        "properties": {
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "credentials": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TempCredentials",
+                "description": "Null when the cluster has no credential issuer for the store."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "lineage": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/LeaseMode"
+          },
+          "org": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "pause_after_secs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "providers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Runners that recently sealed or mounted the snapshot (§13.8)."
+          },
+          "renew_every_secs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "snapshot": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "RO: the leased snapshot. RW: the branch head when the lease was granted\n(null for an empty branch)."
+          },
+          "token": {
+            "type": "string",
+            "description": "Signed with the cluster lease-signing key; `keyd` and peer runners\nverify it against `token_key` (§13.10, §13.8)."
+          },
+          "token_key": {
+            "type": "string",
+            "description": "The lease-signing public key, as an iroh endpoint ID."
+          },
+          "workspace": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "LeaseMode": {
+        "type": "string",
+        "enum": [
+          "rw",
+          "ro"
+        ]
+      },
+      "Location": {
+        "type": "object",
+        "required": [
+          "id",
+          "pack",
+          "offset",
+          "len"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Block or tree-node ID."
+          },
+          "len": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "offset": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pack": {
+            "type": "string"
+          }
+        }
+      },
+      "Locations": {
+        "type": "object",
+        "description": "Only locations in live packs: an ID whose pack is tombstoned or\nsuperseded is missing, so the runner uploads it again (§13.12).",
+        "required": [
+          "locations"
+        ],
+        "properties": {
+          "locations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Location"
+            }
+          }
+        }
+      },
+      "LookupLocations": {
+        "type": "object",
+        "required": [
+          "lease",
+          "ids"
+        ],
+        "properties": {
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "lease": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "Pin": {
+        "type": "object",
+        "required": [
+          "lease"
+        ],
+        "properties": {
+          "lease": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "PresignPuts": {
+        "type": "object",
+        "description": "`PresignPuts([pack_id])`, plus the snapshot objects the lease uploads.",
+        "properties": {
+          "packs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "snapshots": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "PresignedPut": {
+        "type": "object",
+        "required": [
+          "key",
+          "url",
+          "expires_at"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "key": {
+            "type": "string",
+            "description": "The object key: `o/<org>/packs/<id>` or `o/<org>/snap/<id>`."
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "description": "RFC 9457 problem details.",
+        "required": [
+          "title",
+          "status"
+        ],
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "instance": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        }
+      },
+      "PutRetainSet": {
+        "type": "object",
+        "description": "`PutRetainSet(workspace, publisher, seq, [snapshot_id])`.",
+        "required": [
+          "seq",
+          "snapshots"
+        ],
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Must exceed the stored one."
+          },
+          "snapshots": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "RegisterLocations": {
+        "type": "object",
+        "required": [
+          "lease",
+          "locations"
+        ],
+        "properties": {
+          "lease": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "locations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Location"
+            }
+          }
+        }
+      },
+      "Snapshot": {
+        "type": "object",
+        "description": "A snapshot's public fields (§13.3): the rest of it is encrypted.",
+        "required": [
+          "id",
+          "epoch",
+          "state",
+          "format_version",
+          "manifest_key",
+          "org",
+          "workspace",
+          "lineage",
+          "created_at",
+          "portable",
+          "providers"
+        ],
+        "properties": {
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "committed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "format_version": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "lineage": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "manifest_key": {
+            "type": "string"
+          },
+          "org": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "parent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "portable": {
+            "type": "boolean",
+            "description": "Uploaded: packs, ref manifest and snapshot object are in the store."
+          },
+          "providers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "state": {
+            "$ref": "#/components/schemas/SnapshotState"
+          },
+          "workspace": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "SnapshotState": {
+        "type": "string",
+        "enum": [
+          "sealed",
+          "portable",
+          "orphaned"
+        ]
+      },
+      "TempCredentials": {
+        "type": "object",
+        "description": "Read-only, lease-scoped object-store credentials for `o/<org>/` (§12.3).",
+        "required": [
+          "endpoint",
+          "bucket",
+          "prefix",
+          "access_key_id",
+          "secret_access_key",
+          "expires_at"
+        ],
+        "properties": {
+          "access_key_id": {
+            "type": "string"
+          },
+          "bucket": {
+            "type": "string"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "prefix": {
+            "type": "string",
+            "description": "Every key the credentials reach starts with this (`<prefix>o/<org>/`)."
+          },
+          "secret_access_key": {
+            "type": "string"
+          },
+          "session_token": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "Usage": {
+        "type": "object",
+        "description": "As of the last GC pass (§13.12).",
+        "required": [
+          "org",
+          "referenced_bytes",
+          "exclusive_bytes",
+          "tombstoned_bytes",
+          "computed_at"
+        ],
+        "properties": {
+          "computed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "exclusive_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "What deleting the workspace (or org) would free."
+          },
+          "org": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "referenced_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Logical size of the blocks and nodes live snapshots reach."
+          },
+          "tombstoned_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Packs waiting out `delete_after`; counted per org only."
+          },
+          "workspace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          }
+        }
+      },
+      "WithLease": {
+        "type": "object",
+        "description": "A call made under a lease.",
+        "required": [
+          "lease"
+        ],
+        "properties": {
+          "lease": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "leases",
+      "description": "Leases, epochs and store access (§13.7, §12.3)"
+    },
+    {
+      "name": "snapshots",
+      "description": "Branches, the head CAS and snapshot state"
+    },
+    {
+      "name": "locations",
+      "description": "The location index (§13.8)"
+    },
+    {
+      "name": "retention",
+      "description": "Pins, retain sets and usage (§13.11, §13.12)"
+    }
+  ]
+}

@@ -351,6 +351,36 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         });
     }
 
+    // dwfs/1 (§13.10): the lease-signing key, lease timing, and a local store.
+    if cfg.filesystem.enabled {
+        files.push(File {
+            path: run("apid/dwfs-lease-key"),
+            content: secret(anastro_config::DWFS_LEASE_KEY)?,
+            mode: 0o640,
+            group: Some("anastro"),
+            unit: Some(APID),
+        });
+        apid_env.push((
+            "ANASTRO_DWFS_LEASE_KEY_FILE",
+            run("apid/dwfs-lease-key").to_string_lossy().into_owned(),
+        ));
+        let leases = &cfg.filesystem.leases;
+        apid_env.push(("ANASTRO_DWFS_LEASE_TTL", leases.ttl.clone()));
+        apid_env.push(("ANASTRO_DWFS_LEASE_RENEW_EVERY", leases.renew_every.clone()));
+        apid_env.push(("ANASTRO_DWFS_LEASE_PAUSE_AFTER", leases.pause_after.clone()));
+        let store = cfg
+            .filesystem
+            .store
+            .as_ref()
+            .and_then(|s| cfg.storage.get(s));
+        if let Some(store) = store
+            && store.provider == anastro_config::StoreProvider::Local
+            && let Some(path) = &store.path
+        {
+            apid_env.push(("ANASTRO_DWFS_LOCAL_STORE", path.clone()));
+        }
+    }
+
     files.push(File {
         path: run("apid/apid.env"),
         content: env_file(&apid_env),
@@ -1150,5 +1180,36 @@ mod tests {
             "max_connections = 250\n"
         );
         assert!(plan.patroni_url().is_none());
+    }
+
+    #[test]
+    fn dwfs_lease_key_and_store() {
+        let dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(dir.join("dwfs")).unwrap();
+        std::fs::write(dir.join("dwfs/lease_signing_key"), "ab".repeat(32) + "\n").unwrap();
+        let extra = r#"
+            [storage.workspaces]
+            provider = "local"
+            path = "/var/lib/anastro-objects/workspaces"
+            [filesystem]
+            enabled = true
+            store = "workspaces"
+        "#;
+        let plan = plan(&cfg(r#""cp2""#, "cp2", extra), &layout(&dir)).unwrap();
+        assert_eq!(file(&plan, "dwfs-lease-key").content, "ab".repeat(32));
+        let env = &file(&plan, "apid.env").content;
+        assert!(
+            env.contains("ANASTRO_DWFS_LEASE_KEY_FILE=\"/run/anastro/apid/dwfs-lease-key\""),
+            "{env}"
+        );
+        assert!(env.contains("ANASTRO_DWFS_LEASE_TTL=\"60s\""), "{env}");
+        assert!(
+            env.contains("ANASTRO_DWFS_LOCAL_STORE=\"/var/lib/anastro-objects/workspaces\""),
+            "{env}"
+        );
+        // Without the secret the node can't plan its services: it's sealed.
+        std::fs::remove_file(dir.join("dwfs/lease_signing_key")).unwrap();
+        assert!(super::plan(&cfg(r#""cp2""#, "cp2", extra), &layout(&dir)).is_err());
+        std::fs::remove_dir_all(dir).ok();
     }
 }
