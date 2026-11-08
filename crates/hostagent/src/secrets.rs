@@ -317,14 +317,17 @@ impl Delivery {
                 }
                 HostReply::Done
             }
-            HostRequest::SaveSecret(req) => {
-                // Scrubbed from now on, whatever apid makes of it.
+            HostRequest::SaveSecret(mut req) => {
+                // Scrubbed from now on, whatever apid makes of it, and out
+                // of the command shown on the approval card.
                 let session = self.session(m).await;
-                session
-                    .scrub
-                    .write()
-                    .expect("patterns")
-                    .add(&req.name, &req.value);
+                {
+                    let mut patterns = session.scrub.write().expect("patterns");
+                    patterns.add(&req.name, &req.value);
+                    req.command = req.command.map(|c| {
+                        String::from_utf8_lossy(&patterns.scrub(c.as_bytes())).into_owned()
+                    });
+                }
                 match self.source.save(m.id, &req).await {
                     Ok(saved) => HostReply::Saved(saved),
                     Err(e) => error(e),

@@ -59,8 +59,15 @@ let
       cacert
     ];
   };
+  # Git asks the host agent for credentials, per repository (§19.3).
+  gitconfig = writeText "gitconfig" ''
+    [credential "https://github.com"]
+    	helper = anastro
+    	useHttpPath = true
+  '';
   profile = writeText "profile" ''
     PS1='\u@\h:\w\$ '
+    export GIT_CONFIG_SYSTEM=/etc/gitconfig
     for f in /etc/profile.d/*.sh; do
       [ -r "$f" ] && . "$f"
     done
@@ -86,6 +93,7 @@ runCommand "anastro-guest-rootfs.img"
     ln -s usr/bin $root/sbin
     ln -s ${cacert}/etc/ssl/certs/ca-bundle.crt $root/etc/ssl/certs/ca-certificates.crt
     cp ${profile} $root/etc/profile
+    cp ${gitconfig} $root/etc/gitconfig
     printf 'root:x:0:0:root:/root:/bin/bash\nnobody:x:65534:65534:nobody:/var/empty:/bin/false\n' > $root/etc/passwd
     printf 'root:x:0:\ntty:x:5:\nnogroup:x:65534:\n' > $root/etc/group
     printf 'ID=anastro-guest\nNAME="Anastro guest"\n' > $root/etc/os-release

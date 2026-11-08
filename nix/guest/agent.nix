@@ -27,6 +27,10 @@ rustPlatform.buildRustPackage {
     "anastro-guest"
     "--bin"
     "anastro-guest"
+    "--bin"
+    "git-credential-anastro"
+    "--bin"
+    "anastro-secret"
   ];
   doCheck = false;
 

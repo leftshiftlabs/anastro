@@ -300,6 +300,7 @@ dependencies = [
  "pty-process",
  "rustix",
  "serde_json",
+ "time",
  "tokio",
  "tokio-vsock",
 ]
