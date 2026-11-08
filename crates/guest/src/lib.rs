@@ -1,0 +1,17 @@
+//! The guest side of a machine (§2.3, §14): `anastro-guest`, run by the
+//! guest image's init in every microVM, serves [`agent_proto::guest`] on
+//! vsock. Its init mode ([`init`]) is PID 1 itself: it mounts the root as an
+//! overlay, the workspace from virtiofs, and keeps the agent running.
+//!
+//! [`testvm`] boots the guest image under Cloud Hypervisor for tests.
+
+pub mod term;
+pub mod testvm;
+pub mod text;
+
+#[cfg(target_os = "linux")]
+pub mod agent;
+#[cfg(target_os = "linux")]
+pub mod init;
+
+pub use anastro_agent_proto as agent_proto;

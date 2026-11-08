@@ -1,0 +1,29 @@
+[package]
+name = "anastro-guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "anastro-guest"
+path = "src/main.rs"
+
+# Boots the guest image under Cloud Hypervisor and checks the agent (`just kvm-test`).
+[[bin]]
+name = "anastro-guest-kvm-check"
+path = "src/bin/kvm-check.rs"
+
+[dependencies]
+anastro-agent-proto = { workspace = true, features = ["tokio"] }
+anyhow.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pty-process = { version = "0.5", features = ["async"] }
+rustix = { version = "1", features = ["fs", "mount", "process", "system", "termios", "stdio"] }
+tokio-vsock = "0.7"
+
+[lints]
+workspace = true
