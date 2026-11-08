@@ -15,7 +15,9 @@ libc = "0.2"
 parking_lot = "0.12"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { version = "1", features = ["fs", "process"] }
+anastro-guest.workspace = true
+anyhow.workspace = true
+rustix = { version = "1", features = ["fs", "mount", "process"] }
 tempfile = "3"
 tokio.workspace = true
 uuid.workspace = true

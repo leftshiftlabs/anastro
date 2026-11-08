@@ -273,6 +273,8 @@ name = "anastro-dwfs-frontends"
 version = "0.1.0"
 dependencies = [
  "anastro-dwfs-engine",
+ "anastro-guest",
+ "anyhow",
  "fuser",
  "libc",
  "parking_lot",
