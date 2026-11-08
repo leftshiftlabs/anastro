@@ -42,3 +42,30 @@ fn every_operation_compiles_to_a_policy() {
     policies(&cluster_openapi(), "cluster.json").unwrap();
     policies(&node_openapi(), "node.json").unwrap();
 }
+
+#[tokio::test]
+async fn ui_dir_serves_the_app_beside_the_api() {
+    let dist = tempfile::tempdir().unwrap();
+    std::fs::write(dist.path().join("index.html"), "<div id=root></div>").unwrap();
+    let app = app(
+        AppState::default(),
+        ServeOptions {
+            ui_dir: Some(dist.path().to_owned()),
+        },
+    );
+    let get = |path: &'static str| {
+        app.clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+    };
+    for path in ["/", "/machines"] {
+        let res = get(path).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"<div id=root></div>", "{path}");
+    }
+    assert_eq!(get("/healthz").await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        get("/v1/nope").await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+}
