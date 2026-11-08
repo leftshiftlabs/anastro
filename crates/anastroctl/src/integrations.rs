@@ -76,6 +76,7 @@ pub enum AppCmd {
         #[arg(long)]
         webhook_secret: Option<std::path::PathBuf>,
     },
+    /// The app, its bot, and whether webhooks are on.
     Status,
 }
 
@@ -83,6 +84,7 @@ pub enum AppCmd {
 pub enum UserCmd {
     /// Link your GitHub account through the app, in a browser on this machine.
     Link,
+    /// The linked account, and the email commits use.
     Status,
     Unlink,
 }
@@ -98,9 +100,8 @@ pub enum ReposCmd {
         #[arg(long)]
         write: bool,
     },
-    Remove {
-        repo: String,
-    },
+    /// Remove a repository; credentials minted for it are revoked.
+    Remove { repo: String },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -174,14 +175,10 @@ pub enum SecretsCmd {
         #[arg(long)]
         write_vault: Option<String>,
     },
-    Disconnect {
-        id: String,
-    },
+    /// Disconnect: its bindings go, and machines lose those secrets.
+    Disconnect { id: String },
     /// Items in a connection's vault, by name.
-    Items {
-        connection: String,
-        vault: String,
-    },
+    Items { connection: String, vault: String },
     /// An item's fields and their references.
     Fields {
         connection: String,
@@ -198,18 +195,13 @@ pub enum SecretsCmd {
         #[arg(long)]
         connection: Option<String>,
     },
-    Unbind {
-        project: String,
-        name: String,
-    },
+    /// Remove a binding.
+    Unbind { project: String, name: String },
     /// Names, sources and when they were last resolved; never values.
-    List {
-        project: String,
-    },
+    List { project: String },
     /// Machines waiting for a binding's approval.
-    Approvals {
-        project: String,
-    },
+    Approvals { project: String },
+    /// Approve (or --deny) a machine's use of a binding.
     Approve {
         project: String,
         approval: String,
@@ -217,9 +209,8 @@ pub enum SecretsCmd {
         deny: bool,
     },
     /// What agents saved, and what waits for approval.
-    Saves {
-        project: String,
-    },
+    Saves { project: String },
+    /// Approve (or --reject) a pending save.
     ApproveSave {
         project: String,
         save: String,

@@ -240,10 +240,12 @@ pub fn manifest(
             json!({ "url": format!("{base}/v1/integrations/github/webhook"), "active": true });
         m["default_events"] = json!(["pull_request", "check_suite", "check_run", "status"]);
         m["setup_url"] = json!(format!("{base}/v1/integrations/github/setup"));
-        m["callback_urls"] = json!([format!("{base}/v1/integrations/github/user/callback")]);
     } else {
         m["hook_attributes"] = json!({ "url": "https://example.invalid/", "active": false });
     }
+    // `anastroctl github user link` listens on a loopback port: GitHub takes
+    // any port for a loopback callback.
+    m["callback_urls"] = json!(["http://127.0.0.1/callback"]);
     m
 }
 
