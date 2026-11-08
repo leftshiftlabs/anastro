@@ -1,0 +1,231 @@
+//! Boots the guest image under Cloud Hypervisor and checks the agent end to
+//! end: exec, signals with §14.6's SIGINT-then-SIGKILL, terminals, sync, the
+//! workspace, the writable root on the machine's disk, and shutdown. Run in
+//! the KVM test container by `just kvm-test`.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anastro_guest::agent_proto::ExecRequest;
+use anastro_guest::agent_proto::guest::GuestRequest;
+use anastro_guest::term::{WinSize, resize_sequence};
+use anastro_guest::testvm::{Conn, TestVm, VmConfig};
+use anyhow::{Context, bail, ensure};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::{sleep, timeout};
+
+fn cmd(command: &str) -> ExecRequest {
+    ExecRequest {
+        command: command.into(),
+        env: BTreeMap::new(),
+        cwd: None,
+        timeout_secs: None,
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let dir = PathBuf::from(std::env::var("ANASTRO_KVM_DIR").unwrap_or("/tmp/anastro-kvm".into()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let workspace = dir.join("workspace");
+    std::fs::create_dir_all(workspace.join("sub"))?;
+    std::fs::write(workspace.join("hello.txt"), "from the host\n")?;
+    let disk = dir.join("disk.img");
+    std::fs::File::create(&disk)?.set_len(1 << 30)?;
+
+    let mut cfg = VmConfig::from_env(dir.join("run"))?;
+    cfg.workspace = Some(workspace.clone());
+    cfg.disk = Some(disk);
+
+    let started = std::time::Instant::now();
+    let mut vm = TestVm::boot(&cfg).await?;
+    println!("ok boot ({:.1}s)", started.elapsed().as_secs_f64());
+
+    let result = checks(&vm, &workspace).await;
+    if let Err(e) = &result {
+        eprintln!("FAILED: {e:#}\n--- console ---\n{}", vm.console());
+        return result;
+    }
+
+    vm.call(&GuestRequest::Shutdown).await?;
+    let status = vm.wait(Duration::from_secs(20)).await?;
+    ensure!(status.success(), "cloud-hypervisor exited with {status}");
+    println!("ok shutdown");
+
+    // The root's changes are on the machine's disk: they survive a reboot.
+    let mut vm = TestVm::boot(&cfg).await?;
+    let r = vm.exec(cmd("cat /root/persisted")).await?;
+    ensure!(r.stdout == "kept\n", "after a reboot: {r:?}");
+    println!("ok disk persists across boots");
+    vm.call(&GuestRequest::Shutdown).await?;
+    vm.wait(Duration::from_secs(20)).await?;
+
+    println!("all checks passed");
+    Ok(())
+}
+
+async fn checks(vm: &TestVm, workspace: &std::path::Path) -> anyhow::Result<()> {
+    let version = vm.ping().await?;
+    println!("ok ping (anastro-guest {version})");
+
+    let r = vm.exec(cmd("echo out; echo err >&2; exit 3")).await?;
+    ensure!(
+        r.stdout == "out\n" && r.stderr == "err\n" && r.code == Some(3) && r.signal.is_none(),
+        "{r:?}"
+    );
+    println!("ok exec output and exit code");
+
+    let mut req = cmd("pwd; echo \"$FOO\"; cat hello.txt; echo $HOME");
+    req.env.insert("FOO".into(), "bar baz".into());
+    let r = vm.exec(req).await?;
+    ensure!(
+        r.stdout == "/workspace\nbar baz\nfrom the host\n/root\n",
+        "{r:?}"
+    );
+    let mut req = cmd("pwd");
+    req.cwd = Some("sub".into());
+    let r = vm.exec(req).await?;
+    ensure!(r.stdout == "/workspace/sub\n", "{r:?}");
+    println!("ok exec env and cwd");
+
+    let r = vm
+        .exec(cmd("printf 'é€😀'; head -c 3000000 /dev/zero | tr '\\0' a"))
+        .await?;
+    ensure!(
+        r.stdout.starts_with("é€😀") && r.stdout.len() == "é€😀".len() + 3_000_000,
+        "output of {} bytes",
+        r.stdout.len()
+    );
+    println!("ok exec large and multi-byte output");
+
+    let r = vm
+        .exec(cmd(
+            "echo kept > /root/persisted && touch /etc/written && grep -c ' / overlay ' /proc/mounts \
+             && git --version >/dev/null && curl --version >/dev/null && test -s /etc/ssl/certs/ca-certificates.crt && echo tools",
+        ))
+        .await?;
+    ensure!(r.stdout == "1\ntools\n" && r.code == Some(0), "{r:?}");
+    println!("ok writable overlay root, git, curl, certificates");
+
+    // §14.6: SIGINT first...
+    let mut c = vm.request(&GuestRequest::Exec(cmd("sleep 1000"))).await?;
+    sleep(Duration::from_millis(300)).await;
+    c.send(&GuestRequest::Signal { signal: 2 }).await?;
+    let r = timeout(Duration::from_secs(5), c.exec_result()).await??;
+    ensure!(r.signal == Some(2), "after SIGINT: {r:?}");
+    println!("ok SIGINT ends a command");
+
+    // ...then SIGKILL, for a command that ignores it.
+    let mut c = vm
+        .request(&GuestRequest::Exec(cmd(
+            "trap '' INT; sleep 1000; echo survived",
+        )))
+        .await?;
+    sleep(Duration::from_millis(300)).await;
+    c.send(&GuestRequest::Signal { signal: 2 }).await?;
+    ensure!(
+        timeout(Duration::from_millis(700), c.recv()).await.is_err(),
+        "it should ignore SIGINT"
+    );
+    c.send(&GuestRequest::Signal { signal: 9 }).await?;
+    let r = timeout(Duration::from_secs(5), c.exec_result()).await??;
+    ensure!(
+        r.signal == Some(9) && r.stdout.is_empty(),
+        "after SIGKILL: {r:?}"
+    );
+    println!("ok SIGKILL after an ignored SIGINT");
+
+    // A signal on a connection of its own reaches every running command.
+    let mut a = vm.request(&GuestRequest::Exec(cmd("sleep 1000"))).await?;
+    let mut b = vm
+        .request(&GuestRequest::Exec(cmd("sleep 1000 | cat")))
+        .await?;
+    sleep(Duration::from_millis(300)).await;
+    vm.call(&GuestRequest::Signal { signal: 15 }).await?;
+    for c in [&mut a, &mut b] {
+        let r = timeout(Duration::from_secs(5), c.exec_result()).await??;
+        ensure!(
+            r.signal == Some(15) || r.code == Some(143),
+            "after SIGTERM: {r:?}"
+        );
+    }
+    println!("ok signal to every running command");
+
+    let mut req = cmd("sleep 100");
+    req.timeout_secs = Some(1);
+    let r = timeout(Duration::from_secs(5), vm.exec(req)).await??;
+    ensure!(
+        r.signal == Some(9) && r.errors.iter().any(|e| e.contains("timed out")),
+        "{r:?}"
+    );
+    println!("ok exec timeout");
+
+    // Hanging up kills the command.
+    let c = vm
+        .request(&GuestRequest::Exec(cmd(
+            "echo $$ > /tmp/hangup; exec sleep 1000",
+        )))
+        .await?;
+    sleep(Duration::from_millis(300)).await;
+    drop(c);
+    sleep(Duration::from_millis(300)).await;
+    let r = vm
+        .exec(cmd(
+            "kill -0 $(cat /tmp/hangup) 2>/dev/null && echo alive || echo gone",
+        ))
+        .await?;
+    ensure!(r.stdout == "gone\n", "{r:?}");
+    println!("ok hanging up kills the command");
+
+    terminal(vm).await?;
+    println!("ok terminal, resize and exit");
+
+    vm.exec(cmd("echo synced > /workspace/synced.txt")).await?;
+    vm.call(&GuestRequest::Sync).await?;
+    let host = std::fs::read_to_string(workspace.join("synced.txt"))?;
+    ensure!(host == "synced\n", "on the host: {host:?}");
+    println!("ok sync; the workspace's writes are on the host");
+
+    Ok(())
+}
+
+async fn terminal(vm: &TestVm) -> anyhow::Result<()> {
+    let mut t = vm
+        .request(&GuestRequest::Terminal { rows: 24, cols: 80 })
+        .await?;
+    t.w.write_all(b"stty size; echo M$((40+2))\r").await?;
+    expect(&mut t, "24 80").await?;
+    expect(&mut t, "M42").await?;
+    let resize = resize_sequence(WinSize {
+        rows: 50,
+        cols: 132,
+    });
+    t.w.write_all(format!("{resize}stty size\r").as_bytes())
+        .await?;
+    expect(&mut t, "50 132").await?;
+    t.w.write_all(b"exit\r").await?;
+    let mut rest = Vec::new();
+    timeout(Duration::from_secs(5), t.r.read_to_end(&mut rest))
+        .await
+        .context("the terminal stayed open after exit")??;
+    Ok(())
+}
+
+/// Reads the terminal until `want` shows up.
+async fn expect(t: &mut Conn, want: &str) -> anyhow::Result<()> {
+    let mut seen = String::new();
+    let mut buf = [0u8; 4096];
+    timeout(Duration::from_secs(10), async {
+        while !seen.contains(want) {
+            let n = t.r.read(&mut buf).await?;
+            if n == 0 {
+                bail!("the terminal closed; it showed {seen:?}");
+            }
+            seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+        Ok(())
+    })
+    .await
+    .with_context(|| format!("waiting for {want:?}"))?
+}

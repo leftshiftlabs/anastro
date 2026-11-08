@@ -43,6 +43,7 @@
         postgresql = pkgs.postgresql_17;
 
         vmTests = import ./nix/tests { inherit pkgs; };
+        guest = import ./nix/guest { inherit pkgs; };
 
         # Every config repo in nix/clusters/ becomes a bootable dev cluster:
         # a directory of VM launchers, one per node (see nix/dev/cluster.sh).
@@ -72,9 +73,16 @@
         # Linux only: efitools.
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           secureboot-keys = pkgs.callPackage ./nix/secureboot-keys.nix { };
+          # What machines boot (§14.2): kernel, rootfs.img, cmdline.
+          guest-base = guest.base;
         };
 
-        legacyPackages = { inherit vmTests devClusters; };
+        legacyPackages = {
+          inherit vmTests devClusters;
+        }
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          inherit guest;
+        };
 
         # On Linux the VM tests are ordinary checks; on macOS run them with `just vm-test`.
         checks = lib.optionalAttrs pkgs.stdenv.isLinux (

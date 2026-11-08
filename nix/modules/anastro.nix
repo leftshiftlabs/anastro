@@ -205,6 +205,16 @@ in
       default = "/var/lib/anastro";
     };
 
+    guestBase = mkOption {
+      type = types.package;
+      default = (import ../guest { inherit pkgs; }).base;
+      defaultText = lib.literalExpression "(import ./nix/guest { inherit pkgs; }).base";
+      description = ''
+        The base guest image machines boot (§14.2): `kernel`, `rootfs.img`
+        and `cmdline`, at /etc/anastro/guest-base for the host agent.
+      '';
+    };
+
     enrolledFile = mkOption {
       type = types.str;
       default = "/var/lib/anastro-enrolled/endpoints";
@@ -270,6 +280,7 @@ in
       postgresql
     ];
     environment.variables.PATRONICTL_CONFIG_FILE = "${runDir}/patroni/patroni.yml";
+    environment.etc."anastro/guest-base".source = cfg.guestBase;
 
     # iroh is outbound/hole-punched but must be reachable directly (§11.1). The
     # cluster's own ports are open to network.private.cidr only: machined marks

@@ -43,6 +43,9 @@ just agents            # sidecar on 127.0.0.1:7445
 - Validate a config repo: `cargo run -p anastroctl -- -C examples/prod validate`
 - After changing an API or config type: `just codegen`, then commit the generated files.
 - Everything CI runs: `just check`.
+- The guest agent in a real microVM: `just kvm-test` boots the guest image (`nix/guest`) under
+  Cloud Hypervisor in a Docker container with `/dev/kvm` (on a Mac, Colima with `vmType: vz` and
+  `nestedVirtualization: true`; the image is built by the `aarch64-linux` builder).
 
 ## Local cluster (VMs)
 

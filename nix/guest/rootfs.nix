@@ -1,0 +1,96 @@
+# The guest image's root: an erofs image of a few packages' closure, with
+# `/usr/bin` linking their binaries and anastro-guest as init. Read-only:
+# init lays a writable overlay over it (crates/guest/src/init.rs).
+{
+  runCommand,
+  buildEnv,
+  closureInfo,
+  writeText,
+  erofs-utils,
+  agent,
+  bashInteractive,
+  cacert,
+  coreutils,
+  curl,
+  diffutils,
+  e2fsprogs,
+  findutils,
+  gawk,
+  gitMinimal,
+  gnugrep,
+  gnused,
+  gnutar,
+  gzip,
+  less,
+  procps,
+  which,
+  xz,
+}:
+
+let
+  env = buildEnv {
+    name = "anastro-guest-env";
+    paths = [
+      agent
+      bashInteractive
+      coreutils
+      curl
+      diffutils
+      # mkfs.ext4 for the machine's disk on its first boot.
+      e2fsprogs
+      findutils
+      gawk
+      gitMinimal
+      gnugrep
+      gnused
+      gnutar
+      gzip
+      less
+      procps
+      which
+      xz
+    ];
+    pathsToLink = [ "/bin" ];
+    ignoreCollisions = true;
+  };
+  closure = closureInfo {
+    rootPaths = [
+      env
+      cacert
+    ];
+  };
+  profile = writeText "profile" ''
+    PS1='\u@\h:\w\$ '
+    for f in /etc/profile.d/*.sh; do
+      [ -r "$f" ] && . "$f"
+    done
+    unset f
+  '';
+in
+runCommand "anastro-guest-rootfs.img"
+  {
+    nativeBuildInputs = [ erofs-utils ];
+    passthru = { inherit env; };
+    # The image holds its closure: what it names isn't needed beside it.
+    __structuredAttrs = true;
+    unsafeDiscardReferences.out = true;
+  }
+  ''
+    root=$PWD/root
+    mkdir -p $root/nix/store $root/usr $root/etc/ssl/certs $root/etc/profile.d \
+      $root/proc $root/sys $root/dev $root/run $root/tmp $root/root $root/home \
+      $root/var/tmp $root/mnt $root/workspace $root/.anastro/rw $root/.anastro/root $root/.anastro/old
+    xargs -a ${closure}/store-paths cp -a -t $root/nix/store
+    ln -s ${env}/bin $root/usr/bin
+    ln -s usr/bin $root/bin
+    ln -s usr/bin $root/sbin
+    ln -s ${cacert}/etc/ssl/certs/ca-bundle.crt $root/etc/ssl/certs/ca-certificates.crt
+    cp ${profile} $root/etc/profile
+    printf 'root:x:0:0:root:/root:/bin/bash\nnobody:x:65534:65534:nobody:/var/empty:/bin/false\n' > $root/etc/passwd
+    printf 'root:x:0:\ntty:x:5:\nnogroup:x:65534:\n' > $root/etc/group
+    printf 'ID=anastro-guest\nNAME="Anastro guest"\n' > $root/etc/os-release
+    printf '127.0.0.1 localhost\n::1 localhost\n' > $root/etc/hosts
+    chmod 1777 $root/tmp $root/var/tmp
+    chmod 0700 $root/root
+    mkfs.erofs -zlz4hc,12 --all-root -T0 -Uclear $out $root
+  ''
