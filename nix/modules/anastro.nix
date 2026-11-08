@@ -71,7 +71,8 @@ let
   # apid's socket for the agents sidecar (§14.9): it mints thread tokens
   # there. Only apid and the sidecar's group can enter the directory.
   agentsApiDir = "/run/anastro-agents-api";
-  # `local` stores (§12.1) live here: Postgres archives into the backups one.
+  # `local` stores (§12.1) live here: Postgres archives into the backups one;
+  # apid and schedd (group anastro) create and use the workspaces one.
   objectsDir = "/var/lib/anastro-objects";
 
   anastrod = lib.getExe' cfg.package "anastrod";
@@ -351,7 +352,7 @@ in
     systemd.tmpfiles.rules = [
       "d ${cfg.stateDir} 0750 anastro anastro -"
       "d ${builtins.dirOf cfg.enrolledFile} 0755 anastro anastro -"
-      "d ${objectsDir} 0755 root root -"
+      "d ${objectsDir} 0775 root anastro -"
       "d ${agentsApiDir} 0750 anastro anastro-agents -"
     ];
 
@@ -476,6 +477,7 @@ in
           cfg.stateDir
           (builtins.dirOf cfg.enrolledFile)
           agentsApiDir
+          objectsDir
         ];
         RestrictAddressFamilies = [
           "AF_INET"
@@ -551,6 +553,8 @@ in
         ];
         # keyd's admin socket: new wrapped keys and org shreds (§13.13).
         SupplementaryGroups = [ "anastro-keyd" ];
+        # A `local` workspaces store, which GC collects (§13.12).
+        ReadWritePaths = [ objectsDir ];
       };
     };
 

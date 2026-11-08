@@ -288,17 +288,25 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 }
             };
             let (store, credentials) = match (&args.dwfs_config, &args.dwfs_secrets) {
-                (Some(config), Some(secrets)) => {
-                    let dwfs = DwfsConfig::load(config)?;
-                    tracing::info!(
-                        store = dwfs.store_name,
-                        "dwfs/1 mints runners' store access"
-                    );
-                    (
-                        Some(dwfs.object_store(secrets)?),
-                        Some(dwfs.credentials(secrets)?),
-                    )
-                }
+                // A store that won't open leaves dwfs/1 without store access
+                // (leases carry no credentials, PresignPuts answers 503)
+                // rather than the API down.
+                (Some(config), Some(secrets)) => match DwfsConfig::load(config).and_then(|d| {
+                    Ok((
+                        d.object_store(secrets)?,
+                        d.credentials(secrets)?,
+                        d.store_name,
+                    ))
+                }) {
+                    Ok((store, credentials, name)) => {
+                        tracing::info!(store = name, "dwfs/1 mints runners' store access");
+                        (Some(store), Some(credentials))
+                    }
+                    Err(e) => {
+                        tracing::error!(error = format!("{e:#}"), "opening the workspaces store");
+                        (None, None)
+                    }
+                },
                 _ => (
                     args.dwfs_local_store
                         .clone()
