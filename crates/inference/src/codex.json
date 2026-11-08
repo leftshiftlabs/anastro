@@ -1,0 +1,34 @@
+{
+  "issuer": "https://auth.openai.com",
+  "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
+  "backend": "https://chatgpt.com/backend-api/codex",
+  "originator": "codex_cli_rs",
+  "refresh_scope": "openid profile email",
+  "login_ttl_seconds": 900,
+  "headers": {
+    "OpenAI-Beta": "responses=experimental"
+  },
+  "include": ["reasoning.encrypted_content"],
+  "supported_parameters": [
+    "model",
+    "instructions",
+    "input",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "reasoning",
+    "store",
+    "stream",
+    "include",
+    "prompt_cache_key",
+    "text"
+  ],
+  "models": [
+    "gpt-5.1-codex",
+    "gpt-5.1-codex-max",
+    "gpt-5.1-codex-mini",
+    "gpt-5.1",
+    "gpt-5-codex",
+    "gpt-5"
+  ]
+}
