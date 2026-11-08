@@ -63,9 +63,10 @@ pub struct Args {
     pub vm_disk: Option<PathBuf>,
 
     /// Without `--vm-disk`: cap the machines' space on the node's own disk with
-    /// a filesystem image of this size (`200G`), mounted at `--vm-dir`.
-    #[arg(long, env = "ANASTRO_VM_DIR_CAP", value_parser = parse_size)]
-    pub vm_dir_cap: Option<u64>,
+    /// a filesystem image of this size (`200G`, or `50%` of that disk), made
+    /// once and mounted at `--vm-dir`.
+    #[arg(long, env = "ANASTRO_VM_DIR_CAP")]
+    pub vm_dir_cap: Option<String>,
 
     /// Each machine's workspace is `<dir>/<machine id>`, shared into it with
     /// virtio-fs; `dwfsd` mounts workspaces there (§13.15). Default:
@@ -142,10 +143,6 @@ pub struct Args {
     pub max_memory: Option<String>,
 }
 
-fn parse_size(s: &str) -> Result<u64, String> {
-    inventory::size(s).map_err(|e| e.to_string())
-}
-
 pub async fn run(args: Args) -> anyhow::Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
@@ -182,9 +179,13 @@ mod linux {
         .context("writing the endpoint ID")?;
         tracing::info!(endpoint_id = %key.public(), "host agent identity");
 
-        storage::prepare(&args.vm_dir, args.vm_disk.as_deref(), args.vm_dir_cap)
-            .await
-            .context("preparing the machines' storage")?;
+        storage::prepare(
+            &args.vm_dir,
+            args.vm_disk.as_deref(),
+            args.vm_dir_cap.as_deref(),
+        )
+        .await
+        .context("preparing the machines' storage")?;
         let guest = match &args.guest_image {
             Some(dir) => match GuestImage::load(dir) {
                 Ok(g) => Some(g),

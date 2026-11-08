@@ -22,6 +22,12 @@ pub const PATRONI: &str = "patroni.service";
 pub const PATRONI_OTHER: &str = "patroni-other.service";
 pub const POSTGRESQL: &str = "postgresql.service";
 pub const ETCD: &str = "etcd.service";
+pub const HOSTAGENT: &str = "anastro-hostagent.service";
+/// Where machines run, capped by `node.worker.max_cpu`/`max_memory` (§2.3).
+pub const WORKLOADS: &str = "workloads.slice";
+/// Without `node.worker.vm_disk`, what machines may take of the node's own
+/// disk (§2.3).
+const VM_DIR_CAP: &str = "50%";
 
 /// Where things are in the image. Fixed per image, not per cluster.
 #[derive(Debug, Clone)]
@@ -402,6 +408,11 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         services.push(("relay".into(), RELAY.into()));
     }
 
+    if node.roles.contains(&Role::Worker) {
+        worker(node, cidr, layout, &mut files)?;
+        services.push(("hostagent".into(), HOSTAGENT.into()));
+    }
+
     let firewall = cidr.map(|cidr| {
         format!(
             "table inet anastro\ndelete table inet anastro\ntable inet anastro {{\n  chain private {{\n    type filter hook input priority -10; policy accept;\n    ip saddr {cidr} tcp dport {{ {PRIVATE_PORTS} }} meta mark set {PRIVATE_MARK}\n  }}\n}}\n"
@@ -426,6 +437,63 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         },
         walg_prefix: prefix,
     })
+}
+
+/// A worker node's host agent and the slice its machines run in (§2.3):
+/// `vm_disk` (or, without one, a capped share of the node's own disk), the
+/// caps, and the cluster's network kept out of the machines' reach.
+fn worker(
+    node: &anastro_config::Node,
+    cidr: Option<&str>,
+    layout: &Layout,
+    files: &mut Vec<File>,
+) -> anyhow::Result<()> {
+    let worker = node.worker.clone().unwrap_or_default();
+    let mut env = Vec::new();
+    match &worker.vm_disk {
+        Some(disk) => env.push(("ANASTRO_VM_DISK", disk.clone())),
+        None => env.push(("ANASTRO_VM_DIR_CAP", VM_DIR_CAP.into())),
+    }
+    if let Some(c) = &worker.max_cpu {
+        env.push(("ANASTRO_MAX_CPU", c.clone()));
+    }
+    if let Some(m) = &worker.max_memory {
+        env.push(("ANASTRO_MAX_MEMORY", m.clone()));
+    }
+    if let Some(cidr) = cidr {
+        env.push(("ANASTRO_DENY_EGRESS", cidr.to_owned()));
+    }
+    files.push(File {
+        path: layout.run_dir.join("hostagent.env"),
+        content: env_file(&env),
+        mode: 0o644,
+        group: None,
+        unit: Some(HOSTAGENT),
+    });
+    let mut slice = String::from("[Slice]\n");
+    if let Some(c) = &worker.max_cpu {
+        // CPUQuota is per CPU: 100% is one.
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+        let share = match c.trim().strip_suffix('%') {
+            Some(pct) => pct.trim().parse::<f64>().map(|p| p * cpus),
+            None => c.trim().parse::<f64>().map(|n| n * 100.0),
+        }
+        .with_context(|| format!("node.worker.max_cpu {c:?}: a share (50%) or a count"))?;
+        slice += &format!("CPUQuota={}%\n", share.round() as u64);
+    }
+    if let Some(m) = &worker.max_memory {
+        slice += &format!("MemoryMax={}\n", m.trim());
+    }
+    files.push(File {
+        path: layout
+            .unit_dir
+            .join(format!("{WORKLOADS}.d/50-anastro.conf")),
+        content: slice,
+        mode: 0o644,
+        group: None,
+        unit: None,
+    });
+    Ok(())
 }
 
 /// `apid`'s DSN in HA mode: whichever node's Postgres takes writes (§6.2).
@@ -1150,5 +1218,45 @@ mod tests {
             "max_connections = 250\n"
         );
         assert!(plan.patroni_url().is_none());
+    }
+
+    #[test]
+    fn converged_node() {
+        let mut c = cfg(r#""cp2""#, "cp2", "");
+        let node = c.node.as_mut().unwrap();
+        node.roles.push(Role::Worker);
+        node.worker = Some(anastro_config::NodeWorker {
+            max_cpu: Some("50%".into()),
+            max_memory: Some("60%".into()),
+            ..Default::default()
+        });
+        let plan = plan(&c, &layout(Path::new("/nonexistent"))).unwrap();
+        assert_eq!(
+            plan.services.last(),
+            Some(&("hostagent".to_owned(), HOSTAGENT.to_owned()))
+        );
+        assert_eq!(
+            file(&plan, "hostagent.env").content,
+            "ANASTRO_VM_DIR_CAP=\"50%\"\nANASTRO_MAX_CPU=\"50%\"\nANASTRO_MAX_MEMORY=\"60%\"\nANASTRO_DENY_EGRESS=\"10.0.0.0/24\"\n"
+        );
+        let cpus = std::thread::available_parallelism().unwrap().get() * 50;
+        assert_eq!(
+            plan.files
+                .iter()
+                .find(|f| f.path.ends_with("workloads.slice.d/50-anastro.conf"))
+                .unwrap()
+                .content,
+            format!("[Slice]\nCPUQuota={cpus}%\nMemoryMax=60%\n")
+        );
+
+        c.node.as_mut().unwrap().worker.as_mut().unwrap().max_cpu = Some("lots".into());
+        assert!(plan_err(&c).contains("max_cpu"));
+    }
+
+    fn plan_err(c: &Config) -> String {
+        format!(
+            "{:#}",
+            plan(c, &layout(Path::new("/nonexistent"))).unwrap_err()
+        )
     }
 }

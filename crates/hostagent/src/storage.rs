@@ -15,7 +15,7 @@ use crate::command;
 pub async fn prepare(
     vm_dir: &Path,
     vm_disk: Option<&Path>,
-    cap: Option<u64>,
+    cap: Option<&str>,
 ) -> anyhow::Result<()> {
     std::fs::create_dir_all(vm_dir)?;
     if vm_disk.is_none() && cap.is_none() {
@@ -26,9 +26,12 @@ pub async fn prepare(
     }
     let (source, loop_) = match (vm_disk, cap) {
         (Some(disk), _) => (disk.to_owned(), false),
-        (None, Some(size)) => {
+        (None, Some(cap)) => {
             let image = vm_dir.with_extension("img");
             if !image.exists() {
+                let parent = image.parent().unwrap_or(Path::new("/"));
+                let total = crate::inventory::disk_bytes(parent).await?;
+                let size = crate::inventory::cap(total, Some(cap)).context("--vm-dir-cap")?;
                 let tmp = image.with_extension("tmp");
                 std::fs::File::create(&tmp)?.set_len(size)?;
                 mkfs(&tmp).await?;
