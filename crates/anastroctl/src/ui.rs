@@ -304,10 +304,17 @@ impl Proxy {
             }
         };
         let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+        // The Host already checked: apid takes passkeys' relying party, and
+        // where OIDC returns, from it (`localhost` on any port).
+        let host = parts
+            .headers
+            .get(header::HOST)
+            .cloned()
+            .unwrap_or(HeaderValue::from_static("anastro"));
         let mut out = Request::builder()
             .method(parts.method)
             .uri(path)
-            .header(header::HOST, "anastro");
+            .header(header::HOST, host);
         for (k, v) in &parts.headers {
             // This device is the credential: nothing the browser holds goes on.
             let skip = match k.as_str() {
@@ -572,7 +579,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let seen: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(seen["peer"], s.device);
-        assert_eq!(seen["host"], "anastro");
+        assert_eq!(seen["host"], s.addr.to_string());
         // Nothing of the browser's goes on: the device is the credential.
         assert_eq!(seen["cookie"], false);
         assert_eq!(seen["authorization"], false);

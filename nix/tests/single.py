@@ -221,6 +221,9 @@ with subtest("web UI: built into anastrod, client routes get index.html; anastro
     me = json.loads(node1.succeed(f"curl -sf -b /tmp/ui-jar {ui}/v1/auth/whoami"))
     assert me["kind"] == "user" and me["device"] == device and me["cluster_role"] == "cluster:admin", me
     assert node1.succeed(f"curl -sf -b /tmp/ui-jar {ui}/machines") == index
+    # Passkeys take localhost, which the proxy passes on, as the relying party.
+    reg = json.loads(node1.succeed(f"curl -sf -b /tmp/ui-jar -X POST {ui}/v1/auth/passkeys/registrations"))
+    assert reg["options"]["publicKey"]["rp"]["id"] == "localhost", reg
     node1.fail(f"curl -sf '{link}'")
     node1.fail(f"curl -sf -b /tmp/ui-jar -H 'Origin: http://localhost:3000' {ui}/v1/auth/whoami")
     node1.fail(f"curl -sf -b /tmp/ui-jar -H 'Host: rebound.example' {ui}/v1/auth/whoami")
