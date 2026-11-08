@@ -1202,6 +1202,18 @@
         "operationId": "inference_usage",
         "parameters": [
           {
+            "name": "org",
+            "in": "query",
+            "description": "For signed-in devices: the org, by ID or name (or the `anastro-org` header).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
             "name": "since",
             "in": "query",
             "description": "RFC 3339; default 30 days ago.",

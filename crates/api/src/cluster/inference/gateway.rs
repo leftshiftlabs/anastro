@@ -178,6 +178,7 @@ pub(super) async fn caller(
     db: &Db,
     principal: &Principal,
     headers: &HeaderMap,
+    org: Option<&str>,
 ) -> Result<Caller, Refused> {
     let unauthorized =
         |detail: &str| Refused::new(StatusCode::UNAUTHORIZED, "invalid_token", detail);
@@ -227,7 +228,7 @@ pub(super) async fn caller(
             "send a gateway token as `Authorization: Bearer <token>` or `x-api-key`",
         ));
     };
-    let org = headers.get(ORG_HEADER).and_then(|v| v.to_str().ok());
+    let org = org.or_else(|| headers.get(ORG_HEADER).and_then(|v| v.to_str().ok()));
     let (org, _) = store::resolve_org(db, *id, org).await?.ok_or_else(|| {
         Refused::new(
             StatusCode::FORBIDDEN,
@@ -491,7 +492,7 @@ async fn serve(
 ) -> Result<Response, Refused> {
     let inf = inference(state)?;
     let db = db(state)?;
-    let caller = caller(inf, db, principal, headers).await?;
+    let caller = caller(inf, db, principal, headers, None).await?;
     let bad = |d: &str| Refused::new(StatusCode::BAD_REQUEST, "bad_request", d);
     let body: Value =
         serde_json::from_slice(&body).map_err(|_| bad("the request body must be JSON"))?;
@@ -661,7 +662,7 @@ async fn list_models(
 ) -> Result<Json<ModelList>, Refused> {
     let inf = inference(&state)?;
     let db = db(&state)?;
-    let caller = caller(inf, db, &principal, &headers).await?;
+    let caller = caller(inf, db, &principal, &headers, None).await?;
     let accounts = store::list_accounts(db, &[caller.org]).await?;
     let mut data = Vec::new();
     for account in accounts {
@@ -735,6 +736,8 @@ async fn models_of(inf: &Inference, db: &Db, account: &Account) -> Result<Vec<St
 
 #[derive(Debug, Deserialize, IntoParams)]
 struct UsageQuery {
+    /// For signed-in devices: the org, by ID or name (or the `anastro-org` header).
+    org: Option<String>,
     /// RFC 3339; default 30 days ago.
     since: Option<String>,
     /// Everyone's usage in the org: org owners and admins only.
@@ -765,7 +768,7 @@ async fn usage(
 ) -> Result<Json<Vec<UsageEntry>>, Refused> {
     let inf = inference(&state)?;
     let db = db(&state)?;
-    let caller = caller(inf, db, &principal, &headers).await?;
+    let caller = caller(inf, db, &principal, &headers, q.org.as_deref()).await?;
     let since = match q.since {
         Some(s) => OffsetDateTime::parse(&s, &time::format_description::well_known::Rfc3339)
             .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "since must be RFC 3339"))?,

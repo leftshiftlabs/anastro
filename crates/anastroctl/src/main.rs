@@ -3,6 +3,7 @@
 mod auth;
 mod bootstrap;
 mod config;
+mod inference;
 mod node;
 mod remote;
 mod secrets;
@@ -157,6 +158,11 @@ enum Cmd {
     Devices {
         #[command(subcommand)]
         cmd: DevicesCmd,
+    },
+    /// Inference accounts, gateway tokens and the local gateway proxy (§17).
+    Inference {
+        #[command(subcommand)]
+        cmd: inference::Cmd,
     },
     /// Registered control-plane nodes.
     Nodes,
@@ -786,6 +792,18 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 } => auth::revoke(&session, &device).await,
                 _ => unreachable!(),
             };
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
+        Cmd::Inference {
+            cmd: inference::Cmd::Proxy { listen, org },
+        } => {
+            inference::proxy(&client_file, cli.context.as_deref(), listen, org).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Inference { cmd } => {
+            let session = open(cli.as_operator).await?;
+            let result = inference::run(&session, cmd).await;
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
         }
