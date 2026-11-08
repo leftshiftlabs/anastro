@@ -522,10 +522,14 @@ pub enum AccessMode {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Machines {
+    /// Stop a running machine with no command, terminal or service activity
+    /// for this long (§14.2). `schedd` reads it.
     pub idle_spin_down: String,
     pub destroy_after_archive: String,
     #[serde(default)]
     pub history: MachineHistory,
+    #[serde(default)]
+    pub drain: MachineDrain,
 }
 
 impl Default for Machines {
@@ -534,8 +538,46 @@ impl Default for Machines {
             idle_spin_down: "15m".into(),
             destroy_after_archive: "7d".into(),
             history: MachineHistory::default(),
+            drain: MachineDrain::default(),
         }
     }
+}
+
+/// How a node that reboots is drained of its machines (§9.6).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MachineDrain {
+    /// Live moves at a time per draining host.
+    pub parallel: u32,
+    /// Longest a machine may be paused in a live move.
+    pub max_pause: String,
+    /// For the whole drain; the rollout halts after it.
+    pub timeout: String,
+    pub on_no_capacity: OnNoCapacity,
+    /// After a rollout, even out hosts with live moves.
+    pub rebalance: bool,
+}
+
+impl Default for MachineDrain {
+    fn default() -> Self {
+        Self {
+            parallel: 2,
+            max_pause: "1s".into(),
+            timeout: "30m".into(),
+            on_no_capacity: OnNoCapacity::Wait,
+            rebalance: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum OnNoCapacity {
+    /// Hold the drain until the machines fit elsewhere, up to `timeout`.
+    #[default]
+    Wait,
+    /// Checkpoint and stop what doesn't fit.
+    Stop,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

@@ -180,6 +180,14 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
             "postgres.upgrade.rollback_window",
             &cfg.postgres.upgrade.rollback_window,
         ),
+        ("machines.idle_spin_down", &cfg.machines.idle_spin_down),
+        (
+            "machines.destroy_after_archive",
+            &cfg.machines.destroy_after_archive,
+        ),
+        ("machines.history.keep_age", &cfg.machines.history.keep_age),
+        ("machines.drain.max_pause", &cfg.machines.drain.max_pause),
+        ("machines.drain.timeout", &cfg.machines.drain.timeout),
     ] {
         duration(path, value, &mut err);
     }
