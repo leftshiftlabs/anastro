@@ -146,6 +146,15 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_RESET_ERASE", value_delimiter = ',')]
     reset_erase: Vec<PathBuf>,
 
+    /// On a worker node: the host agent's endpoint ID (`iroh.id` here), which
+    /// `machined` vouches for with the node's key (§2.3).
+    #[arg(long, env = "ANASTRO_HOSTAGENT_STATE", default_value = anastro_hostagent::STATE_DIR)]
+    hostagent_state: PathBuf,
+
+    /// Where the host agent reads that proof.
+    #[arg(long, env = "ANASTRO_HOSTAGENT_PROOF", default_value = anastro_hostagent::PROOF)]
+    hostagent_proof: PathBuf,
+
     /// Accept iroh connections from endpoints that aren't enrolled. They are still
     /// anonymous to both APIs. Local development only.
     #[arg(long)]
@@ -283,6 +292,17 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         services::reconcile(plan, layout)
             .await
             .context("starting the node's services")?;
+    }
+
+    if args.manage_services {
+        crate::hostagent::Proof {
+            key: key.clone(),
+            store: store.clone(),
+            listen: args.iroh_listen,
+            id_file: args.hostagent_state.join("iroh.id"),
+            proof_file: args.hostagent_proof.clone(),
+        }
+        .spawn();
     }
 
     let mut state = node_state(&args, config.as_ref(), plan.as_ref(), layout, store)?;

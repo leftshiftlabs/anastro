@@ -2,6 +2,7 @@
 
 mod apid;
 mod enrollment;
+mod hostagent;
 mod machined;
 mod relay;
 
@@ -34,8 +35,8 @@ enum Role {
     Opd,
     /// iroh relay for enrolled endpoints, behind Cloudflare Tunnel (§11.3).
     Relay(relay::Args),
-    /// Worker host agent.
-    Hostagent,
+    /// Worker host agent: runs machines as Cloud Hypervisor microVMs (§2.3).
+    Hostagent(Box<anastro_hostagent::Args>),
     /// DWFS runner engine.
     Dwfsd,
 }
@@ -52,15 +53,17 @@ async fn main() -> anyhow::Result<()> {
         Role::Apid(args) => apid::run(args).await,
         Role::Relay(args) => relay::run(args).await,
         Role::Machined(args) => machined::run(*args).await,
+        Role::Hostagent(args) => anastro_hostagent::run(*args).await,
         other => {
             let name = match other {
                 Role::Schedd => "schedd",
                 Role::Secretd => "secretd",
                 Role::Keyd => "keyd",
                 Role::Opd => "opd",
-                Role::Hostagent => "hostagent",
                 Role::Dwfsd => "dwfsd",
-                Role::Apid(_) | Role::Relay(_) | Role::Machined(_) => unreachable!(),
+                Role::Apid(_) | Role::Relay(_) | Role::Machined(_) | Role::Hostagent(_) => {
+                    unreachable!()
+                }
             };
             anyhow::bail!("role `{name}` is not implemented yet")
         }
