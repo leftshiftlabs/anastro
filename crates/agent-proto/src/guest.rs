@@ -17,15 +17,10 @@ pub enum GuestRequest {
     /// Answered by [`GuestEvent::Exec`] frames until its exit. The host agent
     /// may send [`GuestRequest::Signal`] frames on the same connection.
     Exec(ExecRequest),
-    Signal {
-        signal: i32,
-    },
+    Signal { signal: i32 },
     /// A login shell on a PTY: then raw bytes both ways. The host agent sends
     /// window sizes as `\x1b[8;<rows>;<cols>t` in its byte stream.
-    Terminal {
-        rows: u16,
-        cols: u16,
-    },
+    Terminal { rows: u16, cols: u16 },
     /// Flush every filesystem (`syncfs`), for checkpoints (§13.7).
     Sync,
     /// Power off cleanly.
