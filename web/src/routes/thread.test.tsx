@@ -1,0 +1,167 @@
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { beforeEach, expect, test, vi } from "vitest";
+import type { Approval } from "@/api/types";
+import { FakeEventSource, fakeApi, machine, renderApp, signedIn, thread } from "@/test/fake-api";
+
+const entries = {
+  entries: [
+    {
+      conversation_id: 1,
+      entry: {
+        id: 4,
+        kind: "anastro.approval",
+        data: { id: "a1", tool: "bash", summary: "auth-repro$ git push origin fix-auth", status: "pending" },
+      },
+    },
+    {
+      conversation_id: 1,
+      entry: {
+        id: 3,
+        kind: "pi.tool-result",
+        model: [
+          {
+            role: "toolResult",
+            toolCallId: "c1",
+            toolName: "bash",
+            isError: false,
+            content: [{ type: "text", text: "1 failed" }],
+            details: { exit_code: 0, fs_before: "fs_0001", fs_after: "a91c0ffee123456" },
+          },
+        ],
+      },
+    },
+    {
+      conversation_id: 1,
+      entry: {
+        id: 2,
+        kind: "pi.assistant",
+        model: [
+          {
+            role: "assistant",
+            content: [
+              { type: "text", text: "Plan: 1. reproduce" },
+              { type: "toolCall", id: "c1", name: "bash", arguments: { machine: "auth-repro", command: "pnpm test" } },
+            ],
+          },
+        ],
+      },
+    },
+    { conversation_id: 1, entry: { id: 1, kind: "pi.user", model: [{ role: "user", content: "The auth test fails ~1 in 10" }] } },
+  ],
+  next_before: null,
+};
+
+const approval: Approval = {
+  id: "a1",
+  tool: "bash",
+  summary: "auth-repro$ git push origin fix-auth",
+  args: {},
+  status: "pending",
+  requested_at: 0,
+};
+
+beforeEach(() => {
+  FakeEventSource.instances = [];
+  vi.stubGlobal("EventSource", FakeEventSource);
+  vi.stubGlobal("confirm", () => true);
+});
+
+function setup(status: "idle" | "running" | "waiting" = "waiting", machines = [machine()]) {
+  return fakeApi({
+    ...signedIn,
+    "GET /v1/threads/:id": thread({ status }, { pending_approvals: [approval] }),
+    "GET /v1/threads/:id/entries": entries,
+    "GET /v1/machines": (c: { query: URLSearchParams }) => (c.query.get("thread") ? machines : []),
+    "POST /v1/threads/:id/approvals/:approval": { ...approval, status: "approved" },
+    "POST /v1/threads/:id/steer": { submission_id: 1 },
+    "POST /v1/threads/:id/messages": { submission_id: 2 },
+    "POST /v1/threads/:id/rollback": {},
+    "POST /v1/threads/:id/fork": { thread: thread({ id: "t2", title: "Fork" }), machines: [] },
+  });
+}
+
+test("shows the log as turns, with tool calls, snapshots and the pending approval", async () => {
+  const api = setup();
+  renderApp("/projects/p1/threads/t1");
+  expect(await screen.findByText("The auth test fails ~1 in 10")).toBeInTheDocument();
+  expect(screen.getByText("Plan: 1. reproduce")).toBeInTheDocument();
+  expect(screen.getByText("auth-repro pnpm test")).toBeInTheDocument();
+  // The committing step's machine and snapshot.
+  expect(screen.getByText(/auth-repro a91c0ffee123… ✓/)).toBeInTheDocument();
+  // The machine chip in the header.
+  expect(await screen.findByRole("button", { name: /auth-repro.*running on cp1/ })).toBeInTheDocument();
+
+  const card = screen.getByRole("group", { name: "Approval" });
+  expect(within(card).getByText("auth-repro$ git push origin fix-auth")).toBeInTheDocument();
+  fireEvent.click(within(card).getByRole("button", { name: "Always allow" }));
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/approvals/a1")).toHaveLength(1));
+  expect(api.find("POST", "/v1/threads/t1/approvals/a1")[0].body).toEqual({ decision: "approve", remember: true });
+});
+
+test("follows the event stream from the newest entry", async () => {
+  setup("idle");
+  renderApp("/projects/p1/threads/t1");
+  await screen.findByText("The auth test fails ~1 in 10");
+  await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+  const events = FakeEventSource.instances[0];
+  expect(events.url).toBe("/v1/threads/t1/events?after=4");
+
+  act(() => events.emit("entry", { conversation_id: 1, entry: { id: 5, kind: "pi.user", model: [{ role: "user", content: "try again" }] } }));
+  expect(await screen.findByText("try again")).toBeInTheDocument();
+
+  act(() =>
+    events.emit("live", {
+      conversation_id: 1,
+      live: { run: {}, generation: { message: { role: "assistant", content: [{ type: "text", text: "Looking at it" }] } } },
+    }),
+  );
+  expect(await screen.findByText("Looking at it")).toBeInTheDocument();
+
+  act(() => events.emit("status", { status: "running", conversation_id: 1, pending_approvals: [], branches: [] }));
+  expect(await screen.findByPlaceholderText("Steer…")).toBeInTheDocument();
+  expect(screen.queryByRole("group", { name: "Approval" })).not.toBeInTheDocument();
+});
+
+test("sending replies when idle and steers when busy", async () => {
+  const api = setup("idle");
+  const view = renderApp("/projects/p1/threads/t1");
+  const box = await screen.findByRole("textbox", { name: "Message" });
+  fireEvent.change(box, { target: { value: "and the e2e ones" } });
+  fireEvent.keyDown(box, { key: "Enter", metaKey: true });
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/messages")).toHaveLength(1));
+  expect(api.find("POST", "/v1/threads/t1/messages")[0].body).toMatchObject({ message: "and the e2e ones" });
+  expect(box).toHaveValue("");
+  view.unmount();
+
+  const busy = setup("running");
+  renderApp("/projects/p1/threads/t1");
+  const steer = await screen.findByPlaceholderText("Steer…");
+  fireEvent.change(steer, { target: { value: "stop, wrong file" } });
+  fireEvent.keyDown(steer, { key: "Enter", altKey: true });
+  fireEvent.change(steer, { target: { value: "also check CI" } });
+  fireEvent.keyDown(steer, { key: "Enter", ctrlKey: true });
+  await waitFor(() => expect(busy.find("POST", "/v1/threads/t1/steer")).toHaveLength(2));
+  expect(busy.find("POST", "/v1/threads/t1/steer").map((c) => c.body)).toMatchObject([
+    { message: "stop, wrong file", mode: "interrupt" },
+    { message: "also check CI", mode: "next_round" },
+  ]);
+});
+
+test("rolls back to an entry and forks from one", async () => {
+  const api = setup("idle");
+  const { router } = renderApp("/projects/p1/threads/t1");
+  await screen.findByText("The auth test fails ~1 in 10");
+  fireEvent.click(screen.getAllByRole("button", { name: "Rollback to here" })[0]);
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/rollback")).toHaveLength(1));
+  expect(api.find("POST", "/v1/threads/t1/rollback")[0].body).toEqual({ to_entry: 1 });
+
+  fireEvent.click(screen.getAllByRole("button", { name: "Fork from here" })[1]);
+  await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1/threads/t2"));
+  expect(api.find("POST", "/v1/threads/t1/fork")[0].body).toEqual({ at_entry: 2 });
+});
+
+test("says which machine is resuming, and where", async () => {
+  setup("idle", [machine({ state: "starting", generation: 3, node: "cp2" })]);
+  renderApp("/projects/p1/threads/t1");
+  expect(await screen.findByRole("status")).toHaveTextContent("resuming auth-repro on cp2…");
+});

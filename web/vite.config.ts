@@ -10,7 +10,8 @@ export default defineConfig({
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   server: {
     proxy: {
-      "/v1": apid,
+      // `ws` for machine terminals (§15.3).
+      "/v1": { target: apid, ws: true },
       "/api": apid,
       "/healthz": apid,
     },
@@ -19,5 +20,6 @@ export default defineConfig({
     environment: "jsdom",
     globals: true,
     setupFiles: ["./src/test-setup.ts"],
+    include: ["src/**/*.test.{ts,tsx}"],
   },
 });

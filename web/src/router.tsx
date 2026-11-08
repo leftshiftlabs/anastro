@@ -1,17 +1,136 @@
-import { createRootRoute, createRoute, createRouter } from "@tanstack/react-router";
+import { MutationCache, QueryCache, QueryClient, useQuery } from "@tanstack/react-query";
+import {
+  type RouterHistory,
+  createRootRouteWithContext,
+  createRoute,
+  createRouter,
+  Outlet,
+  redirect,
+  useNavigate,
+} from "@tanstack/react-router";
+import { ApiError } from "./api/client";
+import { projectsQuery, whoamiQuery } from "./api/queries";
 import { Shell } from "./components/shell";
-import { Home } from "./routes/home";
+import { Rows } from "./components/ui/skeleton";
+import { Home, NewThread } from "./routes/home";
+import { Machines, type MachinesSearch } from "./routes/machines";
+import { Fleet, Sessions } from "./routes/ops";
+import { SignIn } from "./routes/sign-in";
+import { ThreadView } from "./routes/thread";
 
-const rootRoute = createRootRoute({ component: Shell });
+type Context = { queryClient: QueryClient };
 
-const homeRoute = createRoute({ getParentRoute: () => rootRoute, path: "/", component: Home });
+const rootRoute = createRootRouteWithContext<Context>()({ component: Outlet });
 
-const routeTree = rootRoute.addChildren([homeRoute]);
+const signInRoute = createRoute({ getParentRoute: () => rootRoute, path: "/sign-in", component: SignIn });
 
-export const router = createRouter({ routeTree, defaultPreload: "intent" });
+// Everything else needs a signed-in user (§18.2).
+const appRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  id: "app",
+  component: Shell,
+  beforeLoad: async ({ context }) => {
+    const me = await context.queryClient.ensureQueryData(whoamiQuery);
+    if (me.kind !== "user") throw redirect({ to: "/sign-in" });
+  },
+});
+
+const homeRoute = createRoute({ getParentRoute: () => appRoute, path: "/", component: Home });
+
+function useProject(projectId: string) {
+  return useQuery(projectsQuery).data?.find((p) => p.id === projectId);
+}
+
+const projectRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: "/projects/$projectId",
+  component: function ProjectPage() {
+    const { projectId } = projectRoute.useParams();
+    const project = useProject(projectId);
+    return project ? <NewThread project={project} /> : <Loading />;
+  },
+});
+
+const threadRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: "/projects/$projectId/threads/$threadId",
+  component: function ThreadPage() {
+    const { projectId, threadId } = threadRoute.useParams();
+    return <ThreadView key={threadId} projectId={projectId} threadId={threadId} />;
+  },
+});
+
+const machinesRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: "/machines",
+  validateSearch: (s: Record<string, unknown>): MachinesSearch => ({
+    project: typeof s.project === "string" ? s.project : undefined,
+    attached: typeof s.attached === "boolean" ? s.attached : undefined,
+    state: typeof s.state === "string" ? (s.state as MachinesSearch["state"]) : undefined,
+    creator: s.creator === "thread" || s.creator === "direct" ? s.creator : undefined,
+    mine: s.mine === true ? true : undefined,
+  }),
+  component: function MachinesPage() {
+    const search = machinesRoute.useSearch();
+    const navigate = useNavigate();
+    return <Machines search={search} setSearch={(s) => void navigate({ to: "/machines", search: s })} />;
+  },
+});
+
+const fleetRoute = createRoute({ getParentRoute: () => appRoute, path: "/fleet", component: Fleet });
+const settingsRoute = createRoute({ getParentRoute: () => appRoute, path: "/settings", component: Sessions });
+
+function Loading() {
+  return (
+    <div className="p-4">
+      <Rows />
+    </div>
+  );
+}
+
+function Failed({ error, reset }: { error: unknown; reset(): void }) {
+  return (
+    <div className="space-y-2 p-6" role="alert">
+      <p className="font-medium">Something went wrong</p>
+      <pre className="text-xs whitespace-pre-wrap text-muted">{error instanceof Error ? error.message : String(error)}</pre>
+      <button type="button" className="text-accent" onClick={reset}>
+        Try again
+      </button>
+    </div>
+  );
+}
+
+const routeTree = rootRoute.addChildren([
+  signInRoute,
+  appRoute.addChildren([homeRoute, projectRoute, threadRoute, machinesRoute, fleetRoute, settingsRoute]),
+]);
+
+/** The query client and router together: a 401 anywhere means signing in again. */
+export function createApp(history?: RouterHistory) {
+  const onError = (e: unknown) => {
+    if (e instanceof ApiError && e.status === 401) {
+      queryClient.setQueryData(whoamiQuery.queryKey, { kind: "anonymous" });
+      void router.navigate({ to: "/sign-in" });
+    }
+  };
+  const queryClient = new QueryClient({
+    queryCache: new QueryCache({ onError }),
+    mutationCache: new MutationCache({ onError }),
+    defaultOptions: { queries: { retry: (n, e) => !(e instanceof ApiError && e.status < 500) && n < 2 } },
+  });
+  const router = createRouter({
+    routeTree,
+    history,
+    context: { queryClient },
+    defaultPreload: "intent",
+    defaultPendingComponent: Loading,
+    defaultErrorComponent: Failed,
+  });
+  return { queryClient, router };
+}
 
 declare module "@tanstack/react-router" {
   interface Register {
-    router: typeof router;
+    router: ReturnType<typeof createApp>["router"];
   }
 }
