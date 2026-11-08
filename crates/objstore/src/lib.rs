@@ -1,0 +1,283 @@
+//! Named object stores (§12): a `[storage.<name>]` as an `object_store`
+//! client, the object layout, runners' lease-scoped credentials and
+//! per-pack presigned PUTs (§12.3), and the store checks and migration
+//! `anastroctl storage` runs on a node (§12.4).
+//!
+//! Root credentials come from the node's secrets and stay on the control
+//! plane: `schedd` collects garbage with them, `apid` mints and presigns with
+//! them. Runners only ever hold a [`TempCredentials`] and [`PresignedPut`]s.
+
+mod check;
+mod mint;
+mod readonly;
+pub mod sigv4;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use anastro_config::{Store, StoreProvider};
+use anyhow::{Context, bail};
+use object_store::aws::AmazonS3Builder;
+use object_store::local::LocalFileSystem;
+use object_store::prefix::PrefixStore;
+use uuid::Uuid;
+
+pub use anastro_api_types::storage::{PresignedPut, TempCredentials};
+pub use check::{Migrated, migrate, test_store};
+pub use mint::Minter;
+pub use object_store::{self, ObjectStore, ObjectStoreExt};
+pub use readonly::ReadOnly;
+
+/// An org's objects in the workspaces store (§12.2).
+pub fn org_prefix(org: Uuid) -> String {
+    format!("o/{org}/")
+}
+
+/// A pack: `pack_id` is BLAKE3 of its bytes, hex.
+pub fn pack_key(org: Uuid, pack_id: &str) -> String {
+    format!("o/{org}/packs/{pack_id}")
+}
+
+/// A snapshot's ref manifest and snapshot object.
+pub fn snapshot_key(org: Uuid, snapshot: &str) -> String {
+    format!("o/{org}/snap/{snapshot}")
+}
+
+/// A large Pi Durable payload (§6.6).
+pub fn payload_key(org: Uuid, digest: &str) -> String {
+    format!("o/{org}/pd/{digest}")
+}
+
+/// A store with its root credentials, as the control plane holds it.
+#[derive(Clone)]
+pub struct Root {
+    pub name: String,
+    pub config: Store,
+    access_key_id: Option<String>,
+    secret_access_key: Option<String>,
+}
+
+impl std::fmt::Debug for Root {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Root")
+            .field("name", &self.name)
+            .field("provider", &self.config.provider)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Root {
+    /// `[storage.<name>]` with its credentials from the secrets directory
+    /// (`secret:a/b` is `<secrets>/a/b`).
+    pub fn load(name: &str, config: &Store, secrets: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            name: name.to_owned(),
+            config: config.clone(),
+            access_key_id: config
+                .access_key_id
+                .as_ref()
+                .map(|s| read_secret(secrets, s))
+                .transpose()?,
+            secret_access_key: config
+                .secret_access_key
+                .as_ref()
+                .map(|s| read_secret(secrets, s))
+                .transpose()?,
+        })
+    }
+
+    /// A store from the config by name.
+    pub fn from_config(
+        cfg: &anastro_config::Config,
+        name: &str,
+        secrets: &Path,
+    ) -> anyhow::Result<Self> {
+        let store = cfg
+            .storage
+            .get(name)
+            .with_context(|| format!("no [storage.{name}]"))?;
+        Self::load(name, store, secrets)
+    }
+
+    /// The store under its prefix, with the root credentials. A `read_only`
+    /// store refuses every write.
+    pub fn object_store(&self) -> anyhow::Result<Arc<dyn ObjectStore>> {
+        let store: Arc<dyn ObjectStore> = match self.config.provider {
+            StoreProvider::Local => {
+                Arc::new(local(self.config.path.as_deref().with_context(|| {
+                    format!("storage.{} has no path", self.name)
+                })?)?)
+            }
+            StoreProvider::R2 | StoreProvider::S3 => {
+                let (Some(key), Some(secret)) = (&self.access_key_id, &self.secret_access_key)
+                else {
+                    bail!("storage.{} has no credentials", self.name);
+                };
+                let s3 = s3(
+                    &self.s3_endpoint()?,
+                    self.config.region(),
+                    self.bucket()?,
+                    self.config.path_style(),
+                    key,
+                    secret,
+                    None,
+                )?;
+                prefixed(s3, self.config.prefix())
+            }
+        };
+        Ok(if self.config.read_only {
+            Arc::new(ReadOnly::new(store))
+        } else {
+            store
+        })
+    }
+
+    pub(crate) fn bucket(&self) -> anyhow::Result<&str> {
+        self.config
+            .bucket
+            .as_deref()
+            .with_context(|| format!("storage.{} has no bucket", self.name))
+    }
+
+    pub(crate) fn s3_endpoint(&self) -> anyhow::Result<String> {
+        self.config
+            .s3_endpoint()
+            .with_context(|| format!("storage.{} has no S3 endpoint", self.name))
+    }
+
+    pub(crate) fn sigv4(&self) -> anyhow::Result<sigv4::Credentials<'_>> {
+        match (&self.access_key_id, &self.secret_access_key) {
+            (Some(k), Some(s)) => Ok(sigv4::Credentials {
+                access_key_id: k,
+                secret_access_key: s,
+                session_token: None,
+            }),
+            _ => bail!("storage.{} has no credentials", self.name),
+        }
+    }
+}
+
+/// What a runner reads with its lease's credentials: the org's objects only,
+/// read-only. Keys are relative to the org's prefix (`packs/<id>`).
+pub fn reader(creds: &TempCredentials) -> anyhow::Result<Arc<dyn ObjectStore>> {
+    let store = match creds {
+        TempCredentials::S3 {
+            endpoint,
+            region,
+            bucket,
+            prefix,
+            path_style,
+            access_key_id,
+            secret_access_key,
+            session_token,
+            ..
+        } => prefixed(
+            s3(
+                endpoint,
+                region,
+                bucket,
+                *path_style,
+                access_key_id,
+                secret_access_key,
+                session_token.as_deref(),
+            )?,
+            prefix,
+        ),
+        TempCredentials::Local { path, prefix, .. } => {
+            Arc::new(local(&Path::new(path).join(prefix).to_string_lossy())?)
+        }
+    };
+    Ok(Arc::new(ReadOnly::new(store)))
+}
+
+/// Store one pack through a presigned PUT. A pack already stored (the URL
+/// can't overwrite it) counts as stored: pack IDs are content hashes.
+pub async fn put_presigned(
+    http: &reqwest::Client,
+    put: &PresignedPut,
+    body: bytes::Bytes,
+) -> anyhow::Result<()> {
+    if put.expires_at <= time::OffsetDateTime::now_utc() {
+        bail!("the presigned PUT for {} has expired", put.pack_id);
+    }
+    if let Some(path) = put.url.strip_prefix("file://") {
+        return put_file(Path::new(path), &body);
+    }
+    let mut req = http.put(&put.url).body(body);
+    for (k, v) in &put.headers {
+        req = req.header(k, v);
+    }
+    let resp = req.send().await.context("uploading a pack")?;
+    match resp.status() {
+        s if s.is_success() => Ok(()),
+        reqwest::StatusCode::PRECONDITION_FAILED => Ok(()),
+        s => bail!(
+            "uploading pack {}: {s}: {}",
+            put.pack_id,
+            resp.text().await.unwrap_or_default()
+        ),
+    }
+}
+
+/// A `local` store's equivalent of a conditional PUT: written beside, then
+/// linked into place only if nothing is there.
+fn put_file(path: &Path, body: &[u8]) -> anyhow::Result<()> {
+    let dir = path.parent().context("a pack path has a directory")?;
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".{}.tmp", Uuid::now_v7()));
+    std::fs::write(&tmp, body)?;
+    std::fs::File::open(&tmp)?.sync_all()?;
+    let linked = std::fs::hard_link(&tmp, path);
+    std::fs::remove_file(&tmp).ok();
+    match linked {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("writing {}", path.display())),
+    }
+}
+
+pub(crate) fn s3(
+    endpoint: &str,
+    region: &str,
+    bucket: &str,
+    path_style: bool,
+    key: &str,
+    secret: &str,
+    token: Option<&str>,
+) -> anyhow::Result<Arc<dyn ObjectStore>> {
+    let mut b = AmazonS3Builder::new()
+        .with_endpoint(endpoint)
+        .with_region(region)
+        .with_bucket_name(bucket)
+        .with_access_key_id(key)
+        .with_secret_access_key(secret)
+        .with_virtual_hosted_style_request(!path_style)
+        .with_allow_http(endpoint.starts_with("http://"));
+    if let Some(token) = token {
+        b = b.with_token(token);
+    }
+    Ok(Arc::new(b.build()?))
+}
+
+fn prefixed(store: Arc<dyn ObjectStore>, prefix: &str) -> Arc<dyn ObjectStore> {
+    if prefix.trim_matches('/').is_empty() {
+        store
+    } else {
+        Arc::new(PrefixStore::new(store, prefix.trim_end_matches('/')))
+    }
+}
+
+fn local(path: &str) -> anyhow::Result<LocalFileSystem> {
+    std::fs::create_dir_all(path).with_context(|| format!("creating {path}"))?;
+    Ok(LocalFileSystem::new_with_prefix(path)?)
+}
+
+pub(crate) fn read_secret(
+    dir: &Path,
+    secret: &anastro_config::SecretRef,
+) -> anyhow::Result<String> {
+    let path = dir.join(secret.path());
+    std::fs::read_to_string(&path)
+        .map(|s| s.trim_end().to_owned())
+        .with_context(|| format!("{secret}: reading {}", path.display()))
+}

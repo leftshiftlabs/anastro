@@ -15,6 +15,7 @@ anastro-api-types = { path = "crates/api-types" }
 anastro-config = { path = "crates/config" }
 anastro-db = { path = "crates/db" }
 anastro-iroh-transport = { path = "crates/iroh-transport" }
+anastro-objstore = { path = "crates/objstore" }
 anastro-telemetry = { path = "crates/telemetry" }
 
 anyhow = "1"
