@@ -17,6 +17,8 @@ rustPlatform.buildRustPackage {
       ../Cargo.toml
       ../Cargo.lock
       ../crates
+      # The agents client is generated from it at build time (§14.9).
+      ../api/openapi/agents.json
     ];
   };
   cargoLock.lockFile = ../Cargo.lock;
