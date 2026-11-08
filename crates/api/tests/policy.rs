@@ -257,6 +257,83 @@ fn roles_stay_with_their_resource() {
     ));
 }
 
+/// Sensitive actions need a recent strong sign-in; new credentials a recent
+/// one of any kind (§18.2). Devices prove themselves on every request.
+#[test]
+fn sensitive_actions_need_fresh_auth() {
+    use anastro_api::auth::policy::{Freshness, Verdict};
+    use std::time::Duration;
+    let policies = Policies::from_spec_with_rules(&cluster_openapi(), CLUSTER_RULES).unwrap();
+    let alice = user(None);
+    let auth = |method: &str, age: u64| Freshness {
+        method: method.into(),
+        age: Duration::from_secs(age),
+        step_up: Duration::from_secs(300),
+    };
+    let decide = |op: &str, f: Freshness| policies.verdict(&alice, op, None, &f);
+    for op in [
+        "approve_device_login",
+        "approve_web_login",
+        "remove_passkey",
+    ] {
+        assert_eq!(decide(op, auth("device_key", 0)), Verdict::Allow, "{op}");
+        assert_eq!(decide(op, auth("passkey", 299)), Verdict::Allow, "{op}");
+        assert_eq!(decide(op, auth("oidc", 10)), Verdict::Allow, "{op}");
+        assert_eq!(decide(op, auth("passkey", 300)), Verdict::StepUp, "{op}");
+        assert_eq!(decide(op, auth("device_code", 0)), Verdict::StepUp, "{op}");
+    }
+    assert_eq!(
+        decide("start_passkey_registration", auth("device_code", 10)),
+        Verdict::Allow
+    );
+    assert_eq!(
+        decide("start_passkey_registration", auth("device_code", 900)),
+        Verdict::StepUp
+    );
+    // Everything else is as fresh as the session is.
+    assert_eq!(
+        decide("list_orgs", auth("device_code", 86400)),
+        Verdict::Allow
+    );
+    // A denial no sign-in would turn around isn't a step-up.
+    let mine = resource(Kind::Project, true);
+    let viewer = Access {
+        org: None,
+        project: Some("viewer".into()),
+        in_project: true,
+    };
+    let scope = Scope {
+        resource: &mine,
+        access: &viewer,
+    };
+    assert_eq!(
+        policies.verdict(
+            &alice,
+            "delete_project",
+            Some(scope),
+            &auth("device_code", 0)
+        ),
+        Verdict::Deny
+    );
+    let owner = Access {
+        project: Some("owner".into()),
+        ..viewer.clone()
+    };
+    let scope = Scope {
+        resource: &mine,
+        access: &owner,
+    };
+    assert_eq!(
+        policies.verdict(
+            &alice,
+            "delete_project",
+            Some(scope),
+            &auth("device_code", 0)
+        ),
+        Verdict::StepUp
+    );
+}
+
 fn spec(path: &str, extensions: serde_json::Value) -> utoipa::openapi::OpenApi {
     let mut op = serde_json::json!({ "operationId": "op", "responses": {} });
     op.as_object_mut()

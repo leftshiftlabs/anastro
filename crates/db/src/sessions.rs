@@ -6,6 +6,7 @@
 //! secret are random and stored as SHA-256 hashes.
 
 use sha2::{Digest, Sha256};
+use sqlx::{Postgres, Transaction};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
@@ -22,16 +23,149 @@ pub const MAX_AGE: Duration = Duration::days(7);
 /// session isn't a write per request.
 const TOUCH_EVERY: Duration = Duration::minutes(1);
 
-fn hash(token: &str) -> Vec<u8> {
+/// `[auth] session_idle` and `session_max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lifetimes {
+    pub idle: Duration,
+    pub max: Duration,
+}
+
+impl Default for Lifetimes {
+    fn default() -> Self {
+        Self {
+            idle: IDLE,
+            max: MAX_AGE,
+        }
+    }
+}
+
+/// How a session last proved its user (§18.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMethod {
+    /// A code a signed-in device approved.
+    DeviceCode,
+    Passkey,
+    Oidc,
+}
+
+impl AuthMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DeviceCode => "device_code",
+            Self::Passkey => "passkey",
+            Self::Oidc => "oidc",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "passkey" => Self::Passkey,
+            "oidc" => Self::Oidc,
+            _ => Self::DeviceCode,
+        }
+    }
+}
+
+pub(crate) fn hash(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
-fn random(prefix: &str) -> String {
+pub(crate) fn random(prefix: &str) -> String {
     format!(
         "{prefix}{}{}",
         Uuid::new_v4().simple(),
         Uuid::new_v4().simple()
     )
+}
+
+/// A new session's ID, cookie token and end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSession {
+    pub id: Uuid,
+    pub token: String,
+    pub expires_at: OffsetDateTime,
+}
+
+/// Start a session for `user`, signed in by `method`. `approved_by` says what
+/// vouched for it: the approving device, `passkey:<name>`, `oidc:<provider>`.
+pub async fn create(
+    tx: &mut Transaction<'_, Postgres>,
+    user: Uuid,
+    name: &str,
+    approved_by: &str,
+    method: AuthMethod,
+    lifetimes: Lifetimes,
+) -> Result<NewSession, sqlx::Error> {
+    let id = Uuid::now_v7();
+    let token = random(TOKEN_PREFIX);
+    let expires_at = OffsetDateTime::now_utc() + lifetimes.max;
+    sqlx::query(
+        "insert into auth.web_sessions (id, user_id, token_hash, name, approved_by, expires_at, auth_method, auth_at) \
+         values ($1, $2, $3, $4, $5, $6, $7, now())",
+    )
+    .bind(id)
+    .bind(user)
+    .bind(hash(&token))
+    .bind(name)
+    .bind(approved_by)
+    .bind(expires_at)
+    .bind(method.as_str())
+    .execute(&mut **tx)
+    .await?;
+    emit_event(
+        &mut **tx,
+        "web_session.created",
+        &format!("user:{user}"),
+        serde_json::json!({ "session": id, "name": name, "device": approved_by, "method": method.as_str() }),
+    )
+    .await?;
+    Ok(NewSession {
+        id,
+        token,
+        expires_at,
+    })
+}
+
+/// Record a fresh sign-in on `user`'s live session `id` (step-up, §18.2).
+/// False if it isn't theirs or has ended.
+pub async fn reauthenticate(
+    tx: &mut Transaction<'_, Postgres>,
+    user: Uuid,
+    id: Uuid,
+    method: AuthMethod,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "update auth.web_sessions set auth_method = $3, auth_at = now(), last_seen_at = now() \
+         where id = $1 and user_id = $2 and revoked_at is null and expires_at > now()",
+    )
+    .bind(id)
+    .bind(user)
+    .bind(method.as_str())
+    .execute(&mut **tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if done {
+        emit_event(
+            &mut **tx,
+            "web_session.reauthenticated",
+            &format!("user:{user}"),
+            serde_json::json!({ "session": id, "method": method.as_str() }),
+        )
+        .await?;
+    }
+    Ok(done)
+}
+
+/// Whether `user` exists and isn't disabled.
+pub async fn enabled(tx: &mut Transaction<'_, Postgres>, user: Uuid) -> Result<bool, sqlx::Error> {
+    let (enabled,): (bool,) = sqlx::query_as(
+        "select exists (select 1 from auth.users where id = $1 and disabled_at is null)",
+    )
+    .bind(user)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(enabled)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,7 +284,11 @@ pub enum CompleteWebLogin {
 
 /// The browser's poll: once its sign-in is approved, the session it starts.
 /// Only the first poll after approval gets one.
-pub async fn complete_web_login(db: &Db, secret: &str) -> Result<CompleteWebLogin, sqlx::Error> {
+pub async fn complete_web_login(
+    db: &Db,
+    secret: &str,
+    lifetimes: Lifetimes,
+) -> Result<CompleteWebLogin, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
     #[derive(sqlx::FromRow)]
@@ -183,76 +321,73 @@ pub async fn complete_web_login(db: &Db, secret: &str) -> Result<CompleteWebLogi
         .bind(login)
         .execute(&mut *tx)
         .await?;
-    let (enabled,): (bool,) = sqlx::query_as(
-        "select exists (select 1 from auth.users where id = $1 and disabled_at is null)",
-    )
-    .bind(user)
-    .fetch_one(&mut *tx)
-    .await?;
-    if !enabled {
+    if !enabled(&mut tx, user).await? {
         tx.commit().await?;
         return Ok(CompleteWebLogin::Expired);
     }
-    let id = Uuid::now_v7();
-    let token = random(TOKEN_PREFIX);
-    let expires_at = OffsetDateTime::now_utc() + MAX_AGE;
-    sqlx::query(
-        "insert into auth.web_sessions (id, user_id, token_hash, name, approved_by, expires_at) \
-         values ($1, $2, $3, $4, $5, $6)",
-    )
-    .bind(id)
-    .bind(user)
-    .bind(hash(&token))
-    .bind(&name)
-    .bind(&device)
-    .bind(expires_at)
-    .execute(&mut *tx)
-    .await?;
-    emit_event(
-        &mut *tx,
-        "web_session.created",
-        &format!("user:{user}"),
-        serde_json::json!({ "session": id, "name": name, "device": device }),
+    let s = create(
+        &mut tx,
+        user,
+        &name,
+        &device,
+        AuthMethod::DeviceCode,
+        lifetimes,
     )
     .await?;
     tx.commit().await?;
     Ok(CompleteWebLogin::Session {
-        id,
-        token,
-        expires_at,
+        id: s.id,
+        token: s.token,
+        expires_at: s.expires_at,
     })
 }
 
-/// Who a session cookie signs in as.
+/// Who a session cookie signs in as, and how and when it last proved it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionUser {
     pub session: Uuid,
     pub user: Uuid,
     pub name: String,
     pub cluster_role: Option<String>,
+    pub auth_method: AuthMethod,
+    pub auth_at: OffsetDateTime,
 }
 
 /// The live session `token` belongs to: not revoked, within its lifetime and
 /// idle timeout, its user enabled. Refreshes its last use now and then.
-pub async fn identify(db: &Db, token: &str) -> Result<Option<SessionUser>, sqlx::Error> {
+pub async fn identify(
+    db: &Db,
+    token: &str,
+    lifetimes: Lifetimes,
+) -> Result<Option<SessionUser>, sqlx::Error> {
     if !token.starts_with(TOKEN_PREFIX) {
         return Ok(None);
     }
-    let row: Option<(Uuid, Uuid, String, Option<String>, bool)> = {
+    type Row = (
+        Uuid,
+        Uuid,
+        String,
+        Option<String>,
+        bool,
+        String,
+        OffsetDateTime,
+    );
+    let row: Option<Row> = {
         let mut conn = db.read().await?;
         sqlx::query_as(
-            "select s.id, u.id, u.name, u.cluster_role, s.last_seen_at < now() - make_interval(secs => $2) \
+            "select s.id, u.id, u.name, u.cluster_role, s.last_seen_at < now() - make_interval(secs => $2), \
+               s.auth_method, s.auth_at \
              from auth.web_sessions s join auth.users u on u.id = s.user_id \
              where s.token_hash = $1 and s.revoked_at is null and s.expires_at > now() \
                and s.last_seen_at > now() - make_interval(secs => $3) and u.disabled_at is null",
         )
         .bind(hash(token))
         .bind(TOUCH_EVERY.as_seconds_f64())
-        .bind(IDLE.as_seconds_f64())
+        .bind(lifetimes.idle.as_seconds_f64())
         .fetch_optional(&mut *conn)
         .await?
     };
-    let Some((session, user, name, cluster_role, stale)) = row else {
+    let Some((session, user, name, cluster_role, stale, method, auth_at)) = row else {
         return Ok(None);
     };
     if stale {
@@ -273,6 +408,8 @@ pub async fn identify(db: &Db, token: &str) -> Result<Option<SessionUser>, sqlx:
         user,
         name,
         cluster_role,
+        auth_method: AuthMethod::parse(&method),
+        auth_at,
     }))
 }
 
@@ -281,21 +418,27 @@ pub struct Session {
     pub id: Uuid,
     pub name: String,
     pub approved_by: String,
+    pub auth_method: String,
+    pub auth_at: OffsetDateTime,
     pub created_at: OffsetDateTime,
     pub last_seen_at: OffsetDateTime,
     pub expires_at: OffsetDateTime,
 }
 
 /// `user_id`'s live sessions, newest first.
-pub async fn list(db: &Db, user_id: Uuid) -> Result<Vec<Session>, sqlx::Error> {
+pub async fn list(
+    db: &Db,
+    user_id: Uuid,
+    lifetimes: Lifetimes,
+) -> Result<Vec<Session>, sqlx::Error> {
     let mut conn = db.read().await?;
     sqlx::query_as(
-        "select id, name, approved_by, created_at, last_seen_at, expires_at from auth.web_sessions \
+        "select id, name, approved_by, auth_method, auth_at, created_at, last_seen_at, expires_at from auth.web_sessions \
          where user_id = $1 and revoked_at is null and expires_at > now() and last_seen_at > now() - make_interval(secs => $2) \
          order by created_at desc",
     )
     .bind(user_id)
-    .bind(IDLE.as_seconds_f64())
+    .bind(lifetimes.idle.as_seconds_f64())
     .fetch_all(&mut *conn)
     .await
 }

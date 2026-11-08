@@ -48,14 +48,8 @@ async fn start_web_login(
     State(state): State<AppState>,
     Json(req): Json<StartWebLogin>,
 ) -> Result<(StatusCode, Json<WebLogin>), ApiError> {
-    let name = req.name.as_deref().map(str::trim).unwrap_or("browser");
-    if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "name must be 1-64 printable characters",
-        ));
-    }
-    match sessions::start_web_login(db(&state)?, name).await? {
+    let name = browser_name(req.name.as_deref())?;
+    match sessions::start_web_login(db(&state)?, &name).await? {
         sessions::StartWebLogin::Started {
             secret,
             code,
@@ -88,20 +82,24 @@ async fn start_web_login(
 )]
 async fn complete_web_login(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
     Json(req): Json<CompleteWebLogin>,
 ) -> Result<Response, ApiError> {
     let status = |status| Json(WebLoginState { status });
     Ok(
-        match sessions::complete_web_login(db(&state)?, &req.secret).await? {
+        match sessions::complete_web_login(db(&state)?, &req.secret, state.auth.lifetimes).await? {
             Complete::Pending => status(WebLoginStatus::Pending).into_response(),
             Complete::Expired => status(WebLoginStatus::Expired).into_response(),
             Complete::Session {
                 token, expires_at, ..
             } => {
-                let max_age = (expires_at - time::OffsetDateTime::now_utc()).whole_seconds();
+                leave_session(&state, &principal).await?;
                 (
-                    [(header::SET_COOKIE, session::set(&headers, &token, max_age))],
+                    [(
+                        header::SET_COOKIE,
+                        session_cookie(&headers, &token, expires_at),
+                    )],
                     status(WebLoginStatus::SignedIn),
                 )
                     .into_response()
@@ -110,8 +108,8 @@ async fn complete_web_login(
     )
 }
 
-/// Approve a browser's sign-in by the code it shows. Only a device approves
-/// one: a web session can't start others until sign-in is stronger (§18.2).
+/// Approve a browser's sign-in by the code it shows. A sensitive action: from
+/// a web session, it needs a recent passkey or OIDC sign-in (§18.2).
 #[utoipa::path(
     post,
     path = "/v1/auth/web-logins/approve",
@@ -136,12 +134,6 @@ async fn approve_web_login(
             "only users approve sign-ins",
         ));
     };
-    if principal.web_session().is_some() {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "approve sign-ins from a device: anastroctl sessions approve <code>",
-        ));
-    }
     match sessions::approve_web_login(db(&state)?, &req.code, *id, device).await? {
         Approve::Approved { name } => Ok(Json(ApprovedWebLogin { name })),
         Approve::NotFound => Err(ApiError::new(
@@ -171,7 +163,7 @@ async fn list_sessions(
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Vec<WebSession>>, ApiError> {
     let current = principal.web_session();
-    let list = sessions::list(db(&state)?, user(&principal)?).await?;
+    let list = sessions::list(db(&state)?, user(&principal)?, state.auth.lifetimes).await?;
     Ok(Json(
         list.into_iter()
             .map(|s| WebSession {
@@ -179,6 +171,8 @@ async fn list_sessions(
                 id: s.id,
                 name: s.name,
                 approved_by: s.approved_by,
+                auth_method: s.auth_method,
+                auth_at: s.auth_at,
                 created_at: s.created_at,
                 last_seen_at: s.last_seen_at,
                 expires_at: s.expires_at,
@@ -237,4 +231,36 @@ async fn sign_out(
         [(header::SET_COOKIE, session::clear(&headers))],
     )
         .into_response())
+}
+
+/// `Set-Cookie` for a new session ending at `expires_at`.
+pub(crate) fn session_cookie(
+    headers: &HeaderMap,
+    token: &str,
+    expires_at: time::OffsetDateTime,
+) -> axum::http::HeaderValue {
+    let max_age = (expires_at - time::OffsetDateTime::now_utc()).whole_seconds();
+    session::set(headers, token, max_age)
+}
+
+/// A browser signing in again leaves the session it had, which its new
+/// cookie replaces.
+pub(crate) async fn leave_session(state: &AppState, principal: &Principal) -> Result<(), ApiError> {
+    if let (Some(id), Some(user)) = (principal.web_session(), principal.user()) {
+        sessions::revoke(db(state)?, user, id).await?;
+    }
+    Ok(())
+}
+
+/// How a browser describes itself (`Firefox on macOS`), for approvers and
+/// the session list.
+pub(crate) fn browser_name(name: Option<&str>) -> Result<String, ApiError> {
+    let name = name.map(str::trim).unwrap_or("browser");
+    if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "name must be 1-64 printable characters",
+        ));
+    }
+    Ok(name.to_owned())
 }

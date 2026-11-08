@@ -3,7 +3,9 @@
 use std::path::Path;
 use std::time::Duration;
 
-use anastro_api_types::sessions::{ApprovedWebLogin, WebSession};
+use anastro_api_types::sessions::{
+    ApprovedWebLogin, Invite, OidcIdentity, Passkey, RecoveryLink, WebSession,
+};
 use anastro_api_types::{
     Device, DeviceLogin, DeviceLoginState, DeviceLoginStatus, NodeInfo, StartDeviceLogin, WhoAmI,
 };
@@ -270,12 +272,16 @@ pub async fn list_sessions(session: &Session) -> anyhow::Result<()> {
     let sessions: Vec<WebSession> = session
         .call(None, Method::GET, "/v1/auth/sessions", None)
         .await?;
-    println!("{:<36} {:<24} {:<22} LAST SEEN", "ID", "NAME", "SIGNED IN");
+    println!(
+        "{:<36} {:<24} {:<12} {:<22} LAST SEEN",
+        "ID", "NAME", "BY", "SIGNED IN"
+    );
     for s in sessions {
         println!(
-            "{:<36} {:<24} {:<22} {}",
+            "{:<36} {:<24} {:<12} {:<22} {}",
             s.id,
             s.name,
+            s.auth_method,
             s.created_at.format(&Rfc3339)?,
             s.last_seen_at.format(&Rfc3339)?
         );
@@ -294,6 +300,190 @@ pub async fn revoke_session(session: &Session, id: &str) -> anyhow::Result<()> {
         .await?;
     println!("signed out {id}");
     Ok(())
+}
+
+/// Your passkeys (§18.2). They're registered in the web UI, which a device
+/// opens signed in with `anastroctl ui`.
+pub async fn list_passkeys(session: &Session) -> anyhow::Result<()> {
+    let passkeys: Vec<Passkey> = session
+        .call(None, Method::GET, "/v1/auth/passkeys", None)
+        .await?;
+    if passkeys.is_empty() {
+        println!("no passkeys: add one in the web UI, under Settings → Passkeys");
+        return Ok(());
+    }
+    println!(
+        "{:<36} {:<24} {:<28} {:<22} LAST USED",
+        "ID", "NAME", "AT", "ADDED"
+    );
+    for p in passkeys {
+        println!(
+            "{:<36} {:<24} {:<28} {:<22} {}",
+            p.id,
+            p.name,
+            p.rp_id,
+            p.created_at.format(&Rfc3339)?,
+            p.last_used_at
+                .map(|t| t.format(&Rfc3339))
+                .transpose()?
+                .unwrap_or_else(|| "never".into())
+        );
+    }
+    Ok(())
+}
+
+pub async fn rename_passkey(session: &Session, id: &str, name: &str) -> anyhow::Result<()> {
+    let _: () = session
+        .call(
+            None,
+            Method::PATCH,
+            &format!("/v1/auth/passkeys/{id}"),
+            Some(&json!({ "name": name })),
+        )
+        .await?;
+    println!("renamed {id} to {name:?}");
+    Ok(())
+}
+
+pub async fn remove_passkey(session: &Session, id: &str) -> anyhow::Result<()> {
+    let _: () = session
+        .call(
+            None,
+            Method::DELETE,
+            &format!("/v1/auth/passkeys/{id}"),
+            None,
+        )
+        .await?;
+    println!("removed passkey {id}");
+    Ok(())
+}
+
+/// The OIDC identities that sign you in (§18.2).
+pub async fn list_identities(session: &Session) -> anyhow::Result<()> {
+    let ids: Vec<OidcIdentity> = session
+        .call(None, Method::GET, "/v1/auth/identities", None)
+        .await?;
+    println!("{:<36} {:<12} {:<32} EMAIL", "ID", "PROVIDER", "SUBJECT");
+    for i in ids {
+        println!(
+            "{:<36} {:<12} {:<32} {}",
+            i.id,
+            i.provider,
+            i.subject,
+            i.email.as_deref().unwrap_or("-")
+        );
+    }
+    Ok(())
+}
+
+pub async fn unlink_identity(session: &Session, id: &str) -> anyhow::Result<()> {
+    let _: () = session
+        .call(
+            None,
+            Method::DELETE,
+            &format!("/v1/auth/identities/{id}"),
+            None,
+        )
+        .await?;
+    println!("unlinked {id}");
+    Ok(())
+}
+
+/// How to hand someone a link: the full URL with a UI hostname, else the
+/// path on the UI.
+fn print_link(link: &str, url: Option<&str>, expires_at: OffsetDateTime) -> anyhow::Result<()> {
+    match url {
+        Some(url) => println!("{url}"),
+        None => println!("{link}  (on the web UI: no [api] ui_hostname is set)"),
+    }
+    eprintln!(
+        "single-use, until {}; send it privately: whoever opens it gets the account",
+        expires_at.format(&Rfc3339)?
+    );
+    Ok(())
+}
+
+/// Invite someone to the current org (§18.3).
+pub async fn invite(
+    session: &Session,
+    org_flag: Option<&str>,
+    email: &str,
+    role: Option<&str>,
+    project: Option<&str>,
+    project_role: Option<&str>,
+) -> anyhow::Result<()> {
+    let org = crate::orgs::org(session, org_flag).await?;
+    let invite: Invite = session
+        .call(
+            None,
+            Method::POST,
+            &format!("/v1/orgs/{}/invites", org.id),
+            Some(&json!({ "email": email, "role": role, "project": project, "project_role": project_role })),
+        )
+        .await?;
+    eprintln!(
+        "invited {} to {} as {}",
+        invite.email, org.name, invite.role
+    );
+    print_link(
+        invite.link.as_deref().unwrap_or_default(),
+        invite.url.as_deref(),
+        invite.expires_at,
+    )
+}
+
+pub async fn list_invites(session: &Session, org_flag: Option<&str>) -> anyhow::Result<()> {
+    let org = crate::orgs::org(session, org_flag).await?;
+    let invites: Vec<Invite> = session
+        .call(
+            None,
+            Method::GET,
+            &format!("/v1/orgs/{}/invites", org.id),
+            None,
+        )
+        .await?;
+    println!("{:<36} {:<32} {:<8} EXPIRES", "ID", "EMAIL", "ROLE");
+    for i in invites {
+        println!(
+            "{:<36} {:<32} {:<8} {}",
+            i.id,
+            i.email,
+            i.role,
+            i.expires_at.format(&Rfc3339)?
+        );
+    }
+    Ok(())
+}
+
+pub async fn revoke_invite(
+    session: &Session,
+    org_flag: Option<&str>,
+    id: &str,
+) -> anyhow::Result<()> {
+    let org = crate::orgs::org(session, org_flag).await?;
+    let _: () = session
+        .call(
+            None,
+            Method::DELETE,
+            &format!("/v1/orgs/{}/invites/{id}", org.id),
+            None,
+        )
+        .await?;
+    println!("withdrew invite {id}");
+    Ok(())
+}
+
+/// A recovery link for a user who lost every passkey and device (§18.3).
+pub async fn recover(session: &Session, user: &str) -> anyhow::Result<()> {
+    let link: RecoveryLink = session
+        .call(
+            None,
+            Method::POST,
+            &format!("/v1/users/{user}/recovery-links"),
+            None,
+        )
+        .await?;
+    print_link(&link.link, link.url.as_deref(), link.expires_at)
 }
 
 pub async fn nodes(session: &Session) -> anyhow::Result<()> {

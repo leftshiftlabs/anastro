@@ -1,44 +1,81 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
+import { KeyRound } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
+import { methodsQuery } from "@/api/queries";
 import type { WebLogin } from "@/api/types";
 import { Button } from "@/components/ui/button";
+import { providerLabel, signInWithPasskey, startOidc } from "@/lib/auth";
+import { browserName } from "@/lib/browser";
+import { cancelled, passkeysSupported } from "@/lib/webauthn";
+
+export { browserName };
 
 const POLL_MS = 2_000;
 
-/** `Firefox on macOS`, for the approver and the session list. */
-export function browserName(ua = navigator.userAgent): string {
-  const browser = /Edg\//.test(ua)
-    ? "Edge"
-    : /Firefox\//.test(ua)
-      ? "Firefox"
-      : /Chrome\//.test(ua)
-        ? "Chrome"
-        : /Safari\//.test(ua)
-          ? "Safari"
-          : "Browser";
-  const os = /Mac OS X/.test(ua)
-    ? "macOS"
-    : /Windows/.test(ua)
-      ? "Windows"
-      : /Android/.test(ua)
-        ? "Android"
-        : /iPhone|iPad/.test(ua)
-          ? "iOS"
-          : /Linux/.test(ua)
-            ? "Linux"
-            : "";
-  return os ? `${browser} on ${os}` : browser;
-}
-
 /**
- * Signing in (§18.2): until passkeys and OIDC, one of your devices approves
- * the code this page shows, the way a new device is approved (§18.3).
+ * Signing in (§18.2): a passkey, a configured OIDC provider, or a code one
+ * of your devices approves, the way a new device is approved (§18.3).
  */
-export function SignIn() {
+export function SignIn({ error }: { error?: string }) {
   const qc = useQueryClient();
   const navigate = useNavigate();
+  const m = useQuery(methodsQuery).data;
+  const signedIn = () => {
+    // Everything cached so far was read signed out.
+    qc.removeQueries();
+    void navigate({ to: "/" });
+  };
+  const passkey = useMutation({
+    mutationFn: () => signInWithPasskey(browserName()),
+    onSuccess: signedIn,
+  });
+  const oidc = useMutation({ mutationFn: (provider: string) => startOidc(provider, "sign-in", browserName()) });
+  const failed = passkey.error && !cancelled(passkey.error) ? passkey.error : oidc.error;
+
+  return (
+    <div className="flex h-dvh items-center justify-center">
+      <div className="w-full max-w-md space-y-5 rounded-xl border bg-panel p-8">
+        <h1 className="text-lg font-medium">Sign in to Anastro</h1>
+        {error && (
+          <p role="alert" className="rounded-md border border-red-500/40 px-3 py-2 text-red-400">
+            {error}
+          </p>
+        )}
+        {m && (m.passkeys || m.oidc.length > 0) && (
+          <div className="space-y-2">
+            {m.passkeys && passkeysSupported() && (
+              <Button
+                variant="default"
+                className="w-full justify-center"
+                disabled={passkey.isPending}
+                onClick={() => passkey.mutate()}
+              >
+                <KeyRound className="size-4" /> Sign in with a passkey
+              </Button>
+            )}
+            {m.oidc.map((p) => (
+              <Button
+                key={p.name}
+                className="w-full justify-center"
+                disabled={oidc.isPending}
+                onClick={() => oidc.mutate(p.name)}
+              >
+                Continue with {providerLabel(p.name)}
+              </Button>
+            ))}
+            {failed && <p className="text-xs text-red-400">{errorMessage(failed)}</p>}
+          </div>
+        )}
+        <DeviceCode onSignedIn={signedIn} />
+      </div>
+    </div>
+  );
+}
+
+/** A code this page shows, for a signed-in device to approve. */
+function DeviceCode({ onSignedIn }: { onSignedIn(): void }) {
   const [login, setLogin] = useState<WebLogin>();
   const [expired, setExpired] = useState(false);
   const start = useMutation({
@@ -57,6 +94,8 @@ export function SignIn() {
     mutate();
   }, [mutate]);
 
+  const done = useRef(onSignedIn);
+  done.current = onSignedIn;
   useEffect(() => {
     if (!login) return;
     let stopped = false;
@@ -67,9 +106,7 @@ export function SignIn() {
         try {
           const { status } = await call(api.POST("/v1/auth/web-logins/complete", { body: { secret: login.secret } }));
           if (status === "signed_in") {
-            // Everything cached so far was read signed out.
-            qc.removeQueries();
-            void navigate({ to: "/" });
+            done.current();
             return;
           }
           if (status === "expired") {
@@ -85,46 +122,39 @@ export function SignIn() {
     return () => {
       stopped = true;
     };
-  }, [login, qc, navigate]);
+  }, [login]);
 
   return (
-    <div className="flex h-dvh items-center justify-center">
-      <div className="w-full max-w-md space-y-5 rounded-xl border bg-panel p-8">
-        <div>
-          <h1 className="text-lg font-medium">Sign in to Anastro</h1>
-          <p className="mt-1 text-muted">Approve this browser from a device that's already signed in.</p>
+    <div className="space-y-3">
+      <p className="text-muted">Or approve this browser from a device that's already signed in.</p>
+      {start.isError ? (
+        <p className="text-red-400">{errorMessage(start.error)}</p>
+      ) : !login ? (
+        <div className="h-24 animate-pulse rounded-md bg-border/60" />
+      ) : expired ? (
+        <div className="space-y-3">
+          <p className="text-muted">That code expired.</p>
+          <Button variant="default" onClick={() => start.mutate()}>
+            Get a new code
+          </Button>
         </div>
-        {start.isError ? (
-          <p className="text-red-400">{errorMessage(start.error)}</p>
-        ) : !login ? (
-          <div className="h-24 animate-pulse rounded-md bg-border/60" />
-        ) : expired ? (
-          <div className="space-y-3">
-            <p className="text-muted">That code expired.</p>
-            <Button variant="default" onClick={() => start.mutate()}>
-              Get a new code
-            </Button>
+      ) : (
+        <div className="space-y-4">
+          <div
+            data-testid="login-code"
+            className="rounded-lg border bg-background py-4 text-center font-mono text-3xl tracking-[0.3em]"
+          >
+            {login.code}
           </div>
-        ) : (
-          <div className="space-y-4">
-            <div
-              data-testid="login-code"
-              className="rounded-lg border bg-background py-4 text-center font-mono text-3xl tracking-[0.3em]"
-            >
-              {login.code}
-            </div>
-            <div className="space-y-1">
-              <p className="text-muted">Run on a signed-in device:</p>
-              <pre className="rounded-md bg-background px-3 py-2 font-mono text-xs">
-                anastroctl sessions approve {login.code}
-              </pre>
-            </div>
-            <p className="text-xs text-muted">
-              Waiting for approval… The code expires at {new Date(login.expires_at).toLocaleTimeString()}.
-            </p>
+          <div className="space-y-1">
+            <p className="text-muted">Run on a signed-in device:</p>
+            <pre className="rounded-md bg-background px-3 py-2 font-mono text-xs">anastroctl sessions approve {login.code}</pre>
           </div>
-        )}
-      </div>
+          <p className="text-xs text-muted">
+            Waiting for approval… The code expires at {new Date(login.expires_at).toLocaleTimeString()}.
+          </p>
+        </div>
+      )}
     </div>
   );
 }

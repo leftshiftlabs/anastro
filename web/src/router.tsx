@@ -8,13 +8,16 @@ import {
   redirect,
   useNavigate,
 } from "@tanstack/react-router";
-import { ApiError } from "./api/client";
+import { ApiError, isStepUp } from "./api/client";
 import { projectsQuery, whoamiQuery } from "./api/queries";
 import { Shell } from "./components/shell";
+import { useStepUp } from "./components/step-up";
 import { Rows } from "./components/ui/skeleton";
 import { Home, NewThread } from "./routes/home";
 import { Machines, type MachinesSearch } from "./routes/machines";
-import { Fleet, Sessions } from "./routes/ops";
+import { Enroll } from "./routes/enroll";
+import { Fleet } from "./routes/ops";
+import { Settings } from "./routes/settings";
 import { SignIn } from "./routes/sign-in";
 import { ThreadView } from "./routes/thread";
 
@@ -25,12 +28,20 @@ const rootRoute = createRootRouteWithContext<Context>()({ component: Outlet });
 const signInRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/sign-in",
-  component: SignIn,
+  validateSearch: (s: Record<string, unknown>): { auth_error?: string } => ({
+    auth_error: typeof s.auth_error === "string" ? s.auth_error : undefined,
+  }),
+  component: function SignInPage() {
+    return <SignIn error={signInRoute.useSearch().auth_error} />;
+  },
   beforeLoad: async ({ context }) => {
     const me = await context.queryClient.ensureQueryData(whoamiQuery).catch(() => undefined);
     if (me?.kind === "user") throw redirect({ to: "/" });
   },
 });
+
+// Invite and recovery links (§18.3), signed in or not.
+const enrollRoute = createRoute({ getParentRoute: () => rootRoute, path: "/enroll", component: Enroll });
 
 // Everything else needs a signed-in user (§18.2).
 const appRoute = createRoute({
@@ -86,7 +97,7 @@ const machinesRoute = createRoute({
 });
 
 const fleetRoute = createRoute({ getParentRoute: () => appRoute, path: "/fleet", component: Fleet });
-const settingsRoute = createRoute({ getParentRoute: () => appRoute, path: "/settings", component: Sessions });
+const settingsRoute = createRoute({ getParentRoute: () => appRoute, path: "/settings", component: Settings });
 
 function Loading() {
   return (
@@ -110,12 +121,18 @@ function Failed({ error, reset }: { error: unknown; reset(): void }) {
 
 const routeTree = rootRoute.addChildren([
   signInRoute,
+  enrollRoute,
   appRoute.addChildren([homeRoute, projectRoute, threadRoute, machinesRoute, fleetRoute, settingsRoute]),
 ]);
 
-/** The query client and router together: a 401 anywhere means signing in again. */
+/**
+ * The query client and router together: a 401 anywhere means signing in
+ * again, and a sensitive action refused for want of a fresh sign-in asks for
+ * one (§18.2).
+ */
 export function createApp(history?: RouterHistory) {
   const onError = (e: unknown) => {
+    if (isStepUp(e)) useStepUp.getState().request((e as ApiError).message);
     if (e instanceof ApiError && e.status === 401) {
       queryClient.setQueryData(whoamiQuery.queryKey, { kind: "anonymous" });
       void router.navigate({ to: "/sign-in" });

@@ -50,7 +50,11 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Approve a pending device login by its code, as one of your own devices. */
+        /**
+         * Approve a pending device login by its code, as one of your own devices.
+         *     From a web session, a sensitive action: it needs a recent passkey or OIDC
+         *     sign-in (§18.2).
+         */
         post: operations["approve_device_login"];
         delete?: never;
         options?: never;
@@ -106,6 +110,324 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/enrollments/lookup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** What a link is for, before using it. */
+        post: operations["get_enrollment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/enrollments/passkeys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start registering a passkey with a link. */
+        post: operations["start_enrollment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/enrollments/passkeys/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Finish: the passkey is registered, the link used up (an invite's user
+         *     made, in its org and project), and this browser signed in.
+         */
+        post: operations["finish_enrollment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/identities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The OIDC identities that sign you in. */
+        get: operations["list_oidc_identities"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/identities/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Unlink one of your OIDC identities. A sensitive action (§18.2). */
+        delete: operations["unlink_oidc_identity"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/methods": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * How this cluster signs browsers in: passkeys, OIDC providers, and always
+         *     a code a signed-in device approves.
+         */
+        get: operations["auth_methods"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/oidc/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Where the provider sends the browser back. Finishes what the start
+         *     began, then redirects to the UI (with `auth_error` if it failed).
+         */
+        get: operations["oidc_callback"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/oidc/{provider}/link": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start linking an identity at an OIDC provider to yourself, so it signs
+         *     you in. Needs a recent sign-in of any kind (§18.2).
+         */
+        post: operations["start_oidc_link"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/oidc/{provider}/reauth": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start re-authenticating this web session with a linked OIDC identity,
+         *     for sensitive actions (§18.2).
+         */
+        post: operations["start_oidc_reauth"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/oidc/{provider}/sign-in": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start signing in with an OIDC provider: send the browser to `url`. */
+        post: operations["start_oidc_sign_in"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/passkeys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Your passkeys. */
+        get: operations["list_passkeys"];
+        put?: never;
+        /** Finish registering: the browser's answer to the registration challenge. */
+        post: operations["finish_passkey_registration"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/passkeys/reauths": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start re-authenticating this web session with one of your passkeys, for
+         *     sensitive actions (§18.2).
+         */
+        post: operations["start_passkey_reauth"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/passkeys/reauths/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Finish re-authenticating: sensitive actions are open to this session for
+         *     `[auth] step_up`.
+         */
+        post: operations["finish_passkey_reauth"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/passkeys/registrations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start registering a passkey for yourself at this UI's hostname. Needs a
+         *     recent sign-in of any kind (§18.2); a device always has one.
+         */
+        post: operations["start_passkey_registration"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/passkeys/sign-ins": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start signing in with a passkey: any passkey registered at this
+         *     hostname, which tells who you are.
+         */
+        post: operations["start_passkey_sign_in"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/passkeys/sign-ins/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Finish signing in with a passkey: the response sets the session cookie. */
+        post: operations["finish_passkey_sign_in"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/passkeys/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove one of your passkeys. A sensitive action (§18.2). */
+        delete: operations["remove_passkey"];
+        options?: never;
+        head?: never;
+        /** Rename one of your passkeys. */
+        patch: operations["rename_passkey"];
         trace?: never;
     };
     "/v1/auth/sessions": {
@@ -189,8 +511,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Approve a browser's sign-in by the code it shows. Only a device approves
-         *     one: a web session can't start others until sign-in is stronger (§18.2).
+         * Approve a browser's sign-in by the code it shows. A sensitive action: from
+         *     a web session, it needs a recent passkey or OIDC sign-in (§18.2).
          */
         post: operations["approve_web_login"];
         delete?: never;
@@ -1325,6 +1647,44 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/orgs/{org}/invites": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The org's pending invites. */
+        get: operations["list_invites"];
+        put?: never;
+        /**
+         * Invite someone by email to the org, and optionally a project in it. The
+         *     response's link is the invite: send it to them. A sensitive action.
+         */
+        post: operations["create_invite"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/orgs/{org}/invites/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Withdraw a pending invite. */
+        delete: operations["revoke_invite"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/orgs/{org}/leave": {
         parameters: {
             query?: never;
@@ -2057,6 +2417,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/users/{user}/recovery-links": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * A recovery link for a user who lost every passkey and device: a cluster
+         *     admin's, or an owner's of a shared org they're in. A sensitive action.
+         */
+        post: operations["create_recovery_link"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/version": {
         parameters: {
             query?: never;
@@ -2159,6 +2539,11 @@ export interface components {
             subject: string;
             /** @description `audit.request` for a request; `org.member.added`, ... for a change. */
             type: string;
+        };
+        /** @description How this cluster's web UI signs people in (§18.2). */
+        AuthMethods: {
+            oidc: components["schemas"]["OidcProviderInfo"][];
+            passkeys: boolean;
         };
         AuthorizeRequest: {
             redirect_uri?: string | null;
@@ -2287,6 +2672,15 @@ export interface components {
         };
         /** @enum {string} */
         ConnectionStatus: "active" | "broken";
+        CreateInvite: {
+            email: string;
+            /** @description A project of the org to add them to, by ID or name. */
+            project?: string | null;
+            /** @description Their role there: `owner`, `editor` (default) or `viewer`. */
+            project_role?: string | null;
+            /** @description Their org role: `admin`, `member` (default) or `viewer`. */
+            role?: string | null;
+        };
         CreateMachine: {
             /**
              * Format: int32
@@ -2427,6 +2821,23 @@ export interface components {
         };
         /** @enum {string} */
         DeviceLoginStatus: "pending" | "approved" | "expired";
+        /** @description What an invite or recovery link is for. */
+        EnrollmentInfo: {
+            email?: string | null;
+            /** Format: date-time */
+            expires_at: string;
+            /** @description `invite` or `recovery`. */
+            kind: string;
+            org?: string | null;
+            project?: string | null;
+            project_role?: string | null;
+            role?: string | null;
+            /** @description A recovery link's user. */
+            user?: string | null;
+        };
+        EnrollmentToken: {
+            token: string;
+        };
         /** @description What a machine boots. */
         Environment: {
             /** @enum {string} */
@@ -2435,6 +2846,17 @@ export interface components {
             flake: string;
             /** @enum {string} */
             kind: "nix";
+        };
+        FinishEnrollment: {
+            /** @description How the browser appears in the session list. */
+            browser?: string | null;
+            /** Format: uuid */
+            challenge: string;
+            credential: Record<string, never>;
+            /** @description The passkey's name. */
+            name?: string | null;
+            token: string;
+            user_name?: string | null;
         };
         Fork: {
             /** Format: int64 */
@@ -2741,6 +3163,27 @@ export interface components {
              */
             url: string;
         };
+        /**
+         * @description An invite (§18.3). `link` and `url` only when it's made: the link is
+         *     its secret.
+         */
+        Invite: {
+            /** Format: date-time */
+            created_at: string;
+            email: string;
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: uuid */
+            id: string;
+            /** @description `/enroll#<token>`, on the UI. */
+            link?: string | null;
+            /** Format: uuid */
+            project?: string | null;
+            project_role?: string | null;
+            role: string;
+            /** @description `https://<ui_hostname>/enroll#<token>`, with a UI hostname. */
+            url?: string | null;
+        };
         IssuedToken: {
             /** Format: date-time */
             expires_at: string;
@@ -2964,6 +3407,24 @@ export interface components {
             /** Format: date-time */
             registered_at: string;
         };
+        OidcIdentity: {
+            /** Format: date-time */
+            created_at: string;
+            email?: string | null;
+            /** Format: uuid */
+            id: string;
+            /** Format: date-time */
+            last_used_at?: string | null;
+            provider: string;
+            subject: string;
+        };
+        OidcProviderInfo: {
+            name: string;
+        };
+        OidcRedirect: {
+            /** @description Send the browser here: the provider's authorization endpoint. */
+            url: string;
+        };
         /** @description A 1Password connection (§19.4), without its token. */
         OpConnection: {
             /** Format: date-time */
@@ -3025,6 +3486,30 @@ export interface components {
         OrgRole: "owner" | "admin" | "member" | "viewer";
         /** @enum {string} */
         OutputStream: "stdout" | "stderr";
+        Passkey: {
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            id: string;
+            /** Format: date-time */
+            last_used_at?: string | null;
+            name: string;
+            /** @description The hostname it works at: the UI's, or `localhost`. */
+            rp_id: string;
+        };
+        /**
+         * @description A WebAuthn ceremony started: pass `options` to `navigator.credentials`
+         *     and answer with `challenge`.
+         */
+        PasskeyChallenge: {
+            /** Format: uuid */
+            challenge: string;
+            /**
+             * @description `CredentialCreationOptions` or `CredentialRequestOptions`, as JSON
+             *     (binary fields base64url).
+             */
+            options: Record<string, never>;
+        };
         /** @description RFC 9457 problem details. */
         Problem: {
             detail?: string | null;
@@ -3073,12 +3558,30 @@ export interface components {
             api_key?: string | null;
             codex_auth?: unknown;
         };
+        /** @description A recovery link (§18.3): shown once. */
+        RecoveryLink: {
+            /** Format: date-time */
+            expires_at: string;
+            link: string;
+            url?: string | null;
+        };
+        RegisterPasskey: {
+            /** Format: uuid */
+            challenge: string;
+            /** @description The `PublicKeyCredential` from `navigator.credentials.create`, as JSON. */
+            credential: Record<string, never>;
+            /** @description What to call it, e.g. `MacBook Touch ID`. Default: `passkey`. */
+            name?: string | null;
+        };
         /** @description `anastroctl fs reindex --since <T>`. */
         Reindex: {
             /** Format: date-time */
             since: string;
         };
         RenameOrg: {
+            name: string;
+        };
+        RenamePasskey: {
             name: string;
         };
         RenameProject: {
@@ -3230,11 +3733,28 @@ export interface components {
              */
             signal: number;
         };
+        /** @description A sign-in or re-authentication done; the cookie, if new, is on the response. */
+        SignedIn: {
+            name: string;
+            /** Format: uuid */
+            user: string;
+        };
         StartDeviceLogin: {
             /** @description The new device's iroh endpoint ID. */
             endpoint_id: string;
             /** @description Shown to the approver and in the device list. */
             name: string;
+        };
+        StartEnrollment: {
+            token: string;
+            /** @description An invite's new user's name. Default: the email. */
+            user_name?: string | null;
+        };
+        StartOidc: {
+            /** @description For a sign-in: how the browser appears in the session list. */
+            name?: string | null;
+            /** @description Where the UI goes afterwards: a path on it. Default `/`. */
+            return_to?: string | null;
         };
         StartWebLogin: {
             /**
@@ -3373,6 +3893,14 @@ export interface components {
             /** Format: uuid */
             user?: string | null;
         };
+        UsePasskey: {
+            /** Format: uuid */
+            challenge: string;
+            /** @description The `PublicKeyCredential` from `navigator.credentials.get`, as JSON. */
+            credential: Record<string, never>;
+            /** @description For a sign-in: how the browser appears in the session list. */
+            name?: string | null;
+        };
         VersionInfo: {
             git_sha?: string | null;
             version: string;
@@ -3394,8 +3922,15 @@ export interface components {
         /** @enum {string} */
         WebLoginStatus: "pending" | "signed_in" | "expired";
         WebSession: {
-            /** @description The device that approved the sign-in. */
+            /**
+             * @description What vouched for the sign-in: the approving device, `passkey:<name>`
+             *     or `oidc:<provider>`.
+             */
             approved_by: string;
+            /** Format: date-time */
+            auth_at: string;
+            /** @description How it last proved who you are: `device_code`, `passkey` or `oidc`. */
+            auth_method: string;
             /** Format: date-time */
             created_at: string;
             /** @description The session making this request. */
@@ -3639,6 +4174,630 @@ export interface operations {
                 content?: never;
             };
             /** @description Not one of your active devices */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_enrollment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EnrollmentToken"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnrollmentInfo"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    start_enrollment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StartEnrollment"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PasskeyChallenge"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description That name is taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    finish_enrollment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FinishEnrollment"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SignedIn"];
+                };
+            };
+            /** @description The credential didn't verify */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_oidc_identities: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OidcIdentity"][];
+                };
+            };
+        };
+    };
+    unlink_oidc_identity: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Unlinked */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not one of yours */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    auth_methods: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthMethods"];
+                };
+            };
+        };
+    };
+    oidc_callback: {
+        parameters: {
+            query?: {
+                state?: string;
+                code?: string;
+                error?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Back to the UI */
+            303: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    start_oidc_link: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                provider: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StartOidc"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OidcRedirect"];
+                };
+            };
+        };
+    };
+    start_oidc_reauth: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                provider: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StartOidc"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OidcRedirect"];
+                };
+            };
+            /** @description Not a web session */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    start_oidc_sign_in: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                provider: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StartOidc"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OidcRedirect"];
+                };
+            };
+            /** @description No such provider */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The provider is unreachable */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_passkeys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Passkey"][];
+                };
+            };
+        };
+    };
+    finish_passkey_registration: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RegisterPasskey"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Passkey"];
+                };
+            };
+            /** @description The credential didn't verify */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such challenge */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Registered already */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    start_passkey_reauth: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PasskeyChallenge"];
+                };
+            };
+            /** @description Not a web session */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No passkeys at this hostname */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    finish_passkey_reauth: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UsePasskey"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SignedIn"];
+                };
+            };
+            /** @description Not one of your passkeys, or it didn't verify */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such challenge */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    start_passkey_registration: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PasskeyChallenge"];
+                };
+            };
+            /** @description Not at the UI's hostname or localhost */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    start_passkey_sign_in: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PasskeyChallenge"];
+                };
+            };
+            /** @description Too many in progress */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    finish_passkey_sign_in: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UsePasskey"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SignedIn"];
+                };
+            };
+            /** @description The passkey didn't sign you in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such challenge */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    remove_passkey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not one of your passkeys */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rename_passkey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RenamePasskey"];
+            };
+        };
+        responses: {
+            /** @description Renamed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not one of your passkeys */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -6414,6 +7573,102 @@ export interface operations {
             };
         };
     };
+    list_invites: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The org's ID or name */
+                org: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Invite"][];
+                };
+            };
+        };
+    };
+    create_invite: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The org's ID or name */
+                org: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateInvite"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Invite"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A user has that email */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    revoke_invite: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The org's ID or name */
+                org: string;
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Withdrawn */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such pending invite */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     leave_org: {
         parameters: {
             query?: never;
@@ -8139,6 +9394,44 @@ export interface operations {
                 };
             };
             /** @description No such thread, or archived */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_recovery_link: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The user's ID or name */
+                user: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecoveryLink"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             404: {
                 headers: {
                     [name: string]: unknown;

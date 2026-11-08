@@ -32,8 +32,11 @@ toml.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
+url = "2"
 uuid.workspace = true
 utoipa.workspace = true
+webauthn-rs = { version = "0.6", features = ["danger-allow-state-serialisation", "conditional-ui"] }
+openidconnect = { version = "4", default-features = false }
 utoipa-axum.workspace = true
 utoipa-scalar.workspace = true
 
@@ -48,6 +51,7 @@ anastro-scheduler.workspace = true
 anastro-dwfs-engine.workspace = true
 async-trait = "0.1"
 tempfile = "3"
+p256 = { version = "0.13", features = ["ecdsa", "jwk"] }
 
 [lints]
 workspace = true

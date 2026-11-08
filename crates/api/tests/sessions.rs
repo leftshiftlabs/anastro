@@ -199,12 +199,13 @@ async fn a_device_signs_a_browser_in(pool: PgPool) {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // A session can't approve devices or other sign-ins.
+    // A session signed in by a device's code approves no devices or other
+    // sign-ins until it re-authenticates with a passkey or OIDC.
     for path in [
         "/v1/auth/device-logins/approve",
         "/v1/auth/web-logins/approve",
     ] {
-        let (status, ..) = api
+        let (status, _, problem) = api
             .call(
                 Method::POST,
                 path,
@@ -216,6 +217,10 @@ async fn a_device_signs_a_browser_in(pool: PgPool) {
             )
             .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(
+            problem["type"], "urn:anastro:problem:step-up-required",
+            "{path}"
+        );
     }
 
     // The sign-in was single-use.
@@ -245,6 +250,7 @@ async fn a_device_signs_a_browser_in(pool: PgPool) {
     assert_eq!(sessions.as_array().unwrap().len(), 1);
     assert_eq!(sessions[0]["name"], "Firefox on macOS");
     assert_eq!(sessions[0]["approved_by"], device.to_string());
+    assert_eq!(sessions[0]["auth_method"], "device_code");
 
     // Signing out revokes it and drops the cookie.
     let (status, headers, _) = api

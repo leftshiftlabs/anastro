@@ -1,10 +1,12 @@
 //! Who is calling, and whether they may (§18.5). One layer in front of every
 //! operation, on both transports.
 
+pub mod oidc;
 pub mod policy;
 pub mod resource;
 pub mod session;
 pub mod token;
+pub mod web;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -140,7 +142,7 @@ impl Principal {
     }
 
     /// What proved who it is (§18.7).
-    fn credential(&self) -> Option<&'static str> {
+    pub(crate) fn credential(&self) -> Option<&'static str> {
         match self {
             Self::Anonymous => None,
             Self::User { .. } if self.web_session().is_some() => Some("web_session"),
@@ -199,6 +201,8 @@ pub(crate) struct Gate {
     pub policies: Arc<Policies>,
     /// The node's operator keys (`machined` only).
     pub operators: Option<watch::Receiver<EndpointSet>>,
+    /// Session lifetimes and step-up (§18.2).
+    pub web: Arc<web::WebAuth>,
 }
 
 /// Largest JSON body the gate reads for a `body` x-resource.
@@ -263,8 +267,8 @@ async fn authorize(
             "a web session works only from the UI's own origin",
         ));
     }
-    let principal = if req.extensions().get::<AgentsSocket>().is_some() {
-        Principal::Agents
+    let (principal, freshness) = if req.extensions().get::<AgentsSocket>().is_some() {
+        (Principal::Agents, policy::Freshness::now("agents_socket"))
     } else {
         authenticate(gate, bearer, peer, cookie).await?
     };
@@ -300,18 +304,23 @@ async fn authorize(
         }
     };
 
-    let allowed = gate.policies.decide(
+    let verdict = gate.policies.verdict(
         &principal,
         &op.id,
         scope
             .as_ref()
             .map(|(resource, access)| Scope { resource, access }),
+        &freshness,
     );
     let resource = scope.as_ref().map(|(r, _)| r);
-    if !allowed {
-        tracing::info!(principal = %principal.subject(), operation = op.id, "denied");
+    if verdict != policy::Verdict::Allow {
+        tracing::info!(principal = %principal.subject(), operation = op.id, ?verdict, "denied");
         audit(gate, &principal, &op.id, resource, "deny", None, request_id).await;
-        return Err(ApiError::new(StatusCode::FORBIDDEN, "not allowed"));
+        return Err(if verdict == policy::Verdict::StepUp {
+            ApiError::step_up(freshness.step_up)
+        } else {
+            ApiError::new(StatusCode::FORBIDDEN, "not allowed")
+        });
     }
 
     let mutating = !matches!(
@@ -342,7 +351,31 @@ async fn authenticate(
     bearer: Option<String>,
     peer: Option<EndpointId>,
     cookie: Option<String>,
-) -> Result<Principal, ApiError> {
+) -> Result<(Principal, policy::Freshness), ApiError> {
+    let principal = identify(gate, bearer, peer, cookie).await?;
+    let mut freshness = match principal.1 {
+        Some((method, at)) => policy::Freshness {
+            method: method.as_str().to_owned(),
+            age: (time::OffsetDateTime::now_utc() - at)
+                .try_into()
+                .unwrap_or_default(),
+            step_up: gate.web.step_up,
+        },
+        None => policy::Freshness::now(principal.0.credential().unwrap_or("none")),
+    };
+    freshness.step_up = gate.web.step_up;
+    Ok((principal.0, freshness))
+}
+
+type SessionAuth = Option<(anastro_db::sessions::AuthMethod, time::OffsetDateTime)>;
+
+/// The principal, and for a web session how and when it last signed in.
+async fn identify(
+    gate: &Gate,
+    bearer: Option<String>,
+    peer: Option<EndpointId>,
+    cookie: Option<String>,
+) -> Result<(Principal, SessionAuth), ApiError> {
     if let (Some(token), Identities::Db(db)) = (
         bearer
             .as_deref()
@@ -350,11 +383,14 @@ async fn authenticate(
         &gate.identities,
     ) {
         return match anastro_db::threads::identify_token(db, token).await {
-            Ok(Some(t)) => Ok(Principal::Thread {
-                id: t.thread,
-                project: t.project,
-                acting_as: t.acting_as,
-            }),
+            Ok(Some(t)) => Ok((
+                Principal::Thread {
+                    id: t.thread,
+                    project: t.project,
+                    acting_as: t.acting_as,
+                },
+                None,
+            )),
             Ok(None) => Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
                 "invalid or expired token",
@@ -376,7 +412,7 @@ async fn authenticate(
             ));
         };
         return match token::service_account(db, &bearer).await? {
-            Some(sa) => Ok(sa.into()),
+            Some(sa) => Ok((sa.into(), None)),
             None => Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
                 "invalid or expired token",
@@ -389,7 +425,8 @@ async fn authenticate(
             .as_ref()
             .is_some_and(|ops| ops.borrow().contains(id))
     };
-    Ok(match (peer, &gate.identities) {
+    let mut session = None;
+    let principal = match (peer, &gate.identities) {
         (Some(id), _) if operator(&id) => Principal::Operator {
             key: id.to_string(),
         },
@@ -412,26 +449,32 @@ async fn authenticate(
             .map_or(Principal::Anonymous, Principal::from),
         (None, Identities::Db(db)) => match cookie {
             None => Principal::Anonymous,
-            Some(token) => match anastro_db::sessions::identify(db, &token).await {
-                Ok(Some(s)) => Principal::User {
-                    id: s.user,
-                    name: s.name,
-                    cluster_role: s.cluster_role,
-                    device: format!("session:{}", s.session),
-                },
-                // An expired session is no session: the UI asks to sign in again.
-                Ok(None) => Principal::Anonymous,
-                Err(e) => {
-                    tracing::error!(error = %e, "resolving a web session");
-                    return Err(ApiError::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "database unavailable",
-                    ));
+            Some(token) => {
+                match anastro_db::sessions::identify(db, &token, gate.web.lifetimes).await {
+                    Ok(Some(s)) => {
+                        session = Some((s.auth_method, s.auth_at));
+                        Principal::User {
+                            id: s.user,
+                            name: s.name,
+                            cluster_role: s.cluster_role,
+                            device: format!("session:{}", s.session),
+                        }
+                    }
+                    // An expired session is no session: the UI asks to sign in again.
+                    Ok(None) => Principal::Anonymous,
+                    Err(e) => {
+                        tracing::error!(error = %e, "resolving a web session");
+                        return Err(ApiError::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "database unavailable",
+                        ));
+                    }
                 }
-            },
+            }
         },
         _ => Principal::Anonymous,
-    })
+    };
+    Ok((principal, session))
 }
 
 /// The key `spec` names in the request. A `body` key means reading the body,

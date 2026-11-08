@@ -74,7 +74,7 @@ export function Sidebar() {
             </Link>
             ·
             <Link to="/settings" className="hover:text-foreground" activeProps={{ className: "text-foreground" }}>
-              Sessions
+              Settings
             </Link>
           </div>
         </section>

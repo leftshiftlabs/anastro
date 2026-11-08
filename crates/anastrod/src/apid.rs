@@ -190,6 +190,11 @@ pub struct Args {
     /// caller went away (§14.6).
     #[arg(long, env = "ANASTRO_STEER_GRACE", value_parser = duration)]
     steer_grace: Option<Duration>,
+
+    /// `[auth]` as `machined` renders it, with the OIDC client secrets
+    /// (§18.9). Without it: passkeys at localhost, no OIDC, default lifetimes.
+    #[arg(long, env = "ANASTRO_AUTH_CONFIG")]
+    auth_config: Option<PathBuf>,
 }
 
 fn inference(args: &Args) -> anyhow::Result<Option<std::sync::Arc<anastro_api::Inference>>> {
@@ -314,6 +319,11 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         steer_grace: args.steer_grace,
         integrations: integrations(&args)?,
         node_name: args.node_name.clone(),
+        auth: Arc::new(match &args.auth_config {
+            Some(path) => anastro_api::auth::web::WebAuth::load(path)
+                .with_context(|| format!("reading {}", path.display()))?,
+            None => Default::default(),
+        }),
         ..Default::default()
     };
     anastro_api::cluster::integrations::spawn(state.clone());

@@ -296,6 +296,7 @@ pub fn schema(ops: &[Operation], source: &str) -> String {
 action {} appliesTo {{
   principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
   resource: [{ty}],
+  context: AuthContext,
 }};
 ",
                 ids.join(",\n  ")
@@ -323,6 +324,11 @@ action {} appliesTo {{
     {org}{project}}};
     entity Thread in [Project, Role, Group] {{
     {org}{project}}};
+    type AuthContext = {{
+      auth_method: String,
+      auth_age_seconds: Long,
+      step_up_seconds: Long,
+    }};
     {actions}",
         header(source),
     )
@@ -338,9 +344,61 @@ pub struct Policies {
 }
 
 /// A resolved resource and what the principal holds there, for a decision.
+#[derive(Clone, Copy)]
 pub struct Scope<'a> {
     pub resource: &'a Resource,
     pub access: &'a Access,
+}
+
+/// How the caller last proved who they are, and how recent that must be for
+/// sensitive actions (§18.2): the decision's context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Freshness {
+    /// `device_key` (a device proves itself on every request), a web
+    /// session's `device_code`, `passkey` or `oidc`, or another credential.
+    pub method: String,
+    /// Since that proof.
+    pub age: std::time::Duration,
+    /// `[auth] step_up`.
+    pub step_up: std::time::Duration,
+}
+
+impl Freshness {
+    /// Proved on this request, the way a device key is.
+    pub fn now(method: &str) -> Self {
+        Self {
+            method: method.into(),
+            age: std::time::Duration::ZERO,
+            step_up: std::time::Duration::from_secs(300),
+        }
+    }
+
+    fn context(&self) -> anyhow::Result<Context> {
+        let secs = |d: std::time::Duration| i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+        Ok(Context::from_pairs([
+            (
+                "auth_method".to_owned(),
+                RestrictedExpression::new_string(self.method.clone()),
+            ),
+            (
+                "auth_age_seconds".to_owned(),
+                RestrictedExpression::new_long(secs(self.age)),
+            ),
+            (
+                "step_up_seconds".to_owned(),
+                RestrictedExpression::new_long(secs(self.step_up)),
+            ),
+        ])?)
+    }
+}
+
+/// What a decision came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Allow,
+    Deny,
+    /// Denied, but allowed after a fresh strong sign-in.
+    StepUp,
 }
 
 impl Policies {
@@ -404,12 +462,36 @@ impl Policies {
     /// a resolved resource. Operations that name a resource are denied
     /// without one.
     pub fn decide(&self, principal: &Principal, operation: &str, scope: Option<Scope>) -> bool {
-        match self.try_decide(principal, operation, scope) {
+        self.verdict(principal, operation, scope, &Freshness::now("device_key")) == Verdict::Allow
+    }
+
+    /// Decide with how the caller signed in: a denial that a fresh strong
+    /// sign-in would turn around is [`Verdict::StepUp`].
+    pub fn verdict(
+        &self,
+        principal: &Principal,
+        operation: &str,
+        scope: Option<Scope>,
+        auth: &Freshness,
+    ) -> Verdict {
+        let decide = |auth: &Freshness| match self.try_decide(principal, operation, scope, auth) {
             Ok(allowed) => allowed,
             Err(e) => {
                 tracing::error!(error = %e, operation, "cedar decision");
                 false
             }
+        };
+        if decide(auth) {
+            return Verdict::Allow;
+        }
+        let strong = Freshness {
+            step_up: auth.step_up,
+            ..Freshness::now("passkey")
+        };
+        if *auth != strong && decide(&strong) {
+            Verdict::StepUp
+        } else {
+            Verdict::Deny
         }
     }
 
@@ -418,6 +500,7 @@ impl Policies {
         principal: &Principal,
         operation: &str,
         scope: Option<Scope>,
+        auth: &Freshness,
     ) -> anyhow::Result<bool> {
         let Some(op) = self.ops.get(operation) else {
             return Ok(false);
@@ -507,7 +590,7 @@ impl Policies {
             who,
             uid("Action", operation),
             resource,
-            Context::empty(),
+            auth.context()?,
             Some(&self.schema),
         )?;
         Ok(self
