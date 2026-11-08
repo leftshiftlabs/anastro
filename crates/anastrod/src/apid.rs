@@ -289,7 +289,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                     .dwfs_local_store
                     .clone()
                     .map(|dir| Arc::new(LocalStore::new(dir)) as Arc<dyn ObjectStore>),
-                links: None,
+                links: Some(Arc::new(anastro_api::dwfs::ThreadLinks)),
             };
             let listener = bind_private(path)?;
             tracing::info!(socket = %path.display(), "serving dwfs/1 streams from machined");

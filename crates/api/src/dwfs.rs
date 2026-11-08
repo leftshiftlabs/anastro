@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use anastro_api_types::Problem;
 use anastro_api_types::dwfs::{
-    AcquireLease, AdoptOrphan, AdoptResult, Branch, CommitResult, CommitSnapshot, CreateBranch,
-    Lease, LeaseMode, Location, Locations, LookupLocations, Pin, PresignPuts, PresignedPut,
-    PutRetainSet, RegisterLocations, Snapshot, Usage, WithLease,
+    AcquireLease, AdoptOrphan, AdoptResult, Branch, CheckpointLink, CommitResult, CommitSnapshot,
+    CreateBranch, Lease, LeaseMode, Location, Locations, LookupLocations, Pin, PresignPuts,
+    PresignedPut, PutRetainSet, RegisterLocations, Snapshot, Usage, WithLease,
 };
 use anastro_db::Db;
 use anastro_iroh_transport::Peer;
@@ -63,6 +63,36 @@ pub struct DwfsState {
     pub store: Option<Arc<dyn ObjectStore>>,
     /// Writes thread checkpoint links in the head CAS's transaction (§14.5).
     pub links: Option<Arc<dyn LinkWriter>>,
+}
+
+/// Checkpoint links into `threads.checkpoint_links` (§14.5), in the head
+/// CAS's transaction. A link's `entry` is `<conversation>/<task>`, as the
+/// tool call sent it in `X-Anastro-Thread-Entry`.
+pub struct ThreadLinks;
+
+impl LinkWriter for ThreadLinks {
+    fn write<'a>(
+        &'a self,
+        conn: &'a mut sqlx::PgConnection,
+        snapshot: &'a SnapshotId,
+        link: &'a CheckpointLink,
+    ) -> futures::future::BoxFuture<'a, Result<(), sqlx::Error>> {
+        Box::pin(async move {
+            let (conversation, entry) =
+                anastro_db::threads::parse_entry(&link.entry).ok_or_else(|| {
+                    sqlx::Error::Decode(format!("checkpoint link entry {:?}", link.entry).into())
+                })?;
+            anastro_db::threads::link_checkpoint(
+                conn,
+                link.thread,
+                conversation,
+                entry,
+                link.machine,
+                snapshot.as_str(),
+            )
+            .await
+        })
+    }
 }
 
 pub fn router() -> OpenApiRouter<DwfsState> {
@@ -451,6 +481,19 @@ async fn commit_snapshot(
         (None, _) => None,
     };
     let mut conn = state.db.write().await?;
+    if let Some(link) = &req.checkpoint_link {
+        if anastro_db::threads::parse_entry(&link.entry).is_none() {
+            return Err(bad("a checkpoint link's entry is <conversation>/<task>"));
+        }
+        let thread: Option<(i32,)> = sqlx::query_as("select 1 from threads.threads where id = $1")
+            .bind(link.thread)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(Error::from)?;
+        if thread.is_none() {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "no such thread"));
+        }
+    }
     let l = catalog::get_lease(&mut conn, runner, req.lease).await?;
     if l.branch != Some(id) {
         return Err(bad("the lease isn't on this branch"));

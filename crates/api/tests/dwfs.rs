@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use anastro_api::dwfs::DwfsState;
+use anastro_api::dwfs::{DwfsState, ThreadLinks};
 use anastro_api::dwfs_app;
 use anastro_api_types::dwfs::LeaseMode;
 use anastro_db::{Db, PgPool};
@@ -256,4 +256,183 @@ async fn runners_lease_commit_and_locate(pool: PgPool) {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
+}
+
+/// A commit from a thread's tool call writes its checkpoint link in the head
+/// CAS's transaction (§14.5); the link keeps the snapshot while the call is
+/// in Pi's log (§13.11).
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn commits_write_checkpoint_links(pool: PgPool) {
+    let db = Db::from(pool.clone());
+    let app = dwfs_app(DwfsState {
+        db: db.clone(),
+        signer: Some(Arc::new(LeaseSigner::new(SecretKey::generate()))),
+        timing: LeaseTiming::default(),
+        credentials: None,
+        store: None,
+        links: Some(Arc::new(ThreadLinks)),
+    });
+    let runner = SecretKey::generate().public();
+    let (org, user, project, thread) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+    for sql in [
+        "insert into auth.orgs (id, name) values ($1, 'acme')",
+        "insert into auth.users (id, name) values ($2, 'alice')",
+        "insert into auth.projects (id, org_id, name) values ($3, $1, 'api')",
+        "insert into threads.threads (id, project_id, acting_as, created_by, access) \
+         values ($4, $3, $2, $2, 'full')",
+    ] {
+        sqlx::query(sql)
+            .bind(org)
+            .bind(user)
+            .bind(project)
+            .bind(thread)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let ws = {
+        let mut conn = db.write().await.unwrap();
+        let ws = catalog::create_workspace(&mut conn, org, "api")
+            .await
+            .unwrap();
+        catalog::grant(
+            &mut conn,
+            ws.workspace,
+            &runner.to_string(),
+            LeaseMode::Rw,
+            None,
+        )
+        .await
+        .unwrap();
+        ws
+    };
+    let (_, lease) = call(
+        &app,
+        Method::POST,
+        "/v1/leases",
+        Some(runner),
+        Some(json!({"mode": "rw", "branch": ws.branch})),
+    )
+    .await;
+    let machine = Uuid::now_v7();
+    let s1 = SnapshotId::of(b"s1");
+    let commit = |entry: &str, thread: Uuid| {
+        json!({
+            "lease": lease["id"],
+            "expected_parent": null,
+            "epoch": 1,
+            "snapshot": s1.to_string(),
+            "manifest_key": format!("o/{org}/snap/{s1}"),
+            "checkpoint_link": {"thread": thread, "entry": entry, "machine": machine},
+        })
+    };
+    let path = format!("/v1/branches/{}/commit", ws.branch);
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        &path,
+        Some(runner),
+        Some(commit("7", thread)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        &path,
+        Some(runner),
+        Some(commit("1/7", Uuid::now_v7())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, r) = call(
+        &app,
+        Method::POST,
+        &path,
+        Some(runner),
+        Some(commit("1/7", thread)),
+    )
+    .await;
+    assert_eq!(
+        (status, r["outcome"].as_str()),
+        (StatusCode::OK, Some("ok")),
+        "{r}"
+    );
+    let links: Vec<(i64, i64, Uuid, String)> = sqlx::query_as(
+        "select conversation_id, entry_id, machine_id, snapshot_id from threads.checkpoint_links \
+          where thread_id = $1",
+    )
+    .bind(thread)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(links, [(1, 7, machine, s1.to_string())]);
+
+    // A root while Pi's log has the call; not once the session lacks it.
+    let roots = || {
+        let db = db.clone();
+        async move {
+            let mut conn = db.read().await.unwrap();
+            let opts = dwfs_control::gc::GcOptions {
+                history_keep_last: 0,
+                history_keep_age: std::time::Duration::ZERO,
+                extra_roots: vec![anastro_db::threads::LINK_ROOTS.into()],
+                ..Default::default()
+            };
+            sqlx::query("update dwfs.branches set retired_at = now() where id = $1")
+                .bind(ws.branch)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            sqlx::query("update dwfs.leases set released_at = now()")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            dwfs_control::gc::roots(&mut conn, org, &opts)
+                .await
+                .unwrap()
+        }
+    };
+    assert!(roots().await.contains(s1.as_str()), "no session yet");
+    let session = Uuid::now_v7();
+    sqlx::query("insert into pi.sessions (id) values ($1)")
+        .bind(session)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into pi.threads (thread_id, session_id, conversation_id, project_id, access) \
+         values ($1, $2, 1, $3, 'full')",
+    )
+    .bind(thread)
+    .bind(session)
+    .bind(project)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(roots().await.is_empty(), "the session has no task 7");
+    sqlx::query(
+        "insert into pi.tasks (session_id, id, conversation_id, kind, status, abort_requested, background, record) \
+         values ($1, 7, 1, 'tool', 'terminal', false, false, '{}')",
+    )
+    .bind(session)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(roots().await.contains(s1.as_str()));
+
+    // The snapshot row can't go while the link names it.
+    let deleted = sqlx::query("delete from dwfs.snapshots where id = $1")
+        .bind(s1.as_str())
+        .execute(&pool)
+        .await;
+    assert!(
+        matches!(&deleted, Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("23503")),
+        "{deleted:?}"
+    );
 }
