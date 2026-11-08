@@ -60,6 +60,12 @@ pub enum ProjectCmd {
         #[command(subcommand)]
         cmd: Option<MembersCmd<ProjectRoleArg>>,
     },
+    /// The GitHub repositories a project uses (§19.1).
+    Repos {
+        project: String,
+        #[command(subcommand)]
+        cmd: Option<crate::integrations::ReposCmd>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -182,7 +188,7 @@ pub enum ServiceAccountCmd {
 }
 
 /// The org to act in, by name or ID.
-async fn org(session: &Session, flag: Option<&str>) -> anyhow::Result<Org> {
+pub(crate) async fn org(session: &Session, flag: Option<&str>) -> anyhow::Result<Org> {
     let wanted = flag.map(str::to_owned).or(session.context().org.clone());
     let orgs: Vec<Org> = session.call(None, Method::GET, "/v1/orgs", None).await?;
     match wanted {
@@ -201,7 +207,7 @@ async fn org(session: &Session, flag: Option<&str>) -> anyhow::Result<Org> {
     }
 }
 
-async fn project(session: &Session, org: &Org, name: &str) -> anyhow::Result<Project> {
+pub(crate) async fn project(session: &Session, org: &Org, name: &str) -> anyhow::Result<Project> {
     let projects: Vec<Project> = session
         .call(
             None,
@@ -388,8 +394,12 @@ pub async fn project_cmd(
     flag: Option<&str>,
     cmd: ProjectCmd,
 ) -> anyhow::Result<()> {
+    if let ProjectCmd::Repos { project, cmd } = cmd {
+        return crate::integrations::repos(session, flag, &project, cmd).await;
+    }
     let org = org(session, flag).await?;
     match cmd {
+        ProjectCmd::Repos { .. } => unreachable!(),
         ProjectCmd::List => {
             let projects: Vec<Project> = session
                 .call(

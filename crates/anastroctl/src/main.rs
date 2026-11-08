@@ -5,6 +5,7 @@ mod bootstrap;
 mod config;
 mod fs;
 mod inference;
+mod integrations;
 mod machines;
 mod node;
 mod orgs;
@@ -177,6 +178,22 @@ enum Cmd {
     Inference {
         #[command(subcommand)]
         cmd: inference::Cmd,
+    },
+    /// The cluster's GitHub App, installations, and your linked account (§19.1).
+    Github {
+        #[command(subcommand)]
+        cmd: integrations::GithubCmd,
+    },
+    /// The org's git identity and branch policy (§19.2).
+    Git {
+        #[command(subcommand)]
+        cmd: integrations::GitCmd,
+    },
+    /// Project secrets from 1Password: connections, bindings, approvals and
+    /// agents' saves (§19.4–§19.7). Cluster secrets are `secret`.
+    Secrets {
+        #[command(subcommand)]
+        cmd: integrations::SecretsCmd,
     },
     /// Registered control-plane nodes.
     Nodes,
@@ -892,6 +909,18 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Inference { cmd } => {
             let session = open(cli.as_operator).await?;
             let result = inference::run(&session, cmd).await;
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
+        Cmd::Github { .. } | Cmd::Git { .. } | Cmd::Secrets { .. } => {
+            let session = open(cli.as_operator).await?;
+            let org = cli.org.as_deref();
+            let result = match cli.cmd {
+                Cmd::Github { cmd } => integrations::github(&session, org, cmd).await,
+                Cmd::Git { cmd } => integrations::git(&session, org, cmd).await,
+                Cmd::Secrets { cmd } => integrations::secrets(&session, org, cmd).await,
+                _ => unreachable!(),
+            };
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
         }

@@ -12,8 +12,7 @@ use age::secrecy::ExposeSecret;
 use anastro_api_types::{SecretValues, SecretsStatus};
 use anastro_config::{
     DWFS_LEASE_SIGNING_KEY, DWFS_ROOT_KEY, INFERENCE, INTEGRATIONS_KEK, ONEPASSWORD_KEK,
-    POSTGRES_HA, Repo, required_secrets,
-    valid_secret_path, wanted_secrets,
+    POSTGRES_HA, Repo, required_secrets, valid_secret_path, wanted_secrets,
 };
 use anastro_iroh_transport::Method;
 use anyhow::{Context as _, bail};
