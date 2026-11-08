@@ -3,7 +3,9 @@
 //! `anastro/agent/1` with the proof `machined` signs for it, and converges on
 //! the desired set each heartbeat returns: one Cloud Hypervisor microVM per
 //! machine, in `workloads.slice`, with its own disk, tap and `virtiofsd`. It
-//! serves `anastro/host/1` (exec, terminals, signals) to the control plane.
+//! serves `anastro/host/1` (exec, terminals, signals, checkpoints) to the
+//! control plane. The host's `dwfsd` mounts each machine's workspace for it
+//! ([`dwfsd`]) and reaches the control plane through it ([`upstream`]).
 //!
 //! Linux only: the library builds everywhere, so the rest of the workspace
 //! does, and its tests run against stand-ins for Cloud Hypervisor and the
@@ -11,6 +13,7 @@
 
 pub mod agent;
 pub mod ch;
+pub mod dwfsd;
 pub mod guest;
 pub mod host_api;
 pub mod inventory;
@@ -19,6 +22,7 @@ pub mod proof;
 #[cfg(target_os = "linux")]
 pub mod storage;
 pub mod supervise;
+pub mod upstream;
 pub mod vm;
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -73,6 +77,23 @@ pub struct Args {
     /// `<vm-dir>/workspaces`.
     #[arg(long, env = "ANASTRO_WORKSPACES")]
     pub workspaces: Option<PathBuf>,
+
+    /// The host's `dwfsd`, which mounts machines' workspaces (§13.15).
+    #[arg(
+        long,
+        env = "ANASTRO_DWFSD_SOCKET",
+        default_value = anastro_agent_proto::dwfsd::SOCKET
+    )]
+    pub dwfsd_socket: PathBuf,
+
+    /// Where `dwfsd` reaches the control plane through this host agent
+    /// (root only).
+    #[arg(
+        long,
+        env = "ANASTRO_HOSTAGENT_UPSTREAM",
+        default_value = anastro_agent_proto::dwfsd::UPSTREAM_SOCKET
+    )]
+    pub upstream_socket: PathBuf,
 
     /// The base guest image (a directory with `kernel`, `rootfs`, and
     /// optionally `initrd` and `cmdline`). Without it, no machine can start.
@@ -161,6 +182,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 mod linux {
     use std::collections::HashSet;
     use std::net::IpAddr;
+    use std::path::Path;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -236,6 +258,7 @@ mod linux {
                     .workspaces
                     .clone()
                     .unwrap_or_else(|| args.vm_dir.join("workspaces")),
+                dwfsd: Some(crate::dwfsd::Dwfsd::new(&args.dwfsd_socket)),
                 vm_dir: args.vm_dir.clone(),
                 guest: guest.clone(),
                 cloud_hypervisor: executable(&args.cloud_hypervisor)?,
@@ -301,6 +324,11 @@ mod linux {
             Some(enrolled),
         );
         tracing::info!(addr = %args.iroh_listen, "host agent serving anastro/host/1");
+        serve_upstream(
+            &args.upstream_socket,
+            upstream::Upstream::new(endpoint.clone(), args.proof.clone()),
+        )?;
+        manager.adopt_mounts().await;
 
         let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
         let arch = std::env::consts::ARCH;
@@ -350,6 +378,25 @@ mod linux {
         out.sort();
         out.dedup();
         out
+    }
+
+    /// `dwfsd`'s socket to the control plane: root only.
+    fn serve_upstream(path: &Path, up: Arc<upstream::Upstream>) -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let _ = std::fs::remove_file(path);
+        let listener = tokio::net::UnixListener::bind(path)
+            .with_context(|| format!("binding {}", path.display()))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, upstream::router(up)).await {
+                tracing::error!(error = %e, "serving dwfsd's upstream socket");
+            }
+        });
+        Ok(())
     }
 
     async fn shutdown_signal() {

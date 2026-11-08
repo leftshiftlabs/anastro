@@ -84,6 +84,23 @@ pub async fn ping(socket: &Path) -> anyhow::Result<String> {
     }
 }
 
+/// Flush the guest's filesystems (`syncfs()` on the workspace and the root),
+/// the first step of a checkpoint's barrier (§13.7). A guest that doesn't
+/// answer in time fails the checkpoint rather than leaving it inconsistent.
+pub async fn sync(socket: &Path, timeout: Duration) -> anyhow::Result<()> {
+    tokio::time::timeout(timeout, async {
+        let mut stream = connect(socket).await?;
+        send(&mut stream, &GuestRequest::Sync).await?;
+        match recv(&mut stream).await? {
+            Some(GuestEvent::Done) => Ok(()),
+            Some(GuestEvent::Error { message }) => bail!("the guest couldn't flush: {message}"),
+            other => bail!("the guest agent answered a sync with {other:?}"),
+        }
+    })
+    .await
+    .with_context(|| format!("the guest didn't flush within {timeout:?}"))?
+}
+
 /// Ask the guest to power off; returns once it has taken the request.
 pub async fn shutdown(socket: &Path) -> anyhow::Result<()> {
     let mut stream = tokio::time::timeout(Duration::from_secs(5), connect(socket)).await??;
@@ -110,6 +127,7 @@ pub mod fake {
     ///   the request's environment, `K=V` lines; of `sleep`: waits for a
     ///   signal and exits with it; anything else: exit 127.
     /// - `Terminal`: echoes bytes back, upper-cased.
+    /// - `Sync`, `Signal`: done.
     pub fn serve(
         socket: &Path,
         on_shutdown: impl Fn() + Send + Sync + 'static,
