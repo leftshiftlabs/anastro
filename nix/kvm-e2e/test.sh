@@ -185,6 +185,16 @@ wait_for 60 "bash after the restart" ctl bash m1 true
 expect "$pid" "$(on systemctl show -p MainPID --value "$unit")" "Cloud Hypervisor's PID"
 expect running "$(machine_state m1)" "m1 after the restart"
 
+step "a restarted dwfsd seals the workspace first, and the machine comes back on a new mount"
+run ctl bash m1 --no-commit 'echo sealed > /workspace/at-restart'
+expect 0 "$code" "writing before the restart"
+started=$(date +%s)
+on systemctl restart anastro-dwfsd.service
+took=$(($(date +%s) - started))
+[ "$took" -lt 30 ] || fail "dwfsd took ${took}s to restart"
+wait_for 180 "m1 on a new mount" sh -c "docker exec $c anastroctl --anastroconfig $client bash m1 --no-commit 'cat /workspace/at-restart' 2>/dev/null | grep -qx sealed"
+contains fuse "$(fstype "/var/lib/anastro-vms/workspaces/$m1")" "m1's workspace after the restart"
+
 step "spin-down: the VM goes, the disk stays, the workspace is checkpointed and unmounted"
 # No commit: spin-down's own checkpoint must take what the guest wrote.
 run ctl bash m1 --no-commit 'echo kept > /root/marker && mkdir -p /workspace/src && echo ws-kept > /workspace/src/marker'
