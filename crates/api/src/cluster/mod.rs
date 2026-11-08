@@ -9,6 +9,7 @@ pub mod inference;
 mod machines;
 mod nodes;
 mod orgs;
+mod sessions;
 mod system;
 mod terminal;
 pub mod threads;
@@ -44,6 +45,7 @@ pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::with_openapi(ClusterDoc::openapi())
         .merge(system::router())
         .merge(auth::router())
+        .merge(sessions::router())
         .merge(nodes::router())
         .merge(orgs::router())
         .merge(inference::router())

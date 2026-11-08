@@ -3,6 +3,7 @@
 
 pub mod policy;
 pub mod resource;
+pub mod session;
 pub mod token;
 
 use std::collections::{BTreeMap, HashMap};
@@ -27,14 +28,15 @@ pub use resource::{Access, Kind, Resource};
 /// The authenticated caller, available to handlers as `Extension<Principal>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Principal {
-    /// No credential: plain HTTP for now (sessions and tokens come later), or an
-    /// iroh peer that isn't enrolled (only reachable with `--iroh-allow-any`).
+    /// No credential: plain HTTP without a session or token, or an iroh peer
+    /// that isn't enrolled (only reachable with `--iroh-allow-any`).
     Anonymous,
     User {
         id: Uuid,
         name: String,
         cluster_role: Option<String>,
-        /// The device key this request came from.
+        /// The device key this request came from, or `session:<id>` for a
+        /// web session (§18.2).
         device: String,
     },
     /// A service account, by one of its short-lived tokens (§18.4). Belongs to
@@ -129,10 +131,19 @@ impl Principal {
         }
     }
 
+    /// The web session this request came with, if a browser is calling.
+    pub fn web_session(&self) -> Option<Uuid> {
+        match self {
+            Self::User { device, .. } => device.strip_prefix("session:")?.parse().ok(),
+            _ => None,
+        }
+    }
+
     /// What proved who it is (§18.7).
     fn credential(&self) -> Option<&'static str> {
         match self {
             Self::Anonymous => None,
+            Self::User { .. } if self.web_session().is_some() => Some("web_session"),
             Self::User { .. } => Some("device_key"),
             Self::ServiceAccount { .. } => Some("service_account_token"),
             Self::Node { .. } => Some("node_key"),
@@ -242,10 +253,20 @@ async fn authorize(
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(|v| v.trim().to_owned());
     let peer = req.extensions().get::<Peer>().map(|p| p.0);
+    // A browser's cookie counts only when nothing stronger came with it.
+    let cookie = (bearer.is_none() && peer.is_none())
+        .then(|| session::token(req.headers()))
+        .flatten();
+    if cookie.is_some() && !session::same_origin(req.headers()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "a web session works only from the UI's own origin",
+        ));
+    }
     let principal = if req.extensions().get::<AgentsSocket>().is_some() {
         Principal::Agents
     } else {
-        authenticate(gate, bearer, peer).await?
+        authenticate(gate, bearer, peer, cookie).await?
     };
     let public = op.roles.iter().any(|r| r == policy::PUBLIC);
     if principal == Principal::Anonymous && !public {
@@ -314,12 +335,13 @@ async fn authorize(
 }
 
 /// Who is calling: a thread's or a service account's bearer token if there is
-/// one, else the iroh peer. Other bearer tokens (the inference gateway's,
-/// §17.4) are left to the operation that takes them.
+/// one, else the iroh peer, else a web session's cookie. Other bearer tokens
+/// (the inference gateway's, §17.4) are left to the operation that takes them.
 async fn authenticate(
     gate: &Gate,
     bearer: Option<String>,
     peer: Option<EndpointId>,
+    cookie: Option<String>,
 ) -> Result<Principal, ApiError> {
     if let (Some(token), Identities::Db(db)) = (
         bearer
@@ -388,6 +410,26 @@ async fn authenticate(
             .get(&id)
             .cloned()
             .map_or(Principal::Anonymous, Principal::from),
+        (None, Identities::Db(db)) => match cookie {
+            None => Principal::Anonymous,
+            Some(token) => match anastro_db::sessions::identify(db, &token).await {
+                Ok(Some(s)) => Principal::User {
+                    id: s.user,
+                    name: s.name,
+                    cluster_role: s.cluster_role,
+                    device: format!("session:{}", s.session),
+                },
+                // An expired session is no session: the UI asks to sign in again.
+                Ok(None) => Principal::Anonymous,
+                Err(e) => {
+                    tracing::error!(error = %e, "resolving a web session");
+                    return Err(ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "database unavailable",
+                    ));
+                }
+            },
+        },
         _ => Principal::Anonymous,
     })
 }

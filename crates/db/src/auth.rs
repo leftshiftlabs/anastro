@@ -417,7 +417,7 @@ pub async fn approve_device_login(
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const CODE_LEN: usize = 6;
 
-fn new_code() -> String {
+pub(crate) fn new_code() -> String {
     let bytes = Uuid::new_v4().into_bytes();
     bytes[..CODE_LEN]
         .iter()
@@ -425,7 +425,7 @@ fn new_code() -> String {
         .collect()
 }
 
-fn display_code(code: &str) -> String {
+pub(crate) fn display_code(code: &str) -> String {
     format!("{}-{}", &code[..3], &code[3..])
 }
 

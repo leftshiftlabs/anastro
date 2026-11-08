@@ -4,6 +4,7 @@ pub mod dwfs;
 pub mod inference;
 pub mod machines;
 pub mod orgs;
+pub mod sessions;
 pub mod storage;
 pub mod threads;
 
@@ -67,7 +68,8 @@ pub enum WhoAmI {
         id: Uuid,
         name: String,
         cluster_role: Option<String>,
-        /// Endpoint ID of the device key this request came from.
+        /// Endpoint ID of the device key this request came from, or
+        /// `session:<id>` for a web session (§18.2).
         device: String,
     },
     /// A service account, by one of its tokens (§18.4).

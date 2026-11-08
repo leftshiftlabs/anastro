@@ -254,6 +254,224 @@
         ]
       }
     },
+    "/v1/auth/sessions": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Your signed-in browsers.",
+        "operationId": "list_sessions",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/WebSession"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/auth/sessions/{id}": {
+      "delete": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Sign one of your browsers out.",
+        "operationId": "revoke_session",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
+          "404": {
+            "description": "Not one of your sessions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/auth/sign-out": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Sign this browser out: revoke its session and drop the cookie.",
+        "operationId": "sign_out",
+        "responses": {
+          "204": {
+            "description": "Signed out"
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
+    "/v1/auth/web-logins": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "A browser asks to sign in. Unauthenticated: it grants nothing until one of\nyour devices approves the code.",
+        "operationId": "start_web_login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartWebLogin"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebLogin"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many pending sign-ins",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
+    "/v1/auth/web-logins/approve": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Approve a browser's sign-in by the code it shows. Only a device approves\none: a web session can't start others until sign-in is stronger (§18.2).",
+        "operationId": "approve_web_login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApproveWebLogin"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovedWebLogin"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No pending sign-in with that code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/auth/web-logins/complete": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "The browser's poll. Once the code is approved, the first poll signs in:\nthe response sets the session cookie.",
+        "operationId": "complete_web_login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompleteWebLogin"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebLoginState"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
     "/v1/auth/whoami": {
       "get": {
         "tags": [
@@ -4594,6 +4812,29 @@
           }
         }
       },
+      "ApproveWebLogin": {
+        "type": "object",
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          }
+        }
+      },
+      "ApprovedWebLogin": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The browser's own description of itself: check it's the one you expect."
+          }
+        }
+      },
       "AttachMachine": {
         "type": "object",
         "required": [
@@ -4813,6 +5054,17 @@
             "type": "integer",
             "format": "int64",
             "description": "The entry the thread was rolled back to when it left this branch."
+          }
+        }
+      },
+      "CompleteWebLogin": {
+        "type": "object",
+        "required": [
+          "secret"
+        ],
+        "properties": {
+          "secret": {
+            "type": "string"
           }
         }
       },
@@ -6396,6 +6648,18 @@
           }
         }
       },
+      "StartWebLogin": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How the browser appears to the approver and in the session list,\ne.g. `Firefox on macOS`. Default: `browser`."
+          }
+        }
+      },
       "Steer": {
         "type": "object",
         "required": [
@@ -6772,6 +7036,88 @@
           }
         }
       },
+      "WebLogin": {
+        "type": "object",
+        "required": [
+          "secret",
+          "code",
+          "expires_at"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "What a signed-in device approves, e.g. `KQ7-4MZ`."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "secret": {
+            "type": "string",
+            "description": "Poll `POST /v1/auth/web-logins/complete` with this. Keep it to the\nbrowser: whoever holds it gets the session once the code is approved."
+          }
+        }
+      },
+      "WebLoginState": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/WebLoginStatus"
+          }
+        }
+      },
+      "WebLoginStatus": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "signed_in",
+          "expired"
+        ]
+      },
+      "WebSession": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "approved_by",
+          "created_at",
+          "last_seen_at",
+          "expires_at",
+          "current"
+        ],
+        "properties": {
+          "approved_by": {
+            "type": "string",
+            "description": "The device that approved the sign-in."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "current": {
+            "type": "boolean",
+            "description": "The session making this request."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "last_seen_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
       "WhoAmI": {
         "oneOf": [
           {
@@ -6805,7 +7151,7 @@
               },
               "device": {
                 "type": "string",
-                "description": "Endpoint ID of the device key this request came from."
+                "description": "Endpoint ID of the device key this request came from, or\n`session:<id>` for a web session (§18.2)."
               },
               "id": {
                 "type": "string",

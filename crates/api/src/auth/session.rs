@@ -1,0 +1,105 @@
+//! Web session cookies (§18.2): same-origin, `HttpOnly`, `SameSite=Strict`.
+//! A browser request is only taken on its cookie when it comes from the UI's
+//! own origin, so another site can't act with it even where `SameSite` isn't
+//! enforced (an old browser, a WebSocket handshake).
+
+use axum::http::{HeaderMap, HeaderValue, header};
+
+pub const COOKIE: &str = "anastro_session";
+
+/// The session token in the request's cookies.
+pub fn token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, _)| *k == COOKIE)
+        .map(|(_, v)| v.to_owned())
+}
+
+/// Whether the request's `Origin`, if it has one, is the host it was sent to.
+/// Browsers send `Origin` on every cross-origin request and on WebSocket
+/// handshakes, so a missing one is a same-origin `GET` or not a browser.
+pub fn same_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    let authority = origin.split_once("://").map(|(_, a)| a);
+    matches!((authority, host), (Some(a), Some(h)) if a.eq_ignore_ascii_case(h))
+}
+
+/// Plain HTTP to this machine itself (`just apid`, a local proxy); anything
+/// else is reached over HTTPS, through the tunnel, and gets `Secure` cookies.
+fn loopback(headers: &HeaderMap) -> bool {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    };
+    matches!(name, "localhost" | "127.0.0.1" | "[::1]")
+}
+
+/// `Set-Cookie` for a new session token, for `max_age` seconds.
+pub fn set(headers: &HeaderMap, token: &str, max_age: i64) -> HeaderValue {
+    let secure = if loopback(headers) { "" } else { "; Secure" };
+    HeaderValue::from_str(&format!(
+        "{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"
+    ))
+    .expect("token is a valid header value")
+}
+
+/// `Set-Cookie` that drops the session cookie.
+pub fn clear(headers: &HeaderMap) -> HeaderValue {
+    set(headers, "", 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.append(
+                header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                v.parse().unwrap(),
+            );
+        }
+        h
+    }
+
+    #[test]
+    fn finds_the_cookie_among_others() {
+        let h = headers(&[("cookie", "a=1; anastro_session=anastro_ws_x; b=2")]);
+        assert_eq!(token(&h).as_deref(), Some("anastro_ws_x"));
+        assert_eq!(token(&headers(&[("cookie", "a=1")])), None);
+    }
+
+    #[test]
+    fn origin_must_be_the_host() {
+        assert!(same_origin(&headers(&[("host", "a.example")])));
+        assert!(same_origin(&headers(&[
+            ("host", "a.example"),
+            ("origin", "https://a.example")
+        ])));
+        assert!(!same_origin(&headers(&[
+            ("host", "a.example"),
+            ("origin", "https://evil.example")
+        ])));
+        assert!(!same_origin(&headers(&[("origin", "https://a.example")])));
+    }
+
+    #[test]
+    fn secure_except_on_loopback() {
+        let local = set(&headers(&[("host", "127.0.0.1:7443")]), "t", 60);
+        assert!(!local.to_str().unwrap().contains("Secure"));
+        let remote = set(&headers(&[("host", "anastro.example.com")]), "t", 60);
+        assert!(remote.to_str().unwrap().ends_with("; Secure"));
+    }
+}

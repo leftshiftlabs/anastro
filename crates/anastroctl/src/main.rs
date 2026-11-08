@@ -173,6 +173,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: DevicesCmd,
     },
+    /// Your signed-in browsers: sign one in by its code, list, sign out (§18.2).
+    #[command(visible_alias = "session")]
+    Sessions {
+        #[command(subcommand)]
+        cmd: SessionsCmd,
+    },
     /// Inference accounts, gateway tokens and the local gateway proxy (§17).
     Inference {
         #[command(subcommand)]
@@ -452,6 +458,19 @@ enum DevicesCmd {
     },
     /// Revoke one of your devices, by name or endpoint ID prefix.
     Revoke { device: String },
+}
+
+#[derive(Subcommand)]
+enum SessionsCmd {
+    /// Sign in the browser showing this code, as you.
+    Approve {
+        /// The code the web UI shows, e.g. KQ7-4MZ.
+        code: String,
+    },
+    /// List your signed-in browsers.
+    List,
+    /// Sign a browser out, by its session ID.
+    Revoke { id: String },
 }
 
 #[derive(Subcommand)]
@@ -856,6 +875,16 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     cmd: BackupCmd::Restore { node, target_time },
                 } => node::restore(&session, &node, target_time).await,
                 _ => unreachable!(),
+            };
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
+        Cmd::Sessions { cmd } => {
+            let session = open(cli.as_operator).await?;
+            let result = match cmd {
+                SessionsCmd::Approve { code } => auth::approve_session(&session, &code).await,
+                SessionsCmd::List => auth::list_sessions(&session).await,
+                SessionsCmd::Revoke { id } => auth::revoke_session(&session, &id).await,
             };
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)

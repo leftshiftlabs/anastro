@@ -8,6 +8,10 @@ when { principal is User || principal is ServiceAccount };
 permit (principal, action == Action::"approve_device_login", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("approve_web_login:authenticated")
+permit (principal, action == Action::"approve_web_login", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("archive_thread:authenticated")
 permit (principal, action == Action::"archive_thread", resource)
 when { principal is User || principal is ServiceAccount };
@@ -22,6 +26,9 @@ when { principal is User || principal is ServiceAccount };
 
 @id("cluster_audit:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"cluster_audit", resource);
+
+@id("complete_web_login:public")
+permit (principal, action == Action::"complete_web_login", resource);
 
 @id("cordon_host:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"cordon_host", resource);
@@ -219,6 +226,10 @@ when { resource has project_viewer && principal in resource.project_viewer };
 permit (principal, action == Action::"list_projects", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("list_sessions:authenticated")
+permit (principal, action == Action::"list_sessions", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("list_threads:authenticated")
 permit (principal, action == Action::"list_threads", resource)
 when { principal is User || principal is ServiceAccount };
@@ -282,6 +293,10 @@ when { resource has org_admin && principal in resource.org_admin };
 permit (principal, action == Action::"revoke_service_account_tokens", resource)
 when { resource has project_owner && principal in resource.project_owner };
 
+@id("revoke_session:authenticated")
+permit (principal, action == Action::"revoke_session", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("rollback_thread:authenticated")
 permit (principal, action == Action::"rollback_thread", resource)
 when { principal is User || principal is ServiceAccount };
@@ -302,6 +317,9 @@ when { resource has org_admin && principal in resource.org_admin };
 permit (principal, action == Action::"set_project_member", resource)
 when { resource has project_owner && principal in resource.project_owner };
 
+@id("sign_out:public")
+permit (principal, action == Action::"sign_out", resource);
+
 @id("signal_machine:authenticated")
 permit (principal, action == Action::"signal_machine", resource)
 when { principal is User || principal is ServiceAccount };
@@ -312,6 +330,9 @@ when { principal is User || principal is ServiceAccount };
 
 @id("start_device_login:public")
 permit (principal, action == Action::"start_device_login", resource);
+
+@id("start_web_login:public")
+permit (principal, action == Action::"start_web_login", resource);
 
 @id("steer_thread:authenticated")
 permit (principal, action == Action::"steer_thread", resource)
