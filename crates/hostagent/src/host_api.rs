@@ -237,6 +237,10 @@ async fn terminal(
         .cloned()
         .ok_or_else(|| Problem(StatusCode::BAD_REQUEST, "a terminal needs Upgrade".into()))?;
     let m = running(&manager, id)?;
+    let patterns = match manager.secrets() {
+        Some(d) => d.session(&m).await.scrub,
+        None => scrub::Shared::default(),
+    };
     let mut stream = guest::connect(&m.vsock()).await.map_err(unreachable)?;
     let open = GuestRequest::Terminal {
         rows: size.rows.unwrap_or(24),
@@ -251,8 +255,8 @@ async fn terminal(
                 let (client_rd, client_wr) = tokio::io::split(TokioIo::new(conn));
                 let (guest_rd, guest_wr) = stream.into_split();
                 tokio::select! {
-                    _ = pump(client_rd, guest_wr, &m) => {}
-                    _ = pump(guest_rd, client_wr, &m) => {}
+                    _ = pump(client_rd, guest_wr, &m, None) => {}
+                    _ = pump(guest_rd, client_wr, &m, Some(patterns)) => {}
                 }
             }
             Err(e) => tracing::warn!(machine = %m.id, error = %e, "terminal upgrade"),
@@ -266,8 +270,15 @@ async fn terminal(
         .expect("response"))
 }
 
-/// Copy until either side closes, counting every chunk as activity.
-async fn pump(mut from: impl AsyncRead + Unpin, mut to: impl AsyncWrite + Unpin, m: &Machine) {
+/// Copy until either side closes, counting every chunk as activity. What the
+/// machine prints is scrubbed chunk by chunk (§19.6): with no holding back,
+/// so typing stays live, a value split across two reads gets through.
+async fn pump(
+    mut from: impl AsyncRead + Unpin,
+    mut to: impl AsyncWrite + Unpin,
+    m: &Machine,
+    scrub: Option<scrub::Shared>,
+) {
     let mut buf = vec![0u8; 16 << 10];
     loop {
         let n = match from.read(&mut buf).await {
@@ -275,7 +286,12 @@ async fn pump(mut from: impl AsyncRead + Unpin, mut to: impl AsyncWrite + Unpin,
             Ok(n) => n,
         };
         m.touch();
-        if to.write_all(&buf[..n]).await.is_err() || to.flush().await.is_err() {
+        let scrubbed = scrub.as_ref().and_then(|p| {
+            let p = p.read().expect("patterns");
+            (!p.is_empty()).then(|| p.scrub(&buf[..n]))
+        });
+        let out = scrubbed.as_deref().unwrap_or(&buf[..n]);
+        if to.write_all(out).await.is_err() || to.flush().await.is_err() {
             return;
         }
     }
@@ -637,6 +653,37 @@ mod tests {
         assert!(matches!(reply, HostReply::Saved(s) if s.pending_approval));
         let (_, ev) = events(&client, id, "echo rk_live_newvalue").await;
         assert_eq!(stdout(&ev), "[secret:NEW_KEY]\n");
+
+        // Terminals are scrubbed too (the stand-in echoes in upper case).
+        ask(
+            &m,
+            &HostRequest::SaveSecret(SaveSecret {
+                name: "UPPER".into(),
+                value: "TOPSECRETVALUE".into(),
+                kind: "password".into(),
+                host: None,
+                bind: false,
+                replace: false,
+                command: None,
+            }),
+        )
+        .await;
+        let req = hyper::Request::builder()
+            .method(Method::GET)
+            .uri(format!("/v1/machines/{id}/terminal"))
+            .header(header::HOST, "anastro")
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, "anastro-terminal")
+            .body(http_body_util::Full::new(Bytes::new()))
+            .unwrap();
+        let resp = client.send_streaming(req).await.unwrap();
+        let mut io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+        io.write_all(b"echo topsecretvalue\r").await.unwrap();
+        let want = b"ECHO [secret:UPPER]\r";
+        let mut got = vec![0u8; want.len()];
+        io.read_exact(&mut got).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&got), String::from_utf8_lossy(want));
+        drop(io);
 
         // Stopped: the values and file secrets go.
         let stop = [desired(id, 2, DesiredState::Stopped, spec("box"))];
