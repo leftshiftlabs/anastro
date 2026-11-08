@@ -15,9 +15,10 @@ pub enum GuestRequest {
     /// Answered by one [`GuestEvent::Ready`].
     Ping,
     /// Answered by [`GuestEvent::Exec`] frames until its exit, the last one
-    /// [`crate::ExecEvent::Exit`]. The host agent may send
-    /// [`GuestRequest::Signal`] frames on the same connection, which go to the
-    /// command's process group; closing the connection kills the group.
+    /// [`crate::ExecEvent::Exit`] (or `Error`, if it couldn't start). The
+    /// host agent may send [`GuestRequest::Signal`] frames on the same
+    /// connection, which go to the command's process group; closing the
+    /// connection kills the group.
     Exec(ExecRequest),
     /// On an exec's connection, to its process group. As a request of its
     /// own, to every running exec's, answered by [`GuestEvent::Done`].
