@@ -681,3 +681,103 @@ fn reads_survive_a_repack_through_the_location_index() {
     let lost = env.ro("no-index", s.snapshot_id);
     assert!(lost.readdir(ROOT_INO, None, 100).is_err());
 }
+
+/// Frontends call in from many threads; checkpoints cut between whole
+/// operations.
+#[test]
+fn concurrent_writers_and_checkpoints() {
+    fn assert_sync<T: Send + Sync>() {}
+    assert_sync::<anastro_dwfs_engine::Volume>();
+
+    let env = Env::new();
+    let v = Arc::new(env.rw("a", Uuid::new_v4(), 1, None));
+    let writers: Vec<_> = (0..4u8)
+        .map(|t| {
+            let v = v.clone();
+            std::thread::spawn(move || {
+                let d = v
+                    .create(ROOT_INO, format!("t{t}").as_bytes(), Kind::Dir, 0o755)
+                    .unwrap()
+                    .ino;
+                for i in 0..50u32 {
+                    let f = v
+                        .create(d, format!("f{i}").as_bytes(), Kind::File, 0o644)
+                        .unwrap()
+                        .ino;
+                    // Every file is written whole by one call: a snapshot sees all of it or none.
+                    v.write(f, 0, &vec![t; 70_000]).unwrap();
+                    assert_eq!(v.read(f, 0, 70_000).unwrap(), vec![t; 70_000]);
+                }
+            })
+        })
+        .collect();
+    let mut snaps = Vec::new();
+    while writers.iter().any(|w| !w.is_finished()) {
+        let s = v.checkpoint().unwrap();
+        if !s.unchanged {
+            snaps.push(s.snapshot_id);
+        }
+    }
+    for w in writers {
+        w.join().unwrap();
+    }
+    snaps.push(v.checkpoint().unwrap().snapshot_id);
+    let step = snaps.len().div_ceil(4);
+    for (n, id) in snaps.iter().enumerate() {
+        env.upload(&v, id);
+        if n % step != 0 {
+            continue;
+        }
+        let r = env.ro(&format!("r{n}"), *id);
+        for (path, node) in dump(&r) {
+            if let common::Node::File(data) = node {
+                assert!(data.is_empty() || data.len() == 70_000, "{path:?} is torn");
+            }
+        }
+    }
+    assert_eq!(dump(&env.ro("last", *snaps.last().unwrap())).len(), 4 + 200);
+}
+
+/// Flush plus seal with a small change on a 20k-file tree (§13.7 budget:
+/// p50 ≤ 20 ms, p99 ≤ 250 ms). Numbers only mean something in a release
+/// build: `cargo test --release -p anastro-dwfs-engine -- --ignored latency --nocapture`.
+#[test]
+#[ignore]
+fn checkpoint_latency() {
+    let env = Env::new();
+    let v = env.rw("a", Uuid::new_v4(), 1, None);
+    let mut files = Vec::new();
+    for d in 0..100u32 {
+        let dir = v
+            .create(ROOT_INO, format!("d{d}").as_bytes(), Kind::Dir, 0o755)
+            .unwrap()
+            .ino;
+        for f in 0..200u32 {
+            let ino = v
+                .create(dir, format!("f{f}.ts").as_bytes(), Kind::File, 0o644)
+                .unwrap()
+                .ino;
+            v.write(ino, 0, format!("export const x = {f};").as_bytes())
+                .unwrap();
+            files.push(ino);
+        }
+    }
+    let first = std::time::Instant::now();
+    v.checkpoint().unwrap();
+    println!("initial seal of 20k files: {:?}", first.elapsed());
+    let mut times = Vec::new();
+    for i in 0..200usize {
+        let f = files[(i * 7919) % files.len()];
+        v.write(f, 0, b"edited").unwrap();
+        let t = std::time::Instant::now();
+        let s = v.checkpoint().unwrap();
+        times.push(t.elapsed());
+        assert!(!s.unchanged);
+    }
+    times.sort();
+    println!(
+        "p50 {:?} p99 {:?}",
+        times[times.len() / 2],
+        times[times.len() * 99 / 100]
+    );
+}
