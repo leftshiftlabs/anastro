@@ -44,7 +44,12 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(anthropic_messages))
         .routes(routes!(list_models))
         .routes(routes!(usage))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST))
 }
+
+/// Pi sends a thread's whole context every turn (§17.3), images and
+/// encrypted reasoning included: far past axum's 2 MiB default.
+const MAX_REQUEST: usize = 64 << 20;
 
 /// OpenAI Responses, streaming or not: the native shape for `codex-oauth`
 /// and `openai-api-key` accounts. Authenticate with a gateway token as
@@ -195,6 +200,7 @@ pub(super) async fn caller(
         match store::check_token(
             db,
             claims.org,
+            claims.project,
             claims.acting_as,
             &claims.subjects(),
             claims.issued_at(),
@@ -207,7 +213,7 @@ pub(super) async fn caller(
                 return Err(Refused::new(
                     StatusCode::FORBIDDEN,
                     "not_member",
-                    "the token's user is no longer in its org",
+                    "the token's user is no longer in its org or project",
                 ));
             }
             Err(Refusal::Revoked) => return Err(unauthorized("token revoked")),

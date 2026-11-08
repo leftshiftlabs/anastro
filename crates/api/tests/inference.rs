@@ -248,6 +248,7 @@ async fn fake_provider() -> (String, Shared) {
         .route("/api/accounts/deviceauth/usercode", post(usercode))
         .route("/api/accounts/deviceauth/token", post(device_token))
         .route("/oauth/token", post(oauth_token))
+        .layer(axum::extract::DefaultBodyLimit::disable())
         .with_state(fake.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -720,7 +721,9 @@ async fn thread_tokens_limits_cutoffs_and_budgets(pool: PgPool) {
             "/v1/inference/chat/completions",
             &token,
             &[],
-            json!({ "model": "gpt-test", "stream": true, "messages": [] }),
+            // Past axum's default body limit: long threads are.
+            json!({ "model": "gpt-test", "stream": true,
+                    "messages": [{ "role": "user", "content": "x".repeat(3 << 20) }] }),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
@@ -851,6 +854,26 @@ async fn thread_tokens_limits_cutoffs_and_budgets(pool: PgPool) {
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "outside the token's models");
+    let member = user(&pool, "member").await;
+    sqlx::query("insert into auth.org_members (org_id, user_id, role) values ($1, $2, 'member')")
+        .bind(acme)
+        .bind(member.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let theirs = c.inference[0].mint_thread_token(ThreadGrant {
+        org: acme,
+        project: Uuid::now_v7(),
+        thread: Uuid::now_v7(),
+        acting_as: member.id,
+        accounts: vec![],
+        models: vec![],
+        expires_at: time::OffsetDateTime::now_utc() + time::Duration::minutes(5),
+    });
+    let (status, _, _) = c
+        .gateway("/v1/inference/responses", &theirs, &[], request("gpt-test"))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "not in the thread's project");
     sqlx::query("delete from auth.org_members")
         .execute(&pool)
         .await

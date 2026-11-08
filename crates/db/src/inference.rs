@@ -606,17 +606,21 @@ pub async fn revoke_before(db: &Db, subject: &str, at: OffsetDateTime) -> Result
 /// Why a token that verifies is still refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
-    /// The acting-as user is disabled or no longer in the org.
+    /// The acting-as user is disabled, no longer in the org, or no longer in
+    /// the token's project (org owners and admins are in every project).
     NotMember,
     /// A subject's `revoked_before` is after the token was issued.
     Revoked,
 }
 
-/// Whether a token issued at `iat` for `user` in `org`, about `subjects`, still
-/// holds; for personal tokens, also that `personal` wasn't revoked.
+/// Whether a token issued at `iat` for `user` in `org` (and `project`), about
+/// `subjects`, still holds; for personal tokens, also that `personal` wasn't
+/// revoked.
+#[allow(clippy::too_many_arguments)]
 pub async fn check_token(
     db: &Db,
     org: Uuid,
+    project: Option<Uuid>,
     user: Uuid,
     subjects: &[String],
     iat: OffsetDateTime,
@@ -625,7 +629,10 @@ pub async fn check_token(
     let mut conn = db.read().await?;
     let (member, revoked): (bool, bool) = sqlx::query_as(
         "select exists (select from auth.org_members m join auth.users u on u.id = m.user_id \
-                        where m.org_id = $1 and m.user_id = $2 and u.disabled_at is null), \
+                        where m.org_id = $1 and m.user_id = $2 and u.disabled_at is null \
+                        and ($6::uuid is null or m.role in ('owner', 'admin') or exists ( \
+                            select from auth.project_members p \
+                            where p.project_id = $6 and p.user_id = $2))), \
                 exists (select from inference.revocations where subject = any($3) and revoked_before > $4) \
                 or ($5::uuid is not null and not exists ( \
                     select from inference.tokens where id = $5 and user_id = $2 and revoked_at is null))",
@@ -635,6 +642,7 @@ pub async fn check_token(
     .bind(subjects)
     .bind(iat)
     .bind(personal)
+    .bind(project)
     .fetch_one(&mut *conn)
     .await?;
     Ok(if !member {
