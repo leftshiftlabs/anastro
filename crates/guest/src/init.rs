@@ -8,7 +8,8 @@
 //!
 //! Kernel command line: `anastro.disk=<dev>` (default `/dev/vdb`),
 //! `anastro.hostname=<name>`, `anastro.dns=<ip>[,<ip>...]`. The network is the
-//! kernel's own `ip=` configuration.
+//! kernel's own `ip=` configuration, which also brings up `lo`: without it,
+//! not even that is up.
 
 use std::collections::HashMap;
 use std::ffi::CString;
