@@ -1,0 +1,152 @@
+//! Per-inode data files: the dirty blocks of shared files and the contents of
+//! local-layer files, at their file offsets, so writes go straight to local
+//! disk (§13.6). Which blocks of a data file hold data is recorded in the
+//! journal; anything else in it is ignored.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+
+use crate::error::Result;
+use crate::model::Ino;
+
+pub(crate) struct DataFiles {
+    dir: PathBuf,
+    open: Mutex<HashMap<Ino, Arc<File>>>,
+    unsynced: Mutex<HashSet<Ino>>,
+}
+
+impl DataFiles {
+    pub fn new(dir: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&dir)?;
+        Ok(Self {
+            dir,
+            open: Mutex::new(HashMap::new()),
+            unsynced: Mutex::new(HashSet::new()),
+        })
+    }
+
+    fn path(&self, ino: Ino) -> PathBuf {
+        self.dir.join(ino.to_string())
+    }
+
+    fn file(&self, ino: Ino, create: bool) -> Result<Option<Arc<File>>> {
+        let mut open = self.open.lock();
+        if let Some(f) = open.get(&ino) {
+            return Ok(Some(f.clone()));
+        }
+        let r = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false)
+            .open(self.path(ino));
+        match r {
+            Ok(f) => {
+                if open.len() >= 1024 {
+                    let unsynced = self.unsynced.lock();
+                    open.retain(|i, _| unsynced.contains(i));
+                }
+                let f = Arc::new(f);
+                open.insert(ino, f.clone());
+                Ok(Some(f))
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound && !create => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Fills `buf` from `off`; bytes past the end of the file read as zero.
+    pub fn read(&self, ino: Ino, off: u64, buf: &mut [u8]) -> Result<()> {
+        buf.fill(0);
+        let Some(f) = self.file(ino, false)? else {
+            return Ok(());
+        };
+        let mut done = 0;
+        while done < buf.len() {
+            let n = f.read_at(&mut buf[done..], off + done as u64)?;
+            if n == 0 {
+                break;
+            }
+            done += n;
+        }
+        Ok(())
+    }
+
+    pub fn write(&self, ino: Ino, off: u64, data: &[u8]) -> Result<()> {
+        let f = self.file(ino, true)?.unwrap();
+        f.write_all_at(data, off)?;
+        self.unsynced.lock().insert(ino);
+        Ok(())
+    }
+
+    pub fn len(&self, ino: Ino) -> Result<u64> {
+        Ok(match self.file(ino, false)? {
+            Some(f) => f.metadata()?.len(),
+            None => 0,
+        })
+    }
+
+    /// Shortens the file to `len` if it's longer, so bytes past a truncation
+    /// read as zero.
+    pub fn shrink(&self, ino: Ino, len: u64) -> Result<()> {
+        if let Some(f) = self.file(ino, false)?
+            && f.metadata()?.len() > len
+        {
+            f.set_len(len)?;
+            self.unsynced.lock().insert(ino);
+        }
+        Ok(())
+    }
+
+    /// Zeroes `[off, off + len)`, within the file's current length.
+    pub fn zero(&self, ino: Ino, off: u64, len: u64) -> Result<()> {
+        let cur = self.len(ino)?;
+        if off >= cur {
+            return Ok(());
+        }
+        let n = len.min(cur - off) as usize;
+        self.write(ino, off, &vec![0; n])
+    }
+
+    pub fn remove(&self, ino: Ino) {
+        self.open.lock().remove(&ino);
+        self.unsynced.lock().remove(&ino);
+        let _ = fs::remove_file(self.path(ino));
+    }
+
+    pub fn sync(&self, ino: Ino) -> Result<()> {
+        if self.unsynced.lock().remove(&ino)
+            && let Some(f) = self.file(ino, false)?
+        {
+            f.sync_data()?;
+        }
+        Ok(())
+    }
+
+    pub fn sync_all(&self) -> Result<()> {
+        let inos: Vec<Ino> = self.unsynced.lock().drain().collect();
+        for ino in inos {
+            if let Some(f) = self.file(ino, false)? {
+                f.sync_data()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Inodes with a data file, for cleanup after a restart.
+    pub fn list(&self) -> Result<Vec<Ino>> {
+        let mut out = Vec::new();
+        for e in fs::read_dir(&self.dir)? {
+            if let Ok(i) = e?.file_name().to_string_lossy().parse() {
+                out.push(i);
+            }
+        }
+        Ok(out)
+    }
+}
