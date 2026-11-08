@@ -25,6 +25,21 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_API_SOCKET")]
     socket: Option<PathBuf>,
 
+    /// Unix socket for the `anastro/agent/1` streams of host agents, which
+    /// `machined` forwards the same way (§2.3).
+    #[arg(long, env = "ANASTRO_AGENT_SOCKET")]
+    agent_socket: Option<PathBuf>,
+
+    /// `machined`'s socket for dialing host agents' `anastro/host/1` with the
+    /// node's identity (§5.2): how commands reach machines.
+    #[arg(long, env = "ANASTRO_HOST_DIAL_SOCKET")]
+    host_dial_socket: Option<PathBuf>,
+
+    /// `machined`'s signed config, whose endpoints vouch for the host agents
+    /// of worker nodes (§4.4).
+    #[arg(long, env = "ANASTRO_NODE_CONFIG")]
+    node_config: Option<PathBuf>,
+
     /// Unix socket `machined` pauses and repoints the database pool through
     /// (§6.2). Only root may use it.
     #[arg(long, env = "ANASTRO_CONTROL_SOCKET")]
@@ -89,8 +104,16 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         }
     };
 
+    let state = AppState {
+        db: db.clone(),
+        hosts: args.host_dial_socket.clone().map(|socket| {
+            std::sync::Arc::new(anastro_api::agent::ViaMachined { socket })
+                as std::sync::Arc<dyn anastro_api::agent::HostLink>
+        }),
+        node_config: args.node_config.clone(),
+    };
     let app = anastro_api::app(
-        AppState { db: db.clone() },
+        state.clone(),
         ServeOptions {
             ui_dir: args.ui_dir,
         },
@@ -129,6 +152,18 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         None => None,
     };
 
+    let agents = match &args.agent_socket {
+        Some(path) => {
+            let listener = bind_private(path)?;
+            tracing::info!(socket = %path.display(), "serving anastro/agent/1 streams from machined");
+            Some(tokio::spawn(iroh::serve_forwarded(
+                listener,
+                anastro_api::agent::app(state),
+            )))
+        }
+        None => None,
+    };
+
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("binding {}", args.listen))?;
@@ -136,7 +171,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(crate::shutdown_signal())
         .await?;
-    for task in [forwarded, control].into_iter().flatten() {
+    for task in [forwarded, agents, control].into_iter().flatten() {
         task.abort();
     }
     Ok(())
