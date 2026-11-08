@@ -10,7 +10,9 @@
 //!   encrypt to equal bytes and keep their `BLAKE3(ciphertext)` ID.
 //! - **Wrapping:** OCKs and LMKs are stored wrapped by the org KEK, which only
 //!   the key provider holds; [`KeyProvider`] is the seam `keyd` (or an external
-//!   KMS) plugs into. [`wrap_key`]/[`unwrap_key`] are the built-in format.
+//!   KMS) plugs into, and [`UnwrapRequest::wire`] is its `dwfs-key/1` request.
+//!   [`wrap_key`]/[`unwrap_key`] are `keyd`'s own format
+//!   (`anastro_agent_proto::dwfs_key::wrap`), for [`LocalKeyProvider`].
 
 use aes_gcm::aead::rand_core::RngCore;
 use aes_gcm::aead::{Aead, KeyInit, OsRng, Payload};
@@ -214,12 +216,19 @@ pub enum KeyKind {
     Lmk,
 }
 
-impl KeyKind {
-    fn label(self) -> &'static [u8] {
-        match self {
-            KeyKind::Ock => b"ock",
-            KeyKind::Lmk => b"lmk",
+impl From<KeyKind> for anastro_agent_proto::dwfs_key::KeyKind {
+    fn from(k: KeyKind) -> Self {
+        match k {
+            KeyKind::Ock => Self::Ock,
+            KeyKind::Lmk => Self::Lmk,
         }
+    }
+}
+
+impl KeyKind {
+    /// The lineage a key of this kind is bound to: an LMK's, none for an OCK.
+    fn lineage(self, lineage: Uuid) -> Option<Uuid> {
+        (self == KeyKind::Lmk).then_some(lineage)
     }
 }
 
@@ -233,6 +242,41 @@ pub struct UnwrapRequest<'a> {
     /// The lineage for an LMK; ignored for an OCK.
     pub lineage: Uuid,
     pub wrapped: &'a [u8],
+}
+
+impl UnwrapRequest<'_> {
+    /// This key as `keyd` takes it in `POST /v1/unwrap`'s `keys` (with
+    /// `lease_token` as its `token`); `keyd` reads the org from the token.
+    pub fn wire(&self) -> anastro_agent_proto::dwfs_key::WrappedKey {
+        use base64::Engine;
+        anastro_agent_proto::dwfs_key::WrappedKey {
+            kind: self.kind.into(),
+            lineage: self.kind.lineage(self.lineage),
+            wrapped: base64::engine::general_purpose::STANDARD.encode(self.wrapped),
+        }
+    }
+}
+
+/// A key from `keyd`'s `UnwrapResponse`.
+pub fn unwrapped(k: &anastro_agent_proto::dwfs_key::UnwrappedKey) -> Result<Key32> {
+    use base64::Engine;
+    let mut bytes = base64::engine::general_purpose::STANDARD
+        .decode(&k.key)
+        .map_err(|_| Error::Key("an unwrapped key isn't base64".into()))?;
+    let key = <[u8; 32]>::try_from(bytes.as_slice())
+        .map(Key32)
+        .map_err(|_| Error::Key("an unwrapped key isn't 32 bytes".into()));
+    bytes.zeroize();
+    key
+}
+
+/// The catalog's wrapped key (base64, as `keyd` returns it) as
+/// [`UnwrapRequest::wrapped`] takes it.
+pub fn decode_wrapped(wrapped: &str) -> Result<Vec<u8>> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(wrapped)
+        .map_err(|_| Error::Key("a wrapped key isn't base64".into()))
 }
 
 /// Where wrapped keys are unwrapped: `keyd` over `dwfs-key/1` in a cluster,
@@ -277,37 +321,18 @@ pub async fn unwrap_volume_keys(
     Ok(VolumeKeys::new(&lmk, ock.as_ref()))
 }
 
-const WRAP_VERSION: u8 = 1;
-
-fn wrap_aad(kind: KeyKind, org: Uuid, lineage: Uuid) -> Vec<u8> {
-    let mut aad = b"anastro dwfs v1 wrap ".to_vec();
-    aad.extend_from_slice(kind.label());
-    aad.extend_from_slice(org.as_bytes());
-    if kind == KeyKind::Lmk {
-        aad.extend_from_slice(lineage.as_bytes());
-    }
-    aad
-}
-
-/// The built-in wrapped-key format: `0x01 || nonce(12) || AES-256-GCM(KEK)`,
-/// with the kind, org and (for an LMK) lineage as associated data, so a
-/// wrapped key can't be replayed as another org's or lineage's.
+/// Wraps `key` in the built-in format: `keyd`'s
+/// (`anastro_agent_proto::dwfs_key::wrap`), bound to the kind, org and (for
+/// an LMK) lineage, so a wrapped key can't be replayed as another org's or
+/// lineage's.
 pub fn wrap_key(kek: &Key32, kind: KeyKind, org: Uuid, lineage: Uuid, key: &Key32) -> Vec<u8> {
-    let mut nonce = [0u8; NONCE_LEN];
-    OsRng.fill_bytes(&mut nonce);
-    let ct = Aes256Gcm::new(kek.expose().into())
-        .encrypt(
-            &Nonce::from(nonce),
-            Payload {
-                msg: key.expose(),
-                aad: &wrap_aad(kind, org, lineage),
-            },
-        )
-        .expect("AES-GCM encryption of a key cannot fail");
-    let mut out = vec![WRAP_VERSION];
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&ct);
-    out
+    anastro_agent_proto::dwfs_key::wrap::wrap_key(
+        kek.expose(),
+        kind.into(),
+        org,
+        kind.lineage(lineage),
+        key.expose(),
+    )
 }
 
 pub fn unwrap_key(
@@ -317,22 +342,15 @@ pub fn unwrap_key(
     lineage: Uuid,
     wrapped: &[u8],
 ) -> Result<Key32> {
-    if wrapped.len() != 1 + NONCE_LEN + 32 + TAG_LEN || wrapped[0] != WRAP_VERSION {
-        return Err(Error::Key("unknown wrapped key format".into()));
-    }
-    let (nonce, ct) = wrapped[1..].split_at(NONCE_LEN);
-    let mut pt = Aes256Gcm::new(kek.expose().into())
-        .decrypt(
-            &Nonce::from(<[u8; NONCE_LEN]>::try_from(nonce).unwrap()),
-            Payload {
-                msg: ct,
-                aad: &wrap_aad(kind, org, lineage),
-            },
-        )
-        .map_err(|_| Error::Key("wrapped key failed authentication".into()))?;
-    let key = Key32(pt.as_slice().try_into().unwrap());
-    pt.zeroize();
-    Ok(key)
+    anastro_agent_proto::dwfs_key::wrap::unwrap_key(
+        kek.expose(),
+        kind.into(),
+        org,
+        kind.lineage(lineage),
+        wrapped,
+    )
+    .map(|k| Key32(*k))
+    .ok_or_else(|| Error::Key("not a wrapped key of this kind, org and lineage".into()))
 }
 
 /// Unwraps with a KEK held in process and ignores the lease token. For tests

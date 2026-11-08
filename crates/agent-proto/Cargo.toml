@@ -8,15 +8,20 @@ publish.workspace = true
 [features]
 # Async framing for the guest protocol ([`guest::read_frame`], [`guest::write_frame`]).
 tokio = ["dep:tokio"]
+# The built-in key provider's wrapped-key format ([`dwfs_key::wrap`]).
+keys = ["dep:chacha20poly1305", "dep:getrandom", "dep:zeroize"]
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
+chacha20poly1305 = { version = "0.10", optional = true }
 data-encoding = "2"
 ed25519-dalek = "3"
+getrandom = { version = "0.4", optional = true }
 tokio = { workspace = true, optional = true }
 uuid.workspace = true
+zeroize = { version = "1", optional = true }
 
 [lints]
 workspace = true

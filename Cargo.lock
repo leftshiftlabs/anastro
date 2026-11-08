@@ -107,13 +107,16 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 name = "anastro-agent-proto"
 version = "0.1.0"
 dependencies = [
+ "chacha20poly1305",
  "data-encoding",
  "ed25519-dalek",
+ "getrandom 0.4.3",
  "serde",
  "serde_json",
  "time",
  "tokio",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -244,6 +247,7 @@ name = "anastro-dwfs-engine"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "anastro-agent-proto",
  "async-trait",
  "base64 0.22.1",
  "blake3",
@@ -376,12 +380,13 @@ dependencies = [
  "anastro-agent-proto",
  "anastro-api-types",
  "anastro-db",
+ "anastro-dwfs-engine",
  "anastro-iroh-transport",
  "anyhow",
+ "async-trait",
  "axum",
  "blake3",
  "bytes",
- "chacha20poly1305",
  "clap",
  "data-encoding",
  "getrandom 0.4.3",

@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 aes-gcm = "0.10"
+anastro-agent-proto = { workspace = true, features = ["keys"] }
 async-trait = "0.1"
 base64 = "0.22"
 blake3 = "1.8"

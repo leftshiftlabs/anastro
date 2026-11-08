@@ -5,6 +5,7 @@ use std::sync::Arc;
 use anastro_agent_proto::dwfs_key::{KeyKind, UnwrapRequest, UnwrapResponse, WrappedKey};
 use anastro_agent_proto::lease::{LeaseClaims, LeaseMode, LeaseSigner};
 use anastro_db::{Db, PgPool};
+use anastro_dwfs_engine::crypto as engine;
 use anastro_iroh_transport::{EndpointId, Peer, SecretKey};
 use anastro_keyd::{Key, Keyd, admin_app, runner_app};
 use axum::body::Body;
@@ -288,4 +289,103 @@ async fn apid_reaches_keyd_over_its_socket(pool: PgPool) {
     let err = admin.shred(org).await.unwrap_err();
     assert!(err.to_string().contains("404"), "{err}");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The engine's `KeyProvider` over `dwfs-key/1`, as `dwfsd` calls `keyd`.
+struct Provider {
+    keyd: Arc<Keyd>,
+    runner: EndpointId,
+}
+
+#[async_trait::async_trait]
+impl engine::KeyProvider for Provider {
+    async fn unwrap(
+        &self,
+        req: engine::UnwrapRequest<'_>,
+    ) -> anastro_dwfs_engine::Result<engine::Key32> {
+        let body = UnwrapRequest {
+            token: req.lease_token.into(),
+            keys: vec![req.wire()],
+        };
+        let mut http = Request::post("/v1/unwrap")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_string(&body).unwrap()))
+            .unwrap();
+        http.extensions_mut().insert(Peer(self.runner));
+        let (status, body) = call(runner_app(self.keyd.clone()), http).await;
+        if status != StatusCode::OK {
+            return Err(anastro_dwfs_engine::Error::Key(format!("{status}: {body}")));
+        }
+        let r: UnwrapResponse = serde_json::from_value(body).unwrap();
+        engine::unwrapped(&r.keys[0])
+    }
+}
+
+/// `keyd` and the engine agree on wrapped keys (§13.13): what `keyd` wraps,
+/// the engine's in-process provider opens with the org's KEK, and the
+/// engine's unwrap requests, sent to `keyd`, give the same keys.
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn the_engine_unwraps_what_keyd_wraps(pool: PgPool) {
+    use engine::KeyProvider;
+    let w = world(pool).await;
+    let org = org(&w.pool).await;
+    let lineage = Uuid::now_v7();
+    let ock = w.wrapped(org, KeyKind::Ock, None).await;
+    let lmk = w.wrapped(org, KeyKind::Lmk, Some(lineage)).await;
+    let (ock, lmk) = (
+        engine::decode_wrapped(&ock.wrapped).unwrap(),
+        engine::decode_wrapped(&lmk.wrapped).unwrap(),
+    );
+    let kek = w.keyd.ensure_kek(org).await.unwrap();
+    let local = engine::LocalKeyProvider::new(engine::Key32::from_bytes(*kek.bytes()));
+    let keyd = Provider {
+        keyd: w.keyd.clone(),
+        runner: w.runner,
+    };
+    let rw = w.token(org, lineage, LeaseMode::Rw, Duration::seconds(60));
+    for (kind, wrapped) in [(engine::KeyKind::Ock, &ock), (engine::KeyKind::Lmk, &lmk)] {
+        let req = || engine::UnwrapRequest {
+            lease_token: &rw,
+            kind,
+            org,
+            lineage,
+            wrapped,
+        };
+        let a = local.unwrap(req()).await.unwrap();
+        let b = keyd.unwrap(req()).await.unwrap();
+        assert_eq!(a, b, "{kind:?}");
+    }
+    engine::unwrap_volume_keys(&keyd, &rw, org, lineage, &lmk, Some(&ock))
+        .await
+        .unwrap();
+    // An RO lease gets the LMK and no OCK.
+    let ro = w.token(org, lineage, LeaseMode::Ro, Duration::seconds(60));
+    engine::unwrap_volume_keys(&keyd, &ro, org, lineage, &lmk, None)
+        .await
+        .unwrap();
+    assert!(
+        engine::unwrap_volume_keys(&keyd, &ro, org, lineage, &lmk, Some(&ock))
+            .await
+            .is_err()
+    );
+    // And the engine's own wrap is keyd's: keyd unwraps it.
+    let mine = engine::Key32::generate();
+    let wrapped = engine::wrap_key(
+        &engine::Key32::from_bytes(*kek.bytes()),
+        engine::KeyKind::Lmk,
+        org,
+        lineage,
+        &mine,
+    );
+    let got = keyd
+        .unwrap(engine::UnwrapRequest {
+            lease_token: &rw,
+            kind: engine::KeyKind::Lmk,
+            org,
+            lineage,
+            wrapped: &wrapped,
+        })
+        .await
+        .unwrap();
+    assert_eq!(got, mine);
 }
