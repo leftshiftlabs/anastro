@@ -261,9 +261,8 @@ with subtest("backups: on by config; a base backup plus archived WAL restore to 
     assert out.startswith("node1: base backup base_"), out
     node1.wait_until_succeeds(f"{ctl} status | grep -qx 'node1 *ok'", timeout=90)
     node1.wait_until_succeeds(f"! {ctl} status | grep -q alert", timeout=90)
-    # The filesystem is on: keyd runs with its keys, and gives the orgs KEKs.
-    node1.succeed("systemctl is-active anastro-keyd.service")
-    node1.succeed("journalctl -u anastro-keyd | grep -q 'keyd serving dwfs-key/1'")
+    # The filesystem is off, so keyd has nothing to serve.
+    node1.fail("systemctl is-active anastro-keyd.service")
     assert psql("select count(*) from core.events where type = 'alert.cleared' and subject = 'alert:BackupsDisabled'", db="anastro") == "1"
     psql("insert into core.events (type, subject, payload) values ('test', 'canary', '{}')", db="anastro")
     segment = psql("select pg_walfile_name(pg_switch_wal())")
