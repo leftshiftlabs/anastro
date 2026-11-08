@@ -1438,6 +1438,63 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn diffs_pass_to_dwfsd() {
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vmm = Arc::new(fake::Vmm::default());
+        let socket = dir.path().join("dwfsd.sock");
+        let dwfsd = crate::dwfsd::fake::serve(&socket);
+        let manager = open_with(dir.path(), &vmm, Some(Dwfsd::new(&socket)), None).await;
+        let diff = |from: &str| {
+            let router = crate::host_api::router(manager.clone());
+            let body = serde_json::json!({"from": from, "to": "b", "patch": true});
+            async move {
+                let resp = router
+                    .oneshot(
+                        axum::http::Request::post("/v1/fs/diff")
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                )
+            }
+        };
+        let (status, body) = diff("a").await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(
+            (body["from"].as_str(), body["diff"].as_str()),
+            (Some("a"), Some("d"))
+        );
+        assert_eq!(dwfsd.calls(), ["diff a b None"]);
+        let (status, body) = diff("busy").await;
+        assert_eq!(status, axum::http::StatusCode::CONFLICT, "{body}");
+        assert!(body["detail"].as_str().unwrap().contains("not portable"));
+
+        // Without dwfsd, nothing to ask.
+        let bare = host().await;
+        let resp = crate::host_api::router(bare.manager.clone())
+            .oneshot(
+                axum::http::Request::post("/v1/fs/diff")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"from":"a","to":"b"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
     async fn a_workspace_is_mounted_checkpointed_and_unmounted() {
         use tower::ServiceExt;
 

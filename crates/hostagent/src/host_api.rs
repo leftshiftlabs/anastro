@@ -18,6 +18,10 @@
 //!   guest flushes, then `dwfsd` seals and commits the workspace (§13.7),
 //!   answering [`Checkpointed`]. 409 for a machine without a workspace or
 //!   mount, or whose lease is fenced.
+//! - `POST /v1/fs/diff` and `POST /v1/fs/read`: `Fs.Diff` and reads of a
+//!   snapshot (§13.11), passed to `dwfsd` as they are
+//!   ([`anastro_agent_proto::dwfsd::DiffRequest`], `ReadRequest`), with
+//!   its answer or refusal.
 //!
 //! Errors are `application/problem+json`: 404 for a machine this host
 //! doesn't have, 409 for one that isn't running, 502 when its guest agent
@@ -26,7 +30,7 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use anastro_agent_proto::dwfsd::CheckpointMount;
+use anastro_agent_proto::dwfsd::{CheckpointMount, DiffRequest, ReadRequest};
 use anastro_agent_proto::guest::{GuestEvent, GuestRequest};
 use anastro_agent_proto::{
     CheckpointRequest, Checkpointed, ExecEvent, ExecRequest, ObservedState, SignalRequest,
@@ -53,6 +57,8 @@ pub fn router(manager: Arc<Manager>) -> Router {
         .route("/v1/machines/{id}/signal", post(signal))
         .route("/v1/machines/{id}/terminal", get(terminal))
         .route("/v1/machines/{id}/checkpoint", post(checkpoint))
+        .route("/v1/fs/diff", post(fs_diff))
+        .route("/v1/fs/read", post(fs_read))
         .with_state(manager)
 }
 
@@ -263,6 +269,41 @@ async fn checkpoint(
         })?;
     tracing::info!(machine = %id, parent = ?c.parent, snapshot = c.snapshot, "checkpoint");
     Ok(Json(c))
+}
+
+fn dwfsd(manager: &Manager) -> Result<&crate::dwfsd::Dwfsd, Problem> {
+    manager
+        .dwfsd()
+        .ok_or_else(|| Problem(StatusCode::CONFLICT, "this host runs no dwfsd".into()))
+}
+
+/// `dwfsd`'s refusal as it gave it; 502 if it didn't answer.
+fn refused(e: crate::dwfsd::Refused) -> Problem {
+    let status = e
+        .status
+        .filter(|s| s.is_client_error() || *s == StatusCode::SERVICE_UNAVAILABLE)
+        .unwrap_or(StatusCode::BAD_GATEWAY);
+    Problem(status, e.to_string())
+}
+
+fn json(body: Bytes) -> Response {
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+async fn fs_diff(
+    State(manager): State<Arc<Manager>>,
+    Json(req): Json<DiffRequest>,
+) -> Result<Response, Problem> {
+    let body = dwfsd(&manager)?.diff(&req).await.map_err(refused)?;
+    tracing::info!(from = req.from, to = req.to, machine = ?req.machine, "diff");
+    Ok(json(body))
+}
+
+async fn fs_read(
+    State(manager): State<Arc<Manager>>,
+    Json(req): Json<ReadRequest>,
+) -> Result<Response, Problem> {
+    Ok(json(dwfsd(&manager)?.read(&req).await.map_err(refused)?))
 }
 
 #[derive(Debug, Deserialize)]
