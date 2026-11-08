@@ -307,7 +307,22 @@ pub async fn request(
 ) -> Result<Transition, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
-    let Some(m) = lock(&mut tx, id).await? else {
+    let t = request_in(&mut tx, id, req, actor).await?;
+    if matches!(t, Transition::Changed(_)) {
+        tx.commit().await?;
+    }
+    Ok(t)
+}
+
+/// [`request`] in the caller's transaction, which commits it on
+/// [`Transition::Changed`].
+pub async fn request_in(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    req: Request,
+    actor: &str,
+) -> Result<Transition, sqlx::Error> {
+    let Some(m) = lock(tx, id).await? else {
         return Ok(Transition::NotFound);
     };
     if m.desired_state == "destroyed" {
@@ -355,20 +370,19 @@ pub async fn request(
     .bind(id)
     .bind(desired)
     .bind(&state)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     event(
-        &mut tx,
+        tx,
         type_,
         &m,
         json!({ "actor": actor, "from": m.state, "state": state }),
     )
     .await?;
     if state == "destroyed" {
-        event(&mut tx, "machine.destroyed", &m, json!({ "actor": actor })).await?;
+        event(tx, "machine.destroyed", &m, json!({ "actor": actor })).await?;
     }
-    let m = fetch(&mut tx, id).await?.expect("locked");
-    tx.commit().await?;
+    let m = fetch(tx, id).await?.expect("locked");
     Ok(Transition::Changed(Box::new(m)))
 }
 

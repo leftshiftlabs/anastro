@@ -6426,7 +6426,7 @@
         "tags": [
           "threads"
         ],
-        "summary": "A new thread from this one's log up to an entry (§14.7), acting as you.\nReturns the machines attached at that entry and their snapshots, for\nrecreating them for the new thread.",
+        "summary": "A new thread from this one's log up to an entry (§14.7), acting as you.\nEach machine linked at the entry is copied for it from the snapshot\nlinked there, as a new, stopped machine attached to it, which starts\nwhen the new thread uses it. This thread and its machines are untouched.",
         "operationId": "fork_thread",
         "parameters": [
           {
@@ -6615,7 +6615,7 @@
         "tags": [
           "threads"
         ],
-        "summary": "Roll the conversation back to an entry (§14.7). The entries after it stay\na side branch, which `branch` rolls forward onto. Returns each machine's\nsnapshot as of the entry, for restoring the machines.",
+        "summary": "Roll the conversation back to an entry (§14.7), and its machines with it.\nThe entries after it stay a side branch, which `branch` rolls forward\nonto. Each machine linked at the entry gets its files back from the\nsnapshot linked there: remounted on a new branch if it's still attached,\nattached again if it's free, made anew if it went to another thread or\nwas destroyed. Machines attached since are detached and spun down.",
         "operationId": "rollback_thread",
         "parameters": [
           {
@@ -7897,7 +7897,7 @@
             "items": {
               "$ref": "#/components/schemas/MachineAtEntry"
             },
-            "description": "The machines attached at `at_entry` and their snapshots, to recreate for the new thread (§14.7)."
+            "description": "The machines at `at_entry` and their snapshots, each copied for the\nnew thread as a stopped machine (§14.7)."
           },
           "thread": {
             "$ref": "#/components/schemas/ThreadDetail"
@@ -8835,18 +8835,48 @@
           }
         }
       },
+      "MachineAction": {
+        "type": "string",
+        "enum": [
+          "restored",
+          "unchanged",
+          "reattached",
+          "recreated",
+          "copied",
+          "failed"
+        ]
+      },
       "MachineAtEntry": {
         "type": "object",
-        "description": "A machine's files as of an entry: its latest checkpoint link at or before it (§14.5).",
+        "description": "A machine's files as of an entry: its latest checkpoint link at or before\nit (§14.5), and what the rollback or fork did to bring them back (§14.7).",
         "required": [
           "machine",
           "snapshot",
-          "entry"
+          "entry",
+          "action"
         ],
         "properties": {
+          "action": {
+            "$ref": "#/components/schemas/MachineAction"
+          },
+          "current": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The machine with these files for the thread now: this one, or the\none made from the snapshot. None when it failed."
+          },
           "entry": {
             "type": "integer",
             "format": "int64"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it failed."
           },
           "machine": {
             "type": "string",
@@ -9442,7 +9472,8 @@
         "required": [
           "thread",
           "previous_conversation_id",
-          "machines"
+          "machines",
+          "stopped"
         ],
         "properties": {
           "machines": {
@@ -9450,12 +9481,20 @@
             "items": {
               "$ref": "#/components/schemas/MachineAtEntry"
             },
-            "description": "Each machine's snapshot as of `to_entry`, to restore (§14.7)."
+            "description": "Each machine's snapshot as of `to_entry`, and how it was restored (§14.7)."
           },
           "previous_conversation_id": {
             "type": "integer",
             "format": "int64",
             "description": "The branch the thread left, now a side branch."
+          },
+          "stopped": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Machines attached with nothing linked at `to_entry` (made after it):\ndetached and spun down, not destroyed, so rolling forward can bring\nthem back."
           },
           "thread": {
             "$ref": "#/components/schemas/ThreadDetail"

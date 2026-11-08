@@ -420,7 +420,11 @@ async fn get_machine(
 /// Checkpoint a running machine with a workspace before it stops or goes, so
 /// its head is what it last had (§13.11). Best effort: the host's `dwfsd`
 /// checkpoints again as it unmounts.
-async fn final_checkpoint(state: &AppState, m: &db::Machine, link: Option<proto::CheckpointLink>) {
+pub(super) async fn final_checkpoint(
+    state: &AppState,
+    m: &db::Machine,
+    link: Option<proto::CheckpointLink>,
+) {
     if m.workspace_id.is_none() || m.state != "running" {
         return;
     }
@@ -743,12 +747,33 @@ async fn restore_machine(
         _ => return Err(bad("that isn't a snapshot of this machine's workspace")),
     }
     let link = link(&principal, &headers, id);
+    transition(restore_onto(&state, &m, &fs_id, link, &principal.subject()).await?)
+}
+
+/// Move a machine onto a new branch of its workspace from `fs_id`, a
+/// snapshot of its lineage, checkpointing it first if it runs; with `link`,
+/// the restored snapshot is linked to that thread entry (§14.5).
+pub(super) async fn restore_onto(
+    state: &AppState,
+    m: &db::Machine,
+    fs_id: &SnapshotId,
+    link: Option<proto::CheckpointLink>,
+    actor: &str,
+) -> Result<Transition, ApiError> {
+    let db = database(state)?;
+    let id = m.id;
+    let Some(workspace) = m.workspace_id else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "the machine has no workspace to restore",
+        ));
+    };
     if m.state == "running" && m.desired_state == "running" {
-        Host::of(&state, &m).await?.checkpoint(id, None).await?;
+        Host::of(state, m).await?.checkpoint(id, None).await?;
     }
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
-    let branch = catalog::create_branch(&mut tx, &fs_id, Some(workspace)).await?;
+    let branch = catalog::create_branch(&mut tx, fs_id, Some(workspace)).await?;
     // The restored head is the machine's files from this entry on (§14.5).
     if let Some((thread, conversation, entry)) = link.as_ref().and_then(|l| {
         let (c, e) = l.entry.split_once('/')?;
@@ -766,7 +791,64 @@ async fn restore_machine(
     }
     tx.commit().await?;
     drop(conn);
-    transition(db::set_branch(db, id, branch.id, &principal.subject()).await?)
+    Ok(db::set_branch(db, id, branch.id, actor).await?)
+}
+
+/// A new machine for `thread` with `from`'s settings and `snapshot`'s files
+/// (§14.7: a fork's copies, and a rollback's machines that went elsewhere):
+/// owned by `owner`, the thread's acting-as user, and made by the thread.
+/// It's stopped, to start when the thread uses it, unless `running`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn copy_machine(
+    state: &AppState,
+    from: &db::Machine,
+    snapshot: &SnapshotId,
+    thread: Uuid,
+    owner: Uuid,
+    running: bool,
+    actor: &str,
+) -> Result<db::Machine, ApiError> {
+    let db = database(state)?;
+    if !state.workspaces {
+        return Err(bad(
+            "the cluster's filesystem is off: machines have no snapshots",
+        ));
+    }
+    let id = Uuid::now_v7();
+    let base: String = from.name.chars().take(56).collect();
+    let name = format!("{base}-{}", &id.simple().to_string()[26..]);
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let ws = catalog::fork_workspace(&mut tx, snapshot, &format!("machine:{id}")).await?;
+    let new = NewMachine {
+        id,
+        project_id: from.project_id,
+        name,
+        owner_id: owner,
+        creator_kind: "thread",
+        creator_id: thread,
+        thread_id: Some(thread),
+        environment: serde_json::from_value(from.environment.clone())
+            .unwrap_or(proto::Environment::Base),
+        cpus: from.cpus as u32,
+        memory_bytes: from.memory_bytes as u64,
+        disk_bytes: from.disk_bytes as u64,
+        env: serde_json::from_value(from.env.clone()).unwrap_or_default(),
+        tolerations: from.tolerations.clone(),
+        workspace: Some((ws.workspace, ws.branch)),
+    };
+    if let Created::NameTaken = db::create_in(&mut tx, new, actor).await? {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "a machine with that name exists in the project",
+        ));
+    }
+    if !running {
+        db::request_in(&mut tx, id, Request::SpinDown, actor).await?;
+    }
+    tx.commit().await?;
+    drop(conn);
+    db::get(db, id).await?.ok_or_else(not_found)
 }
 
 #[cfg(test)]
