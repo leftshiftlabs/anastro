@@ -23,6 +23,7 @@ object_store = { version = "0.14", default-features = false, features = ["fs", "
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 serde.workspace = true
 serde_json.workspace = true
+similar = "3"
 time.workspace = true
 tokio.workspace = true
 tracing.workspace = true

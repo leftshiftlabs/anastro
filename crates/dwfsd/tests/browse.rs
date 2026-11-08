@@ -1,0 +1,177 @@
+//! `Fs.Diff` and reads on a runner (§13.11): with the machine's mounted
+//! volume, which reads what isn't Portable yet; and on another host under
+//! read-only leases it releases after, caching what it computed, sealed.
+
+mod common;
+
+use std::sync::Arc;
+
+use anastro_agent_proto::dwfsd::{DiffRequest, MountRequest, ReadRequest};
+use anastro_api_types::machines::{FsChangeKind, FsKind};
+use anastro_dwfs_engine::Volume;
+use anastro_dwfs_engine::model::{Kind, ROOT_INO};
+use anastro_dwfsd::runner::Runner;
+use axum::http::StatusCode;
+use common::{Direct, Fake, settings, until};
+use data_encoding::BASE64;
+use uuid::Uuid;
+
+async fn write(vol: Arc<Volume>, name: &'static str, data: &'static [u8]) {
+    tokio::task::spawn_blocking(move || {
+        let ino = match vol.lookup(ROOT_INO, name.as_bytes()) {
+            Ok(a) => a.ino,
+            Err(_) => {
+                vol.create(ROOT_INO, name.as_bytes(), Kind::File, 0o644)?
+                    .ino
+            }
+        };
+        vol.setattr(
+            ino,
+            anastro_dwfs_engine::SetAttr {
+                size: Some(0),
+                ..Default::default()
+            },
+        )?;
+        vol.write(ino, 0, data).map(drop)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+/// The fake's read-only leases have epoch 0.
+fn ro_released(fake: &Fake) -> bool {
+    let st = fake.state.lock().unwrap();
+    st.leases.values().filter(|l| l.0 == 0).all(|l| l.1)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn diffs_and_reads_on_the_machines_host_and_on_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(&dir.path().join("bucket"));
+    let host = Runner::new(
+        fake.clone(),
+        Arc::new(Direct),
+        settings(&dir.path().join("a")),
+    );
+    let machine = Uuid::new_v4();
+    let req = MountRequest {
+        workspace: fake.spec(),
+        path: dir.path().join("mnt").display().to_string(),
+    };
+    host.mount(machine, req).await.unwrap();
+    let vol = host.volume(machine).unwrap();
+    write(vol.clone(), "a.txt", b"one\ntwo\n").await;
+    write(vol.clone(), "bin", b"\0\x01").await;
+    let one = host.checkpoint(machine, None).await.unwrap().snapshot;
+    write(vol.clone(), "a.txt", b"one\n2\n").await;
+    write(vol.clone(), "b.txt", b"new\n").await;
+    let two = host.checkpoint(machine, None).await.unwrap().snapshot;
+
+    let diff = |machine, patch| DiffRequest {
+        from: one.clone(),
+        to: two.clone(),
+        machine,
+        patch,
+    };
+    // The machine's own host, before either is Portable.
+    let d = host.diff(diff(Some(machine), true)).await.unwrap();
+    let changes: Vec<_> = d
+        .changes
+        .iter()
+        .map(|c| (c.path.as_str(), c.change, c.kind))
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            ("a.txt", FsChangeKind::Modified, FsKind::File),
+            ("b.txt", FsChangeKind::Added, FsKind::File),
+        ]
+    );
+    assert_eq!(d.changes[0].size_before, Some(8));
+    assert_eq!(
+        d.diff,
+        "--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n one\n-two\n+2\n--- /dev/null\n+++ b/b.txt\n@@ -0,0 +1 @@\n+new\n"
+    );
+    assert!(!d.truncated);
+    assert_eq!(fake.state.lock().unwrap().ro_leases, 0, "no lease needed");
+    let f = host
+        .read(ReadRequest {
+            fs_id: one.clone(),
+            path: "/a.txt".into(),
+            machine: Some(machine),
+            limit: 4,
+        })
+        .await
+        .unwrap();
+    assert_eq!(f.content.as_deref(), Some(BASE64.encode(b"one\n").as_str()));
+    assert!(f.truncated);
+
+    // Another host has no mount: read-only leases, which need Portable
+    // snapshots.
+    let other = Runner::new(
+        fake.clone(),
+        Arc::new(Direct),
+        settings(&dir.path().join("b")),
+    );
+    let e = other.diff(diff(None, true)).await.unwrap_err();
+    assert_eq!(e.status, StatusCode::CONFLICT, "{e}");
+    until("portable", || fake.portable(&two)).await;
+    let d2 = other.diff(diff(None, true)).await.unwrap();
+    assert_eq!(d2, d);
+    assert!(ro_released(&fake), "the read-only leases are released");
+    let n = fake.state.lock().unwrap().ro_leases;
+    assert_eq!(n, 2 + 1, "one refused, then one per snapshot");
+
+    // Cached, sealed: nothing of the files is in plaintext on disk.
+    let cache = dir.path().join("b/diffs").join(fake.lineage.to_string());
+    let files: Vec<_> = std::fs::read_dir(&cache).unwrap().collect();
+    assert_eq!(files.len(), 1);
+    let sealed = std::fs::read(files[0].as_ref().unwrap().path()).unwrap();
+    assert!(!sealed.windows(5).any(|w| w == b"b.txt"));
+    assert_eq!(other.diff(diff(None, true)).await.unwrap(), d);
+    let plain = other.diff(diff(None, false)).await.unwrap();
+    assert_eq!((plain.diff.as_str(), plain.changes.len()), ("", 2));
+
+    let root = other
+        .read(ReadRequest {
+            fs_id: two.clone(),
+            path: String::new(),
+            machine: None,
+            limit: 1 << 20,
+        })
+        .await
+        .unwrap();
+    assert_eq!(root.kind, FsKind::Dir);
+    let names: Vec<_> = root
+        .entries
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.name, e.size))
+        .collect();
+    assert_eq!(
+        names,
+        [("a.txt".into(), 6), ("b.txt".into(), 4), ("bin".into(), 2)]
+    );
+    let e = other
+        .read(ReadRequest {
+            fs_id: two.clone(),
+            path: "nope".into(),
+            machine: None,
+            limit: 10,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(e.status, StatusCode::NOT_FOUND);
+    let e = other
+        .diff(DiffRequest {
+            from: "x".into(),
+            to: two.clone(),
+            machine: None,
+            patch: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(e.status, StatusCode::BAD_REQUEST);
+    assert!(ro_released(&fake));
+}
