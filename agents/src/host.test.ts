@@ -84,7 +84,7 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
         [
           thread,
           [
-            fauxAssistantMessage(fauxToolCall("machine_create", { name: "box" }), { stopReason: "toolUse" }),
+            fauxAssistantMessage(fauxToolCall("machine_create", { name: "box", cpus: 1, memory_mib: 512 }), { stopReason: "toolUse" }),
             fauxAssistantMessage(fauxToolCall("bash", { machine: "box", command: "pnpm test" }), { stopReason: "toolUse" }),
             fauxAssistantMessage("done"),
           ],
@@ -95,6 +95,9 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     await settled(h, thread);
     const [box] = [...fake.machines.values()];
     expect(box).toMatchObject({ name: "box", thread, project: PROJECT });
+    const create = fake.calls.find((c) => c.method === "POST" && c.path === "/v1/machines")!;
+    expect(create.body).toMatchObject({ cpus: 1, memory_bytes: 512 * 2 ** 20 });
+    expect(create.body).not.toHaveProperty("disk_bytes");
     const bash = fake.calls.find((c) => c.path.endsWith("/bash"))!;
     expect(bash.body).toEqual({ cmd: "pnpm test", commit: true });
     expect(bash.headers.authorization).toBe(`Bearer token-${thread}`);

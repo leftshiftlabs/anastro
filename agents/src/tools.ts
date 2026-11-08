@@ -16,7 +16,7 @@ import {
   type ToolExecutionApi,
   type ToolExecutionResult,
 } from "@earendil-works/pi-durable";
-import { bool, obj, opt, str } from "@earendil-works/pi-schema";
+import { bool, int, obj, opt, str } from "@earendil-works/pi-schema";
 import type { Cluster } from "./anastrod/client";
 import type { BashResult, Machine } from "./anastrod/machines";
 import { allowed, requestApproval, type AllowRule } from "./approvals";
@@ -105,12 +105,23 @@ export function machineTools(deps: ToolDeps): Extension {
       parameters: obj({
         name: opt(str()),
         environment: opt(str({ description: "Nix environment, e.g. github:acme/envs#node" })),
+        cpus: opt(int({ description: "default 2" })),
+        memory_mib: opt(int({ description: "default 4096" })),
+        disk_gib: opt(int({ description: "default 20" })),
       }),
       execute: run(async (a, info, cluster, api, context) => {
         const environment = a.environment ? { kind: "nix" as const, flake: a.environment } : { kind: "base" as const };
         const m = await unwrap(
           await cluster.POST("/v1/machines", {
-            body: { project: info.project, thread: info.thread, name: a.name, environment },
+            body: {
+              project: info.project,
+              thread: info.thread,
+              name: a.name,
+              environment,
+              ...(a.cpus !== undefined ? { cpus: a.cpus } : {}),
+              ...(a.memory_mib !== undefined ? { memory_bytes: a.memory_mib * 2 ** 20 } : {}),
+              ...(a.disk_gib !== undefined ? { disk_bytes: a.disk_gib * 2 ** 30 } : {}),
+            },
             headers: headers(info, api),
             signal: context.abortSignal,
           }),
