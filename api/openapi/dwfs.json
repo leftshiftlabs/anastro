@@ -1212,6 +1212,20 @@
           "workspace": {
             "type": "string",
             "format": "uuid"
+          },
+          "wrapped_lmk": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The lineage's LMK as the key provider wrapped it (base64), for the\nrunner to unwrap with `token` on `dwfs-key/1` (§13.13). On\n`AcquireLease`, once the provider has made it."
+          },
+          "wrapped_ock": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The org's OCK, wrapped: RW leases only."
           }
         }
       },

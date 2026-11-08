@@ -735,6 +735,22 @@ async fn acquire_ro(
     Ok(lease(row))
 }
 
+/// `(LMK, OCK)`, as the key provider wrapped them.
+pub type WrappedKeys = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// The lineage's wrapped LMK and its org's wrapped OCK, as the key provider
+/// made them (§13.13); none until it has.
+pub async fn wrapped_keys(conn: &mut PgConnection, lineage: Uuid) -> Result<WrappedKeys> {
+    let row: Option<WrappedKeys> = sqlx::query_as(
+        "select l.wrapped_lmk, o.wrapped_ock from dwfs.lineages l \
+         join dwfs.orgs o on o.org_id = l.org_id where l.id = $1",
+    )
+    .bind(lineage)
+    .fetch_optional(conn)
+    .await?;
+    row.ok_or(Error::NotFound("lineage"))
+}
+
 /// The caller's lease, released or not.
 pub async fn get_lease(conn: &mut PgConnection, runner: &str, id: Uuid) -> Result<Lease> {
     let row: Option<LeaseRow> = sqlx::query_as(concat!(

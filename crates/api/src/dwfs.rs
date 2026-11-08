@@ -161,10 +161,14 @@ fn unavailable(what: &str) -> ApiError {
     )
 }
 
+/// Wrapped keys, base64, for `AcquireLease`: an RO lease gets no OCK.
+type Wrapped = (Option<String>, Option<String>);
+
 async fn lease_response(
     state: &DwfsState,
     l: catalog::Lease,
     providers: Vec<String>,
+    (wrapped_lmk, wrapped_ock): Wrapped,
 ) -> Result<Lease, ApiError> {
     let signer = state
         .signer
@@ -202,6 +206,8 @@ async fn lease_response(
         providers,
         renew_every_secs: state.timing.renew_every.as_secs(),
         pause_after_secs: state.timing.pause_after.as_secs(),
+        wrapped_lmk,
+        wrapped_ock,
     })
 }
 
@@ -242,10 +248,16 @@ async fn acquire_lease(
         Some(s) => catalog::providers(&mut conn, s, runner).await?,
         None => Vec::new(),
     };
+    let (lmk, ock) = catalog::wrapped_keys(&mut conn, l.lineage).await?;
+    let b64 = |k: Vec<u8>| data_encoding::BASE64.encode(&k);
+    let wrapped = (
+        lmk.map(b64),
+        ock.filter(|_| l.mode == LeaseMode::Rw).map(b64),
+    );
     drop(conn);
     Ok((
         StatusCode::CREATED,
-        Json(lease_response(&state, l, providers).await?),
+        Json(lease_response(&state, l, providers, wrapped).await?),
     ))
 }
 
@@ -272,7 +284,9 @@ async fn renew_lease(
     let mut conn = state.db.write().await?;
     let l = catalog::renew_lease(&mut conn, runner, id, state.timing).await?;
     drop(conn);
-    Ok(Json(lease_response(&state, l, Vec::new()).await?))
+    Ok(Json(
+        lease_response(&state, l, Vec::new(), (None, None)).await?,
+    ))
 }
 
 #[utoipa::path(
