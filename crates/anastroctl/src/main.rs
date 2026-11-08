@@ -408,7 +408,8 @@ enum SecretCmd {
     /// Print this age identity's recipient (creating the identity if needed),
     /// for [secrets] recipients.
     Identity,
-    /// Generate the cluster's own Postgres passwords the bundle lacks.
+    /// Generate the cluster's own Postgres passwords and DWFS keys the bundle
+    /// lacks.
     Init,
     /// Set a secret, from stdin or a prompt.
     Set { path: String },

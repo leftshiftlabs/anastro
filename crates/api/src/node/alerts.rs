@@ -113,6 +113,30 @@ async fn check(
             detail,
         })
     };
+    if let Some(layout) = state.layout.as_deref()
+        && services::keyd_wanted(cfg)
+    {
+        let missing = services::keyd_missing(cfg, layout);
+        if !missing.is_empty() {
+            alert(
+                "KeyProviderUnavailable",
+                format!(
+                    "keyd doesn't run: the node lacks {} (`anastroctl secret init`, then `anastroctl unseal`)",
+                    missing.join(", ")
+                ),
+            );
+        } else if !tokio::process::Command::new("systemctl")
+            .args(["is-active", "--quiet", services::KEYD])
+            .status()
+            .await
+            .is_ok_and(|s| s.success())
+        {
+            alert(
+                "KeyProviderUnavailable",
+                format!("{} isn't running", services::KEYD),
+            );
+        }
+    }
     facts.primary = match &state.postgres {
         Postgres::Single { .. } => true,
         Postgres::Patroni { url, http } => {

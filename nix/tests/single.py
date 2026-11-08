@@ -234,8 +234,9 @@ with subtest("otlp: a live config change exports metrics and alerts, with a head
     assert int(otel_metric("anastro.postgres.xid_headroom")[1]) > 2_000_000_000
     assert int(otel_metric("anastro.postgres.wal_bytes")[1]) > 0
     assert otel_metric("anastro.postgres.replica_lag_bytes") == (None, None)
-    # Raised before the export was on, so not a record.
-    assert otel_alerts() == [], otel_alerts()
+    # Raised before the export was on, so not a record. keyd, which this
+    # unseal gave its keys, may have cleared KeyProviderUnavailable since.
+    assert [a for a in otel_alerts() if a[1] != "KeyProviderUnavailable"] == [], otel_alerts()
     # A collector that's down is logged once, and again once it's back.
     otel.succeed("systemctl stop opentelemetry-collector")
     node1.wait_until_succeeds("journalctl -u anastro-machined | grep -q 'OTLP export failed'", timeout=60)
@@ -251,13 +252,17 @@ with subtest("backups: on by config; a base backup plus archived WAL restore to 
     out = node1.fail(f"{ctl} -C /var/lib/operator/repo apply 2>&1")
     assert "needs secrets this node doesn't have: backup/encryption_key" in out, out
     out = node1.succeed(f"{ctl} -C /var/lib/operator/repo unseal")
-    assert "node1: sent 2 secrets; unsealed" in out, out
+    # With the DWFS keys, which the bundle has (§13.13).
+    assert "node1: sent 4 secrets; unsealed" in out, out
     out = node1.succeed(f"{ctl} -C /var/lib/operator/repo apply")
     assert "WAL-G: backups on, to store backups, base backups daily 03:15 UTC" in out, out
     out = node1.succeed(f"{ctl} backup now")
     assert out.startswith("node1: base backup base_"), out
     node1.wait_until_succeeds(f"{ctl} status | grep -qx 'node1 *ok'", timeout=90)
     node1.wait_until_succeeds(f"! {ctl} status | grep -q alert", timeout=90)
+    # The filesystem is on: keyd runs with its keys, and gives the orgs KEKs.
+    node1.succeed("systemctl is-active anastro-keyd.service")
+    node1.succeed("journalctl -u anastro-keyd | grep -q 'keyd serving dwfs-key/1'")
     assert psql("select count(*) from core.events where type = 'alert.cleared' and subject = 'alert:BackupsDisabled'", db="anastro") == "1"
     psql("insert into core.events (type, subject, payload) values ('test', 'canary', '{}')", db="anastro")
     segment = psql("select pg_walfile_name(pg_switch_wal())")
