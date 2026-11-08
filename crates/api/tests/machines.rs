@@ -1262,6 +1262,55 @@ async fn a_caller_going_away_interrupts_and_checkpoints(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_restarted_apid_marks_the_calls_it_left_running_interrupted(pool: PgPool) {
+    let c = Cluster::new(pool, None).await;
+    let m = c.create(json!({})).await;
+    let id = id_of(&m["id"]);
+    // apid on cp1 started one and stopped before it ended; cp2's runs on.
+    for (key, node) in [("t/1", "cp1"), ("t/2", "cp2")] {
+        let started =
+            anastro_db::machines::start_run(&c.db, id, key, "sleep 600", true, None, Some(node))
+                .await
+                .unwrap();
+        assert!(matches!(
+            started,
+            anastro_db::machines::StartRun::Started(_)
+        ));
+    }
+    assert_eq!(
+        anastro_db::machines::interrupt_orphaned_runs(&c.db, "cp1")
+            .await
+            .unwrap(),
+        1
+    );
+    let run = |key| {
+        let db = c.db.clone();
+        async move {
+            anastro_db::machines::find_run(&db, id, key)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    assert_eq!(run("t/1").await.status, "interrupted");
+    assert_eq!(run("t/2").await.status, "running");
+    // The sidecar's retry gets the record rather than waiting on it.
+    let r = c
+        .bash_with(
+            &m["id"],
+            json!({ "cmd": "sleep 600" }),
+            &[("idempotency-key", "t/1")],
+        )
+        .await;
+    assert_eq!(
+        (&r["interrupted"], &r["replayed"]),
+        (&json!(true), &json!(true)),
+        "{r}"
+    );
+    assert!(r["error"].as_str().unwrap().contains("apid restarted"));
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn threads_work_on_their_own_machines_as_their_user(pool: PgPool) {
     let c = Cluster::with_workspaces(pool.clone()).await;
     let (h1, _h2) = two_hosts(&c).await;

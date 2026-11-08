@@ -1158,12 +1158,13 @@ pub async fn start_run(
     command: &str,
     commit: bool,
     host: Option<Uuid>,
+    apid: Option<&str>,
 ) -> Result<StartRun, sqlx::Error> {
     let mut conn = db.write().await?;
     let id = Uuid::now_v7();
     let inserted = sqlx::query(
-        "insert into machines.bash_runs (id, machine_id, idempotency_key, command, commit, host_id) \
-         values ($1, $2, $3, $4, $5, $6) on conflict (machine_id, idempotency_key) do nothing",
+        "insert into machines.bash_runs (id, machine_id, idempotency_key, command, commit, host_id, apid_node) \
+         values ($1, $2, $3, $4, $5, $6, $7) on conflict (machine_id, idempotency_key) do nothing",
     )
     .bind(id)
     .bind(machine)
@@ -1171,6 +1172,7 @@ pub async fn start_run(
     .bind(command)
     .bind(commit)
     .bind(host)
+    .bind(apid)
     .execute(&mut *conn)
     .await?
     .rows_affected();
@@ -1189,6 +1191,24 @@ pub async fn start_run(
     .fetch_one(&mut *conn)
     .await?;
     Ok(StartRun::Existing(Box::new(run)))
+}
+
+/// The bash calls `apid` on `node` was running when it stopped, marked
+/// interrupted as it starts again (§14.10): nothing else finishes their
+/// records, and they're never run again. The commands themselves may have
+/// run on to their end in the machine. Returns how many.
+pub async fn interrupt_orphaned_runs(db: &Db, node: &str) -> Result<u64, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let done = sqlx::query(
+        "update machines.bash_runs set status = 'interrupted', finished_at = now(), \
+         error = 'apid restarted while the command ran; it may have run on in the machine' \
+         where apid_node = $1 and status = 'running'",
+    )
+    .bind(node)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(done)
 }
 
 pub async fn find_run(

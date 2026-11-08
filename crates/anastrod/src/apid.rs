@@ -271,6 +271,15 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 tokio::spawn(migrate_later(db.clone()));
             }
             tracing::info!("database ready");
+            if let Some(node) = &args.node_name {
+                match anastro_db::machines::interrupt_orphaned_runs(&db, node).await {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        tracing::warn!(runs = n, "marked the bash calls left running interrupted")
+                    }
+                    Err(e) => tracing::error!(error = %e, "marking the bash calls left running"),
+                }
+            }
             Some(db)
         }
         None => {
@@ -303,6 +312,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         workspaces: args.dwfs_lease_key_file.is_some(),
         steer_grace: args.steer_grace,
         integrations: integrations(&args)?,
+        node_name: args.node_name.clone(),
         ..Default::default()
     };
     anastro_api::cluster::integrations::spawn(state.clone());

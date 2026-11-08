@@ -43,6 +43,9 @@ pub struct AppState {
     /// The GitHub App and 1Password through `opd` (§19); None without
     /// `integrations/kek`.
     pub integrations: Option<Arc<cluster::integrations::Integrations>>,
+    /// This node's name. Bash calls record it, so that `apid` starting
+    /// again knows which it left running (§14.10).
+    pub node_name: Option<String>,
 }
 
 pub struct ServeOptions {
