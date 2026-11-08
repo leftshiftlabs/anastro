@@ -139,10 +139,25 @@ impl Keyd {
         }
     }
 
-    /// Give every org that has none a KEK.
+    /// Give every org that has none a KEK, and every DWFS org and lineage
+    /// the catalog holds no wrapped OCK or LMK for one (§13.9), so a lease
+    /// can hand them to its runner.
     pub async fn sweep(&self) -> Result<(), KeyError> {
         for org in store::orgs_without_kek(&self.db).await? {
             self.ensure_kek(org).await?;
+        }
+        let (orgs, lineages) = store::missing_keys(&self.db).await?;
+        let wanted = orgs.into_iter().map(|o| (o, KeyKind::Ock, None)).chain(
+            lineages
+                .into_iter()
+                .map(|(o, l)| (o, KeyKind::Lmk, Some(l))),
+        );
+        for (org, kind, lineage) in wanted {
+            let kek = self.kek(org).await?;
+            let key = Key::random();
+            let sealed = kek.seal(&crypto::key_aad(org, kind, lineage), key.bytes());
+            store::store_wrapped(&self.db, kind, lineage.unwrap_or(org), &sealed).await?;
+            tracing::info!(%org, ?kind, ?lineage, "generated a key for the catalog");
         }
         Ok(())
     }
