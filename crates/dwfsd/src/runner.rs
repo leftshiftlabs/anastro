@@ -484,6 +484,7 @@ impl Runner {
             wake: Notify::new(),
             tasks: Mutex::default(),
         });
+        warm(&m.vol);
         if !m.uncommitted.lock().expect("uncommitted").is_empty() {
             tracing::info!(%machine, %branch, "committing seals from before a restart");
             self.commit_owed(&m, None).await?;
@@ -938,4 +939,26 @@ fn descends(v: &Volume, local: SnapshotId, head: Option<SnapshotId>) -> Option<V
         chain.push(cur);
     }
     None
+}
+
+/// Fetches what the head's writer touched last (its prefetch hints, §13.7)
+/// in the background, so the first commands after a move don't wait on the
+/// store. Demand reads don't wait for it.
+fn warm(vol: &Arc<Volume>) {
+    let hints = vol.prefetch_hints().to_vec();
+    if hints.is_empty() {
+        return;
+    }
+    let vol = vol.clone();
+    tokio::task::spawn_blocking(move || {
+        let t = Instant::now();
+        match vol.warm(&hints) {
+            Ok(()) => tracing::info!(
+                inodes = hints.len(),
+                ms = t.elapsed().as_millis() as u64,
+                "fetched the prefetch hints"
+            ),
+            Err(e) => tracing::warn!(error = %e, "fetching the prefetch hints"),
+        }
+    });
 }

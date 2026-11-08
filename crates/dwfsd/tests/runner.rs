@@ -113,6 +113,8 @@ async fn checkpoints_upload_in_order_and_mount_elsewhere() {
 
     // Unmounting checkpoints, then lets the lease go once it's uploaded.
     write(vol.clone(), "b.txt", b"two").await;
+    let big: &'static [u8] = Vec::leak(vec![7; 256 << 10]);
+    write(vol.clone(), "big", big).await;
     let last = host_a.unmount(machine, true).await.unwrap().unwrap();
     assert_eq!(last.parent.as_deref(), Some(c1.snapshot.as_str()));
     assert!(host_a.list().is_empty());
@@ -131,9 +133,24 @@ async fn checkpoints_upload_in_order_and_mount_elsewhere() {
         (m.epoch, m.head.as_deref()),
         (2, Some(last.snapshot.as_str()))
     );
+    // The head's prefetch hints are fetched before anything reads them.
+    let cache = dir.path().join(format!("b/orgs/{}/cache", fake.org));
+    until("the prefetch hints to be fetched", || files(&cache) > 0).await;
     let vol = host_b.volume(machine).unwrap();
     assert_eq!(read(vol.clone(), "a.txt").await, b"one");
-    assert_eq!(read(vol, "b.txt").await, b"two");
+    assert_eq!(read(vol.clone(), "b.txt").await, b"two");
+    assert_eq!(read(vol, "big").await, big);
+}
+
+fn files(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, |d| {
+        d.flatten()
+            .map(|e| match e.file_type() {
+                Ok(t) if t.is_dir() => files(&e.path()),
+                _ => 1,
+            })
+            .sum()
+    })
 }
 
 fn api_link(l: &CheckpointLink) -> anastro_api_types::dwfs::CheckpointLink {
