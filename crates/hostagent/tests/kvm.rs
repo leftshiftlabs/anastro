@@ -85,11 +85,20 @@ async fn eventually<T>(what: &str, limit: Duration, mut f: impl FnMut() -> Optio
     }
 }
 
+/// `detached` in a plain container; `systemd` (with `ANASTRO_TEST_VM_USER`)
+/// in one that boots systemd, as on a node.
+fn supervisor() -> String {
+    std::env::var("ANASTRO_TEST_SUPERVISOR").unwrap_or_else(|_| "detached".into())
+}
+
 fn spawn_agent(dir: &Path, image: &Path) -> tokio::process::Child {
     let anastrod = std::env::var("ANASTRO_TEST_ANASTROD").expect("ANASTRO_TEST_ANASTROD");
-    tokio::process::Command::new(anastrod)
-        .arg("hostagent")
-        .arg("--state-dir")
+    let mut cmd = tokio::process::Command::new(anastrod);
+    cmd.arg("hostagent");
+    if let Ok(user) = std::env::var("ANASTRO_TEST_VM_USER") {
+        cmd.args(["--vm-user", &user]);
+    }
+    cmd.arg("--state-dir")
         .arg(dir.join("state"))
         .arg("--proof")
         .arg(dir.join("proof.json"))
@@ -98,7 +107,8 @@ fn spawn_agent(dir: &Path, image: &Path) -> tokio::process::Child {
         .arg(dir.join("vms"))
         .arg("--guest-image")
         .arg(image)
-        .args(["--supervisor", "detached"])
+        .arg("--supervisor")
+        .arg(supervisor())
         .args(["--machine-network", "10.213.0.0/24"])
         .args(["--max-memory", "4G"])
         // No vm_disk: a capped filesystem image of its own.
@@ -176,11 +186,17 @@ fn ok() -> ExecEvent {
 }
 
 fn pid(dir: &Path, id: Uuid) -> u32 {
-    std::fs::read_to_string(dir.join(format!("vms/run/anastro-vm-{id}.pid")))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap()
+    let unit = format!("anastro-vm-{id}");
+    let text = if supervisor() == "systemd" {
+        let out = std::process::Command::new("systemctl")
+            .args(["show", "--value", "-p", "MainPID", &unit])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    } else {
+        std::fs::read_to_string(dir.join(format!("vms/run/{unit}.pid"))).unwrap()
+    };
+    text.trim().parse().unwrap()
 }
 
 fn alive(pid: u32) -> bool {
@@ -208,7 +224,13 @@ async fn machines_on_kvm() {
         eprintln!("ANASTRO_TEST_GUEST_IMAGE isn't set; skipping");
         return;
     };
-    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    // Under systemd, Cloud Hypervisor's units have a /tmp of their own.
+    let base = if supervisor() == "systemd" {
+        "/var/lib"
+    } else {
+        "/tmp"
+    };
+    let tmp = tempfile::tempdir_in(base).unwrap();
     let dir = tmp.path();
 
     // The control plane: an endpoint serving anastro/agent/1.
@@ -265,7 +287,10 @@ async fn machines_on_kvm() {
     assert!(inv.hypervisor.starts_with("cloud-hypervisor"), "{inv:?}");
     assert_eq!(inv.environments, ["base"]);
     assert!(inv.cpus > 0 && inv.memory_bytes <= 4 << 30);
-    assert!(inv.disk_bytes > 1 << 30 && inv.disk_bytes <= 2 << 30, "the capped image");
+    assert!(
+        inv.disk_bytes > 1 << 30 && inv.disk_bytes <= 2 << 30,
+        "the capped image"
+    );
 
     // A machine.
     let m = Uuid::new_v4();
@@ -450,6 +475,17 @@ async fn machines_on_kvm() {
 
     // The host agent restarts: the VM keeps running and is adopted.
     let vm = pid(dir, m);
+    if supervisor() == "systemd" {
+        let cgroup = std::fs::read_to_string(format!("/proc/{vm}/cgroup")).unwrap();
+        assert!(cgroup.contains("/workloads.slice/"), "{cgroup}");
+        if let Ok(user) = std::env::var("ANASTRO_TEST_VM_USER") {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "user=", "-p", &vm.to_string()])
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), user);
+        }
+    }
     agent.start_kill().unwrap();
     agent.wait().await.unwrap();
     assert!(alive(vm), "the VM outlives the host agent");
@@ -496,5 +532,7 @@ async fn machines_on_kvm() {
 
     agent.start_kill().unwrap();
     agent.wait().await.unwrap();
-    let _ = std::process::Command::new("umount").arg(dir.join("vms")).status();
+    let _ = std::process::Command::new("umount")
+        .arg(dir.join("vms"))
+        .status();
 }

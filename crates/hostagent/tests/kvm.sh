@@ -14,6 +14,12 @@
 # virtiofsd for the container's architecture and their closures. Builds go
 # in /build, a volume: Colima's mounts of the Mac's files can't run
 # binaries.
+#
+# As on a node, with each VM a transient unit in workloads.slice and Cloud
+# Hypervisor as its own user: run it with `docker exec -e
+# ANASTRO_TEST_SUPERVISOR=systemd -e ANASTRO_TEST_VM_USER=anastro-vm` in a
+# container of the same image that boots systemd (`--cgroupns=host --tmpfs
+# /run`, with the systemd package and an anastro-vm user in group kvm).
 set -euo pipefail
 
 export CARGO_HOME=/build/cargo CARGO_TARGET_DIR=/build/target

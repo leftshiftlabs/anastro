@@ -234,8 +234,8 @@ mod linux {
                     .unwrap_or_else(|| args.vm_dir.join("workspaces")),
                 vm_dir: args.vm_dir.clone(),
                 guest: guest.clone(),
-                cloud_hypervisor: args.cloud_hypervisor.clone(),
-                virtiofsd: args.virtiofsd.clone(),
+                cloud_hypervisor: executable(&args.cloud_hypervisor)?,
+                virtiofsd: executable(&args.virtiofsd)?,
                 virtiofsd_sandbox: args.virtiofsd_sandbox.clone(),
                 vm_user: args.vm_user.clone(),
                 net: network,
@@ -355,6 +355,22 @@ mod linux {
             _ = term.recv() => {}
         }
     }
+}
+
+/// `program` as an absolute path, from PATH if it isn't one: the units that
+/// run it don't have this process's PATH.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn executable(program: &str) -> anyhow::Result<String> {
+    if program.contains('/') {
+        return Ok(program.to_owned());
+    }
+    std::env::var_os("PATH")
+        .iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| dir.join(program))
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+        .with_context(|| format!("{program} isn't on PATH"))
 }
 
 /// Run a command; its stderr is the error.
