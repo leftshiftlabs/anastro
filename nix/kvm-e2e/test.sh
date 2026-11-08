@@ -3,7 +3,8 @@
 # the operator, from inside the node, enrolls as the first admin, makes an
 # org and a project, and takes a real machine through its life with
 # anastroctl: create, bash (output, exit codes, env, failures, idempotency),
-# terminal, signal, the disk across spin-down and resume, destroy, and the
+# terminal, signal, the disk and the workspace across spin-down and resume,
+# checkpoints, history, restore, a machine from a snapshot, destroy, and the
 # host listing. Each step says what it checks; the first that fails stops it.
 #
 #   test.sh <container>
@@ -44,6 +45,16 @@ run() {
 }
 active() { on systemctl is-active --quiet "$1"; }
 machine_state() { ctl machine get "$1" | awk '$1 == "state" { print $2 }'; }
+machine_field() { ctl machine get "$1" | awk -v f="$2" '$1 == f { print $2 }'; }
+# `fs_of fs_after "$err"`: the snapshot a committing bash call reported.
+fs_of() { sed -n "s/^$1 //p" <<<"$2"; }
+# Whether `path` on the node is a mount point, and of what type.
+fstype() { on findmnt -n -o FSTYPE --mountpoint "$1" || true; }
+# Unreleased leases on a workspace, from the catalog.
+leases() {
+  on runuser -u postgres -- psql -d anastro -tAc \
+    "select count(*) from dwfs.leases where workspace_id = '$1' and released_at is null"
+}
 vm_units() { on systemctl list-units --plain --no-legend 'anastro-vm-*' | awk '{ print $1 }'; }
 
 step "machined starts the converged node's services from its config"
@@ -96,6 +107,18 @@ wait_for 180 "m1 running" sh -c "docker exec $c anastroctl --anastroconfig $clie
 ctl machine get m1
 expect node1 "$(ctl machine get m1 | awk '$1 == "host" { print $2 }')" "m1's host"
 expect 1 "$(vm_units | wc -l | tr -d ' ')" "Cloud Hypervisor units"
+
+step "its workspace: dwfsd's FUSE mount on the host, shared at /workspace (§13.15)"
+for unit in anastro-keyd anastro-dwfsd; do
+  active "$unit.service" || fail "$unit isn't running"
+done
+m1=$(machine_field m1 id)
+ws1=$(machine_field m1 workspace)
+[ -n "$ws1" ] || fail "m1 has no workspace: $(ctl machine get m1)"
+contains fuse "$(fstype "/var/lib/anastro-vms/workspaces/$m1")" "m1's workspace on the host"
+run ctl bash m1 'awk '\''$2 == "/workspace" { print $3 }'\'' /proc/mounts; pwd'
+expect 0 "$code" "reading the guest's mounts"
+expect "$(printf 'virtiofs\n/workspace')" "$out" "/workspace in the guest, and bash's directory"
 
 step "bash: output, streams and exit codes"
 run ctl bash m1 'echo out; echo err >&2; exit 3'
@@ -162,18 +185,31 @@ wait_for 60 "bash after the restart" ctl bash m1 true
 expect "$pid" "$(on systemctl show -p MainPID --value "$unit")" "Cloud Hypervisor's PID"
 expect running "$(machine_state m1)" "m1 after the restart"
 
-step "spin-down: the VM goes, the disk stays"
-run ctl bash m1 'echo kept > /root/marker'
-expect 0 "$code" "writing the marker"
+step "a restarted dwfsd seals the workspace first, and the machine comes back on a new mount"
+run ctl bash m1 --no-commit 'echo sealed > /workspace/at-restart'
+expect 0 "$code" "writing before the restart"
+started=$(date +%s)
+on systemctl restart anastro-dwfsd.service
+took=$(($(date +%s) - started))
+[ "$took" -lt 30 ] || fail "dwfsd took ${took}s to restart"
+wait_for 180 "m1 on a new mount" sh -c "docker exec $c anastroctl --anastroconfig $client bash m1 --no-commit 'cat /workspace/at-restart' 2>/dev/null | grep -qx sealed"
+contains fuse "$(fstype "/var/lib/anastro-vms/workspaces/$m1")" "m1's workspace after the restart"
+
+step "spin-down: the VM goes, the disk stays, the workspace is checkpointed and unmounted"
+# No commit: spin-down's own checkpoint must take what the guest wrote.
+run ctl bash m1 --no-commit 'echo kept > /root/marker && mkdir -p /workspace/src && echo ws-kept > /workspace/src/marker'
+expect 0 "$code" "writing the markers"
 ctl machine spin-down m1
 wait_for 120 "m1 stopped" sh -c "[ \"\$(docker exec $c anastroctl --anastroconfig $client machine get m1 | awk '\$1 == \"state\" { print \$2 }')\" = stopped ]"
 expect 0 "$(vm_units | wc -l | tr -d ' ')" "Cloud Hypervisor units once stopped"
+wait_for 60 "m1's workspace unmounted" sh -c "! docker exec $c findmnt --mountpoint /var/lib/anastro-vms/workspaces/$m1"
+[ "$(machine_field m1 head)" != - ] || fail "m1 has no head after spin-down"
 
-step "resume: it boots again with its disk"
+step "resume: it boots again with its disk and its workspace"
 ctl machine resume m1
 wait_for 180 "m1 running" sh -c "docker exec $c anastroctl --anastroconfig $client machine get m1 | grep -q '^state  *running'"
-run ctl bash m1 'cat /root/marker'
-expect kept "$out" "the marker after resume"
+run ctl bash m1 'cat /root/marker /workspace/src/marker'
+expect "$(printf 'kept\nws-kept')" "$out" "the markers after resume"
 
 step "bash resumes a stopped machine itself (§15.4)"
 ctl machine spin-down m1
@@ -188,13 +224,72 @@ hosts=$(ctl hosts list)
 echo "$hosts"
 expect 1 "$(awk '$1 == "node1" { print $3 }' <<<"$hosts")" "node1's machines"
 
-step "destroy: the machine, its VM and its disk go"
-id=$(ctl machine get m1 | awk '$1 == "id" { print $2 }')
+step "a committing bash checkpoints: fs_before and fs_after (§14.5)"
+run ctl bash m1 'echo one > /workspace/version'
+expect 0 "$code" "writing version one"
+one=$(fs_of fs_after "$err")
+[ -n "$one" ] || fail "no fs_after in: $err"
+[ -n "$(fs_of fs_before "$err")" ] || fail "no fs_before in: $err"
+run ctl bash m1 'echo two > /workspace/version'
+expect "$one" "$(fs_of fs_before "$err")" "the second call's fs_before"
+two=$(fs_of fs_after "$err")
+[ -n "$two" ] && [ "$two" != "$one" ] || fail "the second call's fs_after: $err"
+expect "$two" "$(machine_field m1 head)" "m1's head"
+run ctl bash m1 --no-commit 'true'
+[ -z "$(fs_of fs_after "$err")" ] || fail "a call without commit checkpointed: $err"
+
+step "dwfsd uploaded them to the local store, where schedd's GC may delete them (§13.12)"
+wait_for 60 "$two portable" sh -c "docker exec $c anastroctl --anastroconfig $client machine history m1 | grep -q '^$two  *portable'"
+store=/var/lib/anastro-objects/workspaces
+on test -s "$(on sh -c "ls -d $store/o/*/snap")/$two" || fail "no snapshot object for $two in $store"
+for d in $(on find "$store" -type d); do
+  on runuser -u anastro -- test -w "$d" || fail "$d isn't writable by schedd's user: $(on ls -ld "$d")"
+done
+
+step "machine history lists the snapshots, newest first"
+history=$(ctl machine history m1)
+echo "$history"
+expect "$two" "$(awk 'NR == 2 { print $1 }' <<<"$history")" "the newest snapshot"
+expect "*" "$(awk -v s="$two" '$1 == s { print $NF }' <<<"$history")" "the head's mark"
+contains "$one" "$history" "history"
+[ "$(awk 'NR > 1' <<<"$history" | wc -l)" -ge 3 ] || fail "fewer than three snapshots"
+
+step "restore: an earlier snapshot's files come back, on a new branch"
+branch=$(machine_field m1 branch)
+ctl machine restore m1 "$one"
+wait_for 180 "m1 remounted at $one" sh -c "docker exec $c anastroctl --anastroconfig $client bash m1 --no-commit 'cat /workspace/version' 2>/dev/null | grep -qx one"
+[ "$(machine_field m1 branch)" != "$branch" ] || fail "m1's branch didn't change"
+run ctl bash m1 'cat /workspace/version /workspace/src/marker'
+expect "$(printf 'one\nws-kept')" "$out" "the restored workspace"
+contains "$two" "$(ctl machine history m1)" "history after the restore (the old branch's snapshots)"
+
+step "a machine made --from a snapshot sees its files, in a workspace of its own"
+ctl --org e2e machine create --project "$project" --name m2 --cpus 1 --memory 512MiB --disk 2GiB --from "$two"
+wait_for 180 "m2 running" sh -c "docker exec $c anastroctl --anastroconfig $client machine get m2 | grep -q '^state  *running'"
+ws2=$(machine_field m2 workspace)
+[ -n "$ws2" ] && [ "$ws2" != "$ws1" ] || fail "m2's workspace: $ws2"
+run ctl bash m2 'cat /workspace/version /workspace/src/marker; echo m2 > /workspace/version'
+expect "$(printf 'two\nws-kept')" "$out" "m2's workspace"
+run ctl bash m1 'cat /workspace/version'
+expect one "$out" "m1's workspace after m2 wrote"
+
+step "destroy: the machines, their VMs, disks, mounts and leases go"
+m2=$(machine_field m2 id)
 ctl machine destroy m1
-wait_for 120 "m1 gone" sh -c "docker exec $c anastroctl --anastroconfig $client machine get m1 2>&1 | grep -q 'no machine named'"
+ctl machine destroy m2
+for m in m1 m2; do
+  wait_for 120 "$m gone" sh -c "docker exec $c anastroctl --anastroconfig $client machine get $m 2>&1 | grep -q 'no machine named'"
+done
 wait_for 60 "no Cloud Hypervisor units" sh -c "[ -z \"\$(docker exec $c systemctl list-units --plain --no-legend 'anastro-vm-*')\" ]"
-wait_for 60 "m1's disk gone" sh -c "! docker exec $c test -e /var/lib/anastro-vms/machines/$id"
-run ctl bash "$id" 'true'
+for id in "$m1" "$m2"; do
+  wait_for 60 "$id's disk gone" sh -c "! docker exec $c test -e /var/lib/anastro-vms/machines/$id"
+  wait_for 60 "$id's workspace unmounted" sh -c "! docker exec $c findmnt --mountpoint /var/lib/anastro-vms/workspaces/$id"
+done
+expect "[]" "$(on curl -sf --unix-socket /run/anastro-dwfsd/dwfsd.sock http://dwfsd/v1/mounts)" "dwfsd's mounts"
+for ws in "$ws1" "$ws2"; do
+  wait_for 120 "$ws's leases released" sh -c "[ \"\$(docker exec $c runuser -u postgres -- psql -d anastro -tAc \"select count(*) from dwfs.leases where workspace_id = '$ws' and released_at is null\")\" = 0 ]"
+done
+run ctl bash "$m1" 'true'
 [ "$code" -ne 0 ] || fail "bash ran on a destroyed machine"
 expect 0 "$(ctl hosts list | awk '$1 == "node1" { print $3 }')" "node1's machines after destroy"
 

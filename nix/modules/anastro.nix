@@ -380,6 +380,9 @@ in
       "d ${cfg.stateDir} 0750 anastro anastro -"
       "d ${builtins.dirOf cfg.enrolledFile} 0755 anastro anastro -"
       "d ${objectsDir} 0775 root anastro -"
+      # What others write there stays group anastro's: dwfsd (root) uploads
+      # a `local` workspaces store's packs, which schedd's GC deletes.
+      "A+ ${objectsDir} - - - - group:anastro:rwx,default:group:anastro:rwx"
       "d ${agentsApiDir} 0750 anastro anastro-agents -"
     ];
 

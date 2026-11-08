@@ -1289,8 +1289,12 @@ pub async fn set_branch(
     if m.desired_state == "destroyed" {
         return Ok(Transition::Conflict("the machine is destroyed".into()));
     }
+    // A running machine restarts on its host to remount: until the host
+    // reports it running on the new branch, it's starting, so a bash call
+    // waits for it rather than reaching a VM on its way down.
     sqlx::query(
         "update machines.machines set branch_id = $2, generation = generation + 1, \
+         state = case when state = 'running' then 'starting' else state end, \
          updated_at = now() where id = $1",
     )
     .bind(id)

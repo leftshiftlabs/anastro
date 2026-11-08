@@ -70,3 +70,65 @@ async fn a_machine_workspace_through_fuse_moves_hosts() {
     );
     b.unmount(machine, false).await.unwrap();
 }
+
+/// A `virtiofsd` sandboxed in a mount namespace of its own holds a copy of
+/// the mount: the unmount here succeeds, but the kernel keeps the
+/// filesystem (and its request threads) until that copy goes. An unmount,
+/// or `dwfsd` stopping, mustn't wait for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unmount_doesnt_wait_on_a_copy_in_another_mount_namespace() {
+    if !Path::new("/dev/fuse").exists() {
+        eprintln!("skipping: no /dev/fuse");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(&dir.path().join("bucket"));
+    let runner = Runner::new(
+        fake.clone(),
+        Arc::new(Fuse { threads: 2 }),
+        settings(&dir.path().join("state")),
+    );
+    let machine = Uuid::new_v4();
+    let path = dir.path().join("ws");
+    let req = MountRequest {
+        workspace: fake.spec(),
+        path: path.display().to_string(),
+    };
+    if let Err(e) = runner.mount(machine, req).await {
+        eprintln!("skipping: can't mount FUSE here: {e}");
+        return;
+    }
+    fs::write(path.join("a"), b"a").unwrap();
+    let Ok(mut holder) = std::process::Command::new("unshare")
+        .args(["--mount", "--propagation", "private", "sleep", "120"])
+        .spawn()
+    else {
+        eprintln!("skipping: no unshare");
+        runner.unmount(machine, false).await.unwrap();
+        return;
+    };
+    // Its copy of the mounts exists once it runs sleep.
+    let pid = holder.id();
+    until("the namespace", || {
+        fs::read_link(format!("/proc/{pid}/exe"))
+            .is_ok_and(|e| e.file_name().is_some_and(|n| n == "sleep"))
+    })
+    .await;
+
+    let started = std::time::Instant::now();
+    let c = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        runner.unmount(machine, true),
+    )
+    .await
+    .expect("the unmount returned")
+    .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    assert_eq!(fake.head(), c.map(|c| c.snapshot));
+    assert!(
+        fs::read_dir(&path).unwrap().next().is_none(),
+        "unmounted here"
+    );
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+}

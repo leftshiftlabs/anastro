@@ -1,6 +1,7 @@
 # The KVM end-to-end lane's cluster (§16.3, nix/kvm-e2e): one converged node
 # in a container with /dev/kvm. `just kvm-e2e` signs its config with the dev
-# operator key, and machined adopts it from /anastro-e2e/seed.json.
+# operator key, and machined adopts it from /anastro-e2e/seed.json; then it
+# unseals the node with the DWFS keys in secrets.age (nix/dev/age.key).
 [cluster]
 name          = "kvm-e2e"
 id            = "c_local_kvm_e2e"
@@ -29,9 +30,13 @@ path     = "/var/lib/anastro-objects/backups"
 provider = "local"
 path     = "/var/lib/anastro-objects/workspaces"
 
+# Machines' workspaces: keyd and dwfsd on the node, the store a directory.
 [filesystem]
-enabled = false
+enabled = true
 store   = "workspaces"
 
 [filesystem.keys]
 provider = "builtin"
+
+[secrets]
+recipients = ["age1cjkhn83rug0h5xlfddrlrlrfrx3uctufrkw9u8y9klq5mh28sqfq06sg6w"]   # nix/dev/age.key

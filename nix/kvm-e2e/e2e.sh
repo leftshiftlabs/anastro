@@ -2,9 +2,11 @@
 # The KVM end-to-end lane (§16.3): one converged node (nix/kvm-e2e/repo,
 # controlplane + worker) running the node image's real services, as a NixOS
 # container under systemd in Docker with /dev/kvm (Colima: vmType vz with
-# nested virtualization). machined adopts the signed config and starts
-# Postgres, apid, schedd and the host agent, which boots real machines under
-# Cloud Hypervisor; test.sh drives them with anastroctl from inside.
+# nested virtualization). machined adopts the signed config, and once the
+# operator has unsealed it (the DWFS keys, from repo/secrets.age) starts
+# Postgres, apid, keyd, schedd, dwfsd and the host agent, which boots real
+# machines under Cloud Hypervisor with their workspaces mounted by dwfsd;
+# test.sh drives them with anastroctl from inside.
 #
 #   e2e.sh [--dev] [--keep]  boot the node, run test.sh, remove the node
 #   e2e.sh up [--dev]        boot the node and leave it running
@@ -104,12 +106,50 @@ root_image() {
   rmdir "$empty"
 }
 
+# The node's first config, and what the operator inside needs to unseal it:
+# the repo (with secrets.age), the dev age identity and the operator key.
 seed() {
   mkdir -p "$share"
   printf '%s' "$operator_key" | xxd -r -p >"$state/operator.key"
   chmod 600 "$state/operator.key"
   host_ctl -C "$here/repo" --operator-key "$state/operator.key" \
     config sign -n node1 -o "$share/seed.json" >/dev/null
+  rm -rf "${share:?}/repo"
+  cp -R "$here/repo" "$share/repo"
+  cp "$state/operator.key" "$share/operator.key"
+  cp "$root/nix/dev/age.key" "$share/age.key"
+}
+
+# With the filesystem on, the node needs dwfs/lease_signing_key (and keyd the
+# root key), so it starts sealed until the operator sends them (§8.7), from
+# the lane's secrets.age. The client file and keys are the operator's, which
+# test.sh goes on using.
+unseal() {
+  local _ id=""
+  for _ in $(seq 1 60); do
+    id=$(docker exec "$name" cat /var/lib/anastro-node/iroh.id 2>/dev/null) && [ -n "$id" ] && break
+    sleep 1
+  done
+  [ -n "$id" ] || die "machined wrote no endpoint ID"
+  docker exec -i "$name" sh -c '
+    set -e
+    mkdir -p /var/lib/operator
+    install -m 600 /anastro-e2e/operator.key /var/lib/operator/operator.key
+    install -m 600 /anastro-e2e/age.key /var/lib/operator/age.key
+    printf "current = \"e2e\"\n[contexts.e2e]\nnodes = [{ name = \"node1\", node_id = \"%s\", addrs = [\"127.0.0.1:7444\"] }]\n" "$1" \
+      >/var/lib/operator/client.toml
+  ' sh "$id"
+  # Until machined has adopted its seed, the node API has no config (404).
+  local out
+  for _ in $(seq 1 30); do
+    out=$(docker exec "$name" anastroctl --anastroconfig /var/lib/operator/client.toml \
+      -C /anastro-e2e/repo unseal 2>&1) && {
+      log "$out"
+      return
+    }
+    sleep 2
+  done
+  die "couldn't unseal $name: $out"
 }
 
 up() {
@@ -139,6 +179,7 @@ up() {
   for _ in $(seq 1 120); do
     if docker exec "$name" systemctl is-active --quiet anastro-machined.service >/dev/null 2>&1; then
       log "machined is up"
+      unseal
       return
     fi
     docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null | grep -q true ||

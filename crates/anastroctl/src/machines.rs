@@ -201,6 +201,10 @@ fn print_machine(m: &Machine) -> anyhow::Result<()> {
     println!("ip           {}", m.ip.as_deref().unwrap_or("-"));
     if let Some(w) = m.workspace {
         println!("workspace    {w}");
+        println!(
+            "branch       {}",
+            m.branch.map_or("-".into(), |b| b.to_string())
+        );
         println!("head         {}", m.head.as_deref().unwrap_or("-"));
     }
     if let Some(e) = &m.error {
@@ -503,6 +507,9 @@ async fn follow(mut body: anastro_iroh_transport::Incoming) -> anyhow::Result<Ex
 fn finish(r: &BashResult) -> ExitCode {
     if r.replayed {
         eprintln!("(the recorded result of run {})", r.run);
+    }
+    if let Some(fs) = &r.fs_before {
+        eprintln!("fs_before {fs}");
     }
     if let Some(fs) = &r.fs_after {
         eprintln!("fs_after {fs}");
