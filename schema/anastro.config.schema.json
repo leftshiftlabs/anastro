@@ -143,6 +143,14 @@
           "timeout": "30m",
           "on_no_capacity": "wait",
           "rebalance": true
+        },
+        "nix": {
+          "substituters": [
+            "https://cache.nixos.org"
+          ],
+          "trusted_public_keys": [
+            "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
+          ]
         }
       }
     },
@@ -348,6 +356,13 @@
           "description": "Every control-plane node runs `anastrod relay`, reachable at its\n`node.iroh.relay_url` (§11.3).",
           "type": "boolean",
           "default": false
+        },
+        "control_plane_relays": {
+          "description": "Each control-plane node's `node.iroh.relay_url`. Filled in from the\nnode files when rendering a node's config, like\n`network.private.members`: a worker's host agent reaches the control\nplane through them (§11.4).",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false
@@ -995,6 +1010,17 @@
             "on_no_capacity": "wait",
             "rebalance": true
           }
+        },
+        "nix": {
+          "$ref": "#/$defs/MachineNix",
+          "default": {
+            "substituters": [
+              "https://cache.nixos.org"
+            ],
+            "trusted_public_keys": [
+              "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
+            ]
+          }
         }
       },
       "additionalProperties": false,
@@ -1068,6 +1094,29 @@
           "type": "string",
           "const": "stop"
         }
+      ]
+    },
+    "MachineNix": {
+      "description": "Where host agents fetch machines' Nix environments from (§14.2). Hosts\nbuild nothing: an environment must be in one of these caches, signed by\none of these keys.",
+      "type": "object",
+      "properties": {
+        "substituters": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "trusted_public_keys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "substituters",
+        "trusted_public_keys"
       ]
     },
     "Inference": {
