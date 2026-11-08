@@ -27,6 +27,9 @@ permit (principal in Role::"cluster:viewer", action == Action::"get_config", res
 @id("list_services:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"list_services", resource);
 
+@id("migrate_store:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"migrate_store", resource);
+
 @id("node_health:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"node_health", resource);
 
@@ -86,6 +89,9 @@ permit (principal in Role::"cluster:viewer", action == Action::"secrets_status",
 
 @id("service_logs:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"service_logs", resource);
+
+@id("test_store:cluster:operator")
+permit (principal in Role::"cluster:operator", action == Action::"test_store", resource);
 
 @id("upgrade:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"upgrade", resource);
