@@ -12,6 +12,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"approve_device_login", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("approve_web_login:authenticated")
+permit (principal, action == Action::"approve_web_login", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("archive_thread:project:editor")
 permit (principal, action == Action::"archive_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -46,6 +50,9 @@ when { resource has project_editor && principal in resource.project_editor };
 
 @id("cluster_audit:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"cluster_audit", resource);
+
+@id("complete_web_login:public")
+permit (principal, action == Action::"complete_web_login", resource);
 
 @id("connect_onepassword:org:member")
 permit (principal, action == Action::"connect_onepassword", resource)
@@ -349,6 +356,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"list_secret_saves", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("list_sessions:authenticated")
+permit (principal, action == Action::"list_sessions", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("list_threads:project:viewer")
 permit (principal, action == Action::"list_threads", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
@@ -444,6 +455,10 @@ when { (principal is User || principal is ServiceAccount) && resource has org_ad
 permit (principal, action == Action::"revoke_service_account_tokens", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
+@id("revoke_session:authenticated")
+permit (principal, action == Action::"revoke_session", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("rollback_thread:project:editor")
 permit (principal, action == Action::"rollback_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -463,6 +478,9 @@ when { (principal is User || principal is ServiceAccount) && resource has org_ad
 @id("set_project_member:project:owner")
 permit (principal, action == Action::"set_project_member", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
+
+@id("sign_out:public")
+permit (principal, action == Action::"sign_out", resource);
 
 @id("signal_machine:project:editor")
 permit (principal, action == Action::"signal_machine", resource)
@@ -489,6 +507,9 @@ permit (principal in Role::"cluster:admin", action == Action::"start_github_app_
 @id("start_github_user_link:authenticated")
 permit (principal, action == Action::"start_github_user_link", resource)
 when { principal is User || principal is ServiceAccount };
+
+@id("start_web_login:public")
+permit (principal, action == Action::"start_web_login", resource);
 
 @id("steer_thread:project:editor")
 permit (principal, action == Action::"steer_thread", resource)

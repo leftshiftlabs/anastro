@@ -170,6 +170,13 @@ async fn approve_device_login(
     Extension(principal): Extension<Principal>,
     Json(req): Json<ApproveDevice>,
 ) -> Result<Json<Device>, ApiError> {
+    if principal.web_session().is_some() {
+        // Approving from the web needs a fresh passkey or OIDC sign-in (§18.3).
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "approve devices from another device: anastroctl devices approve <code>",
+        ));
+    }
     let Principal::User { id: user, .. } = principal else {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,

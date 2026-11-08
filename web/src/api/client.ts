@@ -1,8 +1,32 @@
 import createClient from "openapi-fetch";
 import type { paths } from "./cluster";
 
-// Same-origin with apid (§15.1); in dev, Vite proxies to it.
+// Same-origin with apid (§15.1), signed in by its session cookie; in dev, Vite proxies to it.
 export const api = createClient<paths>({
   baseUrl: window.location.origin,
   fetch: (req) => globalThis.fetch(req),
 });
+
+/** An RFC 9457 problem from apid, or a failure to reach it. */
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
+
+type Result<T> = { data?: T; error?: unknown; response: Response };
+
+/** The data of a call, or an `ApiError` with the problem's detail. */
+export async function call<T>(promise: Promise<Result<T>>): Promise<T> {
+  const { data, error, response } = await promise;
+  if (response.ok) return data as T;
+  const problem = (error ?? {}) as { title?: string; detail?: string };
+  throw new ApiError(problem.detail ?? problem.title ?? response.statusText ?? "request failed", response.status);
+}
+
+export function errorMessage(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}

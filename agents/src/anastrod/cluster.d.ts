@@ -108,6 +108,117 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/auth/sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Your signed-in browsers. */
+        get: operations["list_sessions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/sessions/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Sign one of your browsers out. */
+        delete: operations["revoke_session"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/sign-out": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Sign this browser out: revoke its session and drop the cookie. */
+        post: operations["sign_out"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/web-logins": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * A browser asks to sign in. Unauthenticated: it grants nothing until one of
+         *     your devices approves the code.
+         */
+        post: operations["start_web_login"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/web-logins/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve a browser's sign-in by the code it shows. Only a device approves
+         *     one: a web session can't start others until sign-in is stronger (§18.2).
+         */
+        post: operations["approve_web_login"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/web-logins/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * The browser's poll. Once the code is approved, the first poll signs in:
+         *     the response sets the session cookie.
+         */
+        post: operations["complete_web_login"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/auth/whoami": {
         parameters: {
             query?: never;
@@ -1905,6 +2016,13 @@ export interface components {
              */
             expires_in_days?: number | null;
         };
+        ApproveWebLogin: {
+            code: string;
+        };
+        ApprovedWebLogin: {
+            /** @description The browser's own description of itself: check it's the one you expect. */
+            name: string;
+        };
         AttachMachine: {
             /** @description Take it from the thread that holds it. Project owners only. */
             force?: boolean;
@@ -2026,6 +2144,9 @@ export interface components {
         };
         /** @enum {string} */
         CommitSigning: "verified" | "unsigned";
+        CompleteWebLogin: {
+            secret: string;
+        };
         /** @enum {string} */
         ComponentStatus: "ok" | "down" | "disabled";
         /**
@@ -2869,6 +2990,13 @@ export interface components {
             /** @description Shown to the approver and in the device list. */
             name: string;
         };
+        StartWebLogin: {
+            /**
+             * @description How the browser appears to the approver and in the session list,
+             *     e.g. `Firefox on macOS`. Default: `browser`.
+             */
+            name?: string | null;
+        };
         Steer: {
             message: string;
             mode?: components["schemas"]["SteerMode"];
@@ -2997,13 +3125,47 @@ export interface components {
             git_sha?: string | null;
             version: string;
         };
+        WebLogin: {
+            /** @description What a signed-in device approves, e.g. `KQ7-4MZ`. */
+            code: string;
+            /** Format: date-time */
+            expires_at: string;
+            /**
+             * @description Poll `POST /v1/auth/web-logins/complete` with this. Keep it to the
+             *     browser: whoever holds it gets the session once the code is approved.
+             */
+            secret: string;
+        };
+        WebLoginState: {
+            status: components["schemas"]["WebLoginStatus"];
+        };
+        /** @enum {string} */
+        WebLoginStatus: "pending" | "signed_in" | "expired";
+        WebSession: {
+            /** @description The device that approved the sign-in. */
+            approved_by: string;
+            /** Format: date-time */
+            created_at: string;
+            /** @description The session making this request. */
+            current: boolean;
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: uuid */
+            id: string;
+            /** Format: date-time */
+            last_seen_at: string;
+            name: string;
+        };
         /** @description The caller as the API sees it. */
         WhoAmI: {
             /** @enum {string} */
             kind: "anonymous";
         } | {
             cluster_role?: string | null;
-            /** @description Endpoint ID of the device key this request came from. */
+            /**
+             * @description Endpoint ID of the device key this request came from, or
+             *     `session:<id>` for a web session (§18.2).
+             */
             device: string;
             /** Format: uuid */
             id: string;
@@ -3231,6 +3393,175 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_sessions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebSession"][];
+                };
+            };
+        };
+    };
+    revoke_session: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Revoked */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not one of your sessions */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    sign_out: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Signed out */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    start_web_login: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StartWebLogin"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebLogin"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many pending sign-ins */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    approve_web_login: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApproveWebLogin"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovedWebLogin"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No pending sign-in with that code */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    complete_web_login: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CompleteWebLogin"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebLoginState"];
                 };
             };
         };

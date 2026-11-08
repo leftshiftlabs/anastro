@@ -1,8 +1,9 @@
-//! Signing in a device, and managing your devices (§18.3).
+//! Signing in a device, and managing your devices and web sessions (§18.3).
 
 use std::path::Path;
 use std::time::Duration;
 
+use anastro_api_types::sessions::{ApprovedWebLogin, WebSession};
 use anastro_api_types::{
     Device, DeviceLogin, DeviceLoginState, DeviceLoginStatus, NodeInfo, StartDeviceLogin, WhoAmI,
 };
@@ -214,6 +215,53 @@ pub async fn revoke(session: &Session, which: &str) -> anyhow::Result<()> {
         )
         .await?;
     println!("revoked {:?} ({})", device.name, short(&device.endpoint_id));
+    Ok(())
+}
+
+/// Sign in the browser showing `code` as you (§18.2).
+pub async fn approve_session(session: &Session, code: &str) -> anyhow::Result<()> {
+    let approved: ApprovedWebLogin = session
+        .call(
+            None,
+            Method::POST,
+            "/v1/auth/web-logins/approve",
+            Some(&json!({ "code": code })),
+        )
+        .await?;
+    println!(
+        "signed in {:?}. If that isn't the browser you expected: anastroctl sessions list, then revoke it",
+        approved.name
+    );
+    Ok(())
+}
+
+pub async fn list_sessions(session: &Session) -> anyhow::Result<()> {
+    let sessions: Vec<WebSession> = session
+        .call(None, Method::GET, "/v1/auth/sessions", None)
+        .await?;
+    println!("{:<36} {:<24} {:<22} LAST SEEN", "ID", "NAME", "SIGNED IN");
+    for s in sessions {
+        println!(
+            "{:<36} {:<24} {:<22} {}",
+            s.id,
+            s.name,
+            s.created_at.format(&Rfc3339)?,
+            s.last_seen_at.format(&Rfc3339)?
+        );
+    }
+    Ok(())
+}
+
+pub async fn revoke_session(session: &Session, id: &str) -> anyhow::Result<()> {
+    let _: () = session
+        .call(
+            None,
+            Method::DELETE,
+            &format!("/v1/auth/sessions/{id}"),
+            None,
+        )
+        .await?;
+    println!("signed out {id}");
     Ok(())
 }
 

@@ -62,6 +62,13 @@ web:
 agents:
     cd agents && bun run dev
 
+# The UI's smoke test: Playwright against apid serving the built UI, with the agents sidecar
+# and a scratch database (web/e2e/stack.ts). Uses the installed Chrome (E2E_CHANNEL to change).
+web-e2e: db-up
+    cargo build -p anastrod
+    cd agents && bun install --frozen-lockfile
+    cd web && pnpm build && pnpm e2e
+
 # Regenerate OpenAPI documents, config JSON Schema and TS clients.
 codegen:
     cargo xtask codegen
