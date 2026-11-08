@@ -660,7 +660,10 @@ fn auth(auth: &crate::Auth, err: &mut impl FnMut(&str, String)) {
                 Some(("cluster", r)) if ["admin", "operator", "viewer"].contains(&r) => {}
                 _ => err(
                     &at("role"),
-                    format!("{:?}: org:<owner|admin|member|viewer> or cluster:<admin|operator|viewer>", m.role),
+                    format!(
+                        "{:?}: org:<owner|admin|member|viewer> or cluster:<admin|operator|viewer>",
+                        m.role
+                    ),
                 ),
             }
         }

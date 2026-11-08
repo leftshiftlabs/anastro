@@ -58,8 +58,13 @@ pub struct ApprovedWebLogin {
 pub struct WebSession {
     pub id: Uuid,
     pub name: String,
-    /// The device that approved the sign-in.
+    /// What vouched for the sign-in: the approving device, `passkey:<name>`
+    /// or `oidc:<provider>`.
     pub approved_by: String,
+    /// How it last proved who you are: `device_code`, `passkey` or `oidc`.
+    pub auth_method: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub auth_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
@@ -68,4 +73,97 @@ pub struct WebSession {
     pub expires_at: OffsetDateTime,
     /// The session making this request.
     pub current: bool,
+}
+
+/// How this cluster's web UI signs people in (§18.2).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AuthMethods {
+    pub passkeys: bool,
+    pub oidc: Vec<OidcProviderInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OidcProviderInfo {
+    pub name: String,
+}
+
+/// A WebAuthn ceremony started: pass `options` to `navigator.credentials`
+/// and answer with `challenge`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PasskeyChallenge {
+    pub challenge: Uuid,
+    /// `CredentialCreationOptions` or `CredentialRequestOptions`, as JSON
+    /// (binary fields base64url).
+    #[schema(value_type = Object)]
+    pub options: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RegisterPasskey {
+    pub challenge: Uuid,
+    /// What to call it, e.g. `MacBook Touch ID`. Default: `passkey`.
+    pub name: Option<String>,
+    /// The `PublicKeyCredential` from `navigator.credentials.create`, as JSON.
+    #[schema(value_type = Object)]
+    pub credential: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UsePasskey {
+    pub challenge: Uuid,
+    /// The `PublicKeyCredential` from `navigator.credentials.get`, as JSON.
+    #[schema(value_type = Object)]
+    pub credential: serde_json::Value,
+    /// For a sign-in: how the browser appears in the session list.
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Passkey {
+    pub id: Uuid,
+    pub name: String,
+    /// The hostname it works at: the UI's, or `localhost`.
+    pub rp_id: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_used_at: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RenamePasskey {
+    pub name: String,
+}
+
+/// A sign-in or re-authentication done; the cookie, if new, is on the response.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SignedIn {
+    pub user: Uuid,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StartOidc {
+    /// For a sign-in: how the browser appears in the session list.
+    pub name: Option<String>,
+    /// Where the UI goes afterwards: a path on it. Default `/`.
+    pub return_to: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OidcRedirect {
+    /// Send the browser here: the provider's authorization endpoint.
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OidcIdentity {
+    pub id: Uuid,
+    pub provider: String,
+    pub subject: String,
+    pub email: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_used_at: Option<OffsetDateTime>,
 }

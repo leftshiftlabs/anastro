@@ -51,9 +51,15 @@
   project_editor?: Group,
   project_viewer?: Group,
 };
+    type AuthContext = {
+      auth_method: String,
+      auth_age_seconds: Long,
+      step_up_seconds: Long,
+    };
     
 action "approve_device_login",
   "approve_web_login",
+  "auth_methods",
   "cluster_audit",
   "complete_web_login",
   "convert_github_app_manifest",
@@ -62,6 +68,9 @@ action "approve_device_login",
   "create_org",
   "device_login_status",
   "drain_host",
+  "finish_passkey_reauth",
+  "finish_passkey_registration",
+  "finish_passkey_sign_in",
   "fs_gc",
   "fs_reindex",
   "fs_status",
@@ -90,12 +99,17 @@ action "approve_device_login",
   "list_inference_tokens",
   "list_machines",
   "list_nodes",
+  "list_oidc_identities",
   "list_orgs",
+  "list_passkeys",
   "list_projects",
   "list_sessions",
   "mint_thread_token",
+  "oidc_callback",
   "reauth_inference_account",
   "remove_inference_account",
+  "remove_passkey",
+  "rename_passkey",
   "revoke_device",
   "revoke_inference_token",
   "revoke_session",
@@ -104,15 +118,23 @@ action "approve_device_login",
   "start_device_login",
   "start_github_app_manifest",
   "start_github_user_link",
+  "start_oidc_link",
+  "start_oidc_reauth",
+  "start_oidc_sign_in",
+  "start_passkey_reauth",
+  "start_passkey_registration",
+  "start_passkey_sign_in",
   "start_web_login",
   "test_inference_account",
   "uncordon_host",
   "unlink_github_user",
+  "unlink_oidc_identity",
   "update_inference_account",
   "version",
   "whoami" appliesTo {
   principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
   resource: [Cluster],
+  context: AuthContext,
 };
 
 action "attach_machine",
@@ -132,6 +154,7 @@ action "attach_machine",
   "spin_down_machine" appliesTo {
   principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
   resource: [Machine],
+  context: AuthContext,
 };
 
 action "connect_onepassword",
@@ -159,6 +182,7 @@ action "connect_onepassword",
   "update_op_connection" appliesTo {
   principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
   resource: [Org],
+  context: AuthContext,
 };
 
 action "add_project_repo",
@@ -185,6 +209,7 @@ action "add_project_repo",
   "unbind_secret" appliesTo {
   principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
   resource: [Project],
+  context: AuthContext,
 };
 
 action "create_service_account_token",
@@ -193,6 +218,7 @@ action "create_service_account_token",
   "revoke_service_account_tokens" appliesTo {
   principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
   resource: [ServiceAccount],
+  context: AuthContext,
 };
 
 action "abort_thread",
@@ -209,4 +235,5 @@ action "abort_thread",
   "thread_events" appliesTo {
   principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
   resource: [Thread],
+  context: AuthContext,
 };

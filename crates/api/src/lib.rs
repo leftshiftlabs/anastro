@@ -46,6 +46,8 @@ pub struct AppState {
     /// This node's name. Bash calls record it, so that `apid` starting
     /// again knows which it left running (§14.10).
     pub node_name: Option<String>,
+    /// `[auth]`: session lifetimes, step-up, passkeys and OIDC (§18.2).
+    pub auth: Arc<auth::web::WebAuth>,
 }
 
 pub struct ServeOptions {
@@ -64,6 +66,7 @@ pub fn node_app(state: node::NodeState, identities: auth::Identities) -> Router 
         audit: None,
         policies,
         operators: Some(state.config.operators()),
+        web: Default::default(),
     };
     router
         .route_layer(axum::middleware::from_fn_with_state(gate, auth::gate))
@@ -80,6 +83,7 @@ pub fn maintenance_app(state: node::maintenance::Maintenance) -> Router {
         audit: None,
         policies,
         operators: None,
+        web: Default::default(),
     };
     router
         .route_layer(axum::middleware::from_fn_with_state(gate, auth::gate))
@@ -112,6 +116,7 @@ pub fn app(state: AppState, opts: ServeOptions) -> Router {
         audit: state.db.clone(),
         policies,
         operators: None,
+        web: state.auth.clone(),
     };
     let router = router.route_layer(axum::middleware::from_fn_with_state(gate, auth::gate));
     let spec_json = serde_json::to_string_pretty(&spec).expect("spec serializes");

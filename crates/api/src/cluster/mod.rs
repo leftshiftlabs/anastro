@@ -9,7 +9,9 @@ pub mod inference;
 pub mod integrations;
 mod machines;
 mod nodes;
+mod oidc;
 mod orgs;
+mod passkeys;
 mod sessions;
 mod system;
 mod terminal;
@@ -49,6 +51,8 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(system::router())
         .merge(auth::router())
         .merge(sessions::router())
+        .merge(passkeys::router())
+        .merge(oidc::router())
         .merge(nodes::router())
         .merge(orgs::router())
         .merge(inference::router())

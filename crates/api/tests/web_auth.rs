@@ -1,0 +1,1148 @@
+//! Passkeys, OIDC and step-up end to end, on real Postgres (`just test`): a
+//! software authenticator (ES256, `none` attestation) and a fake OIDC issuer
+//! (discovery, JWKS, token endpoint) on a local port.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use anastro_api::auth::oidc::{Provider, ProviderConfig};
+use anastro_api::auth::web::WebAuth;
+use anastro_api::{AppState, ServeOptions, app};
+use anastro_db::{Db, PgPool};
+use anastro_iroh_transport::{EndpointId, Peer, SecretKey};
+use axum::Router;
+use axum::body::Body;
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use data_encoding::BASE64URL_NOPAD as B64;
+use http_body_util::BodyExt;
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::{Signature, SigningKey};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tower::ServiceExt;
+
+const HOST: &str = "localhost:7443";
+const ORIGIN: &str = "http://localhost:7443";
+const STEP_UP: &str = "urn:anastro:problem:step-up-required";
+
+struct Api(Router);
+
+#[derive(Default)]
+struct Call<'a> {
+    peer: Option<EndpointId>,
+    cookie: Option<&'a str>,
+    host: Option<&'a str>,
+    body: Option<Value>,
+}
+
+impl Api {
+    fn new(pool: PgPool, auth: WebAuth) -> Self {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        Self(app(
+            AppState {
+                db: Some(pool.into()),
+                auth: Arc::new(auth),
+                ..Default::default()
+            },
+            ServeOptions { ui_dir: None },
+        ))
+    }
+
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        c: Call<'_>,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, c.host.unwrap_or(HOST));
+        if c.body.is_some() {
+            req = req.header("content-type", "application/json");
+        }
+        if let Some(cookie) = c.cookie {
+            req = req.header(header::COOKIE, cookie);
+        }
+        let mut req = req
+            .body(c.body.map_or(Body::empty(), |b| Body::from(b.to_string())))
+            .unwrap();
+        if let Some(id) = c.peer {
+            req.extensions_mut().insert(Peer(id));
+        }
+        let res = self.0.clone().oneshot(req).await.unwrap();
+        let (status, headers) = (res.status(), res.headers().clone());
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            headers,
+            serde_json::from_slice(&bytes).unwrap_or_default(),
+        )
+    }
+
+    async fn post(&self, path: &str, cookie: &str, body: Value) -> (StatusCode, HeaderMap, Value) {
+        self.call(
+            Method::POST,
+            path,
+            Call {
+                cookie: Some(cookie),
+                body: Some(body),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// A browser signed in by a code `device` approves.
+    async fn device_code_session(&self, device: EndpointId) -> String {
+        let (_, _, login) = self
+            .call(
+                Method::POST,
+                "/v1/auth/web-logins",
+                Call {
+                    body: Some(json!({ "name": "Chrome on macOS" })),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let (status, ..) = self
+            .call(
+                Method::POST,
+                "/v1/auth/web-logins/approve",
+                Call {
+                    peer: Some(device),
+                    body: Some(json!({ "code": login["code"] })),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, headers, _) = self
+            .call(
+                Method::POST,
+                "/v1/auth/web-logins/complete",
+                Call {
+                    body: Some(json!({ "secret": login["secret"] })),
+                    ..Default::default()
+                },
+            )
+            .await;
+        session_cookie(&headers).expect("a session cookie")
+    }
+
+    async fn whoami(&self, cookie: &str) -> Value {
+        self.call(
+            Method::GET,
+            "/v1/auth/whoami",
+            Call {
+                cookie: Some(cookie),
+                ..Default::default()
+            },
+        )
+        .await
+        .2
+    }
+}
+
+/// `anastro_session=…` from a response's `Set-Cookie`s.
+fn session_cookie(headers: &HeaderMap) -> Option<String> {
+    cookie(headers, "anastro_session").filter(|c| !c.ends_with('='))
+}
+
+fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|v| v.starts_with(&format!("{name}=")))
+        .map(|v| v.split(';').next().unwrap().to_owned())
+}
+
+fn key() -> EndpointId {
+    SecretKey::generate().public()
+}
+
+async fn admin(pool: &PgPool) -> (EndpointId, uuid::Uuid) {
+    let db = Db::from(pool.clone());
+    let device = key();
+    anastro_db::auth::bootstrap_admin(&db, "admin", &device.to_string())
+        .await
+        .unwrap();
+    let (id,): (uuid::Uuid,) = sqlx::query_as("select id from auth.users where name = 'admin'")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    (device, id)
+}
+
+async fn age_sessions(pool: &PgPool) {
+    sqlx::query("update auth.web_sessions set auth_at = now() - interval '10 minutes'")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+// ---- A software authenticator: ES256, `none` attestation, discoverable. ----
+
+fn cbor_head(major: u8, n: u64, out: &mut Vec<u8>) {
+    let m = major << 5;
+    match n {
+        0..=23 => out.push(m | n as u8),
+        24..=0xff => out.extend([m | 24, n as u8]),
+        _ => {
+            out.push(m | 25);
+            out.extend((n as u16).to_be_bytes());
+        }
+    }
+}
+
+fn cbor_bytes(b: &[u8], out: &mut Vec<u8>) {
+    cbor_head(2, b.len() as u64, out);
+    out.extend(b);
+}
+
+fn cbor_text(s: &str, out: &mut Vec<u8>) {
+    cbor_head(3, s.len() as u64, out);
+    out.extend(s.as_bytes());
+}
+
+fn cbor_int(i: i64, out: &mut Vec<u8>) {
+    if i >= 0 {
+        cbor_head(0, i as u64, out);
+    } else {
+        cbor_head(1, (-1 - i) as u64, out);
+    }
+}
+
+struct Authenticator {
+    key: SigningKey,
+    cred_id: Vec<u8>,
+    user_handle: Vec<u8>,
+    counter: u32,
+}
+
+impl Authenticator {
+    fn new() -> Self {
+        Self {
+            key: SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng),
+            cred_id: uuid::Uuid::new_v4().as_bytes().to_vec(),
+            user_handle: Vec::new(),
+            counter: 0,
+        }
+    }
+
+    fn client_data(kind: &str, challenge: &Value, origin: &str) -> Vec<u8> {
+        json!({ "type": kind, "challenge": challenge, "origin": origin, "crossOrigin": false })
+            .to_string()
+            .into_bytes()
+    }
+
+    /// `navigator.credentials.create`, as the UI sends it.
+    fn create(&mut self, options: &Value, origin: &str) -> Value {
+        let pk = &options["publicKey"];
+        let rp_id = pk["rp"]["id"].as_str().unwrap();
+        self.user_handle = B64
+            .decode(pk["user"]["id"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let point = self.key.verifying_key().to_encoded_point(false);
+        let mut cose = Vec::new();
+        cbor_head(5, 5, &mut cose);
+        for (k, v) in [(1, 2), (3, -7), (-1, 1)] {
+            cbor_int(k, &mut cose);
+            cbor_int(v, &mut cose);
+        }
+        cbor_int(-2, &mut cose);
+        cbor_bytes(point.x().unwrap(), &mut cose);
+        cbor_int(-3, &mut cose);
+        cbor_bytes(point.y().unwrap(), &mut cose);
+
+        let mut auth_data = Sha256::digest(rp_id.as_bytes()).to_vec();
+        auth_data.push(0x45); // UP, UV, AT
+        auth_data.extend(self.counter.to_be_bytes());
+        auth_data.extend([0u8; 16]);
+        auth_data.extend((self.cred_id.len() as u16).to_be_bytes());
+        auth_data.extend(&self.cred_id);
+        auth_data.extend(cose);
+
+        let mut att = Vec::new();
+        cbor_head(5, 3, &mut att);
+        cbor_text("fmt", &mut att);
+        cbor_text("none", &mut att);
+        cbor_text("attStmt", &mut att);
+        cbor_head(5, 0, &mut att);
+        cbor_text("authData", &mut att);
+        cbor_bytes(&auth_data, &mut att);
+
+        let cdj = Self::client_data("webauthn.create", &pk["challenge"], origin);
+        json!({
+            "id": B64.encode(&self.cred_id),
+            "rawId": B64.encode(&self.cred_id),
+            "type": "public-key",
+            "response": {
+                "attestationObject": B64.encode(&att),
+                "clientDataJSON": B64.encode(&cdj),
+            },
+            "extensions": {},
+        })
+    }
+
+    /// `navigator.credentials.get`.
+    fn get(&mut self, options: &Value, origin: &str) -> Value {
+        let pk = &options["publicKey"];
+        let rp_id = pk["rpId"].as_str().unwrap();
+        self.counter += 1;
+        let mut auth_data = Sha256::digest(rp_id.as_bytes()).to_vec();
+        auth_data.push(0x05); // UP, UV
+        auth_data.extend(self.counter.to_be_bytes());
+        let cdj = Self::client_data("webauthn.get", &pk["challenge"], origin);
+        let mut signed = auth_data.clone();
+        signed.extend(Sha256::digest(&cdj));
+        let sig: Signature = self.key.sign(&signed);
+        json!({
+            "id": B64.encode(&self.cred_id),
+            "rawId": B64.encode(&self.cred_id),
+            "type": "public-key",
+            "response": {
+                "authenticatorData": B64.encode(&auth_data),
+                "clientDataJSON": B64.encode(&cdj),
+                "signature": B64.encode(sig.to_der().as_bytes()),
+                "userHandle": B64.encode(&self.user_handle),
+            },
+            "extensions": {},
+        })
+    }
+}
+
+async fn register(
+    api: &Api,
+    cookie: Option<&str>,
+    peer: Option<EndpointId>,
+    a: &mut Authenticator,
+    name: &str,
+) -> (StatusCode, Value) {
+    let (status, _, ch) = api
+        .call(
+            Method::POST,
+            "/v1/auth/passkeys/registrations",
+            Call {
+                cookie,
+                peer,
+                ..Default::default()
+            },
+        )
+        .await;
+    if status != StatusCode::OK {
+        return (status, ch);
+    }
+    let credential = a.create(&ch["options"], ORIGIN);
+    let (status, _, body) = api
+        .call(
+            Method::POST,
+            "/v1/auth/passkeys",
+            Call {
+                cookie,
+                peer,
+                body: Some(
+                    json!({ "challenge": ch["challenge"], "name": name, "credential": credential }),
+                ),
+                ..Default::default()
+            },
+        )
+        .await;
+    (status, body)
+}
+
+/// Sign in with `a`, as a browser without a session.
+async fn passkey_sign_in(
+    api: &Api,
+    a: &mut Authenticator,
+    origin: &str,
+) -> (StatusCode, HeaderMap, Value) {
+    let (status, _, ch) = api
+        .call(Method::POST, "/v1/auth/passkeys/sign-ins", Call::default())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ch}");
+    assert!(ch["options"].get("mediation").is_none());
+    let credential = a.get(&ch["options"], origin);
+    api.call(
+        Method::POST,
+        "/v1/auth/passkeys/sign-ins/complete",
+        Call {
+            body: Some(json!({ "challenge": ch["challenge"], "credential": credential, "name": "Safari on iOS" })),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn passkeys_sign_in_and_step_up(pool: PgPool) {
+    let (device, admin) = admin(&pool).await;
+    let api = Api::new(pool.clone(), WebAuth::default());
+    let cookie = api.device_code_session(device).await;
+
+    // Freshly signed in by a device's code: a first passkey, discoverable,
+    // for this hostname.
+    let (status, _, ch) = api
+        .post("/v1/auth/passkeys/registrations", &cookie, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ch}");
+    let pk = &ch["options"]["publicKey"];
+    assert_eq!(pk["rp"]["id"], "localhost");
+    assert_eq!(pk["authenticatorSelection"]["residentKey"], "required");
+    assert_eq!(pk["user"]["id"], B64.encode(admin.as_bytes()));
+    let mut laptop = Authenticator::new();
+    let credential = laptop.create(&ch["options"], ORIGIN);
+    // Another origin's answer doesn't register.
+    let mut stolen = credential.clone();
+    stolen["response"]["clientDataJSON"] = json!(B64.encode(&Authenticator::client_data(
+        "webauthn.create",
+        &pk["challenge"],
+        "http://evil.localhost:7443"
+    )));
+    let (status, ..) = api
+        .post(
+            "/v1/auth/passkeys",
+            &cookie,
+            json!({ "challenge": ch["challenge"], "name": "x", "credential": stolen }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // ... and used the challenge up.
+    let (status, ..) = api
+        .post(
+            "/v1/auth/passkeys",
+            &cookie,
+            json!({ "challenge": ch["challenge"], "name": "x", "credential": credential }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = register(&api, Some(&cookie), None, &mut laptop, "MacBook").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["rp_id"], "localhost");
+
+    // Several per user, from a device too; the first is excluded from
+    // registering twice.
+    let (_, _, ch) = api
+        .call(
+            Method::POST,
+            "/v1/auth/passkeys/registrations",
+            Call {
+                peer: Some(device),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        ch["options"]["publicKey"]["excludeCredentials"][0]["id"],
+        B64.encode(&laptop.cred_id)
+    );
+    let mut phone = Authenticator::new();
+    let (status, body) = register(&api, None, Some(device), &mut phone, "Phone").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // Passkeys work at the UI's hostname or localhost, nowhere else.
+    let (status, _, problem) = api
+        .call(
+            Method::POST,
+            "/v1/auth/passkeys/sign-ins",
+            Call {
+                host: Some("127.0.0.1:7443"),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+
+    // Five minutes on, sensitive actions want a fresh passkey: a problem
+    // the UI turns into a prompt.
+    age_sessions(&pool).await;
+    let (status, _, problem) = api
+        .post(
+            "/v1/auth/device-logins/approve",
+            &cookie,
+            json!({ "code": "KQ7-4MZ" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(problem["type"], STEP_UP, "{problem}");
+    let (status, _, problem) = api
+        .post("/v1/auth/passkeys/registrations", &cookie, json!({}))
+        .await;
+    assert_eq!(
+        (status, &problem["type"]),
+        (StatusCode::FORBIDDEN, &json!(STEP_UP))
+    );
+    // A device needs no step-up.
+    let (status, ..) = api
+        .call(
+            Method::POST,
+            "/v1/auth/device-logins/approve",
+            Call {
+                peer: Some(device),
+                body: Some(json!({ "code": "KQ7-4MZ" })),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Re-authenticate with a passkey: only the user's own are offered, and
+    // then the action goes through (to the handler: no such code).
+    let (status, _, ch) = api
+        .post("/v1/auth/passkeys/reauths", &cookie, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ch}");
+    let allowed = ch["options"]["publicKey"]["allowCredentials"]
+        .as_array()
+        .unwrap();
+    assert_eq!(allowed.len(), 2);
+    let credential = laptop.get(&ch["options"], ORIGIN);
+    let (status, _, done) = api
+        .post(
+            "/v1/auth/passkeys/reauths/complete",
+            &cookie,
+            json!({ "challenge": ch["challenge"], "credential": credential }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    let (status, ..) = api
+        .post(
+            "/v1/auth/device-logins/approve",
+            &cookie,
+            json!({ "code": "KQ7-4MZ" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Sign out, then in with the phone's passkey: no username, the passkey
+    // says who.
+    api.post("/v1/auth/sign-out", &cookie, json!({})).await;
+    let (status, headers, signed_in) = passkey_sign_in(&api, &mut phone, ORIGIN).await;
+    assert_eq!(status, StatusCode::OK, "{signed_in}");
+    assert_eq!(signed_in["name"], "admin");
+    let set = headers[header::SET_COOKIE].to_str().unwrap();
+    assert!(
+        set.contains("HttpOnly") && set.contains("SameSite=Strict"),
+        "{set}"
+    );
+    let cookie = session_cookie(&headers).unwrap();
+    assert_eq!(api.whoami(&cookie).await["name"], "admin");
+    let (_, _, sessions) = api
+        .call(
+            Method::GET,
+            "/v1/auth/sessions",
+            Call {
+                cookie: Some(&cookie),
+                ..Default::default()
+            },
+        )
+        .await;
+    let current = sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["current"] == true)
+        .unwrap();
+    assert_eq!(current["auth_method"], "passkey");
+    assert_eq!(current["approved_by"], "passkey:Phone");
+    assert_eq!(current["name"], "Safari on iOS");
+
+    // A cloned authenticator (its counter behind) is refused; so is an
+    // answer for another origin.
+    phone.counter -= 1;
+    let (status, ..) = passkey_sign_in(&api, &mut phone, ORIGIN).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    phone.counter += 5;
+    let (status, ..) = passkey_sign_in(&api, &mut phone, "https://evil.example").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // A key nobody registered.
+    let mut stranger = Authenticator::new();
+    stranger.user_handle = admin.as_bytes().to_vec();
+    let (status, ..) = passkey_sign_in(&api, &mut stranger, ORIGIN).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // List, rename, remove: signed in by a passkey just now, removing is allowed.
+    let (_, _, list) = api
+        .call(
+            Method::GET,
+            "/v1/auth/passkeys",
+            Call {
+                cookie: Some(&cookie),
+                ..Default::default()
+            },
+        )
+        .await;
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert!(
+        list.iter()
+            .any(|p| p["name"] == "Phone" && !p["last_used_at"].is_null())
+    );
+    let laptop_id = list.iter().find(|p| p["name"] == "MacBook").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, ..) = api
+        .call(
+            Method::PATCH,
+            &format!("/v1/auth/passkeys/{laptop_id}"),
+            Call {
+                cookie: Some(&cookie),
+                body: Some(json!({ "name": "Work laptop" })),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, ..) = api
+        .call(
+            Method::DELETE,
+            &format!("/v1/auth/passkeys/{laptop_id}"),
+            Call {
+                cookie: Some(&cookie),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, ..) = passkey_sign_in(&api, &mut laptop, ORIGIN).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "a removed passkey signs nobody in"
+    );
+
+    // A disabled user's passkeys sign nobody in.
+    sqlx::query("update auth.users set disabled_at = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, ..) = passkey_sign_in(&api, &mut phone, ORIGIN).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn passkeys_off(pool: PgPool) {
+    let api = Api::new(
+        pool,
+        WebAuth {
+            passkeys: false,
+            ..Default::default()
+        },
+    );
+    let (status, ..) = api
+        .call(Method::POST, "/v1/auth/passkeys/sign-ins", Call::default())
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, _, methods) = api
+        .call(Method::GET, "/v1/auth/methods", Call::default())
+        .await;
+    assert_eq!(methods, json!({ "passkeys": false, "oidc": [] }));
+}
+
+// ---- A fake OIDC issuer. ----
+
+struct Pending {
+    nonce: String,
+    challenge: String,
+    redirect_uri: String,
+    claims: Value,
+}
+
+#[derive(Clone)]
+struct Issuer {
+    url: String,
+    key: Arc<SigningKey>,
+    pending: Arc<Mutex<HashMap<String, Pending>>>,
+}
+
+impl Issuer {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let issuer = Self {
+            url,
+            key: Arc::new(SigningKey::random(
+                &mut p256::elliptic_curve::rand_core::OsRng,
+            )),
+            pending: Default::default(),
+        };
+        let i = issuer.clone();
+        let app = Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                axum::routing::get({
+                    let i = i.clone();
+                    move || async move {
+                        axum::Json(json!({
+                            "issuer": i.url,
+                            "authorization_endpoint": format!("{}/authorize", i.url),
+                            "token_endpoint": format!("{}/token", i.url),
+                            "jwks_uri": format!("{}/jwks", i.url),
+                            "response_types_supported": ["code"],
+                            "subject_types_supported": ["public"],
+                            "id_token_signing_alg_values_supported": ["ES256"],
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/jwks",
+                axum::routing::get({
+                    let i = i.clone();
+                    move || async move {
+                        let p = i.key.verifying_key().to_encoded_point(false);
+                        axum::Json(json!({ "keys": [{
+                            "kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig", "alg": "ES256",
+                            "x": B64.encode(p.x().unwrap()), "y": B64.encode(p.y().unwrap()),
+                        }]}))
+                    }
+                }),
+            )
+            .route(
+                "/token",
+                axum::routing::post(move |headers: HeaderMap, body: String| {
+                    let i = i.clone();
+                    async move { i.token(&headers, &body) }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        issuer
+    }
+
+    fn provider(&self, config: impl FnOnce(&mut ProviderConfig)) -> Arc<Provider> {
+        let mut c = ProviderConfig {
+            name: "fake".into(),
+            issuer: self.url.clone(),
+            client_id: "anastro".into(),
+            client_secret: "s3cret".into(),
+            allowed_domains: vec!["example.com".into()],
+            org: Some("acme".into()),
+            provision_role: Some("member".into()),
+            group_claim: "groups".into(),
+            role_mappings: vec![("admins".into(), "org:admin".into())],
+        };
+        config(&mut c);
+        Arc::new(Provider::new(c))
+    }
+
+    /// The user signs in at the provider: a code for the authorization
+    /// request at `url`, whose ID token will carry `claims`.
+    fn authorize(&self, url: &str, claims: Value) -> (String, String) {
+        let url = url::Url::parse(url).unwrap();
+        assert!(url.as_str().starts_with(&format!("{}/authorize", self.url)));
+        let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(q["response_type"], "code");
+        assert_eq!(q["client_id"], "anastro");
+        assert_eq!(q["code_challenge_method"], "S256");
+        assert!(q["scope"].contains("openid") && q["scope"].contains("email"));
+        let code = uuid::Uuid::new_v4().to_string();
+        self.pending.lock().unwrap().insert(
+            code.clone(),
+            Pending {
+                nonce: q["nonce"].clone(),
+                challenge: q["code_challenge"].clone(),
+                redirect_uri: q["redirect_uri"].clone(),
+                claims,
+            },
+        );
+        (q["state"].clone(), code)
+    }
+
+    fn token(&self, headers: &HeaderMap, body: &str) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let bad =
+            |e: &str| (StatusCode::BAD_REQUEST, axum::Json(json!({ "error": e }))).into_response();
+        let form: HashMap<String, String> = url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect();
+        let basic = format!("Basic {}", data_encoding::BASE64.encode(b"anastro:s3cret"));
+        if headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            != Some(&basic)
+        {
+            return bad("invalid_client");
+        }
+        let Some(p) = self.pending.lock().unwrap().remove(&form["code"]) else {
+            return bad("invalid_grant");
+        };
+        let verifier = form.get("code_verifier").cloned().unwrap_or_default();
+        if B64.encode(&Sha256::digest(verifier.as_bytes())) != p.challenge
+            || form["redirect_uri"] != p.redirect_uri
+        {
+            return bad("invalid_grant");
+        }
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let mut claims = json!({
+            "iss": self.url, "aud": "anastro", "iat": now, "exp": now + 300, "nonce": p.nonce,
+        });
+        for (k, v) in p.claims.as_object().unwrap() {
+            claims[k] = v.clone();
+        }
+        let header = B64.encode(
+            json!({ "alg": "ES256", "kid": "k1", "typ": "JWT" })
+                .to_string()
+                .as_bytes(),
+        );
+        let payload = B64.encode(claims.to_string().as_bytes());
+        let input = format!("{header}.{payload}");
+        let sig: Signature = self.key.sign(input.as_bytes());
+        axum::Json(json!({
+            "access_token": "at",
+            "token_type": "Bearer",
+            "expires_in": 300,
+            "id_token": format!("{input}.{}", B64.encode(&sig.to_bytes())),
+        }))
+        .into_response()
+    }
+}
+
+struct Flow {
+    state: String,
+    binding: String,
+    url: String,
+}
+
+async fn start_oidc(api: &Api, path: &str, cookie: Option<&str>, return_to: &str) -> Flow {
+    let (status, headers, body) = api
+        .call(
+            Method::POST,
+            path,
+            Call {
+                cookie,
+                body: Some(json!({ "name": "Firefox on Linux", "return_to": return_to })),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let set = headers[header::SET_COOKIE].to_str().unwrap();
+    assert!(
+        set.contains("SameSite=Lax")
+            && set.contains("Path=/v1/auth/oidc/callback")
+            && set.contains("HttpOnly"),
+        "{set}"
+    );
+    let url = body["url"].as_str().unwrap().to_owned();
+    let state = url::Url::parse(&url)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    Flow {
+        state,
+        binding: cookie_value(&headers, "anastro_oidc"),
+        url,
+    }
+}
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> String {
+    cookie(headers, name).unwrap()
+}
+
+/// The provider's redirect back, with the browser's binding cookie.
+async fn callback(
+    api: &Api,
+    state: &str,
+    code: &str,
+    binding: Option<&str>,
+) -> (String, HeaderMap) {
+    let (status, headers, _) = api
+        .call(
+            Method::GET,
+            &format!("/v1/auth/oidc/callback?state={state}&code={code}"),
+            Call {
+                cookie: binding,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let to = headers[header::LOCATION].to_str().unwrap().to_owned();
+    (to, headers)
+}
+
+async fn oidc_sign_in(api: &Api, issuer: &Issuer, claims: Value) -> (String, Option<String>) {
+    let flow = start_oidc(api, "/v1/auth/oidc/fake/sign-in", None, "/").await;
+    let (_, code) = issuer.authorize(&flow.url, claims);
+    let (to, headers) = callback(api, &flow.state, &code, Some(&flow.binding)).await;
+    (to, session_cookie(&headers))
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn oidc_sign_in_link_provision_and_step_up(pool: PgPool) {
+    let (device, admin) = admin(&pool).await;
+    let db = Db::from(pool.clone());
+    anastro_db::orgs::create_org(&db, "acme", admin)
+        .await
+        .unwrap();
+    let issuer = Issuer::start().await;
+    let api = Api::new(
+        pool.clone(),
+        WebAuth {
+            oidc: vec![issuer.provider(|_| {})],
+            ..Default::default()
+        },
+    );
+    let (_, _, methods) = api
+        .call(Method::GET, "/v1/auth/methods", Call::default())
+        .await;
+    assert_eq!(methods["oidc"], json!([{ "name": "fake" }]));
+
+    // A verified email in an allowed domain is provisioned, joins the
+    // provider's org, and its groups raise its role there.
+    let (to, cookie) = oidc_sign_in(
+        &api,
+        &issuer,
+        json!({ "sub": "carol-1", "email": "Carol@Example.com", "email_verified": true, "name": "Carol", "groups": ["admins"] }),
+    )
+    .await;
+    assert_eq!(to, "/");
+    let cookie = cookie.expect("signed in");
+    let me = api.whoami(&cookie).await;
+    assert_eq!(me["name"], "Carol");
+    let (role,): (String,) = sqlx::query_as(
+        "select m.role from auth.org_members m join auth.orgs o on o.id = m.org_id \
+         join auth.users u on u.id = m.user_id where o.name = 'acme' and u.name = 'Carol'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(role, "admin");
+    let (email,): (Option<String>,) =
+        sqlx::query_as("select email from auth.users where name = 'Carol'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(email.as_deref(), Some("carol@example.com"));
+    // The same identity again is the same user.
+    let (_, again) = oidc_sign_in(
+        &api,
+        &issuer,
+        json!({ "sub": "carol-1", "email": "carol@example.com", "email_verified": true }),
+    )
+    .await;
+    assert_eq!(api.whoami(&again.unwrap()).await["id"], me["id"]);
+
+    // Nobody to sign in as: another domain, or an unverified email.
+    for claims in [
+        json!({ "sub": "bob", "email": "bob@other.com", "email_verified": true }),
+        json!({ "sub": "eve", "email": "eve@example.com", "email_verified": false }),
+    ] {
+        let (to, cookie) = oidc_sign_in(&api, &issuer, claims).await;
+        assert!(
+            to.starts_with("/sign-in?auth_error=no+Anastro+user"),
+            "{to}"
+        );
+        assert!(cookie.is_none());
+    }
+    let (users,): (i64,) = sqlx::query_as("select count(*) from auth.users")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(users, 2);
+
+    // The callback needs the browser that started it, once.
+    let flow = start_oidc(&api, "/v1/auth/oidc/fake/sign-in", None, "/").await;
+    let (_, code) = issuer.authorize(&flow.url, json!({ "sub": "carol-1" }));
+    let (to, headers) = callback(&api, &flow.state, &code, Some("anastro_oidc=someone-else")).await;
+    assert!(to.starts_with("/sign-in?auth_error="), "{to}");
+    assert!(session_cookie(&headers).is_none());
+    let (to, _) = callback(&api, &flow.state, &code, Some(&flow.binding)).await;
+    assert!(to.contains("expired"), "used up: {to}");
+
+    // ID tokens must be for this client, unexpired, with our nonce.
+    for bad in [
+        json!({ "sub": "carol-1", "aud": "someone-else" }),
+        json!({ "sub": "carol-1", "exp": 1 }),
+        json!({ "sub": "carol-1", "nonce": "replayed" }),
+        json!({ "sub": "carol-1", "iss": "https://evil.example" }),
+    ] {
+        let (to, cookie) = oidc_sign_in(&api, &issuer, bad.clone()).await;
+        assert!(to.contains("auth_error=fake+didn"), "{bad}: {to}");
+        assert!(cookie.is_none(), "{bad}");
+    }
+    // The token endpoint wants the PKCE verifier the start made.
+    let flow = start_oidc(&api, "/v1/auth/oidc/fake/sign-in", None, "/").await;
+    let (_, code) = issuer.authorize(&flow.url, json!({ "sub": "carol-1" }));
+    issuer
+        .pending
+        .lock()
+        .unwrap()
+        .get_mut(&code)
+        .unwrap()
+        .challenge = "other".into();
+    let (to, _) = callback(&api, &flow.state, &code, Some(&flow.binding)).await;
+    assert!(to.contains("auth_error="), "{to}");
+
+    // Only paths on the UI to return to.
+    let (status, ..) = api
+        .call(
+            Method::POST,
+            "/v1/auth/oidc/fake/sign-in",
+            Call {
+                body: Some(json!({ "return_to": "//evil.example" })),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // The admin, signed in by a device's code, links an identity at the
+    // provider (no allowed email needed), then signs in with it.
+    let session = api.device_code_session(device).await;
+    let flow = start_oidc(&api, "/v1/auth/oidc/fake/link", Some(&session), "/settings").await;
+    let (_, code) = issuer.authorize(
+        &flow.url,
+        json!({ "sub": "admin-gh", "email": "admin@elsewhere.org", "email_verified": true }),
+    );
+    let (to, _) = callback(&api, &flow.state, &code, Some(&flow.binding)).await;
+    assert_eq!(to, "/settings");
+    let (_, _, ids) = api
+        .call(
+            Method::GET,
+            "/v1/auth/identities",
+            Call {
+                cookie: Some(&session),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(ids[0]["subject"], "admin-gh");
+    let (_, signed_in) = oidc_sign_in(&api, &issuer, json!({ "sub": "admin-gh" })).await;
+    let oidc_session = signed_in.unwrap();
+    assert_eq!(api.whoami(&oidc_session).await["name"], "admin");
+    // Carol's identity can't be linked to the admin.
+    let flow = start_oidc(&api, "/v1/auth/oidc/fake/link", Some(&session), "/settings").await;
+    let (_, code) = issuer.authorize(&flow.url, json!({ "sub": "carol-1" }));
+    let (to, _) = callback(&api, &flow.state, &code, Some(&flow.binding)).await;
+    assert!(
+        to.starts_with("/settings?auth_error=that+fake+account+is+linked"),
+        "{to}"
+    );
+
+    // Step-up: stale, the session re-authenticates with its linked identity
+    // (not Carol's), and the sensitive action goes through.
+    age_sessions(&pool).await;
+    let approve = || {
+        api.post(
+            "/v1/auth/web-logins/approve",
+            &session,
+            json!({ "code": "KQ7-4MZ" }),
+        )
+    };
+    let (status, _, problem) = approve().await;
+    assert_eq!(
+        (status, &problem["type"]),
+        (StatusCode::FORBIDDEN, &json!(STEP_UP))
+    );
+    let flow = start_oidc(
+        &api,
+        "/v1/auth/oidc/fake/reauth",
+        Some(&session),
+        "/settings?x=1",
+    )
+    .await;
+    let (_, code) = issuer.authorize(&flow.url, json!({ "sub": "carol-1" }));
+    let (to, _) = callback(&api, &flow.state, &code, Some(&flow.binding)).await;
+    assert!(
+        to.starts_with("/settings?x=1&auth_error=that+fake+account+isn"),
+        "{to}"
+    );
+    assert_eq!(approve().await.0, StatusCode::FORBIDDEN);
+    let flow = start_oidc(
+        &api,
+        "/v1/auth/oidc/fake/reauth",
+        Some(&session),
+        "/settings",
+    )
+    .await;
+    let (_, code) = issuer.authorize(&flow.url, json!({ "sub": "admin-gh" }));
+    let (to, headers) = callback(&api, &flow.state, &code, Some(&flow.binding)).await;
+    assert_eq!(to, "/settings");
+    assert!(
+        session_cookie(&headers).is_none(),
+        "the same session, re-authenticated"
+    );
+    assert_eq!(approve().await.0, StatusCode::NOT_FOUND);
+
+    // Unlinking (fresh, so allowed) stops it signing in.
+    let id = ids[0]["id"].as_str().unwrap();
+    let (status, ..) = api
+        .call(
+            Method::DELETE,
+            &format!("/v1/auth/identities/{id}"),
+            Call {
+                cookie: Some(&session),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (to, _) = oidc_sign_in(&api, &issuer, json!({ "sub": "admin-gh" })).await;
+    assert!(to.contains("no+Anastro+user"), "{to}");
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn oidc_without_allowed_domains_links_only(pool: PgPool) {
+    admin(&pool).await;
+    let issuer = Issuer::start().await;
+    let api = Api::new(
+        pool.clone(),
+        WebAuth {
+            oidc: vec![issuer.provider(|c| {
+                c.allowed_domains.clear();
+                c.provision_role = None;
+            })],
+            ..Default::default()
+        },
+    );
+    sqlx::query("update auth.users set email = 'admin@example.com'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Even the admin's own verified email doesn't sign them in: no domain is
+    // trusted to vouch for it.
+    let (to, cookie) = oidc_sign_in(
+        &api,
+        &issuer,
+        json!({ "sub": "x", "email": "admin@example.com", "email_verified": true }),
+    )
+    .await;
+    assert!(to.contains("no+Anastro+user"), "{to}");
+    assert!(cookie.is_none());
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn oidc_links_by_verified_email(pool: PgPool) {
+    admin(&pool).await;
+    sqlx::query("update auth.users set email = 'admin@example.com'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let issuer = Issuer::start().await;
+    let api = Api::new(
+        pool.clone(),
+        WebAuth {
+            oidc: vec![issuer.provider(|c| c.provision_role = None)],
+            ..Default::default()
+        },
+    );
+    let (to, cookie) = oidc_sign_in(
+        &api,
+        &issuer,
+        json!({ "sub": "admin-google", "email": "admin@example.com", "email_verified": true }),
+    )
+    .await;
+    assert_eq!(to, "/");
+    assert_eq!(api.whoami(&cookie.unwrap()).await["name"], "admin");
+    let (n,): (i64,) = sqlx::query_as("select count(*) from auth.oidc_identities")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+}

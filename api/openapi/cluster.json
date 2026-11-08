@@ -111,7 +111,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "Approve a pending device login by its code, as one of your own devices.",
+        "summary": "Approve a pending device login by its code, as one of your own devices.\nFrom a web session, a sensitive action: it needs a recent passkey or OIDC\nsign-in (§18.2).",
         "operationId": "approve_device_login",
         "requestBody": {
           "content": {
@@ -240,6 +240,690 @@
           },
           "404": {
             "description": "Not one of your active devices",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/auth/identities": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "The OIDC identities that sign you in.",
+        "operationId": "list_oidc_identities",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/OidcIdentity"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/auth/identities/{id}": {
+      "delete": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Unlink one of your OIDC identities. A sensitive action (§18.2).",
+        "operationId": "unlink_oidc_identity",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Unlinked"
+          },
+          "404": {
+            "description": "Not one of yours",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/auth/methods": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "How this cluster signs browsers in: passkeys, OIDC providers, and always\na code a signed-in device approves.",
+        "operationId": "auth_methods",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthMethods"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
+    "/v1/auth/oidc/callback": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Where the provider sends the browser back. Finishes what the start\nbegan, then redirects to the UI (with `auth_error` if it failed).",
+        "operationId": "oidc_callback",
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "code",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "error",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "Back to the UI"
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
+    "/v1/auth/oidc/{provider}/link": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Start linking an identity at an OIDC provider to yourself, so it signs\nyou in. Needs a recent sign-in of any kind (§18.2).",
+        "operationId": "start_oidc_link",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartOidc"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OidcRedirect"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/auth/oidc/{provider}/reauth": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Start re-authenticating this web session with a linked OIDC identity,\nfor sensitive actions (§18.2).",
+        "operationId": "start_oidc_reauth",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartOidc"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OidcRedirect"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a web session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/auth/oidc/{provider}/sign-in": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Start signing in with an OIDC provider: send the browser to `url`.",
+        "operationId": "start_oidc_sign_in",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartOidc"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OidcRedirect"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such provider",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The provider is unreachable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
+    "/v1/auth/passkeys": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Your passkeys.",
+        "operationId": "list_passkeys",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Passkey"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      },
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Finish registering: the browser's answer to the registration challenge.",
+        "operationId": "finish_passkey_registration",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegisterPasskey"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Passkey"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The credential didn't verify",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such challenge",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Registered already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/auth/passkeys/reauths": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Start re-authenticating this web session with one of your passkeys, for\nsensitive actions (§18.2).",
+        "operationId": "start_passkey_reauth",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyChallenge"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a web session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No passkeys at this hostname",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/auth/passkeys/reauths/complete": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Finish re-authenticating: sensitive actions are open to this session for\n`[auth] step_up`.",
+        "operationId": "finish_passkey_reauth",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UsePasskey"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignedIn"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not one of your passkeys, or it didn't verify",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such challenge",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/auth/passkeys/registrations": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Start registering a passkey for yourself at this UI's hostname. Needs a\nrecent sign-in of any kind (§18.2); a device always has one.",
+        "operationId": "start_passkey_registration",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyChallenge"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not at the UI's hostname or localhost",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/auth/passkeys/sign-ins": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Start signing in with a passkey: any passkey registered at this\nhostname, which tells who you are.",
+        "operationId": "start_passkey_sign_in",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyChallenge"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many in progress",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
+    "/v1/auth/passkeys/sign-ins/complete": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Finish signing in with a passkey: the response sets the session cookie.",
+        "operationId": "finish_passkey_sign_in",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UsePasskey"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignedIn"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The passkey didn't sign you in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such challenge",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
+    "/v1/auth/passkeys/{id}": {
+      "delete": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Remove one of your passkeys. A sensitive action (§18.2).",
+        "operationId": "remove_passkey",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "404": {
+            "description": "Not one of your passkeys",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      },
+      "patch": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Rename one of your passkeys.",
+        "operationId": "rename_passkey",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenamePasskey"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Renamed"
+          },
+          "404": {
+            "description": "Not one of your passkeys",
             "content": {
               "application/json": {
                 "schema": {
@@ -392,7 +1076,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "Approve a browser's sign-in by the code it shows. Only a device approves\none: a web session can't start others until sign-in is stronger (§18.2).",
+        "summary": "Approve a browser's sign-in by the code it shows. A sensitive action: from\na web session, it needs a recent passkey or OIDC sign-in (§18.2).",
         "operationId": "approve_web_login",
         "requestBody": {
           "content": {
@@ -7479,6 +8163,25 @@
           }
         }
       },
+      "AuthMethods": {
+        "type": "object",
+        "description": "How this cluster's web UI signs people in (§18.2).",
+        "required": [
+          "passkeys",
+          "oidc"
+        ],
+        "properties": {
+          "oidc": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OidcProviderInfo"
+            }
+          },
+          "passkeys": {
+            "type": "boolean"
+          }
+        }
+      },
       "AuthorizeRequest": {
         "type": "object",
         "properties": {
@@ -9728,6 +10431,67 @@
           }
         }
       },
+      "OidcIdentity": {
+        "type": "object",
+        "required": [
+          "id",
+          "provider",
+          "subject",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "last_used_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          }
+        }
+      },
+      "OidcProviderInfo": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "OidcRedirect": {
+        "type": "object",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "Send the browser here: the provider's authorization endpoint."
+          }
+        }
+      },
       "OpConnection": {
         "type": "object",
         "description": "A 1Password connection (§19.4), without its token.",
@@ -9927,6 +10691,57 @@
           "stderr"
         ]
       },
+      "Passkey": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "rp_id",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "last_used_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "name": {
+            "type": "string"
+          },
+          "rp_id": {
+            "type": "string",
+            "description": "The hostname it works at: the UI's, or `localhost`."
+          }
+        }
+      },
+      "PasskeyChallenge": {
+        "type": "object",
+        "description": "A WebAuthn ceremony started: pass `options` to `navigator.credentials`\nand answer with `challenge`.",
+        "required": [
+          "challenge",
+          "options"
+        ],
+        "properties": {
+          "challenge": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "options": {
+            "type": "object",
+            "description": "`CredentialCreationOptions` or `CredentialRequestOptions`, as JSON\n(binary fields base64url)."
+          }
+        }
+      },
       "Problem": {
         "type": "object",
         "description": "RFC 9457 problem details.",
@@ -10062,6 +10877,30 @@
           "codex_auth": {}
         }
       },
+      "RegisterPasskey": {
+        "type": "object",
+        "required": [
+          "challenge",
+          "credential"
+        ],
+        "properties": {
+          "challenge": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "credential": {
+            "type": "object",
+            "description": "The `PublicKeyCredential` from `navigator.credentials.create`, as JSON."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What to call it, e.g. `MacBook Touch ID`. Default: `passkey`."
+          }
+        }
+      },
       "Reindex": {
         "type": "object",
         "description": "`anastroctl fs reindex --since <T>`.",
@@ -10076,6 +10915,17 @@
         }
       },
       "RenameOrg": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "RenamePasskey": {
         "type": "object",
         "required": [
           "name"
@@ -10499,6 +11349,23 @@
           }
         }
       },
+      "SignedIn": {
+        "type": "object",
+        "description": "A sign-in or re-authentication done; the cookie, if new, is on the response.",
+        "required": [
+          "user",
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "user": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
       "StartDeviceLogin": {
         "type": "object",
         "required": [
@@ -10513,6 +11380,25 @@
           "name": {
             "type": "string",
             "description": "Shown to the approver and in the device list."
+          }
+        }
+      },
+      "StartOidc": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For a sign-in: how the browser appears in the session list."
+          },
+          "return_to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the UI goes afterwards: a path on it. Default `/`."
           }
         }
       },
@@ -10935,6 +11821,30 @@
           }
         }
       },
+      "UsePasskey": {
+        "type": "object",
+        "required": [
+          "challenge",
+          "credential"
+        ],
+        "properties": {
+          "challenge": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "credential": {
+            "type": "object",
+            "description": "The `PublicKeyCredential` from `navigator.credentials.get`, as JSON."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For a sign-in: how the browser appears in the session list."
+          }
+        }
+      },
       "VersionInfo": {
         "type": "object",
         "required": [
@@ -10999,6 +11909,8 @@
           "id",
           "name",
           "approved_by",
+          "auth_method",
+          "auth_at",
           "created_at",
           "last_seen_at",
           "expires_at",
@@ -11007,7 +11919,15 @@
         "properties": {
           "approved_by": {
             "type": "string",
-            "description": "The device that approved the sign-in."
+            "description": "What vouched for the sign-in: the approving device, `passkey:<name>`\nor `oidc:<provider>`."
+          },
+          "auth_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "auth_method": {
+            "type": "string",
+            "description": "How it last proved who you are: `device_code`, `passkey` or `oidc`."
           },
           "created_at": {
             "type": "string",

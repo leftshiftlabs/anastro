@@ -28,6 +28,9 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal is Thread, action == Action::"attach_machine", resource)
 when { resource has project_editor && principal in resource.project_editor };
 
+@id("auth_methods:public")
+permit (principal, action == Action::"auth_methods", resource);
+
 @id("bash:project:editor")
 permit (principal, action == Action::"bash", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -157,6 +160,17 @@ when { (principal is User || principal is ServiceAccount) && resource has org_me
 
 @id("drain_host:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"drain_host", resource);
+
+@id("finish_passkey_reauth:authenticated")
+permit (principal, action == Action::"finish_passkey_reauth", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("finish_passkey_registration:authenticated")
+permit (principal, action == Action::"finish_passkey_registration", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("finish_passkey_sign_in:public")
+permit (principal, action == Action::"finish_passkey_sign_in", resource);
 
 @id("fork_thread:project:editor")
 permit (principal, action == Action::"fork_thread", resource)
@@ -310,6 +324,10 @@ permit (principal in Role::"thread", action == Action::"list_machines", resource
 @id("list_nodes:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"list_nodes", resource);
 
+@id("list_oidc_identities:authenticated")
+permit (principal, action == Action::"list_oidc_identities", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("list_op_connections:org:member")
 permit (principal, action == Action::"list_op_connections", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_member && principal in resource.org_member };
@@ -332,6 +350,10 @@ when { (principal is User || principal is ServiceAccount) && resource has org_ad
 
 @id("list_orgs:authenticated")
 permit (principal, action == Action::"list_orgs", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("list_passkeys:authenticated")
+permit (principal, action == Action::"list_passkeys", resource)
 when { principal is User || principal is ServiceAccount };
 
 @id("list_project_members:project:viewer")
@@ -409,6 +431,9 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal is Thread, action == Action::"move_machine", resource)
 when { resource has project_editor && principal in resource.project_editor };
 
+@id("oidc_callback:public")
+permit (principal, action == Action::"oidc_callback", resource);
+
 @id("org_audit:org:admin")
 permit (principal, action == Action::"org_audit", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
@@ -433,6 +458,10 @@ when { principal is User || principal is ServiceAccount };
 permit (principal, action == Action::"remove_org_member", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
+@id("remove_passkey:authenticated")
+permit (principal, action == Action::"remove_passkey", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("remove_project_member:project:owner")
 permit (principal, action == Action::"remove_project_member", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
@@ -444,6 +473,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("rename_org:org:owner")
 permit (principal, action == Action::"rename_org", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_owner && principal in resource.org_owner };
+
+@id("rename_passkey:authenticated")
+permit (principal, action == Action::"rename_passkey", resource)
+when { principal is User || principal is ServiceAccount };
 
 @id("rename_project:project:owner")
 permit (principal, action == Action::"rename_project", resource)
@@ -538,6 +571,28 @@ permit (principal in Role::"cluster:admin", action == Action::"start_github_app_
 permit (principal, action == Action::"start_github_user_link", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("start_oidc_link:authenticated")
+permit (principal, action == Action::"start_oidc_link", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("start_oidc_reauth:authenticated")
+permit (principal, action == Action::"start_oidc_reauth", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("start_oidc_sign_in:public")
+permit (principal, action == Action::"start_oidc_sign_in", resource);
+
+@id("start_passkey_reauth:authenticated")
+permit (principal, action == Action::"start_passkey_reauth", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("start_passkey_registration:authenticated")
+permit (principal, action == Action::"start_passkey_registration", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("start_passkey_sign_in:public")
+permit (principal, action == Action::"start_passkey_sign_in", resource);
+
 @id("start_web_login:public")
 permit (principal, action == Action::"start_web_login", resource);
 
@@ -576,6 +631,10 @@ when { (principal is User || principal is ServiceAccount) && resource has org_ad
 permit (principal, action == Action::"unlink_github_user", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("unlink_oidc_identity:authenticated")
+permit (principal, action == Action::"unlink_oidc_identity", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("update_inference_account:authenticated")
 permit (principal, action == Action::"update_inference_account", resource)
 when { principal is User || principal is ServiceAccount };
@@ -601,3 +660,36 @@ forbid (
   action == Action::"create_service_account_token",
   resource
 );
+
+// Sensitive actions need a recent strong sign-in (§18.2): a device key, which
+// proves itself on every request, or a passkey or OIDC sign-in within
+// `[auth] step_up`. A web session signed in by a device's code re-authenticates.
+@id("sensitive-actions-need-fresh-auth")
+forbid (
+  principal is User,
+  action in [
+    Action::"approve_device_login",
+    Action::"approve_web_login",
+    Action::"link_inference_account",
+    Action::"reauth_inference_account",
+    Action::"connect_onepassword",
+    Action::"delete_project",
+    Action::"remove_passkey",
+    Action::"unlink_oidc_identity"
+  ],
+  resource
+)
+unless {
+  ["device_key", "passkey", "oidc"].contains(context.auth_method) &&
+  context.auth_age_seconds < context.step_up_seconds
+};
+
+// A new credential needs a recent sign-in of any kind, so a user signed in by
+// a device's code can add their first passkey.
+@id("new-credentials-need-fresh-auth")
+forbid (
+  principal is User,
+  action in [Action::"start_passkey_registration", Action::"start_oidc_link"],
+  resource
+)
+unless { context.auth_age_seconds < context.step_up_seconds };
