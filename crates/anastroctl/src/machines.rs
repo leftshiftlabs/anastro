@@ -201,6 +201,10 @@ fn print_machine(m: &Machine) -> anyhow::Result<()> {
     println!("ip           {}", m.ip.as_deref().unwrap_or("-"));
     if let Some(w) = m.workspace {
         println!("workspace    {w}");
+        println!(
+            "branch       {}",
+            m.branch.map_or("-".into(), |b| b.to_string())
+        );
         println!("head         {}", m.head.as_deref().unwrap_or("-"));
     }
     if let Some(e) = &m.error {
