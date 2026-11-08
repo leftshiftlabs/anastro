@@ -10,9 +10,14 @@
     "codegen": "bun src/openapi.ts > ../api/openapi/agents.json && openapi-typescript ../api/openapi/cluster.json -o src/anastrod/cluster.d.ts"
   },
   "dependencies": {
+    "@earendil-works/chord": "1.5.0",
+    "@earendil-works/pi-ai": "1.5.0",
+    "@earendil-works/pi-durable": "1.5.0",
+    "@earendil-works/pi-schema": "1.5.0",
     "@hono/zod-openapi": "^1.6.3",
     "hono": "^4.13.16",
     "openapi-fetch": "^0.17.0",
+    "postgres": "^3.4.9",
     "zod": "^4.6.7"
   },
   "devDependencies": {
