@@ -1357,6 +1357,23 @@ async fn threads_work_on_their_own_machines_as_their_user(pool: PgPool) {
         ]
     );
     assert_eq!(h1.checkpoints()[0].1.as_ref().unwrap().entry, "1/5");
+    // A restore links the snapshot it restores.
+    let (status, _) = as_thread(
+        Method::POST,
+        &format!("/v1/machines/{}/restore", m["id"].as_str().unwrap()),
+        Some(json!({ "fs_id": r["fs_after"] })),
+        &[("x-anastro-thread-entry", "1/7")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (snapshot,): (String,) = sqlx::query_as(
+        "select snapshot_id from threads.checkpoint_links where thread_id = $1 and entry_id = 7",
+    )
+    .bind(t)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(snapshot, r["fs_after"].as_str().unwrap());
 
     // Other machines it may only attach, for itself, and never take.
     let free = c.create(json!({ "tolerations": [TRUSTED] })).await;

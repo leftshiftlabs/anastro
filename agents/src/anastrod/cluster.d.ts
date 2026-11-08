@@ -726,7 +726,9 @@ export interface paths {
          * Remount an earlier snapshot (§14.8, `Machine.Restore`): a running machine
          *     is checkpointed first, then moves to a new branch of its workspace from
          *     `fs_id`, which its host mounts in place of the old one. The old branch
-         *     stays in its history, so a restore can be undone with another.
+         *     stays in its history, so a restore can be undone with another. From a
+         *     thread with `X-Anastro-Thread-Entry`, the restored snapshot is linked to
+         *     that entry.
          */
         post: operations["restore_machine"];
         delete?: never;

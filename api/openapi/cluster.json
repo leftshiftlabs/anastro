@@ -2276,7 +2276,7 @@
         "tags": [
           "machines"
         ],
-        "summary": "Remount an earlier snapshot (§14.8, `Machine.Restore`): a running machine\nis checkpointed first, then moves to a new branch of its workspace from\n`fs_id`, which its host mounts in place of the old one. The old branch\nstays in its history, so a restore can be undone with another.",
+        "summary": "Remount an earlier snapshot (§14.8, `Machine.Restore`): a running machine\nis checkpointed first, then moves to a new branch of its workspace from\n`fs_id`, which its host mounts in place of the old one. The old branch\nstays in its history, so a restore can be undone with another. From a\nthread with `X-Anastro-Thread-Entry`, the restored snapshot is linked to\nthat entry.",
         "operationId": "restore_machine",
         "parameters": [
           {

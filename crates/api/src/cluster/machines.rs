@@ -420,11 +420,11 @@ async fn get_machine(
 /// Checkpoint a running machine with a workspace before it stops or goes, so
 /// its head is what it last had (§13.11). Best effort: the host's `dwfsd`
 /// checkpoints again as it unmounts.
-async fn final_checkpoint(state: &AppState, m: &db::Machine) {
+async fn final_checkpoint(state: &AppState, m: &db::Machine, link: Option<proto::CheckpointLink>) {
     if m.workspace_id.is_none() || m.state != "running" {
         return;
     }
-    let done = async { Host::of(state, m).await?.checkpoint(m.id, None).await };
+    let done = async { Host::of(state, m).await?.checkpoint(m.id, link).await };
     if let Err(e) = done.await {
         tracing::warn!(machine = %m.id, error = %e, "checkpoint before stopping");
     }
@@ -449,8 +449,9 @@ async fn destroy_machine(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
 ) -> Result<Json<Machine>, ApiError> {
-    lifecycle(&state, &principal, id, Request::Destroy).await
+    lifecycle(&state, &principal, id, Request::Destroy, &headers).await
 }
 
 /// Checkpoint a machine and stop it, releasing its compute; it stays
@@ -472,8 +473,9 @@ async fn spin_down_machine(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
 ) -> Result<Json<Machine>, ApiError> {
-    lifecycle(&state, &principal, id, Request::SpinDown).await
+    lifecycle(&state, &principal, id, Request::SpinDown, &headers).await
 }
 
 /// Start a stopped or failed machine again.
@@ -493,8 +495,9 @@ async fn resume_machine(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
 ) -> Result<Json<Machine>, ApiError> {
-    lifecycle(&state, &principal, id, Request::Resume).await
+    lifecycle(&state, &principal, id, Request::Resume, &headers).await
 }
 
 async fn lifecycle(
@@ -502,11 +505,12 @@ async fn lifecycle(
     principal: &Principal,
     id: Uuid,
     req: Request,
+    headers: &HeaderMap,
 ) -> Result<Json<Machine>, ApiError> {
     let db = database(state)?;
     let m = machine_for(db, principal, id).await?;
     if matches!(req, Request::SpinDown | Request::Destroy) && m.desired_state == "running" {
-        final_checkpoint(state, &m).await;
+        final_checkpoint(state, &m, link(principal, headers, id)).await;
     }
     transition(db::request(db, id, req, &principal.subject()).await?)
 }
@@ -695,7 +699,9 @@ async fn machine_history(
 /// Remount an earlier snapshot (§14.8, `Machine.Restore`): a running machine
 /// is checkpointed first, then moves to a new branch of its workspace from
 /// `fs_id`, which its host mounts in place of the old one. The old branch
-/// stays in its history, so a restore can be undone with another.
+/// stays in its history, so a restore can be undone with another. From a
+/// thread with `X-Anastro-Thread-Entry`, the restored snapshot is linked to
+/// that entry.
 #[utoipa::path(
     post,
     path = "/v1/machines/{id}/restore",
@@ -720,6 +726,7 @@ async fn restore_machine(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
     Json(req): Json<RestoreMachine>,
 ) -> Result<Json<Machine>, ApiError> {
     let db = database(&state)?;
@@ -735,10 +742,30 @@ async fn restore_machine(
         Some((w, ..)) if w == workspace => {}
         _ => return Err(bad("that isn't a snapshot of this machine's workspace")),
     }
+    let link = link(&principal, &headers, id);
     if m.state == "running" && m.desired_state == "running" {
         Host::of(&state, &m).await?.checkpoint(id, None).await?;
     }
-    let branch = catalog::create_branch(&mut *db.write().await?, &fs_id, Some(workspace)).await?;
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let branch = catalog::create_branch(&mut tx, &fs_id, Some(workspace)).await?;
+    // The restored head is the machine's files from this entry on (§14.5).
+    if let Some((thread, conversation, entry)) = link.as_ref().and_then(|l| {
+        let (c, e) = l.entry.split_once('/')?;
+        Some((l.thread, c.parse().ok()?, e.parse().ok()?))
+    }) {
+        anastro_db::threads::link_checkpoint(
+            &mut tx,
+            thread,
+            conversation,
+            entry,
+            id,
+            fs_id.as_str(),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    drop(conn);
     transition(db::set_branch(db, id, branch.id, &principal.subject()).await?)
 }
 
