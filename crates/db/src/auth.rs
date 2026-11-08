@@ -164,6 +164,8 @@ pub async fn bootstrap_admin(db: &Db, name: &str, endpoint_id: &str) -> Result<b
     Ok(true)
 }
 
+/// Create a user, and the personal org they own (§18.8). Every way a user
+/// comes to exist goes through here.
 pub async fn create_user(
     tx: &mut Transaction<'_, Postgres>,
     name: &str,
@@ -176,6 +178,7 @@ pub async fn create_user(
         .bind(cluster_role)
         .execute(&mut **tx)
         .await?;
+    crate::orgs::create_personal_org(tx, id, name).await?;
     Ok(id)
 }
 
