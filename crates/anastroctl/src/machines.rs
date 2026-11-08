@@ -504,6 +504,9 @@ fn finish(r: &BashResult) -> ExitCode {
     if r.replayed {
         eprintln!("(the recorded result of run {})", r.run);
     }
+    if let Some(fs) = &r.fs_before {
+        eprintln!("fs_before {fs}");
+    }
     if let Some(fs) = &r.fs_after {
         eprintln!("fs_after {fs}");
     }

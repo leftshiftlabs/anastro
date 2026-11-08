@@ -325,8 +325,9 @@ enum Cmd {
         machine: String,
         /// Run as `bash -lc <cmd>`.
         cmd: String,
-        /// Don't checkpoint the machine after it (checkpoints aren't taken yet
-        /// either way).
+        /// Don't checkpoint the machine's workspace after it. A committing
+        /// call prints the head before and after (`fs_before`, `fs_after`)
+        /// on stderr.
         #[arg(long)]
         no_commit: bool,
         /// Retrying with the same key returns the first run's result and
