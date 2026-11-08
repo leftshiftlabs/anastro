@@ -114,9 +114,11 @@ run ctl bash m1 'wc -l < /root/runs'
 expect 1 "$out" "runs after the retry"
 
 step "terminal: a login shell over the WebSocket"
-run sh -c "printf 'echo term-\$((6*7)) \$GREETING\nexit\n' | docker exec -i $c anastroctl --anastroconfig $client terminal m1"
+# (Not the machine's env yet: the guest protocol's Terminal has none, §2.3.)
+run sh -c "printf 'echo term-\$((6*7))\nexit\n' | docker exec -i $c anastroctl --anastroconfig $client terminal m1"
 expect 0 "$code" "terminal"
-contains "term-42 hello-e2e" "$out" "terminal output"
+contains "term-42" "$out" "terminal output"
+contains "root@m1" "$out" "the terminal's prompt"
 
 step "signal: SIGINT stops a running command"
 on sh -c "anastroctl --anastroconfig $client bash m1 'sleep 120' > /tmp/sleep.out 2>&1; echo \$? > /tmp/sleep.code" &
@@ -126,6 +128,25 @@ ctl machine signal m1 2
 wait "$waiter"
 expect 130 "$(on cat /tmp/sleep.code)" "the interrupted call's exit code"
 contains "signal 2" "$(on cat /tmp/sleep.out)" "the interrupted call's report"
+
+step "network: out through NAT, but not to the node's private network (§2.3)"
+run ctl bash m1 'timeout 5 bash -c "</dev/tcp/172.31.213.10/7443"'
+[ "$code" -ne 0 ] || fail "the machine reached apid on the node's private address"
+run ctl bash m1 'timeout 5 bash -c "</dev/tcp/10.213.0.1/7443"'
+[ "$code" -ne 0 ] || fail "the machine reached the host on its bridge"
+if [ "${ANASTRO_E2E_OFFLINE:-0}" != 1 ]; then
+  run ctl bash m1 'timeout 10 bash -c "</dev/tcp/1.1.1.1/53"'
+  expect 0 "$code" "egress to 1.1.1.1:53 (ANASTRO_E2E_OFFLINE=1 skips it)"
+fi
+
+step "a restarted host agent adopts the running VM"
+unit=$(vm_units)
+pid=$(on systemctl show -p MainPID --value "$unit")
+on systemctl restart anastro-hostagent.service
+wait_for 60 "the host agent" active anastro-hostagent.service
+wait_for 60 "bash after the restart" ctl bash m1 true
+expect "$pid" "$(on systemctl show -p MainPID --value "$unit")" "Cloud Hypervisor's PID"
+expect running "$(machine_state m1)" "m1 after the restart"
 
 step "spin-down: the VM goes, the disk stays"
 ctl bash m1 'echo kept > /root/marker' >/dev/null
@@ -152,11 +173,13 @@ hosts=$(ctl hosts list)
 echo "$hosts"
 expect 1 "$(awk '$1 == "node1" { print $3 }' <<<"$hosts")" "node1's machines"
 
-step "destroy: the VM and its disk go"
+step "destroy: the machine, its VM and its disk go"
+id=$(ctl machine get m1 | awk '$1 == "id" { print $2 }')
 ctl machine destroy m1
-wait_for 120 "m1 destroyed" sh -c "[ \"\$(docker exec $c anastroctl --anastroconfig $client machine get m1 2>/dev/null | awk '\$1 == \"state\" { print \$2 }')\" = destroyed ]"
+wait_for 120 "m1 gone" sh -c "docker exec $c anastroctl --anastroconfig $client machine get m1 2>&1 | grep -q 'no machine named'"
 wait_for 60 "no Cloud Hypervisor units" sh -c "[ -z \"\$(docker exec $c systemctl list-units --plain --no-legend 'anastro-vm-*')\" ]"
-run ctl bash m1 'true'
+wait_for 60 "m1's disk gone" sh -c "! docker exec $c test -e /var/lib/anastro-vms/machines/$id"
+run ctl bash "$id" 'true'
 [ "$code" -ne 0 ] || fail "bash ran on a destroyed machine"
 expect 0 "$(ctl hosts list | awk '$1 == "node1" { print $3 }')" "node1's machines after destroy"
 

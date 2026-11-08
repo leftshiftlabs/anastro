@@ -99,7 +99,8 @@ root_image() {
   docker image inspect "$image" >/dev/null 2>&1 && return
   local empty
   empty=$(mktemp -d)
-  tar -cf - -C "$empty" . | docker import - "$image" >/dev/null
+  tar -cf - -C "$empty" . |
+    docker import --change "ENV PATH=/run/current-system/sw/bin" - "$image" >/dev/null
   rmdir "$empty"
 }
 
@@ -136,7 +137,7 @@ up() {
   log "booting $name"
   local i
   for i in $(seq 1 120); do
-    if docker exec "$name" systemctl is-active --quiet anastro-machined.service 2>/dev/null; then
+    if docker exec "$name" systemctl is-active --quiet anastro-machined.service >/dev/null 2>&1; then
       log "machined is up"
       return
     fi
