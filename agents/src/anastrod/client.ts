@@ -1,10 +1,30 @@
 // Generated-type client for anastrod's cluster API; machine tools call through this (§14.9).
-import createClient from "openapi-fetch";
+import createClient, { type Client } from "openapi-fetch";
 import type { paths } from "./cluster";
+import type { MachinePaths } from "./machines";
 
-export function anastrod(baseUrl: string, token?: string) {
-  return createClient<paths>({
-    baseUrl,
-    headers: token ? { authorization: `Bearer ${token}` } : undefined,
-  });
+export type Cluster = Client<paths & MachinePaths>;
+
+/**
+ * A client that calls as `thread`, with the token `token()` returns. A 401 asks
+ * for a fresh token once and retries (a takeover revokes the old one, §18.6).
+ */
+export function anastrod(options: {
+  baseUrl: string;
+  token?: (fresh: boolean) => Promise<string>;
+  fetch?: typeof fetch;
+}): Cluster {
+  const base = options.fetch ?? globalThis.fetch;
+  const authed = async (input: string | URL | Request, init?: RequestInit) => {
+    const request = new Request(input as Request, init);
+    if (options.token === undefined) return base(request as never);
+    const attempt = async (fresh: boolean) => {
+      const r = request.clone();
+      r.headers.set("authorization", `Bearer ${await options.token!(fresh)}`);
+      return base(r as never);
+    };
+    const res = await attempt(false);
+    return res.status === 401 ? attempt(true) : res;
+  };
+  return createClient<paths & MachinePaths>({ baseUrl: options.baseUrl, fetch: authed as unknown as typeof fetch });
 }
