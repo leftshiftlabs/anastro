@@ -185,6 +185,12 @@
         }
       }
     },
+    "git": {
+      "$ref": "#/$defs/Git",
+      "default": {
+        "enforce_branch_prefix": false
+      }
+    },
     "secrets": {
       "$ref": "#/$defs/Secrets",
       "default": {
@@ -1234,6 +1240,25 @@
         "connect_url": {
           "type": "string",
           "default": ""
+        },
+        "cache": {
+          "description": "How long resolved values live: `machine`, for the machine's current\nstart only (§19.8), the only choice.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Git": {
+      "description": "`[git]` (§19.8).",
+      "type": "object",
+      "properties": {
+        "enforce_branch_prefix": {
+          "description": "A git proxy on each host rejects pushes outside the branch prefix.",
+          "type": "boolean",
+          "default": false
         }
       },
       "additionalProperties": false
