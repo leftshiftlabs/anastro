@@ -1,0 +1,251 @@
+mod common;
+
+use anastro_api_types::dwfs::{CommitOutcome, LeaseMode, SnapshotState};
+use anastro_db::Db;
+use common::*;
+use dwfs_control::catalog::{self, Error, Target};
+use dwfs_control::store::MemoryStore;
+use sqlx::PgPool;
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn leases_epochs_and_the_head_cas(pool: PgPool) {
+    let db = Db::from(pool);
+    let store = MemoryStore::new();
+    let org = org(&db).await;
+    let ws = workspace(&db, org, &["a", "b"]).await;
+
+    let a = acquire(&db, "a", ws.branch).await.unwrap();
+    assert_eq!((a.epoch, a.snapshot.clone()), (1, None));
+    assert!(matches!(
+        acquire(&db, "b", ws.branch).await,
+        Err(Error::LeaseHeld { .. })
+    ));
+    assert!(matches!(
+        acquire(&db, "stranger", ws.branch).await,
+        Err(Error::Forbidden(_))
+    ));
+
+    let (s1, out) = commit(&db, &store, &a, None, &[oid(1)], &[]).await;
+    assert_eq!(out, CommitOutcome::Ok);
+    // A retry of an acknowledged commit is still ok.
+    let (_, again) = {
+        let mut conn = db.write().await.unwrap();
+        let r = catalog::commit_snapshot(
+            &mut conn,
+            "a",
+            &catalog::Commit {
+                lease: a.id,
+                expected_parent: None,
+                epoch: a.epoch,
+                snapshot: s1.clone(),
+                manifest_key: dwfs_control::ids::snapshot_key(org, &s1),
+                format_version: "1.0".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        (r.head, r.outcome)
+    };
+    assert_eq!(again, CommitOutcome::Ok);
+
+    let (s2, out) = commit(&db, &store, &a, Some(&s1), &[oid(2)], &[]).await;
+    assert_eq!(out, CommitOutcome::Ok);
+    // A stale parent conflicts, and the snapshot is kept as Orphaned.
+    let (s3, out) = commit(&db, &store, &a, Some(&s1), &[oid(3)], &[]).await;
+    assert_eq!(out, CommitOutcome::Conflict);
+    let mut conn = db.write().await.unwrap();
+    assert_eq!(
+        catalog::get_snapshot(&mut conn, &s3).await.unwrap().state,
+        SnapshotState::Orphaned
+    );
+    assert_eq!(
+        catalog::get_branch(&mut conn, ws.branch)
+            .await
+            .unwrap()
+            .head,
+        Some(s2.clone())
+    );
+
+    // Fenced: a lost host's lease is taken over under a new epoch.
+    catalog::fence_branch(&mut conn, ws.branch).await.unwrap();
+    drop(conn);
+    let b = acquire(&db, "b", ws.branch).await.unwrap();
+    assert_eq!(b.epoch, 3);
+    let (s4, out) = commit(&db, &store, &a, Some(&s2), &[oid(4)], &[]).await;
+    assert_eq!(out, CommitOutcome::Fenced);
+    let mut conn = db.write().await.unwrap();
+    assert_eq!(
+        catalog::get_snapshot(&mut conn, &s4).await.unwrap().state,
+        SnapshotState::Orphaned
+    );
+    assert!(matches!(
+        catalog::renew_lease(&mut conn, "a", a.id, TIMING).await,
+        Err(Error::Conflict(_) | Error::Fenced)
+    ));
+    // The new writer's head is the last Portable snapshot: none was, so the
+    // unportable ones were orphaned and it starts empty.
+    assert_eq!(b.snapshot, None);
+    assert_eq!(
+        catalog::get_snapshot(&mut conn, &s2).await.unwrap().state,
+        SnapshotState::Orphaned
+    );
+    let renewed = catalog::renew_lease(&mut conn, "b", b.id, TIMING)
+        .await
+        .unwrap();
+    assert!(renewed.expires_at >= b.expires_at);
+    catalog::release_lease(&mut conn, "b", b.id).await.unwrap();
+    catalog::release_lease(&mut conn, "b", b.id).await.unwrap();
+    drop(conn);
+    // Released, not expired: the next writer keeps the head.
+    let a2 = acquire(&db, "a", ws.branch).await.unwrap();
+    assert_eq!(a2.epoch, 4);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn forced_moves_resume_at_the_last_portable_snapshot(pool: PgPool) {
+    let db = Db::from(pool);
+    let store = MemoryStore::new();
+    let org = org(&db).await;
+    let ws = workspace(&db, org, &["a", "b"]).await;
+    let a = acquire(&db, "a", ws.branch).await.unwrap();
+    let (s1, _) = commit(&db, &store, &a, None, &[oid(1)], &[]).await;
+    let (s2, _) = commit(&db, &store, &a, Some(&s1), &[oid(2)], &[]).await;
+    let (s3, _) = commit(&db, &store, &a, Some(&s2), &[oid(3)], &[]).await;
+    portable(&db, &a, &s1).await;
+    // Never before the parent.
+    {
+        let mut conn = db.write().await.unwrap();
+        assert!(matches!(
+            catalog::mark_portable(&mut conn, "a", a.id, &s3, None).await,
+            Err(Error::Conflict(_))
+        ));
+        catalog::fence_branch(&mut conn, ws.branch).await.unwrap();
+    }
+    let b = acquire(&db, "b", ws.branch).await.unwrap();
+    assert_eq!(b.snapshot, Some(s1.clone()));
+    let mut conn = db.write().await.unwrap();
+    for s in [&s2, &s3] {
+        assert_eq!(
+            catalog::get_snapshot(&mut conn, s).await.unwrap().state,
+            SnapshotState::Orphaned
+        );
+    }
+    // Events: s1 became Portable.
+    let (n,): (i64,) = sqlx::query_as(
+        "select count(*) from core.events where type = 'snapshot.portable' and subject = $1",
+    )
+    .bind(format!("snapshot:{s1}"))
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(n, 1);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn read_only_leases_branches_and_locations(pool: PgPool) {
+    let db = Db::from(pool);
+    let store = MemoryStore::new();
+    let org = org(&db).await;
+    let ws = workspace(&db, org, &["a"]).await;
+    let a = acquire(&db, "a", ws.branch).await.unwrap();
+    let pack = upload_pack(&db, &store, &a, &[oid(1), oid(2)], long_ago()).await;
+    let (s1, _) = commit(&db, &store, &a, None, &[oid(1), oid(2)], &[]).await;
+
+    let mut conn = db.write().await.unwrap();
+    catalog::grant(&mut conn, ws.workspace, "reader", LeaseMode::Ro, None)
+        .await
+        .unwrap();
+    // Not Portable yet.
+    assert!(matches!(
+        catalog::acquire_lease(
+            &mut conn,
+            "reader",
+            &Target::Snapshot(s1.clone()),
+            LeaseMode::Ro,
+            TIMING
+        )
+        .await,
+        Err(Error::Conflict(_))
+    ));
+    drop(conn);
+    portable(&db, &a, &s1).await;
+    let mut conn = db.write().await.unwrap();
+    let ro = catalog::acquire_lease(
+        &mut conn,
+        "reader",
+        &Target::Branch(ws.branch),
+        LeaseMode::Ro,
+        TIMING,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ro.snapshot, Some(s1.clone()));
+    assert!(matches!(
+        catalog::acquire_lease(
+            &mut conn,
+            "reader",
+            &Target::Branch(ws.branch),
+            LeaseMode::Rw,
+            TIMING
+        )
+        .await,
+        Err(Error::Forbidden(_))
+    ));
+
+    let found = catalog::lookup_locations(&mut conn, "reader", ro.id, &[oid(1), oid(9)])
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].pack, pack);
+    // A tombstoned pack's locations aren't offered for dedup.
+    sqlx::query("update dwfs.packs set state = 'tombstoned'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    assert!(
+        catalog::lookup_locations(&mut conn, "reader", ro.id, &[oid(1)])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Uploading it again brings it back.
+    catalog::touch_packs(&mut conn, org, std::slice::from_ref(&pack))
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog::lookup_locations(&mut conn, "reader", ro.id, &[oid(1)])
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Time travel: a branch from s1, then a fork into a new workspace.
+    let b = catalog::create_branch(&mut conn, &s1, None).await.unwrap();
+    assert_eq!((b.head.clone(), b.epoch), (Some(s1.clone()), 0));
+    let fork = catalog::fork_workspace(&mut conn, &s1, "fork")
+        .await
+        .unwrap();
+    assert_eq!(fork.lineage, ws.lineage);
+    let other = catalog::create_workspace(&mut conn, org, "other")
+        .await
+        .unwrap();
+    assert!(matches!(
+        catalog::create_branch(&mut conn, &s1, Some(other.workspace)).await,
+        Err(Error::Invalid(_))
+    ));
+
+    // Retain sets only move forward.
+    catalog::put_retain_set(&mut conn, ws.workspace, "pi", 2, std::slice::from_ref(&s1))
+        .await
+        .unwrap();
+    assert!(matches!(
+        catalog::put_retain_set(&mut conn, ws.workspace, "pi", 2, &[]).await,
+        Err(Error::Conflict(_))
+    ));
+    catalog::pin(&mut conn, &s1, "user:x", Some("keep"))
+        .await
+        .unwrap();
+    assert!(catalog::unpin(&mut conn, &s1, "user:x").await.unwrap());
+}

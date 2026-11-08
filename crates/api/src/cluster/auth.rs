@@ -62,8 +62,8 @@ async fn whoami(Extension(principal): Extension<Principal>) -> Json<WhoAmI> {
             role,
         },
         Principal::Node { name } => WhoAmI::Node { name },
-        // Only the node API admits operator keys.
-        Principal::Operator { .. } => WhoAmI::Anonymous,
+        // Only the node API admits operator keys, and only dwfs/1 runners.
+        Principal::Operator { .. } | Principal::Runner { .. } => WhoAmI::Anonymous,
     })
 }
 

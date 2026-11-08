@@ -1,9 +1,15 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
+use anastro_api::dwfs::DwfsState;
 use anastro_api::{AppState, ServeOptions};
 use anastro_iroh_transport as iroh;
 use anyhow::Context;
+use dwfs_control::catalog::LeaseTiming;
+use dwfs_control::store::{LocalStore, ObjectStore};
+use dwfs_control::token::LeaseSigner;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -24,6 +30,29 @@ pub struct Args {
     /// first line of each stream says which peer it came from.
     #[arg(long, env = "ANASTRO_API_SOCKET")]
     socket: Option<PathBuf>,
+
+    /// Unix socket for the `dwfs/1` streams `machined` forwards (§13.10), on
+    /// the same terms as `--socket`.
+    #[arg(long, env = "ANASTRO_DWFS_SOCKET")]
+    dwfs_socket: Option<PathBuf>,
+
+    /// The lease-signing key (secret `dwfs/lease_signing_key`, §13.10). Without
+    /// it `dwfs/1` grants no leases.
+    #[arg(long, env = "ANASTRO_DWFS_LEASE_KEY_FILE")]
+    dwfs_lease_key_file: Option<PathBuf>,
+
+    /// `[filesystem.leases]` (§4.2).
+    #[arg(long, env = "ANASTRO_DWFS_LEASE_TTL", default_value = "60s", value_parser = duration)]
+    dwfs_lease_ttl: Duration,
+    #[arg(long, env = "ANASTRO_DWFS_LEASE_RENEW_EVERY", default_value = "15s", value_parser = duration)]
+    dwfs_lease_renew_every: Duration,
+    #[arg(long, env = "ANASTRO_DWFS_LEASE_PAUSE_AFTER", default_value = "30s", value_parser = duration)]
+    dwfs_lease_pause_after: Duration,
+
+    /// The workspaces store's directory, when it's `provider = "local"`: read
+    /// to check uploads and adopt orphans.
+    #[arg(long, env = "ANASTRO_DWFS_LOCAL_STORE")]
+    dwfs_local_store: Option<PathBuf>,
 
     /// Unix socket `machined` pauses and repoints the database pool through
     /// (§6.2). Only root may use it.
@@ -188,6 +217,40 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         None => None,
     };
 
+    let dwfs = match (&args.dwfs_socket, &db) {
+        (Some(path), Some(db)) => {
+            let signer = match &args.dwfs_lease_key_file {
+                Some(file) => Some(Arc::new(LeaseSigner::load(file)?)),
+                None => {
+                    tracing::warn!("no lease-signing key: dwfs/1 grants no leases");
+                    None
+                }
+            };
+            let state = DwfsState {
+                db: db.clone(),
+                signer,
+                timing: LeaseTiming {
+                    ttl: args.dwfs_lease_ttl,
+                    renew_every: args.dwfs_lease_renew_every,
+                    pause_after: args.dwfs_lease_pause_after,
+                },
+                credentials: None,
+                store: args
+                    .dwfs_local_store
+                    .clone()
+                    .map(|dir| Arc::new(LocalStore::new(dir)) as Arc<dyn ObjectStore>),
+                links: None,
+            };
+            let listener = bind_private(path)?;
+            tracing::info!(socket = %path.display(), "serving dwfs/1 streams from machined");
+            Some(tokio::spawn(iroh::serve_forwarded(
+                listener,
+                anastro_api::dwfs_app(state),
+            )))
+        }
+        _ => None,
+    };
+
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("binding {}", args.listen))?;
@@ -195,7 +258,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(crate::shutdown_signal())
         .await?;
-    for task in [forwarded, control].into_iter().flatten() {
+    for task in [forwarded, control, dwfs].into_iter().flatten() {
         task.abort();
     }
     Ok(())
@@ -214,6 +277,10 @@ async fn migrate_later(db: anastro_db::Db) {
             Err(e) => tracing::error!(error = %e, "running migrations"),
         }
     }
+}
+
+fn duration(s: &str) -> Result<Duration, String> {
+    humantime::parse_duration(s).map_err(|e| e.to_string())
 }
 
 /// A Unix socket only apid's user and root can reach.

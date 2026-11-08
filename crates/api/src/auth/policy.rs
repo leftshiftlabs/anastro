@@ -37,6 +37,7 @@ pub const ROLES: &[(&str, Option<&str>)] = &[
     ("cluster:operator", Some("cluster:viewer")),
     ("cluster:viewer", None),
     ("node", None),
+    ("runner", None),
 ];
 
 /// Hand-written rules for the cluster API, added to the generated ones and
@@ -255,7 +256,7 @@ pub fn schema(ops: &[Operation], source: &str) -> String {
             format!(
                 "
 action {} appliesTo {{
-  principal: [User, ServiceAccount, Node, Operator, Anonymous],
+  principal: [User, ServiceAccount, Node, Operator, Runner, Anonymous],
   resource: [{ty}],
 }};
 ",
@@ -265,24 +266,25 @@ action {} appliesTo {{
         .collect();
     format!(
         "{}
-entity Role in [Role];
-entity Group in [Group];
-entity User in [Role, Group];
-entity Node in [Role];
-entity Operator in [Role];
-entity Anonymous;
-entity Cluster;
-entity Org {{
-{org}}};
-entity Project in [Org] {{
-{org}{project}}};
-entity ServiceAccount in [Role, Group] {{
-{org}{project}}};
-entity Machine in [Project] {{
-{org}{project}}};
-entity Thread in [Project] {{
-{org}{project}}};
-{actions}",
+    entity Role in [Role];
+    entity Group in [Group];
+    entity User in [Role, Group];
+    entity Node in [Role];
+    entity Operator in [Role];
+    entity Runner in [Role];
+    entity Anonymous;
+    entity Cluster;
+    entity Org {{
+    {org}}};
+    entity Project in [Org] {{
+    {org}{project}}};
+    entity ServiceAccount in [Role, Group] {{
+    {org}{project}}};
+    entity Machine in [Project] {{
+    {org}{project}}};
+    entity Thread in [Project] {{
+    {org}{project}}};
+    {actions}",
         header(source),
     )
 }
@@ -398,6 +400,10 @@ impl Policies {
             Principal::Operator { key } => {
                 parents.insert(uid("Role", "cluster:admin"));
                 uid("Operator", key)
+            }
+            Principal::Runner { endpoint } => {
+                parents.insert(uid("Role", "runner"));
+                uid("Runner", endpoint)
             }
         };
 

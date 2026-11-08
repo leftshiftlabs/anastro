@@ -1,0 +1,72 @@
+// Generated from the x-roles in api/openapi/dwfs.json by `cargo xtask codegen`. Do not edit.
+
+    entity Role in [Role];
+    entity Group in [Group];
+    entity User in [Role, Group];
+    entity Node in [Role];
+    entity Operator in [Role];
+    entity Runner in [Role];
+    entity Anonymous;
+    entity Cluster;
+    entity Org {
+      org_owner?: Group,
+  org_admin?: Group,
+  org_member?: Group,
+  org_viewer?: Group,
+};
+    entity Project in [Org] {
+      org_owner?: Group,
+  org_admin?: Group,
+  org_member?: Group,
+  org_viewer?: Group,
+  project_owner?: Group,
+  project_editor?: Group,
+  project_viewer?: Group,
+};
+    entity ServiceAccount in [Role, Group] {
+      org_owner?: Group,
+  org_admin?: Group,
+  org_member?: Group,
+  org_viewer?: Group,
+  project_owner?: Group,
+  project_editor?: Group,
+  project_viewer?: Group,
+};
+    entity Machine in [Project] {
+      org_owner?: Group,
+  org_admin?: Group,
+  org_member?: Group,
+  org_viewer?: Group,
+  project_owner?: Group,
+  project_editor?: Group,
+  project_viewer?: Group,
+};
+    entity Thread in [Project] {
+      org_owner?: Group,
+  org_admin?: Group,
+  org_member?: Group,
+  org_viewer?: Group,
+  project_owner?: Group,
+  project_editor?: Group,
+  project_viewer?: Group,
+};
+    
+action "acquire_lease",
+  "adopt_orphan",
+  "commit_snapshot",
+  "create_branch",
+  "get_snapshot",
+  "lookup_locations",
+  "mark_portable",
+  "pin",
+  "presign_puts",
+  "put_retain_set",
+  "register_locations",
+  "release_lease",
+  "renew_lease",
+  "report_provider",
+  "unpin",
+  "usage" appliesTo {
+  principal: [User, ServiceAccount, Node, Operator, Runner, Anonymous],
+  resource: [Cluster],
+};

@@ -675,6 +675,8 @@ Pi Durable (§14) keeps its conversations in the built-in Postgres. Three schema
 - One backup: point-in-time restore rewinds Pi's log, the links, machines and the filesystem catalog to the same instant.
 - The UI reads threads, machines and diffs from one place.
 
+The `dwfs` schema is migration 0006 (§13.9). Its head CAS takes a writer for the link (`dwfs_control::catalog::LinkWriter`), so the link and the CAS commit in one transaction.
+
 **Keeping it lean:**
 - Large payloads (model transcripts, tool and command output over `inline_payload_max`) go to the workspaces store under `o/<org>/pd/` as content-addressed blobs, encrypted with a per-org data key from `secretd`. Rows keep the digest and size. Blob GC is two-phase like pack GC.
 - Pi gets its own Postgres role, connection pool and statement timeouts.
@@ -1287,6 +1289,8 @@ Metadata lives in a **prolly tree**: a content-defined, persistent B-tree. Snaps
 
 **Format versioning.** Every snapshot carries `format_version`. Readers refuse unknown major versions; minor versions add only optional fields. The layer tag reserves `platform:<key>` values (§13.16).
 
+**Object formats.** The keyless control plane reads two plaintext structures, so they are fixed here (`dwfs_control::format` reads and writes both). The **snapshot object**, at `o/<org>/snap/<snapshot_id>`, is the magic `DWFSSNAP`; a big-endian `u32` length and the public header as JSON, `{snapshot_id, parent, epoch, format_version}`; the ref manifest as two counted (`u32`) lists of 32-byte IDs, added then removed, relative to `parent` (a snapshot reaches its parent's IDs, less `removed`, plus `added`); then the snapshot object proper, encrypted with the LMK. **Snapshot ID** = BLAKE3 of that encrypted part, as 64 lowercase hex characters, like pack IDs; `manifest_key` is the object's key. `state` is not in the object: it changes after the upload, so only the catalog holds it. A **pack** is its entries' ciphertexts back to back, then its index (a `u32` count, and per entry the 32-byte ID, a kind byte, 0 for a block and 1 for a tree node, a `u64` offset and a `u32` length), then a 16-byte footer: the index's `u64` offset and the magic `DWFSPACK`. **Pack ID** = BLAKE3 of all of it. Two range reads find any pack's index.
+
 ### 13.4 Namespace semantics
 
 | Area | Rule |
@@ -1428,6 +1432,8 @@ A move is `Machine.Move(m_id, selector)`; the scheduler picks the target host an
 - **Forced move** (old host `Lost`, §17): the new runner waits for the lease to expire and acquires at the last Portable snapshot. Pi Durable resumes from the latest checkpoint whose snapshot is Portable.
 - **Portability lag:** after large writes from a slow uplink (a Mac at home), Portable can lag by minutes. Runners report `portability_lag_seconds`, and the UI shows how far back a forced move would resume ("if this host dies, auth-repro resumes 6 min back"). Planned moves never lose work: they always use the graceful handoff above, pulling unuploaded packs straight from the old host.
 
+What's built so far (`crates/dwfs-control`, the catalog's side): an RW lease bumps its branch's epoch under the branch's row lock, so no two RW leases share an epoch (a unique index backs it), and fences the holder before it; while one runner's lease is unexpired, another's `AcquireLease` fails with its expiry. A runner leases a workspace's branches or snapshots only once the scheduler has granted it the workspace (`dwfs.grants`, `catalog::grant`; an RO grant allows RO leases only). A forced move is a takeover from a lease that expired without being released (`catalog::fence_branch` expires it at once, for a host that is `Lost`): the new writer's head rewinds to the last Portable snapshot, and the snapshots skipped become Orphaned, adoptable if their runner comes back and uploads them. A graceful move is release, then acquire, and keeps the head. A lease renews after it expired as long as no newer lease took the branch. `MarkPortable` refuses a snapshot whose parent isn't Portable and, given store access, one whose object isn't uploaded; it emits `snapshot.portable`. Not yet: the runner side (`dwfsd`: the flush barrier, uploads, hand-offs, live moves), provider hints from mounts (sealers and `ReportProvider` record them), prefetch hints, `portability_lag_seconds`.
+
 ### 13.8 Packfiles, repacking and peer transport
 
 **Packfiles**
@@ -1448,6 +1454,8 @@ A move is `Machine.Move(m_id, selector)`; the scheduler picks the target host an
 - When hole-punching fails, the cluster's relays (§11.3) carry the traffic; they see only QUIC-encrypted ciphertext.
 - **Portable still means durable in R2.** Peers are a cache and never count toward durability.
 - **Connectivity:** leases need the control plane and key unwrap needs the key provider, so every runner needs a path to the control plane (direct or relayed), even for a LAN move. Only data transfer goes direct.
+
+What's built so far: repacking, in each GC pass (§13.12). Packs whose live bytes fall below `min_live_ratio` of their size, and small old ones (`[filesystem.repack]`; at least two of them, since rewriting one dense small pack gains nothing), are grouped oldest first into new packs of up to `pack_size.target`; only live entries are copied, the new pack is written with the store's root credentials, and the location index moves to it in the transaction that marks the old packs superseded. Not yet: peer transport.
 
 ### 13.9 Catalog in Postgres
 
@@ -1476,6 +1484,8 @@ RETURNING id;          -- zero rows = conflict or fenced writer
 
 **Validation:** with `filesystem.enabled` on an HA cluster, `postgres.synchronous` may not be `"off"`. An asynchronous failover could lose an acknowledged CAS, and fencing depends on CAS results never being rolled back.
 
+What's built so far: migration 0006 creates the `dwfs` schema: `orgs` (with `key_provider` and `wrapped_ock` for `keyd`), `lineages` (`wrapped_lmk`), `workspaces`, `branches` (head, epoch, `forked_from`, `retired_at`), `snapshots` (state, `format_version`, `manifest_key`, commit order, and GC's columns), `grants`, `leases`, `packs` (`live`, `superseded`, `tombstoned`, and `deleting` while GC removes one), `locations` (one per 32-byte ID per org), `manifest_entries` (ref manifests as GC read them), `pins`, `retain_sets`, `provider_hints`, `usage`, and a one-row `state` (restores and the last GC pass). The CAS is the statement above with the lease check inside it: the lease named must exist, hold the branch's epoch and belong to the caller, so a lease the catalog doesn't know (after a restore, §13.14) fails too. The validation above is built.
+
 ### 13.10 The `dwfs/1` API
 
 Served by `apid` on every control-plane node over iroh, described in `api/openapi/dwfs.json` (§5.3). Callers are runners, authenticated by the iroh key their host agent enrolled with.
@@ -1499,6 +1509,8 @@ Usage(workspace | org)              -> referenced, exclusive, tombstoned bytes
 ```
 
 **Lease tokens** are signed with the cluster lease-signing key (secret `dwfs/lease_signing_key`) and bound to `{org, workspace, lineage, mode, epoch, runner endpoint ID, expiry}`. The key provider verifies the token and checks that the caller's iroh endpoint ID matches before unwrapping anything.
+
+What's built so far: `dwfs/1` is its own ALPN. `machined` forwards it to `apid` on a socket of its own (`/run/anastro-apid/dwfs.sock`), and `apid` serves every operation above, as `api/openapi/dwfs.json` describes (under `/v1/leases`, `/v1/branches`, `/v1/locations`, `/v1/snapshots`, `/v1/workspaces/{id}/retain-sets` and `/v1/usage`). Every iroh peer there is a `runner` principal (`x-roles: ["runner"]`); grants and lease ownership decide the rest, and a lease or snapshot the caller has no part in is a 404. There are no audit events: the catalog records what leases do. A lease token is `dwfs1.<claims>.<signature>` (base64url), Ed25519 over a domain prefix and the claims JSON, `{lease, org, workspace, lineage, branch?, snapshot?, mode, epoch, runner, iat, exp}`; each lease response carries the public key as `token_key`, and `dwfs_control::token::verify_for` is what `keyd` and peers check. `dwfs/lease_signing_key` is 64 hex characters, generated by `anastroctl secret init`; a node with `filesystem.enabled` needs it, and `machined` renders it for `apid` along with `[filesystem.leases]`. Where it differs from the list above: `PresignPuts` also takes snapshot IDs, since the snapshot object is uploaded the same way; `AdoptOrphan` moves the head under the caller's RW lease whatever the head is (the one it replaces stays in the branch's history), answering `ok` or `missing_packs`, and a fenced lease is a 409; `Usage` on `dwfs/1` is per workspace (org-wide usage is for operators). A commit with a `checkpoint_link` needs `apid` to hold a link writer for the threads schema's table; `catalog::commit_snapshot` takes one (`catalog::LinkWriter`), so a thread's tool call runs the CAS and writes its link in one transaction. Not yet: temporary credentials and presigned URLs (the store's provider implements `dwfs_control::store::Credentials`; until then leases carry none and `PresignPuts` answers 503), user pins, and runners calling any of it.
 
 ### 13.11 Mapping to machines and threads; retention
 
@@ -1530,6 +1542,8 @@ Because the checkpoint link commits in the same transaction as the head CAS, the
 
 A Pi Durable deployment with its own database instead publishes retain sets with `PutRetainSet` and a monotonically increasing `seq`; a publication at or below the stored `seq` is rejected.
 
+What's built so far: the roots are one query over the catalog (`gc::roots`): heads of branches not retired; per such branch, its last `keep_last` commits and those younger than `keep_age` (the history policy is per branch, and `catalog::retire_branch` is what `Machine.Destroy` calls); pins; unexpired leases; orphans younger than `orphan_retention`; every retain set's IDs; and what `schedd` adds (`GcOptions::extra_roots`, for the thread checkpoint links Pi Durable's log still reaches). One rule follows from deleting what isn't retained: a snapshot GC didn't find live at the org's last mark, and that isn't newer than it, never becomes a root again, because its packs may be gone. Pins, branches, forks and RO leases on it are refused, and retain sets or links naming it are ignored. Only `AdoptOrphan`, which checks every pack under the packs' row locks, brings one back.
+
 ### 13.12 GC and accounting
 
 Run by the `schedd` leader with no keys, on `[filesystem.gc] schedule`:
@@ -1546,6 +1560,8 @@ Run by the `schedd` leader with no keys, on `[filesystem.gc] schedule`:
 GC uses the workspaces store's root credentials, never touches the backups store, and only deletes under `o/<org>/packs/` and `o/<org>/snap/`. Runners never delete.
 
 **Deletion guarantee:** objects exclusive to a deleted workspace or released snapshot are removed within `grace` + `delete_after` + one sweep interval (about 8 days with defaults). The only cryptographic guarantee is org-level, by KEK revocation.
+
+What's built so far: `dwfs_control::gc::run_once(&db, &store, &GcOptions)` is one pass over every org, for `schedd` to run on `[filesystem.gc] schedule` (`GcOptions::from_config`); an advisory lock keeps two from overlapping. It reads each ref manifest a live snapshot needs into the catalog once, so a pass fetches only new ones; marking is one depth-first walk over the snapshot forest that, at each live snapshot, marks only what was added since its nearest live ancestor in the same workspace. Tombstoning skips packs uploaded within `grace`, by the catalog's or the store's timestamp; every upload (`PresignPuts`, `RegisterLocations`) refreshes a pack and revives a tombstoned one. Deletion claims a pack (`deleting`), deletes the object, then drops the row and its locations, so neither a revival nor a re-upload can race it; `LookupLocations` offers only live packs, so a runner never dedups against one on its way out. Deletion waits while a live snapshot committed within `delete_after` has no ref manifest in the store yet. Snapshots nothing needs (neither live nor an ancestor of one) are deleted after `delete_after`, row first; one a thread link still references stays. Usage per workspace and per org goes to `dwfs.usage`: referenced and exclusive bytes count the located (ciphertext) length of live IDs; tombstoned bytes, superseded and tombstoned packs, are per org. Each pass's report is kept (`anastroctl fs status`). Property tests run random histories (commits with dedup, pins, forks, retirements; GC with `grace` and `delete_after` at zero) and check that every pack a root reaches is still in the store, and random lease sequences (acquire, commit, renew, release, expiry, fencing) for the lease and CAS invariants (§16.3). Not yet: `schedd` running it, GC of `pd/` blobs, the DWFS alerts.
 
 ### 13.13 Keys
 
@@ -1582,6 +1598,8 @@ Restoring Postgres to time *T* rewinds the catalog, Pi Durable's log and the che
    - `anastroctl fs reindex --since <T>` rebuilds `locations` and `packs` from the plaintext pack indexes in the bucket. GC resumes when reindexing finishes.
 
 A Pi Durable log stored outside the restored database may still reference post-*T* snapshots; it reattaches them with `AdoptOrphan`, which verifies every referenced pack exists before re-running the head CAS.
+
+What's built so far: a restore (`POST /v1/backups/restore`) calls `dwfs.begin_restore(T)` on the restored database before `apid` starts: every branch epoch is bumped, every lease expired, and GC holds for a reindex since *T* (the last day, for a restore to the end of the archive). The next GC pass runs it first (`restore::reindex`): each pack written to the store since then that the catalog lacks gets its row and locations from its index, and each snapshot object whose parent the catalog has is recorded as Orphaned (and uploaded), kept for `orphan_retention` and adoptable; the rest are reported as unattached. GC collects nothing until the reindex succeeds, and then the restore state clears. `anastroctl fs reindex --since <T>` asks for one by hand. `AdoptOrphan` reads a snapshot the catalog lacks, and ancestors it also lacks, from the store. GC never deletes a pack the catalog doesn't know. Not yet: a restore of a Patroni cluster tested with DWFS.
 
 ### 13.15 Frontends
 

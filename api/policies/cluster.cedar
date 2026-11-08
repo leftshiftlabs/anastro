@@ -54,6 +54,12 @@ when { resource has project_owner && principal in resource.project_owner };
 @id("device_login_status:public")
 permit (principal, action == Action::"device_login_status", resource);
 
+@id("fs_reindex:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"fs_reindex", resource);
+
+@id("fs_status:cluster:viewer")
+permit (principal in Role::"cluster:viewer", action == Action::"fs_status", resource);
+
 @id("get_inference_account:authenticated")
 permit (principal, action == Action::"get_inference_account", resource)
 when { principal is User || principal is ServiceAccount };

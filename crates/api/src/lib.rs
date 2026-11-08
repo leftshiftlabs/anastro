@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod cluster;
+pub mod dwfs;
 pub mod node;
 mod problem;
 
@@ -9,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anastro_db::Db;
+use auth::Policies;
 use axum::Router;
 use tower_http::{services::ServeDir, trace::TraceLayer};
 use utoipa::openapi::OpenApi;
@@ -64,6 +66,16 @@ pub fn maintenance_app(state: node::maintenance::Maintenance) -> Router {
         .layer(TraceLayer::new_for_http())
 }
 
+/// `dwfs/1`, served by `apid` to the streams `machined` forwards (§13.10).
+pub fn dwfs_app(state: dwfs::DwfsState) -> Router {
+    let (router, spec) = dwfs::router().split_for_parts();
+    let policies = Arc::new(Policies::from_spec(&spec).expect("x-roles compile to policies"));
+    router
+        .route_layer(axum::middleware::from_fn_with_state(policies, dwfs::gate))
+        .with_state(state)
+        .layer(TraceLayer::new_for_http())
+}
+
 /// The full HTTP app served by `apid`: cluster API, docs, and the UI.
 pub fn app(state: AppState, opts: ServeOptions) -> Router {
     let (router, spec) = cluster::router().split_for_parts();
@@ -114,6 +126,11 @@ pub fn cluster_openapi() -> OpenApi {
 /// The node OpenAPI document (`api/openapi/node.json`).
 pub fn node_openapi() -> OpenApi {
     node::router().into_openapi()
+}
+
+/// The DWFS OpenAPI document (`api/openapi/dwfs.json`).
+pub fn dwfs_openapi() -> OpenApi {
+    dwfs::router().into_openapi()
 }
 
 /// The maintenance OpenAPI document (`api/openapi/maintenance.json`).

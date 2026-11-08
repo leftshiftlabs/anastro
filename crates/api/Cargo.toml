@@ -10,6 +10,7 @@ anastro-api-types.workspace = true
 anastro-config.workspace = true
 anastro-db.workspace = true
 anastro-inference.workspace = true
+anastro-dwfs-control.workspace = true
 anastro-iroh-transport.workspace = true
 anastro-objstore.workspace = true
 anyhow.workspace = true

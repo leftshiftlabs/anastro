@@ -1,29 +1,21 @@
 // Generated from the x-roles in api/openapi/cluster.json by `cargo xtask codegen`. Do not edit.
 
-entity Role in [Role];
-entity Group in [Group];
-entity User in [Role, Group];
-entity Node in [Role];
-entity Operator in [Role];
-entity Anonymous;
-entity Cluster;
-entity Org {
-  org_owner?: Group,
+    entity Role in [Role];
+    entity Group in [Group];
+    entity User in [Role, Group];
+    entity Node in [Role];
+    entity Operator in [Role];
+    entity Runner in [Role];
+    entity Anonymous;
+    entity Cluster;
+    entity Org {
+      org_owner?: Group,
   org_admin?: Group,
   org_member?: Group,
   org_viewer?: Group,
 };
-entity Project in [Org] {
-  org_owner?: Group,
-  org_admin?: Group,
-  org_member?: Group,
-  org_viewer?: Group,
-  project_owner?: Group,
-  project_editor?: Group,
-  project_viewer?: Group,
-};
-entity ServiceAccount in [Role, Group] {
-  org_owner?: Group,
+    entity Project in [Org] {
+      org_owner?: Group,
   org_admin?: Group,
   org_member?: Group,
   org_viewer?: Group,
@@ -31,8 +23,8 @@ entity ServiceAccount in [Role, Group] {
   project_editor?: Group,
   project_viewer?: Group,
 };
-entity Machine in [Project] {
-  org_owner?: Group,
+    entity ServiceAccount in [Role, Group] {
+      org_owner?: Group,
   org_admin?: Group,
   org_member?: Group,
   org_viewer?: Group,
@@ -40,8 +32,8 @@ entity Machine in [Project] {
   project_editor?: Group,
   project_viewer?: Group,
 };
-entity Thread in [Project] {
-  org_owner?: Group,
+    entity Machine in [Project] {
+      org_owner?: Group,
   org_admin?: Group,
   org_member?: Group,
   org_viewer?: Group,
@@ -49,12 +41,23 @@ entity Thread in [Project] {
   project_editor?: Group,
   project_viewer?: Group,
 };
-
+    entity Thread in [Project] {
+      org_owner?: Group,
+  org_admin?: Group,
+  org_member?: Group,
+  org_viewer?: Group,
+  project_owner?: Group,
+  project_editor?: Group,
+  project_viewer?: Group,
+};
+    
 action "approve_device_login",
   "cluster_audit",
   "create_inference_token",
   "create_org",
   "device_login_status",
+  "fs_reindex",
+  "fs_status",
   "get_inference_account",
   "get_inference_login",
   "health",
@@ -82,7 +85,7 @@ action "approve_device_login",
   "update_inference_account",
   "version",
   "whoami" appliesTo {
-  principal: [User, ServiceAccount, Node, Operator, Anonymous],
+  principal: [User, ServiceAccount, Node, Operator, Runner, Anonymous],
   resource: [Cluster],
 };
 
@@ -97,7 +100,7 @@ action "create_org_service_account",
   "remove_org_member",
   "rename_org",
   "set_org_member" appliesTo {
-  principal: [User, ServiceAccount, Node, Operator, Anonymous],
+  principal: [User, ServiceAccount, Node, Operator, Runner, Anonymous],
   resource: [Org],
 };
 
@@ -109,7 +112,7 @@ action "create_project_service_account",
   "remove_project_member",
   "rename_project",
   "set_project_member" appliesTo {
-  principal: [User, ServiceAccount, Node, Operator, Anonymous],
+  principal: [User, ServiceAccount, Node, Operator, Runner, Anonymous],
   resource: [Project],
 };
 
@@ -117,6 +120,6 @@ action "create_service_account_token",
   "delete_service_account",
   "get_service_account",
   "revoke_service_account_tokens" appliesTo {
-  principal: [User, ServiceAccount, Node, Operator, Anonymous],
+  principal: [User, ServiceAccount, Node, Operator, Runner, Anonymous],
   resource: [ServiceAccount],
 };

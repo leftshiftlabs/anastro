@@ -177,11 +177,11 @@ pub fn values(repo: &Repo, bundle: &Bundle, node: &str) -> anyhow::Result<Secret
         bail!(
             "{node}: {BUNDLE} has no {} (set with `anastroctl secret set`{})",
             missing.join(", "),
-            if missing
-                .iter()
-                .any(|m| POSTGRES_HA.contains(m) || INFERENCE.contains(m))
+            if missing.iter().any(|m| POSTGRES_HA.contains(m)
+                || INFERENCE.contains(m)
+                || *m == DWFS_LEASE_SIGNING_KEY)
             {
-                ", or `anastroctl secret init` for postgres/*, inference/kek and tokens/signing_key"
+                ", or `anastroctl secret init` for postgres/*, inference/kek, tokens/signing_key and dwfs/lease_signing_key"
             } else {
                 ""
             }

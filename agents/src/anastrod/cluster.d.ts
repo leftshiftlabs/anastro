@@ -178,6 +178,320 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/fs/reindex": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rebuild the location index from the pack indexes in the workspaces store,
+         *     for objects written since `since` (§13.14). GC pauses, and runs the
+         *     reindex first on its next pass.
+         */
+        post: operations["fs_reindex"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/fs/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Whether GC waits for a reindex after a restore, and its last pass. */
+        get: operations["fs_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/inference/accounts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The inference accounts of your orgs, without credentials. */
+        get: operations["list_inference_accounts"];
+        put?: never;
+        /**
+         * Link an account to an org (§17.2). API keys and imported Codex logins link
+         *     at once (201); a Codex device-code login starts (202) and links once the
+         *     code is entered.
+         */
+        post: operations["link_inference_account"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/inference/accounts/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_inference_account"];
+        put?: never;
+        post?: never;
+        /**
+         * Remove an account: its credentials are deleted. Codex logins aren't
+         *     revoked at OpenAI; sign out of other sessions there to end them.
+         */
+        delete: operations["remove_inference_account"];
+        options?: never;
+        head?: never;
+        /** Rename an account, or set its daily token budget. */
+        patch: operations["update_inference_account"];
+        trace?: never;
+    };
+    "/v1/inference/accounts/{id}/default": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Make an account the org's default for new threads. */
+        post: operations["set_default_inference_account"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/inference/accounts/{id}/reauth": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Replace an account's credentials, keeping its ID and the threads using it:
+         *     a new API key, an imported Codex login, or a new device code.
+         */
+        post: operations["reauth_inference_account"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/inference/accounts/{id}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * A tiny streamed request through the account: checks its credential, plan
+         *     and limits. Not recorded as anyone's usage.
+         */
+        post: operations["test_inference_account"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/inference/anthropic/v1/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `inference_messages` where Anthropic SDKs look for it: their base URL is
+         *     `<node>/v1/inference/anthropic`, to which they add `/v1/messages`.
+         */
+        post: operations["inference_anthropic_messages"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/inference/chat/completions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * OpenAI Chat Completions, for `openai-api-key` accounts and the
+         *     OpenAI-compatible APIs they point at.
+         */
+        post: operations["inference_chat_completions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/inference/logins/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A device-code login's progress. */
+        get: operations["get_inference_login"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/inference/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Anthropic Messages, for `anthropic-api-key` accounts. Takes the token as
+         *     `x-api-key` too.
+         */
+        post: operations["inference_messages"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/inference/models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Models the caller may use, per account, in the OpenAI list shape. Each
+         *     entry names its account, to send as `anastro-account`.
+         */
+        get: operations["inference_models"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/inference/responses": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * OpenAI Responses, streaming or not: the native shape for `codex-oauth`
+         *     and `openai-api-key` accounts. Authenticate with a gateway token as
+         *     `Authorization: Bearer`; choose an account with `anastro-account`.
+         */
+        post: operations["inference_responses"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/inference/tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Your personal gateway tokens that haven't expired. */
+        get: operations["list_inference_tokens"];
+        put?: never;
+        /**
+         * Issue a personal gateway token for your own Pi sessions (§17.4), at most
+         *     `inference.token_ttl.personal_max` long. Shown once.
+         */
+        post: operations["create_inference_token"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/inference/tokens/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revoke a personal token. The next request with it is refused, on every node. */
+        delete: operations["revoke_inference_token"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/inference/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The caller's usage in their org, per day, account, thread, machine and
+         *     model.
+         */
+        get: operations["inference_usage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/orgs": {
         parameters: {
             query?: never;
@@ -477,6 +791,8 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @enum {string} */
+        AccountStatus: "active" | "needs_reauth" | "limited" | "not_eligible" | "revoked";
         ApproveDevice: {
             code: string;
             /**
@@ -524,6 +840,19 @@ export interface components {
              */
             ttl_seconds?: number | null;
         };
+        /** @description `POST /v1/inference/tokens`: a personal gateway token (§17.4). */
+        CreateToken: {
+            /** @description Accounts it may use, in order; default: any in the org. */
+            accounts?: string[];
+            /** @description Models it may call; default: any. */
+            models?: string[];
+            org?: string | null;
+            /**
+             * Format: int64
+             * @description Default and maximum: `inference.token_ttl.personal_max` (24 h).
+             */
+            ttl_seconds?: number | null;
+        };
         Device: {
             /** Format: date-time */
             approved_at: string;
@@ -552,12 +881,137 @@ export interface components {
         };
         /** @enum {string} */
         DeviceLoginStatus: "pending" | "approved" | "expired";
+        /** @description DWFS GC and restore state (§13.12, §13.14), on the cluster API. */
+        FsStatus: {
+            /** @description The last GC pass's report. */
+            last_gc?: Record<string, never> | null;
+            /** Format: date-time */
+            last_gc_at?: string | null;
+            /**
+             * Format: date-time
+             * @description GC reindexes the store from here on its next pass, before collecting.
+             */
+            reindex_since?: string | null;
+            /**
+             * Format: date-time
+             * @description Set while the catalog was restored and GC waits for a reindex.
+             */
+            restore_target?: string | null;
+        };
+        GatewayToken: {
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: uuid */
+            id: string;
+            /** Format: date-time */
+            issued_at: string;
+            /** Format: uuid */
+            org: string;
+            /** Format: date-time */
+            revoked_at?: string | null;
+        };
         Health: {
             database: components["schemas"]["ComponentStatus"];
             status: components["schemas"]["HealthStatus"];
         };
         /** @enum {string} */
         HealthStatus: "ok" | "degraded";
+        /** @description An inference account linked to an org (§17.1). Never carries credentials. */
+        InferenceAccount: {
+            /** @description The provider's account ID (ChatGPT account for `codex-oauth`). */
+            account_id?: string | null;
+            /** @description An OpenAI- or Anthropic-compatible API instead of the provider's own. */
+            base_url?: string | null;
+            /** Format: int64 */
+            credential_version: number;
+            /** Format: int64 */
+            daily_token_budget?: number | null;
+            /** @description The org's default for new threads. */
+            default: boolean;
+            email?: string | null;
+            /** Format: uuid */
+            id: string;
+            /** @description `codex-oauth`, `openai-api-key` or `anthropic-api-key`. */
+            kind: string;
+            label: string;
+            /** Format: date-time */
+            last_refresh?: string | null;
+            /** Format: date-time */
+            limited_until?: string | null;
+            /** @description Usage-window headers the provider last reported. */
+            limits: unknown;
+            /** Format: date-time */
+            linked_at: string;
+            /** Format: uuid */
+            linked_by?: string | null;
+            /** Format: uuid */
+            org: string;
+            plan?: string | null;
+            status: components["schemas"]["AccountStatus"];
+            status_detail?: string | null;
+        };
+        /**
+         * @description A device-code login: open `verification_uri` on any signed-in device and
+         *     enter `user_code` (§17.2).
+         */
+        InferenceLogin: {
+            /**
+             * Format: uuid
+             * @description The account it links, or re-authenticates; set once linked.
+             */
+            account?: string | null;
+            detail?: string | null;
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: uuid */
+            id: string;
+            kind: string;
+            label: string;
+            /** Format: uuid */
+            org: string;
+            status: components["schemas"]["LoginStatus"];
+            user_code: string;
+            verification_uri: string;
+        };
+        IssuedToken: {
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            org: string;
+            /** @description Shown once. Send it as `Authorization: Bearer` or `x-api-key`. */
+            token: string;
+        };
+        /**
+         * @description `POST /v1/inference/accounts`. API-key kinds need `api_key`; `codex-oauth`
+         *     starts a device-code login unless `codex_auth` imports one.
+         */
+        LinkAccount: {
+            api_key?: string | null;
+            /** @description For API-key kinds: another OpenAI- or Anthropic-compatible API (https). */
+            base_url?: string | null;
+            /** @description A Codex CLI login (`~/.codex/auth.json`) to move here. */
+            codex_auth?: unknown;
+            /** Format: int64 */
+            daily_token_budget?: number | null;
+            kind: string;
+            label?: string | null;
+            /** @description Org ID or name; default: your personal org, or your only one. */
+            org?: string | null;
+        };
+        /** @description What linking or re-authenticating did. */
+        LinkOutcome: {
+            account: components["schemas"]["InferenceAccount"];
+            /** @enum {string} */
+            state: "linked";
+        } | {
+            login: components["schemas"]["InferenceLogin"];
+            /** @enum {string} */
+            state: "pending";
+        };
+        /** @enum {string} */
+        LoginStatus: "pending" | "linked" | "expired" | "failed";
         Member: {
             /** Format: date-time */
             created_at: string;
@@ -565,6 +1019,25 @@ export interface components {
             role: string;
             /** Format: uuid */
             user_id: string;
+        };
+        Model: {
+            /**
+             * Format: uuid
+             * @description Send as the `anastro-account` header to use this account.
+             */
+            account: string;
+            account_kind: string;
+            id: string;
+            /** @description Always `model`. */
+            object: string;
+            /** @description The account's label. */
+            owned_by: string;
+        };
+        /** @description `GET /v1/inference/models`, in the OpenAI list shape. */
+        ModelList: {
+            data: components["schemas"]["Model"][];
+            /** @description Always `list`. */
+            object: string;
         };
         NodeInfo: {
             endpoint_id: string;
@@ -611,6 +1084,19 @@ export interface components {
          * @enum {string}
          */
         ProjectRole: "owner" | "editor" | "viewer";
+        /**
+         * @description `POST /v1/inference/accounts/{id}/reauth`: a new API key, a Codex login to
+         *     import, or neither for a new device code.
+         */
+        Reauth: {
+            api_key?: string | null;
+            codex_auth?: unknown;
+        };
+        /** @description `anastroctl fs reindex --since <T>`. */
+        Reindex: {
+            /** Format: date-time */
+            since: string;
+        };
         RenameOrg: {
             name: string;
         };
@@ -653,6 +1139,48 @@ export interface components {
             endpoint_id: string;
             /** @description Shown to the approver and in the device list. */
             name: string;
+        };
+        TestAccount: {
+            /** @description Default: a small model of the account's kind. */
+            model?: string | null;
+        };
+        TestResult: {
+            account: components["schemas"]["InferenceAccount"];
+            detail?: string | null;
+            /** Format: int64 */
+            latency_ms: number;
+            model: string;
+            ok: boolean;
+        };
+        /** @description `PATCH /v1/inference/accounts/{id}`. */
+        UpdateAccount: {
+            /**
+             * Format: int64
+             * @description Tokens per UTC day; 0 removes the budget.
+             */
+            daily_token_budget?: number | null;
+            label?: string | null;
+        };
+        UsageEntry: {
+            /** Format: uuid */
+            account: string;
+            /** Format: int64 */
+            cached_tokens: number;
+            /** @description UTC, `YYYY-MM-DD`. */
+            day: string;
+            /** Format: int64 */
+            input_tokens: number;
+            /** Format: uuid */
+            machine?: string | null;
+            model: string;
+            /** Format: int64 */
+            output_tokens: number;
+            /** Format: int64 */
+            requests: number;
+            /** Format: uuid */
+            thread?: string | null;
+            /** Format: uuid */
+            user?: string | null;
         };
         VersionInfo: {
             git_sha?: string | null;
@@ -972,6 +1500,785 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Org"][];
+                };
+            };
+        };
+    };
+    fs_reindex: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Reindex"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FsStatus"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    fs_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FsStatus"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_inference_accounts: {
+        parameters: {
+            query?: {
+                /** @description Org ID or name; default: every org you're in. */
+                org?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceAccount"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    link_inference_account: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LinkAccount"];
+            };
+        };
+        responses: {
+            /** @description Linked */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinkOutcome"];
+                };
+            };
+            /** @description Waiting for the device code */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinkOutcome"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_inference_account: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceAccount"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    remove_inference_account: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_inference_account: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateAccount"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceAccount"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    set_default_inference_account: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceAccount"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    reauth_inference_account: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Reauth"];
+            };
+        };
+        responses: {
+            /** @description Re-authenticated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinkOutcome"];
+                };
+            };
+            /** @description Waiting for the device code */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinkOutcome"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    test_inference_account: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TestAccount"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TestResult"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    inference_anthropic_messages: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description An Anthropic Messages request */
+        requestBody: {
+            content: {
+                "application/json": unknown;
+            };
+        };
+        responses: {
+            /** @description The message, or its events (`text/event-stream`) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    inference_chat_completions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description An OpenAI Chat Completions request */
+        requestBody: {
+            content: {
+                "application/json": unknown;
+            };
+        };
+        responses: {
+            /** @description The completion, or its chunks (`text/event-stream`) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_inference_login: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceLogin"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    inference_messages: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description An Anthropic Messages request */
+        requestBody: {
+            content: {
+                "application/json": unknown;
+            };
+        };
+        responses: {
+            /** @description The message, or its events (`text/event-stream`) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    inference_models: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelList"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    inference_responses: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description An OpenAI Responses request */
+        requestBody: {
+            content: {
+                "application/json": unknown;
+            };
+        };
+        responses: {
+            /** @description The response, or its events (`text/event-stream`) when `stream` is true */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description No valid gateway token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not allowed, or the account needs re-authentication (`anastro-inference-error`) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The account's limit or budget is reached (`retry-after`) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_inference_tokens: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GatewayToken"][];
+                };
+            };
+        };
+    };
+    create_inference_token: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateToken"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssuedToken"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    revoke_inference_token: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Revoked */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    inference_usage: {
+        parameters: {
+            query?: {
+                /** @description For signed-in devices: the org, by ID or name (or the `anastro-org` header). */
+                org?: string | null;
+                /** @description RFC 3339; default 30 days ago. */
+                since?: string | null;
+                /** @description Everyone's usage in the org: org owners and admins only. */
+                all?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageEntry"][];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };

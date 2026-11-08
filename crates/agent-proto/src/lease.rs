@@ -1,9 +1,9 @@
 //! DWFS lease tokens (§13.10): what `apid` hands a runner with each lease, and
 //! what the runner shows the key provider (§13.13) and its peers (§13.8).
 //!
-//! A token is `<claims>.<signature>`, both base64url without padding: the
-//! claims as JSON, and an Ed25519 signature over [`DOMAIN`] followed by the
-//! claims' bytes. The signing key is the cluster secret
+//! A token is `dwfs1.<claims>.<signature>`, both base64url without padding:
+//! the claims as JSON, and an Ed25519 signature over [`DOMAIN`] followed by
+//! the claims' bytes. `apid` issues them (`anastro_dwfs_control::token`). The signing key is the cluster secret
 //! `dwfs/lease_signing_key` (a 32-byte seed, hex), held by `apid` alone;
 //! anyone with its public half can verify, so `keyd` and runners never get
 //! the means to mint one.
@@ -16,7 +16,9 @@ use uuid::Uuid;
 
 /// Prefixed to the claims before signing, so a signature over a token can't
 /// be mistaken for one over anything else the key might sign.
-pub const DOMAIN: &[u8] = b"anastro/lease-token/1\n";
+pub const DOMAIN: &[u8] = b"anastro-dwfs-lease/1\n";
+
+const PREFIX: &str = "dwfs1.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -33,12 +35,16 @@ pub struct LeaseClaims {
     pub org: Uuid,
     pub workspace: Uuid,
     pub lineage: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
     pub mode: LeaseMode,
     pub epoch: u64,
     /// The runner's iroh endpoint ID, as `EndpointId`'s `Display` writes it.
     /// Only a connection from it may use the token.
     pub runner: String,
-    #[serde(with = "time::serde::timestamp")]
+    #[serde(rename = "exp", with = "time::serde::timestamp")]
     pub expires_at: OffsetDateTime,
 }
 
@@ -76,7 +82,7 @@ impl LeaseSigner {
         let json = serde_json::to_vec(claims).expect("claims serialize");
         let sig = self.0.sign(&message(&json));
         format!(
-            "{}.{}",
+            "{PREFIX}{}.{}",
             BASE64URL_NOPAD.encode(&json),
             BASE64URL_NOPAD.encode(&sig.to_bytes())
         )
@@ -106,7 +112,10 @@ impl LeaseVerifier {
     /// The token's claims, if `apid` signed it and it hasn't expired at `now`.
     /// The caller still checks `runner` against the connection it came on.
     pub fn verify(&self, token: &str, now: OffsetDateTime) -> Result<LeaseClaims, LeaseError> {
-        let (claims, sig) = token.split_once('.').ok_or(LeaseError::Malformed)?;
+        let (claims, sig) = token
+            .strip_prefix(PREFIX)
+            .and_then(|t| t.split_once('.'))
+            .ok_or(LeaseError::Malformed)?;
         let json = BASE64URL_NOPAD
             .decode(claims.as_bytes())
             .map_err(|_| LeaseError::Malformed)?;
@@ -149,6 +158,8 @@ mod tests {
             org: Uuid::now_v7(),
             workspace: Uuid::now_v7(),
             lineage: Uuid::now_v7(),
+            branch: None,
+            snapshot: None,
             mode: LeaseMode::Rw,
             epoch: 7,
             runner: "ab".repeat(32),
@@ -178,9 +189,9 @@ mod tests {
         let mut ro = c.clone();
         ro.mode = LeaseMode::Ro;
         let forged = format!(
-            "{}.{}",
+            "{PREFIX}{}.{}",
             BASE64URL_NOPAD.encode(&serde_json::to_vec(&ro).unwrap()),
-            token.split_once('.').unwrap().1
+            token.rsplit_once('.').unwrap().1
         );
         assert_eq!(verifier.verify(&forged, now), Err(LeaseError::BadSignature));
         assert_eq!(verifier.verify("x", now), Err(LeaseError::Malformed));

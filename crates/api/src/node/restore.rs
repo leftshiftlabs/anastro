@@ -198,6 +198,9 @@ async fn run(state: NodeState, req: RestoreRequest) -> Result<RestoreResult, Api
     if !ha && let Err(e) = pg_upgrade::restored(b).await {
         tracing::error!(error = ?e.detail, "clearing a major upgrade from the restored database");
     }
+    if let Err(e) = fence_dwfs(b, req.target_time).await {
+        tracing::error!(error = ?e.detail, "fencing DWFS runners after the restore");
+    }
     systemctl("start", APID).await?;
     if era.is_some() {
         pg_upgrade::restart_machined();
@@ -209,6 +212,36 @@ async fn run(state: NodeState, req: RestoreRequest) -> Result<RestoreResult, Api
         target_time: req.target_time,
         timeline,
     })
+}
+
+/// The workspaces store holds what was written after the target; the restored
+/// catalog doesn't (§13.14). Fence every runner and hold DWFS GC until a
+/// reindex, before `apid` serves again. A database from before the DWFS
+/// schema has nothing to fence.
+async fn fence_dwfs(b: &Backups, target: Option<OffsetDateTime>) -> Result<(), ApiError> {
+    let target = match target {
+        Some(t) => format!("'{}'", t.format(&Rfc3339).map_err(internal)?),
+        None => "null".into(),
+    };
+    let sql = format!(
+        "do $$ begin if to_regprocedure('dwfs.begin_restore(timestamptz)') is not null then \
+         perform dwfs.begin_restore({target}::timestamptz); end if; end $$"
+    );
+    let mut cmd = Command::new("runuser");
+    cmd.args(["-u", &b.pg_user, "--", "psql", "-X", "-h", &b.pg_socket])
+        .args([
+            "-U",
+            "postgres",
+            "-d",
+            "anastro",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-tAc",
+        ])
+        .arg(sql);
+    output(&mut cmd).await?;
+    tracing::warn!(restore_target = %target, "fenced DWFS runners; GC waits for a reindex");
+    Ok(())
 }
 
 /// Restore `backup`, of the running major or of `era`'s, which the node then

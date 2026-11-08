@@ -1,5 +1,6 @@
 //! Request and response types shared by the server and generated clients.
 
+pub mod dwfs;
 pub mod inference;
 pub mod orgs;
 pub mod storage;

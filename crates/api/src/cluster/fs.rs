@@ -1,0 +1,65 @@
+//! DWFS operations for cluster operators (§13.12, §13.14).
+
+use anastro_api_types::Problem;
+use anastro_api_types::dwfs::{FsStatus, Reindex};
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use dwfs_control::restore;
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+use super::db;
+use crate::{ApiError, AppState};
+
+pub fn router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(fs_status))
+        .routes(routes!(fs_reindex))
+}
+
+async fn status(state: &AppState) -> Result<FsStatus, ApiError> {
+    let mut conn = db(state)?.read().await?;
+    let st = restore::state(&mut conn).await?;
+    Ok(FsStatus {
+        restore_target: st.restore_target,
+        reindex_since: st.reindex_since,
+        last_gc_at: st.last_gc_at,
+        last_gc: restore::last_gc(&mut conn).await?,
+    })
+}
+
+/// Whether GC waits for a reindex after a restore, and its last pass.
+#[utoipa::path(
+    get,
+    path = "/v1/fs/status",
+    tag = "fs",
+    operation_id = "fs_status",
+    extensions(("x-roles" = json!(["cluster:viewer"]))),
+    responses((status = 200, body = FsStatus), (status = 503, body = Problem))
+)]
+async fn fs_status(State(state): State<AppState>) -> Result<Json<FsStatus>, ApiError> {
+    Ok(Json(status(&state).await?))
+}
+
+/// Rebuild the location index from the pack indexes in the workspaces store,
+/// for objects written since `since` (§13.14). GC pauses, and runs the
+/// reindex first on its next pass.
+#[utoipa::path(
+    post,
+    path = "/v1/fs/reindex",
+    tag = "fs",
+    operation_id = "fs_reindex",
+    extensions(("x-roles" = json!(["cluster:admin"]))),
+    request_body = Reindex,
+    responses((status = 202, body = FsStatus), (status = 503, body = Problem))
+)]
+async fn fs_reindex(
+    State(state): State<AppState>,
+    Json(req): Json<Reindex>,
+) -> Result<(StatusCode, Json<FsStatus>), ApiError> {
+    {
+        let mut conn = db(&state)?.write().await?;
+        restore::request_reindex(&mut conn, req.since).await?;
+    }
+    Ok((StatusCode::ACCEPTED, Json(status(&state).await?)))
+}
