@@ -150,8 +150,10 @@ impl Network {
         s += &format!(
             "    iifname \"{br}\" ip saddr != {cidr} drop\n    iifname \"{br}\" meta nfproto ipv6 drop\n  }}\n"
         );
+        // The machines' traffic, not the host's own from its address on the bridge.
+        let host = self.gateway();
         s += &format!(
-            "  chain postrouting {{\n    type nat hook postrouting priority srcnat; policy accept;\n    ip saddr {cidr} oifname != \"{br}\" masquerade\n  }}\n}}\n"
+            "  chain postrouting {{\n    type nat hook postrouting priority srcnat; policy accept;\n    ip saddr {cidr} ip saddr != {host} oifname != \"{br}\" masquerade\n  }}\n}}\n"
         );
         s += &format!(
             "table bridge {TABLE}\ndelete table bridge {TABLE}\ntable bridge {TABLE} {{\n"
@@ -323,7 +325,7 @@ mod tests {
             "iifname \"anbr0\" ct state established,related accept\n    iifname \"anbr0\" drop",
             "oifname \"anbr0\" drop",
             "iifname \"anbr0\" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } drop",
-            "ip saddr 10.213.0.0/16 oifname != \"anbr0\" masquerade",
+            "ip saddr 10.213.0.0/16 ip saddr != 10.213.0.1 oifname != \"anbr0\" masquerade",
             "type filter hook forward priority 0; policy drop;",
             "iifname \"antap1\" ether saddr 02:00:00:00:00:00 ip saddr 10.213.0.2 accept",
             "iifname \"antap1\" ether saddr 02:00:00:00:00:00 arp saddr ether 02:00:00:00:00:00 arp saddr ip 10.213.0.2 accept",
