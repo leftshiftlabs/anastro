@@ -57,12 +57,16 @@ impl From<Identity> for Principal {
                 device,
             },
             Identity::Node { name } => Self::Node { name },
+            // Enrolled so it gets past the handshake to `anastro/agent/1`
+            // and `dwfs/1`, which check it themselves; it holds no role on
+            // these APIs.
+            Identity::Host { .. } => Self::Anonymous,
         }
     }
 }
 
 impl Principal {
-    fn subject(&self) -> String {
+    pub fn subject(&self) -> String {
         match self {
             Self::Anonymous => "anonymous".into(),
             Self::User { id, .. } => format!("user:{id}"),

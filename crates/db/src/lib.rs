@@ -2,6 +2,8 @@
 
 pub mod auth;
 pub mod control;
+pub mod leader;
+pub mod machines;
 mod pause;
 
 use std::time::Duration;

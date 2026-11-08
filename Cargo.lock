@@ -117,10 +117,13 @@ dependencies = [
 name = "anastro-api"
 version = "0.1.0"
 dependencies = [
+ "anastro-agent-proto",
  "anastro-api-types",
  "anastro-config",
  "anastro-db",
+ "anastro-fakehost",
  "anastro-iroh-transport",
+ "anastro-scheduler",
  "anyhow",
  "axum",
  "cedar-policy",
@@ -172,12 +175,33 @@ dependencies = [
 name = "anastro-db"
 version = "0.1.0"
 dependencies = [
+ "anastro-agent-proto",
  "serde",
  "serde_json",
  "sqlx",
  "time",
  "tokio",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "anastro-fakehost"
+version = "0.1.0"
+dependencies = [
+ "anastro-agent-proto",
+ "anastro-api",
+ "anastro-iroh-transport",
+ "anyhow",
+ "axum",
+ "data-encoding",
+ "futures",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "tower",
  "uuid",
 ]
 
@@ -196,6 +220,19 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+]
+
+[[package]]
+name = "anastro-scheduler"
+version = "0.1.0"
+dependencies = [
+ "anastro-agent-proto",
+ "anastro-db",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -238,11 +275,13 @@ dependencies = [
  "anastro-config",
  "anastro-db",
  "anastro-iroh-transport",
+ "anastro-scheduler",
  "anastro-telemetry",
  "anyhow",
  "axum",
  "clap",
  "data-encoding",
+ "humantime",
  "qrcode",
  "reqwest",
  "rustls",

@@ -36,6 +36,11 @@ pub struct RegisterRequest {
     /// cluster config.
     pub node_proof: String,
     pub inventory: Inventory,
+    /// `node.worker.taints` from the node's config. The scheduler adds
+    /// `controlplane:trusted-only` itself for a converged node in a
+    /// multi-node cluster (§2.3).
+    #[serde(default)]
+    pub taints: Vec<String>,
 }
 
 /// What a node's key signs to vouch for its host agent's endpoint.

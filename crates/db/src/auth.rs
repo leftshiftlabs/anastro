@@ -27,6 +27,12 @@ pub enum Identity {
     Node {
         name: String,
     },
+    /// An enrolled host agent (§11.4): it reaches `anastro/agent/1` and
+    /// `dwfs/1`, and has no role on the node or cluster API.
+    Host {
+        id: Uuid,
+        node: String,
+    },
 }
 
 macro_rules! active_device {
@@ -62,7 +68,7 @@ pub async fn identify(db: &Db, endpoint_id: &str) -> Result<Option<Identity>, sq
 }
 
 /// Every endpoint allowed past the iroh handshake and the relays, and who it
-/// is (§11.4): nodes and active devices.
+/// is (§11.4): nodes, active devices and registered host agents.
 pub async fn identities(db: &Db) -> Result<BTreeMap<String, Identity>, sqlx::Error> {
     let mut conn = db.read().await?;
     let devices: Vec<(String, Uuid, String, Option<String>)> = sqlx::query_as(concat!(
@@ -75,7 +81,11 @@ pub async fn identities(db: &Db) -> Result<BTreeMap<String, Identity>, sqlx::Err
     let nodes: Vec<(String, String)> = sqlx::query_as("select endpoint_id, name from auth.nodes")
         .fetch_all(&mut *conn)
         .await?;
+    let hosts = crate::machines::host_endpoints(&mut conn).await?;
     let mut out = BTreeMap::new();
+    for (endpoint_id, id, node) in hosts {
+        out.insert(endpoint_id, Identity::Host { id, node });
+    }
     for (device, id, name, cluster_role) in devices {
         let user = Identity::User {
             id,
