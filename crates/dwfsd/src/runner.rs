@@ -275,14 +275,32 @@ impl Runner {
             self.unmount_locked(&m, true).await?;
         }
 
-        let reused = {
-            let mut d = self.draining.lock().expect("draining");
-            match d.get(&req.workspace.branch) {
-                Some(m) if m.spec == req.workspace && m.path == path => {
-                    d.remove(&req.workspace.branch)
-                }
-                _ => None,
+        // One volume per branch on a runner: two would share its local state.
+        let other = self
+            .mounts
+            .lock()
+            .expect("mounts")
+            .values()
+            .find(|m| m.spec.branch == req.workspace.branch)
+            .map(|m| *m.machine.lock().expect("machine"));
+        if let Some(other) = other {
+            return Err(RunError::new(
+                StatusCode::CONFLICT,
+                format!("the branch is mounted here for machine {other}"),
+            ));
+        }
+        let draining = self
+            .draining
+            .lock()
+            .expect("draining")
+            .remove(&req.workspace.branch);
+        let reused = match draining {
+            Some(m) if m.spec == req.workspace && m.path == path => Some(m),
+            Some(m) => {
+                self.retire(&m).await;
+                None
             }
+            None => None,
         };
         let m = match reused {
             Some(m) => {
@@ -671,6 +689,18 @@ impl Runner {
             .lock()
             .expect("draining")
             .insert(m.spec.branch, m);
+    }
+
+    /// Stop a draining volume now (its uploads wait for the next mount of
+    /// the branch), so another can open its local state.
+    async fn retire(&self, m: &Arc<Mounted>) {
+        tracing::warn!(branch = %m.spec.branch, "dropping a volume still uploading, for another mount of its branch");
+        let tasks = std::mem::take(&mut *m.tasks.lock().expect("tasks"));
+        for t in tasks {
+            t.abort();
+            let _ = t.await;
+        }
+        self.release(m).await;
     }
 
     async fn release(&self, m: &Arc<Mounted>) {

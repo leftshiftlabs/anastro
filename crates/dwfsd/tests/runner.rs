@@ -67,6 +67,12 @@ async fn checkpoints_upload_in_order_and_mount_elsewhere() {
     // Idempotent: the same mount, not a second lease.
     let again = host_a.mount(machine, req(&fake, dir.path())).await.unwrap();
     assert_eq!(again.session, m.session);
+    // Another machine can't mount the same branch here.
+    let e = host_a
+        .mount(Uuid::new_v4(), req(&fake, &dir.path().join("x")))
+        .await
+        .unwrap_err();
+    assert_eq!(e.status, StatusCode::CONFLICT);
 
     let vol = host_a.volume(machine).unwrap();
     write(vol.clone(), "a.txt", b"one").await;
