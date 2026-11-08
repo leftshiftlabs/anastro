@@ -120,7 +120,8 @@ fn partial_writes_truncates_and_holes_across_seals() {
         apply(&mut model, off, &d);
         assert_eq!(read_all(&v, f), model, "step {step}");
         if step % 2 == 1 {
-            v.checkpoint().unwrap();
+            let s = v.checkpoint().unwrap();
+            env.upload(&v, &s.snapshot_id);
             assert_eq!(read_all(&v, f), model, "after seal {step}");
         }
     }
@@ -147,6 +148,7 @@ fn partial_writes_truncates_and_holes_across_seals() {
     model.resize(bs * 5, 0);
     assert_eq!(read_all(&v, f), model);
     let s = v.checkpoint().unwrap();
+    env.upload(&v, &s.snapshot_id);
     assert_eq!(read_all(&v, f), model);
     // Down to inline size and back up.
     v.setattr(
@@ -158,7 +160,8 @@ fn partial_writes_truncates_and_holes_across_seals() {
     )
     .unwrap();
     model.truncate(300);
-    v.checkpoint().unwrap();
+    let s3 = v.checkpoint().unwrap();
+    env.upload(&v, &s3.snapshot_id);
     v.setattr(
         f,
         SetAttr {
@@ -726,4 +729,47 @@ fn checkpoint_latency() {
         times[times.len() / 2],
         times[times.len() * 99 / 100]
     );
+}
+
+/// `fsync` means locally durable (§13.6): a daemon that dies without
+/// unmounting comes back with everything synced.
+#[test]
+fn synced_writes_survive_a_crash() {
+    let env = Env::new();
+    let branch = Uuid::new_v4();
+    let v = env.rw("a", branch, 1, None);
+    let f = v.create(ROOT_INO, b"wal", Kind::File, 0o644).unwrap().ino;
+    v.write(f, 0, &vec![1u8; 100_000]).unwrap();
+    let s = v.checkpoint().unwrap().snapshot_id;
+    v.write(f, 50_000, &vec![2u8; 100_000]).unwrap();
+    v.create(ROOT_INO, b"node_modules", Kind::Dir, 0o755)
+        .unwrap();
+    v.fsync(f).unwrap();
+    let synced = dump(&v);
+    v.write(f, 0, b"lost or kept, never torn metadata").unwrap();
+    std::mem::forget(v);
+    let v = env.rw("a", branch, 1, Some(s));
+    let after = dump(&v);
+    assert_eq!(
+        after.keys().collect::<Vec<_>>(),
+        synced.keys().collect::<Vec<_>>()
+    );
+    let data = read_all(&v, resolve(&v, b"wal").unwrap());
+    assert_eq!(data.len(), 150_000);
+    assert_eq!(&data[60_000..], &vec![2u8; 90_000][..]);
+}
+
+#[test]
+fn snapshots_upload_in_order() {
+    let env = Env::new();
+    let v = env.rw("a", Uuid::new_v4(), 1, None);
+    v.create(ROOT_INO, b"a", Kind::File, 0o644).unwrap();
+    let s1 = v.checkpoint().unwrap().snapshot_id;
+    v.create(ROOT_INO, b"b", Kind::File, 0o644).unwrap();
+    let s2 = v.checkpoint().unwrap().snapshot_id;
+    let remote = env.remote();
+    assert!(env.rt.block_on(v.store().upload(&s2, &remote)).is_err());
+    env.upload(&v, &s1);
+    env.upload(&v, &s2);
+    env.upload(&v, &s2);
 }

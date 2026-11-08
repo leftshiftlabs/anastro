@@ -290,6 +290,10 @@ impl Store {
     /// object. Idempotent and resumable: everything is content-addressed.
     /// Returns the locations to register (step 2) and what was sent; the
     /// head CAS and `MarkPortable` are the caller's.
+    ///
+    /// Snapshots upload in order (§13.7): a snapshot only lists the packs of
+    /// entries it added, so one whose parent isn't in the store yet is
+    /// refused.
     pub async fn upload(&self, id: &SnapshotId, sink: &dyn ObjectSink) -> Result<Uploaded> {
         let remote = self
             .remote
@@ -297,6 +301,13 @@ impl Store {
             .ok_or_else(|| Error::Other("no workspaces store configured".into()))?;
         let bytes = fs::read(self.snap_path(id))?;
         let o = SnapshotObject::parse(&bytes)?;
+        if let Some(parent) = o.header.parent
+            && !remote.exists(&ObjectKey::Snapshot(parent)).await?
+        {
+            return Err(Error::Other(format!(
+                "upload parent {parent} before snapshot {id}"
+            )));
+        }
         let mut out = Uploaded::default();
         for p in &o.manifest.packs {
             let key = ObjectKey::Pack(*p);

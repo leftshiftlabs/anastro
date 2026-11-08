@@ -52,6 +52,7 @@ use crate::store::Store;
 use crate::tree::{self, ChildRef, Node, NodeSource, PackSlot};
 use crate::workspace::{self, Rules, WorkspaceConfig};
 
+pub const DEFAULT_COMPACT_AT: u64 = 64 << 20;
 /// Files can't grow past this (`EFBIG`).
 pub const MAX_FILE_SIZE: u64 = 1 << 50;
 const SYMLINK_MAX: usize = 4096;
@@ -111,6 +112,8 @@ pub struct VolumeOptions {
     pub pack_size: PackSize,
     pub cache: CacheLimits,
     pub owner: Owner,
+    /// Rewrite the journal at a seal once it's this long ([`DEFAULT_COMPACT_AT`]).
+    pub compact_journal_at: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1041,6 +1044,7 @@ pub struct Volume {
     pub(crate) state: RwLock<State>,
     pub(crate) branch: Option<Uuid>,
     pub(crate) pack_size: PackSize,
+    pub(crate) compact_at: u64,
     pub(crate) touched: Mutex<HashSet<Ino>>,
     paused: AtomicBool,
     reads: Mutex<HashMap<Ino, u64>>,
@@ -1203,6 +1207,7 @@ impl Volume {
             state: RwLock::new(st.unwrap()),
             branch,
             pack_size: o.pack_size,
+            compact_at: o.compact_journal_at,
             touched: Mutex::new(HashSet::new()),
             paused: AtomicBool::new(false),
             reads: Mutex::new(HashMap::new()),

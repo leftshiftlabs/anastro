@@ -69,6 +69,8 @@ impl Env {
                 disk_bytes: 64 << 20,
             },
             owner: Owner { uid: 501, gid: 20 },
+            // Small, so every test exercises journal compaction.
+            compact_journal_at: 4096,
         }
     }
 

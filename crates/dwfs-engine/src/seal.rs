@@ -29,7 +29,6 @@ use crate::store::Store;
 use crate::tree::{self, ChildRef, Node, NodeLoc, PackSlot};
 use crate::volume::{EMPTY_ROOT, NODE_AAD, Src, Volume};
 
-const COMPACT_AT: u64 = 64 << 20;
 const PREFETCH_MAX: usize = 10_000;
 
 #[derive(Debug, Clone)]
@@ -437,7 +436,7 @@ impl Volume {
         if st
             .journal
             .as_ref()
-            .is_some_and(|j| j.lock().len() > COMPACT_AT)
+            .is_some_and(|j| j.lock().len() > self.compact_at)
         {
             let header = Journal::header(c.org, c.lineage, self.branch.unwrap(), Some(id), epoch);
             let recs = st.dump(header);
