@@ -355,8 +355,12 @@ in
       "d ${agentsApiDir} 0750 anastro anastro-agents -"
     ];
 
-    # Patroni stops Postgres if it can't keep the watchdog fed (§6.1).
-    boot.kernelModules = [ "softdog" ];
+    # Patroni stops Postgres if it can't keep the watchdog fed (§6.1); dwfsd
+    # mounts workspaces with FUSE (§13.15).
+    boot.kernelModules = [
+      "softdog"
+      "fuse"
+    ];
     services.udev.extraRules = ''
       KERNEL=="watchdog", OWNER="patroni", GROUP="patroni", MODE="0600"
     '';
@@ -681,6 +685,58 @@ in
       };
     };
 
+    # §13.2: the DWFS runner beside the host agent, on a worker with the
+    # filesystem on (machined starts it). Root, for FUSE mounts, in the host's
+    # mount namespace: virtiofsd shares the mounts from there, so nothing that
+    # makes a namespace of its own (ProtectSystem, PrivateTmp, ReadWritePaths,
+    # ...) is set. It holds unwrapped keys in memory: no core dumps or swap,
+    # and only /dev/fuse among devices.
+    systemd.services.anastro-dwfsd = {
+      description = "Anastro DWFS runner (dwfsd)";
+      wants = [ "network-online.target" ];
+      after = [ "network-online.target" ];
+      unitConfig.StartLimitIntervalSec = 0;
+      # fusermount3, should mount(2) itself be refused.
+      path = [ pkgs.fuse3 ];
+      environment.RUST_LOG = "info";
+      serviceConfig = {
+        ExecStart = "${anastrod} dwfsd";
+        Restart = "always";
+        RestartSec = 2;
+        # Its socket for the host agent; its state is on the machines' disk.
+        RuntimeDirectory = "anastro-dwfsd";
+        RuntimeDirectoryMode = "0700";
+        # A data file stays open per dirty inode until it's synced.
+        LimitNOFILE = 1048576;
+        LimitCORE = 0;
+        MemorySwapMax = 0;
+        # It seals and commits each mount before it exits.
+        TimeoutStopSec = 120;
+        CapabilityBoundingSet = [
+          "CAP_SYS_ADMIN"
+          "CAP_DAC_OVERRIDE"
+        ];
+        DevicePolicy = "closed";
+        DeviceAllow = [ "/dev/fuse rw" ];
+        LockPersonality = true;
+        MemoryDenyWriteExecute = true;
+        NoNewPrivileges = true;
+        RestrictNamespaces = true;
+        RestrictRealtime = true;
+        RestrictSUIDSGID = true;
+        RestrictAddressFamilies = [
+          "AF_UNIX"
+          "AF_INET"
+          "AF_INET6"
+        ];
+        SystemCallArchitectures = "native";
+        SystemCallFilter = [
+          "@system-service"
+          "@mount"
+        ];
+      };
+    };
+
     # Single mode: the stock Postgres. machined renders the settings that come
     # from the config into the included file.
     services.postgresql = {
@@ -693,10 +749,11 @@ in
           ensureDBOwnership = true;
         }
       ];
-      # The agents sidecar uses apid's role for now (§14.9).
+      # The agents sidecar (§14.9) and keyd (§13.13) use apid's role.
       identMap = ''
         anastro anastro anastro
         anastro anastro-agents anastro
+        anastro anastro-keyd anastro
       '';
       authentication = lib.mkBefore ''
         local anastro anastro peer map=anastro
@@ -710,14 +767,6 @@ in
         include_if_exists = "${runDir}/postgresql.conf";
       };
     };
-    # keyd logs in as apid's role, from its own system user (§13.13).
-    services.postgresql.identMap = ''
-      anastro-db anastro anastro
-      anastro-db anastro-keyd anastro
-    '';
-    services.postgresql.authentication = ''
-      local anastro anastro peer map=anastro-db
-    '';
     systemd.targets.postgresql.wantedBy = lib.mkForce [ ];
     systemd.services.postgresql.serviceConfig.ReadWritePaths = [ objectsDir ];
 
