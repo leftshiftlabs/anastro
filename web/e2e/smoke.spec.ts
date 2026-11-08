@@ -73,8 +73,8 @@ test("sign in, make a project, a thread and a machine", async ({ page }) => {
   await inspector.getByRole("button", { name: /Destroy/ }).click();
   await expect(inspector.getByRole("button", { name: /Destroy/ })).toBeHidden();
 
-  // Sessions list this browser; signing out ends the session.
-  await nav.getByRole("link", { name: "Sessions" }).click();
+  // Settings list this browser's session; signing out ends it.
+  await nav.getByRole("link", { name: "Settings" }).click();
   await expect(page.getByText("this browser")).toBeVisible();
   await nav.getByRole("button", { name: /Sign out/ }).click();
   await expect(page).toHaveURL(/\/sign-in$/);

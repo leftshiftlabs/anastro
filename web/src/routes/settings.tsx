@@ -1,0 +1,247 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { KeyRound } from "lucide-react";
+import { useState } from "react";
+import { api, call, errorMessage, isStepUp } from "@/api/client";
+import { identitiesQuery, methodsQuery, passkeysQuery, sessionsQuery } from "@/api/queries";
+import { notify } from "@/components/notices";
+import { Button } from "@/components/ui/button";
+import { Rows } from "@/components/ui/skeleton";
+import { providerLabel, registerPasskey, startOidc } from "@/lib/auth";
+import { browserName } from "@/lib/browser";
+import { ago } from "@/lib/format";
+import { cancelled, passkeysSupported } from "@/lib/webauthn";
+
+function Section({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <section className="border-b">
+      <h2 className="px-4 pt-4 pb-2 font-medium">{title}</h2>
+      {children}
+    </section>
+  );
+}
+
+/** A failure worth a notice: the step-up prompt explains itself. */
+const report = (what: string) => (e: Error) => {
+  if (!isStepUp(e) && !cancelled(e)) notify(`${what}: ${e.message}`);
+};
+
+/** Settings (§18.2): your passkeys, sign-in identities, approvals and sessions. */
+export function Settings() {
+  return (
+    <>
+      <header className="flex h-11 items-center border-b px-4">
+        <h1 className="font-medium">Settings</h1>
+      </header>
+      <div className="min-h-0 flex-1 overflow-auto">
+        <Passkeys />
+        <Identities />
+        <Approve />
+        <Sessions />
+      </div>
+    </>
+  );
+}
+
+function Passkeys() {
+  const qc = useQueryClient();
+  const passkeys = useQuery(passkeysQuery);
+  const [name, setName] = useState(browserName());
+  const refresh = () => void qc.invalidateQueries({ queryKey: ["passkeys"] });
+  const add = useMutation({ mutationFn: () => registerPasskey(name), onSuccess: refresh, onError: report("Adding a passkey") });
+  const rename = useMutation({
+    mutationFn: ({ id, name }: { id: string; name: string }) =>
+      call(api.PATCH("/v1/auth/passkeys/{id}", { params: { path: { id } }, body: { name } })),
+    onSuccess: refresh,
+    onError: report("Renaming"),
+  });
+  const remove = useMutation({
+    mutationFn: (id: string) => call(api.DELETE("/v1/auth/passkeys/{id}", { params: { path: { id } } })),
+    onSuccess: refresh,
+    onError: report("Removing"),
+  });
+  return (
+    <Section title="Passkeys">
+      {passkeys.isPending ? (
+        <div className="px-4 pb-4">
+          <Rows n={2} />
+        </div>
+      ) : passkeys.isError ? (
+        <p className="px-4 pb-4 text-muted">{errorMessage(passkeys.error)}</p>
+      ) : (
+        <ul className="divide-y">
+          {passkeys.data.map((p) => (
+            <li key={p.id} className="flex items-center gap-4 px-4 py-2" data-testid={`passkey-${p.name}`}>
+              <KeyRound className="size-4 text-muted" />
+              <div className="flex-1">
+                <div className="font-medium">{p.name}</div>
+                <div className="text-xs text-muted">
+                  {p.rp_id} · added {ago(p.created_at)} · {p.last_used_at ? `used ${ago(p.last_used_at)}` : "never used"}
+                </div>
+              </div>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  const name = window.prompt("Rename passkey", p.name)?.trim();
+                  if (name && name !== p.name) rename.mutate({ id: p.id, name });
+                }}
+              >
+                Rename
+              </Button>
+              <Button size="sm" variant="danger" onClick={() => remove.mutate(p.id)}>
+                Remove
+              </Button>
+            </li>
+          ))}
+          {passkeys.data.length === 0 && <li className="px-4 py-2 text-muted">No passkeys yet.</li>}
+        </ul>
+      )}
+      {passkeysSupported() && (
+        <form
+          className="flex items-center gap-2 px-4 py-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            add.mutate();
+          }}
+        >
+          <input
+            aria-label="Passkey name"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            className="w-56 rounded-md border bg-background px-2 py-1"
+          />
+          <Button type="submit" variant="default" size="sm" disabled={add.isPending || !name.trim()}>
+            Add a passkey
+          </Button>
+        </form>
+      )}
+    </Section>
+  );
+}
+
+function Identities() {
+  const qc = useQueryClient();
+  const methods = useQuery(methodsQuery);
+  const providers = methods.data?.oidc ?? [];
+  const identities = useQuery({ ...identitiesQuery, enabled: providers.length > 0 });
+  const link = useMutation({
+    mutationFn: (provider: string) => startOidc(provider, "link", browserName(), "/settings"),
+    onError: report("Linking"),
+  });
+  const unlink = useMutation({
+    mutationFn: (id: string) => call(api.DELETE("/v1/auth/identities/{id}", { params: { path: { id } } })),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ["identities"] }),
+    onError: report("Unlinking"),
+  });
+  if (providers.length === 0) return null;
+  return (
+    <Section title="Sign-in identities">
+      <ul className="divide-y">
+        {(identities.data ?? []).map((i) => (
+          <li key={i.id} className="flex items-center gap-4 px-4 py-2">
+            <div className="flex-1">
+              <div className="font-medium">
+                {providerLabel(i.provider)} · {i.email ?? i.subject}
+              </div>
+              <div className="text-xs text-muted">linked {ago(i.created_at)}</div>
+            </div>
+            <Button size="sm" variant="danger" onClick={() => unlink.mutate(i.id)}>
+              Unlink
+            </Button>
+          </li>
+        ))}
+      </ul>
+      <div className="flex gap-2 px-4 py-3">
+        {providers.map((p) => (
+          <Button key={p.name} size="sm" onClick={() => link.mutate(p.name)}>
+            Link {providerLabel(p.name)}
+          </Button>
+        ))}
+      </div>
+    </Section>
+  );
+}
+
+/** Approve a new device or browser by its code: a sensitive action (§18.3). */
+function Approve() {
+  const [code, setCode] = useState("");
+  const [done, setDone] = useState<string>();
+  const approve = useMutation({
+    mutationFn: (what: "device" | "browser") =>
+      what === "device"
+        ? call(api.POST("/v1/auth/device-logins/approve", { body: { code } })).then((d) => `device ${d.name}`)
+        : call(api.POST("/v1/auth/web-logins/approve", { body: { code } })).then((b) => `browser ${b.name}`),
+    onSuccess: (what) => {
+      setDone(`Approved ${what}.`);
+      setCode("");
+    },
+    onError: report("Approving"),
+  });
+  return (
+    <Section title="Approve a device or browser">
+      <form className="flex items-center gap-2 px-4 pb-3" onSubmit={(e) => e.preventDefault()}>
+        <input
+          aria-label="Code"
+          placeholder="KQ7-4MZ"
+          value={code}
+          onChange={(e) => {
+            setDone(undefined);
+            setCode(e.target.value);
+          }}
+          className="w-32 rounded-md border bg-background px-2 py-1 font-mono uppercase"
+        />
+        <Button size="sm" disabled={!code.trim() || approve.isPending} onClick={() => approve.mutate("device")}>
+          Approve device
+        </Button>
+        <Button size="sm" disabled={!code.trim() || approve.isPending} onClick={() => approve.mutate("browser")}>
+          Approve browser
+        </Button>
+        {done && <span className="text-xs text-accent">{done}</span>}
+      </form>
+    </Section>
+  );
+}
+
+/** Your signed-in browsers. */
+function Sessions() {
+  const sessions = useQuery(sessionsQuery);
+  const qc = useQueryClient();
+  const revoke = useMutation({
+    mutationFn: (id: string) => call(api.DELETE("/v1/auth/sessions/{id}", { params: { path: { id } } })),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ["sessions"] }),
+    onError: (e) => notify(`Signing out: ${e.message}`),
+  });
+  const by = { device_code: "a device's code", passkey: "a passkey", oidc: "OIDC" } as Record<string, string>;
+  return (
+    <Section title="Sessions">
+      {sessions.isPending ? (
+        <div className="px-4 pb-4">
+          <Rows />
+        </div>
+      ) : sessions.isError ? (
+        <p className="px-4 pb-4 text-muted">{errorMessage(sessions.error)}</p>
+      ) : (
+        <ul className="divide-y">
+          {sessions.data.map((s) => (
+            <li key={s.id} className="flex items-center gap-4 px-4 py-2">
+              <div className="flex-1">
+                <div className="font-medium">
+                  {s.name}
+                  {s.current && <span className="ml-2 text-xs text-accent">this browser</span>}
+                </div>
+                <div className="text-xs text-muted">
+                  signed in {ago(s.created_at)} with {by[s.auth_method] ?? s.auth_method} · last seen {ago(s.last_seen_at)}
+                </div>
+              </div>
+              {!s.current && (
+                <Button size="sm" onClick={() => revoke.mutate(s.id)}>
+                  Sign out
+                </Button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </Section>
+  );
+}

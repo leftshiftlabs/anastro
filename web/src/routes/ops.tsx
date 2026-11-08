@@ -1,8 +1,6 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, call, errorMessage } from "@/api/client";
-import { hostsQuery, sessionsQuery } from "@/api/queries";
-import { notify } from "@/components/notices";
-import { Button } from "@/components/ui/button";
+import { useQuery } from "@tanstack/react-query";
+import { errorMessage } from "@/api/client";
+import { hostsQuery } from "@/api/queries";
 import { Rows } from "@/components/ui/skeleton";
 import { ago, bytes } from "@/lib/format";
 
@@ -63,49 +61,6 @@ export function Fleet() {
             ))}
           </tbody>
         </table>
-      )}
-    </Page>
-  );
-}
-
-/** Settings → Sessions (§18.2): your signed-in browsers. */
-export function Sessions() {
-  const sessions = useQuery(sessionsQuery);
-  const qc = useQueryClient();
-  const revoke = useMutation({
-    mutationFn: (id: string) => call(api.DELETE("/v1/auth/sessions/{id}", { params: { path: { id } } })),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ["sessions"] }),
-    onError: (e) => notify(`Signing out: ${e.message}`),
-  });
-  return (
-    <Page title="Sessions">
-      {sessions.isPending ? (
-        <div className="p-4">
-          <Rows />
-        </div>
-      ) : sessions.isError ? (
-        <p className="p-4 text-muted">{errorMessage(sessions.error)}</p>
-      ) : (
-        <ul className="divide-y">
-          {sessions.data.map((s) => (
-            <li key={s.id} className="flex items-center gap-4 px-4 py-2">
-              <div className="flex-1">
-                <div className="font-medium">
-                  {s.name}
-                  {s.current && <span className="ml-2 text-xs text-accent">this browser</span>}
-                </div>
-                <div className="text-xs text-muted">
-                  signed in {ago(s.created_at)} · last seen {ago(s.last_seen_at)}
-                </div>
-              </div>
-              {!s.current && (
-                <Button size="sm" onClick={() => revoke.mutate(s.id)}>
-                  Sign out
-                </Button>
-              )}
-            </li>
-          ))}
-        </ul>
       )}
     </Page>
   );

@@ -12,10 +12,16 @@ export class ApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly type?: string,
   ) {
     super(message);
   }
 }
+
+/** The problem type of a sensitive action that wants a fresh passkey or OIDC sign-in (§18.2). */
+export const STEP_UP_REQUIRED = "urn:anastro:problem:step-up-required";
+
+export const isStepUp = (e: unknown) => e instanceof ApiError && e.type === STEP_UP_REQUIRED;
 
 type Result<T> = { data?: T; error?: unknown; response: Response };
 
@@ -23,8 +29,12 @@ type Result<T> = { data?: T; error?: unknown; response: Response };
 export async function call<T>(promise: Promise<Result<T>>): Promise<T> {
   const { data, error, response } = await promise;
   if (response.ok) return data as T;
-  const problem = (error ?? {}) as { title?: string; detail?: string };
-  throw new ApiError(problem.detail ?? problem.title ?? response.statusText ?? "request failed", response.status);
+  const problem = (error ?? {}) as { type?: string; title?: string; detail?: string };
+  throw new ApiError(
+    problem.detail ?? problem.title ?? response.statusText ?? "request failed",
+    response.status,
+    problem.type,
+  );
 }
 
 export function errorMessage(e: unknown): string {
