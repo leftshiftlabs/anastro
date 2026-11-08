@@ -252,6 +252,17 @@ in
       description = "The Pi Durable sidecar (`anastro-agents`, §14.9), with the Bun it runs on.";
     };
 
+    opCli = mkOption {
+      type = types.nullOr types.package;
+      default = null;
+      example = lib.literalExpression "pkgs._1password-cli";
+      description = ''
+        The 1Password CLI `opd` runs with each org's service account token
+        (§19.4). It's unfree, so it isn't in the image unless set; without it
+        `opd` works only with a Connect server (`connect_url`).
+      '';
+    };
+
     irohListen = mkOption {
       type = types.str;
       default = "0.0.0.0:7444";
@@ -324,6 +335,11 @@ in
       group = "anastro-keyd";
     };
     users.groups.anastro-keyd = { };
+    users.users.anastro-opd = {
+      isSystemUser = true;
+      group = "anastro-opd";
+    };
+    users.groups.anastro-opd = { };
     users.users.anastro-agents = {
       isSystemUser = true;
       group = "anastro-agents";
@@ -481,6 +497,52 @@ in
           "AF_INET"
           "AF_INET6"
           "AF_UNIX"
+        ];
+        # opd's socket (§19.4).
+        SupplementaryGroups = [ "anastro-opd" ];
+      };
+    };
+
+    # §19.4: the 1Password resolver. machined starts it with
+    # [integrations.onepassword] on and gives it onepassword/kek as a
+    # credential (a drop-in it renders, with connect_url). It keeps no state
+    # but the CLI's empty home, and only apid's group reaches its socket.
+    systemd.services.anastro-opd = {
+      description = "Anastro 1Password resolver (opd)";
+      after = [ "network-online.target" ];
+      wants = [ "network-online.target" ];
+      unitConfig.StartLimitIntervalSec = 0;
+      environment = {
+        ANASTRO_OPD_SOCKET = "/run/anastro-opd/opd.sock";
+        ANASTRO_OPD_STATE = "/var/lib/anastro-opd";
+        RUST_LOG = "info";
+      }
+      // lib.optionalAttrs (cfg.opCli != null) { ANASTRO_OPD_OP = "${cfg.opCli}/bin/op"; };
+      serviceConfig = hardening // {
+        ExecStart = "${anastrod} opd";
+        User = "anastro-opd";
+        Group = "anastro-opd";
+        Restart = "always";
+        RestartSec = 2;
+        RuntimeDirectory = "anastro-opd";
+        RuntimeDirectoryMode = "0750";
+        StateDirectory = "anastro-opd";
+        StateDirectoryMode = "0700";
+        LimitCORE = 0;
+        MemorySwapMax = 0;
+        ProtectProc = "invisible";
+        ProcSubset = "pid";
+        UMask = "0077";
+        # The op CLI is a Go binary: no W^X, but nothing else.
+        MemoryDenyWriteExecute = false;
+        RestrictAddressFamilies = [
+          "AF_UNIX"
+          "AF_INET"
+          "AF_INET6"
+        ];
+        SystemCallFilter = [
+          "@system-service"
+          "~@privileged"
         ];
       };
     };
@@ -693,10 +755,12 @@ in
           ensureDBOwnership = true;
         }
       ];
-      # The agents sidecar uses apid's role for now (§14.9).
+      # The agents sidecar (§14.9) and keyd (§13.13) use apid's role, from
+      # their own system users.
       identMap = ''
         anastro anastro anastro
         anastro anastro-agents anastro
+        anastro anastro-keyd anastro
       '';
       authentication = lib.mkBefore ''
         local anastro anastro peer map=anastro
@@ -710,14 +774,6 @@ in
         include_if_exists = "${runDir}/postgresql.conf";
       };
     };
-    # keyd logs in as apid's role, from its own system user (§13.13).
-    services.postgresql.identMap = ''
-      anastro-db anastro anastro
-      anastro-db anastro-keyd anastro
-    '';
-    services.postgresql.authentication = ''
-      local anastro anastro peer map=anastro-db
-    '';
     systemd.targets.postgresql.wantedBy = lib.mkForce [ ];
     systemd.services.postgresql.serviceConfig.ReadWritePaths = [ objectsDir ];
 
