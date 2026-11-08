@@ -1,5 +1,11 @@
-import { expect, test } from "vitest";
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { createApp, openapiDocument } from "./app";
+import { Commands } from "./commands";
+import { Host } from "./host";
+import { providerId } from "./models";
+import { FakeAnastrod } from "./testing/fake-anastrod";
+import { DATABASE_URL, type Scratch, scratchDatabase } from "./testing/pg";
 
 test("healthz", async () => {
   const res = await createApp().request("/healthz");
@@ -8,5 +14,125 @@ test("healthz", async () => {
 });
 
 test("every route is in the OpenAPI document", () => {
-  expect(Object.keys(openapiDocument().paths ?? {})).toEqual(["/healthz"]);
+  expect(Object.keys(openapiDocument().paths ?? {})).toEqual([
+    "/healthz",
+    "/threads",
+    "/threads/{id}",
+    "/threads/{id}/submit",
+    "/threads/{id}/retry",
+    "/threads/{id}/abort",
+    "/threads/{id}/archive",
+    "/threads/{id}/approvals/{approval}",
+    "/threads/{id}/rollback",
+    "/threads/{id}/fork",
+    "/threads/{id}/entries",
+    "/threads/{id}/events",
+  ]);
+});
+
+describe.skipIf(DATABASE_URL === undefined)("the internal API", () => {
+  let db: Scratch;
+  const hosts: Host[] = [];
+  const commands: Commands[] = [];
+  beforeAll(async () => {
+    db = await scratchDatabase();
+  });
+  afterAll(async () => {
+    for (const c of commands) await c.stop();
+    for (const h of hosts) await h.stop();
+    await db?.drop();
+  });
+
+  const sidecar = async (answers: string[]) => {
+    const fake = new FakeAnastrod();
+    const host = new Host({
+      sql: db.sql,
+      holder: `test-${crypto.randomUUID()}`,
+      gateway: "http://gateway.test/v1/inference",
+      defaultModel: "test-model",
+      token: async (t) => `token-${t}`,
+      cluster: (t) => fake.client(t),
+      allowRules: async () => [],
+      provider: (thread, model) => {
+        const faux = fauxProvider({ provider: providerId(thread), models: [{ id: model }] });
+        faux.setResponses(answers.map((a) => fauxAssistantMessage(a)));
+        return faux.provider;
+      },
+    });
+    const c = new Commands(db.sql, host, 5_000);
+    await c.start();
+    hosts.push(host);
+    commands.push(c);
+    return createApp(host, c);
+  };
+
+  const call = async (app: ReturnType<typeof createApp>, method: string, path: string, body?: unknown) => {
+    const res = await app.request(path, {
+      method,
+      ...(body !== undefined ? { body: JSON.stringify(body), headers: { "content-type": "application/json" } } : {}),
+    });
+    return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+  };
+
+  test("creates a thread, streams its events, and serves its log", async () => {
+    const app = await sidecar(["hello"]);
+    const thread = crypto.randomUUID();
+    const events = await app.request(`/threads/${thread}/events`);
+    expect(events.status).toBe(404);
+
+    const created = await call(app, "POST", "/threads", {
+      thread_id: thread,
+      project_id: crypto.randomUUID(),
+      access: "full",
+    });
+    expect(created.status).toBe(200);
+    expect(created.body).toMatchObject({ thread_id: thread, status: "idle", pending_approvals: [], branches: [] });
+
+    const stream = await app.request(`/threads/${thread}/events?after=0`);
+    expect(stream.headers.get("content-type")).toContain("text/event-stream");
+    const reader = stream.body!.getReader();
+    expect((await call(app, "POST", `/threads/${thread}/submit`, { message: "hi", mode: "queue" })).status).toBe(200);
+    let text = "";
+    while (!text.includes('"kind":"pi.assistant"')) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      text += new TextDecoder().decode(value);
+    }
+    await reader.cancel();
+    expect(text).toContain("event: entry");
+    expect(text).toContain('"kind":"pi.user"');
+    expect(text).toContain("event: status");
+
+    const page = await call(app, "GET", `/threads/${thread}/entries?limit=10`);
+    expect((page.body.entries as unknown[]).length).toBeGreaterThanOrEqual(2);
+  });
+
+  test("validates requests as problem documents", async () => {
+    const app = await sidecar([]);
+    const res = await app.request("/threads", {
+      method: "POST",
+      body: JSON.stringify({ thread_id: "nope" }),
+      headers: { "content-type": "application/json" },
+    });
+    expect(res.status).toBe(400);
+    expect(res.headers.get("content-type")).toBe("application/problem+json");
+  });
+
+  test("forwards a request to the sidecar that holds the thread", async () => {
+    const holder = await sidecar(["from the holder"]);
+    const other = await sidecar([]);
+    const thread = crypto.randomUUID();
+    await call(holder, "POST", "/threads", { thread_id: thread, project_id: crypto.randomUUID(), access: "full" });
+    const sent = await call(other, "POST", `/threads/${thread}/submit`, { message: "via another node", mode: "queue" });
+    expect(sent.status).toBe(200);
+    expect(sent.body.submission_id).toEqual(expect.any(Number));
+    const deadline = Date.now() + 10_000;
+    let kinds: string[] = [];
+    while (Date.now() < deadline && !kinds.includes("pi.assistant")) {
+      const page = await call(other, "GET", `/threads/${thread}/entries?limit=10`);
+      kinds = (page.body.entries as { entry: { kind: string } }[]).map((e) => e.entry.kind);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(kinds).toContain("pi.assistant");
+  });
 });

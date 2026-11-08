@@ -592,11 +592,14 @@ export class Host {
     return this.stateOf(row, live, approvals);
   }
 
-  /** A page of the thread's log, newest first, read from Postgres; `conversation_id` picks a side branch. */
+  /**
+   * A page of the thread's log read from Postgres: newest first before `before`, or oldest first after `after`.
+   * `conversation_id` picks a side branch.
+   */
   async entries(
     thread: string,
-    req: { before?: number; limit: number; conversation_id?: number },
-  ): Promise<{ entries: { conversation_id: number; entry: EntryRecord }[]; next_before?: number }> {
+    req: { before?: number; after?: number; limit: number; conversation_id?: number },
+  ): Promise<{ entries: { conversation_id: number; entry: EntryRecord }[]; next_before?: number; next_after?: number }> {
     const row = await this.row(thread);
     const conversationId = req.conversation_id ?? row.conversation_id;
     if (conversationId !== row.conversation_id) {
@@ -606,11 +609,13 @@ export class Host {
     }
     const storage = await PostgresStorage.open(this.opts.sql, row.session_id);
     try {
+      const ascending = req.after !== undefined;
       const page = await storage.scanEntries(
         {
           conversationId: conversationId as ConversationId,
-          order: "descending",
+          order: ascending ? "ascending" : "descending",
           ...(req.before !== undefined ? { maxEntryId: (req.before - 1) as EntryId } : {}),
+          ...(req.after !== undefined ? { minEntryId: (req.after + 1) as EntryId } : {}),
         },
         req.limit,
         undefined,
@@ -618,7 +623,8 @@ export class Host {
       );
       const entries = page.items.map((entry) => ({ conversation_id: conversationId, entry }));
       const last = page.items.at(-1);
-      return page.next !== undefined && last !== undefined ? { entries, next_before: last.id } : { entries };
+      if (page.next === undefined || last === undefined) return { entries };
+      return ascending ? { entries, next_after: last.id } : { entries, next_before: last.id };
     } finally {
       await storage.close(context);
     }
@@ -646,9 +652,39 @@ export class Host {
         unsubscribe();
         throw error;
       }
-      listener({ type: "status", data: await this.state(thread) });
+      // Another sidecar drives it: follow what it stores.
+      return this.follow(thread, listener, unsubscribe);
     }
     return unsubscribe;
+  }
+
+  private async follow(thread: string, listener: (event: HostEvent) => void, unsubscribe: () => void) {
+    let status = await this.state(thread);
+    listener({ type: "status", data: status });
+    let after: number = (await this.entries(thread, { limit: 1 })).entries[0]?.entry.id ?? 0;
+    let stopped = false;
+    const poll = async () => {
+      while (!stopped) {
+        await new Promise((r) => setTimeout(r, 1_000));
+        if (stopped) return;
+        try {
+          const page = await this.entries(thread, { after, limit: 100 });
+          for (const e of page.entries) {
+            after = Math.max(after, e.entry.id);
+            listener({ type: "entry", data: e });
+          }
+          const next = await this.state(thread);
+          if (JSON.stringify(next) !== JSON.stringify(status)) listener({ type: "status", data: (status = next) });
+        } catch {
+          // Try again on the next tick.
+        }
+      }
+    };
+    void poll();
+    return () => {
+      stopped = true;
+      unsubscribe();
+    };
   }
 
   private emit(thread: string, event: HostEvent) {

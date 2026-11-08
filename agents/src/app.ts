@@ -1,27 +1,351 @@
 // Internal API of the Pi Durable sidecar (§14.9), described by api/openapi/agents.json.
-// Only apid calls it. Submit, steer, rollback, fork, abort, retry and the event stream come next.
+// Only apid calls it, on the same node, and has already authorized the caller:
+// the API trusts its requests (the unit listens on loopback only).
 import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
+import { streamSSE } from "hono/streaming";
+import type { Approval } from "./approvals";
+import { run, type Commands } from "./commands";
+import { HeldElsewhere, HostError, type Host, type HostEvent, type ThreadState } from "./host";
 
 const Health = z.object({ status: z.enum(["ok"]) }).openapi("Health");
 
-const health = createRoute({
-  method: "get",
-  path: "/healthz",
-  operationId: "health",
-  tags: ["system"],
-  responses: {
-    200: { description: "Healthy", content: { "application/json": { schema: Health } } },
-  },
+const Problem = z
+  .object({ title: z.string(), status: z.number().int(), detail: z.string().optional() })
+  .openapi("AgentsProblem");
+
+const ThreadId = z.object({ id: z.string().uuid() });
+const ApprovalPath = z.object({ id: z.string().uuid(), approval: z.string() });
+
+const ApprovalSchema = z
+  .object({
+    id: z.string(),
+    call_id: z.string(),
+    tool: z.string(),
+    summary: z.string().openapi({ description: "What is being approved: the command, or the machine and action" }),
+    args: z.record(z.string(), z.unknown()),
+    status: z.enum(["pending", "approved", "denied"]),
+    requested_at: z.number().int().openapi({ description: "Milliseconds since the epoch" }),
+    decided_by: z.string().optional(),
+    decided_at: z.number().int().optional(),
+  })
+  .openapi("AgentsApproval");
+
+const Branch = z
+  .object({
+    conversation_id: z.number().int(),
+    left_at_entry: z.number().int().openapi({ description: "The entry the thread was rolled back to, leaving this branch" }),
+  })
+  .openapi("AgentsBranch");
+
+const State = z
+  .object({
+    thread_id: z.string().uuid(),
+    session_id: z.string().uuid(),
+    conversation_id: z.number().int().openapi({ description: "The Pi conversation that is the thread's current branch" }),
+    status: z.enum(["idle", "running", "waiting", "failed", "archived"]),
+    run_failure: z.string().optional().openapi({ description: "Why the last run ended without an answer" }),
+    pending_approvals: z.array(ApprovalSchema),
+    branches: z.array(Branch).openapi({ description: "Side branches rollbacks left, oldest first" }),
+  })
+  .openapi("AgentsThreadState");
+
+const RollbackState = z
+  .object({ ...State.shape, previous_conversation_id: z.number().int() })
+  .openapi("AgentsRollbackState");
+
+const CreateThread = z
+  .object({
+    thread_id: z.string().uuid(),
+    project_id: z.string().uuid(),
+    access: z.enum(["supervised", "full"]),
+    model: z.string().optional(),
+    message: z.string().optional().openapi({ description: "Start the thread on this message" }),
+    request_id: z.string().optional(),
+  })
+  .openapi("AgentsCreateThread");
+
+const Submit = z
+  .object({
+    message: z.string(),
+    mode: z.enum(["next_round", "interrupt", "queue"]),
+    request_id: z.string().optional().openapi({ description: "Retries with the same ID are admitted once" }),
+  })
+  .openapi("AgentsSubmit");
+
+const Submitted = z.object({ submission_id: z.number().int() }).openapi("AgentsSubmitted");
+
+const Decision = z
+  .object({ decision: z.enum(["approved", "denied"]), decided_by: z.string() })
+  .openapi("AgentsDecision");
+
+const Rollback = z
+  .object({
+    to_entry: z.number().int(),
+    conversation_id: z.number().int().optional().openapi({ description: "A side branch to roll forward onto" }),
+  })
+  .openapi("AgentsRollback");
+
+const Fork = z
+  .object({ at_entry: z.number().int(), thread_id: z.string().uuid(), model: z.string().optional() })
+  .openapi("AgentsFork");
+
+const Entry = z
+  .object({
+    conversation_id: z.number().int(),
+    entry: z.record(z.string(), z.unknown()).openapi({ description: "Pi Durable's entry record, as stored" }),
+  })
+  .openapi("AgentsEntry");
+
+const EntriesPage = z
+  .object({
+    entries: z.array(Entry),
+    next_before: z.number().int().optional(),
+    next_after: z.number().int().optional(),
+  })
+  .openapi("AgentsEntriesPage");
+
+const EntriesQuery = z.object({
+  before: z.coerce.number().int().optional(),
+  after: z.coerce.number().int().optional(),
+  limit: z.coerce.number().int().min(1).max(500).default(50),
+  conversation_id: z.coerce.number().int().optional(),
 });
 
-export function createApp() {
-  const app = new OpenAPIHono();
-  app.openapi(health, (c) => c.json({ status: "ok" as const }, 200));
+const errors = {
+  400: { description: "Bad request", content: { "application/problem+json": { schema: Problem } } },
+  404: { description: "No such thread", content: { "application/problem+json": { schema: Problem } } },
+  409: { description: "Conflicts with the thread's state", content: { "application/problem+json": { schema: Problem } } },
+  503: { description: "Unavailable", content: { "application/problem+json": { schema: Problem } } },
+} as const;
+
+const json = <T extends z.ZodType>(schema: T, description: string) => ({
+  description,
+  content: { "application/json": { schema } },
+});
+const body = <T extends z.ZodType>(schema: T) => ({
+  body: { content: { "application/json": { schema } }, required: true },
+});
+
+/** A POST on a thread, with an optional JSON body. */
+function post<P extends typeof ThreadId | typeof ApprovalPath, R extends z.ZodType>(
+  path: string,
+  operationId: string,
+  summary: string,
+  params: P,
+  res: R,
+) {
+  return createRoute({
+    method: "post",
+    path,
+    operationId,
+    summary,
+    tags: ["threads"],
+    request: { params },
+    responses: { 200: json(res, "OK"), ...errors },
+  });
+}
+
+function postWith<P extends typeof ThreadId | typeof ApprovalPath, B extends z.ZodType, R extends z.ZodType>(
+  path: string,
+  operationId: string,
+  summary: string,
+  params: P,
+  req: B,
+  res: R,
+) {
+  return createRoute({
+    method: "post",
+    path,
+    operationId,
+    summary,
+    tags: ["threads"],
+    request: { params, ...body(req) },
+    responses: { 200: json(res, "OK"), ...errors },
+  });
+}
+
+const routes = {
+  health: createRoute({
+    method: "get",
+    path: "/healthz",
+    operationId: "health",
+    tags: ["system"],
+    responses: { 200: json(Health, "Healthy") },
+  }),
+  create: createRoute({
+    method: "post",
+    path: "/threads",
+    operationId: "create_thread",
+    summary: "Create a thread in a new Pi session; idempotent per thread ID",
+    tags: ["threads"],
+    request: body(CreateThread),
+    responses: { 200: json(State, "Created, or already there"), ...errors },
+  }),
+  state: createRoute({
+    method: "get",
+    path: "/threads/{id}",
+    operationId: "thread_state",
+    tags: ["threads"],
+    request: { params: ThreadId },
+    responses: { 200: json(State, "The thread's state"), ...errors },
+  }),
+  submit: postWith("/threads/{id}/submit", "submit", "Send or steer with a message (§14.6)", ThreadId, Submit, Submitted),
+  retry: post("/threads/{id}/retry", "retry", "Continue a run that ended without an answer", ThreadId, Submitted),
+  abort: post("/threads/{id}/abort", "abort", "Stop the current work and withdraw queued input", ThreadId, State),
+  archive: post("/threads/{id}/archive", "archive", "Stop the thread for good", ThreadId, State),
+  decide: postWith(
+    "/threads/{id}/approvals/{approval}",
+    "decide",
+    "Record a person's decision on a pending approval",
+    ApprovalPath,
+    Decision,
+    ApprovalSchema,
+  ),
+  rollback: postWith("/threads/{id}/rollback", "rollback", "Roll the log back to an entry (§14.7)", ThreadId, Rollback, RollbackState),
+  fork: postWith("/threads/{id}/fork", "fork", "A new thread from this one's log up to an entry (§14.7)", ThreadId, Fork, State),
+  entries: createRoute({
+    method: "get",
+    path: "/threads/{id}/entries",
+    operationId: "entries",
+    summary: "A page of the log: newest first before `before`, or oldest first after `after`",
+    tags: ["threads"],
+    request: { params: ThreadId, query: EntriesQuery },
+    responses: { 200: json(EntriesPage, "A page of entries"), ...errors },
+  }),
+  events: createRoute({
+    method: "get",
+    path: "/threads/{id}/events",
+    operationId: "events",
+    summary: "Server-sent events: `entry` (new log entries), `live` (streaming progress), `status`",
+    tags: ["threads"],
+    request: { params: ThreadId, query: z.object({ after: z.coerce.number().int().optional() }) },
+    responses: {
+      200: { description: "An event stream", content: { "text/event-stream": { schema: z.string() } } },
+      ...errors,
+    },
+  }),
+};
+
+const approvalOut = (a: Approval) => ({
+  id: a.id,
+  call_id: a.callId,
+  tool: a.tool,
+  summary: a.summary,
+  args: a.args as Record<string, unknown>,
+  status: a.status,
+  requested_at: a.requestedAt,
+  ...(a.decidedBy !== undefined ? { decided_by: a.decidedBy } : {}),
+  ...(a.decidedAt !== undefined ? { decided_at: a.decidedAt } : {}),
+});
+
+const stateOut = (s: ThreadState) => ({ ...s, pending_approvals: s.pending_approvals.map(approvalOut) });
+
+function problem(status: number, detail: string) {
+  const titles: Record<number, string> = { 400: "Bad Request", 404: "Not Found", 409: "Conflict", 503: "Service Unavailable" };
+  return new Response(JSON.stringify({ title: titles[status] ?? "Error", status, detail }), {
+    status,
+    headers: { "content-type": "application/problem+json" },
+  });
+}
+
+export function createApp(host?: Host, commands?: Commands) {
+  const app = new OpenAPIHono({
+    defaultHook: (result) => {
+      if (!result.success) return problem(400, result.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "));
+      return undefined;
+    },
+  });
+  app.onError((error) => {
+    if (error instanceof HostError) return problem(error.status, error.message);
+    if (error instanceof HeldElsewhere) return problem(409, error.message);
+    console.error(error);
+    return problem(503, (error as Error).message);
+  });
+
+  app.openapi(routes.health, (c) => c.json({ status: "ok" as const }, 200));
+  if (host === undefined) return app;
+  const dispatch = commands ?? { dispatch: (c: Parameters<typeof run>[1]) => run(host, c) };
+
+  app.openapi(routes.create, async (c) => c.json(stateOut(await host.create(c.req.valid("json"))), 200));
+  app.openapi(routes.state, async (c) => c.json(stateOut(await host.state(c.req.valid("param").id)), 200));
+  app.openapi(routes.submit, async (c) => {
+    const r = (await dispatch.dispatch({ op: "submit", thread: c.req.valid("param").id, args: c.req.valid("json") })) as {
+      submission_id: number;
+    };
+    return c.json(r, 200);
+  });
+  app.openapi(routes.retry, async (c) =>
+    c.json((await dispatch.dispatch({ op: "retry", thread: c.req.valid("param").id })) as { submission_id: number }, 200),
+  );
+  app.openapi(routes.abort, async (c) =>
+    c.json(stateOut((await dispatch.dispatch({ op: "abort", thread: c.req.valid("param").id })) as ThreadState), 200),
+  );
+  app.openapi(routes.archive, async (c) =>
+    c.json(stateOut((await dispatch.dispatch({ op: "archive", thread: c.req.valid("param").id })) as ThreadState), 200),
+  );
+  app.openapi(routes.decide, async (c) => {
+    const { id, approval } = c.req.valid("param");
+    const r = (await dispatch.dispatch({ op: "decide", thread: id, approval, args: c.req.valid("json") })) as Approval;
+    return c.json(approvalOut(r), 200);
+  });
+  app.openapi(routes.rollback, async (c) => {
+    const r = (await dispatch.dispatch({ op: "rollback", thread: c.req.valid("param").id, args: c.req.valid("json") })) as ThreadState & {
+      previous_conversation_id: number;
+    };
+    return c.json({ ...stateOut(r), previous_conversation_id: r.previous_conversation_id }, 200);
+  });
+  app.openapi(routes.fork, async (c) =>
+    c.json(
+      stateOut((await dispatch.dispatch({ op: "fork", thread: c.req.valid("param").id, args: c.req.valid("json") })) as ThreadState),
+      200,
+    ),
+  );
+  app.openapi(routes.entries, async (c) => {
+    const page = await host.entries(c.req.valid("param").id, c.req.valid("query"));
+    return c.json(page as z.infer<typeof EntriesPage>, 200);
+  });
+  app.openapi(routes.events, async (c) => {
+    const thread = c.req.valid("param").id;
+    const after = c.req.valid("query").after;
+    // Subscribe before streaming, so an unknown thread is a 404, and hold live events back until the backlog
+    // after `after` is out, so nothing falls between the two.
+    const held: HostEvent[] = [];
+    let deliver = (e: HostEvent) => void held.push(e);
+    const unsubscribe = await host.subscribe(thread, (e) => deliver(e));
+    return streamSSE(c, async (stream) => {
+      stream.onAbort(unsubscribe);
+      let sent = after ?? 0;
+      const send = async (e: HostEvent) => {
+        if (e.type === "entry") {
+          if (e.data.entry.id <= sent) return;
+          sent = e.data.entry.id;
+        }
+        await stream.writeSSE({ event: e.type, data: JSON.stringify(e.type === "status" ? stateOut(e.data) : e.data) });
+      };
+      let cursor = after;
+      while (cursor !== undefined) {
+        const page = await host.entries(thread, { after: cursor, limit: 200 });
+        for (const e of page.entries) await send({ type: "entry", data: e });
+        cursor = page.next_after;
+      }
+      while (held.length > 0) await send(held.shift()!);
+      // One write at a time, in order.
+      let chain = Promise.resolve();
+      deliver = (e) => {
+        chain = chain.then(() => send(e)).catch(() => undefined);
+      };
+      while (!stream.aborted) {
+        await stream.sleep(15_000);
+        if (!stream.aborted) await stream.write(": keepalive\n\n");
+      }
+      unsubscribe();
+    });
+  });
   return app;
 }
 
 export function openapiDocument() {
-  return createApp().getOpenAPI31Document({
+  return createApp({} as Host).getOpenAPI31Document({
     openapi: "3.1.0",
     info: { title: "Anastro agents (internal)", version: "0.1.0" },
   });

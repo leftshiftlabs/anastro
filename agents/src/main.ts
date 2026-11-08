@@ -1,7 +1,56 @@
+// The anastro-agents unit (§14.9): `machined` runs it on control-plane nodes.
+import { hostname } from "node:os";
+import { anastrod } from "./anastrod/client";
 import { createApp } from "./app";
+import { Commands } from "./commands";
+import { connect } from "./db";
+import { Host } from "./host";
+import { ThreadTokens } from "./tokens";
 
-const port = Number(process.env.ANASTRO_AGENTS_PORT ?? 7445);
-const hostname = process.env.ANASTRO_AGENTS_HOST ?? "127.0.0.1";
+const env = (name: string, fallback?: string) => {
+  const v = process.env[name] ?? fallback;
+  if (v === undefined) throw new Error(`${name} is not set`);
+  return v;
+};
 
-Bun.serve({ port, hostname, fetch: createApp().fetch });
-console.log(`anastro-agents listening on http://${hostname}:${port}`);
+const port = Number(env("ANASTRO_AGENTS_PORT", "7445"));
+const listen = env("ANASTRO_AGENTS_HOST", "127.0.0.1");
+// apid's HTTP listener on this node: the cluster API and the inference gateway.
+const apid = env("ANASTRO_APID_URL", "http://127.0.0.1:7443");
+// apid's socket for the sidecar: thread tokens are minted there (§17.4).
+const apidSocket = env("ANASTRO_APID_AGENTS_SOCKET", "/run/anastro-agents/apid.sock");
+
+const sql = connect(env("ANASTRO_DATABASE_URL"), {
+  password: process.env.ANASTRO_DATABASE_PASSWORD_FILE
+    ? (await Bun.file(process.env.ANASTRO_DATABASE_PASSWORD_FILE).text()).trimEnd()
+    : undefined,
+});
+const tokens = new ThreadTokens((thread) =>
+  fetch(`http://apid/v1/threads/${thread}/token`, { method: "POST", unix: apidSocket } as RequestInit),
+);
+const host = new Host({
+  sql,
+  holder: `${hostname()}:${process.pid}:${crypto.randomUUID().slice(0, 8)}`,
+  gateway: `${apid}/v1/inference`,
+  defaultModel: env("ANASTRO_AGENTS_DEFAULT_MODEL", "gpt-5"),
+  token: (thread, fresh) => tokens.get(thread, fresh),
+  cluster: (thread) => anastrod({ baseUrl: apid, token: (fresh) => tokens.get(thread, fresh) }),
+  onReport: (report) => console.error(`pi-durable ${report.kind}:`, report.error),
+});
+const commands = new Commands(sql, host);
+await commands.start();
+host.startRecovery();
+
+const server = Bun.serve({ port, hostname: listen, idleTimeout: 0, fetch: createApp(host, commands).fetch });
+console.log(`anastro-agents listening on http://${listen}:${server.port}`);
+
+for (const signal of ["SIGTERM", "SIGINT"] as const) {
+  process.on(signal, async () => {
+    await server.stop();
+    await commands.stop();
+    // Release the leases: another node takes the threads over at once rather than after they expire.
+    await host.stop();
+    await sql.end({ timeout: 5 });
+    process.exit(0);
+  });
+}
