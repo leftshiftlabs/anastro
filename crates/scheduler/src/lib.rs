@@ -11,19 +11,83 @@
 //!    (§14.2).
 //!
 //! Every step is level-triggered and idempotent, so a pass after a failover
-//! or a missed wake-up simply catches up. TODO: DWFS GC, repacking and usage
-//! accounting run here too (§13.12), under the same leadership.
+//! or a missed wake-up simply catches up.
+//!
+//! Under the same leadership, DWFS GC, repacking and usage accounting
+//! (§13.12) run on `[filesystem.gc] schedule` ([`Gc`]), beside the passes
+//! rather than in them: a GC pass reads every org's manifests and packs.
 
 pub mod place;
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use anastro_config::Schedule;
 use anastro_db::Db;
 use anastro_db::leader::{self, Leadership};
 use anastro_db::machines::{self as db, HostChange};
+use dwfs_control::gc::GcOptions;
+use dwfs_control::store::ObjectStore;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub use place::{Candidate, Need, place as choose};
+
+/// DWFS GC on the leader (§13.12).
+pub struct Gc {
+    pub schedule: Schedule,
+    pub options: GcOptions,
+    /// The workspaces store, with its root credentials.
+    pub store: Arc<dyn ObjectStore>,
+    /// After a failed pass, the next waits this long.
+    pub retry_after: Duration,
+}
+
+impl std::fmt::Debug for Gc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Gc")
+            .field("schedule", &self.schedule.to_string())
+            .field("options", &self.options)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Gc {
+    /// Whether a pass is due at `now`: the schedule fired since the last
+    /// one (or there never was one), or a reindex is waiting (§13.14).
+    pub async fn due(&self, db: &Db, now: OffsetDateTime) -> anyhow::Result<bool> {
+        let mut conn = db.read().await?;
+        let state = dwfs_control::restore::state(&mut conn).await?;
+        Ok(state.reindex_since.is_some()
+            || state
+                .last_gc_at
+                .is_none_or(|last| self.schedule.next_after(last) <= now))
+    }
+
+    /// One pass, logged.
+    pub async fn run(&self, db: &Db) -> anyhow::Result<dwfs_control::gc::GcReport> {
+        let report = dwfs_control::gc::run_once(db, self.store.as_ref(), &self.options).await?;
+        for o in &report.orgs {
+            tracing::info!(
+                org = %o.org,
+                live = o.live_snapshots,
+                repacked = o.repacked.len(),
+                tombstoned = o.tombstoned.len(),
+                deleted_packs = o.deleted_packs.len(),
+                deleted_snapshots = o.deleted_snapshots.len(),
+                errors = o.errors.len(),
+                "dwfs gc"
+            );
+            for e in &o.errors {
+                tracing::warn!(org = %o.org, error = e, "dwfs gc");
+            }
+        }
+        if let Some(why) = &report.skipped {
+            tracing::info!(why, "dwfs gc skipped");
+        }
+        Ok(report)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -37,6 +101,8 @@ pub struct Options {
     pub start_timeout: Duration,
     /// The fallback between passes when no event wakes it.
     pub interval: Duration,
+    /// With the filesystem on.
+    pub gc: Option<Arc<Gc>>,
 }
 
 impl Default for Options {
@@ -47,6 +113,7 @@ impl Default for Options {
             lost_after: Duration::from_secs(60),
             start_timeout: Duration::from_secs(600),
             interval: Duration::from_secs(2),
+            gc: None,
         }
     }
 }
@@ -142,6 +209,8 @@ pub async fn run(db: Db, opts: Options) {
                 None
             }
         };
+        let mut gc_task: Option<tokio::task::JoinHandle<bool>> = None;
+        let mut gc_retry = OffsetDateTime::UNIX_EPOCH;
         loop {
             if !lead.held().await {
                 tracing::warn!("lost leadership");
@@ -149,6 +218,32 @@ pub async fn run(db: Db, opts: Options) {
             }
             if let Err(e) = pass(&db, &opts).await {
                 tracing::warn!(error = %e, "scheduling pass");
+            }
+            if let Some(gc) = &opts.gc {
+                if let Some(t) = gc_task.take_if(|t| t.is_finished())
+                    && !t.await.unwrap_or(false)
+                {
+                    gc_retry = OffsetDateTime::now_utc() + gc.retry_after;
+                }
+                let now = OffsetDateTime::now_utc();
+                if gc_task.is_none() && now >= gc_retry {
+                    match gc.due(&db, now).await {
+                        Ok(true) => {
+                            let (gc, db) = (gc.clone(), db.clone());
+                            gc_task = Some(tokio::spawn(async move {
+                                match gc.run(&db).await {
+                                    Ok(_) => true,
+                                    Err(e) => {
+                                        tracing::warn!(error = format!("{e:#}"), "dwfs gc");
+                                        false
+                                    }
+                                }
+                            }));
+                        }
+                        Ok(false) => {}
+                        Err(e) => tracing::warn!(error = %e, "checking whether dwfs gc is due"),
+                    }
+                }
             }
             match &mut doorbell {
                 Some(l) => {
