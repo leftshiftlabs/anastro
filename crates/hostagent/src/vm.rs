@@ -1016,6 +1016,7 @@ pub mod tests {
             disk_bytes: 1 << 20,
             environment: Environment::Base,
             env: BTreeMap::from([("FROM_SPEC".into(), "1".into())]),
+            workspace: None,
         }
     }
 

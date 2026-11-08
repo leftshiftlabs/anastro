@@ -127,6 +127,7 @@ fn spec(name: &str) -> MachineSpec {
         disk_bytes: 256 << 20,
         environment: Environment::Base,
         env: BTreeMap::from([("FOO".into(), "bar".into())]),
+        workspace: None,
     }
 }
 

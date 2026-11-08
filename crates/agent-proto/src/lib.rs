@@ -16,6 +16,7 @@
 //! `anastro/api/1` does (§5.3), with JSON bodies.
 
 pub mod dwfs_key;
+pub mod dwfsd;
 pub mod guest;
 pub mod lease;
 
@@ -129,6 +130,18 @@ pub struct MachineSpec {
     pub environment: Environment,
     /// Added to the environment of every process started in the machine.
     pub env: BTreeMap<String, String>,
+    /// The machine's workspace (§13.11): the host's `dwfsd` mounts this
+    /// branch, leased RW, at the machine's workspace path before it starts.
+    /// None: a plain directory on the host, kept only there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSpec {
+    pub org: Uuid,
+    pub workspace: Uuid,
+    pub branch: Uuid,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,4 +215,31 @@ pub enum ExecEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignalRequest {
     pub signal: i32,
+}
+
+/// `POST /v1/machines/{id}/checkpoint` on `anastro/host/1` (§13.7, §14.5):
+/// the guest flushes (`syncfs`), then `dwfsd` seals, uploads and commits the
+/// workspace's snapshot, writing `link` in the same transaction as the head
+/// CAS. Answered by [`Checkpointed`]; 409 if the machine has no workspace or
+/// its lease is fenced.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CheckpointRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<CheckpointLink>,
+}
+
+/// `(thread, entry, machine) -> snapshot` (§14.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointLink {
+    pub thread: Uuid,
+    pub entry: String,
+    pub machine: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkpointed {
+    /// The branch head before (`fs_before`); null for its first snapshot.
+    pub parent: Option<String>,
+    /// The new head (`fs_after`). Equal to `parent` when nothing changed.
+    pub snapshot: String,
 }

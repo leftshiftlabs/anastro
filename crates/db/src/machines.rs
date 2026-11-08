@@ -62,6 +62,7 @@ impl Machine {
             environment: serde_json::from_value(self.environment.clone())
                 .unwrap_or(proto::Environment::Base),
             env: serde_json::from_value(self.env.clone()).unwrap_or_default(),
+            workspace: None,
         }
     }
 }

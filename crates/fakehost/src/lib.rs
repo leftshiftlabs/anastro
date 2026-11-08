@@ -463,5 +463,6 @@ pub fn spec(name: &str) -> MachineSpec {
         disk_bytes: 10 << 30,
         environment: Environment::Base,
         env: BTreeMap::new(),
+        workspace: None,
     }
 }
