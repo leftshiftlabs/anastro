@@ -1616,7 +1616,7 @@
         "tags": [
           "machines"
         ],
-        "summary": "Machines in the projects you can see (§14.4), oldest first.",
+        "summary": "Machines in the projects you can see (§14.4), oldest first. A thread\nsees its own project's.",
         "operationId": "list_machines",
         "parameters": [
           {
@@ -1670,6 +1670,15 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "404": {
             "content": {
               "application/json": {
@@ -1681,14 +1690,15 @@
           }
         },
         "x-roles": [
-          "authenticated"
+          "authenticated",
+          "thread"
         ]
       },
       "post": {
         "tags": [
           "machines"
         ],
-        "summary": "Create a machine in a project, running, and optionally attached to a\nthread. It starts once `schedd` places it on a host.",
+        "summary": "Create a machine in a project, running, and optionally attached to a\nthread (a thread may attach it only to itself). With the filesystem on it\ngets a workspace (§13.11): empty, or forked from the snapshot `from`. It\nstarts once `schedd` places it on a host.",
         "operationId": "create_machine",
         "requestBody": {
           "content": {
@@ -1719,8 +1729,17 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "404": {
-            "description": "No such project, or not yours",
+            "description": "No such project, thread or snapshot",
             "content": {
               "application/json": {
                 "schema": {
@@ -1740,8 +1759,13 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "project",
+          "body": "project"
+        },
         "x-roles": [
-          "authenticated"
+          "project:editor",
+          "thread"
         ]
       }
     },
@@ -1782,15 +1806,20 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
         "x-roles": [
-          "authenticated"
+          "project:viewer",
+          "thread"
         ]
       },
       "delete": {
         "tags": [
           "machines"
         ],
-        "summary": "Destroy a machine and its disk. Its host tears it down at its next\nheartbeat. TODO(§14.2): take a final checkpoint first.",
+        "summary": "Destroy a machine and its disk, after a last checkpoint (§14.2). Its host\ntears it down at its next heartbeat; then `schedd` retires its workspace's\nbranches, and its snapshots follow the retention rules (§13.11).",
         "operationId": "destroy_machine",
         "parameters": [
           {
@@ -1813,6 +1842,15 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "404": {
             "content": {
               "application/json": {
@@ -1823,8 +1861,13 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
         "x-roles": [
-          "authenticated"
+          "project:editor",
+          "thread"
         ]
       }
     },
@@ -1833,7 +1876,7 @@
         "tags": [
           "machines"
         ],
-        "summary": "Hand a machine to a thread (§14.3). One held by another thread moves only\nwith `force`, by a project owner.",
+        "summary": "Hand a machine to a thread (§14.3) in the machine's project. One held by\nanother thread moves only with `force`, by a project owner. A thread may\ntake only unattached machines, for itself.",
         "operationId": "attach_machine",
         "parameters": [
           {
@@ -1866,6 +1909,15 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "404": {
             "content": {
               "application/json": {
@@ -1885,8 +1937,13 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
         "x-roles": [
-          "authenticated"
+          "project:editor",
+          "thread"
         ]
       }
     },
@@ -1895,7 +1952,7 @@
         "tags": [
           "machines"
         ],
-        "summary": "Run a command in a machine: `bash -lc <cmd>`. A stopped machine is resumed\nfirst. With `Accept: text/event-stream` the output streams as it comes\n(`output` events, then a `result`); otherwise the call returns the result\nonce the command ends. The command keeps running, and its result is\nrecorded, if the caller goes away.",
+        "summary": "Run a command in a machine: `bash -lc <cmd>`. A stopped machine is resumed\nfirst. With `Accept: text/event-stream` the output streams as it comes\n(`output` events, then a `result`); otherwise the call returns the result\nonce the command ends. If the caller goes away first, the command is\ninterrupted (SIGINT, then SIGKILL after `steer_grace`) and its result\nrecorded. With `commit` the machine's workspace is checkpointed after\nit. The key is `idempotency_key`, or the `Idempotency-Key` header.",
         "operationId": "bash",
         "parameters": [
           {
@@ -1905,6 +1962,30 @@
             "schema": {
               "type": "string",
               "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "A retry with the same key gets the recorded result",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "X-Anastro-Thread-Entry",
+            "in": "header",
+            "description": "`<conversation>/<task>`: the thread entry the checkpoint links (thread tokens only)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           }
         ],
@@ -1929,6 +2010,16 @@
               "text/event-stream": {
                 "schema": {
                   "$ref": "#/components/schemas/BashEvent"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A thread may only use machines attached to it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -1963,8 +2054,102 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
         "x-roles": [
-          "authenticated"
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/machines/{id}/checkpoint": {
+      "post": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "Snapshot the machine's workspace now, without running a command\n(`Machine.Checkpoint`, §13.11). From a thread with\n`X-Anastro-Thread-Entry`, the snapshot is linked to that entry (§14.5).\nA stopped machine's head is its last checkpoint already.",
+        "operationId": "checkpoint_machine",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "X-Anastro-Thread-Entry",
+            "in": "header",
+            "description": "`<conversation>/<task>`: the thread entry the snapshot links (thread tokens only)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Checkpoint"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No workspace, the machine is starting or going, or its lease was fenced",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Its host can't be reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
         ]
       }
     },
@@ -1996,6 +2181,15 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "404": {
             "content": {
               "application/json": {
@@ -2006,8 +2200,171 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
         "x-roles": [
-          "authenticated"
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/machines/{id}/history": {
+      "get": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "The machine's snapshots, newest first (§14.8): every branch of its\nworkspace, so what a restore left is still listed.",
+        "operationId": "machine_history",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Default 50, at most 500.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MachineSnapshot"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer",
+          "thread"
+        ]
+      }
+    },
+    "/v1/machines/{id}/restore": {
+      "post": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "Remount an earlier snapshot (§14.8, `Machine.Restore`): a running machine\nis checkpointed first, then moves to a new branch of its workspace from\n`fs_id`, which its host mounts in place of the old one. The old branch\nstays in its history, so a restore can be undone with another.",
+        "operationId": "restore_machine",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreMachine"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Machine"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a snapshot of this machine's workspace",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No workspace, destroyed, or the snapshot is being collected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The running machine couldn't be checkpointed first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
         ]
       }
     },
@@ -2058,8 +2415,13 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
         "x-roles": [
-          "authenticated"
+          "project:editor",
+          "thread"
         ]
       }
     },
@@ -2124,8 +2486,13 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
         "x-roles": [
-          "authenticated"
+          "project:editor",
+          "thread"
         ]
       }
     },
@@ -2134,7 +2501,7 @@
         "tags": [
           "machines"
         ],
-        "summary": "Stop a machine and release its compute; it stays attached and resumes on\nnext use (§14.2). Until checkpoints exist its disk stays on its host, so\nit resumes there.",
+        "summary": "Checkpoint a machine and stop it, releasing its compute; it stays\nattached and resumes on next use (§14.2), on any suitable host from its\nhead snapshot when it has a workspace.",
         "operationId": "spin_down_machine",
         "parameters": [
           {
@@ -2176,8 +2543,13 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
         "x-roles": [
-          "authenticated"
+          "project:editor",
+          "thread"
         ]
       }
     },
@@ -2254,8 +2626,12 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
         "x-roles": [
-          "authenticated"
+          "project:editor"
         ]
       },
       "x-websocket": {
@@ -3674,8 +4050,12 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "project",
+          "query": "project"
+        },
         "x-roles": [
-          "authenticated"
+          "project:viewer"
         ]
       },
       "post": {
@@ -3733,8 +4113,12 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "project",
+          "body": "project"
+        },
         "x-roles": [
-          "authenticated"
+          "project:editor"
         ]
       }
     },
@@ -3776,8 +4160,12 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
         "x-roles": [
-          "authenticated"
+          "project:viewer"
         ]
       }
     },
@@ -3819,8 +4207,12 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
         "x-roles": [
-          "authenticated"
+          "project:editor"
         ]
       }
     },
@@ -3909,8 +4301,12 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
         "x-roles": [
-          "authenticated"
+          "project:editor"
         ]
       }
     },
@@ -3952,8 +4348,12 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
         "x-roles": [
-          "authenticated"
+          "project:editor"
         ]
       }
     },
@@ -4035,8 +4435,12 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
         "x-roles": [
-          "authenticated"
+          "project:viewer"
         ]
       }
     },
@@ -4088,8 +4492,12 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
         "x-roles": [
-          "authenticated"
+          "project:viewer"
         ]
       }
     },
@@ -4150,8 +4558,12 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
         "x-roles": [
-          "authenticated"
+          "project:editor"
         ]
       }
     },
@@ -4212,8 +4624,12 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
         "x-roles": [
-          "authenticated"
+          "project:editor"
         ]
       }
     },
@@ -4265,8 +4681,12 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
         "x-roles": [
-          "authenticated"
+          "project:editor"
         ]
       }
     },
@@ -4327,8 +4747,12 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
         "x-roles": [
-          "authenticated"
+          "project:editor"
         ]
       }
     },
@@ -4389,8 +4813,12 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
         "x-roles": [
-          "authenticated"
+          "project:editor"
         ]
       }
     },
@@ -4442,8 +4870,12 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
         "x-roles": [
-          "authenticated"
+          "project:editor"
         ]
       }
     },
@@ -4703,7 +5135,7 @@
           },
           "commit": {
             "type": "boolean",
-            "description": "Checkpoint the machine after the command (§14.5). Accepted; the\ncheckpoint itself isn't taken yet, so `fs_before` and `fs_after` are\nnull."
+            "description": "Checkpoint the machine's workspace after the command (§14.5), and\nreturn `fs_before` and `fs_after`. Called by a thread with\n`X-Anastro-Thread-Entry`, the checkpoint links the entry."
           },
           "cwd": {
             "type": [
@@ -4747,6 +5179,13 @@
           "replayed"
         ],
         "properties": {
+          "checkpoint_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why a committing call has no checkpoint."
+          },
           "error": {
             "type": [
               "string",
@@ -4771,11 +5210,12 @@
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "The machine's head before and after the call's checkpoint (§14.5),\ninterrupted or not; null without `commit` or a workspace."
           },
           "interrupted": {
             "type": "boolean",
-            "description": "The host or its connection went away before the command ended. It is\nnever run again (§14.10)."
+            "description": "The command didn't end on its own: the caller went away (an\ninterrupt-mode steer, §14.6), which sends SIGINT and then SIGKILL, or\nthe host or its connection did first. It is never run again\n(§14.10)."
           },
           "output": {
             "type": "string",
@@ -4813,6 +5253,26 @@
             "type": "integer",
             "format": "int64",
             "description": "The entry the thread was rolled back to when it left this branch."
+          }
+        }
+      },
+      "Checkpoint": {
+        "type": "object",
+        "description": "`POST /v1/machines/{id}/checkpoint` (§13.11, §14.3).",
+        "required": [
+          "fs_id"
+        ],
+        "properties": {
+          "fs_before": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The head before it; null for the workspace's first snapshot."
+          },
+          "fs_id": {
+            "type": "string",
+            "description": "The new head snapshot; the same as `fs_before` when nothing changed."
           }
         }
       },
@@ -4868,6 +5328,13 @@
                 "type": "null"
               }
             ]
+          },
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Start from this snapshot (`fs_id`) of a machine in a project you can\nsee, in the same org; default: an empty workspace (§13.11)."
           },
           "memory_bytes": {
             "type": [
@@ -5804,6 +6271,14 @@
           "updated_at"
         ],
         "properties": {
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The branch of the workspace it mounts: a restore makes a new one."
+          },
           "created_at": {
             "type": "string",
             "format": "date-time"
@@ -5829,6 +6304,13 @@
             "format": "int64",
             "description": "Bumped on every change to what the machine should be.",
             "minimum": 0
+          },
+          "head": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its head snapshot: what it resumes from (§14.2)."
           },
           "host": {
             "type": [
@@ -5899,6 +6381,14 @@
           "updated_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "workspace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Its workspace (§13.11); null when the cluster's filesystem is off and\nits files stay on its host."
           }
         }
       },
@@ -5946,6 +6436,49 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "MachineSnapshot": {
+        "type": "object",
+        "description": "A snapshot in a machine's history (§14.8), newest first.",
+        "required": [
+          "fs_id",
+          "state",
+          "head"
+        ],
+        "properties": {
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The branch it was committed on."
+          },
+          "committed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "fs_id": {
+            "type": "string"
+          },
+          "head": {
+            "type": "boolean",
+            "description": "It is the machine's head."
+          },
+          "parent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "description": "`sealed` (only on the host that made it so far), `portable` (in the\nobject store) or `orphaned`."
           }
         }
       },
@@ -6222,6 +6755,19 @@
         "properties": {
           "name": {
             "type": "string"
+          }
+        }
+      },
+      "RestoreMachine": {
+        "type": "object",
+        "description": "`POST /v1/machines/{id}/restore` (§14.8).",
+        "required": [
+          "fs_id"
+        ],
+        "properties": {
+          "fs_id": {
+            "type": "string",
+            "description": "A snapshot in the machine's history."
           }
         }
       },

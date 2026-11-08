@@ -42,7 +42,7 @@
   project_editor?: Group,
   project_viewer?: Group,
 };
-    entity Thread in [Project, Role] {
+    entity Thread in [Project, Role, Group] {
       org_owner?: Group,
   org_admin?: Group,
   org_member?: Group,

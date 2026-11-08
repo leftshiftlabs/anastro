@@ -1,8 +1,9 @@
 // The machine API the tools call (§14.3, §15.5), in openapi-typescript's shape.
 //
-// The machine types come from ./cluster.d.ts. The paths below aren't in the
-// cluster API yet (checkpoints, diffs, restores and moves come with DWFS on
-// machines); they're written by hand from the spec until they are.
+// The machine types come from ./cluster.d.ts, generated from the cluster API.
+// Moves and diffs aren't in it yet (diffs need a worker host with the
+// workspace's key, §13.11); their paths are written by hand from the spec
+// until they are.
 
 import type { components } from "./cluster";
 
@@ -21,16 +22,8 @@ export interface MachinePaths {
     parameters: { query?: never; header?: never; path?: never; cookie?: never };
     post: Op<Id, never, { selector: string }, Machine>;
   };
-  "/v1/machines/{id}/checkpoint": {
-    parameters: { query?: never; header?: never; path?: never; cookie?: never };
-    post: Op<Id, never, never, { fs_id: string }>;
-  };
   "/v1/machines/{id}/diff": {
     parameters: { query?: never; header?: never; path?: never; cookie?: never };
     get: Op<Id, { from: string; to?: string }, never, { diff: string }>;
-  };
-  "/v1/machines/{id}/restore": {
-    parameters: { query?: never; header?: never; path?: never; cookie?: never };
-    post: Op<Id, never, { fs_id: string }, Machine>;
   };
 }
