@@ -58,6 +58,10 @@ let
   apiSocket = "/run/anastro-apid/api.sock";
   # machined pauses apid's writes through it at a Postgres cutover (§6.2).
   apidControlSocket = "/run/anastro-apid/control.sock";
+  # keyd (§13.13): machined forwards dwfs-key/1 streams to the first, apid
+  # asks the second for keys.
+  keydSocket = "/run/anastro-keyd/dwfs-key.sock";
+  keydAdminSocket = "/run/anastro-keyd/admin.sock";
   # `local` stores (§12.1) live here: Postgres archives into the backups one.
   objectsDir = "/var/lib/anastro-objects";
 
@@ -271,6 +275,11 @@ in
       home = cfg.stateDir;
     };
     users.groups.anastro = { };
+    users.users.anastro-keyd = {
+      isSystemUser = true;
+      group = "anastro-keyd";
+    };
+    users.groups.anastro-keyd = { };
     users.users.patroni = {
       isSystemUser = true;
       group = "patroni";
@@ -319,6 +328,7 @@ in
         ANASTRO_IDENTITIES_FILE = identitiesFile;
         ANASTRO_API_SOCKET = apiSocket;
         ANASTRO_APID_CONTROL_SOCKET = apidControlSocket;
+        ANASTRO_KEYD_FORWARD_SOCKET = keydSocket;
         ANASTRO_MANAGE_SERVICES = "true";
         ANASTRO_RUN_DIR = runDir;
         ANASTRO_SECRETS_DIR = cfg.secretsDir;
@@ -403,6 +413,56 @@ in
           "AF_INET6"
           "AF_UNIX"
         ];
+        # keyd's admin socket: new wrapped keys and org shreds (§13.13).
+        SupplementaryGroups = [ "anastro-keyd" ];
+      };
+    };
+
+    # §13.13: the built-in DWFS key provider. machined starts it with the
+    # filesystem on and provider = "builtin", and gives it the DWFS root key
+    # and the lease signing key as credentials (a drop-in it renders, with
+    # the database in HA mode). Locked memory, no core dumps, and no network
+    # but the database's (§16.1): runners reach it through machined's
+    # endpoint and a socket only root can use.
+    systemd.services.anastro-keyd = {
+      description = "Anastro DWFS key provider (keyd)";
+      after = [
+        "postgresql.service"
+        "patroni.service"
+        "anastro-apid.service"
+      ];
+      unitConfig.StartLimitIntervalSec = 0;
+      environment = {
+        ANASTRO_KEYD_SOCKET = keydSocket;
+        ANASTRO_KEYD_ADMIN_SOCKET = keydAdminSocket;
+        RUST_LOG = "info";
+      };
+      serviceConfig = hardening // {
+        ExecStart = "${anastrod} keyd";
+        User = "anastro-keyd";
+        Group = "anastro-keyd";
+        Restart = "always";
+        RestartSec = 2;
+        RuntimeDirectory = "anastro-keyd";
+        RuntimeDirectoryMode = "0750";
+        LimitMEMLOCK = "infinity";
+        LimitCORE = 0;
+        MemorySwapMax = 0;
+        ProtectProc = "invisible";
+        ProcSubset = "pid";
+        UMask = "0077";
+        # Under Patroni the drop-in allows the private network too.
+        IPAddressDeny = "any";
+        IPAddressAllow = [ "localhost" ];
+        RestrictAddressFamilies = [
+          "AF_UNIX"
+          "AF_INET"
+          "AF_INET6"
+        ];
+        SystemCallFilter = [
+          "@system-service"
+          "~@privileged"
+        ];
       };
     };
 
@@ -460,6 +520,14 @@ in
         include_if_exists = "${runDir}/postgresql.conf";
       };
     };
+    # keyd logs in as apid's role, from its own system user (§13.13).
+    services.postgresql.identMap = ''
+      anastro-db anastro anastro
+      anastro-db anastro-keyd anastro
+    '';
+    services.postgresql.authentication = ''
+      local anastro anastro peer map=anastro-db
+    '';
     systemd.targets.postgresql.wantedBy = lib.mkForce [ ];
     systemd.services.postgresql.serviceConfig.ReadWritePaths = [ objectsDir ];
 

@@ -7,6 +7,7 @@ mod node;
 mod orgs;
 mod remote;
 mod secrets;
+mod storage;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -269,6 +270,35 @@ enum Cmd {
         #[command(subcommand)]
         cmd: EtcdCmd,
     },
+    /// Object stores (§12).
+    Storage {
+        #[command(subcommand)]
+        cmd: StorageCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum StorageCmd {
+    /// Put, get, range-get, list and delete a probe object from a node, and
+    /// check the store's clock. For the workspaces store, also mint runners'
+    /// credentials and a presigned PUT, and prove neither can delete,
+    /// overwrite or leave its org's prefix (§12.3).
+    Test {
+        store: String,
+        /// Node to test from (default: the first that answers).
+        #[arg(short = 'n', long = "node")]
+        node: Option<String>,
+    },
+    /// Copy every object to another store, verified by BLAKE3, then point
+    /// the config's features at it and keep the old one read-only.
+    Migrate {
+        store: String,
+        #[arg(long)]
+        to: String,
+        /// Node to copy on: for a `local` store, the one that holds it.
+        #[arg(short = 'n', long = "node")]
+        node: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -432,7 +462,8 @@ enum SecretCmd {
     /// Print this age identity's recipient (creating the identity if needed),
     /// for [secrets] recipients.
     Identity,
-    /// Generate the cluster's own Postgres passwords the bundle lacks.
+    /// Generate the cluster's own Postgres passwords and DWFS keys the bundle
+    /// lacks.
     Init,
     /// Set a secret, from stdin or a prompt.
     Set { path: String },
@@ -823,6 +854,28 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             };
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
+        }
+        Cmd::Storage { cmd } => {
+            let session = open(cli.as_operator).await?;
+            let result = match cmd {
+                StorageCmd::Test { store, node } => {
+                    storage::test(&session, node.as_deref(), &store).await
+                }
+                StorageCmd::Migrate { store, to, node } => {
+                    let repo = Repo::load(&cli.dir)?;
+                    storage::migrate(&session, &repo, node.as_deref(), &store, &to)
+                        .await
+                        .map(|()| true)
+                }
+            };
+            session.close().await;
+            result.map(|ok| {
+                if ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            })
         }
         Cmd::Health { nodes } => {
             let session = open(cli.as_operator).await?;

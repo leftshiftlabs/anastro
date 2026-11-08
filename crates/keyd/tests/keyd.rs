@@ -1,0 +1,287 @@
+//! Needs Postgres: `just db-up`, then DATABASE_URL (set by `just test`).
+
+use std::sync::Arc;
+
+use anastro_agent_proto::dwfs_key::{KeyKind, UnwrapRequest, UnwrapResponse, WrappedKey};
+use anastro_agent_proto::lease::{LeaseClaims, LeaseMode, LeaseSigner};
+use anastro_db::{Db, PgPool};
+use anastro_iroh_transport::{EndpointId, Peer, SecretKey};
+use anastro_keyd::{Key, Keyd, admin_app, runner_app};
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use time::{Duration, OffsetDateTime};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+struct World {
+    keyd: Arc<Keyd>,
+    signer: LeaseSigner,
+    pool: PgPool,
+    runner: EndpointId,
+}
+
+async fn world(pool: PgPool) -> World {
+    let signer = LeaseSigner::from_hex(&"42".repeat(32)).unwrap();
+    let keyd = Keyd::new(
+        Db::from(pool.clone()),
+        Key::from_hex(&"07".repeat(32)).unwrap(),
+        signer.verifier(),
+    );
+    World {
+        keyd,
+        signer,
+        pool,
+        runner: SecretKey::generate().public(),
+    }
+}
+
+async fn org(pool: &PgPool) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query("insert into auth.orgs (id, name) values ($1, $2)")
+        .bind(id)
+        .bind(format!("org-{id}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    id
+}
+
+async fn call(app: axum::Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+impl World {
+    async fn generate(
+        &self,
+        org: Uuid,
+        kind: KeyKind,
+        lineage: Option<Uuid>,
+    ) -> (StatusCode, serde_json::Value) {
+        call(
+            admin_app(self.keyd.clone()),
+            Request::post(format!("/v1/orgs/{org}/keys"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "kind": kind, "lineage": lineage }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+    }
+
+    async fn wrapped(&self, org: Uuid, kind: KeyKind, lineage: Option<Uuid>) -> WrappedKey {
+        let (status, body) = self.generate(org, kind, lineage).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        serde_json::from_value(body).unwrap()
+    }
+
+    fn token(&self, org: Uuid, lineage: Uuid, mode: LeaseMode, ttl: Duration) -> String {
+        self.signer.sign(&LeaseClaims {
+            lease: Uuid::now_v7(),
+            org,
+            workspace: Uuid::now_v7(),
+            lineage,
+            mode,
+            epoch: 1,
+            runner: self.runner.to_string(),
+            expires_at: OffsetDateTime::now_utc() + ttl,
+        })
+    }
+
+    async fn unwrap(
+        &self,
+        from: EndpointId,
+        token: String,
+        keys: Vec<WrappedKey>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut req = Request::post("/v1/unwrap")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_string(&UnwrapRequest { token, keys }).unwrap(),
+            ))
+            .unwrap();
+        req.extensions_mut().insert(Peer(from));
+        call(runner_app(self.keyd.clone()), req).await
+    }
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn unwraps_only_what_the_lease_allows(pool: PgPool) {
+    let w = world(pool).await;
+    let org = org(&w.pool).await;
+    let lineage = Uuid::now_v7();
+    let ock = w.wrapped(org, KeyKind::Ock, None).await;
+    let lmk = w.wrapped(org, KeyKind::Lmk, Some(lineage)).await;
+    let rw = w.token(org, lineage, LeaseMode::Rw, Duration::seconds(60));
+
+    let (status, body) = w
+        .unwrap(w.runner, rw.clone(), vec![ock.clone(), lmk.clone()])
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let keys: UnwrapResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(keys.keys.len(), 2);
+    assert_ne!(keys.keys[0].key, keys.keys[1].key);
+    assert_eq!(keys.keys[1].lineage, Some(lineage));
+    // The same key every time.
+    let (_, again) = w.unwrap(w.runner, rw.clone(), vec![ock.clone()]).await;
+    assert_eq!(again["keys"][0]["key"], keys.keys[0].key.as_str());
+
+    // From another endpoint than the token's runner.
+    let (status, _) = w
+        .unwrap(
+            SecretKey::generate().public(),
+            rw.clone(),
+            vec![lmk.clone()],
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // An RO lease gets the LMK and not the OCK.
+    let ro = w.token(org, lineage, LeaseMode::Ro, Duration::seconds(60));
+    assert_eq!(
+        w.unwrap(w.runner, ro.clone(), vec![lmk.clone()]).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        w.unwrap(w.runner, ro, vec![ock.clone()]).await.0,
+        StatusCode::FORBIDDEN
+    );
+    // Another lineage's LMK, even relabeled as this one's.
+    let other = w.wrapped(org, KeyKind::Lmk, Some(Uuid::now_v7())).await;
+    assert_eq!(
+        w.unwrap(w.runner, rw.clone(), vec![other.clone()]).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let relabeled = WrappedKey {
+        lineage: Some(lineage),
+        ..other
+    };
+    assert_eq!(
+        w.unwrap(w.runner, rw.clone(), vec![relabeled]).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    // Another org's key under this org's lease.
+    let elsewhere = org_key(&w).await;
+    assert_eq!(
+        w.unwrap(w.runner, rw.clone(), vec![elsewhere]).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    // Expired, and signed by another key.
+    let expired = w.token(org, lineage, LeaseMode::Rw, Duration::seconds(-1));
+    assert_eq!(
+        w.unwrap(w.runner, expired, vec![lmk.clone()]).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let forged = LeaseSigner::from_hex(&"43".repeat(32))
+        .unwrap()
+        .sign(&LeaseClaims {
+            lease: Uuid::now_v7(),
+            org,
+            workspace: Uuid::now_v7(),
+            lineage,
+            mode: LeaseMode::Rw,
+            epoch: 1,
+            runner: w.runner.to_string(),
+            expires_at: OffsetDateTime::now_utc() + Duration::seconds(60),
+        });
+    assert_eq!(
+        w.unwrap(w.runner, forged, vec![lmk.clone()]).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Every unwrap that succeeded is on record.
+    let logged: (i64,) = sqlx::query_as(
+        "select count(*) from core.events where type = 'key.unwrapped' and subject = $1",
+    )
+    .bind(format!("org:{org}"))
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(logged.0, 3);
+
+    // Shredded: nothing unwraps, and no new key is made.
+    let (status, _) = call(
+        admin_app(w.keyd.clone()),
+        Request::delete(format!("/v1/orgs/{org}/kek"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(w.unwrap(w.runner, rw, vec![lmk]).await.0, StatusCode::GONE);
+    assert_eq!(
+        w.generate(org, KeyKind::Ock, None).await.0,
+        StatusCode::GONE
+    );
+}
+
+async fn org_key(w: &World) -> WrappedKey {
+    let other = org(&w.pool).await;
+    w.wrapped(other, KeyKind::Ock, None).await
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn every_org_gets_a_kek(pool: PgPool) {
+    let w = world(pool).await;
+    let (a, b) = (org(&w.pool).await, org(&w.pool).await);
+    w.keyd.sweep().await.unwrap();
+    let keks: Vec<(Uuid,)> = sqlx::query_as("select org_id from keyd.org_keks order by org_id")
+        .fetch_all(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(keks, [(a,), (b,)]);
+    // An org that doesn't exist gets none.
+    assert_eq!(
+        w.generate(Uuid::now_v7(), KeyKind::Ock, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    // An LMK needs its lineage; an OCK has none.
+    assert_eq!(
+        w.generate(a, KeyKind::Lmk, None).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        w.generate(a, KeyKind::Ock, Some(Uuid::now_v7())).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    // Another root key can't open them.
+    let stranger = Keyd::new(
+        Db::from(w.pool.clone()),
+        Key::from_hex(&"08".repeat(32)).unwrap(),
+        w.signer.verifier(),
+    );
+    let err = stranger.ensure_kek(a).await.err().unwrap();
+    assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn apid_reaches_keyd_over_its_socket(pool: PgPool) {
+    let w = world(pool).await;
+    let org = org(&w.pool).await;
+    let dir = std::env::temp_dir().join(format!("keyd-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("admin.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    tokio::spawn(axum::serve(listener, admin_app(w.keyd.clone())).into_future());
+
+    let admin = anastro_keyd::client::Admin::new(&socket);
+    let lineage = Uuid::now_v7();
+    let lmk = admin
+        .generate(org, KeyKind::Lmk, Some(lineage))
+        .await
+        .unwrap();
+    assert_eq!((lmk.kind, lmk.lineage), (KeyKind::Lmk, Some(lineage)));
+    let token = w.token(org, lineage, LeaseMode::Ro, Duration::seconds(60));
+    assert_eq!(w.unwrap(w.runner, token, vec![lmk]).await.0, StatusCode::OK);
+    admin.shred(org).await.unwrap();
+    let err = admin.shred(org).await.unwrap_err();
+    assert!(err.to_string().contains("404"), "{err}");
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -1252,6 +1252,134 @@
         ]
       }
     },
+    "/v1/storage/{store}/migrate": {
+      "post": {
+        "tags": [
+          "storage"
+        ],
+        "summary": "Copy every object of a store to another (§12.4), each read back and\ncompared by BLAKE3. Objects already there are left. Safe to run again;\n`anastroctl storage migrate` then points the config at the new store.",
+        "operationId": "migrate_store",
+        "parameters": [
+          {
+            "name": "store",
+            "in": "path",
+            "description": "The store to copy from",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StoreMigrateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoreMigrate"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such store in the node's config",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The node lacks a store's credentials, or the target is read-only",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Copying failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
+    "/v1/storage/{store}/test": {
+      "post": {
+        "tags": [
+          "storage"
+        ],
+        "summary": "Put, get, range-get, list and delete a probe object, and check the\nstore's clock. For the workspaces store (`filesystem.store`), also mint\nrunners' read-only credentials and a presigned PUT, and prove neither\ncan overwrite, delete or leave the org's prefix (§12.3).",
+        "operationId": "test_store",
+        "parameters": [
+          {
+            "name": "store",
+            "in": "path",
+            "description": "A `[storage.<name>]`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoreTest"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such store in the node's config",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The node lacks the store's credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:operator"
+        ]
+      }
+    },
     "/v1/upgrade": {
       "post": {
         "tags": [
@@ -2317,6 +2445,103 @@
           }
         }
       },
+      "StoreCheck": {
+        "type": "object",
+        "description": "One check of `POST /v1/storage/{store}/test`.",
+        "required": [
+          "name",
+          "ok"
+        ],
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      },
+      "StoreMigrate": {
+        "type": "object",
+        "description": "`POST /v1/storage/{store}/migrate`: every object copied, each verified by\nBLAKE3 against the source.",
+        "required": [
+          "node",
+          "from",
+          "to",
+          "copied",
+          "present",
+          "bytes"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "copied": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Objects copied.",
+            "minimum": 0
+          },
+          "from": {
+            "type": "string"
+          },
+          "node": {
+            "type": "string"
+          },
+          "present": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Objects the target already held, with the same contents.",
+            "minimum": 0
+          },
+          "to": {
+            "type": "string"
+          }
+        }
+      },
+      "StoreMigrateRequest": {
+        "type": "object",
+        "required": [
+          "to"
+        ],
+        "properties": {
+          "to": {
+            "type": "string",
+            "description": "The store to copy every object to."
+          }
+        }
+      },
+      "StoreTest": {
+        "type": "object",
+        "description": "What a node found testing a store (§12.4).",
+        "required": [
+          "node",
+          "store",
+          "checks"
+        ],
+        "properties": {
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StoreCheck"
+            }
+          },
+          "node": {
+            "type": "string"
+          },
+          "store": {
+            "type": "string"
+          }
+        }
+      },
       "Switchover": {
         "type": "object",
         "properties": {
@@ -2477,6 +2702,10 @@
     {
       "name": "postgres",
       "description": "This node's view of the database cluster"
+    },
+    {
+      "name": "storage",
+      "description": "Object stores: checks and migration (§12)"
     }
   ]
 }

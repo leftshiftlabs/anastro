@@ -11,7 +11,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use anastro_api_types::{SecretValues, SignedConfig};
-use anastro_config::required_secrets;
+use anastro_config::{required_secrets, wanted_secrets};
 use anastro_iroh_transport::{
     Client, Endpoint, EndpointAddr, EndpointId, Method, Peer, TransportAddr, UNSEAL_ALPN,
 };
@@ -55,6 +55,7 @@ async fn share(
         .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "no secrets here"))?;
     let values: BTreeMap<String, String> = required_secrets(&cfg)
         .into_iter()
+        .chain(wanted_secrets(&cfg))
         .filter_map(|p| Some((p.clone(), secrets.read(&p)?)))
         .collect();
     tracing::warn!(

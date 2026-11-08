@@ -477,31 +477,35 @@
       ]
     },
     "Store": {
+      "description": "A named object store (§12.1), referenced by `backup.store`,\n`filesystem.store` and `pidurable.payload_store`.",
       "type": "object",
       "properties": {
         "provider": {
           "$ref": "#/$defs/StoreProvider"
         },
         "account_id": {
+          "description": "`r2`: the Cloudflare account the bucket is in.",
           "type": [
             "string",
             "null"
           ]
         },
         "bucket": {
+          "description": "`r2`, `s3`.",
           "type": [
             "string",
             "null"
           ]
         },
         "prefix": {
+          "description": "`r2`, `s3`: every object goes under it, e.g. `pg/`. Ends with `/`.",
           "type": [
             "string",
             "null"
           ]
         },
         "endpoint": {
-          "description": "`s3`: the service endpoint, e.g. `https://s3.us-east-1.amazonaws.com`.",
+          "description": "`s3`: the service endpoint, e.g. `https://s3.us-east-1.amazonaws.com`\n(default: AWS's for `region`).",
           "type": [
             "string",
             "null"
@@ -509,6 +513,20 @@
         },
         "region": {
           "description": "`s3`: the bucket's region (default `us-east-1`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path_style": {
+          "description": "`s3`: address the bucket in the path (`<endpoint>/<bucket>/…`) rather\nthan the host name. Default true, which Garage, SeaweedFS and MinIO\nneed; AWS takes either.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "sts_role_arn": {
+          "description": "`s3`: the role runners' read-only credentials are minted from, with\nSTS `AssumeRole` and a session policy (§12.3). Required for the\nworkspaces store.",
           "type": [
             "string",
             "null"
@@ -542,6 +560,7 @@
           ]
         },
         "temp_credentials": {
+          "description": "How runners' read-only credentials are minted (§12.3).",
           "anyOf": [
             {
               "$ref": "#/$defs/TempCredentials"
@@ -550,6 +569,10 @@
               "type": "null"
             }
           ]
+        },
+        "read_only": {
+          "description": "Nothing writes to it: what `anastroctl storage migrate` leaves of the\nstore it copied from. No feature may use it.",
+          "type": "boolean"
         }
       },
       "additionalProperties": false,
@@ -569,17 +592,23 @@
       "type": "object",
       "properties": {
         "api_token": {
-          "$ref": "#/$defs/SecretRef"
+          "description": "`r2`: a Cloudflare API token that may create R2 temporary access\ncredentials for the bucket.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "max_ttl": {
-          "type": "string"
+          "description": "The longest a runner's credentials last, however long its lease.",
+          "type": "string",
+          "default": "1h"
         }
       },
-      "additionalProperties": false,
-      "required": [
-        "api_token",
-        "max_ttl"
-      ]
+      "additionalProperties": false
     },
     "Backup": {
       "type": "object",

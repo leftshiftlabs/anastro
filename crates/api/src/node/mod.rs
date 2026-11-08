@@ -15,6 +15,7 @@ mod reset;
 mod restore;
 mod secrets;
 pub mod services;
+mod storage;
 mod system;
 pub mod unseal;
 mod upgrade;
@@ -43,6 +44,7 @@ pub use services::spawn_converge;
         (name = "backups", description = "Postgres backups with WAL-G (§7)"),
         (name = "secrets", description = "The secrets a node holds (§8)"),
         (name = "postgres", description = "This node's view of the database cluster"),
+        (name = "storage", description = "Object stores: checks and migration (§12)"),
     ),
     components(schemas(anastro_api_types::Problem))
 )]
@@ -88,4 +90,5 @@ pub fn router() -> OpenApiRouter<NodeState> {
         .merge(upgrade::router())
         .merge(reset::router())
         .merge(postgres::router())
+        .merge(storage::router())
 }

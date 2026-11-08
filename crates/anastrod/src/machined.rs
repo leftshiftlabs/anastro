@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use anastro_agent_proto::dwfs_key::KEY_ALPN;
 use anastro_api::auth::{Identities, Snapshot, parse_snapshot};
 use anastro_api::node::install::install;
 use anastro_api::node::maintenance::Maintenance;
@@ -55,6 +56,11 @@ pub struct Args {
     /// Forward `anastro/api/1` streams to `apid` on this Unix socket.
     #[arg(long, env = "ANASTRO_API_SOCKET")]
     apid_socket: Option<PathBuf>,
+
+    /// Forward `dwfs-key/1` streams to `keyd` on this Unix socket, when the
+    /// node runs it (§13.13).
+    #[arg(long, env = "ANASTRO_KEYD_FORWARD_SOCKET")]
+    keyd_socket: Option<PathBuf>,
 
     /// `apid`'s control socket, to pause its writes at a Postgres cutover (§6.2).
     #[arg(
@@ -332,11 +338,18 @@ async fn serve(
     .await
     .context("binding iroh endpoint")?;
     let node = state.node.clone();
+    let keyd = state
+        .services
+        .iter()
+        .any(|(_, unit)| unit == services::KEYD);
     let unseal = anastro_api::node::unseal::app(state.clone());
     let app = anastro_api::node_app(state, Identities::Snapshot(net.identities.clone()));
     let mut handlers = vec![(iroh::NODE_ALPN, Handler::Router(app))];
     if let Some(socket) = args.apid_socket.clone().filter(|_| with_apid) {
         handlers.push((iroh::API_ALPN, Handler::Forward(socket)));
+    }
+    if let Some(socket) = args.keyd_socket.clone().filter(|_| with_apid && keyd) {
+        handlers.push((KEY_ALPN, Handler::Forward(socket)));
     }
     // Unsealed, it can unseal its peers (§8.4).
     if with_apid {

@@ -29,7 +29,7 @@ enum Role {
     /// Holds the cluster KEK; decrypts secrets for local consumers.
     Secretd,
     /// Built-in DWFS key provider.
-    Keyd,
+    Keyd(anastro_keyd::Args),
     /// 1Password resolver.
     Opd,
     /// iroh relay for enrolled endpoints, behind Cloudflare Tunnel (§11.3).
@@ -52,15 +52,17 @@ async fn main() -> anyhow::Result<()> {
         Role::Apid(args) => apid::run(args).await,
         Role::Relay(args) => relay::run(args).await,
         Role::Machined(args) => machined::run(*args).await,
+        Role::Keyd(args) => anastro_keyd::run(args, shutdown_signal()).await,
         other => {
             let name = match other {
                 Role::Schedd => "schedd",
                 Role::Secretd => "secretd",
-                Role::Keyd => "keyd",
                 Role::Opd => "opd",
                 Role::Hostagent => "hostagent",
                 Role::Dwfsd => "dwfsd",
-                Role::Apid(_) | Role::Relay(_) | Role::Machined(_) => unreachable!(),
+                Role::Apid(_) | Role::Relay(_) | Role::Machined(_) | Role::Keyd(_) => {
+                    unreachable!()
+                }
             };
             anyhow::bail!("role `{name}` is not implemented yet")
         }

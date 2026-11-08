@@ -291,22 +291,83 @@ impl Default for PostgresUpgrade {
     }
 }
 
+/// A named object store (§12.1), referenced by `backup.store`,
+/// `filesystem.store` and `pidurable.payload_store`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Store {
     pub provider: StoreProvider,
+    /// `r2`: the Cloudflare account the bucket is in.
     pub account_id: Option<String>,
+    /// `r2`, `s3`.
     pub bucket: Option<String>,
+    /// `r2`, `s3`: every object goes under it, e.g. `pg/`. Ends with `/`.
     pub prefix: Option<String>,
-    /// `s3`: the service endpoint, e.g. `https://s3.us-east-1.amazonaws.com`.
+    /// `s3`: the service endpoint, e.g. `https://s3.us-east-1.amazonaws.com`
+    /// (default: AWS's for `region`).
     pub endpoint: Option<String>,
     /// `s3`: the bucket's region (default `us-east-1`).
     pub region: Option<String>,
+    /// `s3`: address the bucket in the path (`<endpoint>/<bucket>/…`) rather
+    /// than the host name. Default true, which Garage, SeaweedFS and MinIO
+    /// need; AWS takes either.
+    pub path_style: Option<bool>,
+    /// `s3`: the role runners' read-only credentials are minted from, with
+    /// STS `AssumeRole` and a session policy (§12.3). Required for the
+    /// workspaces store.
+    pub sts_role_arn: Option<String>,
     /// Directory for `provider = "local"`.
     pub path: Option<String>,
     pub access_key_id: Option<SecretRef>,
     pub secret_access_key: Option<SecretRef>,
+    /// How runners' read-only credentials are minted (§12.3).
     pub temp_credentials: Option<TempCredentials>,
+    /// Nothing writes to it: what `anastroctl storage migrate` leaves of the
+    /// store it copied from. No feature may use it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+}
+
+impl Store {
+    /// Address buckets in the path: always for R2, by default for S3.
+    pub fn path_style(&self) -> bool {
+        self.provider == StoreProvider::R2 || self.path_style.unwrap_or(true)
+    }
+
+    /// The S3 API endpoint, without a trailing `/`.
+    pub fn s3_endpoint(&self) -> Option<String> {
+        match self.provider {
+            StoreProvider::R2 => Some(format!(
+                "https://{}.r2.cloudflarestorage.com",
+                self.account_id.as_deref()?
+            )),
+            StoreProvider::S3 => Some(match &self.endpoint {
+                Some(e) => e.trim_end_matches('/').to_owned(),
+                None => format!("https://s3.{}.amazonaws.com", self.region()),
+            }),
+            StoreProvider::Local => None,
+        }
+    }
+
+    /// The SigV4 region: `auto` for R2.
+    pub fn region(&self) -> &str {
+        match self.provider {
+            StoreProvider::R2 => "auto",
+            _ => self.region.as_deref().unwrap_or("us-east-1"),
+        }
+    }
+
+    pub fn prefix(&self) -> &str {
+        self.prefix.as_deref().unwrap_or("")
+    }
+
+    /// `temp_credentials.max_ttl`, default one hour.
+    pub fn max_temp_ttl(&self) -> std::time::Duration {
+        self.temp_credentials
+            .as_ref()
+            .and_then(|t| humantime::parse_duration(&t.max_ttl).ok())
+            .unwrap_or(std::time::Duration::from_secs(3600))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -320,8 +381,16 @@ pub enum StoreProvider {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TempCredentials {
-    pub api_token: SecretRef,
+    /// `r2`: a Cloudflare API token that may create R2 temporary access
+    /// credentials for the bucket.
+    pub api_token: Option<SecretRef>,
+    /// The longest a runner's credentials last, however long its lease.
+    #[serde(default = "default_max_ttl")]
     pub max_ttl: String,
+}
+
+fn default_max_ttl() -> String {
+    "1h".into()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

@@ -67,10 +67,60 @@ fn cross_field_rules() {
         [
             "cluster.control_plane",
             "filesystem.store",
+            "filesystem.store",
             "backup.policy.pitr_window",
             "backup.policy.base_backup",
             "backup.store"
         ]
+    );
+}
+
+#[test]
+fn storage_rules() {
+    let issues = |storage: &str| -> Vec<String> {
+        let toml =
+            format!("[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"a\"]\n{storage}");
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        validate(&cfg).into_iter().map(|i| i.path).collect()
+    };
+    let creds = "access_key_id = \"secret:s/a\"\nsecret_access_key = \"secret:s/b\"";
+    assert_eq!(
+        issues(&format!(
+            "[storage.a]\nprovider = \"s3\"\nbucket = \"b\"\nprefix = \"x/\"\n{creds}\n[storage.b]\nprovider = \"s3\"\nbucket = \"b\"\nprefix = \"x/y/\"\n[storage.c]\nprovider = \"s3\"\nbucket = \"b\"\nprefix = \"z/\""
+        )),
+        ["storage.b"]
+    );
+    assert_eq!(
+        issues(
+            "[storage.a]\nprovider = \"local\"\npath = \"/var/lib/anastro-objects/a\"\n[storage.b]\nprovider = \"local\"\npath = \"/var/lib/anastro-objects/ab\""
+        ),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        issues(
+            "[storage.a]\nprovider = \"r2\"\naccount_id = \"x\"\nbucket = \"b\"\nprefix = \"pg\"\nendpoint = \"https://e\"\naccess_key_id = \"secret:s/a\""
+        ),
+        ["storage.a.endpoint", "storage.a.prefix", "storage.a"]
+    );
+    // A workspaces store must be able to mint runners' credentials.
+    let fs = "[filesystem]\nenabled = true\nstore = \"w\"";
+    assert_eq!(
+        issues(&format!(
+            "[storage.w]\nprovider = \"r2\"\naccount_id = \"x\"\nbucket = \"w\"\n{creds}\n{fs}"
+        )),
+        ["filesystem.store"]
+    );
+    assert!(
+        issues(&format!(
+            "[storage.w]\nprovider = \"r2\"\naccount_id = \"x\"\nbucket = \"w\"\n{creds}\ntemp_credentials = {{ api_token = \"secret:s/t\" }}\n{fs}"
+        ))
+        .is_empty()
+    );
+    assert_eq!(
+        issues(&format!(
+            "[storage.w]\nprovider = \"s3\"\nbucket = \"w\"\n{creds}\nsts_role_arn = \"arn:aws:iam::1:role/r\"\nread_only = true\n{fs}"
+        )),
+        ["filesystem.store"]
     );
 }
 

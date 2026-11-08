@@ -9,11 +9,15 @@
 //!   terminals in a machine. `apid` dials it through `machined`'s endpoint, so
 //!   the host agent accepts only the endpoints in [`HeartbeatResponse::trusted`].
 //! - [`guest`]: the host agent and the guest agent, over vsock.
+//! - [`lease`] and [`dwfs_key`]: DWFS lease tokens, and the key provider
+//!   runners unwrap keys with (`dwfs-key/1`, §13.13).
 //!
 //! Both iroh protocols carry HTTP/1.1 over each QUIC bidirectional stream, as
 //! `anastro/api/1` does (§5.3), with JSON bodies.
 
+pub mod dwfs_key;
 pub mod guest;
+pub mod lease;
 
 use std::collections::BTreeMap;
 
@@ -168,11 +172,20 @@ pub struct ExecRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ExecEvent {
-    Stdout { data: String },
-    Stderr { data: String },
+    Stdout {
+        data: String,
+    },
+    Stderr {
+        data: String,
+    },
     /// `code` is null if the process was killed by a signal.
-    Exit { code: Option<i32>, signal: Option<i32> },
-    Error { message: String },
+    Exit {
+        code: Option<i32>,
+        signal: Option<i32>,
+    },
+    Error {
+        message: String,
+    },
 }
 
 /// `GET /v1/machines/{id}/terminal?rows=&cols=` on `anastro/host/1` upgrades

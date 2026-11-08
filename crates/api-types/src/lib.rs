@@ -1,6 +1,7 @@
 //! Request and response types shared by the server and generated clients.
 
 pub mod orgs;
+pub mod storage;
 
 use std::collections::BTreeMap;
 

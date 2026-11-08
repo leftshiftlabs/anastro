@@ -17,6 +17,7 @@ use tokio::process::Command;
 
 pub const APID: &str = "anastro-apid.service";
 pub const RELAY: &str = "anastro-relay.service";
+pub const KEYD: &str = "anastro-keyd.service";
 pub const PATRONI: &str = "patroni.service";
 /// The Patroni cluster of the other major, while a major upgrade runs (§6.5).
 pub const PATRONI_OTHER: &str = "patroni-other.service";
@@ -360,6 +361,36 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
     });
     services.push(("apid".into(), APID.into()));
 
+    // §13.13: the built-in key provider, given its keys as systemd
+    // credentials, which only it can read. Without them it doesn't run, and
+    // the node raises KeyProviderUnavailable.
+    if keyd_wanted(cfg) && keyd_missing(cfg, layout).is_empty() {
+        let secret = |p: &str| layout.secrets_dir.join(p).display().to_string();
+        let mut conf = format!(
+            "[Service]\nLoadCredential=root-key:{}\nLoadCredential=lease-key:{}\nEnvironment=ANASTRO_KEYD_ROOT_KEY_FILE=%d/root-key\nEnvironment=ANASTRO_KEYD_LEASE_KEY_FILE=%d/lease-key\n",
+            secret(anastro_config::DWFS_ROOT_KEY),
+            secret(anastro_config::DWFS_LEASE_SIGNING_KEY),
+        );
+        match ha.then(|| ha_dsn(&cluster)) {
+            Some(dsn) => conf.push_str(&format!(
+                "LoadCredential=db-password:{}\nEnvironment=ANASTRO_DATABASE_PASSWORD_FILE=%d/db-password\nEnvironment=\"ANASTRO_DATABASE_URL={dsn}\"\nIPAddressAllow={}\n",
+                secret("postgres/anastro"),
+                cidr.context("HA mode needs network.private.cidr")?,
+            )),
+            None => conf.push_str(
+                "Environment=\"ANASTRO_DATABASE_URL=postgres:///anastro?host=/run/postgresql&user=anastro\"\n",
+            ),
+        }
+        files.push(File {
+            path: layout.unit_dir.join(format!("{KEYD}.d/50-anastro.conf")),
+            content: conf,
+            mode: 0o644,
+            group: None,
+            unit: Some(KEYD),
+        });
+        services.push(("keyd".into(), KEYD.into()));
+    }
+
     if cfg.iroh.run_relay {
         let ip = ip.context("iroh.run_relay needs node.network.interfaces[0].addresses")?;
         let operators = run("relay-operators");
@@ -426,6 +457,26 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         },
         walg_prefix: prefix,
     })
+}
+
+/// The config has the filesystem on with the built-in key provider (§2.1).
+pub fn keyd_wanted(cfg: &Config) -> bool {
+    cfg.filesystem.enabled && cfg.filesystem.keys.provider == anastro_config::KeyProvider::Builtin
+}
+
+/// The secrets `keyd` needs that the node lacks (§13.13).
+pub fn keyd_missing(cfg: &Config, layout: &Layout) -> Vec<&'static str> {
+    let mut needs = vec![
+        anastro_config::DWFS_ROOT_KEY,
+        anastro_config::DWFS_LEASE_SIGNING_KEY,
+    ];
+    if ha(cfg) {
+        needs.push("postgres/anastro");
+    }
+    needs
+        .into_iter()
+        .filter(|p| !layout.secrets_dir.join(p).exists())
+        .collect()
 }
 
 /// `apid`'s DSN in HA mode: whichever node's Postgres takes writes (§6.2).
@@ -1058,6 +1109,44 @@ mod tests {
                 .iter()
                 .all(|f| !f.path.ends_with("patroni-other/patroni.yml"))
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn keyd_runs_with_its_keys() {
+        let dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(dir.join("postgres")).unwrap();
+        for s in ["superuser", "replication", "rewind", "restapi", "anastro"] {
+            std::fs::write(dir.join("postgres").join(s), "pw").unwrap();
+        }
+        let fs = "[storage.w]\nprovider = \"s3\"\nbucket = \"w\"\n[filesystem]\nenabled = true\nstore = \"w\"";
+        let cfg = cfg(r#""cp1", "cp2", "cp3""#, "cp2", fs);
+        let names =
+            |plan: &Plan| -> Vec<String> { plan.services.iter().map(|(n, _)| n.clone()).collect() };
+        // Without the DWFS keys, not at all.
+        let plan = plan(&cfg, &layout(&dir)).unwrap();
+        assert!(!names(&plan).contains(&"keyd".into()));
+        assert_eq!(
+            keyd_missing(&cfg, &layout(&dir)),
+            ["dwfs/root_key", "dwfs/lease_signing_key"]
+        );
+        std::fs::create_dir_all(dir.join("dwfs")).unwrap();
+        for s in ["root_key", "lease_signing_key"] {
+            std::fs::write(dir.join("dwfs").join(s), "00").unwrap();
+        }
+        let plan = super::plan(&cfg, &layout(&dir)).unwrap();
+        assert_eq!(names(&plan), ["etcd", "postgres", "apid", "keyd"]);
+        let conf = &file(&plan, "anastro-keyd.service.d/50-anastro.conf").content;
+        assert!(
+            conf.contains(&format!(
+                "LoadCredential=root-key:{}/dwfs/root_key\n",
+                dir.display()
+            )),
+            "{conf}"
+        );
+        assert!(conf.contains("Environment=ANASTRO_DATABASE_PASSWORD_FILE=%d/db-password\n"));
+        assert!(conf.contains("10.0.0.3:5432/anastro?target_session_attrs=read-write"));
+        assert!(conf.contains("IPAddressAllow=10.0.0.0/24\n"));
         std::fs::remove_dir_all(dir).ok();
     }
 
