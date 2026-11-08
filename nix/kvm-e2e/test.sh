@@ -5,7 +5,8 @@
 # anastroctl: create, bash (output, exit codes, env, failures, idempotency),
 # terminal, signal, the disk and the workspace across spin-down and resume,
 # checkpoints, history, restore, a machine from a snapshot, destroy, and the
-# host listing. Each step says what it checks; the first that fails stops it.
+# host listing; then test-threads.sh has threads drive machines. Each step
+# says what it checks; the first that fails stops it.
 #
 #   test.sh <container>
 set -euo pipefail
@@ -292,5 +293,7 @@ done
 run ctl bash "$m1" 'true'
 [ "$code" -ne 0 ] || fail "bash ran on a destroyed machine"
 expect 0 "$(ctl hosts list | awk '$1 == "node1" { print $3 }')" "node1's machines after destroy"
+
+"$(dirname "$0")/test-threads.sh" "$c" "$project"
 
 printf '\nkvm-e2e: all checks passed\n' >&2

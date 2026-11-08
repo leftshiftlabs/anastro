@@ -38,5 +38,18 @@ store   = "workspaces"
 [filesystem.keys]
 provider = "builtin"
 
+# Threads (test-threads.sh): the agents sidecar, its model calls through the
+# inference gateway to the lane's fake model (node.nix), linked as an API-key
+# account; with the keys in secrets.age.
+[pidurable]
+enabled     = true
+steer_grace = "2s"
+
+[threads]
+default_access = "full"
+
+[inference]
+enabled = true
+
 [secrets]
 recipients = ["age1cjkhn83rug0h5xlfddrlrlrfrx3uctufrkw9u8y9klq5mh28sqfq06sg6w"]   # nix/dev/age.key
