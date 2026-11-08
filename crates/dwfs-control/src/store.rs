@@ -1,0 +1,289 @@
+//! What DWFS needs from the workspaces store (§12): reads for the control
+//! plane, deletes for GC (root credentials, `schedd` only), and lease-scoped
+//! credentials for runners (§12.3). The R2 and S3 clients implement these
+//! traits; [`LocalStore`] serves `provider = "local"` and tests.
+
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+
+use anastro_api_types::dwfs::TempCredentials;
+use anyhow::{Context, bail};
+use async_trait::async_trait;
+use bytes::Bytes;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectMeta {
+    pub key: String,
+    pub size: u64,
+    pub last_modified: OffsetDateTime,
+}
+
+#[async_trait]
+pub trait ObjectStore: Send + Sync {
+    async fn get(&self, key: &str) -> anyhow::Result<Option<Bytes>>;
+    /// Bytes `start..end` of an object that exists.
+    async fn get_range(&self, key: &str, start: u64, end: u64) -> anyhow::Result<Bytes>;
+    async fn head(&self, key: &str) -> anyhow::Result<Option<ObjectMeta>>;
+    /// Every object whose key starts with `prefix`, sorted by key.
+    async fn list(&self, prefix: &str) -> anyhow::Result<Vec<ObjectMeta>>;
+    async fn put(&self, key: &str, bytes: Bytes) -> anyhow::Result<()>;
+    /// Deleting a missing object succeeds.
+    async fn delete(&self, key: &str) -> anyhow::Result<()>;
+}
+
+/// Mints what runners use to reach the store (§12.3): read-only credentials
+/// scoped to `o/<org>/`, and a presigned PUT per object key.
+#[async_trait]
+pub trait Credentials: Send + Sync {
+    async fn read_only(
+        &self,
+        org: Uuid,
+        expires_at: OffsetDateTime,
+    ) -> anyhow::Result<TempCredentials>;
+    async fn presign_put(&self, key: &str, expires_at: OffsetDateTime) -> anyhow::Result<String>;
+}
+
+/// A directory (`provider = "local"`, §12.1): single-node clusters and tests.
+#[derive(Debug, Clone)]
+pub struct LocalStore {
+    root: PathBuf,
+}
+
+impl LocalStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    fn path(&self, key: &str) -> anyhow::Result<PathBuf> {
+        let rel = Path::new(key);
+        if key.is_empty()
+            || key.ends_with('/')
+            || !rel.components().all(|c| matches!(c, Component::Normal(_)))
+        {
+            bail!("invalid object key {key:?}");
+        }
+        Ok(self.root.join(rel))
+    }
+}
+
+fn meta(key: String, md: &std::fs::Metadata) -> ObjectMeta {
+    ObjectMeta {
+        key,
+        size: md.len(),
+        last_modified: md
+            .modified()
+            .map(OffsetDateTime::from)
+            .unwrap_or(OffsetDateTime::UNIX_EPOCH),
+    }
+}
+
+#[async_trait]
+impl ObjectStore for LocalStore {
+    async fn get(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
+        match tokio::fs::read(self.path(key)?).await {
+            Ok(b) => Ok(Some(b.into())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("reading {key}")),
+        }
+    }
+
+    async fn get_range(&self, key: &str, start: u64, end: u64) -> anyhow::Result<Bytes> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        let mut f = tokio::fs::File::open(self.path(key)?)
+            .await
+            .with_context(|| format!("opening {key}"))?;
+        f.seek(std::io::SeekFrom::Start(start)).await?;
+        let mut buf = vec![0; end.saturating_sub(start) as usize];
+        f.read_exact(&mut buf)
+            .await
+            .with_context(|| format!("reading {key} {start}..{end}"))?;
+        Ok(buf.into())
+    }
+
+    async fn head(&self, key: &str) -> anyhow::Result<Option<ObjectMeta>> {
+        match tokio::fs::metadata(self.path(key)?).await {
+            Ok(md) if md.is_file() => Ok(Some(meta(key.to_owned(), &md))),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("stat {key}")),
+        }
+    }
+
+    async fn list(&self, prefix: &str) -> anyhow::Result<Vec<ObjectMeta>> {
+        let root = self.root.clone();
+        let prefix = prefix.to_owned();
+        tokio::task::spawn_blocking(move || {
+            // Walk from the deepest directory the prefix names.
+            let dir = match prefix.rfind('/') {
+                Some(i) => root.join(&prefix[..i]),
+                None => root.clone(),
+            };
+            let mut out = Vec::new();
+            let mut stack = vec![dir];
+            while let Some(dir) = stack.pop() {
+                let entries = match std::fs::read_dir(&dir) {
+                    Ok(e) => e,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
+                };
+                for entry in entries {
+                    let entry = entry?;
+                    let md = entry.metadata()?;
+                    let path = entry.path();
+                    if md.is_dir() {
+                        stack.push(path);
+                        continue;
+                    }
+                    let Ok(rel) = path.strip_prefix(&root) else {
+                        continue;
+                    };
+                    let key = rel.to_string_lossy().replace('\\', "/");
+                    if key.starts_with(&prefix) && !key.ends_with(".tmp") {
+                        out.push(meta(key, &md));
+                    }
+                }
+            }
+            out.sort_by(|a, b| a.key.cmp(&b.key));
+            Ok(out)
+        })
+        .await?
+    }
+
+    async fn put(&self, key: &str, bytes: Bytes) -> anyhow::Result<()> {
+        let path = self.path(key)?;
+        tokio::task::spawn_blocking(move || {
+            anastro_iroh_transport::write_atomic(&path, &bytes, 0o640)
+                .with_context(|| format!("writing {}", path.display()))
+        })
+        .await?
+    }
+
+    async fn delete(&self, key: &str) -> anyhow::Result<()> {
+        match tokio::fs::remove_file(self.path(key)?).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("deleting {key}")),
+        }
+    }
+}
+
+/// An in-memory store with settable timestamps, for tests.
+#[derive(Debug, Default)]
+pub struct MemoryStore {
+    objects: Mutex<BTreeMap<String, (Bytes, OffsetDateTime)>>,
+}
+
+impl MemoryStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Store `bytes` as if uploaded at `at`.
+    pub fn insert_at(&self, key: &str, bytes: impl Into<Bytes>, at: OffsetDateTime) {
+        self.lock().insert(key.to_owned(), (bytes.into(), at));
+    }
+
+    pub fn contains(&self, key: &str) -> bool {
+        self.lock().contains_key(key)
+    }
+
+    pub fn keys(&self) -> Vec<String> {
+        self.lock().keys().cloned().collect()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, (Bytes, OffsetDateTime)>> {
+        self.objects.lock().expect("store lock")
+    }
+}
+
+#[async_trait]
+impl ObjectStore for MemoryStore {
+    async fn get(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
+        Ok(self.lock().get(key).map(|(b, _)| b.clone()))
+    }
+
+    async fn get_range(&self, key: &str, start: u64, end: u64) -> anyhow::Result<Bytes> {
+        let objects = self.lock();
+        let (b, _) = objects
+            .get(key)
+            .with_context(|| format!("no object {key}"))?;
+        if start > end || end > b.len() as u64 {
+            bail!("{key}: range {start}..{end} past {}", b.len());
+        }
+        Ok(b.slice(start as usize..end as usize))
+    }
+
+    async fn head(&self, key: &str) -> anyhow::Result<Option<ObjectMeta>> {
+        Ok(self.lock().get(key).map(|(b, at)| ObjectMeta {
+            key: key.to_owned(),
+            size: b.len() as u64,
+            last_modified: *at,
+        }))
+    }
+
+    async fn list(&self, prefix: &str) -> anyhow::Result<Vec<ObjectMeta>> {
+        Ok(self
+            .lock()
+            .range(prefix.to_owned()..)
+            .take_while(|(k, _)| k.starts_with(prefix))
+            .map(|(k, (b, at))| ObjectMeta {
+                key: k.clone(),
+                size: b.len() as u64,
+                last_modified: *at,
+            })
+            .collect())
+    }
+
+    async fn put(&self, key: &str, bytes: Bytes) -> anyhow::Result<()> {
+        self.insert_at(key, bytes, OffsetDateTime::now_utc());
+        Ok(())
+    }
+
+    async fn delete(&self, key: &str) -> anyhow::Result<()> {
+        self.lock().remove(key);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_store() {
+        let dir = std::env::temp_dir().join(format!("dwfs-store-{}", Uuid::new_v4()));
+        let store = LocalStore::new(&dir);
+        store
+            .put("o/a/packs/p1", Bytes::from_static(b"hello"))
+            .await
+            .unwrap();
+        store
+            .put("o/a/snap/s1", Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+        store
+            .put("o/b/packs/p2", Bytes::from_static(b"y"))
+            .await
+            .unwrap();
+        assert_eq!(store.get("o/a/packs/p1").await.unwrap().unwrap(), "hello");
+        assert_eq!(store.get_range("o/a/packs/p1", 1, 3).await.unwrap(), "el");
+        assert_eq!(store.head("o/a/packs/p1").await.unwrap().unwrap().size, 5);
+        let keys: Vec<String> = store
+            .list("o/a/")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.key)
+            .collect();
+        assert_eq!(keys, ["o/a/packs/p1", "o/a/snap/s1"]);
+        assert_eq!(store.list("o/").await.unwrap().len(), 3);
+        store.delete("o/a/packs/p1").await.unwrap();
+        store.delete("o/a/packs/p1").await.unwrap();
+        assert!(store.get("o/a/packs/p1").await.unwrap().is_none());
+        assert!(store.get("../etc/passwd").await.is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+}

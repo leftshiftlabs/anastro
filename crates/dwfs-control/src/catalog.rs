@@ -1,0 +1,1385 @@
+//! Catalog operations behind `dwfs/1` (§13.7, §13.9, §13.10): workspaces and
+//! branches, leases and their epochs, the head CAS, locations, providers,
+//! retain sets and pins.
+//!
+//! Every function takes a connection and opens its own transaction on it, so
+//! a caller already in a transaction (a thread's tool call writing its
+//! checkpoint link, §14.5) gets a savepoint inside its own.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use anastro_api_types::dwfs::{CheckpointLink, CommitOutcome, LeaseMode, SnapshotState};
+use futures::future::BoxFuture;
+use sqlx::{Connection, PgConnection};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::ids::{ObjectId, PackId, SnapshotId, org_prefix};
+use crate::store::ObjectStore;
+use crate::token::LeaseClaims;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("no such {0}")]
+    NotFound(&'static str),
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    Forbidden(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("another runner holds the branch's lease until {until}")]
+    LeaseHeld { until: OffsetDateTime },
+    #[error("fenced: a newer lease holds the branch")]
+    Fenced,
+    #[error("{0}")]
+    Unavailable(String),
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+    #[error("object store: {0:#}")]
+    Store(anyhow::Error),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+fn invalid(e: impl std::fmt::Display) -> Error {
+    Error::Invalid(e.to_string())
+}
+
+/// `[filesystem.leases]` (§4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseTiming {
+    pub ttl: Duration,
+    pub renew_every: Duration,
+    pub pause_after: Duration,
+}
+
+impl Default for LeaseTiming {
+    fn default() -> Self {
+        Self {
+            ttl: Duration::from_secs(60),
+            renew_every: Duration::from_secs(15),
+            pause_after: Duration::from_secs(30),
+        }
+    }
+}
+
+impl LeaseTiming {
+    pub fn from_config(leases: &anastro_config::Leases) -> anyhow::Result<Self> {
+        let d = |name: &str, v: &str| {
+            humantime::parse_duration(v)
+                .map_err(|e| anyhow::anyhow!("filesystem.leases.{name}: {e}"))
+        };
+        Ok(Self {
+            ttl: d("ttl", &leases.ttl)?,
+            renew_every: d("renew_every", &leases.renew_every)?,
+            pause_after: d("pause_after", &leases.pause_after)?,
+        })
+    }
+}
+
+/// Writes a thread's checkpoint link in the head CAS's transaction (§14.5).
+/// The `threads` schema owns the table; `apid` registers the writer.
+pub trait LinkWriter: Send + Sync {
+    fn write<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        snapshot: &'a SnapshotId,
+        link: &'a CheckpointLink,
+    ) -> BoxFuture<'a, Result<(), sqlx::Error>>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewWorkspace {
+    pub workspace: Uuid,
+    pub lineage: Uuid,
+    pub branch: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Branch {
+    pub id: Uuid,
+    pub workspace: Uuid,
+    pub lineage: Uuid,
+    pub org: Uuid,
+    pub head: Option<SnapshotId>,
+    pub epoch: i64,
+    pub forked_from: Option<SnapshotId>,
+    pub retired: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lease {
+    pub id: Uuid,
+    pub org: Uuid,
+    pub workspace: Uuid,
+    pub lineage: Uuid,
+    pub branch: Option<Uuid>,
+    /// RO: the leased snapshot. RW: the head when granted.
+    pub snapshot: Option<SnapshotId>,
+    pub mode: LeaseMode,
+    pub epoch: i64,
+    pub runner: String,
+    pub expires_at: OffsetDateTime,
+    pub released: bool,
+}
+
+impl Lease {
+    pub fn claims(&self, now: OffsetDateTime) -> LeaseClaims {
+        LeaseClaims {
+            lease: self.id,
+            org: self.org,
+            workspace: self.workspace,
+            lineage: self.lineage,
+            branch: self.branch,
+            snapshot: if self.mode == LeaseMode::Ro {
+                self.snapshot.clone()
+            } else {
+                None
+            },
+            mode: self.mode,
+            epoch: self.epoch,
+            runner: self.runner.clone(),
+            iat: now.unix_timestamp(),
+            exp: self.expires_at.unix_timestamp(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    pub id: SnapshotId,
+    pub parent: Option<SnapshotId>,
+    pub epoch: i64,
+    pub state: SnapshotState,
+    pub format_version: String,
+    pub manifest_key: String,
+    pub org: Uuid,
+    pub workspace: Uuid,
+    pub lineage: Uuid,
+    pub branch: Option<Uuid>,
+    pub created_at: OffsetDateTime,
+    pub committed_at: Option<OffsetDateTime>,
+    pub portable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    Branch(Uuid),
+    Snapshot(SnapshotId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commit {
+    pub lease: Uuid,
+    pub expected_parent: Option<SnapshotId>,
+    pub epoch: i64,
+    pub snapshot: SnapshotId,
+    pub manifest_key: String,
+    pub format_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitResult {
+    pub outcome: CommitOutcome,
+    pub head: Option<SnapshotId>,
+    pub epoch: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Location {
+    pub id: ObjectId,
+    pub pack: PackId,
+    pub offset: u64,
+    pub len: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Usage {
+    pub org: Uuid,
+    pub workspace: Option<Uuid>,
+    pub referenced_bytes: i64,
+    pub exclusive_bytes: i64,
+    pub tombstoned_bytes: i64,
+    pub computed_at: OffsetDateTime,
+}
+
+pub(crate) fn mode(s: &str) -> LeaseMode {
+    s.parse().unwrap_or(LeaseMode::Ro)
+}
+
+pub(crate) fn state(s: &str) -> SnapshotState {
+    match s {
+        "portable" => SnapshotState::Portable,
+        "orphaned" => SnapshotState::Orphaned,
+        _ => SnapshotState::Sealed,
+    }
+}
+
+fn snapshot_id(s: String) -> SnapshotId {
+    s.try_into().expect("the catalog holds valid snapshot IDs")
+}
+
+fn pg_interval(d: Duration) -> f64 {
+    d.as_secs_f64()
+}
+
+/// Make sure the org has DWFS state (§13.9).
+pub async fn ensure_org(conn: &mut PgConnection, org: Uuid) -> Result<()> {
+    sqlx::query("insert into dwfs.orgs (org_id) values ($1) on conflict do nothing")
+        .bind(org)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// A new, empty workspace on a new lineage, with one branch
+/// (`Machine.Create` without an `fs_id`, §13.11).
+pub async fn create_workspace(
+    conn: &mut PgConnection,
+    org: Uuid,
+    name: &str,
+) -> Result<NewWorkspace> {
+    let mut tx = conn.begin().await?;
+    ensure_org(&mut tx, org).await?;
+    let lineage = Uuid::now_v7();
+    sqlx::query("insert into dwfs.lineages (id, org_id) values ($1, $2)")
+        .bind(lineage)
+        .bind(org)
+        .execute(&mut *tx)
+        .await?;
+    let out = insert_workspace(&mut tx, org, lineage, name, None).await?;
+    tx.commit().await?;
+    Ok(out)
+}
+
+/// A new workspace forked from a snapshot, in its lineage, so it shares the
+/// snapshot's tree and key (`Machine.Create({fs_id})`, §13.11).
+pub async fn fork_workspace(
+    conn: &mut PgConnection,
+    from: &SnapshotId,
+    name: &str,
+) -> Result<NewWorkspace> {
+    let mut tx = conn.begin().await?;
+    let snap = get_snapshot(&mut tx, from).await?;
+    let out = insert_workspace(&mut tx, snap.org, snap.lineage, name, Some(from)).await?;
+    tx.commit().await?;
+    Ok(out)
+}
+
+async fn insert_workspace(
+    conn: &mut PgConnection,
+    org: Uuid,
+    lineage: Uuid,
+    name: &str,
+    head: Option<&SnapshotId>,
+) -> Result<NewWorkspace> {
+    let workspace = Uuid::now_v7();
+    let branch = Uuid::now_v7();
+    sqlx::query(
+        "insert into dwfs.workspaces (id, org_id, lineage_id, name) values ($1, $2, $3, $4)",
+    )
+    .bind(workspace)
+    .bind(org)
+    .bind(lineage)
+    .bind(name)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "insert into dwfs.branches (id, workspace_id, head, forked_from) values ($1, $2, $3, $3)",
+    )
+    .bind(branch)
+    .bind(workspace)
+    .bind(head.map(SnapshotId::as_str))
+    .execute(&mut *conn)
+    .await?;
+    if let Some(head) = head {
+        revive(conn, std::slice::from_ref(head)).await?;
+    }
+    Ok(NewWorkspace {
+        workspace,
+        lineage,
+        branch,
+    })
+}
+
+/// `CreateBranch(from_snapshot)`: a new branch whose head is the snapshot
+/// (time travel, rollback, fork; §13.7). It starts at epoch 0: the first RW
+/// lease makes it 1.
+pub async fn create_branch(
+    conn: &mut PgConnection,
+    from: &SnapshotId,
+    workspace: Option<Uuid>,
+) -> Result<Branch> {
+    let mut tx = conn.begin().await?;
+    let snap = get_snapshot(&mut tx, from).await?;
+    let workspace = workspace.unwrap_or(snap.workspace);
+    let lineage: Option<(Uuid,)> =
+        sqlx::query_as("select lineage_id from dwfs.workspaces where id = $1")
+            .bind(workspace)
+            .fetch_optional(&mut *tx)
+            .await?;
+    match lineage {
+        None => return Err(Error::NotFound("workspace")),
+        Some((l,)) if l != snap.lineage => {
+            return Err(Error::Invalid(
+                "the snapshot belongs to another lineage than the workspace".into(),
+            ));
+        }
+        Some(_) => {}
+    }
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "insert into dwfs.branches (id, workspace_id, head, forked_from) values ($1, $2, $3, $3)",
+    )
+    .bind(id)
+    .bind(workspace)
+    .bind(from.as_str())
+    .execute(&mut *tx)
+    .await?;
+    revive(&mut tx, std::slice::from_ref(from)).await?;
+    tx.commit().await?;
+    Ok(Branch {
+        id,
+        workspace,
+        lineage: snap.lineage,
+        org: snap.org,
+        head: Some(from.clone()),
+        epoch: 0,
+        forked_from: Some(from.clone()),
+        retired: false,
+    })
+}
+
+/// A snapshot that just became a root again stops counting towards
+/// `delete_after` now, not at the next GC pass: a restore to any moment from
+/// now on finds its object (§13.14).
+async fn revive(conn: &mut PgConnection, ids: &[SnapshotId]) -> Result<()> {
+    let ids: Vec<&str> = ids.iter().map(SnapshotId::as_str).collect();
+    sqlx::query(
+        "update dwfs.snapshots set unreferenced_at = null \
+          where id = any($1) and unreferenced_at is not null",
+    )
+    .bind(&ids)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+type BranchRow = (Uuid, Uuid, Uuid, Option<String>, i64, Option<String>, bool);
+
+pub async fn get_branch(conn: &mut PgConnection, id: Uuid) -> Result<Branch> {
+    let row: Option<BranchRow> = sqlx::query_as(
+        "select b.workspace_id, w.lineage_id, w.org_id, b.head, b.epoch, b.forked_from, \
+             b.retired_at is not null from dwfs.branches b \
+             join dwfs.workspaces w on w.id = b.workspace_id where b.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await?;
+    let (workspace, lineage, org, head, epoch, forked_from, retired) =
+        row.ok_or(Error::NotFound("branch"))?;
+    Ok(Branch {
+        id,
+        workspace,
+        lineage,
+        org,
+        head: head.map(snapshot_id),
+        epoch,
+        forked_from: forked_from.map(snapshot_id),
+        retired,
+    })
+}
+
+/// Stop treating the branch's head and history as retention roots: its
+/// machine was destroyed (§13.11). Fences any writer.
+pub async fn retire_branch(conn: &mut PgConnection, branch: Uuid) -> Result<bool> {
+    let mut tx = conn.begin().await?;
+    let done = sqlx::query(
+        "update dwfs.branches set retired_at = now(), updated_at = now() \
+         where id = $1 and retired_at is null",
+    )
+    .bind(branch)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if done {
+        fence(&mut tx, branch).await?;
+    }
+    tx.commit().await?;
+    Ok(done)
+}
+
+/// Fence the branch's writer: bump its epoch and expire its leases, so its
+/// next CAS fails (a host that is `Lost`, §13.7). Returns the new epoch.
+pub async fn fence_branch(conn: &mut PgConnection, branch: Uuid) -> Result<i64> {
+    let mut tx = conn.begin().await?;
+    let epoch = fence(&mut tx, branch).await?;
+    tx.commit().await?;
+    Ok(epoch)
+}
+
+async fn fence(conn: &mut PgConnection, branch: Uuid) -> Result<i64> {
+    let (epoch,): (i64,) = sqlx::query_as(
+        "update dwfs.branches set epoch = epoch + 1, updated_at = now() where id = $1 returning epoch",
+    )
+    .bind(branch)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(Error::NotFound("branch"))?;
+    sqlx::query(
+        "update dwfs.leases set expires_at = least(expires_at, now()) \
+         where branch_id = $1 and released_at is null",
+    )
+    .bind(branch)
+    .execute(&mut *conn)
+    .await?;
+    Ok(epoch)
+}
+
+/// Let `runner` lease the workspace's branches (RW) or snapshots (RO). The
+/// scheduler grants the host it places a machine on.
+pub async fn grant(
+    conn: &mut PgConnection,
+    workspace: Uuid,
+    runner: &str,
+    mode: LeaseMode,
+    expires_at: Option<OffsetDateTime>,
+) -> Result<()> {
+    sqlx::query(
+        "insert into dwfs.grants (workspace_id, runner, mode, expires_at) values ($1, $2, $3, $4) \
+         on conflict (workspace_id, runner) do update set mode = excluded.mode, expires_at = excluded.expires_at",
+    )
+    .bind(workspace)
+    .bind(runner)
+    .bind(mode.as_str())
+    .bind(expires_at)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub async fn revoke_grant(conn: &mut PgConnection, workspace: Uuid, runner: &str) -> Result<bool> {
+    Ok(
+        sqlx::query("delete from dwfs.grants where workspace_id = $1 and runner = $2")
+            .bind(workspace)
+            .bind(runner)
+            .execute(conn)
+            .await?
+            .rows_affected()
+            == 1,
+    )
+}
+
+async fn check_grant(
+    conn: &mut PgConnection,
+    workspace: Uuid,
+    runner: &str,
+    want: LeaseMode,
+) -> Result<()> {
+    let granted: Option<(String,)> = sqlx::query_as(
+        "select mode from dwfs.grants where workspace_id = $1 and runner = $2 \
+         and (expires_at is null or expires_at > now())",
+    )
+    .bind(workspace)
+    .bind(runner)
+    .fetch_optional(conn)
+    .await?;
+    match granted.map(|(m,)| mode(&m)) {
+        Some(LeaseMode::Rw) => Ok(()),
+        Some(LeaseMode::Ro) if want == LeaseMode::Ro => Ok(()),
+        _ => Err(Error::Forbidden(format!(
+            "this runner may not take {} leases on the workspace",
+            want.as_str()
+        ))),
+    }
+}
+
+/// Whether `runner` may read the lineage's metadata: it holds a grant on one
+/// of its workspaces or an unreleased lease in it.
+pub async fn may_read(conn: &mut PgConnection, runner: &str, lineage: Uuid) -> Result<bool> {
+    let (ok,): (bool,) = sqlx::query_as(
+        "select exists (select from dwfs.grants g join dwfs.workspaces w on w.id = g.workspace_id \
+                         where w.lineage_id = $1 and g.runner = $2 \
+                           and (g.expires_at is null or g.expires_at > now())) \
+             or exists (select from dwfs.leases where lineage_id = $1 and runner = $2 and released_at is null)",
+    )
+    .bind(lineage)
+    .bind(runner)
+    .fetch_one(conn)
+    .await?;
+    Ok(ok)
+}
+
+macro_rules! lease_columns {
+    () => {
+        " id, org_id, workspace_id, lineage_id, branch_id, snapshot_id, mode, epoch, runner, \
+         expires_at, released_at is not null "
+    };
+}
+
+type LeaseRow = (
+    Uuid,
+    Uuid,
+    Uuid,
+    Uuid,
+    Option<Uuid>,
+    Option<String>,
+    String,
+    i64,
+    String,
+    OffsetDateTime,
+    bool,
+);
+
+fn lease(row: LeaseRow) -> Lease {
+    let (id, org, workspace, lineage, branch, snapshot, m, epoch, runner, expires_at, released) =
+        row;
+    Lease {
+        id,
+        org,
+        workspace,
+        lineage,
+        branch,
+        snapshot: snapshot.map(snapshot_id),
+        mode: mode(&m),
+        epoch,
+        runner,
+        expires_at,
+        released,
+    }
+}
+
+/// `AcquireLease(branch | snapshot, mode)` for `runner` (§13.7).
+///
+/// RW bumps the branch's epoch under the branch's row lock, so no two RW
+/// leases share an epoch, and fences whoever held it before. It fails while
+/// another runner's lease is unexpired. A writer that let its lease expire
+/// without releasing it (a lost host) loses its head too, if that isn't
+/// Portable: the new writer starts at the last Portable snapshot, and the
+/// rest become Orphaned (a forced move).
+pub async fn acquire_lease(
+    conn: &mut PgConnection,
+    runner: &str,
+    target: &Target,
+    want: LeaseMode,
+    timing: LeaseTiming,
+) -> Result<Lease> {
+    match (want, target) {
+        (LeaseMode::Rw, Target::Branch(b)) => acquire_rw(conn, runner, *b, timing).await,
+        (LeaseMode::Rw, Target::Snapshot(_)) => Err(Error::Invalid(
+            "an RW lease is on a branch: create one from the snapshot first".into(),
+        )),
+        (LeaseMode::Ro, Target::Snapshot(s)) => acquire_ro(conn, runner, s, timing).await,
+        (LeaseMode::Ro, Target::Branch(b)) => {
+            let head = get_branch(conn, *b)
+                .await?
+                .head
+                .ok_or_else(|| Error::Conflict("the branch has no snapshot yet".into()))?;
+            acquire_ro(conn, runner, &head, timing).await
+        }
+    }
+}
+
+async fn acquire_rw(
+    conn: &mut PgConnection,
+    runner: &str,
+    branch: Uuid,
+    timing: LeaseTiming,
+) -> Result<Lease> {
+    let mut tx = conn.begin().await?;
+    let row: Option<(Uuid, Uuid, Uuid, Option<String>, i64, bool)> = sqlx::query_as(
+        "select b.workspace_id, w.org_id, w.lineage_id, b.head, b.epoch, b.retired_at is not null \
+         from dwfs.branches b join dwfs.workspaces w on w.id = b.workspace_id \
+         where b.id = $1 for update of b",
+    )
+    .bind(branch)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (workspace, org, lineage, mut head, epoch, retired) =
+        row.ok_or(Error::NotFound("branch"))?;
+    if retired {
+        return Err(Error::Conflict("the branch is retired".into()));
+    }
+    check_grant(&mut tx, workspace, runner, LeaseMode::Rw).await?;
+
+    let last: Option<(String, OffsetDateTime, bool)> = sqlx::query_as(
+        "select runner, expires_at, released_at is not null from dwfs.leases \
+         where branch_id = $1 and mode = 'rw' order by epoch desc limit 1",
+    )
+    .bind(branch)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let now = OffsetDateTime::now_utc();
+    if let Some((holder, until, released)) = &last {
+        if !released && *until > now && holder != runner {
+            return Err(Error::LeaseHeld { until: *until });
+        }
+        if !released && *until <= now && holder != runner {
+            head = rewind_to_portable(&mut tx, head).await?;
+        }
+    }
+
+    let epoch = epoch + 1;
+    sqlx::query("update dwfs.branches set epoch = $2, head = $3, updated_at = now() where id = $1")
+        .bind(branch)
+        .bind(epoch)
+        .bind(&head)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "update dwfs.leases set released_at = now() \
+         where branch_id = $1 and mode = 'rw' and released_at is null",
+    )
+    .bind(branch)
+    .execute(&mut *tx)
+    .await?;
+    let id = Uuid::new_v4();
+    let row: LeaseRow = sqlx::query_as(concat!(
+        "insert into dwfs.leases (id, org_id, workspace_id, lineage_id, branch_id, snapshot_id, mode, epoch, runner, expires_at) \
+         values ($1, $2, $3, $4, $5, $6, 'rw', $7, $8, now() + make_interval(secs => $9)) returning",
+        lease_columns!()
+    ))
+    .bind(id)
+    .bind(org)
+    .bind(workspace)
+    .bind(lineage)
+    .bind(branch)
+    .bind(&head)
+    .bind(epoch)
+    .bind(runner)
+    .bind(pg_interval(timing.ttl))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(lease(row))
+}
+
+/// The nearest Portable snapshot at or above `head`; the ones skipped become
+/// Orphaned.
+async fn rewind_to_portable(
+    conn: &mut PgConnection,
+    mut head: Option<String>,
+) -> Result<Option<String>> {
+    while let Some(id) = head.clone() {
+        let (parent, portable): (Option<String>, bool) = sqlx::query_as(
+            "select parent, portable_at is not null from dwfs.snapshots where id = $1",
+        )
+        .bind(&id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if portable {
+            break;
+        }
+        tracing::warn!(
+            snapshot = id,
+            "forced move: orphaning a snapshot that never became portable"
+        );
+        sqlx::query(
+            "update dwfs.snapshots set state = 'orphaned', orphaned_at = coalesce(orphaned_at, now()) \
+             where id = $1",
+        )
+        .bind(&id)
+        .execute(&mut *conn)
+        .await?;
+        head = parent;
+    }
+    Ok(head)
+}
+
+async fn acquire_ro(
+    conn: &mut PgConnection,
+    runner: &str,
+    snapshot: &SnapshotId,
+    timing: LeaseTiming,
+) -> Result<Lease> {
+    let mut tx = conn.begin().await?;
+    let snap = get_snapshot(&mut tx, snapshot).await?;
+    if !snap.portable {
+        return Err(Error::Conflict(
+            "read-only leases are on Portable snapshots; this one isn't yet".into(),
+        ));
+    }
+    check_grant(&mut tx, snap.workspace, runner, LeaseMode::Ro).await?;
+    revive(&mut tx, std::slice::from_ref(snapshot)).await?;
+    let row: LeaseRow = sqlx::query_as(concat!(
+        "insert into dwfs.leases (id, org_id, workspace_id, lineage_id, snapshot_id, mode, epoch, runner, expires_at) \
+         values ($1, $2, $3, $4, $5, 'ro', $6, $7, now() + make_interval(secs => $8)) returning",
+        lease_columns!()
+    ))
+    .bind(Uuid::new_v4())
+    .bind(snap.org)
+    .bind(snap.workspace)
+    .bind(snap.lineage)
+    .bind(snapshot.as_str())
+    .bind(snap.epoch)
+    .bind(runner)
+    .bind(pg_interval(timing.ttl))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(lease(row))
+}
+
+/// The caller's lease, released or not.
+pub async fn get_lease(conn: &mut PgConnection, runner: &str, id: Uuid) -> Result<Lease> {
+    let row: Option<LeaseRow> = sqlx::query_as(concat!(
+        "select",
+        lease_columns!(),
+        "from dwfs.leases where id = $1 and runner = $2"
+    ))
+    .bind(id)
+    .bind(runner)
+    .fetch_optional(conn)
+    .await?;
+    row.map(lease).ok_or(Error::NotFound("lease"))
+}
+
+/// The caller's lease, if it hasn't been released; with `rw`, only an RW one.
+pub async fn held_lease(
+    conn: &mut PgConnection,
+    runner: &str,
+    id: Uuid,
+    rw: bool,
+) -> Result<Lease> {
+    let l = get_lease(conn, runner, id).await?;
+    if l.released {
+        return Err(Error::Conflict("the lease was released".into()));
+    }
+    if rw && l.mode != LeaseMode::Rw {
+        return Err(Error::Forbidden("this needs an RW lease".into()));
+    }
+    Ok(l)
+}
+
+/// `RenewLease`: extend it by the TTL. An RW lease renews as long as no newer
+/// lease took the branch, even after it expired (§13.7: a runner that
+/// couldn't renew in time resumes once it can).
+pub async fn renew_lease(
+    conn: &mut PgConnection,
+    runner: &str,
+    id: Uuid,
+    timing: LeaseTiming,
+) -> Result<Lease> {
+    let mut tx = conn.begin().await?;
+    let l = held_lease(&mut tx, runner, id, false).await?;
+    if let Some(branch) = l.branch {
+        let (epoch,): (i64,) =
+            sqlx::query_as("select epoch from dwfs.branches where id = $1 for share")
+                .bind(branch)
+                .fetch_one(&mut *tx)
+                .await?;
+        if epoch != l.epoch {
+            return Err(Error::Fenced);
+        }
+    }
+    let row: LeaseRow = sqlx::query_as(concat!(
+        "update dwfs.leases set expires_at = now() + make_interval(secs => $2) where id = $1 returning",
+        lease_columns!()
+    ))
+    .bind(id)
+    .bind(pg_interval(timing.ttl))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(lease(row))
+}
+
+/// `ReleaseLease`. Releasing twice is fine.
+pub async fn release_lease(conn: &mut PgConnection, runner: &str, id: Uuid) -> Result<()> {
+    let l = get_lease(conn, runner, id).await?;
+    if !l.released {
+        sqlx::query(
+            "update dwfs.leases set released_at = now() where id = $1 and released_at is null",
+        )
+        .bind(l.id)
+        .execute(conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Whether the RW lease still holds its branch's epoch.
+pub async fn current(conn: &mut PgConnection, lease: &Lease) -> Result<bool> {
+    let Some(branch) = lease.branch else {
+        return Ok(!lease.released);
+    };
+    let (epoch,): (i64,) = sqlx::query_as("select epoch from dwfs.branches where id = $1")
+        .bind(branch)
+        .fetch_one(conn)
+        .await?;
+    Ok(!lease.released && epoch == lease.epoch)
+}
+
+fn check_manifest_key(org: Uuid, snapshot: &SnapshotId, key: &str) -> Result<()> {
+    let prefix = format!("{}snap/", org_prefix(org));
+    if key.starts_with(&prefix) && key.contains(snapshot.as_str()) && !key.contains("..") {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!(
+            "manifest_key must be under {prefix} and name the snapshot"
+        )))
+    }
+}
+
+/// `CommitSnapshot` (§13.7, §13.9): the head CAS, in one transaction with the
+/// lease check and the checkpoint link.
+///
+/// `ok` is durable: a retry of a commit that already moved the head (its
+/// answer lost) is `ok` again. On `conflict` or `fenced` the snapshot is kept
+/// as Orphaned, so a fenced writer's work is recoverable with `AdoptOrphan`.
+pub async fn commit_snapshot(
+    conn: &mut PgConnection,
+    runner: &str,
+    c: &Commit,
+    link: Option<(&dyn LinkWriter, &CheckpointLink)>,
+) -> Result<CommitResult> {
+    if !crate::format::supported(&c.format_version) {
+        return Err(Error::Invalid(format!(
+            "unsupported format version {}",
+            c.format_version
+        )));
+    }
+    let mut tx = conn.begin().await?;
+    let l = get_lease(&mut tx, runner, c.lease).await?;
+    let branch = l
+        .branch
+        .ok_or_else(|| Error::Forbidden("commits need an RW lease".into()))?;
+    check_manifest_key(l.org, &c.snapshot, &c.manifest_key)?;
+    let (head, epoch): (Option<String>, i64) =
+        sqlx::query_as("select head, epoch from dwfs.branches where id = $1 for update")
+            .bind(branch)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    let existing: Option<(Uuid, Option<Uuid>, bool)> = sqlx::query_as(
+        "select lineage_id, branch_id, committed_at is not null from dwfs.snapshots where id = $1",
+    )
+    .bind(c.snapshot.as_str())
+    .fetch_optional(&mut *tx)
+    .await?;
+    match existing {
+        Some((lineage, _, _)) if lineage != l.lineage => {
+            return Err(Error::Invalid(
+                "that snapshot belongs to another lineage".into(),
+            ));
+        }
+        Some((_, Some(b), true)) if b == branch => {
+            return Ok(CommitResult {
+                outcome: CommitOutcome::Ok,
+                head: head.map(snapshot_id),
+                epoch,
+            });
+        }
+        Some(_) => {}
+        None => {
+            let parent_known = match &c.expected_parent {
+                None => true,
+                Some(p) => {
+                    sqlx::query_as::<_, (i32,)>("select 1 from dwfs.snapshots where id = $1")
+                        .bind(p.as_str())
+                        .fetch_optional(&mut *tx)
+                        .await?
+                        .is_some()
+                }
+            };
+            if parent_known {
+                sqlx::query(
+                    "insert into dwfs.snapshots (id, org_id, lineage_id, workspace_id, branch_id, parent, epoch, state, format_version, manifest_key) \
+                     values ($1, $2, $3, $4, $5, $6, $7, 'sealed', $8, $9)",
+                )
+                .bind(c.snapshot.as_str())
+                .bind(l.org)
+                .bind(l.lineage)
+                .bind(l.workspace)
+                .bind(branch)
+                .bind(c.expected_parent.as_ref().map(SnapshotId::as_str))
+                .bind(c.epoch)
+                .bind(&c.format_version)
+                .bind(&c.manifest_key)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+    }
+
+    // The CAS (§13.9), with the lease check in the same statement.
+    let moved: Option<(Uuid,)> = sqlx::query_as(
+        "update dwfs.branches b set head = $2, updated_at = now() \
+          where b.id = $1 and b.head is not distinct from $3 and b.epoch = $4 \
+            and exists (select from dwfs.leases l where l.id = $5 and l.branch_id = b.id \
+                        and l.epoch = b.epoch and l.runner = $6 and l.mode = 'rw' and l.released_at is null) \
+         returning b.id",
+    )
+    .bind(branch)
+    .bind(c.snapshot.as_str())
+    .bind(c.expected_parent.as_ref().map(SnapshotId::as_str))
+    .bind(c.epoch)
+    .bind(c.lease)
+    .bind(runner)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if moved.is_some() {
+        sqlx::query(
+            "update dwfs.snapshots s set committed_at = now(), branch_id = $2, orphaned_at = null, \
+                    state = case when s.portable_at is not null then 'portable' else 'sealed' end \
+              where s.id = $1",
+        )
+        .bind(c.snapshot.as_str())
+        .bind(branch)
+        .execute(&mut *tx)
+        .await?;
+        record_provider(&mut tx, &c.snapshot, runner).await?;
+        if let Some((writer, link)) = link {
+            writer.write(&mut tx, &c.snapshot, link).await?;
+        }
+        tx.commit().await?;
+        return Ok(CommitResult {
+            outcome: CommitOutcome::Ok,
+            head: Some(c.snapshot.clone()),
+            epoch,
+        });
+    }
+
+    let fenced = l.released || l.epoch != epoch || c.epoch != epoch;
+    sqlx::query(
+        "update dwfs.snapshots set state = 'orphaned', orphaned_at = coalesce(orphaned_at, now()) \
+         where id = $1 and committed_at is null",
+    )
+    .bind(c.snapshot.as_str())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(CommitResult {
+        outcome: if fenced {
+            CommitOutcome::Fenced
+        } else {
+            CommitOutcome::Conflict
+        },
+        head: head.map(snapshot_id),
+        epoch,
+    })
+}
+
+/// `MarkPortable`: the snapshot's packs, ref manifest and object are in the
+/// store. Never before its parent (§13.7). With a store, the snapshot object
+/// must be there. Returns whether it changed; a Sealed snapshot that becomes
+/// Portable emits `snapshot.portable` (§13.11).
+pub async fn mark_portable(
+    conn: &mut PgConnection,
+    runner: &str,
+    lease: Uuid,
+    snapshot: &SnapshotId,
+    store: Option<&dyn ObjectStore>,
+) -> Result<bool> {
+    let l = held_lease(conn, runner, lease, true).await?;
+    let snap = get_snapshot(conn, snapshot).await?;
+    if snap.lineage != l.lineage {
+        return Err(Error::Forbidden(
+            "the snapshot is in another lineage than the lease".into(),
+        ));
+    }
+    if snap.portable {
+        return Ok(false);
+    }
+    if let Some(parent) = &snap.parent
+        && !get_snapshot(conn, parent).await?.portable
+    {
+        return Err(Error::Conflict(format!(
+            "its parent {parent} isn't Portable yet"
+        )));
+    }
+    if let Some(store) = store
+        && store
+            .head(&snap.manifest_key)
+            .await
+            .map_err(Error::Store)?
+            .is_none()
+    {
+        return Err(Error::Conflict(format!(
+            "{} isn't in the store yet",
+            snap.manifest_key
+        )));
+    }
+    let mut tx = conn.begin().await?;
+    let (state,): (String,) = sqlx::query_as(
+        "update dwfs.snapshots set portable_at = now(), \
+                state = case when state = 'sealed' then 'portable' else state end \
+          where id = $1 returning state",
+    )
+    .bind(snapshot.as_str())
+    .fetch_one(&mut *tx)
+    .await?;
+    if state == "portable" {
+        anastro_db::emit_event(
+            &mut *tx,
+            "snapshot.portable",
+            &format!("snapshot:{snapshot}"),
+            serde_json::json!({
+                "org": snap.org,
+                "workspace": snap.workspace,
+                "branch": snap.branch,
+            }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
+macro_rules! snapshot_columns {
+    () => {
+        " id, parent, epoch, state, format_version, manifest_key, org_id, workspace_id, \
+         lineage_id, branch_id, created_at, committed_at, portable_at is not null "
+    };
+}
+
+type SnapshotRow = (
+    String,
+    Option<String>,
+    i64,
+    String,
+    String,
+    String,
+    Uuid,
+    Uuid,
+    Uuid,
+    Option<Uuid>,
+    OffsetDateTime,
+    Option<OffsetDateTime>,
+    bool,
+);
+
+fn snapshot(row: SnapshotRow) -> Snapshot {
+    let (
+        id,
+        parent,
+        epoch,
+        st,
+        format_version,
+        manifest_key,
+        org,
+        workspace,
+        lineage,
+        branch,
+        created_at,
+        committed_at,
+        portable,
+    ) = row;
+    Snapshot {
+        id: snapshot_id(id),
+        parent: parent.map(snapshot_id),
+        epoch,
+        state: state(&st),
+        format_version,
+        manifest_key,
+        org,
+        workspace,
+        lineage,
+        branch,
+        created_at,
+        committed_at,
+        portable,
+    }
+}
+
+pub async fn get_snapshot(conn: &mut PgConnection, id: &SnapshotId) -> Result<Snapshot> {
+    let row: Option<SnapshotRow> = sqlx::query_as(concat!(
+        "select",
+        snapshot_columns!(),
+        "from dwfs.snapshots where id = $1"
+    ))
+    .bind(id.as_str())
+    .fetch_optional(conn)
+    .await?;
+    row.map(snapshot).ok_or(Error::NotFound("snapshot"))
+}
+
+pub async fn find_snapshot(conn: &mut PgConnection, id: &SnapshotId) -> Result<Option<Snapshot>> {
+    match get_snapshot(conn, id).await {
+        Ok(s) => Ok(Some(s)),
+        Err(Error::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+async fn record_provider(
+    conn: &mut PgConnection,
+    snapshot: &SnapshotId,
+    runner: &str,
+) -> Result<()> {
+    sqlx::query(
+        "insert into dwfs.provider_hints (snapshot_id, runner) values ($1, $2) \
+         on conflict (snapshot_id, runner) do update set reported_at = now()",
+    )
+    .bind(snapshot.as_str())
+    .bind(runner)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// `ReportProvider`: the caller holds the snapshot's packs, for peers (§13.8).
+pub async fn report_provider(
+    conn: &mut PgConnection,
+    runner: &str,
+    lease: Uuid,
+    snapshot: &SnapshotId,
+) -> Result<()> {
+    let l = held_lease(conn, runner, lease, false).await?;
+    if get_snapshot(conn, snapshot).await?.lineage != l.lineage {
+        return Err(Error::Forbidden(
+            "the snapshot is in another lineage than the lease".into(),
+        ));
+    }
+    record_provider(conn, snapshot, runner).await
+}
+
+/// Runners that sealed, mounted or reported the snapshot in the last day,
+/// newest first.
+pub async fn providers(
+    conn: &mut PgConnection,
+    snapshot: &SnapshotId,
+    except: &str,
+) -> Result<Vec<String>> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "select runner from dwfs.provider_hints where snapshot_id = $1 and runner <> $2 \
+         and reported_at > now() - interval '1 day' order by reported_at desc limit 8",
+    )
+    .bind(snapshot.as_str())
+    .bind(except)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().map(|(r,)| r).collect())
+}
+
+/// Note uploads of these packs: each refreshes the pack's timestamp, so GC's
+/// grace protects it (§13.12), and brings a tombstoned pack back. Fails for a
+/// pack GC is deleting right now.
+pub async fn touch_packs(conn: &mut PgConnection, org: Uuid, packs: &[PackId]) -> Result<()> {
+    if packs.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<&str> = packs.iter().map(PackId::as_str).collect();
+    let deleting: Vec<(String,)> = sqlx::query_as(
+        "insert into dwfs.packs (org_id, id) select $1, unnest($2::text[]) \
+         on conflict (org_id, id) do update set written_at = now(), \
+             state = case when dwfs.packs.state = 'tombstoned' then 'live' else dwfs.packs.state end, \
+             state_changed_at = case when dwfs.packs.state = 'tombstoned' then now() else dwfs.packs.state_changed_at end \
+         returning id, state",
+    )
+    .bind(org)
+    .bind(&ids)
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .filter_map(|(id, state): (String, String)| (state == "deleting").then_some((id,)))
+    .collect();
+    if let Some((id,)) = deleting.first() {
+        return Err(Error::Conflict(format!(
+            "pack {id} is being deleted; upload it again in a minute"
+        )));
+    }
+    Ok(())
+}
+
+/// `RegisterLocations` (§13.7 step 2). An ID that already has a location
+/// keeps it, unless that pack is on its way out.
+pub async fn register_locations(
+    conn: &mut PgConnection,
+    runner: &str,
+    lease: Uuid,
+    locations: &[Location],
+) -> Result<()> {
+    let l = held_lease(conn, runner, lease, true).await?;
+    let mut seen = HashSet::new();
+    let locations: Vec<&Location> = locations.iter().filter(|l| seen.insert(l.id)).collect();
+    let mut packs: Vec<PackId> = locations.iter().map(|l| l.pack.clone()).collect();
+    packs.sort();
+    packs.dedup();
+    let mut tx = conn.begin().await?;
+    touch_packs(&mut tx, l.org, &packs).await?;
+    let ids: Vec<Vec<u8>> = locations.iter().map(|l| l.id.0.to_vec()).collect();
+    let pack_ids: Vec<&str> = locations.iter().map(|l| l.pack.as_str()).collect();
+    let offsets: Vec<i64> = locations
+        .iter()
+        .map(|l| i64::try_from(l.offset).map_err(invalid))
+        .collect::<Result<_>>()?;
+    let lens: Vec<i32> = locations
+        .iter()
+        .map(|l| match i32::try_from(l.len) {
+            Ok(n) if n > 0 => Ok(n),
+            _ => Err(Error::Invalid("len must be 1..2^31".into())),
+        })
+        .collect::<Result<_>>()?;
+    sqlx::query(
+        "insert into dwfs.locations (org_id, id, pack_id, \"offset\", len) \
+         select $1, * from unnest($2::bytea[], $3::text[], $4::int8[], $5::int4[]) \
+         on conflict (org_id, id) do update \
+             set pack_id = excluded.pack_id, \"offset\" = excluded.\"offset\", len = excluded.len \
+           where exists (select from dwfs.packs p where p.org_id = dwfs.locations.org_id \
+                           and p.id = dwfs.locations.pack_id and p.state <> 'live')",
+    )
+    .bind(l.org)
+    .bind(&ids)
+    .bind(&pack_ids)
+    .bind(&offsets)
+    .bind(&lens)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Most IDs one lookup takes.
+pub const MAX_LOOKUP: usize = 50_000;
+
+/// `LookupLocations` in the lease's org: only IDs in live packs (§13.12), so
+/// a runner never dedups against a pack GC may delete.
+pub async fn lookup_locations(
+    conn: &mut PgConnection,
+    runner: &str,
+    lease: Uuid,
+    ids: &[ObjectId],
+) -> Result<Vec<Location>> {
+    if ids.len() > MAX_LOOKUP {
+        return Err(Error::Invalid(format!(
+            "at most {MAX_LOOKUP} IDs per lookup"
+        )));
+    }
+    let l = held_lease(conn, runner, lease, false).await?;
+    lookup(conn, l.org, ids).await
+}
+
+pub(crate) async fn lookup(
+    conn: &mut PgConnection,
+    org: Uuid,
+    ids: &[ObjectId],
+) -> Result<Vec<Location>> {
+    let raw: Vec<Vec<u8>> = ids.iter().map(|i| i.0.to_vec()).collect();
+    let rows: Vec<(Vec<u8>, String, i64, i32)> = sqlx::query_as(
+        "select l.id, l.pack_id, l.\"offset\", l.len from dwfs.locations l \
+         join dwfs.packs p on p.org_id = l.org_id and p.id = l.pack_id \
+         where l.org_id = $1 and l.id = any($2) and p.state = 'live'",
+    )
+    .bind(org)
+    .bind(&raw)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, pack, offset, len)| Location {
+            id: ObjectId::from_slice(&id).expect("32-byte ID"),
+            pack: pack.try_into().expect("valid pack ID"),
+            offset: offset as u64,
+            len: len as u32,
+        })
+        .collect())
+}
+
+/// `PutRetainSet` (§13.11): a publication at or below the stored `seq` is
+/// rejected.
+pub async fn put_retain_set(
+    conn: &mut PgConnection,
+    workspace: Uuid,
+    publisher: &str,
+    seq: i64,
+    snapshots: &[SnapshotId],
+) -> Result<()> {
+    revive(conn, snapshots).await?;
+    let ids: Vec<&str> = snapshots.iter().map(SnapshotId::as_str).collect();
+    let done = sqlx::query(
+        "insert into dwfs.retain_sets (workspace_id, publisher, seq, snapshot_ids) values ($1, $2, $3, $4) \
+         on conflict (workspace_id, publisher) do update \
+             set seq = excluded.seq, snapshot_ids = excluded.snapshot_ids, updated_at = now() \
+           where dwfs.retain_sets.seq < excluded.seq",
+    )
+    .bind(workspace)
+    .bind(publisher)
+    .bind(seq)
+    .bind(&ids)
+    .execute(conn)
+    .await?
+    .rows_affected();
+    if done == 0 {
+        return Err(Error::Conflict(format!(
+            "seq {seq} isn't above the stored one"
+        )));
+    }
+    Ok(())
+}
+
+/// Grant check for calls about a workspace that aren't under a lease.
+pub async fn require_grant(conn: &mut PgConnection, workspace: Uuid, runner: &str) -> Result<()> {
+    check_grant(conn, workspace, runner, LeaseMode::Ro).await
+}
+
+/// A pin is a retention root until unpinned (§13.11). `owner` is a subject
+/// (`user:<id>`, `runner:<endpoint>`).
+pub async fn pin(
+    conn: &mut PgConnection,
+    snapshot: &SnapshotId,
+    owner: &str,
+    note: Option<&str>,
+) -> Result<()> {
+    get_snapshot(conn, snapshot).await?;
+    revive(conn, std::slice::from_ref(snapshot)).await?;
+    sqlx::query(
+        "insert into dwfs.pins (snapshot_id, owner, note) values ($1, $2, $3) \
+         on conflict (snapshot_id, owner) do update set note = excluded.note",
+    )
+    .bind(snapshot.as_str())
+    .bind(owner)
+    .bind(note)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub async fn unpin(conn: &mut PgConnection, snapshot: &SnapshotId, owner: &str) -> Result<bool> {
+    Ok(
+        sqlx::query("delete from dwfs.pins where snapshot_id = $1 and owner = $2")
+            .bind(snapshot.as_str())
+            .bind(owner)
+            .execute(conn)
+            .await?
+            .rows_affected()
+            == 1,
+    )
+}
+
+/// Usage as of the last GC pass, for a workspace or (without one) its org.
+pub async fn usage(
+    conn: &mut PgConnection,
+    org: Uuid,
+    workspace: Option<Uuid>,
+) -> Result<Option<Usage>> {
+    let row: Option<(i64, i64, i64, OffsetDateTime)> = sqlx::query_as(
+        "select referenced_bytes, exclusive_bytes, tombstoned_bytes, computed_at from dwfs.usage \
+         where org_id = $1 and workspace_id is not distinct from $2",
+    )
+    .bind(org)
+    .bind(workspace)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|(r, e, t, at)| Usage {
+        org,
+        workspace,
+        referenced_bytes: r,
+        exclusive_bytes: e,
+        tombstoned_bytes: t,
+        computed_at: at,
+    }))
+}
+
+pub async fn workspace_org(conn: &mut PgConnection, workspace: Uuid) -> Result<(Uuid, Uuid)> {
+    let row: Option<(Uuid, Uuid)> =
+        sqlx::query_as("select org_id, lineage_id from dwfs.workspaces where id = $1")
+            .bind(workspace)
+            .fetch_optional(conn)
+            .await?;
+    row.ok_or(Error::NotFound("workspace"))
+}

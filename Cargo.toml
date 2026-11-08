@@ -14,13 +14,17 @@ anastro-api = { path = "crates/api" }
 anastro-api-types = { path = "crates/api-types" }
 anastro-config = { path = "crates/config" }
 anastro-db = { path = "crates/db" }
+anastro-dwfs-control = { path = "crates/dwfs-control" }
 anastro-iroh-transport = { path = "crates/iroh-transport" }
 anastro-telemetry = { path = "crates/telemetry" }
 
 anyhow = "1"
+async-trait = "0.1"
+blake3 = "1"
 cedar-policy = "4"
 axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
+proptest = "1"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
