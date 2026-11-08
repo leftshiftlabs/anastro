@@ -101,6 +101,8 @@ fn spawn_agent(dir: &Path, image: &Path) -> tokio::process::Child {
         .args(["--supervisor", "detached"])
         .args(["--machine-network", "10.213.0.0/24"])
         .args(["--max-memory", "4G"])
+        // No vm_disk: a capped filesystem image of its own.
+        .args(["--vm-dir-cap", "2G"])
         .env("RUST_LOG", "info")
         .kill_on_drop(true)
         .spawn()
@@ -262,7 +264,8 @@ async fn machines_on_kvm() {
     assert_eq!(registered.node, "node1");
     assert!(inv.hypervisor.starts_with("cloud-hypervisor"), "{inv:?}");
     assert_eq!(inv.environments, ["base"]);
-    assert!(inv.cpus > 0 && inv.memory_bytes <= 4 << 30 && inv.disk_bytes > 0);
+    assert!(inv.cpus > 0 && inv.memory_bytes <= 4 << 30);
+    assert!(inv.disk_bytes > 1 << 30 && inv.disk_bytes <= 2 << 30, "the capped image");
 
     // A machine.
     let m = Uuid::new_v4();
@@ -493,4 +496,5 @@ async fn machines_on_kvm() {
 
     agent.start_kill().unwrap();
     agent.wait().await.unwrap();
+    let _ = std::process::Command::new("umount").arg(dir.join("vms")).status();
 }
