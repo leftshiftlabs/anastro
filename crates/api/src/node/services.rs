@@ -10,12 +10,19 @@ use std::os::unix::fs::{PermissionsExt, chown};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anastro_config::{Config, Role, SyncMode};
+use anastro_config::{AccessMode, Config, PiDatabase, Role, SyncMode};
 use anyhow::{Context, bail};
 use serde_json::json;
 use tokio::process::Command;
 
 pub const APID: &str = "anastro-apid.service";
+/// The Pi Durable sidecar (§14.9).
+pub const AGENTS: &str = "anastro-agents.service";
+/// Where the sidecar listens; only apid on this node calls it.
+pub const AGENTS_LISTEN: &str = "127.0.0.1:7445";
+/// apid's socket for the sidecar (thread tokens, §17.4), in a directory only
+/// apid and the sidecar's group can enter.
+pub const AGENTS_API_SOCKET: &str = "/run/anastro-agents-api/apid.sock";
 pub const RELAY: &str = "anastro-relay.service";
 pub const PATRONI: &str = "patroni.service";
 /// The Patroni cluster of the other major, while a major upgrade runs (§6.5).
@@ -351,6 +358,51 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         });
     }
 
+    // §14.9: threads run in the agents sidecar beside apid. It shares apid's
+    // database role for now.
+    let agents = cfg.pidurable.enabled && cfg.pidurable.database == PiDatabase::Builtin;
+    if agents {
+        apid_env.push(("ANASTRO_AGENTS_URL", format!("http://{AGENTS_LISTEN}")));
+        apid_env.push(("ANASTRO_AGENTS_SOCKET", AGENTS_API_SOCKET.into()));
+        apid_env.push((
+            "ANASTRO_THREADS_DEFAULT_ACCESS",
+            match cfg.threads.default_access {
+                AccessMode::Full => "full",
+                AccessMode::Supervised => "supervised",
+            }
+            .into(),
+        ));
+        let (host, port) = AGENTS_LISTEN.split_once(':').expect("host:port");
+        let mut env = vec![
+            ("ANASTRO_AGENTS_HOST", host.to_owned()),
+            ("ANASTRO_AGENTS_PORT", port.to_owned()),
+            ("ANASTRO_APID_AGENTS_SOCKET", AGENTS_API_SOCKET.to_owned()),
+        ];
+        if let Some((_, url)) = apid_env.iter().find(|(k, _)| *k == "ANASTRO_DATABASE_URL") {
+            env.push(("ANASTRO_DATABASE_URL", url.clone()));
+        }
+        if ha {
+            files.push(File {
+                path: run("agents/db-password"),
+                content: secret("postgres/anastro")?,
+                mode: 0o640,
+                group: Some("anastro-agents"),
+                unit: Some(AGENTS),
+            });
+            env.push((
+                "ANASTRO_DATABASE_PASSWORD_FILE",
+                run("agents/db-password").to_string_lossy().into_owned(),
+            ));
+        }
+        files.push(File {
+            path: run("agents/agents.env"),
+            content: env_file(&env),
+            mode: 0o640,
+            group: Some("anastro-agents"),
+            unit: Some(AGENTS),
+        });
+    }
+
     files.push(File {
         path: run("apid/apid.env"),
         content: env_file(&apid_env),
@@ -359,6 +411,9 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         unit: Some(APID),
     });
     services.push(("apid".into(), APID.into()));
+    if agents {
+        services.push(("agents".into(), AGENTS.into()));
+    }
 
     if cfg.iroh.run_relay {
         let ip = ip.context("iroh.run_relay needs node.network.interfaces[0].addresses")?;
@@ -1150,5 +1205,37 @@ mod tests {
             "max_connections = 250\n"
         );
         assert!(plan.patroni_url().is_none());
+    }
+
+    #[test]
+    fn threads_run_the_agents_sidecar() {
+        let plan = plan(
+            &cfg(
+                r#""cp2""#,
+                "cp2",
+                "[pidurable]\nenabled = true\n[threads]\ndefault_access = \"full\"",
+            ),
+            &layout(Path::new("/nonexistent")),
+        )
+        .unwrap();
+        let names: Vec<_> = plan.services.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["postgres", "apid", "agents"]);
+        let apid = &file(&plan, "apid.env").content;
+        assert!(
+            apid.contains("ANASTRO_AGENTS_URL=\"http://127.0.0.1:7445\""),
+            "{apid}"
+        );
+        assert!(
+            apid.contains("ANASTRO_THREADS_DEFAULT_ACCESS=\"full\""),
+            "{apid}"
+        );
+        let agents = file(&plan, "agents.env");
+        assert_eq!(agents.group, Some("anastro-agents"));
+        assert!(agents.content.contains(
+            "ANASTRO_DATABASE_URL=\"postgres:///anastro?host=/run/postgresql&user=anastro\""
+        ));
+        assert!(agents.content.contains(&format!(
+            "ANASTRO_APID_AGENTS_SOCKET=\"{AGENTS_API_SOCKET}\""
+        )));
     }
 }

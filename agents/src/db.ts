@@ -7,23 +7,15 @@ export type TxSql = postgres.TransactionSql<{ bigint: number }>;
 export type Executor = Sql | TxSql;
 
 /**
- * Connect from a libpq-style URL. A `host=` query parameter naming a directory
- * is a Unix socket, as the local Postgres uses (`postgres:///anastro?host=/run/postgresql`).
+ * Connect from a libpq-style URL: a `host=` query parameter naming a directory is a Unix socket, as the local
+ * Postgres uses (`postgres:///anastro?host=/run/postgresql`); otherwise postgres.js takes the URL as it is,
+ * including several hosts and `target_session_attrs=read-write` (§6.2).
  */
 export function connect(url: string, options: { max?: number; password?: string } = {}): Sql {
-  const parsed = new URL(url);
-  const socketDir = parsed.searchParams.get("host");
-  const user = parsed.searchParams.get("user") ?? (decodeURIComponent(parsed.username) || undefined);
-  const database = decodeURIComponent(parsed.pathname.replace(/^\//, "")) || undefined;
-  return postgres({
-    ...(socketDir?.startsWith("/")
-      ? { path: `${socketDir}/.s.PGSQL.${parsed.port || 5432}` }
-      : { host: parsed.hostname || "localhost", port: Number(parsed.port || 5432) }),
-    user,
-    database,
-    password: options.password ?? (decodeURIComponent(parsed.password) || undefined),
+  const common = {
     max: options.max ?? 10,
     onnotice: () => {},
+    ...(options.password !== undefined ? { password: options.password } : {}),
     // IDs and sequences are bigint; Pi Durable keeps them inside the safe integer range.
     types: {
       bigint: {
@@ -33,5 +25,16 @@ export function connect(url: string, options: { max?: number; password?: string 
         parse: (x: string) => Number(x),
       },
     },
+  };
+  const socketDir = /[?&]host=(\/[^&]*)/.exec(url)?.[1];
+  if (socketDir === undefined) return postgres(url, common) as Sql;
+  const parsed = new URL(url);
+  const user = parsed.searchParams.get("user") ?? (decodeURIComponent(parsed.username) || undefined);
+  const database = decodeURIComponent(parsed.pathname.replace(/^\//, "")) || undefined;
+  return postgres({
+    ...common,
+    path: `${decodeURIComponent(socketDir)}/.s.PGSQL.${parsed.port || 5432}`,
+    user,
+    database,
   }) as Sql;
 }
