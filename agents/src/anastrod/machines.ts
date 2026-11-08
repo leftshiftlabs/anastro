@@ -1,9 +1,8 @@
 // The machine API the tools call (§14.3, §15.5), in openapi-typescript's shape.
 //
 // The machine types come from ./cluster.d.ts, generated from the cluster API.
-// Moves and diffs aren't in it yet (diffs need a worker host with the
-// workspace's key, §13.11); their paths are written by hand from the spec
-// until they are.
+// Diffs aren't in it yet (they need a worker host with the workspace's key,
+// §13.11); their path is written by hand from the spec until they are.
 
 import type { components } from "./cluster";
 
@@ -18,10 +17,6 @@ type Op<Path, Query, Body, Res> = {
 type Id = { id: string };
 
 export interface MachinePaths {
-  "/v1/machines/{id}/move": {
-    parameters: { query?: never; header?: never; path?: never; cookie?: never };
-    post: Op<Id, never, { selector: string }, Machine>;
-  };
   "/v1/machines/{id}/diff": {
     parameters: { query?: never; header?: never; path?: never; cookie?: never };
     get: Op<Id, { from: string; to?: string }, never, { diff: string }>;

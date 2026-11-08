@@ -1,7 +1,9 @@
 //! Worker hosts (§2.3, §9.6): what the scheduler places machines on.
 
 use anastro_api_types::Problem;
-use anastro_api_types::machines::{Host, HostInventory, HostState, MachineResources};
+use anastro_api_types::machines::{
+    Host, HostDrain, HostInventory, HostState, MachineResources, Unmovable,
+};
 use anastro_db::Db;
 use anastro_db::machines as db;
 use axum::extract::{Path, State};
@@ -20,6 +22,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(get_host))
         .routes(routes!(cordon_host))
         .routes(routes!(uncordon_host))
+        .routes(routes!(drain_host))
 }
 
 pub(super) fn host(h: db::Host, single_node: bool) -> Host {
@@ -65,7 +68,7 @@ pub(super) fn host(h: db::Host, single_node: bool) -> Host {
 }
 
 /// A host by ID or by its node's name.
-async fn find(db: &Db, host: &str) -> Result<db::Host, ApiError> {
+pub(super) async fn find(db: &Db, host: &str) -> Result<db::Host, ApiError> {
     let found = match host.parse::<Uuid>() {
         Ok(id) => db::get_host(db, id).await?,
         Err(_) => db::host_by_node(db, host).await?,
@@ -145,6 +148,45 @@ async fn uncordon_host(
     Path(id): Path<String>,
 ) -> Result<Json<Host>, ApiError> {
     set_cordon(&state, &principal, &id, false).await
+}
+
+/// Drain a host (§9.6): cordon it, and move each machine it runs to another
+/// host, gracefully (§13.7): each keeps running until a host has room for
+/// it, then checkpoints and boots there from its head. A machine without a
+/// workspace can't move, and holds the drain. Idempotent: ask again to see
+/// how far it got; the host is drained when nothing is left in either list.
+#[utoipa::path(
+    post,
+    path = "/v1/hosts/{host}/drain",
+    tag = "hosts",
+    operation_id = "drain_host",
+    extensions(("x-roles" = json!(["cluster:operator"]))),
+    params(("host" = String, Path, description = "Host ID or node name")),
+    responses((status = 200, body = HostDrain), (status = 404, body = Problem))
+)]
+async fn drain_host(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Result<Json<HostDrain>, ApiError> {
+    let db = database(&state)?;
+    let h = find(db, &id).await?;
+    let (moving, stuck) = db::drain(db, h.id, &principal.subject()).await?;
+    Ok(Json(HostDrain {
+        host: host(
+            find(db, &h.id.to_string()).await?,
+            db::single_node(db).await?,
+        ),
+        moving: moving.into_iter().map(super::machines::machine).collect(),
+        unmovable: stuck
+            .into_iter()
+            .map(|u| Unmovable {
+                machine: u.machine.id,
+                name: u.machine.name,
+                reason: u.why,
+            })
+            .collect(),
+    }))
 }
 
 async fn set_cordon(

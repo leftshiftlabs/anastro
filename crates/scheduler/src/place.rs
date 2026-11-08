@@ -11,6 +11,8 @@
 //! A machine with a workspace resumes on any host from its head snapshot
 //! (§14.2); one without is pinned to the host its files are on, and so is
 //! one whose host still holds its branch's lease (it's still unmounting).
+//! A machine that moves (§13.7) never goes back to the host it leaves, and
+//! goes only to the host its move names, if it names one.
 
 use std::cmp::Reverse;
 
@@ -64,6 +66,8 @@ pub struct Need {
     pub pinned: Option<Uuid>,
     /// Its last host, preferred and needing no disk: its own disk is there.
     pub previous: Option<Uuid>,
+    /// Never this host: the one it's moving off.
+    pub avoid: Option<Uuid>,
 }
 
 impl Need {
@@ -80,6 +84,18 @@ impl Need {
             environment,
             pinned: m.host_id.filter(|_| m.workspace_id.is_none()),
             previous: m.host_id,
+            avoid: None,
+        }
+    }
+
+    /// A machine moving off `from`, to `to` if its move names a host
+    /// (§13.7): it needs no disk kept on `from`.
+    pub fn moving(m: &Machine, from: Uuid, to: Option<Uuid>) -> Self {
+        Self {
+            pinned: to,
+            previous: None,
+            avoid: Some(from),
+            ..Self::of(m)
         }
     }
 
@@ -99,10 +115,15 @@ pub fn place(need: &Need, hosts: &[Candidate]) -> Result<Uuid, String> {
         Some(id) => hosts.iter().filter(|h| h.id == id).collect(),
         None => hosts.iter().collect(),
     };
+    let hosts: Vec<&Candidate> = hosts
+        .into_iter()
+        .filter(|h| Some(h.id) != need.avoid)
+        .collect();
     if hosts.is_empty() {
-        return Err(match need.pinned {
-            Some(_) => "its host is gone".into(),
-            None => "no host is registered".into(),
+        return Err(match (need.pinned, need.avoid) {
+            (Some(_), _) => "its host is gone".into(),
+            (None, Some(_)) => "no other host is registered".into(),
+            (None, None) => "no host is registered".into(),
         });
     }
     let ready: Vec<_> = hosts.iter().filter(|h| h.ready).collect();
@@ -165,6 +186,16 @@ pub fn reserve(hosts: &mut [Candidate], host: Uuid, need: &Need) {
     }
 }
 
+/// Give back what [`reserve`] took: a moving machine's target counts it
+/// already (§13.7), until it's placed there.
+pub fn unreserve(hosts: &mut [Candidate], host: Uuid, need: &Need) {
+    if let Some(h) = hosts.iter_mut().find(|h| h.id == host) {
+        h.free_cpus += need.cpus;
+        h.free_memory += need.memory;
+        h.free_disk += need.disk_on(host);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,7 +225,33 @@ mod tests {
             environment: "base".into(),
             pinned: None,
             previous: None,
+            avoid: None,
         }
+    }
+
+    #[test]
+    fn a_move_never_goes_back() {
+        let a = Candidate {
+            free_memory: 64 * GIB,
+            ..host("w1")
+        };
+        let b = host("w2");
+        let off_a = Need {
+            avoid: Some(a.id),
+            ..need()
+        };
+        assert_eq!(place(&off_a, &[a.clone(), b.clone()]), Ok(b.id));
+        assert_eq!(
+            place(&off_a, std::slice::from_ref(&a)).unwrap_err(),
+            "no other host is registered"
+        );
+        let to_b = Need {
+            pinned: Some(b.id),
+            ..off_a.clone()
+        };
+        let mut full = b.clone();
+        full.free_cpus = 0;
+        assert!(place(&to_b, &[a, full]).unwrap_err().contains("room"));
     }
 
     #[test]

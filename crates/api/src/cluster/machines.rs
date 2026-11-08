@@ -12,8 +12,8 @@ use anastro_agent_proto as proto;
 use anastro_api_types::Problem;
 use anastro_api_types::machines::{
     AttachMachine, Checkpoint, CreateMachine, Creator, CreatorKind, DesiredMachineState,
-    Environment, HistoryQuery, Machine, MachineQuery, MachineResources, MachineSnapshot,
-    MachineState, RestoreMachine,
+    Environment, HistoryQuery, Machine, MachineMove, MachineQuery, MachineResources,
+    MachineSnapshot, MachineState, MoveMachine, RestoreMachine,
 };
 use anastro_db::Db;
 use anastro_db::machines::{self as db, Created, Filter, NewMachine, Request, Transition};
@@ -47,6 +47,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(checkpoint_machine))
         .routes(routes!(machine_history))
         .routes(routes!(restore_machine))
+        .routes(routes!(move_machine))
         .merge(super::exec::router())
         .merge(super::terminal::router())
         .merge(super::hosts::router())
@@ -95,6 +96,11 @@ pub(super) fn machine(m: db::Machine) -> Machine {
         workspace: m.workspace_id,
         branch: m.branch_id,
         head: m.head,
+        moving: m.move_from_node.map(|from| MachineMove {
+            from,
+            to: m.move_to_node,
+            waiting: m.move_waiting,
+        }),
     }
 }
 
@@ -767,6 +773,53 @@ async fn restore_machine(
     tx.commit().await?;
     drop(conn);
     transition(db::set_branch(db, id, branch.id, &principal.subject()).await?)
+}
+
+/// Move a running machine to another host (`Machine.Move`, §13.7): to the
+/// host `selector` names, or wherever the scheduler finds room. It keeps
+/// running where it is until a host has room for it; then its host
+/// checkpoints it, stops it and hands its workspace over (the lease is
+/// released, and the new host takes it under a new epoch), and it boots on
+/// the new host from its head. What's outside its workspace (its own disk)
+/// stays behind and goes with the old host's copy. `moving` says how far it
+/// got. Asking again while it waits names another host.
+#[utoipa::path(
+    post,
+    path = "/v1/machines/{id}/move",
+    tag = "machines",
+    operation_id = "move_machine",
+    extensions(
+        ("x-roles" = json!(["project:editor", "thread"])),
+        ("x-resource" = json!({ "kind": "machine", "path": "id" })),
+    ),
+    params(("id" = Uuid, Path)),
+    request_body = MoveMachine,
+    responses(
+        (status = 200, body = Machine),
+        (status = 400, description = "The selector names no host", body = Problem),
+        (status = 403, body = Problem),
+        (status = 404, body = Problem),
+        (status = 409, description = "Not running, no workspace (its files are only on its host), or already on that host", body = Problem),
+    )
+)]
+async fn move_machine(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<MoveMachine>,
+) -> Result<Json<Machine>, ApiError> {
+    let db = database(&state)?;
+    machine_for(db, &principal, id).await?;
+    let to = match req.selector.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(s) => Some(
+            super::hosts::find(db, s)
+                .await
+                .map_err(|_| bad(format!("no host {s:?}: name a host by its node or ID")))?
+                .id,
+        ),
+    };
+    transition(db::request_move(db, id, to, &principal.subject()).await?)
 }
 
 #[cfg(test)]

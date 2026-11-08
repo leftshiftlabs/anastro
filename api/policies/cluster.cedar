@@ -155,6 +155,9 @@ permit (principal, action == Action::"device_login_status", resource);
 permit (principal, action == Action::"disconnect_onepassword", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_member && principal in resource.org_member };
 
+@id("drain_host:cluster:operator")
+permit (principal in Role::"cluster:operator", action == Action::"drain_host", resource);
+
 @id("fork_thread:project:editor")
 permit (principal, action == Action::"fork_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -378,6 +381,14 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 
 @id("mint_thread_token:agents")
 permit (principal in Role::"agents", action == Action::"mint_thread_token", resource);
+
+@id("move_machine:project:editor")
+permit (principal, action == Action::"move_machine", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("move_machine:thread:project:editor")
+permit (principal is Thread, action == Action::"move_machine", resource)
+when { resource has project_editor && principal in resource.project_editor };
 
 @id("org_audit:org:admin")
 permit (principal, action == Action::"org_audit", resource)

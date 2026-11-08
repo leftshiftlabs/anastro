@@ -380,6 +380,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/hosts/{host}/drain": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Drain a host (§9.6): cordon it, and move each machine it runs to another
+         *     host, gracefully (§13.7): each keeps running until a host has room for
+         *     it, then checkpoints and boots there from its head. A machine without a
+         *     workspace can't move, and holds the drain. Idempotent: ask again to see
+         *     how far it got; the host is drained when nothing is left in either list.
+         */
+        post: operations["drain_host"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/hosts/{host}/uncordon": {
         parameters: {
             query?: never;
@@ -975,6 +998,32 @@ export interface paths {
         get: operations["machine_history"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/machines/{id}/move": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Move a running machine to another host (`Machine.Move`, §13.7): to the
+         *     host `selector` names, or wherever the scheduler finds room. It keeps
+         *     running where it is until a host has room for it; then its host
+         *     checkpoints it, stops it and hands its workspace over (the lease is
+         *     released, and the new host takes it under a new epoch), and it boots on
+         *     the new host from its head. What's outside its workspace (its own disk)
+         *     stays behind and goes with the old host's copy. `moving` says how far it
+         *     got. Asking again while it waits names another host.
+         */
+        post: operations["move_machine"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2451,6 +2500,17 @@ export interface components {
              */
             taints: string[];
         };
+        /**
+         * @description `POST /v1/hosts/{host}/drain` (§9.6): the host, cordoned, and how far
+         *     its machines have got off it. It's drained when both lists are empty.
+         */
+        HostDrain: {
+            host: components["schemas"]["Host"];
+            /** @description Machines still on it, each moving off it. */
+            moving: components["schemas"]["Machine"][];
+            /** @description Machines that can't move gracefully, which hold the drain. */
+            unmovable: components["schemas"]["Unmovable"][];
+        };
         HostInventory: {
             arch: string;
             /** Format: int32 */
@@ -2623,6 +2683,7 @@ export interface components {
             ip?: string | null;
             /** Format: date-time */
             last_activity?: string | null;
+            moving?: components["schemas"]["MachineMove"] | null;
             name: string;
             /** @description That host's node. */
             node?: string | null;
@@ -2658,6 +2719,22 @@ export interface components {
             /** Format: uuid */
             machine: string;
             snapshot: string;
+        };
+        /**
+         * @description A graceful move (§13.7): the machine runs on `from` until a host has room
+         *     for it, then checkpoints there, hands its workspace over and boots on
+         *     `to`.
+         */
+        MachineMove: {
+            /** @description The node it leaves. */
+            from: string;
+            /**
+             * @description The node it goes to: the one asked for, or the one the scheduler
+             *     found room on; null until then.
+             */
+            to?: string | null;
+            /** @description Why it hasn't left yet. */
+            waiting?: string | null;
         };
         MachineResources: {
             /** Format: int32 */
@@ -2717,6 +2794,14 @@ export interface components {
             data: components["schemas"]["Model"][];
             /** @description Always `list`. */
             object: string;
+        };
+        /** @description `POST /v1/machines/{id}/move` (`Machine.Move`, §13.11). */
+        MoveMachine: {
+            /**
+             * @description The host to move to, by node name or host ID. Default: whichever
+             *     other host the scheduler finds room on.
+             */
+            selector?: string | null;
         };
         NodeInfo: {
             endpoint_id: string;
@@ -3083,6 +3168,12 @@ export interface components {
             /** Format: date-time */
             expires_at: string;
             token: string;
+        };
+        Unmovable: {
+            /** Format: uuid */
+            machine: string;
+            name: string;
+            reason: string;
         };
         /** @description `PATCH /v1/inference/accounts/{id}`. */
         UpdateAccount: {
@@ -3780,6 +3871,36 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Host"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    drain_host: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Host ID or node name */
+                host: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostDrain"];
                 };
             };
             404: {
@@ -5288,6 +5409,65 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    move_machine: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MoveMachine"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Machine"];
+                };
+            };
+            /** @description The selector names no host */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not running, no workspace (its files are only on its host), or already on that host */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

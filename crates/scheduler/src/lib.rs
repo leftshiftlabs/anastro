@@ -6,7 +6,11 @@
 //!    host's machines go back to pending and its bash runs are interrupted
 //!    (§6.7, §14.10).
 //! 2. Machines a host was given but didn't start in time fail.
-//! 3. Pending machines are placed ([`place`]), oldest first.
+//! 3. Machines asked to move (§13.7) that another host has room for begin
+//!    the handover: they go pending, so their host checkpoints, stops and
+//!    unmounts them and releases the lease. Then pending machines are placed
+//!    ([`place`]), oldest first; a moving one only once its old host no
+//!    longer holds its branch, and never back on that host.
 //! 4. Workspaces follow their machines (§13.10, §13.11): each machine's host
 //!    holds an RW grant on its workspace and other hosts lose theirs; a
 //!    writer on a branch whose machine went elsewhere (a lost host) is
@@ -131,6 +135,8 @@ pub struct Pass {
     pub failed: Vec<Uuid>,
     /// Machine and the host it went to.
     pub placed: Vec<(Uuid, Uuid)>,
+    /// Machine and the host it began moving to.
+    pub moving: Vec<(Uuid, Uuid)>,
     /// Machine and why it waits.
     pub waiting: Vec<(Uuid, String)>,
     /// Workspace and the runner granted it.
@@ -166,44 +172,10 @@ pub async fn pass(db: &Db, opts: &Options) -> Result<Pass, Error> {
         }
     }
 
+    let moves = db::moves(db).await?;
     let pending = db::pending(db, 256).await?;
-    if !pending.is_empty() {
-        let single = db::single_node(db).await?;
-        let listed = db::list_hosts(db).await?;
-        let mut hosts: Vec<Candidate> = listed
-            .iter()
-            .map(|h| Candidate::from_host(h, single))
-            .collect();
-        for m in pending {
-            let mut need = Need::of(&m);
-            // Still unmounting on its last host: it waits for it there.
-            if let (Some(previous), Some(branch)) = (m.host_id, m.branch_id)
-                && let Some(writer) = db::branch_writer(db, branch).await?
-                && listed
-                    .iter()
-                    .any(|h| h.id == previous && h.endpoint_id == writer && h.state == "ready")
-            {
-                need.pinned = Some(previous);
-            }
-            match choose(&need, &hosts) {
-                Ok(host) => {
-                    let node = hosts
-                        .iter()
-                        .find(|h| h.id == host)
-                        .map(|h| h.node.clone())
-                        .unwrap_or_default();
-                    if db::assign(db, m.id, m.generation, host, &node).await? {
-                        tracing::info!(machine = %m.id, name = m.name, node, "placed");
-                        place::reserve(&mut hosts, host, &need);
-                        out.placed.push((m.id, host));
-                    }
-                }
-                Err(why) => {
-                    db::unschedulable(db, m.id, &why).await?;
-                    out.waiting.push((m.id, why));
-                }
-            }
-        }
+    if !moves.is_empty() || !pending.is_empty() {
+        place_all(db, moves, pending, &mut out).await?;
     }
 
     workspaces(db, &mut out).await?;
@@ -213,6 +185,109 @@ pub async fn pass(db: &Db, opts: &Options) -> Result<Pass, Error> {
         tracing::info!(machine = %id, "spun down idle machine");
     }
     Ok(out)
+}
+
+/// Steps 3 and 4: start the moves that have somewhere to go, then place
+/// pending machines (a move begun now is placed on a later pass).
+async fn place_all(
+    db: &Db,
+    moves: Vec<db::Machine>,
+    pending: Vec<db::Machine>,
+    out: &mut Pass,
+) -> Result<(), Error> {
+    let single = db::single_node(db).await?;
+    let listed = db::list_hosts(db).await?;
+    let mut hosts: Vec<Candidate> = listed
+        .iter()
+        .map(|h| Candidate::from_host(h, single))
+        .collect();
+
+    // Moves asked for (§13.7): a machine leaves its host only once another
+    // has room for it, so it keeps running while it waits.
+    for m in moves {
+        let Some(from) = m.move_from else { continue };
+        let need = Need::moving(&m, from, m.move_to);
+        match choose(&need, &hosts) {
+            Ok(host) => {
+                let node = hosts
+                    .iter()
+                    .find(|h| h.id == host)
+                    .map(|h| h.node.clone())
+                    .unwrap_or_default();
+                if db::begin_move(db, m.id, m.generation, host, &node).await? {
+                    tracing::info!(machine = %m.id, name = m.name, from = m.host_node, to = node, "moving");
+                    place::reserve(&mut hosts, host, &need);
+                    out.moving.push((m.id, host));
+                }
+            }
+            Err(why) => {
+                db::move_waits(db, m.id, &why).await?;
+                out.waiting.push((m.id, why));
+            }
+        }
+    }
+
+    for m in pending {
+        let mut need = Need::of(&m);
+        if let Some(from) = m.move_from {
+            // Its target counts it already; one that went away doesn't
+            // hold it (it's stopped by now: anywhere else will do).
+            let to = m
+                .move_to
+                .filter(|t| listed.iter().any(|h| h.id == *t && h.state == "ready"));
+            need = Need::moving(&m, from, to);
+            if let Some(to) = to {
+                place::unreserve(&mut hosts, to, &need);
+            }
+            // The handover (§13.7): the old host checkpoints, unmounts
+            // and releases the lease once its uploads are done; until
+            // then the head may not be Portable, so the machine waits.
+            if let Some(branch) = m.branch_id
+                && let Some(writer) = db::branch_writer(db, branch).await?
+                && listed
+                    .iter()
+                    .any(|h| h.endpoint_id == writer && h.state == "ready" && Some(h.id) != to)
+            {
+                if let Some(to) = to {
+                    place::reserve(&mut hosts, to, &need);
+                }
+                let why = format!(
+                    "waiting for {} to hand over its workspace",
+                    m.move_from_node.as_deref().unwrap_or("its old host")
+                );
+                db::move_waits(db, m.id, &why).await?;
+                out.waiting.push((m.id, why));
+                continue;
+            }
+        } else if let (Some(previous), Some(branch)) = (m.host_id, m.branch_id)
+            && let Some(writer) = db::branch_writer(db, branch).await?
+            && listed
+                .iter()
+                .any(|h| h.id == previous && h.endpoint_id == writer && h.state == "ready")
+        {
+            // Still unmounting on its last host: it waits for it there.
+            need.pinned = Some(previous);
+        }
+        match choose(&need, &hosts) {
+            Ok(host) => {
+                let node = hosts
+                    .iter()
+                    .find(|h| h.id == host)
+                    .map(|h| h.node.clone())
+                    .unwrap_or_default();
+                if db::assign(db, m.id, m.generation, host, &node).await? {
+                    tracing::info!(machine = %m.id, name = m.name, node, "placed");
+                    place::reserve(&mut hosts, host, &need);
+                    out.placed.push((m.id, host));
+                }
+            }
+            Err(why) => {
+                db::unschedulable(db, m.id, &why).await?;
+                out.waiting.push((m.id, why));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Step 4: grants, fences and retirements, each found afresh every pass.
