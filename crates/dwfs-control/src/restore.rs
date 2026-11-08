@@ -260,12 +260,17 @@ pub async fn read_index(
     key: &str,
     size: u64,
 ) -> anyhow::Result<Vec<format::PackEntry>> {
-    anyhow::ensure!(size >= FOOTER_LEN, "{key} is too short to be a pack");
-    let footer = store.get_range(key, size - FOOTER_LEN, size).await?;
-    let offset = format::decode_footer(&footer)?;
-    anyhow::ensure!(offset <= size - FOOTER_LEN, "{key}: index past the end");
-    let index = store.get_range(key, offset, size - FOOTER_LEN).await?;
-    Ok(format::decode_index(&index, offset)?)
+    let tail = FOOTER_LEN as u64;
+    anyhow::ensure!(size >= tail, "{key} is too short to be a pack");
+    let footer = format::decode_footer(&store.get_range(key, size - tail, size).await?)?;
+    anyhow::ensure!(
+        footer.index_offset.checked_add(footer.index_len()) == Some(size - tail),
+        "{key}: the index doesn't end at the footer"
+    );
+    let index = store
+        .get_range(key, footer.index_offset, size - tail)
+        .await?;
+    Ok(format::decode_index(&index, &footer)?)
 }
 
 /// Record a snapshot from the store as Orphaned and uploaded, with its
@@ -294,18 +299,7 @@ async fn import(
     .bind(key)
     .execute(&mut *tx)
     .await?;
-    for (list, removed) in [(&obj.added, false), (&obj.removed, true)] {
-        let ids: Vec<Vec<u8>> = list.iter().map(|i| i.0.to_vec()).collect();
-        sqlx::query(
-            "insert into dwfs.manifest_entries (snapshot_id, id, removed) \
-             select $1, unnest($2::bytea[]), $3 on conflict do nothing",
-        )
-        .bind(obj.id().as_str())
-        .bind(&ids)
-        .bind(removed)
-        .execute(&mut *tx)
-        .await?;
-    }
+    crate::gc::insert_manifest(&mut tx, obj).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -380,24 +374,19 @@ pub async fn adopt_orphan(
             )));
         }
         let mut conn = db.read().await?;
-        let rows: Vec<(Vec<u8>, bool)> =
-            sqlx::query_as("select id, removed from dwfs.manifest_entries where snapshot_id = $1")
+        let rows: Vec<(Vec<u8>, i64)> =
+            sqlx::query_as("select id, refs from dwfs.manifest_entries where snapshot_id = $1")
                 .bind(s.id.as_str())
                 .fetch_all(&mut *conn)
                 .await?;
-        let mut node = mark::Node {
+        nodes.push(mark::Node {
             parent: i.checked_sub(1),
+            changes: rows
+                .into_iter()
+                .map(|(id, refs)| (ObjectId::from_slice(&id).expect("32-byte ID"), refs))
+                .collect(),
             ..mark::Node::default()
-        };
-        for (id, removed) in rows {
-            let id = ObjectId::from_slice(&id).expect("32-byte ID");
-            if removed {
-                node.removed.push(id);
-            } else {
-                node.added.push(id);
-            }
-        }
-        nodes.push(node);
+        });
     }
     let reach: Vec<ObjectId> = mark::reach(&nodes, nodes.len() - 1).into_iter().collect();
 

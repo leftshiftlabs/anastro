@@ -28,6 +28,15 @@ pub struct Args {
     /// And lost after this long: its machines are placed elsewhere (§14.10).
     #[arg(long, env = "ANASTRO_HOST_LOST_AFTER", value_parser = humantime::parse_duration, default_value = "60s")]
     lost_after: Duration,
+
+    /// The workspaces store and `[filesystem]`, as `machined` renders them:
+    /// with it, the leader runs DWFS GC on `[filesystem.gc] schedule`.
+    #[arg(long, env = "ANASTRO_DWFS_CONFIG", requires = "dwfs_secrets")]
+    dwfs_config: Option<PathBuf>,
+
+    /// Where the store's root credentials are, at their secret paths.
+    #[arg(long, env = "ANASTRO_DWFS_SECRETS")]
+    dwfs_secrets: Option<PathBuf>,
 }
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
@@ -49,10 +58,22 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     };
+    // GC that can't be set up mustn't hold back scheduling.
+    let gc = match (&args.dwfs_config, &args.dwfs_secrets) {
+        (Some(config), Some(secrets)) => match gc(config, secrets) {
+            Ok(gc) => Some(std::sync::Arc::new(gc)),
+            Err(e) => {
+                tracing::error!(error = format!("{e:#}"), "dwfs gc won't run");
+                None
+            }
+        },
+        _ => None,
+    };
     let opts = anastro_scheduler::Options {
         idle_spin_down: args.idle_spin_down,
         unreachable_after: args.unreachable_after,
         lost_after: args.lost_after,
+        gc,
         ..Default::default()
     };
     tracing::info!(idle_spin_down = ?opts.idle_spin_down, "schedd waiting to lead");
@@ -61,6 +82,31 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         () = crate::shutdown_signal() => {}
     }
     Ok(())
+}
+
+fn gc(
+    config: &std::path::Path,
+    secrets: &std::path::Path,
+) -> anyhow::Result<anastro_scheduler::Gc> {
+    let dwfs = dwfs_control::config::DwfsConfig::load(config)?;
+    let mut options = dwfs.gc_options()?;
+    // Links whose tool call Pi's log still has keep their snapshots (§13.11).
+    options
+        .extra_roots
+        .push(anastro_db::threads::LINK_ROOTS.into());
+    let schedule = dwfs
+        .filesystem
+        .gc
+        .schedule
+        .parse()
+        .map_err(|e| anyhow::anyhow!("filesystem.gc.schedule: {e}"))?;
+    tracing::info!(store = dwfs.store_name, %schedule, "dwfs gc on the leader");
+    Ok(anastro_scheduler::Gc {
+        schedule,
+        options,
+        store: dwfs.object_store(secrets)?,
+        retry_after: Duration::from_secs(300),
+    })
 }
 
 async fn schema_ready(db: &anastro_db::Db) -> bool {

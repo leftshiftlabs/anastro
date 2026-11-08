@@ -49,18 +49,109 @@ pub struct AcquireLease {
 }
 
 /// Read-only, lease-scoped object-store credentials for `o/<org>/` (§12.3).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+/// For a `local` store (single-node clusters) `endpoint` is `file://<dir>`,
+/// read directly on the node, with `prefix` under it and no keys.
+/// [`crate::storage::TempCredentials`] is the same thing, which
+/// `anastro_objstore::reader` opens.
+#[derive(Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct TempCredentials {
     pub endpoint: String,
+    #[serde(default = "default_region")]
+    pub region: String,
     pub bucket: String,
     /// Every key the credentials reach starts with this (`<prefix>o/<org>/`).
     pub prefix: String,
+    #[serde(default)]
+    pub path_style: bool,
     pub access_key_id: String,
     pub secret_access_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_token: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
+}
+
+fn default_region() -> String {
+    "auto".into()
+}
+
+impl std::fmt::Debug for TempCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TempCredentials")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field("access_key_id", &self.access_key_id)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<crate::storage::TempCredentials> for TempCredentials {
+    fn from(c: crate::storage::TempCredentials) -> Self {
+        use crate::storage::TempCredentials as S;
+        match c {
+            S::S3 {
+                endpoint,
+                region,
+                bucket,
+                prefix,
+                path_style,
+                access_key_id,
+                secret_access_key,
+                session_token,
+                expires_at,
+            } => Self {
+                endpoint,
+                region,
+                bucket,
+                prefix,
+                path_style,
+                access_key_id,
+                secret_access_key,
+                session_token,
+                expires_at,
+            },
+            S::Local {
+                path,
+                prefix,
+                expires_at,
+            } => Self {
+                endpoint: format!("file://{path}"),
+                region: default_region(),
+                bucket: String::new(),
+                prefix,
+                path_style: false,
+                access_key_id: String::new(),
+                secret_access_key: String::new(),
+                session_token: None,
+                expires_at,
+            },
+        }
+    }
+}
+
+impl From<TempCredentials> for crate::storage::TempCredentials {
+    fn from(c: TempCredentials) -> Self {
+        match c.endpoint.strip_prefix("file://") {
+            Some(path) => Self::Local {
+                path: path.into(),
+                prefix: c.prefix,
+                expires_at: c.expires_at,
+            },
+            None => Self::S3 {
+                endpoint: c.endpoint,
+                region: c.region,
+                bucket: c.bucket,
+                prefix: c.prefix,
+                path_style: c.path_style,
+                access_key_id: c.access_key_id,
+                secret_access_key: c.secret_access_key,
+                session_token: c.session_token,
+                expires_at: c.expires_at,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -105,7 +196,12 @@ pub struct PresignPuts {
 pub struct PresignedPut {
     /// The object key: `o/<org>/packs/<id>` or `o/<org>/snap/<id>`.
     pub key: String,
+    /// `PUT` the object here with `headers`. It can't overwrite: an object
+    /// already there answers 412, which means it's stored. For a `local`
+    /// store it's `file://`, written on the same node only if absent.
     pub url: String,
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
 }

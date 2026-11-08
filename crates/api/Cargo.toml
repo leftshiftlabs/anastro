@@ -43,6 +43,9 @@ futures = "0.3"
 tokio-tungstenite = "0.29"
 anastro-fakehost.workspace = true
 anastro-scheduler.workspace = true
+anastro-dwfs-engine.workspace = true
+async-trait = "0.1"
+tempfile = "3"
 
 [lints]
 workspace = true

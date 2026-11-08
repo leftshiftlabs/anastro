@@ -244,8 +244,11 @@ impl Model {
             .iter()
             .map(|(_, parent, added, removed)| Node {
                 parent: *parent,
-                added: added.clone(),
-                removed: removed.clone(),
+                changes: added
+                    .iter()
+                    .map(|i| (*i, 1))
+                    .chain(removed.iter().map(|i| (*i, -1)))
+                    .collect(),
                 ..Node::default()
             })
             .collect();

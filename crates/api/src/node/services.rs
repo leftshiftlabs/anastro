@@ -116,6 +116,51 @@ pub struct File {
     pub unit: Option<&'static str>,
 }
 
+/// The workspaces store for `apid` (credentials and presigned PUTs for
+/// runners, uploads checked) or `schedd` (GC, §13.12): `dwfs.json`, and the
+/// store's root credentials under `dwfs-secrets/` at their secret paths, for
+/// that service's group only (§12.3).
+fn dwfs_store(
+    cfg: &Config,
+    secrets: &Path,
+    dir: &Path,
+    unit: &'static str,
+    files: &mut Vec<File>,
+    env: &mut Vec<(&'static str, String)>,
+) -> anyhow::Result<()> {
+    let Some(dwfs) = dwfs_control::config::DwfsConfig::from_config(cfg) else {
+        return Ok(());
+    };
+    for secret in dwfs.secrets() {
+        let path = secrets.join(secret.path());
+        let content = std::fs::read_to_string(&path)
+            .with_context(|| format!("{secret}: reading {}", path.display()))?;
+        files.push(File {
+            path: dir.join("dwfs-secrets").join(secret.path()),
+            content: content.trim_end().to_owned(),
+            mode: 0o640,
+            group: Some("anastro"),
+            unit: Some(unit),
+        });
+    }
+    files.push(File {
+        path: dir.join("dwfs.json"),
+        content: serde_json::to_string_pretty(&dwfs)?,
+        mode: 0o640,
+        group: Some("anastro"),
+        unit: Some(unit),
+    });
+    env.push((
+        "ANASTRO_DWFS_CONFIG",
+        dir.join("dwfs.json").display().to_string(),
+    ));
+    env.push((
+        "ANASTRO_DWFS_SECRETS",
+        dir.join("dwfs-secrets").display().to_string(),
+    ));
+    Ok(())
+}
+
 /// Everything a node runs, from its config.
 #[derive(Debug, Clone)]
 pub struct Plan {
@@ -423,17 +468,14 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         apid_env.push(("ANASTRO_DWFS_LEASE_TTL", leases.ttl.clone()));
         apid_env.push(("ANASTRO_DWFS_LEASE_RENEW_EVERY", leases.renew_every.clone()));
         apid_env.push(("ANASTRO_DWFS_LEASE_PAUSE_AFTER", leases.pause_after.clone()));
-        let store = cfg
-            .filesystem
-            .store
-            .as_ref()
-            .and_then(|s| cfg.storage.get(s));
-        if let Some(store) = store
-            && store.provider == anastro_config::StoreProvider::Local
-            && let Some(path) = &store.path
-        {
-            apid_env.push(("ANASTRO_DWFS_LOCAL_STORE", path.clone()));
-        }
+        dwfs_store(
+            cfg,
+            &layout.secrets_dir,
+            &run("apid"),
+            APID,
+            &mut files,
+            &mut apid_env,
+        )?;
     }
     // §14.9: threads run in the agents sidecar beside apid. It shares apid's
     // database role for now.
@@ -528,6 +570,16 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         "ANASTRO_IDLE_SPIN_DOWN",
         cfg.machines.idle_spin_down.clone(),
     ));
+    if cfg.filesystem.enabled {
+        dwfs_store(
+            cfg,
+            &layout.secrets_dir,
+            &run("schedd"),
+            SCHEDD,
+            &mut files,
+            &mut schedd_env,
+        )?;
+    }
     if ha {
         files.push(File {
             path: run("schedd/db-password"),
@@ -1520,9 +1572,45 @@ mod tests {
         );
         assert!(env.contains("ANASTRO_DWFS_LEASE_TTL=\"60s\""), "{env}");
         assert!(
-            env.contains("ANASTRO_DWFS_LOCAL_STORE=\"/var/lib/anastro-objects/workspaces\""),
+            env.contains("ANASTRO_DWFS_CONFIG=\"/run/anastro/apid/dwfs.json\""),
             "{env}"
         );
+        let dwfs: dwfs_control::config::DwfsConfig =
+            serde_json::from_str(&file(&plan, "apid/dwfs.json").content).unwrap();
+        assert_eq!(
+            dwfs.store.path.as_deref(),
+            Some("/var/lib/anastro-objects/workspaces")
+        );
+        assert!(
+            file(&plan, "schedd.env")
+                .content
+                .contains("ANASTRO_DWFS_CONFIG=\"/run/anastro/schedd/dwfs.json\"")
+        );
+
+        // An S3 store's root credentials go to apid and schedd, at their paths.
+        let s3 = r#"
+            [storage.workspaces]
+            provider = "s3"
+            bucket = "ws"
+            access_key_id = "secret:storage/workspaces/access_key_id"
+            secret_access_key = "secret:storage/workspaces/secret_access_key"
+            sts_role_arn = "arn:aws:iam::1:role/r"
+            [filesystem]
+            enabled = true
+            store = "workspaces"
+        "#;
+        std::fs::create_dir_all(dir.join("storage/workspaces")).unwrap();
+        for k in ["access_key_id", "secret_access_key"] {
+            std::fs::write(dir.join("storage/workspaces").join(k), format!("{k}-v\n")).unwrap();
+        }
+        let plan = super::plan(&cfg(r#""cp2""#, "cp2", s3), &layout(&dir)).unwrap();
+        for svc in ["apid", "schedd"] {
+            let f = file(
+                &plan,
+                &format!("{svc}/dwfs-secrets/storage/workspaces/secret_access_key"),
+            );
+            assert_eq!((f.content.as_str(), f.mode), ("secret_access_key-v", 0o640));
+        }
         // Without the secret the node can't plan its services: it's sealed.
         std::fs::remove_file(dir.join("dwfs/lease_signing_key")).unwrap();
         assert!(super::plan(&cfg(r#""cp2""#, "cp2", extra), &layout(&dir)).is_err());

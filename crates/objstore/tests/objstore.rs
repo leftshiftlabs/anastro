@@ -363,3 +363,42 @@ fn percent_decode(s: &str) -> String {
     }
     String::from_utf8(out).unwrap()
 }
+
+/// A real S3-compatible store, when `ANASTRO_TEST_S3` names one as
+/// `<endpoint> <bucket> <access key> <secret key>` (`just s3-test` starts
+/// RustFS in Docker for it): every check `anastroctl storage test` runs,
+/// with runners' credentials from its STS.
+#[tokio::test]
+async fn a_real_s3_store_passes_its_checks() {
+    let Ok(spec) = std::env::var("ANASTRO_TEST_S3") else {
+        eprintln!("ANASTRO_TEST_S3 isn't set; skipping");
+        return;
+    };
+    let [endpoint, bucket, key, secret] = spec.split_whitespace().collect::<Vec<_>>()[..] else {
+        panic!("ANASTRO_TEST_S3: <endpoint> <bucket> <access key> <secret key>");
+    };
+    let dir = tempdir();
+    for (path, value) in [("s/key", key), ("s/secret", secret)] {
+        let file = dir.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, value).unwrap();
+    }
+    let cfg = store(&format!(
+        r#"
+        provider = "s3"
+        endpoint = "{endpoint}"
+        bucket = "{bucket}"
+        prefix = "test-{}/"
+        access_key_id = "secret:s/key"
+        secret_access_key = "secret:s/secret"
+        sts_role_arn = "arn:aws:iam::000000000000:role/runners"
+        "#,
+        Uuid::now_v7()
+    ));
+    let root = Root::load("workspaces", &cfg, &dir).unwrap();
+    let minter = Minter::new(root.clone(), &dir).unwrap();
+    let checks = test_store(&root, Some(&minter)).await;
+    for c in &checks {
+        assert!(c.ok, "{}: {:?}", c.name, c.detail);
+    }
+}

@@ -4,10 +4,9 @@ use std::time::Duration;
 
 use anastro_api_types::dwfs::{AdoptOutcome, CommitOutcome, SnapshotState};
 use anastro_db::Db;
-use bytes::Bytes;
 use common::*;
 use dwfs_control::catalog;
-use dwfs_control::format::{EntryKind, SnapshotObject, encode_pack};
+use dwfs_control::format::{EntryKind, encode_pack};
 use dwfs_control::gc::{self, GcOptions};
 use dwfs_control::ids::{pack_key, snapshot_key};
 use dwfs_control::repack::RepackPolicy;
@@ -155,27 +154,11 @@ async fn restores_fence_reindex_and_adopt(pool: PgPool) {
     // Written after the restore's target: in the store, not the catalog.
     let (p2, pack, _) = encode_pack(&[(oid(2), EntryKind::Block, b"two")]);
     store.insert_at(&pack_key(org, &p2), pack, OffsetDateTime::now_utc());
-    let s2 = SnapshotObject::new(
-        Some(s1.clone()),
-        a.epoch,
-        vec![oid(2)],
-        vec![],
-        Bytes::from_static(b"s2"),
-    );
-    store.insert_at(
-        &snapshot_key(org, s2.id()),
-        s2.encode(),
-        OffsetDateTime::now_utc(),
-    );
+    let (s2, bytes) = snapshot_object(Some(&s1), a.epoch, &[oid(2)], &[], &[]);
+    store.insert_at(&snapshot_key(org, &s2), bytes, OffsetDateTime::now_utc());
     // And one whose data never made it.
-    let s3 = SnapshotObject::new(
-        Some(s2.id().clone()),
-        a.epoch,
-        vec![oid(7)],
-        vec![],
-        Bytes::from_static(b"s3"),
-    );
-    store.insert_at(&snapshot_key(org, s3.id()), s3.encode(), long_ago());
+    let (s3, bytes) = snapshot_object(Some(&s2), a.epoch, &[oid(7)], &[], &[]);
+    store.insert_at(&snapshot_key(org, &s3), bytes, long_ago());
 
     let mut conn = db.write().await.unwrap();
     restore::begin_restore(&mut conn, Some(target))
@@ -199,23 +182,20 @@ async fn restores_fence_reindex_and_adopt(pool: PgPool) {
     let mut conn = db.write().await.unwrap();
     assert_eq!(restore::state(&mut conn).await.unwrap().reindex_since, None);
     assert_eq!(
-        catalog::get_snapshot(&mut conn, s2.id())
-            .await
-            .unwrap()
-            .state,
+        catalog::get_snapshot(&mut conn, &s2).await.unwrap().state,
         SnapshotState::Orphaned
     );
     assert!(r.orgs[0].tombstoned.is_empty(), "the orphan keeps p2 live");
     drop(conn);
 
     let b = acquire(&db, "b", ws.branch).await.unwrap();
-    let missing = restore::adopt_orphan(&db, &store, "b", b.id, s3.id())
+    let missing = restore::adopt_orphan(&db, &store, "b", b.id, &s3)
         .await
         .unwrap();
     assert_eq!(missing.outcome, AdoptOutcome::MissingPacks);
     assert_eq!(missing.missing_objects, [oid(7).to_string()]);
 
-    let ok = restore::adopt_orphan(&db, &store, "b", b.id, s2.id())
+    let ok = restore::adopt_orphan(&db, &store, "b", b.id, &s2)
         .await
         .unwrap();
     assert_eq!(ok.outcome, AdoptOutcome::Ok);
@@ -226,8 +206,8 @@ async fn restores_fence_reindex_and_adopt(pool: PgPool) {
             .unwrap()
             .head
             .as_ref(),
-        Some(s2.id())
+        Some(&s2)
     );
-    let s = catalog::get_snapshot(&mut conn, s2.id()).await.unwrap();
+    let s = catalog::get_snapshot(&mut conn, &s2).await.unwrap();
     assert_eq!((s.state, s.portable), (SnapshotState::Portable, true));
 }

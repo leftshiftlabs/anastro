@@ -1,16 +1,20 @@
 //! What DWFS needs from the workspaces store (§12): reads for the control
 //! plane, deletes for GC (root credentials, `schedd` only), and lease-scoped
-//! credentials for runners (§12.3). The R2 and S3 clients implement these
-//! traits; [`LocalStore`] serves `provider = "local"` and tests.
+//! credentials for runners (§12.3). [`Bucket`] is any named store's client
+//! (`anastro_objstore::Root::object_store`: R2, S3 or a directory) as an
+//! [`ObjectStore`], and `anastro_objstore::Minter` is the [`Credentials`];
+//! [`LocalStore`] and [`MemoryStore`] serve tests.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anastro_api_types::dwfs::TempCredentials;
+use anastro_objstore::object_store::{self, ObjectStoreExt, PutPayload, path::Path as ObjPath};
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::TryStreamExt;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -43,7 +47,115 @@ pub trait Credentials: Send + Sync {
         org: Uuid,
         expires_at: OffsetDateTime,
     ) -> anyhow::Result<TempCredentials>;
-    async fn presign_put(&self, key: &str, expires_at: OffsetDateTime) -> anyhow::Result<String>;
+    /// A PUT of one object (`o/<org>/packs/<id>` or `o/<org>/snap/<id>`)
+    /// that can't overwrite, valid until `expires_at`.
+    async fn presign_put(&self, key: &str, expires_at: OffsetDateTime)
+    -> anyhow::Result<Presigned>;
+}
+
+/// A presigned PUT: send `headers` with it, they're signed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Presigned {
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+}
+
+#[async_trait]
+impl Credentials for anastro_objstore::Minter {
+    async fn read_only(
+        &self,
+        org: Uuid,
+        expires_at: OffsetDateTime,
+    ) -> anyhow::Result<TempCredentials> {
+        Ok(self.mint(org, expires_at).await?.into())
+    }
+
+    async fn presign_put(
+        &self,
+        key: &str,
+        expires_at: OffsetDateTime,
+    ) -> anyhow::Result<Presigned> {
+        let ttl = std::time::Duration::try_from(expires_at - OffsetDateTime::now_utc())
+            .context("the URL would already have expired")?;
+        let p = self.presign_object(key, ttl)?;
+        Ok(Presigned {
+            url: p.url,
+            headers: p.headers,
+        })
+    }
+}
+
+/// A named store's client, keys relative to its prefix.
+#[derive(Debug, Clone)]
+pub struct Bucket(pub Arc<dyn object_store::ObjectStore>);
+
+fn object_meta(m: object_store::ObjectMeta) -> ObjectMeta {
+    ObjectMeta {
+        key: m.location.to_string(),
+        size: m.size,
+        last_modified: m
+            .last_modified
+            .timestamp_nanos_opt()
+            .and_then(|n| OffsetDateTime::from_unix_timestamp_nanos(n.into()).ok())
+            .unwrap_or(OffsetDateTime::UNIX_EPOCH),
+    }
+}
+
+#[async_trait]
+impl ObjectStore for Bucket {
+    async fn get(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
+        match self.0.get(&ObjPath::from(key)).await {
+            Ok(r) => Ok(Some(r.bytes().await?)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("reading {key}")),
+        }
+    }
+
+    async fn get_range(&self, key: &str, start: u64, end: u64) -> anyhow::Result<Bytes> {
+        self.0
+            .get_range(&ObjPath::from(key), start..end)
+            .await
+            .with_context(|| format!("reading {key} {start}..{end}"))
+    }
+
+    async fn head(&self, key: &str) -> anyhow::Result<Option<ObjectMeta>> {
+        match self.0.head(&ObjPath::from(key)).await {
+            Ok(m) => Ok(Some(object_meta(m))),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("stat {key}")),
+        }
+    }
+
+    async fn list(&self, prefix: &str) -> anyhow::Result<Vec<ObjectMeta>> {
+        // Listing is by path segment: list the deepest directory the prefix
+        // names, then filter.
+        let dir = prefix.rfind('/').map(|i| ObjPath::from(&prefix[..i]));
+        let mut out: Vec<ObjectMeta> = self
+            .0
+            .list(dir.as_ref())
+            .map_ok(object_meta)
+            .try_filter(|m| std::future::ready(m.key.starts_with(prefix)))
+            .try_collect()
+            .await
+            .with_context(|| format!("listing {prefix}"))?;
+        out.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(out)
+    }
+
+    async fn put(&self, key: &str, bytes: Bytes) -> anyhow::Result<()> {
+        self.0
+            .put(&ObjPath::from(key), PutPayload::from(bytes))
+            .await
+            .with_context(|| format!("writing {key}"))?;
+        Ok(())
+    }
+
+    async fn delete(&self, key: &str) -> anyhow::Result<()> {
+        match self.0.delete(&ObjPath::from(key)).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("deleting {key}")),
+        }
+    }
 }
 
 /// A directory (`provider = "local"`, §12.1): single-node clusters and tests.
@@ -284,6 +396,39 @@ mod tests {
         store.delete("o/a/packs/p1").await.unwrap();
         assert!(store.get("o/a/packs/p1").await.unwrap().is_none());
         assert!(store.get("../etc/passwd").await.is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_named_store() {
+        let dir = std::env::temp_dir().join(format!("dwfs-bucket-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Bucket(Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix(&dir).unwrap(),
+        ));
+        assert!(store.list("o/").await.unwrap().is_empty());
+        for key in ["o/a/packs/p1", "o/a/snap/s1", "o/ab/packs/p2"] {
+            store.put(key, Bytes::from_static(b"hello")).await.unwrap();
+        }
+        assert_eq!(store.get("o/a/packs/p1").await.unwrap().unwrap(), "hello");
+        assert!(store.get("o/a/packs/nope").await.unwrap().is_none());
+        assert_eq!(store.get_range("o/a/packs/p1", 1, 3).await.unwrap(), "el");
+        let m = store.head("o/a/snap/s1").await.unwrap().unwrap();
+        assert_eq!((m.key.as_str(), m.size), ("o/a/snap/s1", 5));
+        assert!(m.last_modified > OffsetDateTime::now_utc() - time::Duration::minutes(1));
+        let keys = |prefix: &'static str| {
+            let store = store.clone();
+            async move {
+                let l = store.list(prefix).await.unwrap();
+                l.into_iter().map(|m| m.key).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(keys("o/a/").await, ["o/a/packs/p1", "o/a/snap/s1"]);
+        assert_eq!(keys("o/").await.len(), 3);
+        assert!(keys("o/nope/").await.is_empty());
+        store.delete("o/a/packs/p1").await.unwrap();
+        store.delete("o/a/packs/p1").await.unwrap();
+        assert!(store.head("o/a/packs/p1").await.unwrap().is_none());
         std::fs::remove_dir_all(dir).ok();
     }
 }

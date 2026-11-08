@@ -8,6 +8,7 @@ use anastro_api::{AppState, ServeOptions};
 use anastro_iroh_transport as iroh;
 use anyhow::Context;
 use dwfs_control::catalog::LeaseTiming;
+use dwfs_control::config::DwfsConfig;
 use dwfs_control::store::{LocalStore, ObjectStore};
 use dwfs_control::token::LeaseSigner;
 
@@ -49,8 +50,18 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_DWFS_LEASE_PAUSE_AFTER", default_value = "30s", value_parser = duration)]
     dwfs_lease_pause_after: Duration,
 
-    /// The workspaces store's directory, when it's `provider = "local"`: read
-    /// to check uploads and adopt orphans.
+    /// The workspaces store and `[filesystem]` as `machined` renders them
+    /// (`dwfs_control::config::DwfsConfig`): leases carry credentials minted
+    /// from it, `PresignPuts` presigns into it, and uploads are checked in it.
+    #[arg(long, env = "ANASTRO_DWFS_CONFIG", requires = "dwfs_secrets")]
+    dwfs_config: Option<PathBuf>,
+
+    /// Where the store's root credentials are, at their secret paths.
+    #[arg(long, env = "ANASTRO_DWFS_SECRETS")]
+    dwfs_secrets: Option<PathBuf>,
+
+    /// Without `--dwfs-config`: a `local` workspaces store's directory, read
+    /// to check uploads and adopt orphans (development).
     #[arg(long, env = "ANASTRO_DWFS_LOCAL_STORE")]
     dwfs_local_store: Option<PathBuf>,
 
@@ -276,6 +287,33 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                     None
                 }
             };
+            let (store, credentials) = match (&args.dwfs_config, &args.dwfs_secrets) {
+                // A store that won't open leaves dwfs/1 without store access
+                // (leases carry no credentials, PresignPuts answers 503)
+                // rather than the API down.
+                (Some(config), Some(secrets)) => match DwfsConfig::load(config).and_then(|d| {
+                    Ok((
+                        d.object_store(secrets)?,
+                        d.credentials(secrets)?,
+                        d.store_name,
+                    ))
+                }) {
+                    Ok((store, credentials, name)) => {
+                        tracing::info!(store = name, "dwfs/1 mints runners' store access");
+                        (Some(store), Some(credentials))
+                    }
+                    Err(e) => {
+                        tracing::error!(error = format!("{e:#}"), "opening the workspaces store");
+                        (None, None)
+                    }
+                },
+                _ => (
+                    args.dwfs_local_store
+                        .clone()
+                        .map(|dir| Arc::new(LocalStore::new(dir)) as Arc<dyn ObjectStore>),
+                    None,
+                ),
+            };
             let state = DwfsState {
                 db: db.clone(),
                 signer,
@@ -284,12 +322,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                     renew_every: args.dwfs_lease_renew_every,
                     pause_after: args.dwfs_lease_pause_after,
                 },
-                credentials: None,
-                store: args
-                    .dwfs_local_store
-                    .clone()
-                    .map(|dir| Arc::new(LocalStore::new(dir)) as Arc<dyn ObjectStore>),
-                links: None,
+                credentials,
+                store,
+                links: Some(Arc::new(anastro_api::dwfs::ThreadLinks)),
             };
             let listener = bind_private(path)?;
             tracing::info!(socket = %path.display(), "serving dwfs/1 streams from machined");

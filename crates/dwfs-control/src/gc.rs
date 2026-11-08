@@ -64,16 +64,22 @@ impl Default for GcOptions {
 
 impl GcOptions {
     pub fn from_config(cfg: &anastro_config::Config) -> anyhow::Result<Self> {
+        Self::from_parts(&cfg.filesystem, &cfg.machines.history)
+    }
+
+    pub fn from_parts(
+        fs: &anastro_config::Filesystem,
+        history: &anastro_config::MachineHistory,
+    ) -> anyhow::Result<Self> {
         let d = |name: &str, v: &str| {
             humantime::parse_duration(v).map_err(|e| anyhow::anyhow!("{name}: {e}"))
         };
-        let fs = &cfg.filesystem;
         Ok(Self {
             grace: d("filesystem.gc.grace", &fs.gc.grace)?,
             delete_after: d("filesystem.gc.delete_after", &fs.gc.delete_after)?,
             orphan_retention: d("filesystem.gc.orphan_retention", &fs.gc.orphan_retention)?,
-            history_keep_last: cfg.machines.history.keep_last,
-            history_keep_age: d("machines.history.keep_age", &cfg.machines.history.keep_age)?,
+            history_keep_last: history.keep_last,
+            history_keep_age: d("machines.history.keep_age", &history.keep_age)?,
             repack: Some(RepackPolicy::from_config(fs)?),
             extra_roots: Vec::new(),
         })
@@ -370,21 +376,17 @@ async fn collect_org(
             .map(|(s, _)| s.id.as_str())
             .collect();
         let mut conn = db.read().await?;
-        let rows: Vec<(String, Vec<u8>, bool)> = sqlx::query_as(
-            "select snapshot_id, id, removed from dwfs.manifest_entries where snapshot_id = any($1)",
+        let rows: Vec<(String, Vec<u8>, i64)> = sqlx::query_as(
+            "select snapshot_id, id, refs from dwfs.manifest_entries where snapshot_id = any($1)",
         )
         .bind(&ids)
         .fetch_all(&mut *conn)
         .await?;
-        for (snap, id, removed) in rows {
+        for (snap, id, refs) in rows {
             let (Some(&i), Some(id)) = (index.get(snap.as_str()), ObjectId::from_slice(&id)) else {
                 continue;
             };
-            if removed {
-                nodes[i].removed.push(id);
-            } else {
-                nodes[i].added.push(id);
-            }
+            nodes[i].changes.push((id, refs));
         }
     }
     let marks = mark::mark(&nodes);
@@ -677,24 +679,32 @@ pub(crate) async fn ingest(
     );
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
-    for (list, removed) in [(&obj.added, false), (&obj.removed, true)] {
-        let ids: Vec<Vec<u8>> = list.iter().map(|i| i.0.to_vec()).collect();
-        sqlx::query(
-            "insert into dwfs.manifest_entries (snapshot_id, id, removed) \
-             select $1, unnest($2::bytea[]), $3 on conflict do nothing",
-        )
-        .bind(id)
-        .bind(&ids)
-        .bind(removed)
-        .execute(&mut *tx)
-        .await?;
-    }
+    insert_manifest(&mut tx, &obj).await?;
     sqlx::query("update dwfs.snapshots set manifest_ingested_at = now() where id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
     Ok(true)
+}
+
+/// A ref manifest into `dwfs.manifest_entries`.
+pub(crate) async fn insert_manifest(
+    conn: &mut PgConnection,
+    obj: &SnapshotObject,
+) -> sqlx::Result<()> {
+    let ids: Vec<Vec<u8>> = obj.changes.iter().map(|c| c.id.0.to_vec()).collect();
+    let refs: Vec<i64> = obj.changes.iter().map(|c| c.refs).collect();
+    sqlx::query(
+        "insert into dwfs.manifest_entries (snapshot_id, id, refs) \
+         select $1, * from unnest($2::bytea[], $3::int8[]) on conflict do nothing",
+    )
+    .bind(obj.id().as_str())
+    .bind(&ids)
+    .bind(&refs)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Phase two (§13.12 step 4): claim the pack (`deleting`), so a revival or a

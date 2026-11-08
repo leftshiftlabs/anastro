@@ -82,6 +82,23 @@ check: db-up
 fmt:
     cargo fmt --all
 
+# The workspaces-store tests against a real S3-compatible store with STS
+# (RustFS in Docker, §12.3): `storage test`'s checks and dwfs/1 uploads.
+s3-test: db-up
+    #!/usr/bin/env bash
+    set -euo pipefail
+    name=anastro-s3-test-$$
+    docker run -d --rm --name "$name" -p 127.0.0.1::9000 \
+      -e RUSTFS_ACCESS_KEY=anastro -e RUSTFS_SECRET_KEY=insecure-workspaces rustfs/rustfs:1.0.3 >/dev/null
+    trap 'docker rm -f "$name" >/dev/null' EXIT
+    port=$(docker port "$name" 9000/tcp | head -1 | cut -d: -f2)
+    for _ in $(seq 30); do curl -s -o /dev/null "http://127.0.0.1:$port/" && break; sleep 1; done
+    docker run --rm --network host -e AWS_ACCESS_KEY_ID=anastro -e AWS_SECRET_ACCESS_KEY=insecure-workspaces \
+      -e AWS_DEFAULT_REGION=us-east-1 amazon/aws-cli --endpoint-url "http://127.0.0.1:$port" s3 mb s3://workspaces >/dev/null
+    export ANASTRO_TEST_S3="http://127.0.0.1:$port workspaces anastro insecure-workspaces"
+    cargo test -p anastro-objstore --test objstore a_real_s3_store
+    cargo test -p anastro-api --test dwfs_store
+
 # Local VM cluster from nix/clusters/<name>: `just cluster up ha`, `just cluster status`, ... (`just cluster` for help).
 cluster *args:
     nix/dev/cluster.sh {{args}}

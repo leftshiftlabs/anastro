@@ -1,66 +1,41 @@
 //! The plaintext parts of DWFS objects that the keyless control plane reads
-//! (§13.3, §13.8): a snapshot object's public header and ref manifest, and a
-//! pack's index. Everything else in them is ciphertext it never touches.
+//! (§13.3, §13.8), in the formats runners write: parsed with the engine's
+//! own code ([`anastro_dwfs_engine::snapshot`], [`anastro_dwfs_engine::pack`]),
+//! so the two can't drift. Everything else in them is ciphertext the control
+//! plane never touches.
 //!
-//! Snapshot object, at `o/<org>/snap/<snapshot_id>`:
-//!
-//! ```text
-//! "DWFSSNAP"                        magic, 8 bytes
-//! u32 BE  header length, then the header: JSON {snapshot_id, parent, epoch, format_version}
-//! u32 BE  added count,   then that many 32-byte IDs
-//! u32 BE  removed count, then that many 32-byte IDs
-//! body    the snapshot object proper, encrypted with the lineage key
-//! ```
-//!
-//! `snapshot_id` = BLAKE3(body). The ref manifest (added, removed) is relative
-//! to `parent`: a snapshot reaches its parent's IDs, less `removed`, plus
-//! `added`.
-//!
-//! Pack, at `o/<org>/packs/<pack_id>`, `pack_id` = BLAKE3(all its bytes):
-//!
-//! ```text
-//! entries   ciphertexts, back to back
-//! index     u32 BE count, then per entry: id (32) | kind u8 (0 block, 1 node) | offset u64 BE | len u32 BE
-//! footer    u64 BE index offset | "DWFSPACK"      16 bytes
-//! ```
+//! A snapshot object's ref manifest is relative to its parent. Nodes are
+//! sets (a tree holds a node at most once); blocks are counted, since one
+//! block may back many file ranges. GC sees both as [`Change`]s: a node
+//! added is `+1`, one removed `-1`, a block its net change in references. A
+//! snapshot reaches the IDs whose sum along its ancestry is positive.
 
-use bytes::Bytes;
-use serde::{Deserialize, Serialize};
+use anastro_dwfs_engine::pack::{self as engine_pack, PackWriter};
+use anastro_dwfs_engine::snapshot as engine_snapshot;
 
 use crate::ids::{ObjectId, PackId, SnapshotId};
 
-pub const SNAPSHOT_MAGIC: &[u8; 8] = b"DWFSSNAP";
-pub const PACK_MAGIC: &[u8; 8] = b"DWFSPACK";
-/// Readers refuse other majors; minors only add optional fields (§13.3).
+pub use anastro_dwfs_engine::ids::EntryKind;
+pub use anastro_dwfs_engine::pack::{FOOTER_LEN, Footer, INDEX_ENTRY_LEN};
+
+/// What this build writes in `CommitSnapshot` when the runner names none.
 pub const FORMAT_VERSION: &str = "1.0";
-pub const FOOTER_LEN: u64 = 16;
-const INDEX_ENTRY_LEN: usize = 32 + 1 + 8 + 4;
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, thiserror::Error)]
 pub enum FormatError {
-    #[error("not a DWFS {0}")]
-    Magic(&'static str),
-    #[error("truncated {0}")]
-    Truncated(&'static str),
-    #[error("snapshot header: {0}")]
-    Header(String),
-    #[error("unsupported format version {0}")]
-    Version(String),
-    #[error("snapshot ID {claimed} doesn't match its body ({actual})")]
-    Id {
-        claimed: SnapshotId,
-        actual: SnapshotId,
-    },
-    #[error("pack index entry {0} lies outside the pack's entries")]
-    Entry(usize),
+    #[error(transparent)]
+    Engine(#[from] anastro_dwfs_engine::Error),
+    #[error("snapshot epoch {0} is out of range")]
+    Epoch(u64),
 }
 
-/// A format version this build reads.
+/// A format version this build reads: readers refuse other majors, minors
+/// only add optional fields (§13.3).
 pub fn supported(version: &str) -> bool {
-    version.split('.').next() == Some("1")
+    version.split('.').next().and_then(|m| m.parse().ok()) == Some(engine_snapshot::FORMAT_MAJOR)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotHeader {
     pub snapshot_id: SnapshotId,
     pub parent: Option<SnapshotId>,
@@ -68,104 +43,66 @@ pub struct SnapshotHeader {
     pub format_version: String,
 }
 
+/// One ID's change in references relative to the parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Change {
+    pub id: ObjectId,
+    pub refs: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotObject {
     pub header: SnapshotHeader,
-    pub added: Vec<ObjectId>,
-    pub removed: Vec<ObjectId>,
-    pub body: Bytes,
+    pub changes: Vec<Change>,
+    /// Every pack holding an entry the snapshot added.
+    pub packs: Vec<PackId>,
 }
 
 impl SnapshotObject {
-    /// A snapshot object around an encrypted `body`; its ID is BLAKE3(body).
-    pub fn new(
-        parent: Option<SnapshotId>,
-        epoch: i64,
-        added: Vec<ObjectId>,
-        removed: Vec<ObjectId>,
-        body: Bytes,
-    ) -> Self {
-        Self {
+    /// Parse `snap/<id>` and check its ID against its contents, without keys.
+    pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
+        let o = engine_snapshot::SnapshotObject::parse(bytes)?;
+        let m = &o.manifest;
+        let changes = m
+            .nodes_added
+            .iter()
+            .map(|n| Change {
+                id: ObjectId(n.id.0),
+                refs: 1,
+            })
+            .chain(m.nodes_removed.iter().map(|n| Change {
+                id: ObjectId(n.0),
+                refs: -1,
+            }))
+            .chain(m.blocks.iter().map(|b| Change {
+                id: ObjectId(b.id.0),
+                refs: b.refs,
+            }))
+            .collect();
+        Ok(Self {
             header: SnapshotHeader {
-                snapshot_id: SnapshotId::of(&body),
-                parent,
-                epoch,
-                format_version: FORMAT_VERSION.into(),
+                snapshot_id: snapshot_id(&o.header.snapshot_id),
+                parent: o.header.parent.as_ref().map(snapshot_id),
+                epoch: i64::try_from(o.header.epoch)
+                    .map_err(|_| FormatError::Epoch(o.header.epoch))?,
+                format_version: o.header.format_version.clone(),
             },
-            added,
-            removed,
-            body,
-        }
+            changes,
+            packs: m.packs.iter().map(pack_id).collect(),
+        })
     }
 
     pub fn id(&self) -> &SnapshotId {
         &self.header.snapshot_id
     }
-
-    pub fn encode(&self) -> Vec<u8> {
-        let header = serde_json::to_vec(&self.header).expect("header serializes");
-        let mut out = Vec::with_capacity(
-            8 + 12 + header.len() + 32 * (self.added.len() + self.removed.len()) + self.body.len(),
-        );
-        out.extend_from_slice(SNAPSHOT_MAGIC);
-        out.extend_from_slice(&(header.len() as u32).to_be_bytes());
-        out.extend_from_slice(&header);
-        for ids in [&self.added, &self.removed] {
-            out.extend_from_slice(&(ids.len() as u32).to_be_bytes());
-            for id in ids {
-                out.extend_from_slice(&id.0);
-            }
-        }
-        out.extend_from_slice(&self.body);
-        out
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
-        let mut r = Reader(bytes);
-        if r.take(8, "snapshot object")? != SNAPSHOT_MAGIC {
-            return Err(FormatError::Magic("snapshot object"));
-        }
-        let len = r.u32("snapshot header")? as usize;
-        let header: SnapshotHeader = serde_json::from_slice(r.take(len, "snapshot header")?)
-            .map_err(|e| FormatError::Header(e.to_string()))?;
-        if !supported(&header.format_version) {
-            return Err(FormatError::Version(header.format_version));
-        }
-        let mut lists = [Vec::new(), Vec::new()];
-        for list in &mut lists {
-            let n = r.u32("ref manifest")? as usize;
-            let ids = r.take(
-                n.checked_mul(32)
-                    .ok_or(FormatError::Truncated("ref manifest"))?,
-                "ref manifest",
-            )?;
-            list.extend(
-                ids.chunks(32)
-                    .map(|c| ObjectId::from_slice(c).expect("32 bytes")),
-            );
-        }
-        let [added, removed] = lists;
-        let body = Bytes::copy_from_slice(r.0);
-        let actual = SnapshotId::of(&body);
-        if actual != header.snapshot_id {
-            return Err(FormatError::Id {
-                claimed: header.snapshot_id,
-                actual,
-            });
-        }
-        Ok(Self {
-            header,
-            added,
-            removed,
-            body,
-        })
-    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EntryKind {
-    Block,
-    Node,
+fn snapshot_id(id: &anastro_dwfs_engine::ids::SnapshotId) -> SnapshotId {
+    id.to_hex().parse().expect("engine IDs are 64 hex digits")
+}
+
+fn pack_id(id: &anastro_dwfs_engine::ids::PackId) -> PackId {
+    id.to_hex().parse().expect("engine IDs are 64 hex digits")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,167 +113,164 @@ pub struct PackEntry {
     pub len: u32,
 }
 
-/// Build a pack from ciphertexts, in order.
-pub fn encode_pack(entries: &[(ObjectId, EntryKind, &[u8])]) -> (PackId, Vec<u8>, Vec<PackEntry>) {
-    let mut out = Vec::new();
-    let mut index = Vec::with_capacity(entries.len());
-    for (id, kind, data) in entries {
-        index.push(PackEntry {
-            id: *id,
-            kind: *kind,
-            offset: out.len() as u64,
-            len: data.len() as u32,
-        });
-        out.extend_from_slice(data);
-    }
-    let index_offset = out.len() as u64;
-    out.extend_from_slice(&(index.len() as u32).to_be_bytes());
-    for e in &index {
-        out.extend_from_slice(&e.id.0);
-        out.push(match e.kind {
-            EntryKind::Block => 0,
-            EntryKind::Node => 1,
-        });
-        out.extend_from_slice(&e.offset.to_be_bytes());
-        out.extend_from_slice(&e.len.to_be_bytes());
-    }
-    out.extend_from_slice(&index_offset.to_be_bytes());
-    out.extend_from_slice(PACK_MAGIC);
-    (PackId::of(&out), out, index)
-}
-
-/// The index offset, from a pack's last [`FOOTER_LEN`] bytes.
-pub fn decode_footer(footer: &[u8]) -> Result<u64, FormatError> {
-    if footer.len() != FOOTER_LEN as usize {
-        return Err(FormatError::Truncated("pack footer"));
-    }
-    if &footer[8..] != PACK_MAGIC {
-        return Err(FormatError::Magic("pack"));
-    }
-    Ok(u64::from_be_bytes(footer[..8].try_into().expect("8 bytes")))
-}
-
-/// The index: the bytes from the index offset up to the footer.
-pub fn decode_index(index: &[u8], index_offset: u64) -> Result<Vec<PackEntry>, FormatError> {
-    let mut r = Reader(index);
-    let n = r.u32("pack index")? as usize;
-    let body = r.take(
-        n.checked_mul(INDEX_ENTRY_LEN)
-            .ok_or(FormatError::Truncated("pack index"))?,
-        "pack index",
-    )?;
-    body.chunks(INDEX_ENTRY_LEN)
-        .enumerate()
-        .map(|(i, c)| {
-            let kind = match c[32] {
-                0 => EntryKind::Block,
-                1 => EntryKind::Node,
-                _ => return Err(FormatError::Entry(i)),
-            };
-            let offset = u64::from_be_bytes(c[33..41].try_into().expect("8 bytes"));
-            let len = u32::from_be_bytes(c[41..45].try_into().expect("4 bytes"));
-            if len == 0
-                || offset
-                    .checked_add(len.into())
-                    .is_none_or(|end| end > index_offset)
-            {
-                return Err(FormatError::Entry(i));
-            }
-            Ok(PackEntry {
-                id: ObjectId::from_slice(&c[..32]).expect("32 bytes"),
-                kind,
-                offset,
-                len,
-            })
-        })
-        .collect()
-}
-
-/// A whole pack's index, for tests and small packs.
-pub fn pack_index(pack: &[u8]) -> Result<Vec<PackEntry>, FormatError> {
-    let len = pack.len() as u64;
-    if len < FOOTER_LEN {
-        return Err(FormatError::Truncated("pack"));
-    }
-    let offset = decode_footer(&pack[(len - FOOTER_LEN) as usize..])?;
-    if offset > len - FOOTER_LEN {
-        return Err(FormatError::Truncated("pack index"));
-    }
-    decode_index(&pack[offset as usize..(len - FOOTER_LEN) as usize], offset)
-}
-
-struct Reader<'a>(&'a [u8]);
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize, what: &'static str) -> Result<&'a [u8], FormatError> {
-        if self.0.len() < n {
-            return Err(FormatError::Truncated(what));
+impl From<&engine_pack::IndexEntry> for PackEntry {
+    fn from(e: &engine_pack::IndexEntry) -> Self {
+        Self {
+            id: ObjectId(e.id),
+            kind: e.kind,
+            offset: e.offset,
+            len: e.len,
         }
-        let (head, rest) = self.0.split_at(n);
-        self.0 = rest;
-        Ok(head)
     }
+}
 
-    fn u32(&mut self, what: &'static str) -> Result<u32, FormatError> {
-        Ok(u32::from_be_bytes(
-            self.take(4, what)?.try_into().expect("4 bytes"),
-        ))
+/// Build a pack from ciphertexts, in order: what repacking writes.
+pub fn encode_pack(entries: &[(ObjectId, EntryKind, &[u8])]) -> (PackId, Vec<u8>, Vec<PackEntry>) {
+    let mut w = PackWriter::new();
+    for (id, kind, data) in entries {
+        w.add(*kind, id.0, data);
     }
+    let p = w.finish();
+    (
+        pack_id(&p.id),
+        p.bytes,
+        p.index.iter().map(PackEntry::from).collect(),
+    )
+}
+
+/// Where the index is, from a pack's last [`FOOTER_LEN`] bytes.
+pub fn decode_footer(tail: &[u8]) -> Result<Footer, FormatError> {
+    Ok(Footer::parse(tail)?)
+}
+
+/// The index: [`Footer::index_len`] bytes from [`Footer::index_offset`].
+pub fn decode_index(index: &[u8], footer: &Footer) -> Result<Vec<PackEntry>, FormatError> {
+    Ok(engine_pack::parse_index(index, footer)?
+        .iter()
+        .map(PackEntry::from)
+        .collect())
+}
+
+/// A whole pack's index, checked against its ID.
+pub fn pack_index(id: &PackId, pack: &[u8]) -> Result<Vec<PackEntry>, FormatError> {
+    let id = engine_pack_id(id);
+    Ok(engine_pack::Pack::parse(id, pack)?
+        .index
+        .iter()
+        .map(PackEntry::from)
+        .collect())
+}
+
+fn engine_pack_id(id: &PackId) -> anastro_dwfs_engine::ids::PackId {
+    id.as_str().parse().expect("pack IDs are 64 hex digits")
 }
 
 #[cfg(test)]
 mod tests {
+    use anastro_dwfs_engine::crypto::{Key32, MetaKeys};
+    use anastro_dwfs_engine::ids::{BlockId, NodeId, PackId as EPackId, SnapshotId as ESnap};
+    use anastro_dwfs_engine::snapshot::{
+        BlockDelta, NodeRef, RefManifest, RootRef, SnapshotBody, build,
+    };
+    use uuid::Uuid;
+
     use super::*;
 
-    fn oid(n: u8) -> ObjectId {
-        ObjectId([n; 32])
-    }
-
     #[test]
-    fn snapshot_objects_round_trip() {
-        let parent = SnapshotId::of(b"parent");
-        let snap = SnapshotObject::new(
-            Some(parent),
-            7,
-            vec![oid(1), oid(2)],
-            vec![oid(3)],
-            Bytes::from_static(b"ciphertext"),
+    fn reads_engine_snapshot_objects() {
+        let manifest = RefManifest {
+            nodes_added: vec![NodeRef {
+                id: NodeId([1; 32]),
+                len: 100,
+            }],
+            nodes_removed: vec![NodeId([2; 32])],
+            blocks: vec![
+                BlockDelta {
+                    id: BlockId([3; 32]),
+                    len: 10,
+                    refs: 2,
+                },
+                BlockDelta {
+                    id: BlockId([4; 32]),
+                    len: 10,
+                    refs: -1,
+                },
+            ],
+            packs: vec![EPackId([5; 32])],
+        };
+        let body = SnapshotBody {
+            root: RootRef {
+                id: NodeId([1; 32]),
+                loc: None,
+            },
+            next_ino: 2,
+            sealed_at_ns: 0,
+            org: Uuid::nil(),
+            lineage: Uuid::nil(),
+            branch: None,
+            prefetch: Vec::new(),
+        };
+        let meta = MetaKeys::new(&Key32::from_bytes([9; 32]));
+        let (id, bytes) = build(&meta, Some(ESnap([7; 32])), 3, &manifest, &body);
+        let o = SnapshotObject::decode(&bytes).unwrap();
+        assert_eq!(o.id().as_str(), id.to_hex());
+        assert_eq!(o.header.parent.as_ref().unwrap().as_str(), "07".repeat(32));
+        assert_eq!(o.header.epoch, 3);
+        assert!(supported(&o.header.format_version));
+        assert_eq!(
+            o.changes,
+            [
+                Change {
+                    id: ObjectId([1; 32]),
+                    refs: 1
+                },
+                Change {
+                    id: ObjectId([2; 32]),
+                    refs: -1
+                },
+                Change {
+                    id: ObjectId([3; 32]),
+                    refs: 2
+                },
+                Change {
+                    id: ObjectId([4; 32]),
+                    refs: -1
+                },
+            ]
         );
-        let bytes = snap.encode();
-        assert_eq!(SnapshotObject::decode(&bytes).unwrap(), snap);
+        assert_eq!(o.packs, ["05".repeat(32).parse::<PackId>().unwrap()]);
 
         let mut tampered = bytes.clone();
         *tampered.last_mut().unwrap() ^= 1;
-        assert!(matches!(
-            SnapshotObject::decode(&tampered),
-            Err(FormatError::Id { .. })
-        ));
+        assert!(SnapshotObject::decode(&tampered).is_err());
         assert!(SnapshotObject::decode(&bytes[..20]).is_err());
-        assert_eq!(
-            SnapshotObject::decode(b"NOTASNAPxxxx"),
-            Err(FormatError::Magic("snapshot object"))
-        );
+        assert!(SnapshotObject::decode(b"NOTASNAPxxxx").is_err());
     }
 
     #[test]
     fn packs_round_trip() {
         let (id, bytes, index) = encode_pack(&[
-            (oid(1), EntryKind::Block, b"aaaa"),
-            (oid(2), EntryKind::Node, b"bb"),
+            (ObjectId([1; 32]), EntryKind::Block, b"aaaa"),
+            (ObjectId([2; 32]), EntryKind::Node, b"bb"),
         ]);
         assert_eq!(id, PackId::of(&bytes));
-        assert_eq!(pack_index(&bytes).unwrap(), index);
-        assert_eq!(index[1].offset, 4);
+        assert_eq!(pack_index(&id, &bytes).unwrap(), index);
         assert_eq!(
             &bytes[index[1].offset as usize..][..index[1].len as usize],
             b"bb"
         );
-        assert!(pack_index(&bytes[..bytes.len() - 1]).is_err());
+        assert_eq!(index[1].kind, EntryKind::Node);
+        // Keyless, from the tail, as reindexing reads it.
+        let footer = decode_footer(&bytes[bytes.len() - FOOTER_LEN..]).unwrap();
+        let start = footer.index_offset as usize;
+        let idx = decode_index(&bytes[start..start + footer.index_len() as usize], &footer);
+        assert_eq!(idx.unwrap(), index);
+        assert!(pack_index(&id, &bytes[..bytes.len() - 1]).is_err());
     }
 
     #[test]
     fn versions() {
         assert!(supported("1.0") && supported("1.7"));
-        assert!(!supported("2.0") && !supported(""));
+        assert!(!supported("2.0") && !supported("") && !supported("x.1"));
     }
 }

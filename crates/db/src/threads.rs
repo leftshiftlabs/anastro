@@ -326,6 +326,25 @@ pub async fn link_checkpoint(
     Ok(())
 }
 
+/// The `(conversation, entry)` of an `X-Anastro-Thread-Entry` value,
+/// `<conversation>/<task>`, as a checkpoint link names it.
+pub fn parse_entry(s: &str) -> Option<(i64, i64)> {
+    let (c, e) = s.split_once('/')?;
+    Some((c.parse().ok()?, e.parse().ok()?))
+}
+
+/// DWFS retention roots from checkpoint links (§13.11): the snapshot of every
+/// link whose tool call is still in its thread's Pi log, or whose thread the
+/// sidecar hasn't placed in a session yet. A deleted thread takes its links
+/// with it. For `dwfs_control::gc::GcOptions::extra_roots`: `$1` is the org.
+pub const LINK_ROOTS: &str = "select l.snapshot_id from threads.checkpoint_links l \
+      join dwfs.snapshots s on s.id = l.snapshot_id \
+     where s.org_id = $1 \
+       and (not exists (select from pi.threads p where p.thread_id = l.thread_id) \
+            or exists (select from pi.threads p join pi.tasks t \
+                         on t.session_id = p.session_id and t.id = l.entry_id \
+                        where p.thread_id = l.thread_id))";
+
 /// A machine's files as of an entry: its latest checkpoint link at or before it.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct MachineAt {
