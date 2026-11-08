@@ -448,3 +448,30 @@ pub async fn apply_maintenance(
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A worker's config is pinned to it and names the control plane; a
+    /// control-plane node's names the workers too (§2.3).
+    #[test]
+    fn signed_endpoints() {
+        let repo =
+            Repo::load(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/prod")).unwrap();
+        let key = SecretKey::generate();
+        let endpoints: BTreeMap<String, String> = ["cp1", "cp2", "cp3", "w1", "w2"]
+            .iter()
+            .map(|n| (n.to_string(), format!("id-{n}")))
+            .collect();
+        let names = |node: &str| -> Vec<String> {
+            sign_node(&repo, &key, node, 0, &endpoints)
+                .unwrap()
+                .endpoints
+                .into_keys()
+                .collect()
+        };
+        assert_eq!(names("w1"), ["cp1", "cp2", "cp3", "w1"]);
+        assert_eq!(names("cp2"), ["cp1", "cp2", "cp3", "w1", "w2"]);
+    }
+}
