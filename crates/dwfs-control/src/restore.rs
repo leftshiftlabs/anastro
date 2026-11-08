@@ -46,6 +46,14 @@ pub async fn state(conn: &mut PgConnection) -> Result<RestoreState> {
     })
 }
 
+/// The last GC pass's report.
+pub async fn last_gc(conn: &mut PgConnection) -> Result<Option<serde_json::Value>> {
+    let (report,) = sqlx::query_as("select last_gc from dwfs.state")
+        .fetch_one(conn)
+        .await?;
+    Ok(report)
+}
+
 /// Enter `fs-restore` mode (§13.14) for a catalog restored to `target` (none:
 /// the end of the archive).
 pub async fn begin_restore(conn: &mut PgConnection, target: Option<OffsetDateTime>) -> Result<()> {

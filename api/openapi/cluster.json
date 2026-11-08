@@ -302,6 +302,80 @@
         ]
       }
     },
+    "/v1/fs/reindex": {
+      "post": {
+        "tags": [
+          "fs"
+        ],
+        "summary": "Rebuild the location index from the pack indexes in the workspaces store,\nfor objects written since `since` (§13.14). GC pauses, and runs the\nreindex first on its next pass.",
+        "operationId": "fs_reindex",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Reindex"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FsStatus"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
+    "/v1/fs/status": {
+      "get": {
+        "tags": [
+          "fs"
+        ],
+        "summary": "Whether GC waits for a reindex after a restore, and its last pass.",
+        "operationId": "fs_status",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FsStatus"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:viewer"
+        ]
+      }
+    },
     "/v1/version": {
       "get": {
         "tags": [
@@ -436,6 +510,42 @@
           "expired"
         ]
       },
+      "FsStatus": {
+        "type": "object",
+        "description": "DWFS GC and restore state (§13.12, §13.14), on the cluster API.",
+        "properties": {
+          "last_gc": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The last GC pass's report."
+          },
+          "last_gc_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "reindex_since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "GC reindexes the store from here on its next pass, before collecting."
+          },
+          "restore_target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Set while the catalog was restored and GC waits for a reindex."
+          }
+        }
+      },
       "Health": {
         "type": "object",
         "required": [
@@ -508,6 +618,19 @@
           },
           "type": {
             "type": "string"
+          }
+        }
+      },
+      "Reindex": {
+        "type": "object",
+        "description": "`anastroctl fs reindex --since <T>`.",
+        "required": [
+          "since"
+        ],
+        "properties": {
+          "since": {
+            "type": "string",
+            "format": "date-time"
           }
         }
       },
@@ -630,6 +753,10 @@
     {
       "name": "cluster",
       "description": "Control-plane nodes"
+    },
+    {
+      "name": "fs",
+      "description": "Workspace filesystem GC and restores (§13)"
     }
   ]
 }

@@ -141,6 +141,44 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/fs/reindex": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rebuild the location index from the pack indexes in the workspaces store,
+         *     for objects written since `since` (§13.14). GC pauses, and runs the
+         *     reindex first on its next pass.
+         */
+        post: operations["fs_reindex"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/fs/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Whether GC waits for a reindex after a restore, and its last pass. */
+        get: operations["fs_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/version": {
         parameters: {
             query?: never;
@@ -199,6 +237,23 @@ export interface components {
         };
         /** @enum {string} */
         DeviceLoginStatus: "pending" | "approved" | "expired";
+        /** @description DWFS GC and restore state (§13.12, §13.14), on the cluster API. */
+        FsStatus: {
+            /** @description The last GC pass's report. */
+            last_gc?: Record<string, never> | null;
+            /** Format: date-time */
+            last_gc_at?: string | null;
+            /**
+             * Format: date-time
+             * @description GC reindexes the store from here on its next pass, before collecting.
+             */
+            reindex_since?: string | null;
+            /**
+             * Format: date-time
+             * @description Set while the catalog was restored and GC waits for a reindex.
+             */
+            restore_target?: string | null;
+        };
         Health: {
             database: components["schemas"]["ComponentStatus"];
             status: components["schemas"]["HealthStatus"];
@@ -219,6 +274,11 @@ export interface components {
             status: number;
             title: string;
             type?: string;
+        };
+        /** @description `anastroctl fs reindex --since <T>`. */
+        Reindex: {
+            /** Format: date-time */
+            since: string;
         };
         StartDeviceLogin: {
             /** @description The new device's iroh endpoint ID. */
@@ -478,6 +538,64 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["NodeInfo"][];
+                };
+            };
+        };
+    };
+    fs_reindex: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Reindex"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FsStatus"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    fs_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FsStatus"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };

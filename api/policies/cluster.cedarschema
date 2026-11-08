@@ -10,6 +10,8 @@ entity Cluster;
 
 action "approve_device_login",
   "device_login_status",
+  "fs_reindex",
+  "fs_status",
   "health",
   "list_devices",
   "list_nodes",

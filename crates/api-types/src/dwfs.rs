@@ -289,3 +289,26 @@ pub struct Usage {
     #[serde(with = "time::serde::rfc3339")]
     pub computed_at: OffsetDateTime,
 }
+
+/// DWFS GC and restore state (§13.12, §13.14), on the cluster API.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct FsStatus {
+    /// Set while the catalog was restored and GC waits for a reindex.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub restore_target: Option<OffsetDateTime>,
+    /// GC reindexes the store from here on its next pass, before collecting.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub reindex_since: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub last_gc_at: Option<OffsetDateTime>,
+    /// The last GC pass's report.
+    #[schema(value_type = Option<Object>)]
+    pub last_gc: Option<serde_json::Value>,
+}
+
+/// `anastroctl fs reindex --since <T>`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Reindex {
+    #[serde(with = "time::serde::rfc3339")]
+    pub since: OffsetDateTime,
+}

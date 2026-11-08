@@ -3,6 +3,7 @@
 mod auth;
 mod bootstrap;
 mod config;
+mod fs;
 mod node;
 mod remote;
 mod secrets;
@@ -134,6 +135,11 @@ enum Cmd {
         /// Only these nodes (default: all in the context).
         #[arg(short = 'n', long = "node")]
         nodes: Vec<String>,
+    },
+    /// The workspace filesystem: GC and restores (§13).
+    Fs {
+        #[command(subcommand)]
+        cmd: fs::FsCmd,
     },
     /// Raw cluster API calls over iroh.
     Api {
@@ -787,6 +793,11 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             };
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
+        }
+        Cmd::Fs { cmd } => {
+            let session = open(cli.as_operator).await?;
+            fs::run(&session, cmd).await?;
+            Ok(ExitCode::SUCCESS)
         }
         Cmd::Health { nodes } => {
             let session = open(cli.as_operator).await?;
