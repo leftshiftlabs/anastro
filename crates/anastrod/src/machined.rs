@@ -225,6 +225,10 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         unit_dir: "/run/systemd/system".into(),
         network_dir: "/run/systemd/network".into(),
         apid_control: args.apid_control_socket.clone(),
+        meminfo: "/proc/meminfo".into(),
+        dwfsd: Path::new("/etc/systemd/system")
+            .join(services::DWFSD)
+            .exists(),
     });
     // The network first: a sealed node must be reachable to be unsealed.
     if let (Some(cfg), Some(layout)) = (&config, &layout) {
@@ -497,21 +501,30 @@ fn node_state(
         services: plan.services.clone(),
         postgres,
         config: store,
-        backups: Some(Arc::new(Backups::new(
-            layout.walg.clone(),
-            "/run/anastro-backup/walg.env".into(),
-            layout.secrets_dir.clone(),
-            plan.pg_user().into(),
-            plan.pg_socket().into(),
-            plan.pgdata.clone(),
-            plan.pg_bin.clone(),
-            plan.walg_prefix.clone(),
-        ))),
+        // A worker-only node has no Postgres to back up (§2.3).
+        backups: config.is_some_and(controlplane).then(|| {
+            Arc::new(Backups::new(
+                layout.walg.clone(),
+                "/run/anastro-backup/walg.env".into(),
+                layout.secrets_dir.clone(),
+                plan.pg_user().into(),
+                plan.pg_socket().into(),
+                plan.pgdata.clone(),
+                plan.pg_bin.clone(),
+                plan.walg_prefix.clone(),
+            ))
+        }),
         layout: Some(Arc::new(layout)),
         secrets: None,
         reset: reset(args),
         alerts: Default::default(),
     })
+}
+
+fn controlplane(cfg: &Config) -> bool {
+    cfg.node
+        .as_ref()
+        .is_some_and(|n| n.roles.contains(&anastro_config::Role::Controlplane))
 }
 
 /// `machined`'s directory on `/var`, where it keeps the config.

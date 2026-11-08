@@ -581,6 +581,9 @@ async fn take_effect(
             "cluster.operator_keys" => actions.push(
                 "operator keys: the next config must be signed by one of the new ones".into(),
             ),
+            p if p.starts_with("postgres.") && !super::services::controlplane(new) => {
+                actions.push(format!("{p}: stored; a worker node runs no Postgres"))
+            }
             "postgres.synchronous" => actions.push(synchronous(&state.postgres, new).await?),
             "postgres.max_connections" => {
                 max_connections(state, new.postgres.max_connections, &mut actions).await?

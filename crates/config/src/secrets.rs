@@ -43,15 +43,30 @@ pub const DWFS_LEASE_SIGNING_KEY: &str = "dwfs/lease_signing_key";
 /// don't wait on its filesystem's keys.
 pub fn wanted_secrets(cfg: &Config) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
+    if !controlplane(cfg) {
+        return paths;
+    }
     if cfg.filesystem.enabled && cfg.filesystem.keys.provider == crate::KeyProvider::Builtin {
         paths.insert(DWFS_ROOT_KEY.to_owned());
     }
     paths
 }
 
-/// Every secret path `cfg` needs, without the `secret:` prefix.
+/// Every secret path `cfg` needs, without the `secret:` prefix. A
+/// worker-only node runs none of the cluster's services, so it needs only
+/// what `machined` itself reads: the OTLP headers (§10). Its host agent and
+/// `dwfsd` get their credentials from the control plane (§13.13).
 pub fn required_secrets(cfg: &Config) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
+    if !controlplane(cfg) {
+        paths.extend(
+            cfg.observability
+                .otlp_headers
+                .values()
+                .map(|r| r.path().to_owned()),
+        );
+        return paths;
+    }
     collect(
         &serde_json::to_value(cfg).expect("config serializes"),
         &mut paths,
@@ -66,6 +81,14 @@ pub fn required_secrets(cfg: &Config) -> BTreeSet<String> {
         paths.insert(DWFS_LEASE_SIGNING_KEY.into());
     }
     paths
+}
+
+/// The node runs the control plane, or the config is the cluster's own
+/// (no `[node]`), which every control-plane node shares.
+fn controlplane(cfg: &Config) -> bool {
+    cfg.node
+        .as_ref()
+        .is_none_or(|n| n.roles.contains(&crate::Role::Controlplane))
 }
 
 fn collect(v: &serde_json::Value, paths: &mut BTreeSet<String>) {
@@ -116,5 +139,36 @@ mod tests {
         assert!(required_secrets(&cfg).contains("inference/kek"));
         assert!(valid_secret_path("a/b-c_1"));
         assert!(!valid_secret_path("A/b") && !valid_secret_path("a//b"));
+    }
+
+    #[test]
+    fn worker_nodes_need_only_what_machined_reads() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [cluster]
+            name = "t"
+            id = "c_1"
+            control_plane = ["cp1", "cp2", "cp3"]
+            [storage.backups]
+            provider = "s3"
+            bucket = "b"
+            access_key_id = "secret:storage/backups/access_key_id"
+            [inference]
+            enabled = true
+            [observability]
+            otlp_endpoint = "https://otel.example.com"
+            otlp_headers = { authorization = "secret:otlp/token" }
+            [node]
+            name = "w1"
+            roles = ["worker"]
+            install_disk = "/dev/vda"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            required_secrets(&cfg).into_iter().collect::<Vec<_>>(),
+            ["otlp/token"]
+        );
+        assert!(wanted_secrets(&cfg).is_empty());
     }
 }
