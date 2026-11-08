@@ -2422,7 +2422,7 @@
           },
           "endpoints": {
             "type": "object",
-            "description": "The control-plane nodes' endpoint IDs, as the operator's client knows\nthem, signed with the config. This node's entry pins the config to its\nkey; the others are the peers it may ask for its secrets while it's\nsealed (§8.4).",
+            "description": "Nodes' endpoint IDs, as the operator's client knows them, signed with\nthe config: this node's, which pins the config to its key, and the\ncontrol-plane nodes', the peers it may ask for its secrets while it's\nsealed (§8.4). A control-plane node's names the worker nodes too,\nwhose host agents it checks the proofs of (§2.3).",
             "additionalProperties": {
               "type": "string"
             },

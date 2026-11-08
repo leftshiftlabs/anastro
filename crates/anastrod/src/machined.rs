@@ -679,10 +679,14 @@ async fn first_config(store: &ConfigStore, seed: Option<&Path>) -> Config {
             None => read_seed_disk().await,
         };
         let result = found.and_then(|signed| match signed {
-            Some(signed) => store
-                .adopt(signed)
-                .map(Some)
-                .map_err(|e| anyhow::anyhow!("{e}")),
+            Some(signed) => {
+                let cfg = store.adopt(signed).map_err(|e| anyhow::anyhow!("{e}"))?;
+                if let Err(why) = anastro_api::node::maintenance::preflight(&cfg) {
+                    store.forget().context("dropping the config")?;
+                    anyhow::bail!(why);
+                }
+                Ok(Some(cfg))
+            }
             None => Ok(None),
         });
         match result {

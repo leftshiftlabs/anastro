@@ -217,7 +217,8 @@ async fn config_diff(
     Ok(Json(ConfigPlan {
         node: state.node.clone(),
         refused: refusal(&state, &checked.changes, q.reboot)
-            .or_else(|| lacking(&state, &checked.config)),
+            .or_else(|| lacking(&state, &checked.config))
+            .or_else(|| hardware(&state, &checked.config)),
         changes: checked.changes.iter().map(change).collect(),
     }))
 }
@@ -248,8 +249,9 @@ async fn apply_config(
 ) -> Result<Json<ConfigApplied>, ApiError> {
     let _applying = state.config.applying.lock().await;
     let checked = check(&state.config, &state.node, &signed)?;
-    if let Some(why) =
-        refusal(&state, &checked.changes, q.reboot).or_else(|| lacking(&state, &checked.config))
+    if let Some(why) = refusal(&state, &checked.changes, q.reboot)
+        .or_else(|| lacking(&state, &checked.config))
+        .or_else(|| hardware(&state, &checked.config))
     {
         return Err(ApiError::new(StatusCode::CONFLICT, why));
     }
@@ -488,6 +490,13 @@ fn sealed(state: &NodeState) -> bool {
         (Some(secrets), Some(cfg)) => !secrets.missing(&cfg).is_empty(),
         _ => false,
     }
+}
+
+/// On a node `machined` runs, the worker role needs the hardware for it, as
+/// in maintenance mode (§2.3).
+fn hardware(state: &NodeState, cfg: &Config) -> Option<String> {
+    state.layout.as_ref()?;
+    super::maintenance::preflight(cfg).err()
 }
 
 fn lacking(state: &NodeState, cfg: &Config) -> Option<String> {

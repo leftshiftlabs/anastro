@@ -356,6 +356,18 @@ pub async fn maintenance_info(key: SecretKey, ticket: &str) -> anyhow::Result<()
         info.git_sha.map(|s| format!(" ({s})")).unwrap_or_default()
     );
     println!("hostname  {}", info.hostname);
+    println!(
+        "memory    {:.1} GiB",
+        info.memory_bytes as f64 / f64::from(1u32 << 30)
+    );
+    println!(
+        "kvm       {}",
+        if info.kvm {
+            "yes"
+        } else {
+            "no: it can't take the worker role"
+        }
+    );
     if info.installer {
         println!("installer: a config installs it to its node.install_disk");
     }

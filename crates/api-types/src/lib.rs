@@ -249,6 +249,12 @@ pub struct MaintenanceInfo {
     /// Booted from the installer: a config is installed to its
     /// `node.install_disk`, which the node then boots from.
     pub installer: bool,
+    /// `/dev/kvm` opens: the node can take the worker role (§2.3).
+    #[serde(default)]
+    pub kvm: bool,
+    /// The node's memory, which a worker's `max_memory` is checked against.
+    #[serde(default)]
+    pub memory_bytes: u64,
 }
 
 /// What a node did with its first config.
