@@ -290,6 +290,8 @@ pub struct MachineQuery {
     pub state: Option<MachineState>,
     /// Only machines attached to this thread.
     pub thread: Option<Uuid>,
+    /// Only the machine whose workspace holds this snapshot.
+    pub fs_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

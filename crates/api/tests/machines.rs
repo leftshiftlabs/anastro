@@ -1266,6 +1266,14 @@ async fn diffs_and_reads_run_on_a_host_holding_the_key(pool: PgPool) {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(h2.diffs().is_empty());
+    let owner = c.get(&format!("/v1/machines?fs_id={x}")).await;
+    assert_eq!(owner.as_array().unwrap().len(), 1);
+    assert_eq!(owner[0]["id"], id);
+    assert_eq!(
+        c.get(&format!("/v1/machines?fs_id={}", "1".repeat(64)))
+            .await,
+        json!([])
+    );
 
     // A fork reads its source's snapshots too: one lineage.
     let fork = c

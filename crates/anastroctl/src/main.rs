@@ -147,7 +147,7 @@ enum Cmd {
         #[arg(short = 'n', long = "node")]
         nodes: Vec<String>,
     },
-    /// The workspace filesystem: GC and restores (§13).
+    /// The workspace filesystem: GC and restores, diffs and reads of snapshots (§13).
     Fs {
         #[command(subcommand)]
         cmd: fs::FsCmd,

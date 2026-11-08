@@ -257,6 +257,8 @@ pub struct Filter {
     pub thread: Option<Uuid>,
     /// Include destroyed machines.
     pub destroyed: bool,
+    /// Only the machines working in this workspace.
+    pub workspace: Option<Uuid>,
 }
 
 pub async fn list(db: &Db, filter: &Filter) -> Result<Vec<Machine>, sqlx::Error> {
@@ -268,6 +270,7 @@ pub async fn list(db: &Db, filter: &Filter) -> Result<Vec<Machine>, sqlx::Error>
            and ($3::boolean is null or (m.thread_id is not null) = $3) \
            and ($4::uuid is null or m.thread_id = $4) \
            and ($5 or m.state <> 'destroyed') \
+           and ($6::uuid is null or m.workspace_id = $6) \
          order by m.created_at"
     ))
     .bind(&filter.projects)
@@ -275,6 +278,7 @@ pub async fn list(db: &Db, filter: &Filter) -> Result<Vec<Machine>, sqlx::Error>
     .bind(filter.attached)
     .bind(filter.thread)
     .bind(filter.destroyed)
+    .bind(filter.workspace)
     .fetch_all(&mut *conn)
     .await
 }

@@ -5005,6 +5005,8 @@ export interface operations {
                 state?: components["schemas"]["MachineState"];
                 /** @description Only machines attached to this thread. */
                 thread?: string;
+                /** @description Only the machine whose workspace holds this snapshot. */
+                fs_id?: string;
             };
             header?: never;
             path?: never;

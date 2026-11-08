@@ -2320,6 +2320,15 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "fs_id",
+            "in": "query",
+            "description": "Only the machine whose workspace holds this snapshot.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
