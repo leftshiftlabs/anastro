@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use anastro_api_types::sessions::{ApprovedWebLogin, WebSession};
+use anastro_api_types::sessions::{ApprovedWebLogin, OidcIdentity, Passkey, WebSession};
 use anastro_api_types::{
     Device, DeviceLogin, DeviceLoginState, DeviceLoginStatus, NodeInfo, StartDeviceLogin, WhoAmI,
 };
@@ -270,12 +270,16 @@ pub async fn list_sessions(session: &Session) -> anyhow::Result<()> {
     let sessions: Vec<WebSession> = session
         .call(None, Method::GET, "/v1/auth/sessions", None)
         .await?;
-    println!("{:<36} {:<24} {:<22} LAST SEEN", "ID", "NAME", "SIGNED IN");
+    println!(
+        "{:<36} {:<24} {:<12} {:<22} LAST SEEN",
+        "ID", "NAME", "BY", "SIGNED IN"
+    );
     for s in sessions {
         println!(
-            "{:<36} {:<24} {:<22} {}",
+            "{:<36} {:<24} {:<12} {:<22} {}",
             s.id,
             s.name,
+            s.auth_method,
             s.created_at.format(&Rfc3339)?,
             s.last_seen_at.format(&Rfc3339)?
         );
@@ -293,6 +297,93 @@ pub async fn revoke_session(session: &Session, id: &str) -> anyhow::Result<()> {
         )
         .await?;
     println!("signed out {id}");
+    Ok(())
+}
+
+/// Your passkeys (§18.2). They're registered in the web UI, which a device
+/// opens signed in with `anastroctl ui`.
+pub async fn list_passkeys(session: &Session) -> anyhow::Result<()> {
+    let passkeys: Vec<Passkey> = session
+        .call(None, Method::GET, "/v1/auth/passkeys", None)
+        .await?;
+    if passkeys.is_empty() {
+        println!("no passkeys: add one in the web UI, under Settings → Passkeys");
+        return Ok(());
+    }
+    println!(
+        "{:<36} {:<24} {:<28} {:<22} LAST USED",
+        "ID", "NAME", "AT", "ADDED"
+    );
+    for p in passkeys {
+        println!(
+            "{:<36} {:<24} {:<28} {:<22} {}",
+            p.id,
+            p.name,
+            p.rp_id,
+            p.created_at.format(&Rfc3339)?,
+            p.last_used_at
+                .map(|t| t.format(&Rfc3339))
+                .transpose()?
+                .unwrap_or_else(|| "never".into())
+        );
+    }
+    Ok(())
+}
+
+pub async fn rename_passkey(session: &Session, id: &str, name: &str) -> anyhow::Result<()> {
+    let _: () = session
+        .call(
+            None,
+            Method::PATCH,
+            &format!("/v1/auth/passkeys/{id}"),
+            Some(&json!({ "name": name })),
+        )
+        .await?;
+    println!("renamed {id} to {name:?}");
+    Ok(())
+}
+
+pub async fn remove_passkey(session: &Session, id: &str) -> anyhow::Result<()> {
+    let _: () = session
+        .call(
+            None,
+            Method::DELETE,
+            &format!("/v1/auth/passkeys/{id}"),
+            None,
+        )
+        .await?;
+    println!("removed passkey {id}");
+    Ok(())
+}
+
+/// The OIDC identities that sign you in (§18.2).
+pub async fn list_identities(session: &Session) -> anyhow::Result<()> {
+    let ids: Vec<OidcIdentity> = session
+        .call(None, Method::GET, "/v1/auth/identities", None)
+        .await?;
+    println!("{:<36} {:<12} {:<32} EMAIL", "ID", "PROVIDER", "SUBJECT");
+    for i in ids {
+        println!(
+            "{:<36} {:<12} {:<32} {}",
+            i.id,
+            i.provider,
+            i.subject,
+            i.email.as_deref().unwrap_or("-")
+        );
+    }
+    Ok(())
+}
+
+pub async fn unlink_identity(session: &Session, id: &str) -> anyhow::Result<()> {
+    let _: () = session
+        .call(
+            None,
+            Method::DELETE,
+            &format!("/v1/auth/identities/{id}"),
+            None,
+        )
+        .await?;
+    println!("unlinked {id}");
     Ok(())
 }
 
