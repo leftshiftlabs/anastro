@@ -269,6 +269,17 @@ in
       '';
     };
 
+    nix = mkOption {
+      type = types.nullOr types.package;
+      default = pkgs.nix;
+      defaultText = lib.literalExpression "pkgs.nix";
+      description = ''
+        The `nix` a worker node's host agent fetches machines' Nix
+        environments with (§14.2), from `[machines.nix] substituters` into a
+        store of its own on vm_disk. Null: machines boot the base image only.
+      '';
+    };
+
     apid = {
       listen = mkOption {
         type = types.str;
@@ -665,7 +676,12 @@ in
         ANASTRO_VM_USER = "anastro-vm";
         RUST_LOG = "info";
       }
-      // lib.optionalAttrs (cfg.guestImage != null) { ANASTRO_GUEST_IMAGE = "${cfg.guestImage}"; };
+      // lib.optionalAttrs (cfg.guestImage != null) { ANASTRO_GUEST_IMAGE = "${cfg.guestImage}"; }
+      // lib.optionalAttrs (cfg.nix != null) {
+        # Nix environments (§14.2): fetched into a store on vm_disk, no daemon.
+        ANASTRO_NIX = lib.getExe cfg.nix;
+        NIX_SSL_CERT_FILE = "/etc/ssl/certs/ca-certificates.crt";
+      };
       serviceConfig = {
         ExecStart = "${anastrod} hostagent";
         # vm_disk and the caps: rendered by machined.

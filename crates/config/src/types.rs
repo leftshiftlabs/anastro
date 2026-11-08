@@ -605,6 +605,8 @@ pub struct Machines {
     pub history: MachineHistory,
     #[serde(default)]
     pub drain: MachineDrain,
+    #[serde(default)]
+    pub nix: MachineNix,
 }
 
 impl Default for Machines {
@@ -614,6 +616,28 @@ impl Default for Machines {
             destroy_after_archive: "7d".into(),
             history: MachineHistory::default(),
             drain: MachineDrain::default(),
+            nix: MachineNix::default(),
+        }
+    }
+}
+
+/// Where host agents fetch machines' Nix environments from (§14.2). Hosts
+/// build nothing: an environment must be in one of these caches, signed by
+/// one of these keys.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MachineNix {
+    pub substituters: Vec<String>,
+    pub trusted_public_keys: Vec<String>,
+}
+
+impl Default for MachineNix {
+    fn default() -> Self {
+        Self {
+            substituters: vec!["https://cache.nixos.org".into()],
+            trusted_public_keys: vec![
+                "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=".into(),
+            ],
         }
     }
 }

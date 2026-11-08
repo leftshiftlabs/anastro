@@ -814,6 +814,12 @@ fn worker(
     if !worker.taints.is_empty() {
         env.push(("ANASTRO_HOST_TAINTS", worker.taints.join(",")));
     }
+    let nix = &cfg.machines.nix;
+    env.push(("ANASTRO_NIX_SUBSTITUTERS", nix.substituters.join(" ")));
+    env.push((
+        "ANASTRO_NIX_TRUSTED_PUBLIC_KEYS",
+        nix.trusted_public_keys.join(" "),
+    ));
     files.push(File {
         path: layout.run_dir.join("hostagent.env"),
         content: env_file(&env),
@@ -1765,7 +1771,9 @@ mod tests {
         assert_eq!(
             file(&plan, "hostagent.env").content,
             format!(
-                "ANASTRO_VM_DIR_CAP=\"50%\"\nANASTRO_MAX_CPU=\"50%\"\nANASTRO_MAX_MEMORY=\"{max}\"\nANASTRO_DENY_EGRESS=\"10.0.0.0/24\"\n"
+                "ANASTRO_VM_DIR_CAP=\"50%\"\nANASTRO_MAX_CPU=\"50%\"\nANASTRO_MAX_MEMORY=\"{max}\"\nANASTRO_DENY_EGRESS=\"10.0.0.0/24\"\n\
+                 ANASTRO_NIX_SUBSTITUTERS=\"https://cache.nixos.org\"\n\
+                 ANASTRO_NIX_TRUSTED_PUBLIC_KEYS=\"cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=\"\n"
             )
         );
         let cpus = std::thread::available_parallelism().unwrap().get() * 50;
@@ -1831,12 +1839,21 @@ mod tests {
         assert_eq!(names, ["hostagent", "dwfsd"]);
         assert!(plan.firewall.is_none());
         assert!(plan.patroni_url().is_none());
-        assert_eq!(
-            file(&plan, "hostagent.env").content,
-            format!(
+        let mut nix = c.clone();
+        nix.machines.nix.substituters = vec!["https://a.example.com".into(), "https://b".into()];
+        let env = file(&super::plan(&nix, &layout).unwrap(), "hostagent.env")
+            .content
+            .clone();
+        assert!(
+            env.starts_with(&format!(
                 "ANASTRO_VM_DISK=\"/dev/vdb\"\nANASTRO_MAX_MEMORY=\"{}\"\nANASTRO_DENY_EGRESS=\"10.0.0.0/24\"\n",
                 14u64 << 30
-            )
+            )),
+            "{env}"
+        );
+        assert!(
+            env.contains("ANASTRO_NIX_SUBSTITUTERS=\"https://a.example.com https://b\"\n"),
+            "{env}"
         );
         assert!(plan.files.iter().all(|f| !f.path.ends_with("apid.env")
             && !f.path.starts_with("/run/systemd/system/system.slice.d")));
