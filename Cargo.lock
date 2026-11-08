@@ -139,6 +139,7 @@ dependencies = [
  "anastro-dwfs-control",
  "anastro-fakehost",
  "anastro-inference",
+ "anastro-integrations",
  "anastro-iroh-transport",
  "anastro-objstore",
  "anastro-scheduler",

@@ -26,7 +26,11 @@ pub const PURPOSE: &str = "anastro-opd/1";
 #[derive(Debug, Clone, clap::Args)]
 pub struct Args {
     /// Where `apid` reaches it. Only `apid`'s group may enter the directory.
-    #[arg(long, env = "ANASTRO_OPD_SOCKET", default_value = "/run/anastro-opd/opd.sock")]
+    #[arg(
+        long,
+        env = "ANASTRO_OPD_SOCKET",
+        default_value = "/run/anastro-opd/opd.sock"
+    )]
     pub socket: PathBuf,
 
     /// The key sealing service account tokens (`onepassword/kek`).
@@ -42,7 +46,11 @@ pub struct Args {
     pub op: PathBuf,
 
     /// The CLI's home: its config and item templates.
-    #[arg(long, env = "ANASTRO_OPD_STATE", default_value = "/var/lib/anastro-opd")]
+    #[arg(
+        long,
+        env = "ANASTRO_OPD_STATE",
+        default_value = "/var/lib/anastro-opd"
+    )]
     pub state_dir: PathBuf,
 }
 
@@ -150,7 +158,10 @@ async fn vaults(State(opd): State<Arc<Opd>>, Json(t): Json<Token>) -> Answer<Vec
     Ok(Json(opd.backend.vaults(&token).await?))
 }
 
-async fn items(State(opd): State<Arc<Opd>>, Json(req): Json<ListItems>) -> Answer<Vec<ItemSummary>> {
+async fn items(
+    State(opd): State<Arc<Opd>>,
+    Json(req): Json<ListItems>,
+) -> Answer<Vec<ItemSummary>> {
     let token = opd.open(&req.token)?;
     let vault = opd.vault(&token, &req.vault).await?;
     Ok(Json(opd.backend.items(&token, &vault).await?))
@@ -159,7 +170,9 @@ async fn items(State(opd): State<Arc<Opd>>, Json(req): Json<ListItems>) -> Answe
 async fn item(State(opd): State<Arc<Opd>>, Json(req): Json<GetItem>) -> Answer<ItemFields> {
     let token = opd.open(&req.token)?;
     let vault = opd.vault(&token, &req.vault).await?;
-    Ok(Json(opd.backend.item(&token, &vault, &req.item).await?.names()))
+    Ok(Json(
+        opd.backend.item(&token, &vault, &req.item).await?.names(),
+    ))
 }
 
 async fn resolve(State(opd): State<Arc<Opd>>, Json(req): Json<Resolve>) -> Answer<Resolved> {

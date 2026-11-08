@@ -70,9 +70,11 @@ impl AppKey {
         let b64 = |v: &[u8]| data_encoding::BASE64URL_NOPAD.encode(v);
         let iat = now.unix_timestamp() - 60;
         let header = b64(br#"{"alg":"RS256","typ":"JWT"}"#);
-        let claims = b64(json!({ "iat": iat, "exp": iat + 600, "iss": self.app_id.to_string() })
-            .to_string()
-            .as_bytes());
+        let claims = b64(
+            json!({ "iat": iat, "exp": iat + 600, "iss": self.app_id.to_string() })
+                .to_string()
+                .as_bytes(),
+        );
         let input = format!("{header}.{claims}");
         let mut sig = vec![0; self.key.public().modulus_len()];
         self.key
@@ -234,7 +236,8 @@ pub fn manifest(
     });
     if let Some(base) = public_url {
         let base = base.trim_end_matches('/');
-        m["hook_attributes"] = json!({ "url": format!("{base}/v1/integrations/github/webhook"), "active": true });
+        m["hook_attributes"] =
+            json!({ "url": format!("{base}/v1/integrations/github/webhook"), "active": true });
         m["default_events"] = json!(["pull_request", "check_suite", "check_run", "status"]);
         m["setup_url"] = json!(format!("{base}/v1/integrations/github/setup"));
         m["callback_urls"] = json!([format!("{base}/v1/integrations/github/user/callback")]);
@@ -459,7 +462,12 @@ impl Github {
     }
 
     /// Where a user authorizes the app to act as them.
-    pub fn authorize_url(&self, client_id: &str, state: &str, redirect_uri: Option<&str>) -> String {
+    pub fn authorize_url(
+        &self,
+        client_id: &str,
+        state: &str,
+        redirect_uri: Option<&str>,
+    ) -> String {
         let mut url = reqwest::Url::parse(&format!("{}/login/oauth/authorize", self.web_url))
             .expect("the web URL parses");
         url.query_pairs_mut()
@@ -504,10 +512,7 @@ impl Github {
         if let Some(err) = v["error"].as_str() {
             return Err(GithubError::Status {
                 status: 400,
-                message: v["error_description"]
-                    .as_str()
-                    .unwrap_or(err)
-                    .to_owned(),
+                message: v["error_description"].as_str().unwrap_or(err).to_owned(),
             });
         }
         if status >= 400 {
@@ -619,6 +624,29 @@ pub fn parse_repo(path: &str) -> Option<(String, String)> {
     (segment(&owner).is_ok() && segment(&name).is_ok()).then_some((owner, name))
 }
 
+/// Whether `jwt` is RS256-signed by the RSA public key (PKCS#1 DER, base64):
+/// what a fake GitHub checks.
+pub fn verify_jwt(public_der_b64: &str, jwt: &str) -> bool {
+    let Ok(der) = data_encoding::BASE64.decode(
+        public_der_b64
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .as_bytes(),
+    ) else {
+        return false;
+    };
+    let Some((input, sig)) = jwt.rsplit_once('.') else {
+        return false;
+    };
+    let Ok(sig) = data_encoding::BASE64URL_NOPAD.decode(sig.as_bytes()) else {
+        return false;
+    };
+    ring::signature::UnparsedPublicKey::new(&ring::signature::RSA_PKCS1_2048_8192_SHA256, der)
+        .verify(input.as_bytes(), &sig)
+        .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -659,37 +687,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(claims["iss"], "42");
-        assert_eq!(claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(), 600);
+        assert_eq!(
+            claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
+            600
+        );
         assert!(verify_jwt(
             include_str!("../tests/fixtures/app-key.pub.der.b64"),
             &jwt
         ));
         assert!(AppKey::new(1, "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n").is_err());
     }
-}
-
-/// Whether `jwt` is RS256-signed by the RSA public key (PKCS#1 DER, base64):
-/// what a fake GitHub checks.
-pub fn verify_jwt(public_der_b64: &str, jwt: &str) -> bool {
-    let Ok(der) = data_encoding::BASE64.decode(
-        public_der_b64
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect::<String>()
-            .as_bytes(),
-    ) else {
-        return false;
-    };
-    let Some((input, sig)) = jwt.rsplit_once('.') else {
-        return false;
-    };
-    let Ok(sig) = data_encoding::BASE64URL_NOPAD.decode(sig.as_bytes()) else {
-        return false;
-    };
-    ring::signature::UnparsedPublicKey::new(
-        &ring::signature::RSA_PKCS1_2048_8192_SHA256,
-        der,
-    )
-    .verify(input.as_bytes(), &sig)
-    .is_ok()
 }

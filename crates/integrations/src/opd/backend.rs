@@ -127,19 +127,27 @@ pub fn template(save: &Save) -> Value {
     let (category, mut fields) = match save.kind {
         ItemKind::ApiCredential => (
             "API_CREDENTIAL",
-            vec![json!({ "id": "credential", "type": "CONCEALED", "label": "credential", "value": save.value })],
+            vec![
+                json!({ "id": "credential", "type": "CONCEALED", "label": "credential", "value": save.value }),
+            ],
         ),
         ItemKind::Password => (
             "PASSWORD",
-            vec![json!({ "id": "password", "type": "CONCEALED", "purpose": "PASSWORD", "label": "password", "value": save.value })],
+            vec![
+                json!({ "id": "password", "type": "CONCEALED", "purpose": "PASSWORD", "label": "password", "value": save.value }),
+            ],
         ),
         ItemKind::SecureNote | ItemKind::Document => (
             "SECURE_NOTE",
-            vec![json!({ "id": "notesPlain", "type": "STRING", "purpose": "NOTES", "label": "notesPlain", "value": save.value })],
+            vec![
+                json!({ "id": "notesPlain", "type": "STRING", "purpose": "NOTES", "label": "notesPlain", "value": save.value }),
+            ],
         ),
     };
     if let (ItemKind::ApiCredential, Some(host)) = (save.kind, &save.host) {
-        fields.push(json!({ "id": "hostname", "type": "STRING", "label": "hostname", "value": host }));
+        fields.push(
+            json!({ "id": "hostname", "type": "STRING", "label": "hostname", "value": host }),
+        );
     }
     if let (false, Some(notes)) = (save.kind.field() == "notesPlain", &save.notes) {
         fields.push(json!({ "id": "notesPlain", "type": "STRING", "purpose": "NOTES", "label": "notesPlain", "value": notes }));
@@ -158,7 +166,11 @@ impl Backend {
             Self::Cli(c) => c.run(token, &["vault", "list"], None).await?,
             Self::Connect(c) => c.get(token, "/v1/vaults").await?,
         };
-        Ok(v.as_array().into_iter().flatten().filter_map(vault).collect())
+        Ok(v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(vault)
+            .collect())
     }
 
     pub async fn items(&self, token: &str, vault: &Vault) -> Result<Vec<ItemSummary>> {
@@ -167,9 +179,16 @@ impl Backend {
                 c.run(token, &["item", "list", "--vault", &vault.id], None)
                     .await?
             }
-            Self::Connect(c) => c.get(token, &format!("/v1/vaults/{}/items", vault.id)).await?,
+            Self::Connect(c) => {
+                c.get(token, &format!("/v1/vaults/{}/items", vault.id))
+                    .await?
+            }
         };
-        Ok(v.as_array().into_iter().flatten().filter_map(summary).collect())
+        Ok(v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(summary)
+            .collect())
     }
 
     /// An item by ID or title.
@@ -180,9 +199,12 @@ impl Backend {
                     .await?
             }
             Self::Connect(c) => {
-                let id = match self.items(token, vault).await?.into_iter().find(|i| {
-                    i.id == item || i.title == item
-                }) {
+                let id = match self
+                    .items(token, vault)
+                    .await?
+                    .into_iter()
+                    .find(|i| i.id == item || i.title == item)
+                {
                     Some(i) => i.id,
                     None => {
                         return Err(OpError::not_found(format!(
@@ -201,15 +223,23 @@ impl Backend {
     pub async fn save(&self, token: &str, vault: &Vault, save: &Save) -> Result<Item> {
         let mut body = template(save);
         let v = match (self, &save.replace) {
-            (Self::Cli(c), None) => c.with_template(token, &["item", "create", "--vault", &vault.id], &body).await?,
+            (Self::Cli(c), None) => {
+                c.with_template(token, &["item", "create", "--vault", &vault.id], &body)
+                    .await?
+            }
             (Self::Cli(c), Some(id)) => {
                 c.with_template(token, &["item", "edit", id, "--vault", &vault.id], &body)
                     .await?
             }
             (Self::Connect(c), None) => {
                 body["vault"] = json!({ "id": vault.id });
-                c.send(token, reqwest::Method::POST, &format!("/v1/vaults/{}/items", vault.id), &body)
-                    .await?
+                c.send(
+                    token,
+                    reqwest::Method::POST,
+                    &format!("/v1/vaults/{}/items", vault.id),
+                    &body,
+                )
+                .await?
             }
             (Self::Connect(c), Some(id)) => {
                 body["vault"] = json!({ "id": vault.id });
@@ -244,8 +274,10 @@ impl Backend {
                 vaults = Some(self.vaults(token).await?);
             }
             let Some(v) = find_vault(vaults.as_deref().unwrap_or_default(), &r.vault) else {
-                out.errors
-                    .insert(text.clone(), format!("no vault {:?} for this token", r.vault));
+                out.errors.insert(
+                    text.clone(),
+                    format!("no vault {:?} for this token", r.vault),
+                );
                 continue;
             };
             let key = (v.id.clone(), r.item.clone());
@@ -482,9 +514,19 @@ mod tests {
             ],
         }))
         .unwrap();
-        assert_eq!(item.field(None, "credential").unwrap().value.as_deref(), Some("sk_1"));
-        assert_eq!(item.field(Some("keys"), "live").unwrap().value.as_deref(), Some("sk_2"));
+        assert_eq!(
+            item.field(None, "credential").unwrap().value.as_deref(),
+            Some("sk_1")
+        );
+        assert_eq!(
+            item.field(Some("keys"), "live").unwrap().value.as_deref(),
+            Some("sk_2")
+        );
         assert!(item.field(Some("other"), "live").is_none());
-        assert!(!serde_json::to_string(&item.names()).unwrap().contains("sk_"));
+        assert!(
+            !serde_json::to_string(&item.names())
+                .unwrap()
+                .contains("sk_")
+        );
     }
 }

@@ -45,9 +45,17 @@ impl OpdClient {
         let unreachable = |e: &dyn std::fmt::Display| OpError::failed(format!("reaching opd: {e}"));
         let (status, bytes) = match self {
             Self::InProcess(router) => {
-                let resp = router.clone().oneshot(req).await.map_err(|e| unreachable(&e))?;
+                let resp = router
+                    .clone()
+                    .oneshot(req)
+                    .await
+                    .map_err(|e| unreachable(&e))?;
                 let status = resp.status();
-                let body = resp.into_body().collect().await.map_err(|e| unreachable(&e))?;
+                let body = resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .map_err(|e| unreachable(&e))?;
                 (status, body.to_bytes())
             }
             Self::Socket(path) => {
@@ -60,7 +68,11 @@ impl OpdClient {
                 tokio::spawn(conn);
                 let resp = send.send_request(req).await.map_err(|e| unreachable(&e))?;
                 let status = resp.status();
-                let body = resp.into_body().collect().await.map_err(|e| unreachable(&e))?;
+                let body = resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .map_err(|e| unreachable(&e))?;
                 (status, body.to_bytes())
             }
         };

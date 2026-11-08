@@ -100,7 +100,10 @@ async fn exercise(opd: &OpdClient, token: &str) -> Token {
         .await
         .unwrap();
     let json = serde_json::to_string(&fields).unwrap();
-    assert!(json.contains("secret key") && !json.contains("sk_"), "{json}");
+    assert!(
+        json.contains("secret key") && !json.contains("sk_"),
+        "{json}"
+    );
 
     let resolved = opd
         .resolve(&Resolve {
@@ -150,7 +153,11 @@ async fn the_op_cli() {
 
     let calls = std::fs::read_to_string(dir.path().join("bin/calls.log")).unwrap();
     // One vault list and one get per item for the whole resolve.
-    assert_eq!(calls.matches("args: item get Stripe test").count(), 2, "{calls}");
+    assert_eq!(
+        calls.matches("args: item get Stripe test").count(),
+        2,
+        "{calls}"
+    );
     // Nothing but the token and its own home reach the CLI.
     for line in calls.lines().filter(|l| l.starts_with("env:")) {
         let vars: Vec<&str> = line["env:".len()..].split_whitespace().collect();
@@ -170,7 +177,10 @@ async fn the_op_cli() {
             "{line}"
         );
     }
-    assert!(!calls.contains("rk_test_new"), "the value is never an argument");
+    assert!(
+        !calls.contains("rk_test_new"),
+        "the value is never an argument"
+    );
     let created = std::fs::read_to_string(dir.path().join("bin/created.json")).unwrap();
     assert!(created.contains("rk_test_new") && created.contains("api.stripe.com"));
     assert!(

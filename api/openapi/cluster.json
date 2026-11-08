@@ -1611,6 +1611,453 @@
         ]
       }
     },
+    "/v1/integrations/github/app": {
+      "get": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "The cluster's GitHub App, if it has one.",
+        "operationId": "get_github_app",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubApp"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      },
+      "put": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Register an app made by hand: its ID and private key, and for user links\nand webhooks its client ID, client secret and webhook secret.",
+        "operationId": "import_github_app",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportApp"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubApp"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
+    "/v1/integrations/github/app/conversions": {
+      "post": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Finish the manifest flow with GitHub's code: the new app's key and\nsecrets go into the cluster's store.",
+        "operationId": "convert_github_app_manifest",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AppConversion"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubApp"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
+    "/v1/integrations/github/app/manifest": {
+      "post": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Start GitHub's app-manifest flow (§19.1): post the manifest from a\nbrowser, and GitHub sends it back to `redirect_url` with a code.",
+        "operationId": "start_github_app_manifest",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AppManifestRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppManifest"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
+    "/v1/integrations/github/installations": {
+      "get": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Every installation of the app, as GitHub reports them now, and the org\neach belongs to.",
+        "operationId": "list_github_installations",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/GithubInstallation"
+                  }
+                }
+              }
+            }
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
+    "/v1/integrations/github/setup": {
+      "get": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "GitHub's setup redirect after an install, carrying the state the install\nstarted with: that state, not the browser, says which org it's for.",
+        "operationId": "github_setup",
+        "parameters": [
+          {
+            "name": "installation_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "setup_action",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Linked",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
+    "/v1/integrations/github/user": {
+      "get": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Your linked GitHub account.",
+        "operationId": "get_github_user",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubUserLink"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      },
+      "post": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Finish linking with GitHub's code and the state the link started with.",
+        "operationId": "link_github_user",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkUser"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubUserLink"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      },
+      "delete": {
+        "tags": [
+          "integrations"
+        ],
+        "operationId": "unlink_github_user",
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/integrations/github/user/authorize": {
+      "post": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Start linking your GitHub account through the app's user authorization.",
+        "operationId": "start_github_user_link",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthorizeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthorizeUrl"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/integrations/github/webhook": {
+      "post": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Webhooks from GitHub (§19.1), signed with the app's webhook secret:\ninstallation changes, and pull request and check events, which become\nevents (§6.7).",
+        "operationId": "github_webhook",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {},
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
     "/v1/machines": {
       "get": {
         "tags": [
@@ -2598,6 +3045,299 @@
         ]
       }
     },
+    "/v1/orgs/{org}/git": {
+      "get": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "The org's git identity and branch policy (§19.2).",
+        "operationId": "get_git_settings",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Org ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitSettings"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:viewer"
+        ]
+      },
+      "put": {
+        "tags": [
+          "integrations"
+        ],
+        "operationId": "put_git_settings",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Org ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GitSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitSettings"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:admin"
+        ]
+      }
+    },
+    "/v1/orgs/{org}/github/install": {
+      "post": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Where an org admin installs the app for this org: GitHub returns to the\napp's setup URL with the installation and the state, which links it.",
+        "operationId": "install_github_app",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Org ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstallUrl"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:admin"
+        ]
+      }
+    },
+    "/v1/orgs/{org}/github/installations": {
+      "get": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "The org's installations: its git access (§19.1).",
+        "operationId": "list_org_github_installations",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Org ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/GithubInstallation"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:viewer"
+        ]
+      },
+      "post": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Link an installation to the org, with the state its install began with;\ncluster admins may link any installation that isn't another org's.",
+        "operationId": "link_github_installation",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Org ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkInstallation"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubInstallation"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another org has it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:admin"
+        ]
+      }
+    },
+    "/v1/orgs/{org}/github/installations/{installation}": {
+      "delete": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Unlink an installation: the org's projects lose its repositories.",
+        "operationId": "unlink_github_installation",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Org ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "installation",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:admin"
+        ]
+      }
+    },
     "/v1/orgs/{org}/leave": {
       "post": {
         "tags": [
@@ -2822,6 +3562,381 @@
         },
         "x-roles": [
           "org:admin"
+        ]
+      }
+    },
+    "/v1/orgs/{org}/secrets/connections": {
+      "get": {
+        "tags": [
+          "secrets"
+        ],
+        "summary": "The org's connections, and your personal ones; never tokens.",
+        "operationId": "list_op_connections",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Org ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/OpConnection"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:member"
+        ]
+      },
+      "post": {
+        "tags": [
+          "secrets"
+        ],
+        "summary": "Connect a 1Password service account (§19.4): an org connection (org\nadmins), or a personal one for your own threads and machines.",
+        "operationId": "connect_onepassword",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Org ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectOnePassword"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpConnection"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "1Password refused the token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:member"
+        ]
+      }
+    },
+    "/v1/orgs/{org}/secrets/connections/{connection}": {
+      "delete": {
+        "tags": [
+          "secrets"
+        ],
+        "summary": "Disconnect: its bindings go with it, and machines lose those secrets at\ntheir next check (§19.6). Delete the service account in 1Password too.",
+        "operationId": "disconnect_onepassword",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Org ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "connection",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:member"
+        ]
+      },
+      "patch": {
+        "tags": [
+          "secrets"
+        ],
+        "summary": "Change which vaults the org may use, and the write vault.",
+        "operationId": "update_op_connection",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Org ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "connection",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateConnection"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpConnection"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:member"
+        ]
+      }
+    },
+    "/v1/orgs/{org}/secrets/connections/{connection}/vaults/{vault}/items": {
+      "get": {
+        "tags": [
+          "secrets"
+        ],
+        "summary": "The binding picker: items in an enabled vault, by name.",
+        "operationId": "list_op_items",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Org ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "connection",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "vault",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/OpItem"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:member"
+        ]
+      }
+    },
+    "/v1/orgs/{org}/secrets/connections/{connection}/vaults/{vault}/items/{item}": {
+      "get": {
+        "tags": [
+          "secrets"
+        ],
+        "summary": "An item's fields, by name, each with its reference.",
+        "operationId": "get_op_item",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Org ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "connection",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "vault",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "item",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpItemFields"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:member"
         ]
       }
     },
@@ -3311,6 +4426,593 @@
           "204": {
             "description": "Removed"
           },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:owner"
+        ]
+      }
+    },
+    "/v1/projects/{project}/repos": {
+      "get": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "The repositories the project uses.",
+        "operationId": "list_project_repos",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ProjectRepo"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      },
+      "post": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Add a repository from the org's installations, read-only or read-write.",
+        "operationId": "add_project_repo",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddRepo"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectRepo"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:owner"
+        ]
+      }
+    },
+    "/v1/projects/{project}/repos/{owner}/{name}": {
+      "delete": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Remove a repository: machines' next git requests for it fail, and the\ntokens they hold are revoked.",
+        "operationId": "remove_project_repo",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:owner"
+        ]
+      }
+    },
+    "/v1/projects/{project}/secret-approvals": {
+      "get": {
+        "tags": [
+          "secrets"
+        ],
+        "summary": "Machines waiting for a binding's approval.",
+        "operationId": "list_secret_approvals",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SecretApproval"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/secret-approvals/{approval}": {
+      "post": {
+        "tags": [
+          "secrets"
+        ],
+        "summary": "Approve or deny a machine's use of a binding. People only: never the\nthread whose machine asks (§18.6).",
+        "operationId": "decide_secret_approval",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "approval",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Decide"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretApproval"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/secret-saves": {
+      "get": {
+        "tags": [
+          "secrets"
+        ],
+        "summary": "What agents saved, newest first: the approval cards (§19.7).",
+        "operationId": "list_secret_saves",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SecretSave"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/secret-saves/{save}": {
+      "post": {
+        "tags": [
+          "secrets"
+        ],
+        "summary": "Approve a pending save, optionally renamed or sent to another enabled\nvault of its connection, or reject it (its value is dropped).",
+        "operationId": "decide_secret_save",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "save",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecideSave"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretSave"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/secret-settings": {
+      "put": {
+        "tags": [
+          "secrets"
+        ],
+        "summary": "`[secrets]` for the project (§19.7): whether agents may save, and whether\na save waits for approval.",
+        "operationId": "put_secret_settings",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SecretSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretSettings"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:owner"
+        ]
+      }
+    },
+    "/v1/projects/{project}/secrets": {
+      "get": {
+        "tags": [
+          "secrets"
+        ],
+        "summary": "The project's secrets: names, sources and when each was last resolved,\nthe names machines need that aren't bound, and its settings. Never values.",
+        "operationId": "list_project_secrets",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSecrets"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      }
+    },
+    "/v1/projects/{project}/secrets/{name}": {
+      "put": {
+        "tags": [
+          "secrets"
+        ],
+        "summary": "Bind a name to a 1Password field (§19.5). The field must exist; its value\nisn't read.",
+        "operationId": "bind_secret",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BindSecret"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretBinding"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:owner"
+        ]
+      },
+      "delete": {
+        "tags": [
+          "secrets"
+        ],
+        "operationId": "unbind_secret",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
           "404": {
             "content": {
               "application/json": {
@@ -4526,6 +6228,85 @@
           "revoked"
         ]
       },
+      "AddRepo": {
+        "type": "object",
+        "required": [
+          "repo"
+        ],
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "write": {
+            "type": "boolean"
+          }
+        }
+      },
+      "AppConversion": {
+        "type": "object",
+        "description": "GitHub's one-time code from the manifest flow's redirect.",
+        "required": [
+          "code",
+          "state"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        }
+      },
+      "AppManifest": {
+        "type": "object",
+        "description": "Post `manifest` (as the form field `manifest`) to `post_url` from a browser.",
+        "required": [
+          "post_url",
+          "manifest",
+          "state"
+        ],
+        "properties": {
+          "manifest": {},
+          "post_url": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        }
+      },
+      "AppManifestRequest": {
+        "type": "object",
+        "description": "`POST /v1/integrations/github/app/manifest`: start the manifest flow.",
+        "required": [
+          "redirect_url"
+        ],
+        "properties": {
+          "administration": {
+            "type": "boolean",
+            "description": "Ask for administration: write, so Anastro can set up branch rulesets."
+          },
+          "github_org": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Register the app under this GitHub organization; default: the\nsigned-in GitHub user."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "redirect_url": {
+            "type": "string",
+            "description": "Where GitHub sends the browser back with `code` and `state` (the UI,\nor `anastroctl`'s loopback listener)."
+          }
+        }
+      },
       "Approval": {
         "type": "object",
         "required": [
@@ -4639,6 +6420,32 @@
           "type": {
             "type": "string",
             "description": "`audit.request` for a request; `org.member.added`, ... for a change."
+          }
+        }
+      },
+      "AuthorizeRequest": {
+        "type": "object",
+        "properties": {
+          "redirect_uri": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "AuthorizeUrl": {
+        "type": "object",
+        "required": [
+          "url",
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
           }
         }
       },
@@ -4798,6 +6605,29 @@
           }
         }
       },
+      "BindSecret": {
+        "type": "object",
+        "required": [
+          "reference"
+        ],
+        "properties": {
+          "approval": {
+            "$ref": "#/components/schemas/Approval"
+          },
+          "connection": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Which connection resolves it; default: the org's only one that has\nthe vault enabled."
+          },
+          "reference": {
+            "type": "string",
+            "description": "`op://vault/item[/section]/field`."
+          }
+        }
+      },
       "Branch": {
         "type": "object",
         "required": [
@@ -4816,12 +6646,65 @@
           }
         }
       },
+      "CommitSigning": {
+        "type": "string",
+        "enum": [
+          "verified",
+          "unsigned"
+        ]
+      },
       "ComponentStatus": {
         "type": "string",
         "enum": [
           "ok",
           "down",
           "disabled"
+        ]
+      },
+      "ConnectOnePassword": {
+        "type": "object",
+        "description": "`anastroctl secrets connect-1password`: the token comes in once and is\nnever shown again.",
+        "required": [
+          "token"
+        ],
+        "properties": {
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "personal": {
+            "type": "boolean",
+            "description": "Only for the caller's own threads and machines."
+          },
+          "token": {
+            "type": "string"
+          },
+          "vaults": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The vaults the org may use, by name or ID; default: every vault the\ntoken sees."
+          },
+          "write_vault": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The vault agents save to (§19.7); it must be enabled."
+          }
+        }
+      },
+      "ConnectionStatus": {
+        "type": "string",
+        "enum": [
+          "active",
+          "broken"
         ]
       },
       "CreateMachine": {
@@ -5079,6 +6962,17 @@
           "service_account"
         ]
       },
+      "Decide": {
+        "type": "object",
+        "required": [
+          "approve"
+        ],
+        "properties": {
+          "approve": {
+            "type": "boolean"
+          }
+        }
+      },
       "DecideApproval": {
         "type": "object",
         "required": [
@@ -5091,6 +6985,31 @@
           "remember": {
             "type": "boolean",
             "description": "Always allow this command (or action) in the project. Project owners only."
+          }
+        }
+      },
+      "DecideSave": {
+        "type": "object",
+        "description": "Approve (optionally renamed, or to another enabled write vault) or reject.",
+        "required": [
+          "approve"
+        ],
+        "properties": {
+          "approve": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vault": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A vault of the same connection, by name or ID."
           }
         }
       },
@@ -5336,6 +7255,192 @@
           }
         }
       },
+      "GitAuthor": {
+        "type": "string",
+        "enum": [
+          "user",
+          "bot",
+          "fixed"
+        ]
+      },
+      "GitCommitter": {
+        "type": "string",
+        "enum": [
+          "bot",
+          "author"
+        ]
+      },
+      "GitSettings": {
+        "type": "object",
+        "description": "An org's git identity and branch policy (§19.2).",
+        "required": [
+          "author",
+          "committer",
+          "trailers",
+          "branch_prefix",
+          "signing"
+        ],
+        "properties": {
+          "author": {
+            "$ref": "#/components/schemas/GitAuthor"
+          },
+          "author_email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "author_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "With `author = fixed`."
+          },
+          "branch_prefix": {
+            "type": "string"
+          },
+          "committer": {
+            "$ref": "#/components/schemas/GitCommitter"
+          },
+          "signing": {
+            "$ref": "#/components/schemas/CommitSigning"
+          },
+          "trailers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Templates appended to commit messages: `{user.name}`,\n`{user.github_email}`, `{thread.id}`, `{machine.name}`."
+          }
+        }
+      },
+      "GithubApp": {
+        "type": "object",
+        "description": "The cluster's GitHub App (§19.1).",
+        "required": [
+          "app_id",
+          "slug",
+          "name",
+          "html_url",
+          "bot",
+          "user_authorization",
+          "webhooks",
+          "created_at"
+        ],
+        "properties": {
+          "app_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "bot": {
+            "type": "string",
+            "description": "`<slug>[bot]`, the default committer."
+          },
+          "bot_email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "html_url": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "slug": {
+            "type": "string"
+          },
+          "user_authorization": {
+            "type": "boolean",
+            "description": "Users can link their GitHub accounts (the app has a client secret)."
+          },
+          "webhooks": {
+            "type": "boolean",
+            "description": "GitHub sends webhooks (the app has a webhook secret)."
+          }
+        }
+      },
+      "GithubInstallation": {
+        "type": "object",
+        "required": [
+          "id",
+          "account",
+          "account_type",
+          "repository_selection",
+          "suspended",
+          "removed"
+        ],
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "account_type": {
+            "type": "string",
+            "description": "`Organization` or `User`."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "org": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The Anastro org it belongs to; none until an org admin links it."
+          },
+          "removed": {
+            "type": "boolean"
+          },
+          "repository_selection": {
+            "type": "string",
+            "description": "`all` or `selected`."
+          },
+          "suspended": {
+            "type": "boolean"
+          }
+        }
+      },
+      "GithubUserLink": {
+        "type": "object",
+        "description": "A user's linked GitHub account.",
+        "required": [
+          "login",
+          "github_id",
+          "email",
+          "linked_at"
+        ],
+        "properties": {
+          "email": {
+            "type": "string",
+            "description": "The account's no-reply address, used as the commit email."
+          },
+          "github_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "linked_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "login": {
+            "type": "string"
+          }
+        }
+      },
       "Health": {
         "type": "object",
         "required": [
@@ -5493,6 +7598,42 @@
           "unreachable",
           "lost"
         ]
+      },
+      "ImportApp": {
+        "type": "object",
+        "description": "An app registered by hand.",
+        "required": [
+          "app_id",
+          "private_key"
+        ],
+        "properties": {
+          "app_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "client_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "client_secret": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "private_key": {
+            "type": "string",
+            "description": "PEM."
+          },
+          "webhook_secret": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
       },
       "InferenceAccount": {
         "type": "object",
@@ -5661,6 +7802,22 @@
           }
         }
       },
+      "InstallUrl": {
+        "type": "object",
+        "required": [
+          "url",
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string",
+            "description": "Install the app here; GitHub returns to the app's setup URL with the\ninstallation and `state`."
+          }
+        }
+      },
       "IssuedToken": {
         "type": "object",
         "required": [
@@ -5736,6 +7893,25 @@
           }
         }
       },
+      "LinkInstallation": {
+        "type": "object",
+        "description": "Link an installation to an org: with the `state` its install started\nwith, or as a cluster admin.",
+        "required": [
+          "installation_id"
+        ],
+        "properties": {
+          "installation_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "state": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "LinkOutcome": {
         "oneOf": [
           {
@@ -5777,6 +7953,21 @@
           }
         ],
         "description": "What linking or re-authenticating did."
+      },
+      "LinkUser": {
+        "type": "object",
+        "required": [
+          "code",
+          "state"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        }
       },
       "LoginStatus": {
         "type": "string",
@@ -6059,6 +8250,155 @@
           }
         }
       },
+      "OpConnection": {
+        "type": "object",
+        "description": "A 1Password connection (§19.4), without its token.",
+        "required": [
+          "id",
+          "org",
+          "label",
+          "vaults",
+          "status",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "label": {
+            "type": "string"
+          },
+          "org": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ConnectionStatus"
+          },
+          "status_detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "user": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The user a personal connection belongs to."
+          },
+          "vaults": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OpVault"
+            }
+          },
+          "write_vault": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "OpField": {
+        "type": "object",
+        "required": [
+          "id",
+          "label",
+          "reference"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "reference": {
+            "type": "string",
+            "description": "`op://…` for this field."
+          },
+          "section": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "OpItem": {
+        "type": "object",
+        "description": "An item, by name; the binding picker never shows values (§19.5).",
+        "required": [
+          "id",
+          "title",
+          "category"
+        ],
+        "properties": {
+          "category": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "OpItemFields": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "category",
+          "fields"
+        ],
+        "properties": {
+          "category": {
+            "type": "string"
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OpField"
+            }
+          },
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "OpVault": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
       "Org": {
         "type": "object",
         "required": [
@@ -6168,6 +8508,34 @@
           }
         }
       },
+      "ProjectRepo": {
+        "type": "object",
+        "description": "A repository a project uses (§19.1).",
+        "required": [
+          "repo",
+          "installation_id",
+          "write",
+          "added_at"
+        ],
+        "properties": {
+          "added_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "installation_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "write": {
+            "type": "boolean",
+            "description": "Read-write; otherwise tokens are read-only."
+          }
+        }
+      },
       "ProjectRole": {
         "type": "string",
         "description": "A role in a project (§18.5).",
@@ -6176,6 +8544,32 @@
           "editor",
           "viewer"
         ]
+      },
+      "ProjectSecrets": {
+        "type": "object",
+        "description": "`anastroctl secrets list`: names, sources, last resolved; never values.",
+        "required": [
+          "bindings",
+          "needed",
+          "settings"
+        ],
+        "properties": {
+          "bindings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SecretBinding"
+            }
+          },
+          "needed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SecretNeed"
+            }
+          },
+          "settings": {
+            "$ref": "#/components/schemas/SecretSettings"
+          }
+        }
       },
       "Reauth": {
         "type": "object",
@@ -6267,6 +8661,232 @@
           },
           "thread": {
             "$ref": "#/components/schemas/ThreadDetail"
+          }
+        }
+      },
+      "SaveApproval": {
+        "type": "string",
+        "enum": [
+          "always",
+          "none"
+        ]
+      },
+      "SaveStatus": {
+        "type": "string",
+        "enum": [
+          "pending_approval",
+          "queued",
+          "saved",
+          "failed",
+          "rejected"
+        ]
+      },
+      "SecretApproval": {
+        "type": "object",
+        "description": "A machine waiting for a binding's approval.",
+        "required": [
+          "id",
+          "name",
+          "machine",
+          "status",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "machine": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ApprovalStatus"
+          }
+        }
+      },
+      "SecretBinding": {
+        "type": "object",
+        "description": "Where a declared secret comes from (§19.5).",
+        "required": [
+          "name",
+          "reference",
+          "connection",
+          "approval",
+          "created_item",
+          "updated_at"
+        ],
+        "properties": {
+          "approval": {
+            "$ref": "#/components/schemas/Approval"
+          },
+          "connection": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "created_item": {
+            "type": "boolean",
+            "description": "Bound to an item Anastro created when an agent saved it."
+          },
+          "last_resolved_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "name": {
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "SecretNeed": {
+        "type": "object",
+        "description": "A name a machine declared that the project hasn't bound.",
+        "required": [
+          "name",
+          "last_seen"
+        ],
+        "properties": {
+          "last_seen": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "SecretSave": {
+        "type": "object",
+        "description": "A secret an agent saved (§19.7). The approval card shows this, never the\nvalue.",
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "connection",
+          "vault",
+          "title",
+          "replace",
+          "bind",
+          "status",
+          "acting_as",
+          "created_at"
+        ],
+        "properties": {
+          "acting_as": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "bind": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The command that produced it, as the machine reported it."
+          },
+          "connection": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "host": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "machine": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "reference": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "replace": {
+            "type": "boolean"
+          },
+          "saved_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "status": {
+            "$ref": "#/components/schemas/SaveStatus"
+          },
+          "thread": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "title": {
+            "type": "string"
+          },
+          "vault": {
+            "type": "string"
+          }
+        }
+      },
+      "SecretSettings": {
+        "type": "object",
+        "description": "`[secrets]` of a project (§19.7).",
+        "required": [
+          "allow_save",
+          "save_approval"
+        ],
+        "properties": {
+          "allow_save": {
+            "type": "boolean",
+            "description": "Agents may save secrets."
+          },
+          "save_approval": {
+            "$ref": "#/components/schemas/SaveApproval"
           }
         }
       },
@@ -6693,6 +9313,34 @@
           }
         }
       },
+      "UpdateConnection": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vaults": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The enabled vaults, by name or ID."
+          },
+          "write_vault": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Name or ID; empty to have none."
+          }
+        }
+      },
       "UsageEntry": {
         "type": "object",
         "required": [
@@ -6961,6 +9609,14 @@
     {
       "name": "threads",
       "description": "Threads: conversations run by the agents sidecar (§14)"
+    },
+    {
+      "name": "integrations",
+      "description": "The GitHub App, repositories and git settings (§19.1, §19.2)"
+    },
+    {
+      "name": "secrets",
+      "description": "Secrets from 1Password: connections, bindings, approvals, saves (§19.4–§19.7)"
     }
   ]
 }

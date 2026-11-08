@@ -60,14 +60,22 @@ mod tests {
 
     #[test]
     fn parses_references() {
-        let r: Reference = "op://Anastro – acme/Stripe test/credential".parse().unwrap();
+        let r: Reference = "op://Anastro – acme/Stripe test/credential"
+            .parse()
+            .unwrap();
         assert_eq!(r.vault, "Anastro – acme");
         assert_eq!(r.item, "Stripe test");
         assert_eq!(r.field, "credential");
         assert_eq!(r.to_string(), "op://Anastro – acme/Stripe test/credential");
         let r: Reference = "op://v/i/s/f".parse().unwrap();
         assert_eq!(r.section.as_deref(), Some("s"));
-        for bad in ["op://v/i", "op://v//f", "https://v/i/f", "op://v/i/f?attr=otp", "op://a/b/c/d/e"] {
+        for bad in [
+            "op://v/i",
+            "op://v//f",
+            "https://v/i/f",
+            "op://v/i/f?attr=otp",
+            "op://a/b/c/d/e",
+        ] {
             assert!(bad.parse::<Reference>().is_err(), "{bad}");
         }
     }

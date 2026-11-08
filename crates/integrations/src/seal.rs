@@ -184,7 +184,10 @@ mod tests {
         assert!(Sealed::from_text("AAAA").is_ok_and(|s| kek.open("row:1", &s).is_err()));
         let hex = data_encoding::HEXLOWER.encode(&secret);
         assert_eq!(
-            Kek::parse(&hex, "a").unwrap().open("row:1", &sealed).unwrap(),
+            Kek::parse(&hex, "a")
+                .unwrap()
+                .open("row:1", &sealed)
+                .unwrap(),
             b"ghs_token"
         );
         assert!(Kek::parse("c2hvcnQ", "a").is_err());

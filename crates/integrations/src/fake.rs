@@ -2,6 +2,8 @@
 //! (§16.3): the answers are the real APIs' shapes, trimmed to the fields
 //! Anastro reads.
 
+#![allow(clippy::result_large_err)]
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -114,7 +116,9 @@ impl FakeGithub {
 fn not_found() -> Response {
     (
         StatusCode::NOT_FOUND,
-        Json(json!({ "message": "Not Found", "documentation_url": "https://docs.github.com/rest" })),
+        Json(
+            json!({ "message": "Not Found", "documentation_url": "https://docs.github.com/rest" }),
+        ),
     )
         .into_response()
 }
@@ -217,7 +221,10 @@ async fn access_token(
     let Some(inst) = s.installations.get(&id).cloned() else {
         return not_found();
     };
-    let account = inst["account"]["login"].as_str().unwrap_or("").to_ascii_lowercase();
+    let account = inst["account"]["login"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let repositories: Vec<String> = body["repositories"]
         .as_array()
         .into_iter()
@@ -258,7 +265,10 @@ async fn revoke(State(s): State<Arc<Mutex<GithubState>>>, h: HeaderMap) -> Respo
     let token = bearer(&h).to_owned();
     let mut s = s.lock().unwrap();
     if !s.minted.iter().any(|m| m.token == token) || s.revoked.contains(&token) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Bad credentials" })))
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "message": "Bad credentials" })),
+        )
             .into_response();
     }
     s.revoked.push(token);
@@ -293,7 +303,10 @@ async fn oauth(Form(form): Form<BTreeMap<String, String>>) -> Response {
 
 async fn user(h: HeaderMap) -> Response {
     if bearer(&h) != "ghu_usertoken" {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Bad credentials" })))
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "message": "Bad credentials" })),
+        )
             .into_response();
     }
     Json(json!({ "login": "alice-gh", "id": 583231, "name": "Alice Liddell", "type": "User" }))
@@ -306,7 +319,10 @@ async fn user_repo(
     h: HeaderMap,
 ) -> Response {
     if bearer(&h) != "ghu_usertoken" {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Bad credentials" })))
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "message": "Bad credentials" })),
+        )
             .into_response();
     }
     let key = format!("{owner}/{repo}").to_ascii_lowercase();
@@ -357,7 +373,10 @@ impl FakeConnect {
         let router = Router::new()
             .route("/v1/vaults", get(c_vaults))
             .route("/v1/vaults/{vault}/items", get(c_items).post(c_create))
-            .route("/v1/vaults/{vault}/items/{item}", get(c_item).put(c_replace))
+            .route(
+                "/v1/vaults/{vault}/items/{item}",
+                get(c_item).put(c_replace),
+            )
             .with_state(state.clone());
         Self {
             url: serve(router).await,
@@ -414,20 +433,36 @@ async fn c_items(State(s): Cs, Path(vault): Path<String>, h: HeaderMap) -> Respo
     Json(list).into_response()
 }
 
-async fn c_item(State(s): Cs, Path((vault, item)): Path<(String, String)>, h: HeaderMap) -> Response {
+async fn c_item(
+    State(s): Cs,
+    Path((vault, item)): Path<(String, String)>,
+    h: HeaderMap,
+) -> Response {
     let mut s = s.lock().unwrap();
     if let Err(r) = connect_auth(&s, &h) {
         return r;
     }
     s.reads += 1;
-    match s.items.get(&vault).and_then(|l| l.iter().find(|i| i["id"] == item.as_str())) {
+    match s
+        .items
+        .get(&vault)
+        .and_then(|l| l.iter().find(|i| i["id"] == item.as_str()))
+    {
         Some(i) => Json(i.clone()).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "status": 404, "message": "item not found" })))
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "status": 404, "message": "item not found" })),
+        )
             .into_response(),
     }
 }
 
-async fn c_create(State(s): Cs, Path(vault): Path<String>, h: HeaderMap, Json(mut item): Json<Value>) -> Response {
+async fn c_create(
+    State(s): Cs,
+    Path(vault): Path<String>,
+    h: HeaderMap,
+    Json(mut item): Json<Value>,
+) -> Response {
     let mut s = s.lock().unwrap();
     if let Err(r) = connect_auth(&s, &h) {
         return r;
@@ -454,7 +489,10 @@ async fn c_replace(
         .get_mut(&vault)
         .and_then(|l| l.iter_mut().find(|i| i["id"] == id.as_str()))
     else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "status": 404, "message": "item not found" })))
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "status": 404, "message": "item not found" })),
+        )
             .into_response();
     };
     *slot = item.clone();

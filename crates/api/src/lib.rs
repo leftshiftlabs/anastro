@@ -33,6 +33,9 @@ pub struct AppState {
     pub node_config: Option<PathBuf>,
     /// The agents sidecar on this node; without it the thread API is unavailable (§14.9).
     pub agents: Option<cluster::threads::Agents>,
+    /// The GitHub App and 1Password through `opd` (§19); None without
+    /// `integrations/kek`.
+    pub integrations: Option<Arc<cluster::integrations::Integrations>>,
 }
 
 pub struct ServeOptions {
