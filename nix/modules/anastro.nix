@@ -693,10 +693,12 @@ in
           ensureDBOwnership = true;
         }
       ];
-      # The agents sidecar uses apid's role for now (§14.9).
+      # The agents sidecar (§14.9) and keyd (§13.13) use apid's role, from
+      # their own system users.
       identMap = ''
         anastro anastro anastro
         anastro anastro-agents anastro
+        anastro anastro-keyd anastro
       '';
       authentication = lib.mkBefore ''
         local anastro anastro peer map=anastro
@@ -710,14 +712,6 @@ in
         include_if_exists = "${runDir}/postgresql.conf";
       };
     };
-    # keyd logs in as apid's role, from its own system user (§13.13).
-    services.postgresql.identMap = ''
-      anastro-db anastro anastro
-      anastro-db anastro-keyd anastro
-    '';
-    services.postgresql.authentication = ''
-      local anastro anastro peer map=anastro-db
-    '';
     systemd.targets.postgresql.wantedBy = lib.mkForce [ ];
     systemd.services.postgresql.serviceConfig.ReadWritePaths = [ objectsDir ];
 
