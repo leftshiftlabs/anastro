@@ -3,6 +3,7 @@
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anastro_dwfs_engine::Volume;
 use anastro_dwfs_frontends::fuse::{self, FuseMount, MountOptions};
@@ -53,16 +54,42 @@ impl Frontend for Fuse {
             },
         )
         .with_context(|| format!("mounting FUSE at {}", path.display()))?;
+        // The connection's number in fusectl is the mount's device minor.
+        let conn = std::fs::metadata(path)
+            .ok()
+            .map(|md| rustix::fs::minor(md.dev()));
         Ok(Arc::new(Mounted {
             path: path.to_owned(),
+            conn,
             mount: Mutex::new(Some(m)),
         }))
     }
 }
 
+/// How long an unmount waits for the request threads to end.
+const JOIN: Duration = Duration::from_secs(5);
+
 struct Mounted {
     path: PathBuf,
+    conn: Option<u32>,
     mount: Mutex<Option<FuseMount>>,
+}
+
+impl Mounted {
+    /// Fail every request still to come on the connection, so its threads
+    /// end: `/sys/fs/fuse/connections/<n>/abort`, where fusectl is mounted.
+    fn abort(&self) {
+        let Some(n) = self.conn else { return };
+        let abort = Path::new("/sys/fs/fuse/connections")
+            .join(n.to_string())
+            .join("abort");
+        match std::fs::write(&abort, b"1") {
+            Ok(()) => tracing::info!(path = %self.path.display(), "aborted the FUSE connection"),
+            Err(e) => {
+                tracing::warn!(path = %self.path.display(), error = %e, "aborting the FUSE connection; it ends when dwfsd exits")
+            }
+        }
+    }
 }
 
 impl Attached for Mounted {
@@ -76,12 +103,27 @@ impl Attached for Mounted {
         let Some(m) = self.mount.lock().expect("mount").take() else {
             return Ok(());
         };
-        if let Err(e) = m.unmount() {
-            // Still in use (a `virtiofsd` that hasn't exited): detach it,
-            // and the kernel lets go once the last file closes.
-            tracing::warn!(path = %self.path.display(), error = %e, "unmounting; detaching instead");
-            unmount(&self.path, UnmountFlags::DETACH)
-                .with_context(|| format!("detaching {}", self.path.display()))?;
+        // The request threads end only once the kernel lets go of the
+        // filesystem, and a copy of the mount in another mount namespace
+        // (a `virtiofsd` still running, sandboxed in its own) holds it
+        // after the unmount here succeeds: don't wait on that for ever.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(m.unmount());
+        });
+        match rx.recv_timeout(JOIN) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                // Still in use here: detach it, and the kernel lets go
+                // once the last file closes.
+                tracing::warn!(path = %self.path.display(), error = %e, "unmounting; detaching instead");
+                unmount(&self.path, UnmountFlags::DETACH)
+                    .with_context(|| format!("detaching {}", self.path.display()))?;
+            }
+            Err(_) => {
+                tracing::warn!(path = %self.path.display(), "unmounted, but still mounted in another mount namespace");
+                self.abort();
+            }
         }
         Ok(())
     }
