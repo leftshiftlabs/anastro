@@ -114,6 +114,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "anastro-agents-client"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "anastro-api"
 version = "0.1.0"
 dependencies = [
@@ -174,6 +185,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "time",
  "tokio",
@@ -4163,6 +4175,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",

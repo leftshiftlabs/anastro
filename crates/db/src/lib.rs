@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod control;
 mod pause;
+pub mod threads;
 
 use std::time::Duration;
 
