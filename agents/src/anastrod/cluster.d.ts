@@ -289,6 +289,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/fs/gc": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run a GC pass now rather than on `[filesystem.gc] schedule` (§13.12): the
+         *     `schedd` leader starts one within seconds, unless a failed pass holds it
+         *     off. `gc_requested_at` is this request's time; the first pass whose
+         *     `last_gc.started_at` is later serves it.
+         */
+        post: operations["fs_gc"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/fs/reindex": {
         parameters: {
             query?: never;
@@ -2378,6 +2400,12 @@ export interface components {
         };
         /** @description DWFS GC and restore state (§13.12, §13.14), on the cluster API. */
         FsStatus: {
+            /**
+             * Format: date-time
+             * @description A pass asked for (`anastroctl fs gc --now`) that hasn't started yet:
+             *     the latest request, cleared by a pass that starts after it.
+             */
+            gc_requested_at?: string | null;
             /** @description The last GC pass's report. */
             last_gc?: Record<string, never> | null;
             /** Format: date-time */
@@ -3742,6 +3770,33 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Org"][];
+                };
+            };
+        };
+    };
+    fs_gc: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FsStatus"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };

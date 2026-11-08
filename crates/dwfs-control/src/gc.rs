@@ -88,6 +88,10 @@ impl GcOptions {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct GcReport {
+    /// When the pass began, by the database's clock: it serves requests
+    /// (`anastroctl fs gc --now`) made before then.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub started_at: Option<OffsetDateTime>,
     /// Why nothing ran.
     pub skipped: Option<String>,
     pub reindex: Option<restore::ReindexReport>,
@@ -127,12 +131,16 @@ pub async fn run_once(
 ) -> anyhow::Result<GcReport> {
     // On the pool directly: a pass must not hold off a write pause (§6.2).
     let mut lock = db.pool().acquire().await?;
+    let (started,): (OffsetDateTime,) = sqlx::query_as("select clock_timestamp()")
+        .fetch_one(&mut *lock)
+        .await?;
     let (locked,): (bool,) = sqlx::query_as("select pg_try_advisory_lock($1)")
         .bind(GC_LOCK)
         .fetch_one(&mut *lock)
         .await?;
     if !locked {
         return Ok(GcReport {
+            started_at: Some(started),
             skipped: Some("another GC pass is running".into()),
             ..GcReport::default()
         });
@@ -143,10 +151,15 @@ pub async fn run_once(
         .execute(&mut *lock)
         .await
         .ok();
-    let report = result?;
+    let mut report = result?;
+    report.started_at = Some(started);
     let mut conn = db.write().await?;
-    sqlx::query("update dwfs.state set last_gc_at = now(), last_gc = $1")
-        .bind(serde_json::to_value(&report)?)
+    sqlx::query(
+        "update dwfs.state set last_gc_at = now(), last_gc = $1, \
+                gc_requested_at = case when gc_requested_at <= $2 then null else gc_requested_at end",
+    )
+    .bind(serde_json::to_value(&report)?)
+    .bind(started)
         .execute(&mut *conn)
         .await?;
     Ok(report)

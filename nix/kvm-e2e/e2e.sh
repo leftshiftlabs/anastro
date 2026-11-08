@@ -8,13 +8,17 @@
 # real machines under Cloud Hypervisor with their workspaces mounted by dwfsd.
 # node2 is worker-only (§2.3): just the host agent and dwfsd, which join
 # node1's control plane once test.sh applies configs pinned to both nodes.
-# test.sh drives them with anastroctl from inside node1.
+# test.sh drives them with anastroctl from inside node1. The workspaces store
+# is S3 (RustFS on node1, at its lane address, with its credentials from
+# secrets.age), or with --local-store a directory both nodes mount.
 #
-#   e2e.sh [--dev] [--keep]      boot the nodes, run test.sh, remove the nodes
-#   e2e.sh up [--dev]            boot the nodes and leave them running
+#   e2e.sh [--dev] [--local-store] [--keep]
+#                                boot the nodes, run test.sh, remove the nodes
+#   e2e.sh up [--dev] [--local-store]
+#                                boot the nodes and leave them running
 #   e2e.sh test                  run test.sh against the running nodes (once per up)
 #   e2e.sh shell [-n node] [cmd...]  a root shell (or a command) in node1 (or node)
-#   e2e.sh down                  remove the nodes
+#   e2e.sh down                  remove the nodes (and the local store's volume)
 #   e2e.sh clean                 remove the nodes, their volumes, image and network
 #
 # The system is .#legacyPackages.<arch>-linux.kvmE2e.node, with anastrod from
@@ -23,8 +27,9 @@
 # /anastro-e2e/bin, so a change needs no image or Nix package rebuild. The
 # containers can't see /nix/store: the system's closure is copied into a
 # volume, only the paths it doesn't have yet, which both nodes boot from.
-# Another volume is both nodes' /var/lib/anastro-objects: the cluster's
-# `local` workspaces store, shared as a network filesystem would be.
+# With --local-store, another volume is both nodes' /var/lib/anastro-objects:
+# the cluster's `local` workspaces store, shared as a network filesystem
+# would be.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -128,18 +133,27 @@ root_image() {
 # Each node's first config, and what the operator inside node1 needs to
 # unseal it: the repo (with secrets.age), the dev age identity and the
 # operator key. The seeds aren't pinned to endpoints, which don't exist yet:
-# test.sh applies pinned ones once node2 is to join.
+# test.sh applies pinned ones once node2 is to join. With the local store,
+# filesystem.store names the directory instead; test.sh reads which from
+# /anastro-e2e/store.
 seed() {
+  local store=$1 node
   mkdir -p "$share/seeds"
   printf '%s' "$operator_key" | xxd -r -p >"$state/operator.key"
   chmod 600 "$state/operator.key"
-  local node
-  for node in "${nodes[@]}"; do
-    host_ctl -C "$here/repo" --operator-key "$state/operator.key" \
-      config sign -n "$node" -o "$share/seeds/$node.json" >/dev/null
-  done
   rm -rf "${share:?}/repo"
   cp -R "$here/repo" "$share/repo"
+  if [ "$store" = local ]; then
+    sed -i.bak 's/^store   = "workspaces"$/store   = "local-workspaces"/' "$share/repo/anastro.toml"
+    rm "$share/repo/anastro.toml.bak"
+    grep -q '^store   = "local-workspaces"$' "$share/repo/anastro.toml" ||
+      die "couldn't point filesystem.store at the local store"
+  fi
+  echo "$store" >"$share/store"
+  for node in "${nodes[@]}"; do
+    host_ctl -C "$share/repo" --operator-key "$state/operator.key" \
+      config sign -n "$node" -o "$share/seeds/$node.json" >/dev/null
+  done
   cp "$state/operator.key" "$share/operator.key"
   cp "$root/nix/dev/age.key" "$share/age.key"
 }
@@ -177,10 +191,12 @@ unseal() {
   die "couldn't unseal $c: $out"
 }
 
-# Boot a node's container and wait for its machined.
+# Boot a node's container and wait for its machined; with the local store,
+# on the shared objects volume.
 boot() {
-  local node=$1 c _
+  local node=$1 store=$2 c _ objs=()
   c=$(container "$node")
+  [ "$store" = local ] && objs=(-v "$objects:/var/lib/anastro-objects")
   docker rm -f "$c" >/dev/null 2>&1 || true
   # Privileged: the host agent makes bridges, taps and nftables tables, mounts
   # the machines' capped filesystem on a loop device, and runs transient
@@ -190,7 +206,7 @@ boot() {
     --privileged --cgroupns=private \
     --network "$net" --ip "$(node_ip "$node")" \
     --tmpfs /run:rw,exec,suid,mode=0755 --tmpfs /tmp:rw,exec,mode=1777 \
-    -v "$volume:/nix" -v "$objects:/var/lib/anastro-objects" -v "$share:/anastro-e2e:ro" \
+    -v "$volume:/nix" ${objs[@]+"${objs[@]}"} -v "$share:/anastro-e2e:ro" \
     --stop-signal SIGRTMIN+3 -e container=docker \
     "$image" "$(cat "$state/system")/init" >/dev/null
   log "booting $c"
@@ -208,30 +224,37 @@ boot() {
 }
 
 up() {
-  local dev=0 node
-  [ "${1:-}" = --dev ] && dev=1
+  local dev=0 store=s3 a node
+  for a in "$@"; do
+    case "$a" in
+    --dev) dev=1 ;;
+    --local-store) store=local ;;
+    *) die "unknown option $a" ;;
+    esac
+  done
   mkdir -p "$state"
   down
   build "$dev"
   sync_store
   root_image
-  seed
+  seed "$store"
   docker network inspect "$net" >/dev/null 2>&1 ||
     docker network create --subnet "$subnet" "$net" >/dev/null
-  # A fresh store each time, like the nodes' own state.
-  docker volume rm "$objects" >/dev/null 2>&1 || true
-  docker volume create "$objects" >/dev/null
+  # A fresh store each time, like the nodes' own state (down removed it).
+  [ "$store" = local ] && docker volume create "$objects" >/dev/null
   for node in "${nodes[@]}"; do
-    boot "$node"
+    boot "$node" "$store"
   done
   unseal
 }
 
+# The nodes, and the local store's volume with them.
 down() {
   local node
   for node in "${nodes[@]}"; do
     docker rm -f "$(container "$node")" >/dev/null 2>&1 || true
   done
+  docker volume rm "$objects" >/dev/null 2>&1 || true
 }
 
 journals() {
@@ -263,21 +286,20 @@ shell)
 down) down ;;
 clean)
   down
-  docker volume rm "$volume" "$objects" >/dev/null 2>&1 || true
+  docker volume rm "$volume" >/dev/null 2>&1 || true
   docker image rm "$image" >/dev/null 2>&1 || true
   docker network rm "$net" >/dev/null 2>&1 || true
   rm -rf "$state"
   ;;
-"" | --dev | --keep)
-  dev="" keep=0
+"" | --*)
+  opts=() keep=0
   for a in "$@"; do
     case "$a" in
-    --dev) dev=--dev ;;
     --keep) keep=1 ;;
-    *) die "unknown option $a" ;;
+    *) opts+=("$a") ;;
     esac
   done
-  up $dev
+  up ${opts[@]+"${opts[@]}"}
   status=0
   "$here/test.sh" "$(container node1)" "$(container node2)" || status=$?
   if [ "$status" -ne 0 ]; then

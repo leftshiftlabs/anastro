@@ -5,10 +5,10 @@
 # create, bash (output, exit codes, env, failures, idempotency), terminal,
 # signal, the disk and the workspace across spin-down and resume,
 # checkpoints, history, restore, a machine from a snapshot, destroy, and the
-# host listing, all on node1 while it's the cluster's only host. Then the
-# worker-only node2 joins, and machines run there with their workspaces,
-# and move between the two. Each step says what it checks; the first that
-# fails stops it.
+# host listing; then GC over the workspaces store (test-gc.sh); all on node1
+# while it's the cluster's only host. Then the worker-only node2 joins, and
+# machines run there with their workspaces, and move between the two. Each
+# step says what it checks; the first that fails stops it.
 #
 #   test.sh <node1 container> <node2 container>
 set -euo pipefail
@@ -65,6 +65,21 @@ leases() {
     "select count(*) from dwfs.leases where workspace_id = '$1' and released_at is null"
 }
 vm_units() { on systemctl list-units --plain --no-legend 'anastro-vm-*' | awk '{ print $1 }'; }
+# The workspaces store e2e.sh chose: s3 (RustFS on the node) or local.
+store_kind=$(on cat /anastro-e2e/store 2>/dev/null || echo s3)
+local_store=/var/lib/anastro-objects/workspaces
+# `store_keys <prefix>`: the keys of the workspaces store's objects under a
+# prefix ending in `/`, as the store's root credentials see them.
+store_keys() {
+  case "$store_kind" in
+  local) on sh -c "cd $local_store 2>/dev/null && find '$1' -type f ! -name '*.tmp' 2>/dev/null" || true ;;
+  s3)
+    on env AWS_ACCESS_KEY_ID=anastro-e2e AWS_SECRET_ACCESS_KEY=insecure-e2e-workspaces AWS_REGION=us-east-1 \
+      s5cmd --json --endpoint-url http://127.0.0.1:9000 ls "s3://workspaces/$1*" 2>/dev/null |
+      jq -r '.key | sub("^s3://workspaces/"; "")' || true
+    ;;
+  esac
+}
 
 step "machined starts the converged node's services from its config"
 for unit in postgresql anastro-apid anastro-schedd anastro-hostagent; do
@@ -247,13 +262,18 @@ expect "$two" "$(machine_field m1 head)" "m1's head"
 run ctl bash m1 --no-commit 'true'
 [ -z "$(fs_of fs_after "$err")" ] || fail "a call without commit checkpointed: $err"
 
-step "dwfsd uploaded them to the local store, where schedd's GC may delete them (§13.12)"
+step "dwfsd uploaded them to the $store_kind workspaces store, where schedd's GC may delete them (§13.12)"
 wait_for 60 "$two portable" sh -c "docker exec $c anastroctl --anastroconfig $client machine history m1 | grep -q '^$two  *portable'"
-store=/var/lib/anastro-objects/workspaces
-on test -s "$(on sh -c "ls -d $store/o/*/snap")/$two" || fail "no snapshot object for $two in $store"
-for d in $(on find "$store" -type d); do
-  on runuser -u anastro -- test -w "$d" || fail "$d isn't writable by schedd's user: $(on ls -ld "$d")"
-done
+grep -qE "^o/[^/]+/snap/$two\$" <<<"$(store_keys o/)" || fail "no snapshot object for $two in the store"
+grep -qE '^o/[^/]+/packs/[0-9a-f]{64}$' <<<"$(store_keys o/)" || fail "no packs in the store"
+case "$store_kind" in
+local)
+  for d in $(on find "$local_store" -type d); do
+    on runuser -u anastro -- test -w "$d" || fail "$d isn't writable by schedd's user: $(on ls -ld "$d")"
+  done
+  ;;
+s3) on test ! -e "$local_store/o" || fail "objects in $local_store with an S3 store" ;;
+esac
 
 step "machine history lists the snapshots, newest first"
 history=$(ctl machine history m1)
@@ -301,6 +321,9 @@ done
 run ctl bash "$m1" 'true'
 [ "$code" -ne 0 ] || fail "bash ran on a destroyed machine"
 expect 0 "$(ctl hosts list | awk '$1 == "node1" { print $3 }')" "node1's machines after destroy"
+
+# Before node2 joins: GC's checks want node1's runner, and only it.
+. "$(dirname "$0")/test-gc.sh"
 
 step "the worker-only node2 runs only the host agent and dwfsd (§2.3)"
 for unit in anastro-hostagent anastro-dwfsd; do
@@ -350,7 +373,7 @@ expect "$host2" "$(sql "select runner from dwfs.leases where workspace_id = '$ws
 run ctl bash m3 'awk '\''$2 == "/workspace" { print $3 }'\'' /proc/mounts'
 expect virtiofs "$out" "/workspace in m3"
 
-step "a committing call on node2 checkpoints, and the snapshot becomes Portable in the shared store"
+step "a committing call on node2 checkpoints, and the snapshot becomes Portable in the $store_kind store"
 run ctl bash m3 'mkdir -p /workspace/src && echo from-node2 > /workspace/src/where'
 expect 0 "$code" "writing on node2"
 three=$(fs_of fs_after "$err")

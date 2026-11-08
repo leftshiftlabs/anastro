@@ -4,7 +4,10 @@
 # this one system, named by its container's hostname: it takes its first
 # config from /anastro-e2e/seeds/<hostname>.json, which e2e.sh signs and
 # shares; with `dev`, it runs the anastrod and anastroctl e2e.sh puts there
-# too, rather than the Nix package, so a change needs no image rebuild.
+# too, rather than the Nix package, so a change needs no image rebuild. On
+# node1 runs RustFS too, the S3-compatible store (with STS) that holds the
+# workspaces store (§12), on the lane's network so every node's dwfsd
+# reaches it.
 {
   config,
   lib,
@@ -15,6 +18,14 @@
 
 let
   shared = "/anastro-e2e";
+  # The store's root credentials, also in repo/secrets.age as
+  # storage/workspaces/*: publicly known, like the dev operator key.
+  s3 = {
+    endpoint = "http://127.0.0.1:9000";
+    bucket = "workspaces";
+    accessKey = "anastro-e2e";
+    secretKey = "insecure-e2e-workspaces";
+  };
   devPackage =
     pkgs.runCommand "anastro-e2e-dev"
       {
@@ -48,7 +59,50 @@ in
     config.services.anastro.package.ctl
     pkgs.jq
     pkgs.curl
+    pkgs.s5cmd
   ];
+
+  # node1's only: the store stands in for one outside the cluster, which
+  # every node reaches at the same address (repo/anastro.toml).
+  services.rustfs = {
+    enable = true;
+    settings.RUSTFS_ADDRESS = "0.0.0.0:9000";
+    settings.RUSTFS_CONSOLE_ENABLE = "false";
+    environmentFile = toString (
+      pkgs.writeText "rustfs.env" ''
+        RUSTFS_ACCESS_KEY=${s3.accessKey}
+        RUSTFS_SECRET_KEY=${s3.secretKey}
+      ''
+    );
+  };
+  systemd.services.rustfs.unitConfig.ConditionHost = "node1";
+  networking.firewall.allowedTCPPorts = [ 9000 ];
+  # Its bucket, before machined starts anything that uses it.
+  systemd.services.anastro-e2e-bucket = {
+    unitConfig.ConditionHost = "node1";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "rustfs.service" ];
+    requires = [ "rustfs.service" ];
+    before = [ "anastro-machined.service" ];
+    path = [ pkgs.s5cmd ];
+    environment = {
+      AWS_ACCESS_KEY_ID = s3.accessKey;
+      AWS_SECRET_ACCESS_KEY = s3.secretKey;
+      AWS_REGION = "us-east-1";
+    };
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+    };
+    script = ''
+      for _ in $(seq 60); do
+        s5cmd --endpoint-url ${s3.endpoint} ls "s3://${s3.bucket}" >/dev/null 2>&1 && exit 0
+        s5cmd --endpoint-url ${s3.endpoint} mb "s3://${s3.bucket}" && exit 0
+        sleep 1
+      done
+      exit 1
+    '';
+  };
 
   # Docker owns eth0's address and /etc/resolv.conf: machined configures eth0
   # from the node file (the same address), and nothing else takes DHCP.

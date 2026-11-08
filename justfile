@@ -150,8 +150,9 @@ kvm-test:
 kvm-run dir *cmd:
     nix/guest/kvm.sh run {{dir}} {{cmd}}
 
-# One converged node's real services in a container with /dev/kvm (Colima), driven with anastroctl
-# through real machines: `just kvm-e2e`, `just kvm-e2e --dev` (zigbuild anastrod), `just kvm-e2e up|test|shell|down|clean`.
+# A converged node's and a worker-only node's real services, each in a container with /dev/kvm (Colima), driven with
+# anastroctl through real machines that move between them, their workspaces on S3 (RustFS on node1): `just kvm-e2e`, `just kvm-e2e --dev` (zigbuild anastrod),
+# `just kvm-e2e --local-store` (a directory store instead), `just kvm-e2e up|test|shell|down|clean`.
 kvm-e2e *args:
     nix/kvm-e2e/e2e.sh {{args}}
 

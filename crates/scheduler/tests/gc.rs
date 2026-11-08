@@ -53,3 +53,36 @@ async fn gc_runs_on_its_schedule_and_for_a_reindex(pool: PgPool) {
     drop(conn);
     assert!(gc.due(&db, OffsetDateTime::now_utc()).await.unwrap());
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn an_asked_for_pass_is_due_until_one_starts_after_it(pool: PgPool) {
+    let db = Db::from(pool);
+    let gc = Gc {
+        schedule: "daily 04:30".parse().unwrap(),
+        options: GcOptions::default(),
+        store: Arc::new(MemoryStore::new()),
+        retry_after: Duration::from_secs(300),
+    };
+    gc.run(&db).await.unwrap();
+    assert!(!gc.due(&db, OffsetDateTime::now_utc()).await.unwrap());
+
+    let mut conn = db.write().await.unwrap();
+    let asked = dwfs_control::restore::request_gc(&mut conn).await.unwrap();
+    drop(conn);
+    assert!(gc.due(&db, OffsetDateTime::now_utc()).await.unwrap());
+    let report = gc.run(&db).await.unwrap();
+    assert!(report.started_at.unwrap() >= asked);
+    assert!(!gc.due(&db, OffsetDateTime::now_utc()).await.unwrap());
+    let mut conn = db.read().await.unwrap();
+    let state = dwfs_control::restore::state(&mut conn).await.unwrap();
+    assert_eq!(state.gc_requested_at, None);
+    drop(conn);
+
+    // Asked for after the pass began: that pass doesn't serve it.
+    sqlx::query("update dwfs.state set gc_requested_at = clock_timestamp() + interval '1 hour'")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    gc.run(&db).await.unwrap();
+    assert!(gc.due(&db, OffsetDateTime::now_utc()).await.unwrap());
+}
