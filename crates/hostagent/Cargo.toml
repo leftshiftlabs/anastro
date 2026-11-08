@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-anastro-agent-proto.workspace = true
+anastro-agent-proto = { workspace = true, features = ["tokio"] }
 anastro-iroh-transport.workspace = true
 anyhow.workspace = true
 axum.workspace = true
@@ -22,6 +22,7 @@ serde_json.workspace = true
 sha2 = "0.10"
 time.workspace = true
 tokio.workspace = true
+toml.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 

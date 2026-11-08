@@ -16,6 +16,8 @@ pub mod host_api;
 pub mod inventory;
 pub mod net;
 pub mod proof;
+pub mod scrub;
+pub mod secrets;
 #[cfg(target_os = "linux")]
 pub mod storage;
 pub mod supervise;
@@ -315,6 +317,16 @@ mod linux {
             environments: guest.iter().map(|_| "base".to_owned()).collect(),
         };
         tracing::info!(?inventory, "inventory");
+        // §19: git credentials and secrets, through the agent's session.
+        let link = Arc::new(secrets::ControlLink::default());
+        let delivery = secrets::Delivery::new(link.clone(), manager.settings().workspaces.clone());
+        manager.set_secrets(delivery.clone());
+        let owner = args
+            .vm_user
+            .as_deref()
+            .map(crate::vm::user_ids)
+            .transpose()?;
+        tokio::spawn(secrets::serve_host_ports(manager.clone(), delivery, owner));
         let agent = agent::Agent {
             endpoint,
             proof_path: args.proof.clone(),
@@ -322,6 +334,7 @@ mod linux {
             taints: args.taints.clone(),
             manager,
             trusted,
+            link,
         };
         tokio::select! {
             _ = agent.run() => {}

@@ -139,6 +139,9 @@ pub struct Machine {
     tapped: AtomicBool,
     /// The running execs' signal senders (`POST /signal`).
     execs: Mutex<HashMap<u64, mpsc::UnboundedSender<i32>>>,
+    /// How many times this host agent booted it: secrets are delivered
+    /// again for each boot (§19.6).
+    boots: AtomicU64,
 }
 
 static EXEC_IDS: AtomicU64 = AtomicU64::new(0);
@@ -146,6 +149,14 @@ static EXEC_IDS: AtomicU64 = AtomicU64::new(0);
 impl Machine {
     pub fn vsock(&self) -> PathBuf {
         self.dir.join("vsock.sock")
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn boots(&self) -> u64 {
+        self.boots.load(Ordering::Relaxed)
     }
 
     fn api(&self) -> Ch {
@@ -232,6 +243,9 @@ pub struct Manager {
     machines: Mutex<BTreeMap<Uuid, Arc<Machine>>>,
     /// Firewall updates, one at a time.
     net_lock: tokio::sync::Mutex<()>,
+    /// Git credentials and secrets for the machines (§19), once the agent
+    /// has a control-plane link.
+    secrets: std::sync::OnceLock<Arc<crate::secrets::Delivery>>,
 }
 
 impl Manager {
@@ -245,6 +259,7 @@ impl Manager {
             supervisor,
             machines: Mutex::default(),
             net_lock: tokio::sync::Mutex::new(()),
+            secrets: std::sync::OnceLock::new(),
         });
         #[cfg(target_os = "linux")]
         if let Some(net) = &manager.settings.net {
@@ -285,6 +300,27 @@ impl Manager {
 
     pub fn get(&self, id: Uuid) -> Option<Arc<Machine>> {
         self.machines.lock().expect("machines").get(&id).cloned()
+    }
+
+    pub fn machines(&self) -> Vec<Arc<Machine>> {
+        self.machines
+            .lock()
+            .expect("machines")
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub fn set_secrets(&self, delivery: Arc<crate::secrets::Delivery>) {
+        let _ = self.secrets.set(delivery);
+    }
+
+    pub fn secrets(&self) -> Option<&Arc<crate::secrets::Delivery>> {
+        self.secrets.get()
     }
 
     pub fn observed(&self) -> Vec<ObservedMachine> {
@@ -617,6 +653,7 @@ impl Manager {
             }
         };
         tracing::info!(machine = %m.id, guest = version, ip = ?port.map(|p| p.ip), "machine running");
+        m.boots.fetch_add(1, Ordering::Relaxed);
         m.set(|s| s.state = ObservedState::Running);
         m.touch();
         Ok(())
@@ -827,6 +864,7 @@ impl Machine {
             op: tokio::sync::Mutex::new(()),
             tapped: AtomicBool::new(false),
             execs: Mutex::default(),
+            boots: AtomicU64::new(0),
         }
     }
 }
@@ -908,7 +946,7 @@ async fn ensure_disk(path: &Path, size: u64) -> anyhow::Result<()> {
 }
 
 /// A user's uid and primary gid, from `/etc/passwd`.
-fn user_ids(user: &str) -> anyhow::Result<(u32, u32)> {
+pub(crate) fn user_ids(user: &str) -> anyhow::Result<(u32, u32)> {
     let passwd = std::fs::read_to_string("/etc/passwd")?;
     passwd
         .lines()
