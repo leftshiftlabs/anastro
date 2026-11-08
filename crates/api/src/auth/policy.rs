@@ -48,7 +48,13 @@ pub fn operations(spec: &OpenApi) -> anyhow::Result<Vec<Operation>> {
     let mut ops = Vec::new();
     let mut problems = Vec::new();
     for (path, item) in value["paths"].as_object().into_iter().flatten() {
-        for (method, op) in item.as_object().into_iter().flatten() {
+        // Path-level extensions (`x-websocket`) aren't operations.
+        for (method, op) in item
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(k, _)| !k.starts_with("x-"))
+        {
             let name = format!("{} {path}", method.to_uppercase());
             let Some(id) = op["operationId"].as_str() else {
                 problems.push(format!("{name}: no operationId"));

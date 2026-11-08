@@ -727,3 +727,54 @@ async fn one_schedd_leads(pool: PgPool) {
             .is_some()
     );
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn terminals_reach_the_machine_through_its_host(pool: PgPool) {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let c = Cluster::new(pool, None).await;
+    let cp1 = cp_node(&c.db, "cp1").await;
+    let host = c.host("cp1", &cp1).await;
+    let m = c.create(json!({ "name": "term" })).await;
+    c.pass().await;
+    host.heartbeat().await.unwrap();
+    host.heartbeat().await.unwrap();
+
+    // Over a stream as iroh carries it, so the WebSocket can upgrade.
+    let (client, server) = tokio::io::duplex(64 << 10);
+    tokio::spawn(anastro_iroh_transport::serve_http(
+        server,
+        Peer(c.alice),
+        c.api.clone(),
+    ));
+    let url = format!(
+        "ws://anastro/v1/machines/{}/terminal?rows=24&cols=80",
+        m["id"].as_str().unwrap()
+    );
+    let (mut ws, _) = tokio_tungstenite::client_async(url, client).await.unwrap();
+    ws.send(Message::Binary(b"echo hi\n".to_vec().into()))
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    while got.len() < 8 {
+        match ws.next().await.unwrap().unwrap() {
+            Message::Binary(b) => got.extend_from_slice(&b),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(got, b"ECHO HI\n");
+    ws.send(Message::Text(
+        r#"{"type":"resize","rows":40,"cols":120}"#.into(),
+    ))
+    .await
+    .unwrap();
+    let mut got = Vec::new();
+    while got.len() < 11 {
+        if let Message::Binary(b) = ws.next().await.unwrap().unwrap() {
+            got.extend_from_slice(&b);
+        }
+    }
+    assert_eq!(got, b"\x1b[8;40;120T", "resizes go to the PTY in band");
+    ws.close(None).await.ok();
+}

@@ -21,7 +21,7 @@ anastro-telemetry = { path = "crates/telemetry" }
 
 anyhow = "1"
 cedar-policy = "4"
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4", features = ["derive", "env"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }

@@ -32,6 +32,8 @@ utoipa-axum.workspace = true
 utoipa-scalar.workspace = true
 
 [dev-dependencies]
+futures = "0.3"
+tokio-tungstenite = "0.29"
 anastro-fakehost.workspace = true
 anastro-scheduler.workspace = true
 sqlx.workspace = true

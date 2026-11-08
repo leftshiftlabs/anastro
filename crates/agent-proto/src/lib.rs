@@ -23,6 +23,8 @@ use uuid::Uuid;
 
 pub const AGENT_ALPN: &[u8] = b"anastro/agent/1";
 pub const HOST_ALPN: &[u8] = b"anastro/host/1";
+/// The `Upgrade:` protocol of a terminal on `anastro/host/1`.
+pub const TERMINAL_UPGRADE: &str = "anastro-terminal";
 
 /// `POST /v1/agent/register`. Open to endpoints that aren't enrolled yet: the
 /// proof is what enrolls the host agent's endpoint.
@@ -181,7 +183,8 @@ pub enum ExecEvent {
 }
 
 /// `GET /v1/machines/{id}/terminal?rows=&cols=` on `anastro/host/1` upgrades
-/// the connection to the terminal's raw bytes. `POST /v1/machines/{id}/signal`
+/// the connection to the terminal's raw bytes (`Upgrade:` [`TERMINAL_UPGRADE`],
+/// answered with 101). `POST /v1/machines/{id}/signal`
 /// sends a signal to every process a running exec started.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignalRequest {

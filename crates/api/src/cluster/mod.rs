@@ -7,6 +7,7 @@ mod hosts;
 mod machines;
 mod nodes;
 mod system;
+mod terminal;
 
 use anastro_db::Db;
 use axum::http::StatusCode;

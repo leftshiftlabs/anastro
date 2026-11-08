@@ -45,6 +45,9 @@ permit (principal is User, action == Action::"list_machines", resource);
 @id("list_nodes:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"list_nodes", resource);
 
+@id("machine_terminal:authenticated")
+permit (principal is User, action == Action::"machine_terminal", resource);
+
 @id("resume_machine:authenticated")
 permit (principal is User, action == Action::"resume_machine", resource);
 

@@ -423,6 +423,18 @@ where
     Ok(sender.send_request(req).await?)
 }
 
+/// The connection a 101 response handed over, as a byte stream (terminals).
+pub type Upgraded = TokioIo<hyper::upgrade::Upgraded>;
+
+pub async fn upgraded(resp: hyper::Response<Incoming>) -> anyhow::Result<Upgraded> {
+    anyhow::ensure!(
+        resp.status() == StatusCode::SWITCHING_PROTOCOLS,
+        "expected 101 Switching Protocols, got {}",
+        resp.status()
+    );
+    Ok(TokioIo::new(hyper::upgrade::on(resp).await?))
+}
+
 /// A request with an optional JSON body, for [`send_over`].
 pub fn build(
     method: Method,

@@ -1025,6 +1025,97 @@
         ]
       }
     },
+    "/v1/machines/{id}/terminal": {
+      "get": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "A login shell in the machine, over a WebSocket. Counts as activity.",
+        "operationId": "machine_terminal",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "rows",
+            "in": "query",
+            "description": "Default 24.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cols",
+            "in": "query",
+            "description": "Default 80.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching to the WebSocket"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The machine isn't running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      },
+      "x-websocket": {
+        "client": {
+          "binary": "keystrokes",
+          "text": {
+            "type": "resize",
+            "rows": "integer",
+            "cols": "integer"
+          }
+        },
+        "server": {
+          "binary": "terminal output"
+        }
+      }
+    },
     "/v1/version": {
       "get": {
         "tags": [

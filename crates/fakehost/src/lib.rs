@@ -291,6 +291,7 @@ impl FakeHost {
         Router::new()
             .route("/v1/machines/{id}/exec", post(exec))
             .route("/v1/machines/{id}/signal", post(signal))
+            .route("/v1/machines/{id}/terminal", axum::routing::get(terminal))
             .with_state(self.clone())
     }
 }
@@ -369,6 +370,46 @@ async fn signal(
         .ok();
     }
     StatusCode::NO_CONTENT
+}
+
+/// A terminal that echoes what it's sent, upper-cased so it's told apart.
+async fn terminal(
+    State(host): State<FakeHost>,
+    Path(id): Path<Uuid>,
+    mut req: Request<Body>,
+) -> Response {
+    let running = host
+        .inner
+        .lock()
+        .unwrap()
+        .machines
+        .get(&id)
+        .is_some_and(|m| m.state == ObservedState::Running);
+    let wants = req
+        .headers()
+        .get("upgrade")
+        .is_some_and(|v| v == anastro_agent_proto::TERMINAL_UPGRADE);
+    if !running || !wants {
+        return (StatusCode::BAD_REQUEST, "no terminal").into_response();
+    }
+    let on = hyper::upgrade::on(&mut req);
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(upgraded) = on.await else { return };
+        let mut io = hyper_util::rt::TokioIo::new(upgraded);
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = io.read(&mut buf).await {
+            if n == 0 || io.write_all(&buf[..n].to_ascii_uppercase()).await.is_err() {
+                break;
+            }
+        }
+    });
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header("connection", "upgrade")
+        .header("upgrade", anastro_agent_proto::TERMINAL_UPGRADE)
+        .body(Body::empty())
+        .expect("valid response")
 }
 
 /// `apid`'s way to the fake hosts: each stream is served in process.
