@@ -230,11 +230,13 @@ async fn place_all(
     for m in pending {
         let mut need = Need::of(&m);
         if let Some(from) = m.move_from {
-            // Its target counts it already; one that went away doesn't
-            // hold it (it's stopped by now: anywhere else will do).
-            let to = m
-                .move_to
-                .filter(|t| listed.iter().any(|h| h.id == *t && h.state == "ready"));
+            // Its target counts it already; one that went away or was cordoned
+            // meanwhile doesn't hold it (it's stopped by now: anywhere else will do).
+            let to = m.move_to.filter(|t| {
+                listed
+                    .iter()
+                    .any(|h| h.id == *t && h.state == "ready" && !h.cordoned)
+            });
             need = Need::moving(&m, from, to);
             if let Some(to) = to {
                 place::unreserve(&mut hosts, to, &need);
