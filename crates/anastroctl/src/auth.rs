@@ -16,6 +16,7 @@ use time::format_description::well_known::Rfc3339;
 use crate::remote::{self, Session};
 
 const POLL: Duration = Duration::from_secs(2);
+const ADMIT_WAIT: Duration = Duration::from_secs(20);
 
 /// Ask the cluster to approve this device, then wait until someone does.
 ///
@@ -80,12 +81,42 @@ pub async fn login(
         match state.status {
             DeviceLoginStatus::Pending => {}
             DeviceLoginStatus::Approved => {
-                println!("Approved. This device is signed in.");
+                if ctx.nodes.is_empty() || admitted(client_file, context).await {
+                    println!("Approved. This device is signed in.");
+                } else {
+                    println!(
+                        "Approved. The nodes haven't admitted this device yet; try again in a few seconds."
+                    );
+                }
                 return Ok(());
             }
             DeviceLoginStatus::Expired => bail!("the login expired; run `anastroctl login` again"),
         }
     }
+}
+
+/// Wait until a node admits this device: an approval reaches each node's
+/// endpoint a poll or two after Postgres (§11.4), and a script that runs the
+/// next command at once shouldn't be turned away.
+async fn admitted(client_file: &Path, context: Option<&str>) -> bool {
+    let Ok(session) = Session::open(client_file, context, remote::As::Device).await else {
+        return false;
+    };
+    let deadline = tokio::time::Instant::now() + ADMIT_WAIT;
+    let ok = loop {
+        let me = session
+            .call::<WhoAmI>(None, Method::GET, "/v1/auth/whoami", None)
+            .await;
+        if matches!(me, Ok(WhoAmI::User { .. })) {
+            break true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    session.close().await;
+    ok
 }
 
 async fn checked(resp: reqwest::Response) -> anyhow::Result<reqwest::Response> {

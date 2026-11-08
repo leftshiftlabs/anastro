@@ -135,7 +135,7 @@ fn env_pair(s: &str) -> Result<(String, String), String> {
 }
 
 /// A machine by ID, or by name among the machines you can see.
-async fn resolve(session: &Session, machine: &str) -> anyhow::Result<Uuid> {
+pub(crate) async fn resolve(session: &Session, machine: &str) -> anyhow::Result<Uuid> {
     if let Ok(id) = machine.parse() {
         return Ok(id);
     }
