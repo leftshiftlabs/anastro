@@ -81,6 +81,37 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
 
     for (name, store) in &cfg.storage {
         let path = format!("storage.{name}");
+        let unused: &[(&str, bool)] = match store.provider {
+            StoreProvider::Local => &[
+                ("account_id", store.account_id.is_some()),
+                ("bucket", store.bucket.is_some()),
+                ("prefix", store.prefix.is_some()),
+                ("endpoint", store.endpoint.is_some()),
+                ("region", store.region.is_some()),
+                ("path_style", store.path_style.is_some()),
+                ("sts_role_arn", store.sts_role_arn.is_some()),
+                ("access_key_id", store.access_key_id.is_some()),
+                ("secret_access_key", store.secret_access_key.is_some()),
+                ("temp_credentials", store.temp_credentials.is_some()),
+            ],
+            StoreProvider::R2 => &[
+                ("endpoint", store.endpoint.is_some()),
+                ("region", store.region.is_some()),
+                ("path_style", store.path_style.is_some()),
+                ("sts_role_arn", store.sts_role_arn.is_some()),
+                ("path", store.path.is_some()),
+            ],
+            StoreProvider::S3 => &[
+                ("account_id", store.account_id.is_some()),
+                ("path", store.path.is_some()),
+            ],
+        };
+        for (field, _) in unused.iter().filter(|(_, set)| *set) {
+            err(
+                &format!("{path}.{field}"),
+                format!("not used by provider = {:?}", store.provider),
+            );
+        }
         match store.provider {
             StoreProvider::Local => {
                 if cp.len() > 1 {
@@ -105,7 +136,106 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
                 if store.provider == StoreProvider::R2 && store.account_id.is_none() {
                     err(&path, "account_id is required for R2".into());
                 }
+                if let Some(p) = &store.prefix
+                    && (p.starts_with('/') || !(p.is_empty() || p.ends_with('/')))
+                {
+                    err(
+                        &format!("{path}.prefix"),
+                        format!("{p:?}: a prefix ends with / and doesn't start with one"),
+                    );
+                }
+                if let Some(e) = &store.endpoint
+                    && !(e.starts_with("https://") || e.starts_with("http://"))
+                {
+                    err(
+                        &format!("{path}.endpoint"),
+                        format!("{e:?} must be an http(s) URL"),
+                    );
+                }
+                if store.access_key_id.is_some() != store.secret_access_key.is_some() {
+                    err(
+                        &path,
+                        "access_key_id and secret_access_key go together".into(),
+                    );
+                }
             }
+        }
+        if let Some(t) = &store.temp_credentials {
+            duration(&format!("{path}.temp_credentials.max_ttl"), &t.max_ttl, &mut err);
+            if t.api_token.is_none() && store.provider == StoreProvider::R2 {
+                err(
+                    &format!("{path}.temp_credentials.api_token"),
+                    "R2 mints runners' credentials with a Cloudflare API token (§12.3)".into(),
+                );
+            }
+            if t.api_token.is_some() && store.provider != StoreProvider::R2 {
+                err(
+                    &format!("{path}.temp_credentials.api_token"),
+                    "only R2 mints with an API token".into(),
+                );
+            }
+        }
+    }
+
+    // §12.1: two stores never share objects.
+    let stores: Vec<_> = cfg.storage.iter().collect();
+    for (i, (a_name, a)) in stores.iter().enumerate() {
+        for (b_name, b) in &stores[i + 1..] {
+            if overlap(a, b) {
+                err(
+                    &format!("storage.{b_name}"),
+                    format!("its objects would overlap storage.{a_name}'s: give it another bucket, prefix or path"),
+                );
+            }
+        }
+    }
+
+    for (path, enabled, name) in [
+        (
+            "backup.store",
+            cfg.backup.enabled,
+            cfg.backup.store.as_deref(),
+        ),
+        (
+            "filesystem.store",
+            cfg.filesystem.enabled,
+            cfg.filesystem.store.as_deref(),
+        ),
+        (
+            "pidurable.payload_store",
+            cfg.pidurable.enabled,
+            cfg.pidurable.payload_store.as_deref(),
+        ),
+    ] {
+        if let Some(store) = name.and_then(|n| cfg.storage.get(n))
+            && enabled
+            && store.read_only
+        {
+            err(path, "the store is read_only (left by `anastroctl storage migrate`)".into());
+        }
+    }
+
+    if let Some(store) = cfg
+        .filesystem
+        .store
+        .as_deref()
+        .and_then(|n| cfg.storage.get(n))
+        && cfg.filesystem.enabled
+    {
+        // Runners read with credentials minted from these (§12.3), and
+        // `schedd` collects garbage with them.
+        let creds = store.access_key_id.is_some() && store.secret_access_key.is_some();
+        match store.provider {
+            StoreProvider::Local => {}
+            StoreProvider::R2 if !creds || store.temp_credentials.is_none() => err(
+                "filesystem.store",
+                "an R2 workspaces store needs access_key_id, secret_access_key and temp_credentials (§12.3)".into(),
+            ),
+            StoreProvider::S3 if !creds || store.sts_role_arn.is_none() => err(
+                "filesystem.store",
+                "an S3 workspaces store needs access_key_id, secret_access_key and sts_role_arn (§12.3)".into(),
+            ),
+            _ => {}
         }
     }
 
@@ -320,6 +450,28 @@ pub fn validate_nodes<'a>(nodes: impl IntoIterator<Item = (&'a str, &'a Config)>
         }
     }
     issues
+}
+
+/// Whether two stores resolve to the same bucket (or directory) with one's
+/// prefix inside the other's.
+fn overlap(a: &crate::Store, b: &crate::Store) -> bool {
+    let nested = |x: &str, y: &str| x.starts_with(y) || y.starts_with(x);
+    match (a.provider, b.provider) {
+        (StoreProvider::Local, StoreProvider::Local) => match (&a.path, &b.path) {
+            (Some(x), Some(y)) => nested(
+                &format!("{}/", x.trim_end_matches('/')),
+                &format!("{}/", y.trim_end_matches('/')),
+            ),
+            _ => false,
+        },
+        (StoreProvider::Local, _) | (_, StoreProvider::Local) => false,
+        _ => {
+            a.s3_endpoint() == b.s3_endpoint()
+                && a.bucket.is_some()
+                && a.bucket == b.bucket
+                && nested(a.prefix(), b.prefix())
+        }
+    }
 }
 
 fn duration(path: &str, value: &str, err: &mut impl FnMut(&str, String)) -> Option<Duration> {

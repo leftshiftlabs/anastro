@@ -191,23 +191,14 @@ fn env(cfg: &Config, secrets: &Path, major: Option<&str>) -> anyhow::Result<Vec<
                 "WALG_S3_PREFIX",
                 format!("s3://{bucket}/{prefix}{id}/wal-g"),
             );
-            set("AWS_S3_FORCE_PATH_STYLE", "true".into());
-            if store.provider == StoreProvider::R2 {
-                let account = store.account_id.as_deref().unwrap_or_default();
+            set("AWS_S3_FORCE_PATH_STYLE", store.path_style().to_string());
+            if store.provider == StoreProvider::R2 || store.endpoint.is_some() {
                 set(
                     "AWS_ENDPOINT",
-                    format!("https://{account}.r2.cloudflarestorage.com"),
-                );
-                set("AWS_REGION", "auto".into());
-            } else {
-                if let Some(endpoint) = &store.endpoint {
-                    set("AWS_ENDPOINT", endpoint.clone());
-                }
-                set(
-                    "AWS_REGION",
-                    store.region.clone().unwrap_or_else(|| "us-east-1".into()),
+                    store.s3_endpoint().expect("an S3 API endpoint"),
                 );
             }
+            set("AWS_REGION", store.region().to_owned());
             for (var, secret) in [
                 ("AWS_ACCESS_KEY_ID", &store.access_key_id),
                 ("AWS_SECRET_ACCESS_KEY", &store.secret_access_key),
