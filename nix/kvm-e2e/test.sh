@@ -163,7 +163,8 @@ expect "$pid" "$(on systemctl show -p MainPID --value "$unit")" "Cloud Hyperviso
 expect running "$(machine_state m1)" "m1 after the restart"
 
 step "spin-down: the VM goes, the disk stays"
-ctl bash m1 'echo kept > /root/marker' >/dev/null
+run ctl bash m1 'echo kept > /root/marker'
+expect 0 "$code" "writing the marker"
 ctl machine spin-down m1
 wait_for 120 "m1 stopped" sh -c "[ \"\$(docker exec $c anastroctl --anastroconfig $client machine get m1 | awk '\$1 == \"state\" { print \$2 }')\" = stopped ]"
 expect 0 "$(vm_units | wc -l | tr -d ' ')" "Cloud Hypervisor units once stopped"
