@@ -496,6 +496,27 @@ pub fn apply(
     changes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     sink: &mut dyn NodeSink,
 ) -> Result<Applied> {
+    let mut a = apply_changes(src, salt, root, changes, sink)?;
+    // A node rewritten byte for byte (an empty root, say) is neither.
+    let added: std::collections::HashSet<NodeId> = a.added.iter().copied().collect();
+    let both: std::collections::HashSet<NodeId> = a
+        .removed
+        .iter()
+        .filter(|r| added.contains(r))
+        .copied()
+        .collect();
+    a.added.retain(|id| !both.contains(id));
+    a.removed.retain(|id| !both.contains(id));
+    Ok(a)
+}
+
+fn apply_changes(
+    src: &dyn NodeSource,
+    salt: &[u8; 32],
+    root: &ChildRef,
+    changes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    sink: &mut dyn NodeSink,
+) -> Result<Applied> {
     let root_node = src.load(root)?;
     let height = root_node.level;
     let mut changes: Vec<(Vec<u8>, Option<Val>)> = changes
@@ -532,7 +553,9 @@ pub fn apply(
                     .and_then(Option::take);
                 let r = match reused {
                     // Same node at the same key: no change for the parent.
-                    Some(o) if o.0 == first => {
+                    // The root level has no parent: its new sequence is
+                    // read from `next`, so the node must stay in it.
+                    Some(o) if o.0 == first && level < height => {
                         next.remove(&first);
                         continue;
                     }
@@ -943,6 +966,22 @@ mod tests {
                 prop_assert_eq!(build(&mut fresh, &empty, &all).root.id, root.id);
             }
         }
+    }
+
+    /// A root leaf that ends on a boundary and stays as it is when a key is
+    /// appended after it: the root level has to keep it next to the new leaf.
+    #[test]
+    fn unchanged_root_leaf_survives_a_split() {
+        let k = (0u32..)
+            .map(|i| i.to_be_bytes().to_vec())
+            .find(|k| is_boundary(&SALT, 0, k))
+            .unwrap();
+        let mut m = MemNodes::default();
+        let empty = empty_root(&mut m).unwrap();
+        let a = build(&mut m, &empty, &[(k.clone(), Some(vec![1]))].into()).root;
+        let b = build(&mut m, &a, &[(vec![0xff], Some(vec![2]))].into()).root;
+        assert_eq!(get(&m, &b, &k).unwrap(), Some(vec![1]));
+        assert_eq!(get(&m, &b, &[0xff]).unwrap(), Some(vec![2]));
     }
 
     #[test]
