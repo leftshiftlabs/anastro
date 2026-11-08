@@ -48,6 +48,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(machine_history))
         .routes(routes!(restore_machine))
         .merge(super::exec::router())
+        .merge(super::browse::router())
         .merge(super::terminal::router())
         .merge(super::hosts::router())
 }
@@ -381,12 +382,20 @@ async fn list_machines(
             .map(|p| p.id)
             .collect(),
     };
+    let workspace = match &q.fs_id {
+        Some(fs_id) => match db::snapshot_workspace(db, fs_id).await? {
+            Some((w, ..)) => Some(w),
+            None => return Ok(Json(Vec::new())),
+        },
+        None => None,
+    };
     let filter = Filter {
         projects,
         state: q.state.map(|s| state_name(s).to_owned()),
         attached: q.attached,
         thread: q.thread,
         destroyed: q.state == Some(MachineState::Destroyed),
+        workspace,
     };
     Ok(Json(
         db::list(db, &filter)

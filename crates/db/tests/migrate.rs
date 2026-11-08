@@ -58,5 +58,8 @@ async fn every_table_has_a_primary_key(pool: PgPool) {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert!(missing.is_empty(), "tables without a primary key: {missing:?}");
+    assert!(
+        missing.is_empty(),
+        "tables without a primary key: {missing:?}"
+    );
 }

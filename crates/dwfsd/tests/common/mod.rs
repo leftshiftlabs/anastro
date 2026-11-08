@@ -40,6 +40,7 @@ pub struct State {
     pub locations: HashMap<String, Location>,
     /// Commits and renewals fail as if the control plane were away.
     pub away: bool,
+    pub ro_leases: u32,
 }
 
 pub struct Fake {
@@ -157,6 +158,21 @@ impl ControlPlane for Fake {
         let epoch = st.epoch;
         st.leases.insert(id, (epoch, false));
         Ok(self.lease(id, epoch, st.head.clone()))
+    }
+
+    async fn acquire_ro(&self, snapshot: &str) -> anyhow::Result<Lease> {
+        let mut st = self.state.lock().unwrap();
+        if !st.snapshots.get(snapshot).is_some_and(|s| s.portable) {
+            return Err(refuse(StatusCode::CONFLICT, "not portable"));
+        }
+        let id = Uuid::new_v4();
+        st.leases.insert(id, (0, false));
+        st.ro_leases += 1;
+        let mut l = self.lease(id, 0, Some(snapshot.into()));
+        l.mode = anastro_api_types::dwfs::LeaseMode::Ro;
+        l.branch = None;
+        l.wrapped_ock = None;
+        Ok(l)
     }
 
     async fn renew(&self, lease: Uuid) -> anyhow::Result<Lease> {

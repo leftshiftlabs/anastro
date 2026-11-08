@@ -176,6 +176,10 @@ pub struct Machine {
     /// How many times this host agent booted it: secrets are delivered
     /// again for each boot (§19.6).
     boots: AtomicU64,
+    /// Held for writing while a boot's `[[rebuild]]` hooks run; commands
+    /// wait on it (§13.5, [`crate::hooks`]).
+    pub hooks: Arc<tokio::sync::RwLock<()>>,
+    hooks_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 static EXEC_IDS: AtomicU64 = AtomicU64::new(0);
@@ -856,9 +860,42 @@ impl Manager {
         };
         tracing::info!(machine = %m.id, guest = version, ip = ?port.map(|p| p.ip), "machine running");
         m.boots.fetch_add(1, Ordering::Relaxed);
+        let hooks = m.hooks.clone().write_owned().await;
         m.set(|s| s.state = ObservedState::Running);
         m.touch();
+        self.hooks(m, workspace, hooks);
         Ok(())
+    }
+
+    /// The workspace's `[[rebuild]]` hooks, then its `[[service]]`s, in the
+    /// background; commands wait for the hooks (§13.5).
+    fn hooks(
+        &self,
+        m: &Arc<Machine>,
+        workspace: PathBuf,
+        hooks: tokio::sync::OwnedRwLockWriteGuard<()>,
+    ) {
+        let secrets = self.secrets().cloned();
+        let m2 = m.clone();
+        let task = tokio::spawn(async move {
+            let m = m2;
+            let mut env = m.env();
+            if let Some(d) = &secrets {
+                env.extend(d.session(&m).await.env);
+            }
+            let shell = crate::hooks::GuestShell {
+                vsock: m.vsock(),
+                env,
+            };
+            let report = crate::hooks::run(&workspace, &shell, move || drop(hooks)).await;
+            if report != crate::hooks::Report::default() {
+                tracing::info!(machine = %m.id, rebuilt = ?report.rebuilt, unchanged = ?report.unchanged, failed = ?report.failed, services = ?report.started, ready = ?report.ready, "workspace hooks");
+            }
+            m.touch();
+        });
+        if let Some(old) = m.hooks_task.lock().expect("hooks").replace(task) {
+            old.abort();
+        }
     }
 
     fn vm_config(
@@ -986,6 +1023,9 @@ impl Manager {
 
     /// Stop its processes and take its tap away. No grace.
     async fn release(&self, m: &Machine) {
+        if let Some(t) = m.hooks_task.lock().expect("hooks").take() {
+            t.abort();
+        }
         for unit in [m.vm_unit(), m.fs_unit()] {
             if let Err(e) = self.supervisor.stop(&unit).await {
                 tracing::warn!(unit, error = format!("{e:#}"), "stopping");
@@ -1078,6 +1118,8 @@ impl Machine {
             tapped: AtomicBool::new(false),
             execs: Mutex::default(),
             boots: AtomicU64::new(0),
+            hooks: Arc::default(),
+            hooks_task: Mutex::default(),
         }
     }
 }
@@ -1435,6 +1477,63 @@ pub mod tests {
         until(&h.manager, &[], |s| s.is_empty()).await;
         assert!(!h.vmm.running(&vm));
         assert!(!disk.parent().unwrap().exists(), "destroyed with its files");
+    }
+
+    #[tokio::test]
+    async fn diffs_pass_to_dwfsd() {
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vmm = Arc::new(fake::Vmm::default());
+        let socket = dir.path().join("dwfsd.sock");
+        let dwfsd = crate::dwfsd::fake::serve(&socket);
+        let manager = open_with(dir.path(), &vmm, Some(Dwfsd::new(&socket)), None).await;
+        let diff = |from: &str| {
+            let router = crate::host_api::router(manager.clone());
+            let body = serde_json::json!({"from": from, "to": "b", "patch": true});
+            async move {
+                let resp = router
+                    .oneshot(
+                        axum::http::Request::post("/v1/fs/diff")
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                )
+            }
+        };
+        let (status, body) = diff("a").await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(
+            (body["from"].as_str(), body["diff"].as_str()),
+            (Some("a"), Some("d"))
+        );
+        assert_eq!(dwfsd.calls(), ["diff a b None"]);
+        let (status, body) = diff("busy").await;
+        assert_eq!(status, axum::http::StatusCode::CONFLICT, "{body}");
+        assert!(body["detail"].as_str().unwrap().contains("not portable"));
+
+        // Without dwfsd, nothing to ask.
+        let bare = host().await;
+        let resp = crate::host_api::router(bare.manager.clone())
+            .oneshot(
+                axum::http::Request::post("/v1/fs/diff")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"from":"a","to":"b"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::CONFLICT);
     }
 
     #[tokio::test]

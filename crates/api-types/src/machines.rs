@@ -172,6 +172,114 @@ pub struct HistoryQuery {
     pub limit: Option<i64>,
 }
 
+/// `GET /v1/machines/{id}/diff` (`Fs.Diff`, §13.11).
+#[derive(Debug, Clone, Serialize, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct DiffQuery {
+    /// A snapshot of the machine's workspace, or of another in its lineage
+    /// (the one it was made from) that you can see.
+    pub from: String,
+    /// Default: the machine's head.
+    pub to: Option<String>,
+    /// Include `diff`, the unified diff of the text files (default true).
+    pub patch: Option<bool>,
+}
+
+/// What changed between two snapshots, computed on a worker host holding
+/// the lineage's key (§13.11).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct FsDiff {
+    pub from: String,
+    pub to: String,
+    /// By path; a deleted or new directory lists what was or is in it.
+    pub changes: Vec<FsChange>,
+    /// A unified diff of the text files that changed, and a line for every
+    /// other change (binary, too large, renamed, mode, directories).
+    #[serde(default)]
+    pub diff: String,
+    /// `diff` stopped at its size cap.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FsChangeKind {
+    Added,
+    Deleted,
+    /// Contents, mode or xattrs; or a new file under the same name.
+    Modified,
+    /// The same file under another name (`from`).
+    Renamed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FsKind {
+    File,
+    Dir,
+    Symlink,
+    Fifo,
+    Socket,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct FsChange {
+    /// Relative to the workspace root; non-UTF-8 bytes are replaced.
+    pub path: String,
+    /// Renamed: where it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    pub change: FsChangeKind,
+    pub kind: FsKind,
+    /// Its contents (a file's data, a symlink's target) differ.
+    pub content: bool,
+    pub size_before: Option<u64>,
+    pub size_after: Option<u64>,
+    pub mode_before: Option<u32>,
+    pub mode_after: Option<u32>,
+}
+
+/// `GET /v1/machines/{id}/files`: a file or directory at a snapshot, for
+/// the file browser (§15.3).
+#[derive(Debug, Clone, Serialize, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct FilesQuery {
+    /// Default: the machine's head.
+    pub fs_id: Option<String>,
+    /// Relative to the workspace root; default the root.
+    pub path: Option<String>,
+    /// Bytes of a file to return: default 1 MiB, at most 16 MiB.
+    pub limit: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct FsEntry {
+    pub fs_id: String,
+    pub path: String,
+    pub kind: FsKind,
+    pub size: u64,
+    pub mode: u32,
+    #[serde(with = "time::serde::rfc3339")]
+    pub mtime: OffsetDateTime,
+    /// A directory's entries, by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entries: Option<Vec<FsDirEntry>>,
+    /// A file's contents, or a symlink's target, base64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    /// `content` is the first `limit` bytes.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct FsDirEntry {
+    pub name: String,
+    pub kind: FsKind,
+    pub size: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct MachineQuery {
@@ -182,6 +290,8 @@ pub struct MachineQuery {
     pub state: Option<MachineState>,
     /// Only machines attached to this thread.
     pub thread: Option<Uuid>,
+    /// Only the machine whose workspace holds this snapshot.
+    pub fs_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

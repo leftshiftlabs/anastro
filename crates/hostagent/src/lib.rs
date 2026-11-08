@@ -16,6 +16,7 @@ pub mod ch;
 pub mod dwfsd;
 pub mod envs;
 pub mod guest;
+pub mod hooks;
 pub mod host_api;
 pub mod inventory;
 pub mod net;

@@ -13,7 +13,9 @@
 //! - [`store`], [`remote`]: the runner's local packs and cache, and the
 //!   workspaces object store (§12).
 //! - [`workspace`]: `.dwfs.toml` and layer rules (§13.5).
+//! - [`browse`]: snapshots read by path, and diffs between them (§13.11).
 
+pub mod browse;
 pub mod crypto;
 mod data;
 pub mod error;

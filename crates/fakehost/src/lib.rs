@@ -17,12 +17,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
+use anastro_agent_proto::dwfsd::{DiffRequest, ReadRequest};
 use anastro_agent_proto::{
     CheckpointLink, CheckpointRequest, DesiredState, Environment, ExecEvent, ExecRequest,
     Heartbeat, HeartbeatResponse, Inventory, MachineSpec, ObservedMachine, ObservedState,
     RegisterRequest, RegisterResponse, Resources, SignalRequest, node_proof_message,
 };
 use anastro_api::agent::{HostLink, Io};
+use anastro_api_types::machines::{FsDiff, FsEntry, FsKind};
 use anastro_iroh_transport::{EndpointId, Peer, SecretKey, serve_http};
 use anyhow::Context as _;
 use axum::Router;
@@ -86,6 +88,7 @@ struct Inner {
     seq: u64,
     /// Answer checkpoints with this error instead.
     refuse_checkpoints: Option<String>,
+    diffs: Vec<DiffRequest>,
 }
 
 /// One fake host agent on one node.
@@ -422,8 +425,85 @@ impl FakeHost {
             .route("/v1/machines/{id}/signal", post(signal))
             .route("/v1/machines/{id}/checkpoint", post(checkpoint))
             .route("/v1/machines/{id}/terminal", axum::routing::get(terminal))
+            .route("/v1/fs/diff", post(fs_diff))
+            .route("/v1/fs/read", post(fs_read))
             .with_state(self.clone())
     }
+
+    /// `Fs.Diff` requests asked of this host, in order.
+    pub fn diffs(&self) -> Vec<DiffRequest> {
+        self.inner.lock().unwrap().diffs.clone()
+    }
+}
+
+/// Reading snapshots (§13.11): with the machine's mount if it's here, else
+/// under RO leases in the catalog (with [`FakeHost::with_dwfs`]).
+async fn readable(host: &FakeHost, machine: Option<Uuid>, snaps: &[&str]) -> Option<Response> {
+    let mounted = machine.is_some_and(|m| host.inner.lock().unwrap().mounts.contains_key(&m));
+    let d = host.dwfsd.as_ref().filter(|_| !mounted)?;
+    for s in snaps {
+        match d.read_only(s).await {
+            Ok(Ok(())) => {}
+            Ok(Err((status, why))) => {
+                let status = StatusCode::from_u16(status).expect("a status");
+                return Some(
+                    (status, axum::Json(serde_json::json!({ "detail": why }))).into_response(),
+                );
+            }
+            Err(e) => {
+                return Some((StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response());
+            }
+        }
+    }
+    None
+}
+
+/// No files behind it: an empty diff, with a line naming the snapshots.
+async fn fs_diff(
+    State(host): State<FakeHost>,
+    axum::Json(req): axum::Json<DiffRequest>,
+) -> Response {
+    host.inner.lock().unwrap().diffs.push(req.clone());
+    if let Some(refused) = readable(&host, req.machine, &[&req.from, &req.to]).await {
+        return refused;
+    }
+    axum::Json(FsDiff {
+        diff: format!("fake diff {}..{}\n", req.from, req.to),
+        from: req.from,
+        to: req.to,
+        changes: Vec::new(),
+        truncated: false,
+    })
+    .into_response()
+}
+
+/// Every snapshot is an empty root directory.
+async fn fs_read(
+    State(host): State<FakeHost>,
+    axum::Json(req): axum::Json<ReadRequest>,
+) -> Response {
+    if let Some(refused) = readable(&host, req.machine, &[&req.fs_id]).await {
+        return refused;
+    }
+    if !req.path.trim_matches('/').is_empty() {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "detail": "no such file" })),
+        )
+            .into_response();
+    }
+    axum::Json(FsEntry {
+        fs_id: req.fs_id,
+        path: String::new(),
+        kind: FsKind::Dir,
+        size: 0,
+        mode: 0o755,
+        mtime: OffsetDateTime::UNIX_EPOCH,
+        entries: Some(Vec::new()),
+        content: None,
+        truncated: false,
+    })
+    .into_response()
 }
 
 async fn exec(

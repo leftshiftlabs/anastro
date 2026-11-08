@@ -2352,6 +2352,15 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "fs_id",
+            "in": "query",
+            "description": "Only the machine whose workspace holds this snapshot.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -2903,6 +2912,218 @@
         },
         "x-roles": [
           "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/machines/{id}/diff": {
+      "get": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "What changed between two snapshots of the machine's workspace (or its\nlineage), computed on a worker host (§13.11): by path, and as a unified\ndiff of the text files. `to` defaults to the head. A snapshot just\ncommitted reads at once on the machine's host while it runs; elsewhere it\nhas to be Portable (409 until it is).",
+        "operationId": "machine_diff",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "A snapshot of the machine's workspace, or of another in its lineage\n(the one it was made from) that you can see.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Default: the machine's head.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "patch",
+            "in": "query",
+            "description": "Include `diff`, the unified diff of the text files (default true).",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FsDiff"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such machine, or a snapshot you can't see",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No workspace, or a snapshot that isn't Portable yet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No host could read the snapshots",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer",
+          "thread"
+        ]
+      }
+    },
+    "/v1/machines/{id}/files": {
+      "get": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "A file (its contents, base64, up to `limit`) or a directory (its\nentries) at a snapshot of the machine's workspace, read on a worker host\nas `diff` is. `fs_id` defaults to the head.",
+        "operationId": "machine_files",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "fs_id",
+            "in": "query",
+            "description": "Default: the machine's head.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "Relative to the workspace root; default the root.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Bytes of a file to return: default 1 MiB, at most 16 MiB.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FsEntry"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such machine, snapshot or file",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No workspace, or a snapshot that isn't Portable yet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No host could read the snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer",
           "thread"
         ]
       }
@@ -7935,6 +8156,199 @@
             "$ref": "#/components/schemas/ThreadDetail"
           }
         }
+      },
+      "FsChange": {
+        "type": "object",
+        "required": [
+          "path",
+          "change",
+          "kind",
+          "content"
+        ],
+        "properties": {
+          "change": {
+            "$ref": "#/components/schemas/FsChangeKind"
+          },
+          "content": {
+            "type": "boolean",
+            "description": "Its contents (a file's data, a symlink's target) differ."
+          },
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Renamed: where it was."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/FsKind"
+          },
+          "mode_after": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "mode_before": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "path": {
+            "type": "string",
+            "description": "Relative to the workspace root; non-UTF-8 bytes are replaced."
+          },
+          "size_after": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "size_before": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "FsChangeKind": {
+        "type": "string",
+        "enum": [
+          "added",
+          "deleted",
+          "modified",
+          "renamed"
+        ]
+      },
+      "FsDiff": {
+        "type": "object",
+        "description": "What changed between two snapshots, computed on a worker host holding\nthe lineage's key (§13.11).",
+        "required": [
+          "from",
+          "to",
+          "changes"
+        ],
+        "properties": {
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FsChange"
+            },
+            "description": "By path; a deleted or new directory lists what was or is in it."
+          },
+          "diff": {
+            "type": "string",
+            "description": "A unified diff of the text files that changed, and a line for every\nother change (binary, too large, renamed, mode, directories)."
+          },
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "`diff` stopped at its size cap."
+          }
+        }
+      },
+      "FsDirEntry": {
+        "type": "object",
+        "required": [
+          "name",
+          "kind",
+          "size"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/FsKind"
+          },
+          "name": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "FsEntry": {
+        "type": "object",
+        "required": [
+          "fs_id",
+          "path",
+          "kind",
+          "size",
+          "mode",
+          "mtime"
+        ],
+        "properties": {
+          "content": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A file's contents, or a symlink's target, base64."
+          },
+          "entries": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/FsDirEntry"
+            },
+            "description": "A directory's entries, by name."
+          },
+          "fs_id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/FsKind"
+          },
+          "mode": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "mtime": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "path": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "`content` is the first `limit` bytes."
+          }
+        }
+      },
+      "FsKind": {
+        "type": "string",
+        "enum": [
+          "file",
+          "dir",
+          "symlink",
+          "fifo",
+          "socket"
+        ]
       },
       "FsStatus": {
         "type": "object",

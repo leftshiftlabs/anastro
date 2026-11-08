@@ -337,3 +337,67 @@ async fn an_unchanged_checkpoint_on_a_restored_branch_commits_its_head_again(poo
     assert_eq!((r.outcome, r.head), (CommitOutcome::Ok, Some(s1.clone())));
     assert_eq!(*links.0.lock().unwrap(), [(s1.to_string(), link)]);
 }
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn read_only_grants_expire_and_never_take_from_rw(pool: PgPool) {
+    use time::{Duration, OffsetDateTime};
+
+    let db = Db::from(pool);
+    let org = org(&db).await;
+    let ws = workspace(&db, org, &["writer"]).await;
+    let grant = |runner: &'static str| {
+        let (db, ws) = (db.clone(), ws.workspace);
+        async move {
+            sqlx::query_as::<_, (String, Option<OffsetDateTime>)>(
+                "select mode, expires_at from dwfs.grants where workspace_id = $1 and runner = $2",
+            )
+            .bind(ws)
+            .bind(runner)
+            .fetch_one(&mut *db.read().await.unwrap())
+            .await
+            .unwrap()
+        }
+    };
+    let mut conn = db.write().await.unwrap();
+    let soon = OffsetDateTime::now_utc() + Duration::minutes(10);
+    // An RW grant stays RW, and doesn't expire.
+    catalog::grant_ro(&mut conn, ws.workspace, "writer", soon)
+        .await
+        .unwrap();
+    assert_eq!(grant("writer").await, ("rw".into(), None));
+
+    catalog::grant_ro(&mut conn, ws.workspace, "reader", soon)
+        .await
+        .unwrap();
+    catalog::check_grant(&mut conn, ws.workspace, "reader", LeaseMode::Ro)
+        .await
+        .unwrap();
+    assert!(matches!(
+        catalog::check_grant(&mut conn, ws.workspace, "reader", LeaseMode::Rw).await,
+        Err(Error::Forbidden(_))
+    ));
+    // A shorter one doesn't cut it short; a lapsed one allows nothing.
+    catalog::grant_ro(
+        &mut conn,
+        ws.workspace,
+        "reader",
+        soon - Duration::minutes(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        grant("reader").await.1.unwrap().unix_timestamp(),
+        soon.unix_timestamp()
+    );
+    catalog::grant_ro(
+        &mut conn,
+        ws.workspace,
+        "late",
+        OffsetDateTime::now_utc() - Duration::seconds(1),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        catalog::check_grant(&mut conn, ws.workspace, "late", LeaseMode::Ro).await,
+        Err(Error::Forbidden(_))
+    ));
+}

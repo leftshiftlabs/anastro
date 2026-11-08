@@ -295,6 +295,10 @@ expect "$(printf 'two\nws-kept')" "$out" "m2's workspace"
 run ctl bash m1 'cat /workspace/version'
 expect one "$out" "m1's workspace after m2 wrote"
 
+# Diffs and reads of snapshots, .dwfs.toml's layers, hooks and services.
+# shellcheck source=nix/kvm-e2e/test-fs.sh
+. "$(dirname "$0")/test-fs.sh"
+
 step "destroy: the machines, their VMs, disks, mounts and leases go"
 m2=$(machine_field m2 id)
 ctl machine destroy m1

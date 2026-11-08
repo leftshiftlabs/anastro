@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use anastro_agent_proto::Checkpointed;
-use anastro_agent_proto::dwfsd::{CheckpointMount, Mount, MountRequest};
+use anastro_agent_proto::dwfsd::{CheckpointMount, DiffRequest, Mount, MountRequest, ReadRequest};
 use anyhow::Context;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -147,6 +147,18 @@ impl Dwfsd {
         Self::parse(&b)
     }
 
+    /// `Fs.Diff` (§13.11): the answer as `dwfsd` gave it, for `apid`.
+    pub async fn diff(&self, req: &DiffRequest) -> Result<Bytes, Refused> {
+        let body = serde_json::to_vec(req).expect("serializes");
+        Ok(self.call(Method::POST, "/v1/diff", Some(body)).await?.1)
+    }
+
+    /// A file or directory at a snapshot, as `dwfsd` answered.
+    pub async fn read(&self, req: &ReadRequest) -> Result<Bytes, Refused> {
+        let body = serde_json::to_vec(req).expect("serializes");
+        Ok(self.call(Method::POST, "/v1/read", Some(body)).await?.1)
+    }
+
     /// Unmount (checkpointing first, with `checkpoint`); `dwfsd` lets the
     /// lease go once its uploads are done.
     pub async fn unmount(
@@ -218,6 +230,7 @@ pub mod fake {
             .route("/v1/mounts", get(list))
             .route("/v1/mounts/{m}", get(one).put(mount).delete(unmount))
             .route("/v1/mounts/{m}/checkpoint", post(checkpoint))
+            .route("/v1/diff", post(diff))
             .with_state(fake.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         fake
@@ -288,6 +301,26 @@ pub mod fake {
             snapshot: format!("s{n}"),
         })
         .into_response()
+    }
+
+    /// Echoes the request; a snapshot named `busy` isn't Portable yet.
+    async fn diff(
+        State(f): State<Arc<Fake>>,
+        Json(req): Json<anastro_agent_proto::dwfsd::DiffRequest>,
+    ) -> Response {
+        f.calls
+            .lock()
+            .unwrap()
+            .push(format!("diff {} {} {:?}", req.from, req.to, req.machine));
+        if req.from == "busy" {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"status": 409, "detail": "not portable"})),
+            )
+                .into_response();
+        }
+        Json(serde_json::json!({"from": req.from, "to": req.to, "changes": [], "diff": "d"}))
+            .into_response()
     }
 
     #[derive(serde::Deserialize)]
