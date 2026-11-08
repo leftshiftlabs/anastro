@@ -60,6 +60,20 @@ device=$(ctl device id)
 on sh -c "echo $device > /var/lib/anastro-bootstrap/admin"
 wait_for 60 "cluster:admin" sh -c "docker exec $c anastroctl --anastroconfig $client whoami | grep -q cluster:admin"
 
+step "a second device logs in, approved by the first (§18.3)"
+laptop=/var/lib/operator/laptop/client.toml
+on mkdir -p /var/lib/operator/laptop
+on sh -c "sed 's|^\[contexts.e2e\]$|&\nhttps_api = \"http://127.0.0.1:7443\"|' $client > $laptop"
+on sh -c "anastroctl --anastroconfig $laptop login --name laptop > /tmp/login.out 2>&1; echo \$? > /tmp/login.code" &
+waiter=$!
+wait_for 30 "a login code" on grep -q 'devices approve' /tmp/login.out
+login_code=$(on awk '/devices approve/ { print $NF }' /tmp/login.out)
+ctl devices approve "$login_code"
+wait "$waiter"
+expect 0 "$(on cat /tmp/login.code)" "anastroctl login"
+contains "admin (cluster:admin)" "$(on anastroctl --anastroconfig "$laptop" whoami)" "the laptop's user"
+contains laptop "$(ctl devices list)" "devices list"
+
 step "the host agent registers its host, untainted on a one-node cluster (§2.3)"
 wait_for 120 "node1 ready" sh -c "docker exec $c anastroctl --anastroconfig $client hosts list | grep -E '^node1 +ready'"
 hosts=$(ctl hosts list)
@@ -113,9 +127,9 @@ contains "recorded result" "$err" "the replay notice"
 run ctl bash m1 'wc -l < /root/runs'
 expect 1 "$out" "runs after the retry"
 
-step "terminal: a login shell over the WebSocket"
+step "terminal: a login shell over the WebSocket, from the laptop"
 # (Not the machine's env yet: the guest protocol's Terminal has none, §2.3.)
-run sh -c "printf 'echo term-\$((6*7))\nexit\n' | docker exec -i $c anastroctl --anastroconfig $client terminal m1"
+run sh -c "printf 'echo term-\$((6*7))\nexit\n' | docker exec -i $c anastroctl --anastroconfig $laptop terminal m1"
 expect 0 "$code" "terminal"
 contains "term-42" "$out" "terminal output"
 contains "root@m1" "$out" "the terminal's prompt"
