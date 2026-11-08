@@ -4,8 +4,8 @@
 use std::process::ExitCode;
 
 use anastro_api_types::machines::{
-    BashEvent, BashResult, Checkpoint, CreateMachine, Environment, Host, Machine, MachineSnapshot,
-    MachineState, OutputStream,
+    BashEvent, BashResult, Checkpoint, CreateMachine, Environment, Host, HostDrain, Machine,
+    MachineSnapshot, MachineState, OutputStream,
 };
 use anastro_iroh_transport::{API_ALPN, Method, build, header};
 use anyhow::{Context as _, bail};
@@ -91,6 +91,19 @@ pub enum MachineCmd {
     },
     /// Remount an earlier snapshot, on a new branch (the current one is kept).
     Restore { machine: String, fs_id: String },
+    /// Move it to another host (§13.7): it checkpoints, hands its workspace
+    /// over and boots there. Its own disk stays behind.
+    Move {
+        machine: String,
+        /// The host, by node name (default: any other with room).
+        host: Option<String>,
+        /// Return once it's asked for, rather than once it runs there.
+        #[arg(long)]
+        no_wait: bool,
+        /// How long to wait for it to run on the new host, in seconds.
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+    },
     /// Send a signal to the commands running in it.
     Signal {
         machine: String,
@@ -108,6 +121,17 @@ pub enum HostsCmd {
     Cordon { host: String },
     /// Let machines land on it again.
     Uncordon { host: String },
+    /// Cordon it and move its machines to other hosts, gracefully (§9.6):
+    /// each keeps running until another host has room for it.
+    Drain {
+        host: String,
+        /// Return once the moves are asked for, rather than once they're done.
+        #[arg(long)]
+        no_wait: bool,
+        /// How long to wait for the host to run no machines, in seconds.
+        #[arg(long, default_value_t = 1800)]
+        timeout: u64,
+    },
 }
 
 fn size(s: &str) -> Result<u64, String> {
@@ -173,6 +197,17 @@ fn print_machine(m: &Machine) -> anyhow::Result<()> {
             .unwrap_or("")
     );
     println!("host         {}", m.node.as_deref().unwrap_or("-"));
+    if let Some(mv) = &m.moving {
+        println!(
+            "moving       {} -> {}{}",
+            mv.from,
+            mv.to.as_deref().unwrap_or("?"),
+            mv.waiting
+                .as_deref()
+                .map(|w| format!(" ({w})"))
+                .unwrap_or_default()
+        );
+    }
     println!(
         "environment  {}",
         match &m.environment {
@@ -397,6 +432,65 @@ pub async fn machine(session: &Session, cmd: MachineCmd) -> anyhow::Result<()> {
                 m.branch.map_or("-".into(), |b| b.to_string())
             );
         }
+        MachineCmd::Move {
+            machine,
+            host,
+            no_wait,
+            timeout,
+        } => {
+            let id = resolve(session, &machine).await?;
+            let m: Machine = session
+                .call(
+                    None,
+                    Method::POST,
+                    &format!("/v1/machines/{id}/move"),
+                    Some(&json!({ "selector": host })),
+                )
+                .await?;
+            let from = m.node.clone().unwrap_or_default();
+            println!(
+                "{}: moving from {from} to {}",
+                m.name,
+                host.as_deref().unwrap_or("another host")
+            );
+            if no_wait {
+                return Ok(());
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+            let mut said = None;
+            loop {
+                let m: Machine = session
+                    .call(None, Method::GET, &format!("/v1/machines/{id}"), None)
+                    .await?;
+                if m.moving.is_none() && m.state == MachineState::Running {
+                    if m.node.as_deref() == Some(from.as_str()) {
+                        bail!("{}: still on {from}: its move was called off", m.name);
+                    }
+                    println!(
+                        "{}: running on {}",
+                        m.name,
+                        m.node.as_deref().unwrap_or("-")
+                    );
+                    return Ok(());
+                }
+                if m.moving.is_none() && m.state != MachineState::Starting {
+                    bail!(
+                        "{}: {} before it reached a new host",
+                        m.name,
+                        state(m.state)
+                    );
+                }
+                let waiting = m.moving.and_then(|mv| mv.waiting).or(m.error);
+                if waiting.is_some() && waiting != said {
+                    eprintln!("{}: {}", m.name, waiting.as_deref().unwrap_or_default());
+                    said = waiting;
+                }
+                if std::time::Instant::now() > deadline {
+                    bail!("{}: not running on a new host after {timeout}s", m.name);
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
         MachineCmd::Signal { machine, signal } => {
             let id = resolve(session, &machine).await?;
             let () = session
@@ -589,6 +683,65 @@ pub async fn hosts(session: &Session, cmd: HostsCmd) -> anyhow::Result<()> {
                 )
                 .await?;
             println!("{}: uncordoned", h.node);
+        }
+        HostsCmd::Drain {
+            host,
+            no_wait,
+            timeout,
+        } => {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+            let mut said = std::collections::BTreeMap::new();
+            loop {
+                // Idempotent: each call reports what's left.
+                let d: HostDrain = session
+                    .call(None, Method::POST, &format!("/v1/hosts/{host}/drain"), None)
+                    .await?;
+                for m in &d.moving {
+                    let mv = m.moving.as_ref();
+                    let line = match (
+                        mv.and_then(|v| v.to.as_deref()),
+                        mv.and_then(|v| v.waiting.as_deref()),
+                    ) {
+                        (_, Some(w)) => format!("waiting: {w}"),
+                        (Some(to), None) => format!("moving to {to}"),
+                        (None, None) => "moving".into(),
+                    };
+                    if said.get(&m.id) != Some(&line) {
+                        println!("{}: {line}", m.name);
+                        said.insert(m.id, line);
+                    }
+                }
+                for u in &d.unmovable {
+                    let line = format!("can't move: {}", u.reason);
+                    if said.get(&u.machine) != Some(&line) {
+                        println!("{}: {line}", u.name);
+                        said.insert(u.machine, line);
+                    }
+                }
+                if d.moving.is_empty() && d.unmovable.is_empty() {
+                    println!(
+                        "{}: drained; uncordon it to take machines again",
+                        d.host.node
+                    );
+                    return Ok(());
+                }
+                if no_wait {
+                    println!(
+                        "{}: cordoned, {} machines moving off it",
+                        d.host.node,
+                        d.moving.len()
+                    );
+                    return Ok(());
+                }
+                if std::time::Instant::now() > deadline {
+                    bail!(
+                        "{}: {} machines still on it after {timeout}s",
+                        d.host.node,
+                        d.moving.len() + d.unmovable.len()
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
         }
     }
     Ok(())

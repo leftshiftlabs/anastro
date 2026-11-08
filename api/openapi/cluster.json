@@ -849,6 +849,49 @@
         ]
       }
     },
+    "/v1/hosts/{host}/drain": {
+      "post": {
+        "tags": [
+          "hosts"
+        ],
+        "summary": "Drain a host (§9.6): cordon it, and move each machine it runs to another\nhost, gracefully (§13.7): each keeps running until a host has room for\nit, then checkpoints and boots there from its head. A machine without a\nworkspace can't move, and holds the drain. Idempotent: ask again to see\nhow far it got; the host is drained when nothing is left in either list.",
+        "operationId": "drain_host",
+        "parameters": [
+          {
+            "name": "host",
+            "in": "path",
+            "description": "Host ID or node name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostDrain"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:operator"
+        ]
+      }
+    },
     "/v1/hosts/{host}/uncordon": {
       "post": {
         "tags": [
@@ -3185,6 +3228,93 @@
         },
         "x-roles": [
           "project:viewer",
+          "thread"
+        ]
+      }
+    },
+    "/v1/machines/{id}/move": {
+      "post": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "Move a running machine to another host (`Machine.Move`, §13.7): to the\nhost `selector` names, or wherever the scheduler finds room. It keeps\nrunning where it is until a host has room for it; then its host\ncheckpoints it, stops it and hands its workspace over (the lease is\nreleased, and the new host takes it under a new epoch), and it boots on\nthe new host from its head. What's outside its workspace (its own disk)\nstays behind and goes with the old host's copy. `moving` says how far it\ngot. Asking again while it waits names another host.",
+        "operationId": "move_machine",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MoveMachine"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Machine"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The selector names no host",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not running, no workspace (its files are only on its host), or already on that host",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
           "thread"
         ]
       }
@@ -8720,6 +8850,34 @@
           }
         }
       },
+      "HostDrain": {
+        "type": "object",
+        "description": "`POST /v1/hosts/{host}/drain` (§9.6): the host, cordoned, and how far\nits machines have got off it. It's drained when both lists are empty.",
+        "required": [
+          "host",
+          "moving",
+          "unmovable"
+        ],
+        "properties": {
+          "host": {
+            "$ref": "#/components/schemas/Host"
+          },
+          "moving": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Machine"
+            },
+            "description": "Machines still on it, each moving off it."
+          },
+          "unmovable": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Unmovable"
+            },
+            "description": "Machines that can't move gracefully, which hold the drain."
+          }
+        }
+      },
       "HostInventory": {
         "type": "object",
         "required": [
@@ -9235,6 +9393,17 @@
             ],
             "format": "date-time"
           },
+          "moving": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MachineMove",
+                "description": "A move under way (§13.7)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -9338,6 +9507,33 @@
           },
           "snapshot": {
             "type": "string"
+          }
+        }
+      },
+      "MachineMove": {
+        "type": "object",
+        "description": "A graceful move (§13.7): the machine runs on `from` until a host has room\nfor it, then checkpoints there, hands its workspace over and boots on\n`to`.",
+        "required": [
+          "from"
+        ],
+        "properties": {
+          "from": {
+            "type": "string",
+            "description": "The node it leaves."
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The node it goes to: the one asked for, or the one the scheduler\nfound room on; null until then."
+          },
+          "waiting": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it hasn't left yet."
           }
         }
       },
@@ -9496,6 +9692,19 @@
           "object": {
             "type": "string",
             "description": "Always `list`."
+          }
+        }
+      },
+      "MoveMachine": {
+        "type": "object",
+        "description": "`POST /v1/machines/{id}/move` (`Machine.Move`, §13.11).",
+        "properties": {
+          "selector": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The host to move to, by node name or host ID. Default: whichever\nother host the scheduler finds room on."
           }
         }
       },
@@ -10592,6 +10801,26 @@
             "format": "date-time"
           },
           "token": {
+            "type": "string"
+          }
+        }
+      },
+      "Unmovable": {
+        "type": "object",
+        "required": [
+          "machine",
+          "name",
+          "reason"
+        ],
+        "properties": {
+          "machine": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "reason": {
             "type": "string"
           }
         }

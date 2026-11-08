@@ -1,9 +1,8 @@
 // Generated-type client for anastrod's cluster API; machine tools call through this (§14.9).
 import createClient, { type Client } from "openapi-fetch";
 import type { paths } from "./cluster";
-import type { MachinePaths } from "./machines";
 
-export type Cluster = Client<paths & MachinePaths>;
+export type Cluster = Client<paths>;
 
 /**
  * A client that calls as `thread`, with the token `token()` returns. A 401 asks
@@ -28,5 +27,5 @@ export function anastrod(options: {
     const res = await attempt(false);
     return res.status === 401 ? attempt(true) : res;
   };
-  return createClient<paths & MachinePaths>({ baseUrl: options.baseUrl, fetch: authed as unknown as typeof fetch });
+  return createClient<paths>({ baseUrl: options.baseUrl, fetch: authed as unknown as typeof fetch });
 }

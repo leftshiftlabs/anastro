@@ -1,8 +1,10 @@
-# The KVM end-to-end lane's cluster (§16.3, nix/kvm-e2e): one converged node
-# in a container with /dev/kvm. `just kvm-e2e` signs its config with the dev
-# operator key, and machined adopts it from /anastro-e2e/seed.json; then it
-# unseals the node with the DWFS keys and the workspaces store's credentials
-# in secrets.age (nix/dev/age.key).
+# The KVM end-to-end lane's cluster (§16.3, nix/kvm-e2e): a converged node
+# (node1) and a worker-only node (node2), each a container with /dev/kvm.
+# `just kvm-e2e` signs their first configs with the dev operator key, and
+# machined adopts them from /anastro-e2e/seeds; then it unseals node1 with
+# the DWFS keys and the workspaces store's credentials in secrets.age
+# (nix/dev/age.key). node2 needs no secrets: it joins once the operator
+# applies configs pinned to both nodes' endpoints.
 [cluster]
 name          = "kvm-e2e"
 id            = "c_local_kvm_e2e"
@@ -27,18 +29,22 @@ enabled = false
 provider = "local"
 path     = "/var/lib/anastro-objects/backups"
 
-# RustFS on the node (nix/kvm-e2e/node.nix), with its STS for runners'
-# read-only credentials (§12.3). The role is any: RustFS scopes the
-# credentials by the session policy alone.
+# RustFS on node1 (nix/kvm-e2e/node.nix), at its lane address so node2's
+# dwfsd reaches it too, with its STS for runners' read-only credentials
+# (§12.3). The role is any: RustFS scopes the credentials by the session
+# policy alone.
 [storage.workspaces]
 provider          = "s3"
-endpoint          = "http://127.0.0.1:9000"
+endpoint          = "http://172.31.213.10:9000"
 bucket            = "workspaces"
 access_key_id     = "secret:storage/workspaces/access_key_id"
 secret_access_key = "secret:storage/workspaces/secret_access_key"
 sts_role_arn      = "arn:aws:iam::000000000000:role/runners"
 
-# `e2e.sh --local-store` points filesystem.store here instead.
+# `e2e.sh --local-store` points filesystem.store here instead. One
+# control-plane node may keep its workspaces in a directory; e2e.sh then
+# mounts the same volume at /var/lib/anastro-objects on every node, as a
+# shared filesystem would be, so node2's dwfsd reads and writes it too.
 [storage.local-workspaces]
 provider = "local"
 path     = "/var/lib/anastro-objects/workspaces"

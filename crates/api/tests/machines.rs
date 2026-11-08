@@ -1199,6 +1199,160 @@ async fn a_machine_moved_off_a_lost_host_resumes_from_its_last_snapshot(pool: Pg
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn machines_move_gracefully_and_drains_move_them_all(pool: PgPool) {
+    let c = Cluster::with_workspaces(pool).await;
+    let (h1, h2) = two_hosts(&c).await;
+    let m = c
+        .create(json!({ "name": "mover", "tolerations": [TRUSTED] }))
+        .await;
+    let id = m["id"].clone();
+    let path = format!("/v1/machines/{}", id.as_str().unwrap());
+    c.pass().await;
+    assert_eq!(c.machine(&id).await["node"], "cp1");
+    h1.heartbeat().await.unwrap();
+    h1.heartbeat().await.unwrap();
+    c.bash_with(&id, json!({ "cmd": "touch a", "commit": false }), &[])
+        .await;
+    let epoch = h1.mount(id_of(&id)).unwrap().epoch;
+
+    // A target that can't take it: it keeps running where it is, and says why.
+    c.post("/v1/hosts/cp2/cordon", json!({})).await;
+    let (status, r) = c
+        .post(&format!("{path}/move"), json!({ "selector": "cp2" }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    assert_eq!(
+        r["moving"],
+        json!({ "from": "cp1", "to": "cp2", "waiting": null })
+    );
+    let pass = c.pass().await;
+    assert!(pass.moving.is_empty(), "{pass:?}");
+    let waiting = c.machine(&id).await;
+    assert_eq!(waiting["state"], "running");
+    assert!(
+        waiting["moving"]["waiting"]
+            .as_str()
+            .unwrap()
+            .contains("draining:NoSchedule"),
+        "{waiting}"
+    );
+    let (status, _) = c
+        .post(&format!("{path}/move"), json!({ "selector": "cp1" }))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "it's there already");
+    let (status, _) = c
+        .post(&format!("{path}/move"), json!({ "selector": "macos" }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Room: the handover. Its host stops it, checkpointing what the guest
+    // wrote, and lets the lease go; only then does it go to cp2.
+    c.post("/v1/hosts/cp2/uncordon", json!({})).await;
+    let pass = c.pass().await;
+    assert_eq!(
+        pass.moving,
+        [(id_of(&id), h2.host_id().unwrap())],
+        "{pass:?}"
+    );
+    assert_eq!(c.machine(&id).await["state"], "pending");
+    let pass = c.pass().await;
+    assert!(pass.placed.is_empty(), "cp1 still holds the branch");
+    assert!(
+        c.machine(&id).await["moving"]["waiting"]
+            .as_str()
+            .unwrap()
+            .contains("waiting for cp1 to hand over its workspace")
+    );
+    let hosts = c.get("/v1/hosts").await;
+    assert_eq!(
+        hosts[1]["allocated"]["cpus"], 2,
+        "cp2 holds its room meanwhile: {hosts}"
+    );
+    assert_eq!(c.machine(&id).await["head"], Value::Null);
+    h1.heartbeat().await.unwrap();
+    assert!(h1.mount(id_of(&id)).is_none());
+    let head = c.machine(&id).await["head"]
+        .as_str()
+        .expect("the guest's writes, checkpointed on the way out")
+        .to_owned();
+    let pass = c.pass().await;
+    assert_eq!(
+        pass.placed,
+        [(id_of(&id), h2.host_id().unwrap())],
+        "{pass:?}"
+    );
+    let moved = c.machine(&id).await;
+    assert_eq!(
+        (&moved["node"], &moved["state"], &moved["moving"]),
+        (&json!("cp2"), &json!("starting"), &Value::Null)
+    );
+    assert_eq!(c.events("machine.moved").await, 1);
+    assert_eq!(
+        c.grants(&m["workspace"]).await,
+        [h2.endpoint_id().to_string()]
+    );
+    h2.heartbeat().await.unwrap();
+    let mount = h2.mount(id_of(&id)).unwrap();
+    assert_eq!(mount.head.as_deref(), Some(head.as_str()), "from the head");
+    assert!(
+        mount.epoch > epoch,
+        "a new epoch: {} > {epoch}",
+        mount.epoch
+    );
+    h2.heartbeat().await.unwrap();
+    assert_eq!(c.machine(&id).await["state"], "running");
+    assert!(
+        h1.heartbeat()
+            .await
+            .unwrap()
+            .desired
+            .iter()
+            .all(|d| d.machine_id != id_of(&id)),
+        "cp1 no longer has it"
+    );
+
+    // A machine without a workspace can't move; a drain moves the rest,
+    // and reports the one it can't.
+    let plain = c
+        .create(json!({ "name": "plain", "tolerations": [TRUSTED] }))
+        .await;
+    // As if made with the filesystem off.
+    sqlx::query("update machines.machines set workspace_id = null, branch_id = null where id = $1")
+        .bind(id_of(&plain["id"]))
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    c.post("/v1/hosts/cp1/cordon", json!({})).await;
+    c.pass().await;
+    c.post("/v1/hosts/cp1/uncordon", json!({})).await;
+    assert_eq!(c.machine(&plain["id"]).await["node"], "cp2");
+    h2.heartbeat().await.unwrap();
+    let (status, r) = c
+        .post(
+            &format!("/v1/machines/{}/move", plain["id"].as_str().unwrap()),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{r}");
+    let (status, d) = c.post("/v1/hosts/cp2/drain", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{d}");
+    assert_eq!(d["host"]["cordoned"], true);
+    assert_eq!(d["moving"].as_array().unwrap().len(), 1, "{d}");
+    assert_eq!(d["moving"][0]["moving"]["from"], "cp2");
+    assert_eq!(d["unmovable"][0]["name"], "plain", "{d}");
+    c.pass().await;
+    h2.heartbeat().await.unwrap();
+    c.pass().await;
+    assert_eq!(c.machine(&id).await["node"], "cp1");
+    h1.heartbeat().await.unwrap();
+    h1.heartbeat().await.unwrap();
+    assert_eq!(c.machine(&id).await["state"], "running");
+    let (_, d) = c.post("/v1/hosts/cp2/drain", json!({})).await;
+    assert_eq!(d["moving"], json!([]), "{d}");
+    assert_eq!(d["unmovable"].as_array().unwrap().len(), 1);
+    assert_eq!(c.events("machine.moved").await, 2);
+}
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn diffs_and_reads_run_on_a_host_holding_the_key(pool: PgPool) {
     let c = Cluster::with_workspaces(pool).await;
     let (h1, h2) = two_hosts(&c).await;

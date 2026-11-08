@@ -104,6 +104,32 @@ pub struct Machine {
     /// Its head snapshot: what it resumes from (§14.2).
     #[serde(default)]
     pub head: Option<String>,
+    /// A move under way (§13.7).
+    #[serde(default)]
+    pub moving: Option<MachineMove>,
+}
+
+/// A graceful move (§13.7): the machine runs on `from` until a host has room
+/// for it, then checkpoints there, hands its workspace over and boots on
+/// `to`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct MachineMove {
+    /// The node it leaves.
+    pub from: String,
+    /// The node it goes to: the one asked for, or the one the scheduler
+    /// found room on; null until then.
+    pub to: Option<String>,
+    /// Why it hasn't left yet.
+    pub waiting: Option<String>,
+}
+
+/// `POST /v1/machines/{id}/move` (`Machine.Move`, §13.11).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct MoveMachine {
+    /// The host to move to, by node name or host ID. Default: whichever
+    /// other host the scheduler finds room on.
+    #[serde(default)]
+    pub selector: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -392,6 +418,24 @@ pub struct HostInventory {
     pub migration_group: String,
     pub hypervisor: String,
     pub environments: Vec<String>,
+}
+
+/// `POST /v1/hosts/{host}/drain` (§9.6): the host, cordoned, and how far
+/// its machines have got off it. It's drained when both lists are empty.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct HostDrain {
+    pub host: Host,
+    /// Machines still on it, each moving off it.
+    pub moving: Vec<Machine>,
+    /// Machines that can't move gracefully, which hold the drain.
+    pub unmovable: Vec<Unmovable>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Unmovable {
+    pub machine: Uuid,
+    pub name: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

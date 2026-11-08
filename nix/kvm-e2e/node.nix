@@ -1,10 +1,13 @@
-# The KVM end-to-end lane's node (§16.3): the node image's services
+# The KVM end-to-end lane's nodes (§16.3): the node image's services
 # (nix/modules/anastro.nix) as a NixOS container, booted by systemd in Docker
-# with /dev/kvm (Colima's nested virtualization). It takes its first config
-# from /anastro-e2e/seed.json, which e2e.sh signs and shares; with `dev`, it
-# runs the anastrod and anastroctl e2e.sh puts there too, rather than the Nix
-# package, so a change needs no image rebuild. Beside them runs RustFS, the
-# S3-compatible store (with STS) that holds the workspaces store (§12).
+# with /dev/kvm (Colima's nested virtualization). Every node of the lane boots
+# this one system, named by its container's hostname: it takes its first
+# config from /anastro-e2e/seeds/<hostname>.json, which e2e.sh signs and
+# shares; with `dev`, it runs the anastrod and anastroctl e2e.sh puts there
+# too, rather than the Nix package, so a change needs no image rebuild. On
+# node1 runs RustFS too, the S3-compatible store (with STS) that holds the
+# workspaces store (§12), on the lane's network so every node's dwfsd
+# reaches it.
 {
   config,
   lib,
@@ -44,11 +47,12 @@ in
 
   boot.isContainer = true;
   system.stateVersion = "25.11";
-  networking.hostName = "node1";
+  # Docker names each container (--hostname): node1, node2.
+  networking.hostName = "";
 
   services.anastro.enable = true;
   services.anastro.package = lib.mkIf dev devPackage;
-  systemd.services.anastro-machined.environment.ANASTRO_CONFIG_SEED = "${shared}/seed.json";
+  systemd.services.anastro-machined.environment.ANASTRO_CONFIG_SEED = "/run/anastro-e2e/seed.json";
 
   # The operator works from the node.
   environment.systemPackages = [
@@ -58,9 +62,11 @@ in
     pkgs.s5cmd
   ];
 
+  # node1's only: the store stands in for one outside the cluster, which
+  # every node reaches at the same address (repo/anastro.toml).
   services.rustfs = {
     enable = true;
-    settings.RUSTFS_ADDRESS = "127.0.0.1:9000";
+    settings.RUSTFS_ADDRESS = "0.0.0.0:9000";
     settings.RUSTFS_CONSOLE_ENABLE = "false";
     environmentFile = toString (
       pkgs.writeText "rustfs.env" ''
@@ -69,8 +75,11 @@ in
       ''
     );
   };
+  systemd.services.rustfs.unitConfig.ConditionHost = "node1";
+  networking.firewall.allowedTCPPorts = [ 9000 ];
   # Its bucket, before machined starts anything that uses it.
   systemd.services.anastro-e2e-bucket = {
+    unitConfig.ConditionHost = "node1";
     wantedBy = [ "multi-user.target" ];
     after = [ "rustfs.service" ];
     requires = [ "rustfs.service" ];
@@ -109,6 +118,8 @@ in
   # from scripts in the messages, which the operator links as an API-key
   # account at a plain-http base URL, so apid has to allow one (§17.1).
   systemd.services.anastro-e2e-model = {
+    # Where the gateway (apid) runs.
+    unitConfig.ConditionHost = "node1";
     wantedBy = [ "multi-user.target" ];
     serviceConfig = {
       ExecStart = "${lib.getExe pkgs.bun} ${./fake-model.ts}";
@@ -120,7 +131,8 @@ in
   systemd.services.anastro-agents.environment.ANASTRO_AGENTS_DEFAULT_MODEL = "e2e";
 
   # udev isn't in containers: /dev/kvm comes with the host's group, and
-  # Cloud Hypervisor runs as anastro-vm, in group kvm (§2.3).
+  # Cloud Hypervisor runs as anastro-vm, in group kvm (§2.3). And the node's
+  # seed, by its hostname.
   systemd.services.anastro-e2e-devices = {
     wantedBy = [ "multi-user.target" ];
     before = [ "anastro-machined.service" ];
@@ -128,6 +140,8 @@ in
     script = ''
       chgrp kvm /dev/kvm
       chmod 0660 /dev/kvm
+      mkdir -p /run/anastro-e2e
+      cp ${shared}/seeds/"$(cat /proc/sys/kernel/hostname)".json /run/anastro-e2e/seed.json
     '';
   };
 }

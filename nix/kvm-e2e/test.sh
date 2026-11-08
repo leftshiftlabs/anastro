@@ -1,21 +1,25 @@
 #!/usr/bin/env bash
-# The KVM end-to-end lane's checks (§16.3), against the node e2e.sh booted:
-# the operator, from inside the node, enrolls as the first admin, makes an
-# org and a project, and takes a real machine through its life with
-# anastroctl: create, bash (output, exit codes, env, failures, idempotency),
-# terminal, signal, the disk and the workspace across spin-down and resume,
+# The KVM end-to-end lane's checks (§16.3), against the nodes e2e.sh booted:
+# the operator, from inside node1, enrolls as the first admin, makes an org
+# and a project, and takes a real machine through its life with anastroctl:
+# create, bash (output, exit codes, env, failures, idempotency), terminal,
+# signal, the disk and the workspace across spin-down and resume,
 # checkpoints, history, restore, a machine from a snapshot, destroy, and the
 # host listing; then GC over the workspaces store (test-gc.sh), and
-# test-threads.sh has threads drive machines. Each step says what it checks;
-# the first that fails stops it.
+# test-threads.sh has threads drive machines; all on node1 while it's the
+# cluster's only host. Then the worker-only node2 joins, and machines run
+# there with their workspaces, and move between the two. Each step says
+# what it checks; the first that fails stops it.
 #
-#   test.sh <container>
+#   test.sh <node1 container> <node2 container>
 set -euo pipefail
 
-c=${1:?usage: test.sh <container>}
+c=${1:?usage: test.sh <node1 container> <node2 container>}
+c2=${2:?usage: test.sh <node1 container> <node2 container>}
 client=/var/lib/operator/client.toml
 
 on() { docker exec -i "$c" "$@"; }
+on2() { docker exec -i "$c2" "$@"; }
 ctl() { on anastroctl --anastroconfig "$client" "$@"; }
 
 step() { printf '\n== %s\n' "$*" >&2; }
@@ -52,6 +56,10 @@ machine_field() { ctl machine get "$1" | awk -v f="$2" '$1 == f { print $2 }'; }
 fs_of() { sed -n "s/^$1 //p" <<<"$2"; }
 # Whether `path` on the node is a mount point, and of what type.
 fstype() { on findmnt -n -o FSTYPE --mountpoint "$1" || true; }
+fstype2() { on2 findmnt -n -o FSTYPE --mountpoint "$1" || true; }
+sql() { on runuser -u postgres -- psql -d anastro -tAc "$1"; }
+vm_units2() { on2 systemctl list-units --plain --no-legend 'anastro-vm-*' | awk '{ print $1 }'; }
+host_field() { ctl hosts list | awk -v n="$1" -v f="$2" '$1 == n { print $f }'; }
 # Unreleased leases on a workspace, from the catalog.
 leases() {
   on runuser -u postgres -- psql -d anastro -tAc \
@@ -319,7 +327,137 @@ run ctl bash "$m1" 'true'
 [ "$code" -ne 0 ] || fail "bash ran on a destroyed machine"
 expect 0 "$(ctl hosts list | awk '$1 == "node1" { print $3 }')" "node1's machines after destroy"
 
+# Before node2 joins: GC's checks want node1's runner, and only it, and the
+# threads' machines land on node1, beside apid and the sidecar they restart.
 . "$(dirname "$0")/test-gc.sh"
 "$(dirname "$0")/test-threads.sh" "$c" "$project"
+
+step "the worker-only node2 runs only the host agent and dwfsd (§2.3)"
+for unit in anastro-hostagent anastro-dwfsd; do
+  wait_for 120 "$unit on node2" on2 systemctl is-active --quiet "$unit.service"
+done
+for unit in postgresql anastro-apid anastro-schedd anastro-keyd anastro-relay; do
+  ! on2 systemctl is-active --quiet "$unit.service" || fail "$unit runs on node2"
+done
+# Its seed names no endpoints, so its host agent has no control plane to
+# register with yet.
+[ -z "$(host_field node2 1)" ] || fail "node2 registered before it was told where"
+
+step "node2 joins: configs pinned to both nodes' endpoints name the control plane, and node2 to it (§2.3, §4.4)"
+node2_id=$(on2 cat /var/lib/anastro-node/iroh.id)
+both=/var/lib/operator/both/client.toml
+on mkdir -p /var/lib/operator/both
+on sh -c "printf 'current = \"e2e\"\n[contexts.e2e]\nnodes = [{ name = \"node1\", node_id = \"$node_id\", addrs = [\"127.0.0.1:7444\"] }, { name = \"node2\", node_id = \"$node2_id\", addrs = [\"172.31.213.11:7444\"] }]\n' > $both"
+run on anastroctl --anastroconfig "$both" --operator-key /var/lib/operator/operator.key -C /anastro-e2e/repo apply
+echo "$out"
+expect 0 "$code" "apply to both nodes: $err"
+contains "node2" "$out" "apply's report"
+wait_for 120 "node2 ready" sh -c "docker exec $c anastroctl --anastroconfig $client hosts list | grep -E '^node2 +ready'"
+hosts=$(ctl hosts list)
+echo "$hosts"
+expect "-" "$(awk '$1 == "node2" { print $NF }' <<<"$hosts")" "node2's taints"
+expect "controlplane:trusted-only" "$(awk '$1 == "node1" { print $NF }' <<<"$hosts")" "node1's taints, now that the cluster has a worker"
+host2=$(on2 cat /var/lib/anastro-hostagent/iroh.id)
+expect "$host2" "$(sql "select endpoint_id from machines.hosts where node = 'node2'")" "node2's host endpoint"
+
+step "a machine lands on node2, the only host it tolerates, and runs bash there"
+ctl --org e2e machine create --project "$project" --name m3 --cpus 1 --memory 512MiB --disk 2GiB --env GREETING=hello-node2
+wait_for 180 "m3 running" sh -c "docker exec $c anastroctl --anastroconfig $client machine get m3 | grep -q '^state  *running'"
+expect node2 "$(machine_field m3 host)" "m3's host"
+expect 1 "$(vm_units2 | wc -l | tr -d ' ')" "Cloud Hypervisor units on node2"
+expect 0 "$(vm_units | wc -l | tr -d ' ')" "Cloud Hypervisor units on node1"
+run ctl bash m3 'echo "$GREETING"; cat /proc/sys/kernel/hostname'
+expect 0 "$code" "bash on node2"
+expect "$(printf 'hello-node2\nm3')" "$out" "m3's env and hostname"
+
+step "its workspace: node2's dwfsd mounts it, under a lease granted to node2's host agent (§13.10)"
+m3=$(machine_field m3 id)
+ws3=$(machine_field m3 workspace)
+contains fuse "$(fstype2 "/var/lib/anastro-vms/workspaces/$m3")" "m3's workspace on node2"
+[ -z "$(fstype "/var/lib/anastro-vms/workspaces/$m3")" ] || fail "m3's workspace is mounted on node1"
+expect "$host2" "$(sql "select runner from dwfs.grants where workspace_id = '$ws3' and mode = 'rw'")" "the workspace's grant"
+expect "$host2" "$(sql "select runner from dwfs.leases where workspace_id = '$ws3' and released_at is null")" "the workspace's lease"
+run ctl bash m3 'awk '\''$2 == "/workspace" { print $3 }'\'' /proc/mounts'
+expect virtiofs "$out" "/workspace in m3"
+
+step "a committing call on node2 checkpoints, and the snapshot becomes Portable in the $store_kind store"
+run ctl bash m3 'mkdir -p /workspace/src && echo from-node2 > /workspace/src/where'
+expect 0 "$code" "writing on node2"
+three=$(fs_of fs_after "$err")
+[ -n "$three" ] || fail "no fs_after in: $err"
+expect "$three" "$(machine_field m3 head)" "m3's head"
+wait_for 60 "$three portable" sh -c "docker exec $c anastroctl --anastroconfig $client machine history m3 | grep -q '^$three  *portable'"
+run ctl machine checkpoint m3
+expect 0 "$code" "machine checkpoint on node2: $err"
+
+step "a move waits, the machine running where it is, while no other host it tolerates has room (§13.7)"
+run ctl machine move m3 node1 --timeout 15
+expect 1 "$code" "moving m3 to a host it doesn't tolerate"
+contains "taint" "$err$out" "why it can't go"
+expect running "$(machine_state m3)" "m3 while its move waits"
+expect node2 "$(machine_field m3 host)" "m3's host while its move waits"
+ctl machine destroy m3
+wait_for 120 "m3 gone" sh -c "docker exec $c anastroctl --anastroconfig $client machine get m3 2>&1 | grep -q 'no machine named'"
+
+step "move: m4 checkpoints on node2, hands its workspace over, and boots on node1 with what it wrote (§13.7)"
+ctl --org e2e machine create --project "$project" --name m4 --cpus 1 --memory 512MiB --disk 2GiB --toleration controlplane:trusted-only
+wait_for 180 "m4 running" sh -c "docker exec $c anastroctl --anastroconfig $client machine get m4 | grep -q '^state  *running'"
+expect node2 "$(machine_field m4 host)" "m4's host: dedicated workers first"
+m4=$(machine_field m4 id)
+ws4=$(machine_field m4 workspace)
+run ctl bash m4 'mkdir -p /workspace/src && echo committed-on-node2 > /workspace/src/a'
+expect 0 "$code" "a committed write on node2"
+run ctl bash m4 --no-commit 'echo uncommitted-on-node2 > /workspace/src/b && echo on-the-disk > /root/disk'
+expect 0 "$code" "an uncommitted write on node2"
+epoch=$(sql "select max(epoch) from dwfs.leases where workspace_id = '$ws4'")
+run ctl machine move m4 node1
+echo "$out"
+expect 0 "$code" "machine move m4 node1: $err"
+contains "running on node1" "$out" "machine move's report"
+expect node1 "$(machine_field m4 host)" "m4's host after the move"
+run ctl bash m4 'cat /workspace/src/a /workspace/src/b; cat /proc/sys/kernel/hostname'
+expect 0 "$code" "bash on node1 after the move"
+expect "$(printf 'committed-on-node2\nuncommitted-on-node2\nm4')" "$out" "m4's workspace after the move"
+contains fuse "$(fstype "/var/lib/anastro-vms/workspaces/$m4")" "m4's workspace on node1"
+host1=$(on cat /var/lib/anastro-hostagent/iroh.id)
+expect "$host1" "$(sql "select runner from dwfs.leases where workspace_id = '$ws4' and released_at is null")" "the lease, node1's now"
+[ "$(sql "select max(epoch) from dwfs.leases where workspace_id = '$ws4'")" -gt "$epoch" ] || fail "the lease's epoch didn't move on"
+expect "$host1" "$(sql "select runner from dwfs.grants where workspace_id = '$ws4' and mode = 'rw'")" "the grant, node1's now"
+# Its own disk stayed behind with node2, which drops it.
+run ctl bash m4 'cat /root/disk'
+[ "$code" -ne 0 ] || fail "m4's disk came along: $out"
+wait_for 60 "node2 dropping m4" sh -c "! docker exec $c2 test -e /var/lib/anastro-vms/machines/$m4"
+expect 0 "$(vm_units2 | wc -l | tr -d ' ')" "Cloud Hypervisor units on node2 after the move"
+[ -z "$(fstype2 "/var/lib/anastro-vms/workspaces/$m4")" ] || fail "m4's workspace is still mounted on node2"
+expect 1 "$(vm_units | wc -l | tr -d ' ')" "Cloud Hypervisor units on node1 after the move"
+
+step "drain: node1's machines move to node2, and it takes none until it's uncordoned (§9.6)"
+run ctl bash m4 --no-commit 'echo before-drain > /workspace/src/c'
+expect 0 "$code" "writing before the drain"
+run ctl hosts drain node1
+echo "$out"
+expect 0 "$code" "hosts drain node1: $err"
+contains "node1: drained" "$out" "the drain's report"
+expect node2 "$(machine_field m4 host)" "m4's host after the drain"
+wait_for 180 "m4 running on node2" sh -c "docker exec $c anastroctl --anastroconfig $client machine get m4 | grep -q '^state  *running'"
+run ctl bash m4 'cat /workspace/src/a /workspace/src/b /workspace/src/c'
+expect "$(printf 'committed-on-node2\nuncommitted-on-node2\nbefore-drain')" "$out" "m4's workspace after the drain"
+wait_for 60 "no Cloud Hypervisor units on node1" sh -c "[ -z \"\$(docker exec $c systemctl list-units --plain --no-legend 'anastro-vm-*')\" ]"
+contains cordoned "$(host_field node1 2)" "node1 after the drain"
+ctl --org e2e machine create --project "$project" --name m5 --cpus 1 --memory 512MiB --disk 2GiB --toleration controlplane:trusted-only
+wait_for 180 "m5 running" sh -c "docker exec $c anastroctl --anastroconfig $client machine get m5 | grep -q '^state  *running'"
+expect node2 "$(machine_field m5 host)" "a new machine's host while node1 is cordoned"
+ctl hosts uncordon node1
+expect 2 "$(host_field node2 3)" "node2's machines"
+expect 0 "$(host_field node1 3)" "node1's machines"
+
+step "the moved machines are destroyed on node2, their leases released"
+for m in m4 m5; do
+  ctl machine destroy "$m"
+  wait_for 120 "$m gone" sh -c "docker exec $c anastroctl --anastroconfig $client machine get $m 2>&1 | grep -q 'no machine named'"
+done
+wait_for 60 "no Cloud Hypervisor units on node2" sh -c "[ -z \"\$(docker exec $c2 systemctl list-units --plain --no-legend 'anastro-vm-*')\" ]"
+wait_for 120 "$ws4's leases released" sh -c "[ \"\$(docker exec $c runuser -u postgres -- psql -d anastro -tAc \"select count(*) from dwfs.leases where workspace_id = '$ws4' and released_at is null\")\" = 0 ]"
+expect "[]" "$(on2 curl -sf --unix-socket /run/anastro-dwfsd/dwfsd.sock http://dwfsd/v1/mounts)" "node2's dwfsd's mounts"
 
 printf '\nkvm-e2e: all checks passed\n' >&2
