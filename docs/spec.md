@@ -662,7 +662,7 @@ Pi Durable (§14) keeps its conversations in the built-in Postgres. Three schema
 
 | Schema | Written by | Holds |
 |---|---|---|
-| `pi` | The Pi Durable sidecar, through a Postgres storage adapter | Pi's own tables (transcripts, inbox, tasks, session tree), in Pi's format |
+| `pi` | The Pi Durable sidecar, through a Postgres storage adapter | Pi's own tables (conversations, entries, tasks, submissions, documents), one Pi session per thread family; the session leases; the sidecar's view of each thread |
 | `threads` | `apid` | Thread metadata (project, acting-as user, status) and **checkpoint links**: `(thread, entry, machine) → snapshot_id`, where `snapshot_id` is a foreign key to `dwfs.snapshots` |
 | `machines` | `apid`, `schedd` | Machines: project, owner, creator, attached thread, state, host, environment, branch, history policy |
 
@@ -678,6 +678,8 @@ Pi Durable (§14) keeps its conversations in the built-in Postgres. Three schema
 - Large payloads (model transcripts, tool and command output over `inline_payload_max`) go to the workspaces store under `o/<org>/pd/` as content-addressed blobs, encrypted with a per-org data key from `secretd`. Rows keep the digest and size. Blob GC is two-phase like pack GC.
 - Pi gets its own Postgres role, connection pool and statement timeouts.
 - `[pidurable] database = "external"` moves Pi to a separate Postgres later; retention then falls back to retain-set publication (§13.11).
+
+What's built so far: migration `0007` creates both schemas. `threads.threads` holds each thread's project, acting-as user, creator, access mode, model and fork origin, with `archived_at`; `threads.checkpoint_links` is keyed `(thread, entry, machine)` and also records the Pi conversation (branch) the call ran on; `threads.tokens` keeps thread tokens' hashes; `threads.allow_rules` holds the projects' "always allow" rules. `machine_id` and `snapshot_id` are plain columns until the `machines` and `dwfs` schemas sit beside them, when they become foreign keys. `pi` has Pi Durable's tables in the layout of its SQLite storage (records as JSON text, so they round-trip byte for byte), each keyed by session: `pi.sessions`, `pi.conversations`, `pi.entries`, `pi.tasks`, `pi.submissions`, `pi.documents`, `pi.document_revisions`, `pi.record_ids`; and the sidecar's own `pi.leases`, `pi.threads` (a thread's session, current conversation and run status, which `apid`'s lists read), `pi.branches` and `pi.commands` (§14.9). The `pi` DDL is in `apid`'s migrations, not the sidecar's, so every schema change goes through the one migrator a major upgrade can hold back (§6.5). Run state lives only in `pi.threads`; `apid` reads it and never writes `pi`. Not yet: the payload store (`inline_payload_max`: every payload is inline), Pi's own Postgres role, pool and statement timeouts (the sidecar uses `apid`'s role), `[pidurable] database = "external"`, and the foreign keys to `machines` and `dwfs`.
 
 ### 6.7 Events and notifications
 
@@ -1674,9 +1676,13 @@ The agent works through these tools (all calls into the same machine API the CLI
 | `bash(machine, cmd)` | Run a command; committing calls return `{exit_code, output, fs_before, fs_after}` |
 | `fs.checkpoint`, `fs.diff`, `fs.restore` | Snapshot, compare, or remount an earlier snapshot of an attached machine |
 
+The tools are named with `_` for `.` (`machine_create`, `machine_spin_down`, `fs_checkpoint`): model providers allow only `[a-zA-Z0-9_-]` in function names.
+
 - The agent is told to spin down or detach machines when it's finished with them; idle spin-down is the backstop.
 - A machine can be attached to only one thread, because it has a single writer (§13.7). Attaching a machine that another thread holds requires that thread to detach it first, or a project owner to force it.
 - People can attach, detach, spin down and destroy machines from the UI or CLI too; those actions appear in the thread's log as entries, so the agent sees them.
+
+What's built so far: the sidecar's tools (`agents/src/tools.ts`) call `/v1/machines` (`POST`, `GET ?project=`, `/{id}/attach`, `/detach`, `/spin-down`, `/move`, `/bash` with `{cmd, commit}`, `/checkpoint`, `GET /{id}/diff?from=&to=`, `/restore`, `DELETE /{id}`) with the thread's token, as the shapes in §15.5 describe; machines are named by ID or by name within the project. `bash`, `machine_destroy` and `fs_restore` ask for approval in supervised mode unless a project rule allows them (§14.6). The machine API is being built beside the tools, so the tools are typed against a hand-written copy of its shapes (`agents/src/anastrod/machines.ts`) and tested against an in-memory fake of it; they are untested against the real one. Not yet: the system prompt's guidance beyond one paragraph, and people's machine actions appearing in the log as entries.
 
 ### 14.4 Seeing what exists
 
@@ -1698,6 +1704,8 @@ So the thread's log records, for every step, the snapshot of every machine it ch
 
 Changes made outside the thread (a person's terminal session, a CLI command) are captured at the machine's next checkpoint and recorded as an entry in the thread's log, so the agent and rollbacks see them.
 
+What's built so far: every tool call sends `Idempotency-Key: <thread>/<task>` and `X-Anastro-Thread-Entry: <conversation>/<task>`, where `<task>` is the Pi ID of the call's tool task: Pi mints entry and task IDs from one ordered space per session, so the task's ID is the call's place in the log. `anastro_db::threads::link_checkpoint` writes a link, idempotently, in a caller's transaction, and `machines_at` answers "each machine's snapshot as of entry *e* of conversation *c*": the latest link at or before *e* along *c*'s fork chain (read from Pi's conversation records), from any thread of the session, so a fork sees its parent's links. Not yet: the bash path writing links in the head-CAS transaction (it belongs to the machine API, which reads those headers), and changes made outside the thread recorded as entries.
+
 ### 14.6 Steering
 
 `POST /v1/threads/{id}/steer` with `{message, mode}`:
@@ -1709,6 +1717,8 @@ Changes made outside the thread (a person's terminal session, a CLI command) are
 | `queue` | Runs after the current work finishes. |
 
 Steering messages are entries in the log, so forks and replays see them. Approvals in supervised mode use the same path: the thread pauses on an approval entry and resumes when `POST /v1/threads/{id}/approvals/{approval_id}` records a decision.
+
+What's built so far: `POST /v1/threads/{id}/steer` (`next_round` by default) and `/messages` (`queue`) submit a Pi input: `next_round` is Pi's steer (`whenBusy: "steer"`), `queue` a follow-up. `interrupt` steers and also aborts the tool calls running now; aborting a `bash` call aborts its request to the machine API, which is where SIGINT, `steer_grace` and the checkpoint of what the command left belong. A gated tool call records a pending approval in the conversation's `anastro.approvals` document and an `anastro.approval` entry, then waits on the document; `POST /v1/threads/{id}/approvals/{aid}` (`{decision: approve | deny, remember?}`, a person with `editor`, never a thread) writes the decision there and an `anastro.approval-decision` entry, and the call goes on or returns the denial to the model. `remember` (project `owner`) adds a `threads.allow_rules` row for the command; rules are exact commands or prefixes ending in `*`. A thread is `waiting` while an approval of a running call is pending; an approval whose call a restart interrupted no longer counts. Not yet: the machine side of `interrupt` (above), and allow rules for tools other than `bash`.
 
 ### 14.7 Rollback and fork
 
@@ -1731,6 +1741,8 @@ Steering messages are entries in the log, so forks and replays see them. Approva
 - **Fork** (`POST /v1/threads/{id}/fork` with `{at_entry}`) creates a new thread from the log up to `at_entry`. The machines that were attached at that point are recreated as new, **stopped** machines from their linked snapshots and attached to the new thread; they start only when the new thread uses them. The original thread and its machines are untouched.
 - **Undo a rollback:** the abandoned entries and the checkpoints from step 2 form a side branch; rolling forward to one of them is just another rollback.
 - **External side effects can't be undone.** Steps that pushed to git, opened a PR, saved a secret or called external services are flagged `side_effect: external`; rolling back past one shows what remains in the world and asks for confirmation.
+
+What's built so far: a thread and the threads forked from it are conversations of one Pi session. **Rollback** (`POST /v1/threads/{id}/rollback`, `{to_entry, branch?}`) aborts the thread's current work, forks its conversation at `to_entry` (Pi's fork: the new conversation sees the entries up to it and goes on independently) and makes the fork the thread's current branch; the conversation it left is listed in `pi.branches` with the entry it was left at, and `GET /v1/threads/{id}/entries?branch=` pages it. Rolling forward is a rollback with `branch` naming a side branch: it forks that branch at the entry. **Fork** (`POST /v1/threads/{id}/fork`, `{at_entry, title?}`) creates a new thread acting as the caller, whose conversation is a fork of this one's at the entry, in the same session. Both answer with each machine's snapshot as of the entry (`machines_at`, §14.5) for restoring or recreating the machines. Not yet: the machine steps themselves (checkpoint every attached machine first, remount, re-attach, create new machines, detach and stop the later ones), which need the machine API; `rolled_back_retention`; and the `side_effect: external` confirmation.
 
 ### 14.8 Machines without a thread
 
@@ -1762,11 +1774,13 @@ flowchart LR
     PD -->|"model calls with thread token"| GWY["apid inference gateway (§17)"]
 ```
 
-- **`anastro-agents`** is a small TypeScript package in the repository. It hosts Pi Durable, implements a **Postgres storage adapter** for Pi's tables (schema `pi`), and exposes an internal API described by its own OpenAPI document (`api/openapi/agents.json`): submit, steer, rollback, fork, abort, retry, and an SSE event stream.
+- **`anastro-agents`** is a small TypeScript package in the repository. It hosts Pi Durable (`@earendil-works/pi-durable`, with `pi-ai` for model calls), implements a **Postgres storage adapter** for Pi's tables (schema `pi`), and exposes an internal API described by its own OpenAPI document (`api/openapi/agents.json`): submit, steer, rollback, fork, abort, retry, and an SSE event stream.
 - **Rust calls it through a generated client.** `anastrod` never embeds a JavaScript runtime.
 - **Machine tools call `anastrod`** through the generated TypeScript client. Every call carries Pi's `(thread, entry)` as its idempotency key, so a retried call after a crash never runs a command twice.
 - Tool replay follows Pi Durable's model: `fs.checkpoint`, `fs.diff`, `machine.list` are `replay: "safe"`; `bash` and anything with external side effects are not replayed, and the model receives an interrupted result instead.
 - Nix builds the sidecar with a pinned Bun into the image; `machined` runs it as the `anastro-agents` unit on every control-plane (and converged) node. The sidecar runs in its own slice with CPU and memory limits, so busy threads can't starve Postgres. Threads are claimed through Postgres leases, so any node can resume any thread, and an `agents` role on worker hosts can be added later without other changes.
+
+What's built so far: the sidecar (`agents/`, Bun) runs Pi Durable 1.5.0. Its storage is `PostgresStorage` (`agents/src/storage.ts`), a port of Pi Durable's SQLite storage onto the `pi` tables with every row keyed by session; it passes Pi Durable's storage conformance suite. Each Pi session has one Harness, opened by the sidecar that holds the session's lease (`pi.leases`: holder, epoch, expiry, a 20 s TTL renewed every 5 s). Every storage commit re-reads the lease, `FOR SHARE`, in its own transaction and fails unless it's still the holder's at that epoch, so a sidecar that stalls past its lease can't write once another has taken the session. A request for a thread whose session another sidecar holds is queued in `pi.commands` with `pg_notify` as the doorbell; the holder runs it and writes the result back, so `apid` only ever calls the sidecar on its own node. Event streams for a session held elsewhere follow what the holder stores. Model calls go to the node's inference gateway (`POST {apid}/v1/inference/chat/completions`, OpenAI Chat Completions) through a pi-ai provider per thread whose key is the thread's token. The internal API (`api/openapi/agents.json`, Hono with zod schemas) has `POST /threads`, `GET /threads/{id}`, `/submit`, `/retry`, `/abort`, `/archive`, `/approvals/{approval}`, `/rollback`, `/fork`, `GET /threads/{id}/entries` and an SSE `GET /threads/{id}/events` (`entry`, `live`, `status`); `apid` calls it through `anastro-agents-client`, generated at build time from that document. Thread tokens (§17.4) are minted by `apid` on a Unix socket only the sidecar's group can reach (`/run/anastro-agents-api/apid.sock`, `POST /v1/threads/{id}/token`, `x-roles: agents`): random, hashed in `threads.tokens`, valid for an hour, renewed at two thirds of that. Nix builds the sidecar with the image's Bun (`nix/agents.nix`, its production dependencies a fixed-output derivation of `bun install`); `machined` starts `anastro-agents.service` beside `apid` when `[pidurable] enabled`, rendering its database URL and `apid`'s socket into `/run/anastro/agents/agents.env`, in `anastro-agents.slice` with CPU and memory limits. Vitest runs the storage conformance suite, the host (answers, tools with their idempotency keys, approvals, rollback and roll-forward, forks, takeover of a stalled sidecar's session) and the internal API (event streams, validation, forwarding between two sidecars) against real Postgres. Not yet: the `agents` role on worker hosts; a NixOS VM test of the unit (the sidecar package was built and run on aarch64-linux, not booted in the image).
 
 ### 14.10 Crash recovery
 
@@ -1778,6 +1792,8 @@ flowchart LR
 | A tool call reached `anastrod` but the response was lost | The retry carries the same idempotency key; `anastrod` returns the recorded result. |
 
 ---
+
+What's built so far: a sidecar that dies or stalls is replaced as above: every sidecar looks every 5 s for sessions with unfinished tasks and no live lease, claims them and resumes them. Pi Durable resumes each task from its last checkpoint; a `bash` (or any call not `replay: "safe"`) that was running gets an interrupted result, and the model decides what to do; `machine_list`, `fs_checkpoint` and `fs_diff` are `replay: "safe"` and run again. A sidecar stopping cleanly releases its leases so another takes its threads over at once. The tests take a session over from a sidecar whose lease lapsed mid-`bash`, see the command run once and the old holder let go. Not yet: everything about machine hosts dying (the machine API), and streaming model calls retrying after a takeover beyond what Pi Durable's own retry does.
 
 ## 15. Web UI
 
@@ -1876,6 +1892,8 @@ POST   /v1/machines/{id}/restore             # {fs_id}
 GET    /v1/machines/{id}/terminal            # WebSocket (x-websocket)
 POST   /v1/projects/{id}/commit | /pr        # through the GitHub App
 ```
+
+What's built so far: the thread half, in `apid`: `POST /v1/threads` (`{project, title?, message?, model?, access?}`; `access` defaults to `[threads] default_access`), `GET /v1/threads?project=&archived=`, `GET /v1/threads/{id}` (with live status, pending approvals and side branches), `/archive`, `/messages`, `/steer`, `/approvals/{aid}`, `/rollback`, `/fork`, `/abort`, `/retry`, `/takeover`, `GET /v1/threads/{id}/entries?before=|after=&branch=` and `GET /v1/threads/{id}/events` (the sidecar's SSE stream, passed through). Project roles aren't in the Cedar policies yet, so these operations are `x-roles: authenticated` and each handler checks the caller's role on the thread's project: membership in `auth.project_members`, or `owner` for the org's owners and admins; viewer to read, editor to steer, approve, roll back and fork, owner to add allow rules; a non-member gets 404. Thread tokens can't call them. Not yet: `turns/{n}/diff`, `/v1/projects`, the machine half, and an `anastroctl thread` command.
 
 ---
 
@@ -2241,6 +2259,8 @@ unless { context.auth_age_seconds < 300 && context.auth_method in ["passkey", "o
 - If the user loses access to the project, their running threads pause and their thread and machine tokens stop working (`revoked_before`).
 - **Approvals** in supervised mode need a human with at least `editor` on the project, never the thread's agent itself. Per-project "always allow" rules are themselves project settings, so only project owners can change them.
 - Another editor can take over a thread (`POST /v1/threads/{id}/takeover`); from then on the thread, and the machines attached to it, act as them.
+
+What's built so far: a thread token authenticates as `Principal::Thread` (thread, project, acting-as user), on every transport, while the thread isn't archived and its acting-as user is enabled and still at least `editor` on the project; otherwise it's anonymous. It is a principal of its own in Cedar (`Thread in Role::"thread"`), so it reaches only operations whose `x-roles` list `thread`, and none of the user operations (`authenticated` means `principal is User`): it can't approve its own actions, manage devices or call admin operations. A takeover sets the thread's `acting_as` to the caller and revokes its tokens; archiving revokes them too. Audit records carry `acting_as` for thread principals. Not yet: `revoked_before`, pausing a thread whose user lost access (its calls fail instead), and machine tokens.
 
 ### 18.7 Audit
 
