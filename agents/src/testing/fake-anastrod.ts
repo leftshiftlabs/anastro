@@ -28,6 +28,8 @@ export class FakeAnastrod {
   /** Recorded bash results by idempotency key, as apid keeps them. */
   readonly results = new Map<string, FakeBash>();
   executions = 0;
+  /** Lose this many bash responses after running the command, as a restarting apid does. */
+  dropBashResponses = 0;
   /** What a bash command does; may wait on `signal` (an interrupt aborts the request). */
   bash: (cmd: string, signal: AbortSignal | null) => Promise<FakeBash> = async (cmd) => ({
     exit_code: 0,
@@ -99,6 +101,10 @@ export class FakeAnastrod {
         const result = await this.bash((body as { cmd: string }).cmd, request.signal);
         this.results.set(key, result);
         m.head = result.fs_after ?? m.head;
+        if (this.dropBashResponses > 0) {
+          this.dropBashResponses--;
+          throw new TypeError("fetch failed: the connection was reset");
+        }
         return this.json(200, result);
       }
       case "checkpoint":

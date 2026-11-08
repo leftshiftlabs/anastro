@@ -370,17 +370,84 @@ pub struct MachineAt {
     pub entry_id: i64,
 }
 
-/// What each machine looked like at `entry` of `conversation` in `session`
-/// (§14.7): the latest link at or before it along the conversation's fork
-/// chain, from any thread of the session, so a fork sees its parent's links.
+/// What each of `thread`'s machines looked like at `entry` of
+/// `conversation` (§14.7): the latest of the thread's links at or before it
+/// along the conversation's fork chain in `session`. A thread forked from
+/// another has links of its own for the machines it was given
+/// ([`copy_links`]).
 pub async fn machines_at(
     db: &Db,
+    thread: Uuid,
     session: Uuid,
     conversation: i64,
     entry: i64,
 ) -> Result<Vec<MachineAt>, sqlx::Error> {
     let mut conn = db.read().await?;
-    // The fork chain, from Pi's conversation records: (conversation, last visible entry).
+    let (convs, uppers) = chain(&mut conn, session, conversation, entry).await?;
+    sqlx::query_as(
+        "select distinct on (l.machine_id) l.machine_id, l.snapshot_id, l.entry_id \
+         from threads.checkpoint_links l \
+         join unnest($2::bigint[], $3::bigint[]) as s (conversation_id, upper) \
+           on l.conversation_id = s.conversation_id and l.entry_id <= s.upper \
+         where l.thread_id = $1 \
+         order by l.machine_id, l.entry_id desc",
+    )
+    .bind(thread)
+    .bind(convs)
+    .bind(uppers)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// A fork's links (§14.7): each link of `from` at or before `entry` along
+/// `conversation`'s chain, for the machine the fork got in its machine's
+/// place (`machines`: original and copy), on the fork's conversation, so
+/// the fork's rollbacks reach its own machines. Idempotent.
+#[allow(clippy::too_many_arguments)]
+pub async fn copy_links(
+    db: &Db,
+    from: Uuid,
+    session: Uuid,
+    conversation: i64,
+    entry: i64,
+    to: Uuid,
+    to_conversation: i64,
+    machines: &[(Uuid, Uuid)],
+) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    let (convs, uppers) = chain(&mut conn, session, conversation, entry).await?;
+    let (originals, copies): (Vec<Uuid>, Vec<Uuid>) = machines.iter().copied().unzip();
+    sqlx::query(
+        "insert into threads.checkpoint_links (thread_id, entry_id, machine_id, conversation_id, snapshot_id) \
+         select $4, l.entry_id, m.copy, $5, l.snapshot_id \
+         from threads.checkpoint_links l \
+         join unnest($2::bigint[], $3::bigint[]) as s (conversation_id, upper) \
+           on l.conversation_id = s.conversation_id and l.entry_id <= s.upper \
+         join unnest($6::uuid[], $7::uuid[]) as m (original, copy) on m.original = l.machine_id \
+         where l.thread_id = $1 \
+         on conflict do nothing",
+    )
+    .bind(from)
+    .bind(convs)
+    .bind(uppers)
+    .bind(to)
+    .bind(to_conversation)
+    .bind(originals)
+    .bind(copies)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The fork chain of `conversation` in `session`, from Pi's conversation
+/// records: each conversation, and the last of its entries `entry` of the
+/// first sees.
+async fn chain(
+    conn: &mut PgConnection,
+    session: Uuid,
+    conversation: i64,
+    entry: i64,
+) -> Result<(Vec<i64>, Vec<i64>), sqlx::Error> {
     let mut convs = Vec::new();
     let mut uppers = Vec::new();
     let (mut current, mut upper) = (conversation, entry);
@@ -405,19 +472,7 @@ pub async fn machines_at(
         current = parent;
         upper = upper.min(at);
     }
-    sqlx::query_as(
-        "select distinct on (l.machine_id) l.machine_id, l.snapshot_id, l.entry_id \
-         from threads.checkpoint_links l \
-         join unnest($2::bigint[], $3::bigint[]) as s (conversation_id, upper) \
-           on l.conversation_id = s.conversation_id and l.entry_id <= s.upper \
-         where l.thread_id in (select thread_id from pi.threads where session_id = $1) \
-         order by l.machine_id, l.entry_id desc",
-    )
-    .bind(session)
-    .bind(convs)
-    .bind(uppers)
-    .fetch_all(&mut *conn)
-    .await
+    Ok((convs, uppers))
 }
 
 /// A project "always allow" rule (§15.3). Only project owners make them.

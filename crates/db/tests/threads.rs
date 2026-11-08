@@ -214,7 +214,13 @@ async fn machines_at_an_entry_follow_the_fork_chain(pool: PgPool) {
         .unwrap();
     }
 
-    let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+    // The child got copies of the parent's machines, a2 and b2.
+    let (a, b, a2, b2) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
     let mut snaps = std::collections::HashMap::new();
     for name in ["a@10", "b@18", "a@25", "b@35"] {
         snaps.insert(snapshot(&pool, name).await, name);
@@ -225,7 +231,7 @@ async fn machines_at_an_entry_follow_the_fork_chain(pool: PgPool) {
         (parent.id, 1, 10, a, "a@10"),
         (parent.id, 1, 18, b, "b@18"),
         (parent.id, 1, 25, a, "a@25"), // after the fork point: not the child's
-        (child.id, 30, 35, b, "b@35"),
+        (child.id, 30, 35, b2, "b@35"),
     ] {
         threads::link_checkpoint(
             &mut conn,
@@ -243,29 +249,50 @@ async fn machines_at_an_entry_follow_the_fork_chain(pool: PgPool) {
         .await
         .unwrap();
 
-    let at = |conversation, entry| {
+    let at = |thread, conversation, entry| {
         let db = db.clone();
         let snaps = snaps.clone();
         async move {
-            let mut v = threads::machines_at(&db, session, conversation, entry)
+            let mut v = threads::machines_at(&db, thread, session, conversation, entry)
                 .await
                 .unwrap();
             v.sort_by_key(|m| snaps[&m.snapshot_id]);
             v.into_iter()
-                .map(|m| snaps[&m.snapshot_id])
+                .map(|m| (m.machine_id, snaps[&m.snapshot_id]))
                 .collect::<Vec<_>>()
         }
     };
-    assert_eq!(at(1, 9).await, Vec::<&str>::new());
-    assert_eq!(at(1, 19).await, ["a@10", "b@18"]);
-    assert_eq!(at(1, 40).await, ["a@25", "b@18"]);
-    assert_eq!(at(30, 40).await, ["a@10", "b@35"]);
-    assert_eq!(at(30, 34).await, ["a@10", "b@18"]);
-    let one = threads::machines_at(&db, session, 30, 12).await.unwrap();
+    assert_eq!(at(parent.id, 1, 9).await, []);
+    assert_eq!(at(parent.id, 1, 19).await, [(a, "a@10"), (b, "b@18")]);
+    assert_eq!(at(parent.id, 1, 40).await, [(a, "a@25"), (b, "b@18")]);
+    // Before the fork has its copies' links, it has only its own.
+    assert_eq!(at(child.id, 30, 40).await, [(b2, "b@35")]);
+
+    // The fork takes the parent's links up to the fork point, for its copies.
+    for _ in 0..2 {
+        threads::copy_links(
+            &db,
+            parent.id,
+            session,
+            1,
+            20,
+            child.id,
+            30,
+            &[(a, a2), (b, b2)],
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(at(child.id, 30, 40).await, [(a2, "a@10"), (b2, "b@35")]);
+    assert_eq!(at(child.id, 30, 34).await, [(a2, "a@10"), (b2, "b@18")]);
+    assert_eq!(at(parent.id, 1, 40).await, [(a, "a@25"), (b, "b@18")]);
+    let one = threads::machines_at(&db, child.id, session, 30, 12)
+        .await
+        .unwrap();
     assert_eq!(
         one,
         [MachineAt {
-            machine_id: a,
+            machine_id: a2,
             snapshot_id: sid("a@10"),
             entry_id: 10
         }]

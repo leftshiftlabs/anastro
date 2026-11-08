@@ -5,8 +5,9 @@
 # anastroctl: create, bash (output, exit codes, env, failures, idempotency),
 # terminal, signal, the disk and the workspace across spin-down and resume,
 # checkpoints, history, restore, a machine from a snapshot, destroy, and the
-# host listing; then GC over the workspaces store (test-gc.sh). Each step
-# says what it checks; the first that fails stops it.
+# host listing; then GC over the workspaces store (test-gc.sh), and
+# test-threads.sh has threads drive machines. Each step says what it checks;
+# the first that fails stops it.
 #
 #   test.sh <container>
 set -euo pipefail
@@ -315,5 +316,6 @@ run ctl bash "$m1" 'true'
 expect 0 "$(ctl hosts list | awk '$1 == "node1" { print $3 }')" "node1's machines after destroy"
 
 . "$(dirname "$0")/test-gc.sh"
+"$(dirname "$0")/test-threads.sh" "$c" "$project"
 
 printf '\nkvm-e2e: all checks passed\n' >&2

@@ -894,9 +894,10 @@ pub async fn commit_snapshot(
                 "that snapshot belongs to another lineage".into(),
             ));
         }
-        Some((_, Some(b), true)) if b == branch => {
-            // A retry, or a checkpoint that changed nothing: a thread's link
-            // still names the head (§14.5), if the caller still holds it.
+        Some((_, Some(b), true)) if b == branch || head.as_deref() == Some(c.snapshot.as_str()) => {
+            // A retry, or a checkpoint that changed nothing (on a branch
+            // restored or forked from another's snapshot too): a thread's
+            // link still names the head (§14.5), if the caller still holds it.
             if let Some((writer, link)) = link
                 && head.as_deref() == Some(c.snapshot.as_str())
                 && !l.released

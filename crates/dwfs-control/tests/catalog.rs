@@ -296,3 +296,44 @@ async fn read_only_leases_branches_and_locations(pool: PgPool) {
         .unwrap();
     assert!(catalog::unpin(&mut conn, &s1, "user:x").await.unwrap());
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn an_unchanged_checkpoint_on_a_restored_branch_commits_its_head_again(pool: PgPool) {
+    let db = Db::from(pool);
+    let store = MemoryStore::new();
+    let org = org(&db).await;
+    let ws = workspace(&db, org, &["a"]).await;
+    let a = acquire(&db, "a", ws.branch).await.unwrap();
+    let (s1, _) = commit(&db, &store, &a, None, &[oid(1)], &[]).await;
+    portable(&db, &a, &s1).await;
+    // A restore: a new branch from s1, whose mount seals the same tree.
+    let b = {
+        let mut conn = db.write().await.unwrap();
+        catalog::create_branch(&mut conn, &s1, None).await.unwrap()
+    };
+    let l = acquire(&db, "a", b.id).await.unwrap();
+    let links = Links::default();
+    let link = anastro_api_types::dwfs::CheckpointLink {
+        thread: uuid::Uuid::new_v4(),
+        entry: "c/3".into(),
+        machine: uuid::Uuid::new_v4(),
+    };
+    let mut conn = db.write().await.unwrap();
+    let r = catalog::commit_snapshot(
+        &mut conn,
+        "a",
+        &catalog::Commit {
+            lease: l.id,
+            expected_parent: None,
+            epoch: l.epoch,
+            snapshot: s1.clone(),
+            manifest_key: dwfs_control::ids::snapshot_key(org, &s1),
+            format_version: "1.0".into(),
+        },
+        Some((&links, &link)),
+    )
+    .await
+    .unwrap();
+    assert_eq!((r.outcome, r.head), (CommitOutcome::Ok, Some(s1.clone())));
+    assert_eq!(*links.0.lock().unwrap(), [(s1.to_string(), link)]);
+}

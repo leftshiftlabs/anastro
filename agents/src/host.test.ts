@@ -84,7 +84,7 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
         [
           thread,
           [
-            fauxAssistantMessage(fauxToolCall("machine_create", { name: "box" }), { stopReason: "toolUse" }),
+            fauxAssistantMessage(fauxToolCall("machine_create", { name: "box", cpus: 1, memory_mib: 512 }), { stopReason: "toolUse" }),
             fauxAssistantMessage(fauxToolCall("bash", { machine: "box", command: "pnpm test" }), { stopReason: "toolUse" }),
             fauxAssistantMessage("done"),
           ],
@@ -95,6 +95,9 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     await settled(h, thread);
     const [box] = [...fake.machines.values()];
     expect(box).toMatchObject({ name: "box", thread, project: PROJECT });
+    const create = fake.calls.find((c) => c.method === "POST" && c.path === "/v1/machines")!;
+    expect(create.body).toMatchObject({ cpus: 1, memory_bytes: 512 * 2 ** 20 });
+    expect(create.body).not.toHaveProperty("disk_bytes");
     const bash = fake.calls.find((c) => c.path.endsWith("/bash"))!;
     expect(bash.body).toEqual({ cmd: "pnpm test", commit: true });
     expect(bash.headers.authorization).toBe(`Bearer token-${thread}`);
@@ -102,6 +105,34 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect(bash.headers["x-anastro-thread-entry"]).toMatch(/^\d+\/\d+$/);
     const results = (await log(h, thread)).filter((e) => e.kind === "pi.tool-result");
     expect(JSON.stringify(results[1])).toContain("ran pnpm test");
+  });
+
+  it("asks again for a bash result apid lost, with the same key, and runs it once", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const box = { id: crypto.randomUUID(), name: "box", project: PROJECT, state: "running", thread };
+    fake.machines.set(box.id, box);
+    fake.dropBashResponses = 1;
+    const h = host(
+      fake,
+      new Map([
+        [
+          thread,
+          [
+            fauxAssistantMessage(fauxToolCall("bash", { machine: "box", command: "make" }), { stopReason: "toolUse" }),
+            fauxAssistantMessage("built"),
+          ],
+        ],
+      ]),
+    );
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "build" });
+    await settled(h, thread);
+    expect(fake.executions).toBe(1);
+    const calls = fake.calls.filter((c) => c.path.endsWith("/bash"));
+    expect(calls).toHaveLength(2);
+    expect(new Set(calls.map((c) => c.headers["idempotency-key"])).size).toBe(1);
+    const result = (await log(h, thread)).find((e) => e.kind === "pi.tool-result")!;
+    expect(JSON.stringify(result)).toContain("ran make");
   });
 
   it("waits for approval in supervised mode", async () => {

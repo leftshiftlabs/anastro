@@ -16,7 +16,7 @@ import {
   type ToolExecutionApi,
   type ToolExecutionResult,
 } from "@earendil-works/pi-durable";
-import { bool, obj, opt, str } from "@earendil-works/pi-schema";
+import { bool, int, obj, opt, str } from "@earendil-works/pi-schema";
 import type { Cluster } from "./anastrod/client";
 import type { BashResult, Machine } from "./anastrod/machines";
 import { allowed, requestApproval, type AllowRule } from "./approvals";
@@ -50,6 +50,27 @@ async function unwrap<T>(res: { data?: T; error?: unknown; response: Response })
     throw new ToolError(detail);
   }
   return res.data;
+}
+
+/** How long a call that can be repeated keeps trying while apid can't be reached. */
+const RETRY = { attempts: 12, firstMs: 500, maxMs: 10_000 };
+
+/** `call` again, backing off, while it can't reach apid; until the tool call is aborted. */
+async function again<T>(context: Context, call: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await call();
+    } catch (error) {
+      const signal = context.abortSignal;
+      if (signal?.aborted || attempt >= RETRY.attempts) throw error;
+      const ms = Math.min(RETRY.firstMs * 2 ** (attempt - 1), RETRY.maxMs);
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, ms);
+        signal?.addEventListener("abort", () => (clearTimeout(timer), resolve()), { once: true });
+      });
+      if (signal?.aborted) throw error;
+    }
+  }
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -105,12 +126,23 @@ export function machineTools(deps: ToolDeps): Extension {
       parameters: obj({
         name: opt(str()),
         environment: opt(str({ description: "Nix environment, e.g. github:acme/envs#node" })),
+        cpus: opt(int({ description: "default 2" })),
+        memory_mib: opt(int({ description: "default 4096" })),
+        disk_gib: opt(int({ description: "default 20" })),
       }),
       execute: run(async (a, info, cluster, api, context) => {
         const environment = a.environment ? { kind: "nix" as const, flake: a.environment } : { kind: "base" as const };
         const m = await unwrap(
           await cluster.POST("/v1/machines", {
-            body: { project: info.project, thread: info.thread, name: a.name, environment },
+            body: {
+              project: info.project,
+              thread: info.thread,
+              name: a.name,
+              environment,
+              ...(a.cpus !== undefined ? { cpus: a.cpus } : {}),
+              ...(a.memory_mib !== undefined ? { memory_bytes: a.memory_mib * 2 ** 20 } : {}),
+              ...(a.disk_gib !== undefined ? { disk_bytes: a.disk_gib * 2 ** 30 } : {}),
+            },
             headers: headers(info, api),
             signal: context.abortSignal,
           }),
@@ -233,13 +265,17 @@ export function machineTools(deps: ToolDeps): Extension {
         if (denied) return denied;
         // Aborting the request (an interrupt-mode steer, §14.6) is how the command is interrupted: apid sends
         // SIGINT, then SIGKILL after `steer_grace`, and checkpoints what it left.
+        // The call carries its idempotency key, so when apid goes away mid-call (a restart) asking again returns
+        // what was recorded and never runs the command twice (§14.10).
         const r = (await unwrap(
-          await cluster.POST("/v1/machines/{id}/bash", {
-            params: { path: { id } },
-            body: { cmd: a.command, commit: a.commit ?? true },
-            headers: headers(info, api),
-            signal: context.abortSignal,
-          }),
+          await again(context, () =>
+            cluster.POST("/v1/machines/{id}/bash", {
+              params: { path: { id } },
+              body: { cmd: a.command, commit: a.commit ?? true },
+              headers: headers(info, api),
+              signal: context.abortSignal,
+            }),
+          ),
         )) as BashResult;
         await api.details({ exit_code: r.exit_code ?? null, fs_before: r.fs_before ?? null, fs_after: r.fs_after ?? null }, context);
         const status = r.interrupted ? "interrupted" : `exit ${r.exit_code}`;
