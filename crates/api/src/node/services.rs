@@ -27,6 +27,9 @@ pub const AGENTS_LISTEN: &str = "127.0.0.1:7445";
 /// apid and the sidecar's group can enter.
 pub const AGENTS_API_SOCKET: &str = "/run/anastro-agents-api/apid.sock";
 pub const RELAY: &str = "anastro-relay.service";
+/// Under `run_dir`: the endpoints of the nodes the signed config names, which
+/// `machined` keeps for the relay (§11.4).
+pub const RELAY_NODES: &str = "relay-nodes";
 pub const KEYD: &str = "anastro-keyd.service";
 pub const PATRONI: &str = "patroni.service";
 /// The Patroni cluster of the other major, while a major upgrade runs (§6.5).
@@ -573,6 +576,10 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
             content: env_file(&[
                 ("ANASTRO_RELAY_LISTEN", format!("{ip}:3340")),
                 ("ANASTRO_RELAY_OPERATORS", operators.display().to_string()),
+                (
+                    "ANASTRO_RELAY_NODES",
+                    run(RELAY_NODES).display().to_string(),
+                ),
             ]),
             mode: 0o644,
             group: None,
@@ -1485,7 +1492,7 @@ mod tests {
         );
         assert_eq!(
             file(&plan, "relay.env").content,
-            "ANASTRO_RELAY_LISTEN=\"10.0.0.2:3340\"\nANASTRO_RELAY_OPERATORS=\"/run/anastro/relay-operators\"\n"
+            "ANASTRO_RELAY_LISTEN=\"10.0.0.2:3340\"\nANASTRO_RELAY_OPERATORS=\"/run/anastro/relay-operators\"\nANASTRO_RELAY_NODES=\"/run/anastro/relay-nodes\"\n"
         );
         assert!(
             plan.firewall

@@ -242,6 +242,29 @@ fn relay_rules() {
 }
 
 #[test]
+fn workers_learn_the_control_plane_relays() {
+    let repo = Repo::load(examples().join("prod")).unwrap();
+    let w1 = repo.node_config("w1").unwrap();
+    assert_eq!(
+        w1.iroh.control_plane_relays.get("cp2").map(String::as_str),
+        Some("https://relay-2.anastro.example.com")
+    );
+    assert_eq!(w1.iroh.control_plane_relays.len(), 3);
+    let mut stray = w1.clone();
+    stray.node.as_mut().unwrap().iroh.relay_url = Some("https://elsewhere.example.com".into());
+    assert_eq!(
+        validate(&stray)
+            .into_iter()
+            .map(|i| i.path)
+            .collect::<Vec<_>>(),
+        ["node.iroh.relay_url"]
+    );
+    // A worker shares a control-plane node's relay without running it.
+    let cp1 = repo.node_config("cp1").unwrap();
+    assert!(validate_nodes([("cp1", &cp1), ("w1", &w1)]).is_empty());
+}
+
+#[test]
 fn rendered_configs_round_trip() {
     for name in ["prod", "single-node"] {
         let repo = Repo::load(examples().join(name)).unwrap();

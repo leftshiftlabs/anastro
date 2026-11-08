@@ -550,12 +550,30 @@ async fn take_effect(
     if let Some(layout) = &state.layout {
         let plan = super::services::plan(new, layout)
             .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")))?;
-        super::services::write(&plan.files).map_err(|e| {
+        let written = super::services::write(&plan.files).map_err(|e| {
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("rendering: {e:#}"),
             )
         })?;
+        // The slices' caps and reservations take at a reload; the host agent
+        // reads its settings at start, and its machines outlive a restart
+        // (§2.3).
+        if written.iter().any(|f| f.path.starts_with(&layout.unit_dir)) {
+            run(Command::new("systemctl").arg("daemon-reload")).await?;
+            actions.push("systemd: reloaded the slices' settings".into());
+        }
+        let hostagent = super::services::HOSTAGENT;
+        if written.iter().any(|f| f.unit == Some(hostagent))
+            && Command::new("systemctl")
+                .args(["is-active", "--quiet", hostagent])
+                .status()
+                .await
+                .is_ok_and(|s| s.success())
+        {
+            run(Command::new("systemctl").args(["restart", hostagent])).await?;
+            actions.push(format!("restarted {hostagent}; its machines keep running"));
+        }
     }
     let backups = |p: &str| {
         (p.starts_with("backup.") && !p.starts_with("backup.verify.")) || p.starts_with("storage.")
@@ -587,6 +605,7 @@ async fn take_effect(
         match c.path.as_str() {
             p if backups(p) && state.backups.is_some() => {}
             p if p.starts_with("observability.") => {}
+            p if p.starts_with("node.worker") && state.layout.is_some() => {}
             "cluster.operator_keys" => actions.push(
                 "operator keys: the next config must be signed by one of the new ones".into(),
             ),

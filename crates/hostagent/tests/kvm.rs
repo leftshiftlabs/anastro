@@ -260,6 +260,7 @@ async fn machines_on_kvm() {
             name: "cp1".into(),
             endpoint_id: cp.id().to_string(),
             addrs: cp.bound_sockets(),
+            relay_url: None,
         }],
         None,
     );

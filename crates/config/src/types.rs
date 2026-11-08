@@ -185,6 +185,12 @@ pub struct Iroh {
     /// `node.iroh.relay_url` (§11.3).
     #[serde(default)]
     pub run_relay: bool,
+    /// Each control-plane node's `node.iroh.relay_url`. Filled in from the
+    /// node files when rendering a node's config, like
+    /// `network.private.members`: a worker's host agent reaches the control
+    /// plane through them (§11.4).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub control_plane_relays: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

@@ -276,19 +276,29 @@ mod linux {
             .collect();
         let (trusted, trusted_rx) = watch::channel(Arc::new(initial));
         let enrolled = Enrolled::from_receiver(trusted_rx);
-        let relays = proof
-            .relay_url
-            .as_deref()
-            .map(str::parse)
-            .transpose()
-            .context("the proof's relay_url")?;
-        let endpoint = iroh::bind(
+        // The node's relay, then the control plane's: each lets this host
+        // agent in by its node's proof until it has registered (§11.4).
+        let mut relays: Vec<iroh::RelayUrl> = Vec::new();
+        for url in proof.relay_url.iter().chain(
+            proof
+                .control_plane
+                .iter()
+                .filter_map(|c| c.relay_url.as_ref()),
+        ) {
+            let url = url.parse().with_context(|| format!("relay {url:?}"))?;
+            if !relays.contains(&url) {
+                relays.push(url);
+            }
+        }
+        let home = relays.first().map(ToString::to_string);
+        let endpoint = iroh::bind_vouched(
             key.clone(),
             &iroh::Options {
                 listen: Some(args.iroh_listen),
-                relays: relays.into_iter().collect(),
+                relays,
                 enrolled: Some(enrolled.clone()),
             },
+            anastro_agent_proto::relay_token(&proof.node_endpoint, &proof.node_proof),
         )
         .await
         .context("binding iroh endpoint")?;
@@ -311,7 +321,12 @@ mod linux {
             disk_bytes: capacity.disk_bytes,
             migration_group: inventory::migration_group(arch, &cpuinfo),
             hypervisor: inventory::hypervisor(&args.cloud_hypervisor).await?,
-            addrs: addrs(&endpoint, args.iroh_listen.port(), args.machine_network).await,
+            // The relay too: a host behind NAT is dialed through it.
+            addrs: addrs(&endpoint, args.iroh_listen.port(), args.machine_network)
+                .await
+                .into_iter()
+                .chain(home)
+                .collect(),
             environments: guest.iter().map(|_| "base".to_owned()).collect(),
         };
         tracing::info!(?inventory, "inventory");

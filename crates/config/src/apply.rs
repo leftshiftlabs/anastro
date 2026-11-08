@@ -37,6 +37,7 @@ const MODES: &[(&str, Mode)] = &[
     ("api", Mode::Live),
     ("cloudflare", Mode::Live),
     ("iroh.relays", Mode::Live),
+    ("iroh.control_plane_relays", Mode::Live),
     ("postgres.mode", Mode::Immutable),
     ("postgres.synchronous", Mode::Live),
     ("postgres.upgrade", Mode::Live),

@@ -15,7 +15,7 @@ use anastro_agent_proto::{
 };
 use anastro_api_types::SignedConfig;
 use anastro_db::machines::{self, Beat};
-use anastro_iroh_transport::{EndpointId, Peer, Signature};
+use anastro_iroh_transport::{EndpointAddr, EndpointId, Peer, RelayUrl, Signature, TransportAddr};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::post;
@@ -55,8 +55,13 @@ impl HostLink for ViaMachined {
     ) -> BoxFuture<'a, anyhow::Result<Box<dyn Io>>> {
         Box::pin(async move {
             let id: EndpointId = endpoint_id.parse()?;
-            let addrs: Vec<SocketAddr> = addrs.iter().filter_map(|a| a.parse().ok()).collect();
-            let stream = anastro_iroh_transport::dial(&self.socket, id, &addrs).await?;
+            // Direct addresses, and the relay a host behind NAT is reached at.
+            let hints = addrs.iter().filter_map(|a| match a.parse::<SocketAddr>() {
+                Ok(ip) => Some(TransportAddr::Ip(ip)),
+                Err(_) => a.parse::<RelayUrl>().ok().map(TransportAddr::Relay),
+            });
+            let addr = EndpointAddr::new(id).with_addrs(hints);
+            let stream = anastro_iroh_transport::dial_addr(&self.socket, &addr).await?;
             Ok(Box::new(stream) as Box<dyn Io>)
         })
     }

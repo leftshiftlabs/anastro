@@ -327,6 +327,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             proof_file: args.hostagent_proof.clone(),
         }
         .spawn();
+        crate::relay::spawn_nodes_file(store.clone(), args.run_dir.join(services::RELAY_NODES));
     }
 
     let mut state = node_state(&args, config.as_ref(), plan.as_ref(), layout, store)?;
