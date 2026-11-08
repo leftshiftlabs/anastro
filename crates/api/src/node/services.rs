@@ -351,6 +351,45 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         });
     }
 
+    // The gateway's keys (§17), and its settings; apid restarts when they change.
+    if cfg.inference.enabled {
+        for (path, file, var) in [
+            (
+                "inference/kek",
+                "apid/inference-kek",
+                "ANASTRO_INFERENCE_KEK_FILE",
+            ),
+            (
+                "tokens/signing_key",
+                "apid/token-signing-key",
+                "ANASTRO_TOKEN_KEY_FILE",
+            ),
+        ] {
+            files.push(File {
+                path: run(file),
+                content: secret(path)?,
+                mode: 0o640,
+                group: Some("anastro"),
+                unit: Some(APID),
+            });
+            apid_env.push((var, run(file).to_string_lossy().into_owned()));
+        }
+        apid_env.push((
+            "ANASTRO_INFERENCE_PERSONAL_MAX",
+            cfg.inference.personal_max().as_secs().to_string(),
+        ));
+        apid_env.push((
+            "ANASTRO_INFERENCE_MACHINE_TOKENS",
+            cfg.inference.policy.allow_machine_tokens.to_string(),
+        ));
+        if !cfg.inference.account_kinds.is_empty() {
+            apid_env.push((
+                "ANASTRO_INFERENCE_ACCOUNT_KINDS",
+                cfg.inference.account_kinds.join(","),
+            ));
+        }
+    }
+
     files.push(File {
         path: run("apid/apid.env"),
         content: env_file(&apid_env),
@@ -1057,6 +1096,33 @@ mod tests {
             plan.files
                 .iter()
                 .all(|f| !f.path.ends_with("patroni-other/patroni.yml"))
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn inference_keys_go_to_apid() {
+        let dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(dir.join("inference")).unwrap();
+        std::fs::create_dir_all(dir.join("tokens")).unwrap();
+        std::fs::write(dir.join("inference/kek"), "kek\n").unwrap();
+        std::fs::write(dir.join("tokens/signing_key"), "sig\n").unwrap();
+        let extra = "[inference]\nenabled = true\ntoken_ttl = { personal_max = \"12h\" }";
+        let with = plan(&cfg(r#""cp1""#, "cp1", extra), &layout(&dir)).unwrap();
+        let kek = file(&with, "apid/inference-kek");
+        assert_eq!((kek.content.as_str(), kek.group), ("kek", Some("anastro")));
+        let env = &file(&with, "apid.env").content;
+        assert!(env.contains("ANASTRO_TOKEN_KEY_FILE="), "{env}");
+        assert!(
+            env.contains("ANASTRO_INFERENCE_PERSONAL_MAX=\"43200\""),
+            "{env}"
+        );
+        let without = plan(&cfg(r#""cp1""#, "cp1", ""), &layout(&dir)).unwrap();
+        assert!(
+            without
+                .files
+                .iter()
+                .all(|f| !f.path.ends_with("apid/inference-kek"))
         );
         std::fs::remove_dir_all(dir).ok();
     }

@@ -54,6 +54,62 @@ pub struct Args {
     /// Serve the web UI from this directory.
     #[arg(long, env = "ANASTRO_UI_DIR")]
     ui_dir: Option<PathBuf>,
+
+    /// The key sealing inference account credentials (`inference/kek`, §17.1).
+    /// With the token key, turns the inference gateway on.
+    #[arg(long, env = "ANASTRO_INFERENCE_KEK_FILE", requires = "token_key_file")]
+    inference_kek_file: Option<PathBuf>,
+
+    /// The key signing gateway tokens (`tokens/signing_key`, §17.4).
+    #[arg(long, env = "ANASTRO_TOKEN_KEY_FILE", requires = "inference_kek_file")]
+    token_key_file: Option<PathBuf>,
+
+    /// A Codex client configuration replacing the pinned one (§17.5).
+    #[arg(long, env = "ANASTRO_CODEX_CONFIG")]
+    codex_config: Option<PathBuf>,
+
+    /// The longest personal gateway token, in seconds.
+    #[arg(long, env = "ANASTRO_INFERENCE_PERSONAL_MAX", default_value_t = 86400)]
+    inference_personal_max: u64,
+
+    /// Mint machine tokens (`inference.policy.allow_machine_tokens`).
+    #[arg(long, env = "ANASTRO_INFERENCE_MACHINE_TOKENS", default_value_t = false, action = clap::ArgAction::Set)]
+    inference_machine_tokens: bool,
+
+    /// The account kinds orgs may link (`inference.account_kinds`), comma-separated.
+    #[arg(long, env = "ANASTRO_INFERENCE_ACCOUNT_KINDS", value_delimiter = ',')]
+    inference_account_kinds: Vec<String>,
+
+    /// Let accounts point at plain-http base URLs. Development only.
+    #[arg(long, env = "ANASTRO_INFERENCE_ALLOW_HTTP")]
+    inference_allow_http: bool,
+}
+
+fn inference(args: &Args) -> anyhow::Result<Option<std::sync::Arc<anastro_api::Inference>>> {
+    let (Some(kek), Some(token)) = (&args.inference_kek_file, &args.token_key_file) else {
+        return Ok(None);
+    };
+    let read =
+        |p: &Path| std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()));
+    let kek = anastro_inference::Kek::parse(&read(kek)?).context("inference/kek")?;
+    let signer = anastro_inference::Signer::parse(&read(token)?).context("tokens/signing_key")?;
+    let kinds = args
+        .inference_account_kinds
+        .iter()
+        .map(|k| k.parse().map_err(anyhow::Error::msg))
+        .collect::<anyhow::Result<_>>()?;
+    let mut inf = anastro_api::Inference::new(kek, signer)
+        .with_personal_max(std::time::Duration::from_secs(args.inference_personal_max))
+        .with_machine_tokens(args.inference_machine_tokens)
+        .with_account_kinds(kinds)
+        .with_http_base_urls(args.inference_allow_http);
+    if let Some(path) = &args.codex_config {
+        inf = inf.with_codex(
+            anastro_inference::codex::CodexConfig::load(path).map_err(anyhow::Error::msg)?,
+        );
+    }
+    tracing::info!("inference gateway enabled");
+    Ok(Some(std::sync::Arc::new(inf)))
 }
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
@@ -90,7 +146,10 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     };
 
     let app = anastro_api::app(
-        AppState { db: db.clone() },
+        AppState {
+            db: db.clone(),
+            inference: inference(&args)?,
+        },
         ServeOptions {
             ui_dir: args.ui_dir,
         },

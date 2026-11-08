@@ -18,6 +18,7 @@ impl Api {
         Self(app(
             AppState {
                 db: Some(pool.into()),
+                ..Default::default()
             },
             ServeOptions { ui_dir: None },
         ))

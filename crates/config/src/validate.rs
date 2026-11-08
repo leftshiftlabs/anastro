@@ -184,6 +184,21 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
         duration(path, value, &mut err);
     }
 
+    if let Some(max) = cfg.inference.token_ttl.get("personal_max") {
+        duration("inference.token_ttl.personal_max", max, &mut err);
+    }
+    for kind in &cfg.inference.account_kinds {
+        if !crate::INFERENCE_KINDS.contains(&kind.as_str()) {
+            err(
+                "inference.account_kinds",
+                format!(
+                    "unknown account kind {kind:?}: one of {}",
+                    crate::INFERENCE_KINDS.join(", ")
+                ),
+            );
+        }
+    }
+
     let schedules = [
         (
             "backup.policy.base_backup",

@@ -1,0 +1,232 @@
+//! Inference accounts, gateway tokens and usage (§17).
+
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountStatus {
+    Active,
+    NeedsReauth,
+    /// Until `limited_until`.
+    Limited,
+    NotEligible,
+    Revoked,
+}
+
+/// An inference account linked to an org (§17.1). Never carries credentials.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct InferenceAccount {
+    pub id: Uuid,
+    pub org: Uuid,
+    /// `codex-oauth`, `openai-api-key` or `anthropic-api-key`.
+    pub kind: String,
+    pub label: String,
+    pub status: AccountStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_detail: Option<String>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub limited_until: Option<OffsetDateTime>,
+    /// An OpenAI- or Anthropic-compatible API instead of the provider's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// The provider's account ID (ChatGPT account for `codex-oauth`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    /// Usage-window headers the provider last reported.
+    pub limits: serde_json::Value,
+    pub credential_version: i64,
+    /// The org's default for new threads.
+    pub default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_token_budget: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_by: Option<Uuid>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub linked_at: OffsetDateTime,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub last_refresh: Option<OffsetDateTime>,
+}
+
+/// `POST /v1/inference/accounts`. API-key kinds need `api_key`; `codex-oauth`
+/// starts a device-code login unless `codex_auth` imports one.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct LinkAccount {
+    /// Org ID or name; default: your personal org, or your only one.
+    #[serde(default)]
+    pub org: Option<String>,
+    pub kind: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    /// For API-key kinds: another OpenAI- or Anthropic-compatible API (https).
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// A Codex CLI login (`~/.codex/auth.json`) to move here.
+    #[serde(default)]
+    pub codex_auth: Option<serde_json::Value>,
+    #[serde(default)]
+    pub daily_token_budget: Option<i64>,
+}
+
+/// `POST /v1/inference/accounts/{id}/reauth`: a new API key, a Codex login to
+/// import, or neither for a new device code.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct Reauth {
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub codex_auth: Option<serde_json::Value>,
+}
+
+/// `PATCH /v1/inference/accounts/{id}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct UpdateAccount {
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Tokens per UTC day; 0 removes the budget.
+    #[serde(default)]
+    pub daily_token_budget: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginStatus {
+    Pending,
+    Linked,
+    Expired,
+    Failed,
+}
+
+/// A device-code login: open `verification_uri` on any signed-in device and
+/// enter `user_code` (§17.2).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct InferenceLogin {
+    pub id: Uuid,
+    pub org: Uuid,
+    /// The account it links, or re-authenticates; set once linked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<Uuid>,
+    pub kind: String,
+    pub label: String,
+    pub status: LoginStatus,
+    pub verification_uri: String,
+    pub user_code: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// What linking or re-authenticating did.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LinkOutcome {
+    Linked {
+        account: InferenceAccount,
+    },
+    /// Waiting for the device code; poll `GET /v1/inference/logins/{id}`.
+    Pending {
+        login: InferenceLogin,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct TestAccount {
+    /// Default: a small model of the account's kind.
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TestResult {
+    pub ok: bool,
+    pub model: String,
+    pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub account: InferenceAccount,
+}
+
+/// `POST /v1/inference/tokens`: a personal gateway token (§17.4).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct CreateToken {
+    #[serde(default)]
+    pub org: Option<String>,
+    /// Default and maximum: `inference.token_ttl.personal_max` (24 h).
+    #[serde(default)]
+    pub ttl_seconds: Option<u64>,
+    /// Accounts it may use, in order; default: any in the org.
+    #[serde(default)]
+    pub accounts: Vec<Uuid>,
+    /// Models it may call; default: any.
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct IssuedToken {
+    pub id: Uuid,
+    pub org: Uuid,
+    /// Shown once. Send it as `Authorization: Bearer` or `x-api-key`.
+    pub token: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct GatewayToken {
+    pub id: Uuid,
+    pub org: Uuid,
+    #[serde(with = "time::serde::rfc3339")]
+    pub issued_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub revoked_at: Option<OffsetDateTime>,
+}
+
+/// `GET /v1/inference/models`, in the OpenAI list shape.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ModelList {
+    /// Always `list`.
+    pub object: String,
+    pub data: Vec<Model>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Model {
+    pub id: String,
+    /// Always `model`.
+    pub object: String,
+    /// The account's label.
+    pub owned_by: String,
+    /// Send as the `anastro-account` header to use this account.
+    pub account: Uuid,
+    pub account_kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UsageEntry {
+    /// UTC, `YYYY-MM-DD`.
+    pub day: String,
+    pub account: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<Uuid>,
+    pub model: String,
+    pub requests: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cached_tokens: i64,
+}
