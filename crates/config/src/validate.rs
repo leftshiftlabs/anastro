@@ -150,6 +150,18 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
         }
     }
 
+    // An asynchronous failover could lose an acknowledged head CAS, and
+    // fencing depends on CAS results never being rolled back (§13.9).
+    if cfg.filesystem.enabled
+        && crate::postgres_ha(cfg)
+        && cfg.postgres.synchronous == crate::SyncMode::Off
+    {
+        err(
+            "postgres.synchronous",
+            "may not be \"off\" with filesystem.enabled in HA mode".into(),
+        );
+    }
+
     if cfg.backup.enabled && cfg.filesystem.enabled {
         match (
             duration(

@@ -75,6 +75,25 @@ fn cross_field_rules() {
 }
 
 #[test]
+fn dwfs_needs_synchronous_replication() {
+    let toml = |fs: bool| {
+        format!(
+            "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"a\", \"b\", \"c\"]\n\
+             [postgres]\nsynchronous = \"off\"\n[filesystem]\nenabled = {fs}\n"
+        )
+    };
+    let issues = |fs| {
+        let cfg: anastro_config::Config = toml::from_str(&toml(fs)).unwrap();
+        validate(&cfg)
+            .into_iter()
+            .map(|i| i.path)
+            .filter(|p| p == "postgres.synchronous")
+            .count()
+    };
+    assert_eq!((issues(true), issues(false)), (1, 0));
+}
+
+#[test]
 fn otlp_rules() {
     let issues = |observability: &str| -> Vec<String> {
         let toml = format!(
