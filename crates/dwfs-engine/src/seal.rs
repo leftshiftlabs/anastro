@@ -171,8 +171,8 @@ impl Volume {
             .ok_or_else(|| Error::Key("sealing needs the org chunk key".into()))?;
         let t0 = Instant::now();
         let mut st = self.state.write();
-        if let Some(j) = &mut st.journal {
-            j.sync()?;
+        if let Some(j) = &st.journal {
+            j.lock().sync()?;
         }
         let flush = t0.elapsed();
         let t1 = Instant::now();
@@ -416,12 +416,15 @@ impl Volume {
         c.store.write_snapshot(&id, &bytes)?;
 
         // Commit.
-        let j = st
-            .journal
-            .as_mut()
-            .expect("read-write volumes have a journal");
-        j.append(&Rec::Sealed { snapshot: id });
-        j.sync()?;
+        {
+            let mut j = st
+                .journal
+                .as_ref()
+                .expect("read-write volumes have a journal")
+                .lock();
+            j.append(&Rec::Sealed { snapshot: id });
+            j.sync()?;
+        }
         st.base = Some(id);
         st.root = root;
         st.shared.clear();
@@ -431,10 +434,14 @@ impl Volume {
             data.remove(*ino);
         }
         self.touched.lock().clear();
-        if st.journal.as_ref().is_some_and(|j| j.len() > COMPACT_AT) {
+        if st
+            .journal
+            .as_ref()
+            .is_some_and(|j| j.lock().len() > COMPACT_AT)
+        {
             let header = Journal::header(c.org, c.lineage, self.branch.unwrap(), Some(id), epoch);
             let recs = st.dump(header);
-            st.journal.as_mut().unwrap().rewrite(&recs)?;
+            st.journal.as_ref().unwrap().lock().rewrite(&recs)?;
         }
         let mut packs_written = packs.written.clone();
         packs_written.extend(sink.seq.written.iter().copied());

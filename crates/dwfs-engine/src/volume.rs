@@ -333,7 +333,8 @@ pub(crate) struct State {
     pub touch: HashMap<Ino, u64>,
     seq: u64,
     open: HashMap<Ino, u32>,
-    pub journal: Option<Journal>,
+    /// Its own lock, so `fsync` waits only for writers, not readers.
+    pub journal: Option<Mutex<Journal>>,
     rules: Option<((Ino, u64, i64), Arc<Rules>)>,
 }
 
@@ -357,8 +358,8 @@ impl State {
     }
 
     pub fn log(&mut self, r: Rec) {
-        if let Some(j) = &mut self.journal {
-            j.append(&r);
+        if let Some(j) = &self.journal {
+            j.lock().append(&r);
         }
     }
 
@@ -1125,7 +1126,7 @@ impl Volume {
                             s.replay(&c, recs)?;
                         }
                         if ok && s.base == o.base {
-                            s.journal = Some(j);
+                            s.journal = Some(Mutex::new(j));
                             if s.epoch != epoch {
                                 s.log(Rec::Epoch { epoch });
                                 s.epoch = epoch;
@@ -1147,10 +1148,10 @@ impl Volume {
                         }
                     }
                     let mut s = fresh(&c, &mut prefetch)?;
-                    s.journal = Some(Journal::create(
+                    s.journal = Some(Mutex::new(Journal::create(
                         &jpath,
                         &Journal::header(o.org, o.lineage, branch, o.base, epoch),
-                    )?);
+                    )?));
                     if o.base.is_none() {
                         let now = now_ns();
                         s.put_inode(
@@ -1190,8 +1191,8 @@ impl Volume {
                     d.remove(ino);
                 }
             }
-            if let Some(j) = &mut s.journal {
-                j.sync()?;
+            if let Some(j) = &s.journal {
+                j.lock().sync()?;
             }
             st = Some(s);
         } else {
@@ -1520,7 +1521,7 @@ impl Volume {
             _ => return Err(Errno::Inval.into()),
         }
         let inline = matches!(&i.data, Data::Inline(_));
-        if inline && first > 0 {
+        if inline && first > 0 && i.size > 0 {
             st.make_dirty(c, ino, &i, 0, (0, 0))?;
         }
         for idx in first..=last {
@@ -1975,8 +1976,8 @@ impl Volume {
             return Ok(());
         }
         self.c.data()?.sync(ino)?;
-        if let Some(j) = &mut self.state.write().journal {
-            j.sync()?;
+        if let Some(j) = &self.state.read().journal {
+            j.lock().sync()?;
         }
         Ok(())
     }
@@ -1987,8 +1988,8 @@ impl Volume {
             return Ok(());
         }
         self.c.data()?.sync_all()?;
-        if let Some(j) = &mut self.state.write().journal {
-            j.sync()?;
+        if let Some(j) = &self.state.read().journal {
+            j.lock().sync()?;
         }
         Ok(())
     }
@@ -2080,8 +2081,8 @@ impl Drop for Volume {
         {
             tracing::error!(%e, "syncing data files at unmount");
         }
-        if let Some(j) = &mut self.state.get_mut().journal
-            && let Err(e) = j.sync()
+        if let Some(j) = &self.state.get_mut().journal
+            && let Err(e) = j.lock().sync()
         {
             tracing::error!(%e, "syncing the journal at unmount");
         }
