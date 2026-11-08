@@ -3,6 +3,7 @@
 mod auth;
 mod bootstrap;
 mod config;
+mod machines;
 mod node;
 mod remote;
 mod secrets;
@@ -244,6 +245,33 @@ enum Cmd {
     Etcd {
         #[command(subcommand)]
         cmd: EtcdCmd,
+    },
+    /// Machines: sandboxes with their own workspace (§14.8).
+    #[command(visible_alias = "machines")]
+    Machine {
+        #[command(subcommand)]
+        cmd: machines::MachineCmd,
+    },
+    /// Run a command in a machine, resuming it if it's stopped, and exit
+    /// with its code.
+    Bash {
+        /// The machine's ID or name.
+        machine: String,
+        /// Run as `bash -lc <cmd>`.
+        cmd: String,
+        /// Don't checkpoint the machine after it (checkpoints aren't taken yet
+        /// either way).
+        #[arg(long)]
+        no_commit: bool,
+        /// Retrying with the same key returns the first run's result and
+        /// never runs the command again.
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Worker hosts (§9.6).
+    Hosts {
+        #[command(subcommand)]
+        cmd: machines::HostsCmd,
     },
 }
 
@@ -787,6 +815,26 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             };
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
+        }
+        Cmd::Machine { .. } | Cmd::Hosts { .. } | Cmd::Bash { .. } => {
+            let session = open(cli.as_operator).await?;
+            let result = match cli.cmd {
+                Cmd::Machine { cmd } => machines::machine(&session, cmd)
+                    .await
+                    .map(|()| ExitCode::SUCCESS),
+                Cmd::Hosts { cmd } => machines::hosts(&session, cmd)
+                    .await
+                    .map(|()| ExitCode::SUCCESS),
+                Cmd::Bash {
+                    machine,
+                    cmd,
+                    no_commit,
+                    idempotency_key,
+                } => machines::bash(&session, &machine, &cmd, !no_commit, idempotency_key).await,
+                _ => unreachable!(),
+            };
+            session.close().await;
+            result
         }
         Cmd::Health { nodes } => {
             let session = open(cli.as_operator).await?;

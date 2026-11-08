@@ -30,7 +30,7 @@ pub use dial::{Allowed, dial, serve_dial};
 pub use enrolled::{EndpointSet, Enrolled, render as render_enrolled};
 pub use http_body_util::Full;
 pub use hyper::body::Incoming;
-pub use hyper::{Method, StatusCode};
+pub use hyper::{Method, StatusCode, header};
 pub use iroh::protocol::Router as ProtocolRouter;
 pub use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey, Signature, TransportAddr};
 pub use relay::Relay;

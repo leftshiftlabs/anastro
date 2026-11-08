@@ -1,0 +1,527 @@
+//! Machines and hosts (§14.8, §9.6): `anastroctl machine …`, `anastroctl
+//! bash`, `anastroctl hosts …`, over the cluster API.
+
+use std::process::ExitCode;
+
+use anastro_api_types::machines::{
+    BashEvent, BashResult, CreateMachine, Environment, Host, Machine, MachineState, OutputStream,
+};
+use anastro_iroh_transport::{API_ALPN, Method, build, header};
+use anyhow::{Context as _, bail};
+use clap::Subcommand;
+use http_body_util::BodyExt;
+use serde_json::json;
+use time::format_description::well_known::Rfc3339;
+use uuid::Uuid;
+
+use crate::remote::{self, Session};
+
+#[derive(Subcommand)]
+pub enum MachineCmd {
+    /// Create a machine in a project; it starts once it's placed on a host.
+    Create {
+        /// The project's ID.
+        #[arg(long)]
+        project: Uuid,
+        /// Boot this Nix flake output (default: the base image).
+        #[arg(long)]
+        nix: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        cpus: Option<u32>,
+        /// e.g. 4GiB.
+        #[arg(long, value_parser = size)]
+        memory: Option<u64>,
+        /// e.g. 20GiB.
+        #[arg(long, value_parser = size)]
+        disk: Option<u64>,
+        /// Attach it to this thread.
+        #[arg(long)]
+        thread: Option<Uuid>,
+        /// A host taint it may land on, e.g. controlplane:trusted-only.
+        #[arg(long = "toleration")]
+        tolerations: Vec<String>,
+        /// `KEY=VALUE` in every process's environment.
+        #[arg(long = "env", value_parser = env_pair)]
+        env: Vec<(String, String)>,
+    },
+    /// Machines in the projects you can see.
+    List {
+        #[arg(long)]
+        project: Option<Uuid>,
+        /// pending, running, stopped, failed, …
+        #[arg(long)]
+        state: Option<String>,
+        #[arg(long, conflicts_with = "unattached")]
+        attached: bool,
+        #[arg(long)]
+        unattached: bool,
+    },
+    /// One machine, by ID or name.
+    Get { machine: String },
+    /// Stop it and release its compute; it resumes on next use.
+    SpinDown { machine: String },
+    /// Start a stopped or failed machine again.
+    Resume { machine: String },
+    /// Destroy it and its disk.
+    Destroy { machine: String },
+    /// Hand it to a thread.
+    Attach {
+        machine: String,
+        #[arg(long)]
+        thread: Uuid,
+        /// Take it from the thread that holds it (project owners).
+        #[arg(long)]
+        force: bool,
+    },
+    /// Let go of it; it keeps running until it's spun down.
+    Detach { machine: String },
+    /// Send a signal to the commands running in it.
+    Signal {
+        machine: String,
+        /// Number, e.g. 2 (SIGINT) or 9 (SIGKILL).
+        #[arg(default_value_t = 2)]
+        signal: i32,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HostsCmd {
+    /// Hosts, their state and what their machines take.
+    List,
+    /// No new machine lands on it (taint draining:NoSchedule).
+    Cordon { host: String },
+    /// Let machines land on it again.
+    Uncordon { host: String },
+}
+
+fn size(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (n, unit) = s.split_at(split);
+    let n: u64 = n.parse().map_err(|_| format!("{s:?} is not a size"))?;
+    let shift = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 0,
+        "k" | "kib" => 10,
+        "m" | "mib" => 20,
+        "g" | "gib" => 30,
+        "t" | "tib" => 40,
+        u => return Err(format!("unknown unit {u:?}: use KiB, MiB, GiB or TiB")),
+    };
+    n.checked_shl(shift)
+        .filter(|v| v >> shift == n)
+        .ok_or_else(|| format!("{s:?} is too large"))
+}
+
+fn env_pair(s: &str) -> Result<(String, String), String> {
+    s.split_once('=')
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .ok_or_else(|| "expected KEY=VALUE".into())
+}
+
+/// A machine by ID, or by name among the machines you can see.
+async fn resolve(session: &Session, machine: &str) -> anyhow::Result<Uuid> {
+    if let Ok(id) = machine.parse() {
+        return Ok(id);
+    }
+    let all: Vec<Machine> = session
+        .call(None, Method::GET, "/v1/machines", None)
+        .await?;
+    let found: Vec<&Machine> = all.iter().filter(|m| m.name == machine).collect();
+    match found.as_slice() {
+        [m] => Ok(m.id),
+        [] => bail!("no machine named {machine:?}"),
+        _ => bail!("{} machines are named {machine:?}; use its ID", found.len()),
+    }
+}
+
+fn state(s: MachineState) -> String {
+    serde_json::to_value(s)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn gib(bytes: u64) -> String {
+    format!("{}GiB", bytes as f64 / f64::from(1 << 30))
+}
+
+fn print_machine(m: &Machine) -> anyhow::Result<()> {
+    println!("id           {}", m.id);
+    println!("name         {}", m.name);
+    println!("project      {}", m.project);
+    println!(
+        "state        {} (desired {})",
+        state(m.state),
+        serde_json::to_value(m.desired_state)?
+            .as_str()
+            .unwrap_or("")
+    );
+    println!("host         {}", m.node.as_deref().unwrap_or("-"));
+    println!(
+        "environment  {}",
+        match &m.environment {
+            Environment::Base => "base".to_owned(),
+            Environment::Nix { flake } => flake.clone(),
+        }
+    );
+    println!(
+        "resources    {} CPUs, {} memory, {} disk",
+        m.resources.cpus,
+        gib(m.resources.memory_bytes),
+        gib(m.resources.disk_bytes)
+    );
+    println!(
+        "thread       {}",
+        m.thread.map_or("-".into(), |t| t.to_string())
+    );
+    println!("owner        {}", m.owner);
+    println!(
+        "created by   {} {}",
+        serde_json::to_value(m.created_by.kind)?
+            .as_str()
+            .unwrap_or(""),
+        m.created_by.id
+    );
+    println!("ip           {}", m.ip.as_deref().unwrap_or("-"));
+    if let Some(e) = &m.error {
+        println!("error        {e}");
+    }
+    if let Some(t) = m.last_activity {
+        println!("last active  {}", t.format(&Rfc3339)?);
+    }
+    println!("created      {}", m.created_at.format(&Rfc3339)?);
+    Ok(())
+}
+
+pub async fn machine(session: &Session, cmd: MachineCmd) -> anyhow::Result<()> {
+    let lifecycle = async |machine: &str, action: &str| -> anyhow::Result<Machine> {
+        let id = resolve(session, machine).await?;
+        let path = match action {
+            "destroy" => format!("/v1/machines/{id}"),
+            _ => format!("/v1/machines/{id}/{action}"),
+        };
+        let method = if action == "destroy" {
+            Method::DELETE
+        } else {
+            Method::POST
+        };
+        session.call(None, method, &path, Some(&json!({}))).await
+    };
+    match cmd {
+        MachineCmd::Create {
+            project,
+            nix,
+            name,
+            cpus,
+            memory,
+            disk,
+            thread,
+            tolerations,
+            env,
+        } => {
+            let req = CreateMachine {
+                project,
+                name,
+                environment: nix.map(|flake| Environment::Nix { flake }),
+                cpus,
+                memory_bytes: memory,
+                disk_bytes: disk,
+                env: env.into_iter().collect(),
+                tolerations,
+                thread,
+            };
+            let m: Machine = session
+                .call(
+                    None,
+                    Method::POST,
+                    "/v1/machines",
+                    Some(&serde_json::to_value(&req)?),
+                )
+                .await?;
+            println!("{} {} ({})", m.id, m.name, state(m.state));
+        }
+        MachineCmd::List {
+            project,
+            state: wanted,
+            attached,
+            unattached,
+        } => {
+            let mut query = Vec::new();
+            if let Some(p) = project {
+                query.push(format!("project={p}"));
+            }
+            if let Some(s) = wanted {
+                query.push(format!("state={s}"));
+            }
+            if attached || unattached {
+                query.push(format!("attached={attached}"));
+            }
+            let path = if query.is_empty() {
+                "/v1/machines".to_owned()
+            } else {
+                format!("/v1/machines?{}", query.join("&"))
+            };
+            let machines: Vec<Machine> = session.call(None, Method::GET, &path, None).await?;
+            println!(
+                "{:<20} {:<11} {:<10} {:<36} {:<12} ID",
+                "NAME", "STATE", "HOST", "THREAD", "LAST ACTIVE"
+            );
+            let now = time::OffsetDateTime::now_utc();
+            for m in machines {
+                let idle = m.last_activity.map_or("-".into(), |t| ago(now - t));
+                println!(
+                    "{:<20} {:<11} {:<10} {:<36} {:<12} {}",
+                    m.name,
+                    state(m.state),
+                    m.node.as_deref().unwrap_or("-"),
+                    m.thread.map_or("-".into(), |t| t.to_string()),
+                    idle,
+                    m.id
+                );
+            }
+        }
+        MachineCmd::Get { machine } => {
+            let id = resolve(session, &machine).await?;
+            let m: Machine = session
+                .call(None, Method::GET, &format!("/v1/machines/{id}"), None)
+                .await?;
+            print_machine(&m)?;
+        }
+        MachineCmd::SpinDown { machine } => {
+            let m = lifecycle(&machine, "spin-down").await?;
+            println!("{}: spinning down ({})", m.name, state(m.state));
+        }
+        MachineCmd::Resume { machine } => {
+            let m = lifecycle(&machine, "resume").await?;
+            println!("{}: resuming ({})", m.name, state(m.state));
+        }
+        MachineCmd::Destroy { machine } => {
+            let m = lifecycle(&machine, "destroy").await?;
+            println!("{}: {}", m.name, state(m.state));
+        }
+        MachineCmd::Detach { machine } => {
+            let m = lifecycle(&machine, "detach").await?;
+            println!("{}: detached", m.name);
+        }
+        MachineCmd::Attach {
+            machine,
+            thread,
+            force,
+        } => {
+            let id = resolve(session, &machine).await?;
+            let m: Machine = session
+                .call(
+                    None,
+                    Method::POST,
+                    &format!("/v1/machines/{id}/attach"),
+                    Some(&json!({ "thread": thread, "force": force })),
+                )
+                .await?;
+            println!("{}: attached to {thread}", m.name);
+        }
+        MachineCmd::Signal { machine, signal } => {
+            let id = resolve(session, &machine).await?;
+            let () = session
+                .call(
+                    None,
+                    Method::POST,
+                    &format!("/v1/machines/{id}/signal"),
+                    Some(&json!({ "signal": signal })),
+                )
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+fn ago(d: time::Duration) -> String {
+    let s = d.whole_seconds().max(0);
+    match s {
+        0..60 => format!("{s}s ago"),
+        60..3600 => format!("{}m ago", s / 60),
+        3600..86400 => format!("{}h ago", s / 3600),
+        _ => format!("{}d ago", s / 86400),
+    }
+}
+
+/// `anastroctl bash`: run a command, streaming its output, and exit with its
+/// code.
+pub async fn bash(
+    session: &Session,
+    machine: &str,
+    cmd: &str,
+    commit: bool,
+    key: Option<String>,
+) -> anyhow::Result<ExitCode> {
+    let id = resolve(session, machine).await?;
+    let body = json!({ "cmd": cmd, "commit": commit, "idempotency_key": key });
+    let mut last = None;
+    for node in session.nodes(&[])? {
+        let client = match session.client(&node, API_ALPN).await {
+            Ok(c) => c,
+            Err(e) => {
+                last = Some(e);
+                continue;
+            }
+        };
+        let mut req = build(
+            Method::POST,
+            &format!("/v1/machines/{id}/bash"),
+            Some(serde_json::to_vec(&body)?),
+        )?;
+        req.headers_mut().insert(
+            header::ACCEPT,
+            header::HeaderValue::from_static("text/event-stream"),
+        );
+        let resp = client.send_streaming(req).await?;
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let bytes = resp.into_body().collect().await?.to_bytes();
+            bail!("{}: {}", node.name, remote::problem(status, &bytes));
+        }
+        return follow(resp.into_body()).await;
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("context has no nodes")))
+}
+
+/// Print `output` events as they come; the `result` decides the exit code.
+async fn follow(mut body: anastro_iroh_transport::Incoming) -> anyhow::Result<ExitCode> {
+    use std::io::Write as _;
+    let mut buf = String::new();
+    loop {
+        let Some(frame) = body.frame().await else {
+            bail!("the stream ended before the command did");
+        };
+        let Ok(data) = frame.context("reading the output")?.into_data() else {
+            continue;
+        };
+        buf.push_str(&String::from_utf8_lossy(&data));
+        while let Some(end) = buf.find("\n\n") {
+            let event: String = buf.drain(..end + 2).collect();
+            let data: String = event
+                .lines()
+                .filter_map(|l| l.strip_prefix("data:"))
+                .map(|l| l.strip_prefix(' ').unwrap_or(l))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if data.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<BashEvent>(&data)? {
+                BashEvent::Output { stream, data } => match stream {
+                    OutputStream::Stdout => {
+                        let mut out = std::io::stdout();
+                        out.write_all(data.as_bytes())?;
+                        out.flush()?;
+                    }
+                    OutputStream::Stderr => {
+                        let mut err = std::io::stderr();
+                        err.write_all(data.as_bytes())?;
+                        err.flush()?;
+                    }
+                },
+                BashEvent::Result(r) => return Ok(finish(&r)),
+            }
+        }
+    }
+}
+
+fn finish(r: &BashResult) -> ExitCode {
+    if r.replayed {
+        eprintln!("(the recorded result of run {})", r.run);
+    }
+    if let Some(fs) = &r.fs_after {
+        eprintln!("fs_after {fs}");
+    }
+    if r.interrupted {
+        eprintln!(
+            "interrupted: {}",
+            r.error.as_deref().unwrap_or("the host went away")
+        );
+        return ExitCode::from(255);
+    }
+    match (r.exit_code, r.signal) {
+        (Some(code), _) => ExitCode::from(code.clamp(0, 255) as u8),
+        (None, Some(sig)) => {
+            eprintln!("killed by signal {sig}");
+            ExitCode::from((128 + sig).clamp(0, 255) as u8)
+        }
+        (None, None) => ExitCode::FAILURE,
+    }
+}
+
+pub async fn hosts(session: &Session, cmd: HostsCmd) -> anyhow::Result<()> {
+    match cmd {
+        HostsCmd::List => {
+            let hosts: Vec<Host> = session.call(None, Method::GET, "/v1/hosts", None).await?;
+            println!(
+                "{:<12} {:<12} {:<9} {:<14} {:<18} TAINTS",
+                "NODE", "STATE", "MACHINES", "CPUS", "MEMORY"
+            );
+            for h in hosts {
+                let inv = h.inventory.as_ref();
+                let state = format!(
+                    "{}{}",
+                    serde_json::to_value(h.state)?.as_str().unwrap_or(""),
+                    if h.cordoned { ",cordoned" } else { "" }
+                );
+                println!(
+                    "{:<12} {:<12} {:<9} {:<14} {:<18} {}",
+                    h.node,
+                    state,
+                    h.machines,
+                    format!("{}/{}", h.allocated.cpus, inv.map_or(0, |i| i.cpus)),
+                    format!(
+                        "{}/{}",
+                        gib(h.allocated.memory_bytes),
+                        gib(inv.map_or(0, |i| i.memory_bytes))
+                    ),
+                    if h.taints.is_empty() {
+                        "-".into()
+                    } else {
+                        h.taints.join(",")
+                    }
+                );
+            }
+        }
+        HostsCmd::Cordon { host } => {
+            let h: Host = session
+                .call(
+                    None,
+                    Method::POST,
+                    &format!("/v1/hosts/{host}/cordon"),
+                    None,
+                )
+                .await?;
+            println!("{}: cordoned; its machines keep running", h.node);
+        }
+        HostsCmd::Uncordon { host } => {
+            let h: Host = session
+                .call(
+                    None,
+                    Method::POST,
+                    &format!("/v1/hosts/{host}/uncordon"),
+                    None,
+                )
+                .await?;
+            println!("{}: uncordoned", h.node);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes() {
+        assert_eq!(size("4GiB"), Ok(4 << 30));
+        assert_eq!(size("512M"), Ok(512 << 20));
+        assert_eq!(size("1024"), Ok(1024));
+        assert!(size("4XB").is_err());
+        assert!(size("99999999999999TiB").is_err());
+    }
+}

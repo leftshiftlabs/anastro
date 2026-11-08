@@ -184,12 +184,12 @@ async fn running(db: &Db, id: Uuid, principal: &Principal) -> Result<db::Machine
                     ),
                 ));
             }
-            _ if m.desired_state != "running" || state(&m.state) == MachineState::Failed => {
-                if !resumed {
-                    db::request(db, id, Request::Resume, &principal.subject()).await?;
-                    resumed = true;
-                    continue;
-                }
+            _ if !resumed
+                && (m.desired_state != "running" || state(&m.state) == MachineState::Failed) =>
+            {
+                db::request(db, id, Request::Resume, &principal.subject()).await?;
+                resumed = true;
+                continue;
             }
             _ => {}
         }
