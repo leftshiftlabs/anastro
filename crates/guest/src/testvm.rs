@@ -106,9 +106,12 @@ impl TestVm {
             .arg(&cfg.kernel)
             .args(["--cmdline", &cfg.cmdline])
             .arg("--disk")
-            .arg(format!("path={},readonly=on", cfg.rootfs.display()));
+            .arg(format!(
+                "path={},readonly=on,image_type=raw",
+                cfg.rootfs.display()
+            ));
         if let Some(disk) = &cfg.disk {
-            cmd.arg(format!("path={}", disk.display()));
+            cmd.arg(format!("path={},image_type=raw", disk.display()));
         }
         cmd.args(["--cpus", &format!("boot={}", cfg.cpus)])
             .args(["--memory", &format!("size={}M,shared=on", cfg.memory_mib)])
@@ -134,21 +137,32 @@ impl TestVm {
             vsock,
             console,
         };
+        let logs = |vm: &Self, last: Option<anyhow::Error>| {
+            let read = |f: &str| std::fs::read_to_string(cfg.run_dir.join(f)).unwrap_or_default();
+            format!(
+                "last error: {last:?}\n--- cloud-hypervisor ---\n{}{}\n--- virtiofsd ---\n{}\n--- console ---\n{}",
+                read("cloud-hypervisor.log"),
+                read("cloud-hypervisor.err"),
+                read("virtiofsd.log"),
+                vm.console()
+            )
+        };
         let deadline = Instant::now() + Duration::from_secs(60);
+        let mut last = None;
         loop {
             if let Some(status) = vm.ch.try_wait()? {
                 bail!(
-                    "cloud-hypervisor exited ({status}) before the agent answered:\n{}\n{}",
-                    std::fs::read_to_string(cfg.run_dir.join("cloud-hypervisor.err"))
-                        .unwrap_or_default(),
-                    vm.console()
+                    "cloud-hypervisor exited ({status}) before the agent answered\n{}",
+                    logs(&vm, last)
                 );
             }
-            if let Ok(Ok(_)) = timeout(Duration::from_secs(2), vm.ping()).await {
-                return Ok(vm);
+            match timeout(Duration::from_secs(2), vm.ping()).await {
+                Ok(Ok(_)) => return Ok(vm),
+                Ok(Err(e)) => last = Some(e),
+                Err(_) => last = Some(anyhow::anyhow!("ping timed out")),
             }
             if Instant::now() > deadline {
-                bail!("the agent didn't answer in 60s:\n{}", vm.console());
+                bail!("the agent didn't answer in 60s\n{}", logs(&vm, last));
             }
             sleep(Duration::from_millis(200)).await;
         }

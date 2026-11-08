@@ -109,3 +109,11 @@ vm-test name:
 # Same VMs with a Python REPL: start_all(), cp1.shell_interact(), cp1.crash(), test_script() ...
 vm-repl name:
     nix run .#vmTests.{{name}}.driverInteractive -- --keep-vm-state
+
+# Boot the guest image under Cloud Hypervisor in a container with /dev/kvm (Colima) and check anastro-guest.
+kvm-test:
+    nix/guest/kvm.sh test
+
+# Run a static Linux binary from <dir> in the KVM container (crates/guest/src/testvm.rs boots guests there).
+kvm-run dir *cmd:
+    nix/guest/kvm.sh run {{dir}} {{cmd}}
