@@ -372,7 +372,7 @@ pub async fn org_cmd(session: &Session, flag: Option<&str>, cmd: OrgCmd) -> anyh
                     })
                     .unwrap_or_else(|| e.type_.clone());
                 println!(
-                    "{} {:<44} {}",
+                    "{} {:<52} {}",
                     e.created_at.format(&Rfc3339)?,
                     e.subject,
                     what.trim_end()

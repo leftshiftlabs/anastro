@@ -51,6 +51,7 @@ pub struct Org {
     pub name: String,
     /// Every user has one personal org, which only they belong to (§18.8).
     pub personal: bool,
+    #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     /// The caller's role in it, when they have one.
     pub role: Option<String>,
@@ -72,6 +73,7 @@ pub struct Member {
     pub user_id: Uuid,
     pub name: String,
     pub role: String,
+    #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }
 
@@ -90,6 +92,7 @@ pub struct Project {
     pub id: Uuid,
     pub org_id: Uuid,
     pub name: String,
+    #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }
 
@@ -115,6 +118,7 @@ pub struct ServiceAccount {
     pub name: String,
     /// An org role, or a project role when it belongs to a project.
     pub role: String,
+    #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }
 
@@ -141,6 +145,7 @@ pub struct ServiceAccountToken {
     /// A bearer token (`Authorization: Bearer …`). Shown once; only its hash
     /// is kept.
     pub token: String,
+    #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
 }
 
@@ -155,5 +160,6 @@ pub struct AuditEvent {
     pub subject: String,
     #[schema(value_type = Object)]
     pub payload: serde_json::Value,
+    #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }
