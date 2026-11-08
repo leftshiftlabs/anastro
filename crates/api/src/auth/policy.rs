@@ -27,6 +27,10 @@ pub const ROLES: &[(&str, Option<&str>)] = &[
     ("cluster:operator", Some("cluster:viewer")),
     ("cluster:viewer", None),
     ("node", None),
+    // Thread tokens (§18.6), only where an operation lists it.
+    ("thread", None),
+    // The agents sidecar on this node (§14.9).
+    ("agents", None),
 ];
 
 fn header(source: &str) -> String {
@@ -119,11 +123,13 @@ entity Role in [Role];
 entity User in [Role];
 entity Node in [Role];
 entity Operator in [Role];
+entity Thread in [Role];
+entity Agents in [Role];
 entity Anonymous;
 entity Cluster;
 
 action {} appliesTo {{
-  principal: [User, Node, Operator, Anonymous],
+  principal: [User, Node, Operator, Thread, Agents, Anonymous],
   resource: [Cluster],
 }};
 ",
@@ -197,6 +203,16 @@ impl Policies {
             Principal::Operator { key } => {
                 let who = uid("Operator", key);
                 let parents = HashSet::from([uid("Role", "cluster:admin")]);
+                (who.clone(), Some(Entity::new_no_attrs(who, parents)))
+            }
+            Principal::Thread { id, .. } => {
+                let who = uid("Thread", &id.to_string());
+                let parents = HashSet::from([uid("Role", "thread")]);
+                (who.clone(), Some(Entity::new_no_attrs(who, parents)))
+            }
+            Principal::Agents => {
+                let who = uid("Agents", "agents");
+                let parents = HashSet::from([uid("Role", "agents")]);
                 (who.clone(), Some(Entity::new_no_attrs(who, parents)))
             }
         };

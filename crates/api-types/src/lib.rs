@@ -1,5 +1,7 @@
 //! Request and response types shared by the server and generated clients.
 
+pub mod threads;
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -65,6 +67,12 @@ pub enum WhoAmI {
     },
     Node {
         name: String,
+    },
+    /// A thread's token (§18.6): the sidecar, acting for the thread's user.
+    Thread {
+        id: Uuid,
+        project: Uuid,
+        acting_as: Uuid,
     },
 }
 

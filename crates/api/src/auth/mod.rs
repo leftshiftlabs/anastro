@@ -40,6 +40,16 @@ pub enum Principal {
     Operator {
         key: String,
     },
+    /// A thread token (§17.4, §18.6): the agents sidecar calling for a thread,
+    /// with no more than its acting-as user's access. Only operations whose
+    /// `x-roles` list `thread` admit it.
+    Thread {
+        id: Uuid,
+        project: Uuid,
+        acting_as: Uuid,
+    },
+    /// The agents sidecar on this node, over the socket only it can reach (§14.9).
+    Agents,
 }
 
 impl From<Identity> for Principal {
@@ -68,6 +78,8 @@ impl Principal {
             Self::User { id, .. } => format!("user:{id}"),
             Self::Node { name } => format!("node:{name}"),
             Self::Operator { key } => format!("operator:{key}"),
+            Self::Thread { id, .. } => format!("thread:{id}"),
+            Self::Agents => "agents".into(),
         }
     }
 }
@@ -102,6 +114,18 @@ pub fn parse_snapshot(text: &str) -> anyhow::Result<Snapshot> {
             Ok((id, identity))
         })
         .collect()
+}
+
+/// Marks requests that came in on apid's agents socket (§14.9).
+#[derive(Debug, Clone, Copy)]
+pub struct AgentsSocket;
+
+fn bearer(req: &Request) -> Option<&str> {
+    req.headers()
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
 }
 
 #[derive(Clone)]
@@ -139,6 +163,7 @@ pub(crate) async fn gate(
             .is_some_and(|ops| ops.borrow().contains(id))
     };
     let principal = match (peer, &gate.identities) {
+        _ if req.extensions().get::<AgentsSocket>().is_some() => Principal::Agents,
         (Some(id), _) if operator(&id) => Principal::Operator {
             key: id.to_string(),
         },
@@ -157,6 +182,22 @@ pub(crate) async fn gate(
             .get(&id)
             .cloned()
             .map_or(Principal::Anonymous, Principal::from),
+        (None, Identities::Db(db)) => match bearer(&req) {
+            Some(token) => match anastro_db::threads::identify_token(db, token).await {
+                Ok(Some(t)) => Principal::Thread {
+                    id: t.thread,
+                    project: t.project,
+                    acting_as: t.acting_as,
+                },
+                Ok(None) => Principal::Anonymous,
+                Err(e) => {
+                    tracing::error!(error = %e, "resolving a thread token");
+                    return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "database unavailable")
+                        .into_response();
+                }
+            },
+            None => Principal::Anonymous,
+        },
         _ => Principal::Anonymous,
     };
 
@@ -202,8 +243,12 @@ async fn audit(
         Principal::User { device, .. } => Some(device.as_str()),
         _ => None,
     };
+    let acting_as = match principal {
+        Principal::Thread { acting_as, .. } => Some(*acting_as),
+        _ => None,
+    };
     let Some(db) = &gate.audit else {
-        tracing::info!(subject = %principal.subject(), operation, decision, status, device, "audit");
+        tracing::info!(subject = %principal.subject(), operation, decision, status, device, ?acting_as, "audit");
         return;
     };
     let payload = serde_json::json!({
@@ -211,6 +256,7 @@ async fn audit(
         "decision": decision,
         "status": status,
         "device": device,
+        "acting_as": acting_as,
     });
     let written = async {
         let mut conn = db.write().await?;

@@ -112,7 +112,12 @@ async fn thread_tokens_act_as_the_user_while_they_may_edit(pool: PgPool) {
     member(&pool, p, alice, "viewer").await;
     assert_eq!(threads::identify_token(&db, &token).await.unwrap(), None);
     member(&pool, p, alice, "editor").await;
-    assert!(threads::identify_token(&db, &token).await.unwrap().is_some());
+    assert!(
+        threads::identify_token(&db, &token)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     // A takeover revokes the old tokens; new ones act as the new user.
     assert!(threads::take_over(&db, t.id, owner).await.unwrap());

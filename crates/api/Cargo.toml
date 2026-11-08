@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+anastro-agents-client.workspace = true
 anastro-api-types.workspace = true
 anastro-config.workspace = true
 anastro-db.workspace = true
@@ -33,6 +34,7 @@ utoipa-scalar.workspace = true
 sqlx.workspace = true
 tower.workspace = true
 http-body-util = "0.1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 [lints]
 workspace = true

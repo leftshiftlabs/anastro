@@ -3,6 +3,7 @@
 mod auth;
 mod nodes;
 mod system;
+pub mod threads;
 
 use anastro_db::Db;
 use axum::http::StatusCode;
@@ -18,6 +19,7 @@ use crate::{ApiError, AppState};
         (name = "system", description = "Health and version"),
         (name = "auth", description = "Who you are, and your devices"),
         (name = "cluster", description = "Control-plane nodes"),
+        (name = "threads", description = "Threads: conversations run by the agents sidecar (§14)"),
     ),
     components(schemas(anastro_api_types::Problem))
 )]
@@ -28,6 +30,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(system::router())
         .merge(auth::router())
         .merge(nodes::router())
+        .merge(threads::router())
 }
 
 fn db(state: &AppState) -> Result<&Db, ApiError> {

@@ -117,7 +117,7 @@ pub async fn create(db: &Db, new: NewThread<'_>) -> Result<Thread, sqlx::Error> 
         serde_json::json!({ "project": new.project_id, "by": new.user, "forked_from": new.forked_from.map(|f| f.0) }),
     )
     .await?;
-    let thread = fetch(&mut *tx, id).await?.expect("just inserted");
+    let thread = fetch(&mut tx, id).await?.expect("just inserted");
     tx.commit().await?;
     Ok(thread)
 }
@@ -351,13 +351,12 @@ pub async fn machines_at(
     for _ in 0..1024 {
         convs.push(current);
         uppers.push(upper);
-        let record: Option<(String,)> = sqlx::query_as(
-            "select record from pi.conversations where session_id = $1 and id = $2",
-        )
-        .bind(session)
-        .bind(current)
-        .fetch_optional(&mut *conn)
-        .await?;
+        let record: Option<(String,)> =
+            sqlx::query_as("select record from pi.conversations where session_id = $1 and id = $2")
+                .bind(session)
+                .bind(current)
+                .fetch_optional(&mut *conn)
+                .await?;
         let parent = record
             .and_then(|(r,)| serde_json::from_str::<serde_json::Value>(&r).ok())
             .and_then(|r| {
@@ -418,4 +417,3 @@ pub async fn add_allow_rule(
     }
     tx.commit().await
 }
-

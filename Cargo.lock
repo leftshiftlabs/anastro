@@ -128,6 +128,7 @@ dependencies = [
 name = "anastro-api"
 version = "0.1.0"
 dependencies = [
+ "anastro-agents-client",
  "anastro-api-types",
  "anastro-config",
  "anastro-db",
@@ -139,6 +140,7 @@ dependencies = [
  "futures",
  "http-body-util",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -245,6 +247,7 @@ dependencies = [
 name = "anastrod"
 version = "0.1.0"
 dependencies = [
+ "anastro-agents-client",
  "anastro-api",
  "anastro-api-types",
  "anastro-config",

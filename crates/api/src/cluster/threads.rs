@@ -1,0 +1,844 @@
+//! Threads (§14, §15.5): apid keeps their metadata and decides who may do
+//! what; the agents sidecar runs them (§14.9), called through the client
+//! generated from `api/openapi/agents.json`.
+//!
+//! Project roles aren't in the Cedar policies yet, so these operations are
+//! `authenticated` and each handler checks the caller's role on the thread's
+//! project (§18.5): viewer to read, editor to steer, owner to add allow rules.
+
+use anastro_agents_client as agents;
+use anastro_api_types::Problem;
+use anastro_api_types::threads::{
+    Approval, ApprovalStatus, Branch, CreateThread, DecideApproval, Decision, Fork, Forked,
+    MachineAtEntry, Rollback, RolledBack, SendMessage, Steer, SteerMode, Submitted, Thread,
+    ThreadAccess, ThreadDetail, ThreadEntries, ThreadEntry, ThreadStatus, ThreadToken,
+};
+use anastro_db::Db;
+use anastro_db::threads::{self as db_threads, NewThread, ProjectRole};
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::Response;
+use axum::{Extension, Json};
+use serde::Deserialize;
+use utoipa::IntoParams;
+use utoipa_axum::{router::OpenApiRouter, routes};
+use uuid::Uuid;
+
+use super::db;
+use crate::auth::Principal;
+use crate::{ApiError, AppState};
+
+pub fn router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(create_thread, list_threads))
+        .routes(routes!(get_thread))
+        .routes(routes!(archive_thread))
+        .routes(routes!(send_message))
+        .routes(routes!(steer_thread))
+        .routes(routes!(decide_approval))
+        .routes(routes!(rollback_thread))
+        .routes(routes!(fork_thread))
+        .routes(routes!(abort_thread))
+        .routes(routes!(retry_thread))
+        .routes(routes!(take_over_thread))
+        .routes(routes!(thread_entries))
+        .routes(routes!(thread_events))
+        .routes(routes!(mint_thread_token))
+}
+
+/// The sidecar on this node, and what new threads default to.
+#[derive(Clone)]
+pub struct Agents {
+    pub client: agents::Client,
+    /// `[threads] default_access`.
+    pub default_access: ThreadAccess,
+}
+
+fn sidecar(state: &AppState) -> Result<&Agents, ApiError> {
+    state
+        .agents
+        .as_ref()
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "threads aren't enabled"))
+}
+
+fn from_agents(e: agents::Error) -> ApiError {
+    match e {
+        agents::Error::Status { status, problem } => {
+            let detail = problem
+                .and_then(|p| p.detail)
+                .unwrap_or_else(|| "the agents sidecar refused".into());
+            let status = match status {
+                400 | 404 | 409 => StatusCode::from_u16(status).expect("valid"),
+                _ => StatusCode::SERVICE_UNAVAILABLE,
+            };
+            ApiError::new(status, detail)
+        }
+        agents::Error::Http(e) => {
+            tracing::warn!(error = %e, "calling the agents sidecar");
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the agents sidecar is unavailable",
+            )
+        }
+    }
+}
+
+/// Threads are steered by people: thread tokens and machine principals can't.
+fn person(principal: &Principal) -> Result<Uuid, ApiError> {
+    match principal {
+        Principal::User { id, .. } => Ok(*id),
+        _ => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "only people use the thread API",
+        )),
+    }
+}
+
+async fn authorize(
+    db: &Db,
+    user: Uuid,
+    project: Uuid,
+    min: ProjectRole,
+) -> Result<ProjectRole, ApiError> {
+    match db_threads::project_role(db, user, project).await? {
+        // Not a member: as if it didn't exist.
+        None => Err(ApiError::new(StatusCode::NOT_FOUND, "no such project")),
+        Some(r) if r < min => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            format!("needs {min:?} on the project").to_lowercase(),
+        )),
+        Some(r) => Ok(r),
+    }
+}
+
+async fn thread_for(
+    state: &AppState,
+    principal: &Principal,
+    id: Uuid,
+    min: ProjectRole,
+) -> Result<(db_threads::Thread, Uuid, ProjectRole), ApiError> {
+    let user = person(principal)?;
+    let db = db(state)?;
+    let thread = db_threads::get(db, id)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such thread"))?;
+    match authorize(db, user, thread.project_id, min).await {
+        Err(e) if e.status == StatusCode::NOT_FOUND => {
+            Err(ApiError::new(StatusCode::NOT_FOUND, "no such thread"))
+        }
+        r => Ok((thread, user, r?)),
+    }
+}
+
+fn access(s: &str) -> ThreadAccess {
+    if s == "full" {
+        ThreadAccess::Full
+    } else {
+        ThreadAccess::Supervised
+    }
+}
+
+fn status(s: &str) -> ThreadStatus {
+    match s {
+        "running" => ThreadStatus::Running,
+        "waiting" => ThreadStatus::Waiting,
+        "failed" => ThreadStatus::Failed,
+        "archived" => ThreadStatus::Archived,
+        _ => ThreadStatus::Idle,
+    }
+}
+
+fn thread(t: &db_threads::Thread, live: Option<&str>) -> Thread {
+    Thread {
+        id: t.id,
+        project: t.project_id,
+        title: t.title.clone(),
+        acting_as: t.acting_as,
+        created_by: t.created_by,
+        access: access(&t.access),
+        model: t.model.clone(),
+        status: if t.archived_at.is_some() {
+            ThreadStatus::Archived
+        } else {
+            live.or(t.status.as_deref())
+                .map_or(ThreadStatus::Starting, status)
+        },
+        forked_from: t.forked_from,
+        forked_at_entry: t.forked_at_entry,
+        created_at: t.created_at,
+        archived_at: t.archived_at,
+    }
+}
+
+fn approval(a: agents::Approval) -> Approval {
+    Approval {
+        id: a.id,
+        tool: a.tool,
+        summary: a.summary,
+        args: serde_json::Value::Object(a.args),
+        status: match a.status {
+            agents::ApprovalStatus::Pending => ApprovalStatus::Pending,
+            agents::ApprovalStatus::Approved => ApprovalStatus::Approved,
+            agents::ApprovalStatus::Denied => ApprovalStatus::Denied,
+        },
+        requested_at: a.requested_at,
+        decided_by: a.decided_by,
+    }
+}
+
+fn live_status(s: agents::ThreadStateStatus) -> &'static str {
+    match s {
+        agents::ThreadStateStatus::Idle => "idle",
+        agents::ThreadStateStatus::Running => "running",
+        agents::ThreadStateStatus::Waiting => "waiting",
+        agents::ThreadStateStatus::Failed => "failed",
+        agents::ThreadStateStatus::Archived => "archived",
+    }
+}
+
+fn detail(t: &db_threads::Thread, s: Option<agents::ThreadState>) -> ThreadDetail {
+    match s {
+        Some(s) => ThreadDetail {
+            thread: thread(t, Some(live_status(s.status))),
+            conversation_id: Some(s.conversation_id),
+            pending_approvals: s.pending_approvals.into_iter().map(approval).collect(),
+            branches: s
+                .branches
+                .into_iter()
+                .map(|b| Branch {
+                    conversation_id: b.conversation_id,
+                    left_at_entry: b.left_at_entry,
+                })
+                .collect(),
+            run_failure: s.run_failure,
+        },
+        None => ThreadDetail {
+            thread: thread(t, None),
+            conversation_id: t.conversation_id,
+            pending_approvals: Vec::new(),
+            branches: Vec::new(),
+            run_failure: None,
+        },
+    }
+}
+
+fn machines(m: Vec<db_threads::MachineAt>) -> Vec<MachineAtEntry> {
+    m.into_iter()
+        .map(|m| MachineAtEntry {
+            machine: m.machine_id,
+            snapshot: m.snapshot_id,
+            entry: m.entry_id,
+        })
+        .collect()
+}
+
+/// Start a thread in a project. It has no machines until it (or you) makes or attaches one (§14.1).
+#[utoipa::path(
+    post,
+    path = "/v1/threads",
+    tag = "threads",
+    operation_id = "create_thread",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    request_body = CreateThread,
+    responses(
+        (status = 201, body = ThreadDetail),
+        (status = 403, body = Problem),
+        (status = 404, description = "No such project", body = Problem),
+        (status = 503, body = Problem),
+    )
+)]
+async fn create_thread(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Json(req): Json<CreateThread>,
+) -> Result<(StatusCode, Json<ThreadDetail>), ApiError> {
+    let user = person(&principal)?;
+    let db = db(&state)?;
+    let sidecar = sidecar(&state)?;
+    authorize(db, user, req.project, ProjectRole::Editor).await?;
+    let access = req.access.unwrap_or(sidecar.default_access);
+    let t = db_threads::create(
+        db,
+        NewThread {
+            project_id: req.project,
+            title: req.title.trim(),
+            user,
+            access: match access {
+                ThreadAccess::Full => "full",
+                ThreadAccess::Supervised => "supervised",
+            },
+            model: req.model.as_deref(),
+            forked_from: None,
+        },
+    )
+    .await?;
+    let created = sidecar
+        .client
+        .create_thread(&agents::CreateThread {
+            thread_id: t.id,
+            project_id: t.project_id,
+            access: match access {
+                ThreadAccess::Full => agents::CreateThreadAccess::Full,
+                ThreadAccess::Supervised => agents::CreateThreadAccess::Supervised,
+            },
+            model: req.model,
+            message: req.message,
+            request_id: Some(format!("create:{}", t.id)),
+        })
+        .await;
+    match created {
+        Ok(s) => Ok((StatusCode::CREATED, Json(detail(&t, Some(s))))),
+        Err(e) => {
+            db_threads::forget(db, t.id).await?;
+            Err(from_agents(e))
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct ListQuery {
+    project: Uuid,
+    /// Include archived threads.
+    #[serde(default)]
+    archived: bool,
+    /// At most this many, newest first (default 100, at most 500).
+    limit: Option<i64>,
+}
+
+/// A project's threads, newest first.
+#[utoipa::path(
+    get,
+    path = "/v1/threads",
+    tag = "threads",
+    operation_id = "list_threads",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    params(ListQuery),
+    responses((status = 200, body = Vec<Thread>), (status = 404, body = Problem))
+)]
+async fn list_threads(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Query(q): Query<ListQuery>,
+) -> Result<Json<Vec<Thread>>, ApiError> {
+    let user = person(&principal)?;
+    let db = db(&state)?;
+    authorize(db, user, q.project, ProjectRole::Viewer).await?;
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let list = db_threads::list(db, q.project, q.archived, limit).await?;
+    Ok(Json(list.iter().map(|t| thread(t, None)).collect()))
+}
+
+/// A thread with its live state: status, pending approvals, side branches.
+#[utoipa::path(
+    get,
+    path = "/v1/threads/{id}",
+    tag = "threads",
+    operation_id = "get_thread",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    params(("id" = Uuid, Path)),
+    responses((status = 200, body = ThreadDetail), (status = 404, body = Problem))
+)]
+async fn get_thread(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ThreadDetail>, ApiError> {
+    let (t, ..) = thread_for(&state, &principal, id, ProjectRole::Viewer).await?;
+    // Without the sidecar, what Postgres last heard from it.
+    let live = match &state.agents {
+        Some(a) => a.client.thread_state(&id).await.ok(),
+        None => None,
+    };
+    Ok(Json(detail(&t, live)))
+}
+
+/// Archive a thread: its work stops and its tokens are revoked (§14.2).
+#[utoipa::path(
+    post,
+    path = "/v1/threads/{id}/archive",
+    tag = "threads",
+    operation_id = "archive_thread",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    params(("id" = Uuid, Path)),
+    responses((status = 200, body = ThreadDetail), (status = 404, body = Problem))
+)]
+async fn archive_thread(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ThreadDetail>, ApiError> {
+    let (_, user, _) = thread_for(&state, &principal, id, ProjectRole::Editor).await?;
+    let db = db(&state)?;
+    db_threads::archive(db, id, user).await?;
+    let live = sidecar(&state)?
+        .client
+        .archive(&id)
+        .await
+        .map_err(from_agents)?;
+    let t = db_threads::get(db, id)
+        .await?
+        .expect("archived, not deleted");
+    Ok(Json(detail(&t, Some(live))))
+}
+
+/// Send a message. It starts work if the thread is idle, and runs after the current work otherwise.
+#[utoipa::path(
+    post,
+    path = "/v1/threads/{id}/messages",
+    tag = "threads",
+    operation_id = "send_message",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    params(("id" = Uuid, Path)),
+    request_body = SendMessage,
+    responses((status = 200, body = Submitted), (status = 404, body = Problem), (status = 409, body = Problem))
+)]
+async fn send_message(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<SendMessage>,
+) -> Result<Json<Submitted>, ApiError> {
+    thread_for(&state, &principal, id, ProjectRole::Editor).await?;
+    submit(&state, id, req.message, SteerMode::Queue, req.request_id).await
+}
+
+/// Steer the running work (§14.6): after the current tool round, interrupting it, or queued.
+#[utoipa::path(
+    post,
+    path = "/v1/threads/{id}/steer",
+    tag = "threads",
+    operation_id = "steer_thread",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    params(("id" = Uuid, Path)),
+    request_body = Steer,
+    responses((status = 200, body = Submitted), (status = 404, body = Problem), (status = 409, body = Problem))
+)]
+async fn steer_thread(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<Steer>,
+) -> Result<Json<Submitted>, ApiError> {
+    thread_for(&state, &principal, id, ProjectRole::Editor).await?;
+    submit(&state, id, req.message, req.mode, req.request_id).await
+}
+
+async fn submit(
+    state: &AppState,
+    id: Uuid,
+    message: String,
+    mode: SteerMode,
+    request_id: Option<String>,
+) -> Result<Json<Submitted>, ApiError> {
+    let r = sidecar(state)?
+        .client
+        .submit(
+            &id,
+            &agents::Submit {
+                message,
+                mode: match mode {
+                    SteerMode::NextRound => agents::SubmitMode::NextRound,
+                    SteerMode::Interrupt => agents::SubmitMode::Interrupt,
+                    SteerMode::Queue => agents::SubmitMode::Queue,
+                },
+                request_id,
+            },
+        )
+        .await
+        .map_err(from_agents)?;
+    Ok(Json(Submitted {
+        submission_id: r.submission_id,
+    }))
+}
+
+/// Decide on a pending approval (§14.6). A person with at least `editor` on
+/// the project decides, never a thread (§18.6); `remember` adds a project
+/// "always allow" rule for the command, which takes `owner`.
+#[utoipa::path(
+    post,
+    path = "/v1/threads/{id}/approvals/{approval}",
+    tag = "threads",
+    operation_id = "decide_approval",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    params(("id" = Uuid, Path), ("approval" = String, Path)),
+    request_body = DecideApproval,
+    responses(
+        (status = 200, body = Approval),
+        (status = 400, description = "`remember` applies to bash commands", body = Problem),
+        (status = 403, body = Problem),
+        (status = 404, body = Problem),
+        (status = 409, description = "Already decided, or no longer waiting", body = Problem),
+    )
+)]
+async fn decide_approval(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path((id, approval_id)): Path<(Uuid, String)>,
+    Json(req): Json<DecideApproval>,
+) -> Result<Json<Approval>, ApiError> {
+    let (t, user, role) = thread_for(&state, &principal, id, ProjectRole::Editor).await?;
+    let sidecar = sidecar(&state)?;
+    if req.remember {
+        if role < ProjectRole::Owner {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "allow rules are project settings: needs owner",
+            ));
+        }
+        let live = sidecar
+            .client
+            .thread_state(&id)
+            .await
+            .map_err(from_agents)?;
+        let pending = live
+            .pending_approvals
+            .iter()
+            .find(|a| a.id == approval_id)
+            .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "that approval isn't pending"))?;
+        let command = match (pending.tool.as_str(), pending.args.get("command")) {
+            ("bash", Some(serde_json::Value::String(c))) => c.clone(),
+            _ => {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "remember applies to bash commands",
+                ));
+            }
+        };
+        db_threads::add_allow_rule(db(&state)?, t.project_id, "bash", &command, user).await?;
+    }
+    let a = sidecar
+        .client
+        .decide(
+            &id,
+            &approval_id,
+            &agents::Decision {
+                decision: match req.decision {
+                    Decision::Approve => agents::DecisionDecision::Approved,
+                    Decision::Deny => agents::DecisionDecision::Denied,
+                },
+                decided_by: format!("user:{user}"),
+            },
+        )
+        .await
+        .map_err(from_agents)?;
+    Ok(Json(approval(a)))
+}
+
+/// Roll the conversation back to an entry (§14.7). The entries after it stay
+/// a side branch, which `branch` rolls forward onto. Returns each machine's
+/// snapshot as of the entry, for restoring the machines.
+#[utoipa::path(
+    post,
+    path = "/v1/threads/{id}/rollback",
+    tag = "threads",
+    operation_id = "rollback_thread",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    params(("id" = Uuid, Path)),
+    request_body = Rollback,
+    responses((status = 200, body = RolledBack), (status = 400, body = Problem), (status = 404, body = Problem))
+)]
+async fn rollback_thread(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<Rollback>,
+) -> Result<Json<RolledBack>, ApiError> {
+    let (t, ..) = thread_for(&state, &principal, id, ProjectRole::Editor).await?;
+    let r = sidecar(&state)?
+        .client
+        .rollback(
+            &id,
+            &agents::Rollback {
+                to_entry: req.to_entry,
+                conversation_id: req.branch,
+            },
+        )
+        .await
+        .map_err(from_agents)?;
+    let at =
+        db_threads::machines_at(db(&state)?, r.session_id, r.conversation_id, req.to_entry).await?;
+    let state = agents::ThreadState {
+        thread_id: r.thread_id,
+        session_id: r.session_id,
+        conversation_id: r.conversation_id,
+        status: match r.status {
+            agents::RollbackStateStatus::Idle => agents::ThreadStateStatus::Idle,
+            agents::RollbackStateStatus::Running => agents::ThreadStateStatus::Running,
+            agents::RollbackStateStatus::Waiting => agents::ThreadStateStatus::Waiting,
+            agents::RollbackStateStatus::Failed => agents::ThreadStateStatus::Failed,
+            agents::RollbackStateStatus::Archived => agents::ThreadStateStatus::Archived,
+        },
+        run_failure: r.run_failure,
+        pending_approvals: r.pending_approvals,
+        branches: r.branches,
+    };
+    Ok(Json(RolledBack {
+        thread: detail(&t, Some(state)),
+        previous_conversation_id: r.previous_conversation_id,
+        machines: machines(at),
+    }))
+}
+
+/// A new thread from this one's log up to an entry (§14.7), acting as you.
+/// Returns the machines attached at that entry and their snapshots, for
+/// recreating them for the new thread.
+#[utoipa::path(
+    post,
+    path = "/v1/threads/{id}/fork",
+    tag = "threads",
+    operation_id = "fork_thread",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    params(("id" = Uuid, Path)),
+    request_body = Fork,
+    responses((status = 201, body = Forked), (status = 400, body = Problem), (status = 404, body = Problem))
+)]
+async fn fork_thread(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<Fork>,
+) -> Result<(StatusCode, Json<Forked>), ApiError> {
+    let (source, user, _) = thread_for(&state, &principal, id, ProjectRole::Editor).await?;
+    let db = db(&state)?;
+    let title = req.title.unwrap_or_else(|| source.title.clone());
+    let t = db_threads::create(
+        db,
+        NewThread {
+            project_id: source.project_id,
+            title: &title,
+            user,
+            access: &source.access,
+            model: source.model.as_deref(),
+            forked_from: Some((id, req.at_entry)),
+        },
+    )
+    .await?;
+    let forked = sidecar(&state)?
+        .client
+        .fork(
+            &id,
+            &agents::Fork {
+                at_entry: req.at_entry,
+                thread_id: t.id,
+                model: source.model.clone(),
+            },
+        )
+        .await;
+    let s = match forked {
+        Ok(s) => s,
+        Err(e) => {
+            db_threads::forget(db, t.id).await?;
+            return Err(from_agents(e));
+        }
+    };
+    let at = match source.conversation_id {
+        Some(conversation) => {
+            db_threads::machines_at(db, s.session_id, conversation, req.at_entry).await?
+        }
+        None => Vec::new(),
+    };
+    Ok((
+        StatusCode::CREATED,
+        Json(Forked {
+            thread: detail(&t, Some(s)),
+            machines: machines(at),
+        }),
+    ))
+}
+
+/// Stop the thread's current work and withdraw what was queued.
+#[utoipa::path(
+    post,
+    path = "/v1/threads/{id}/abort",
+    tag = "threads",
+    operation_id = "abort_thread",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    params(("id" = Uuid, Path)),
+    responses((status = 200, body = ThreadDetail), (status = 404, body = Problem))
+)]
+async fn abort_thread(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ThreadDetail>, ApiError> {
+    let (t, ..) = thread_for(&state, &principal, id, ProjectRole::Editor).await?;
+    let s = sidecar(&state)?
+        .client
+        .abort(&id)
+        .await
+        .map_err(from_agents)?;
+    Ok(Json(detail(&t, Some(s))))
+}
+
+/// Continue a run that ended without an answer (a model error, a crash, a turn limit).
+#[utoipa::path(
+    post,
+    path = "/v1/threads/{id}/retry",
+    tag = "threads",
+    operation_id = "retry_thread",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    params(("id" = Uuid, Path)),
+    responses((status = 200, body = Submitted), (status = 404, body = Problem), (status = 409, description = "The thread is busy", body = Problem))
+)]
+async fn retry_thread(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Submitted>, ApiError> {
+    thread_for(&state, &principal, id, ProjectRole::Editor).await?;
+    let r = sidecar(&state)?
+        .client
+        .retry(&id)
+        .await
+        .map_err(from_agents)?;
+    Ok(Json(Submitted {
+        submission_id: r.submission_id,
+    }))
+}
+
+/// Take the thread over: from now on it, and its machines, act as you (§18.6).
+#[utoipa::path(
+    post,
+    path = "/v1/threads/{id}/takeover",
+    tag = "threads",
+    operation_id = "take_over_thread",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    params(("id" = Uuid, Path)),
+    responses((status = 200, body = Thread), (status = 404, body = Problem), (status = 409, description = "Archived", body = Problem))
+)]
+async fn take_over_thread(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Thread>, ApiError> {
+    let (_, user, _) = thread_for(&state, &principal, id, ProjectRole::Editor).await?;
+    let db = db(&state)?;
+    if !db_threads::take_over(db, id, user).await? {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "the thread is archived",
+        ));
+    }
+    let t = db_threads::get(db, id).await?.expect("still there");
+    Ok(Json(thread(&t, None)))
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct EntriesQuery {
+    /// Entries before this one, newest first.
+    before: Option<i64>,
+    /// Entries after this one, oldest first.
+    after: Option<i64>,
+    /// Default 50, at most 500.
+    limit: Option<i64>,
+    /// A side branch (`branches[].conversation_id`) instead of the current one.
+    branch: Option<i64>,
+}
+
+/// A page of the thread's log, including side branches by `branch` (§15.5).
+#[utoipa::path(
+    get,
+    path = "/v1/threads/{id}/entries",
+    tag = "threads",
+    operation_id = "thread_entries",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    params(("id" = Uuid, Path), EntriesQuery),
+    responses((status = 200, body = ThreadEntries), (status = 404, body = Problem))
+)]
+async fn thread_entries(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Query(q): Query<EntriesQuery>,
+) -> Result<Json<ThreadEntries>, ApiError> {
+    thread_for(&state, &principal, id, ProjectRole::Viewer).await?;
+    let page = sidecar(&state)?
+        .client
+        .entries(
+            &id,
+            q.before,
+            q.after,
+            Some(q.limit.unwrap_or(50).clamp(1, 500)),
+            q.branch,
+        )
+        .await
+        .map_err(from_agents)?;
+    Ok(Json(ThreadEntries {
+        entries: page
+            .entries
+            .into_iter()
+            .map(|e| ThreadEntry {
+                conversation_id: e.conversation_id,
+                entry: serde_json::Value::Object(e.entry),
+            })
+            .collect(),
+        next_before: page.next_before,
+        next_after: page.next_after,
+    }))
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct EventsQuery {
+    /// Send the log's entries after this one first.
+    after: Option<i64>,
+}
+
+/// The thread's events as Server-Sent Events: `entry` (a new log entry:
+/// `{conversation_id, entry}`), `live` (streaming model output and running
+/// tool output) and `status` (the `AgentsThreadState` the sidecar reports).
+#[utoipa::path(
+    get,
+    path = "/v1/threads/{id}/events",
+    tag = "threads",
+    operation_id = "thread_events",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    params(("id" = Uuid, Path), EventsQuery),
+    responses(
+        (status = 200, content_type = "text/event-stream", body = String),
+        (status = 404, body = Problem),
+    )
+)]
+async fn thread_events(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Query(q): Query<EventsQuery>,
+) -> Result<Response, ApiError> {
+    thread_for(&state, &principal, id, ProjectRole::Viewer).await?;
+    let upstream = sidecar(&state)?
+        .client
+        .events(&id, q.after)
+        .await
+        .map_err(from_agents)?;
+    Ok(Response::builder()
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from_stream(upstream.bytes_stream()))
+        .expect("valid response"))
+}
+
+/// A thread token (§17.4) for the agents sidecar, which calls the cluster API
+/// and the inference gateway with it while it drives the thread. Only the
+/// sidecar's socket reaches this.
+#[utoipa::path(
+    post,
+    path = "/v1/threads/{id}/token",
+    tag = "threads",
+    operation_id = "mint_thread_token",
+    extensions(("x-roles" = json!(["agents"]))),
+    params(("id" = Uuid, Path)),
+    responses((status = 200, body = ThreadToken), (status = 404, description = "No such thread, or archived", body = Problem))
+)]
+async fn mint_thread_token(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ThreadToken>, ApiError> {
+    let (token, expires_at) = db_threads::mint_token(db(&state)?, id)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such thread"))?;
+    Ok(Json(ThreadToken { token, expires_at }))
+}

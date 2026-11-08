@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+anastro-agents-client.workspace = true
 anastro-api.workspace = true
 anastro-api-types.workspace = true
 anastro-config.workspace = true

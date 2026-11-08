@@ -19,6 +19,8 @@ pub use problem::ApiError;
 #[derive(Clone)]
 pub struct AppState {
     pub db: Option<Db>,
+    /// The agents sidecar on this node; without it the thread API is unavailable (§14.9).
+    pub agents: Option<cluster::threads::Agents>,
 }
 
 pub struct ServeOptions {

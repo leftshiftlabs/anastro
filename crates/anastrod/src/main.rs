@@ -21,7 +21,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Role {
     /// Cluster API, dwfs/1, inference gateway and UI.
-    Apid(apid::Args),
+    Apid(Box<apid::Args>),
     /// Node API, config apply, service supervision, upgrades.
     Machined(Box<machined::Args>),
     /// Scheduler, reconcilers, DWFS GC and repacking (leader only).
@@ -49,7 +49,7 @@ async fn main() -> anyhow::Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     match cli.role {
-        Role::Apid(args) => apid::run(args).await,
+        Role::Apid(args) => apid::run(*args).await,
         Role::Relay(args) => relay::run(args).await,
         Role::Machined(args) => machined::run(*args).await,
         other => {

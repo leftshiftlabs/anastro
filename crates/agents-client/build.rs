@@ -169,7 +169,10 @@ fn operation(
         match p["in"].as_str() {
             Some("path") => {
                 let _ = write!(args, ", {}: &{}", ident(name), borrowed(&ty));
-                url = format!("{url}.replace(\"{{{name}}}\", &{}.to_string())", ident(name));
+                url = format!(
+                    "{url}.replace(\"{{{name}}}\", &{}.to_string())",
+                    ident(name)
+                );
             }
             Some("query") => {
                 let _ = write!(args, ", {}: Option<{ty}>", ident(name));
@@ -200,7 +203,11 @@ fn operation(
     let _ = writeln!(
         out,
         "        let {}req = self.http.request(reqwest::Method::{}, format!(\"{{}}{{}}\", self.base, {url}));",
-        if query.is_empty() && body.is_null() { "" } else { "mut " },
+        if query.is_empty() && body.is_null() {
+            ""
+        } else {
+            "mut "
+        },
         method.to_uppercase()
     );
     for q in &query {

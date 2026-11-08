@@ -125,6 +125,7 @@ pub async fn whoami(session: &Session) -> anyhow::Result<()> {
             short(&device)
         ),
         WhoAmI::Node { name } => println!("node {name}"),
+        WhoAmI::Thread { id, acting_as, .. } => println!("thread {id}, acting as {acting_as}"),
     }
     Ok(())
 }

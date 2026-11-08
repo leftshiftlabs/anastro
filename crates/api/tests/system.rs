@@ -5,7 +5,13 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 async fn get(path: &str) -> (StatusCode, serde_json::Value) {
-    let app = app(AppState { db: None }, ServeOptions { ui_dir: None });
+    let app = app(
+        AppState {
+            db: None,
+            agents: None,
+        },
+        ServeOptions { ui_dir: None },
+    );
     let res = app
         .oneshot(Request::get(path).body(Body::empty()).unwrap())
         .await

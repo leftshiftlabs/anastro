@@ -168,11 +168,20 @@ pub struct ExecRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ExecEvent {
-    Stdout { data: String },
-    Stderr { data: String },
+    Stdout {
+        data: String,
+    },
+    Stderr {
+        data: String,
+    },
     /// `code` is null if the process was killed by a signal.
-    Exit { code: Option<i32>, signal: Option<i32> },
-    Error { message: String },
+    Exit {
+        code: Option<i32>,
+        signal: Option<i32>,
+    },
+    Error {
+        message: String,
+    },
 }
 
 /// `GET /v1/machines/{id}/terminal?rows=&cols=` on `anastro/host/1` upgrades

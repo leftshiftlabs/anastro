@@ -54,6 +54,24 @@ pub struct Args {
     /// Serve the web UI from this directory.
     #[arg(long, env = "ANASTRO_UI_DIR")]
     ui_dir: Option<PathBuf>,
+
+    /// The anastro-agents sidecar on this node, which runs threads (§14.9).
+    /// Without it the thread API answers 503.
+    #[arg(long, env = "ANASTRO_AGENTS_URL")]
+    agents_url: Option<String>,
+
+    /// Unix socket for the agents sidecar: it mints thread tokens here (§17.4).
+    /// Whoever can connect is trusted as the sidecar, so only its group may.
+    #[arg(long, env = "ANASTRO_AGENTS_SOCKET")]
+    agents_socket: Option<PathBuf>,
+
+    /// `[threads] default_access` for new threads.
+    #[arg(
+        long,
+        env = "ANASTRO_THREADS_DEFAULT_ACCESS",
+        default_value = "supervised"
+    )]
+    threads_default_access: String,
 }
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
@@ -90,7 +108,20 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     };
 
     let app = anastro_api::app(
-        AppState { db: db.clone() },
+        AppState {
+            db: db.clone(),
+            agents: args
+                .agents_url
+                .as_ref()
+                .map(|url| anastro_api::cluster::threads::Agents {
+                    client: anastro_agents_client::Client::new(url),
+                    default_access: if args.threads_default_access == "full" {
+                        anastro_api_types::threads::ThreadAccess::Full
+                    } else {
+                        anastro_api_types::threads::ThreadAccess::Supervised
+                    },
+                }),
+        },
         ServeOptions {
             ui_dir: args.ui_dir,
         },
@@ -129,6 +160,20 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         None => None,
     };
 
+    let agents = match &args.agents_socket {
+        Some(path) => {
+            let listener = bind_shared(path)?;
+            tracing::info!(socket = %path.display(), "serving the agents sidecar");
+            let app = app
+                .clone()
+                .layer(axum::Extension(anastro_api::auth::AgentsSocket));
+            Some(tokio::spawn(
+                async move { axum::serve(listener, app).await },
+            ))
+        }
+        None => None,
+    };
+
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("binding {}", args.listen))?;
@@ -137,6 +182,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         .with_graceful_shutdown(crate::shutdown_signal())
         .await?;
     for task in [forwarded, control].into_iter().flatten() {
+        task.abort();
+    }
+    if let Some(task) = agents {
         task.abort();
     }
     Ok(())
@@ -155,6 +203,18 @@ async fn migrate_later(db: anastro_db::Db) {
             Err(e) => tracing::error!(error = %e, "running migrations"),
         }
     }
+}
+
+/// A Unix socket in a directory only apid and the agents sidecar can enter
+/// (the directory's mode and group decide; the socket itself is open).
+fn bind_shared(path: &Path) -> anyhow::Result<tokio::net::UnixListener> {
+    let listener = bind_private(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
+    }
+    Ok(listener)
 }
 
 /// A Unix socket only apid's user and root can reach.

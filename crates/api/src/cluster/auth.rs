@@ -49,8 +49,17 @@ async fn whoami(Extension(principal): Extension<Principal>) -> Json<WhoAmI> {
             device,
         },
         Principal::Node { name } => WhoAmI::Node { name },
-        // Only the node API admits operator keys.
-        Principal::Operator { .. } => WhoAmI::Anonymous,
+        Principal::Thread {
+            id,
+            project,
+            acting_as,
+        } => WhoAmI::Thread {
+            id,
+            project,
+            acting_as,
+        },
+        // Only the node API admits operator keys; the agents socket isn't a caller with an identity.
+        Principal::Operator { .. } | Principal::Agents => WhoAmI::Anonymous,
     })
 }
 

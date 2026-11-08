@@ -4,18 +4,35 @@ entity Role in [Role];
 entity User in [Role];
 entity Node in [Role];
 entity Operator in [Role];
+entity Thread in [Role];
+entity Agents in [Role];
 entity Anonymous;
 entity Cluster;
 
-action "approve_device_login",
+action "abort_thread",
+  "approve_device_login",
+  "archive_thread",
+  "create_thread",
+  "decide_approval",
   "device_login_status",
+  "fork_thread",
+  "get_thread",
   "health",
   "list_devices",
   "list_nodes",
+  "list_threads",
+  "mint_thread_token",
+  "retry_thread",
   "revoke_device",
+  "rollback_thread",
+  "send_message",
   "start_device_login",
+  "steer_thread",
+  "take_over_thread",
+  "thread_entries",
+  "thread_events",
   "version",
   "whoami" appliesTo {
-  principal: [User, Node, Operator, Anonymous],
+  principal: [User, Node, Operator, Thread, Agents, Anonymous],
   resource: [Cluster],
 };

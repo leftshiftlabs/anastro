@@ -1,0 +1,210 @@
+//! Threads (§14, §15.5).
+
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadAccess {
+    /// Tool calls that need approval pause for a person (§18.6).
+    #[default]
+    Supervised,
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadStatus {
+    /// Created; the sidecar hasn't reported on it yet.
+    Starting,
+    Idle,
+    Running,
+    /// Paused on an approval.
+    Waiting,
+    /// The last run ended without an answer; `/retry` continues it.
+    Failed,
+    Archived,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Thread {
+    pub id: Uuid,
+    pub project: Uuid,
+    pub title: String,
+    /// Whose access the thread uses (§18.6).
+    pub acting_as: Uuid,
+    pub created_by: Uuid,
+    pub access: ThreadAccess,
+    pub model: Option<String>,
+    pub status: ThreadStatus,
+    pub forked_from: Option<Uuid>,
+    pub forked_at_entry: Option<i64>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub archived_at: Option<OffsetDateTime>,
+}
+
+/// A thread with its live state.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ThreadDetail {
+    pub thread: Thread,
+    /// The Pi conversation that is the thread's current branch.
+    pub conversation_id: Option<i64>,
+    pub pending_approvals: Vec<Approval>,
+    /// Branches rollbacks left behind, oldest first (§14.7).
+    pub branches: Vec<Branch>,
+    /// Why the last run ended without an answer.
+    pub run_failure: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Branch {
+    pub conversation_id: i64,
+    /// The entry the thread was rolled back to when it left this branch.
+    pub left_at_entry: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    Pending,
+    Approved,
+    Denied,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Approval {
+    pub id: String,
+    pub tool: String,
+    /// What is being approved: the command, or the machine and action.
+    pub summary: String,
+    #[schema(value_type = Object)]
+    pub args: serde_json::Value,
+    pub status: ApprovalStatus,
+    /// Milliseconds since the epoch.
+    pub requested_at: i64,
+    pub decided_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CreateThread {
+    pub project: Uuid,
+    #[serde(default)]
+    pub title: String,
+    /// Start the thread on this message.
+    pub message: Option<String>,
+    /// The model to ask the inference gateway for; the sidecar's default otherwise.
+    pub model: Option<String>,
+    /// Defaults to `[threads] default_access`.
+    pub access: Option<ThreadAccess>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SendMessage {
+    pub message: String,
+    /// Retries with the same ID are admitted once.
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerMode {
+    /// Joins the running work after the current tool round.
+    #[default]
+    NextRound,
+    /// Interrupts running commands (SIGINT, then SIGKILL after `steer_grace`), then delivers the message.
+    Interrupt,
+    /// Runs after the current work finishes.
+    Queue,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Steer {
+    pub message: String,
+    #[serde(default)]
+    pub mode: SteerMode,
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Submitted {
+    pub submission_id: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    Approve,
+    Deny,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DecideApproval {
+    pub decision: Decision,
+    /// Always allow this command (or action) in the project. Project owners only.
+    #[serde(default)]
+    pub remember: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Rollback {
+    pub to_entry: i64,
+    /// A side branch to roll forward onto (`branches[].conversation_id`); the current branch by default.
+    pub branch: Option<i64>,
+}
+
+/// A machine's files as of an entry: its latest checkpoint link at or before it (§14.5).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct MachineAtEntry {
+    pub machine: Uuid,
+    pub snapshot: String,
+    pub entry: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RolledBack {
+    pub thread: ThreadDetail,
+    /// The branch the thread left, now a side branch.
+    pub previous_conversation_id: i64,
+    /// Each machine's snapshot as of `to_entry`, to restore (§14.7).
+    pub machines: Vec<MachineAtEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Fork {
+    pub at_entry: i64,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Forked {
+    pub thread: ThreadDetail,
+    /// The machines attached at `at_entry` and their snapshots, to recreate for the new thread (§14.7).
+    pub machines: Vec<MachineAtEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ThreadEntry {
+    pub conversation_id: i64,
+    /// Pi Durable's entry record: `id`, `kind`, `data`, `model` (messages).
+    #[schema(value_type = Object)]
+    pub entry: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ThreadEntries {
+    pub entries: Vec<ThreadEntry>,
+    /// Pass as `before` for the next (older) page.
+    pub next_before: Option<i64>,
+    pub next_after: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ThreadToken {
+    pub token: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+}
