@@ -399,7 +399,7 @@ async fn the_github_app_and_git_credentials(pool: PgPool) {
     let list = c
         .ok(
             Method::GET,
-            &format!("/v1/orgs/acme/github/installations"),
+            "/v1/orgs/acme/github/installations",
             c.carol,
             None,
         )
