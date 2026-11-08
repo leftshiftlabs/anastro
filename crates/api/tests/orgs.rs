@@ -628,8 +628,9 @@ async fn machines_resolve_to_their_project(pool: PgPool) {
     let anastro_db::machines::Created::Created(machine) = anastro_db::machines::create(
         &db,
         anastro_db::machines::NewMachine {
+            id: uuid::Uuid::now_v7(),
             project_id: project.id,
-            name: None,
+            name: "m".into(),
             owner_id: alice,
             creator_kind: "user",
             creator_id: alice,
@@ -640,6 +641,7 @@ async fn machines_resolve_to_their_project(pool: PgPool) {
             disk_bytes: 1 << 30,
             env: Default::default(),
             tolerations: vec![],
+            workspace: None,
         },
         "test",
     )

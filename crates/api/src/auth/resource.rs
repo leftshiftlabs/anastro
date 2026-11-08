@@ -162,7 +162,9 @@ pub async fn resolve(db: &Db, kind: Kind, key: &str) -> Result<Option<Resource>,
 /// The roles a principal holds at a resource: its role in the resource's org,
 /// and in its project when it has one. Org owners and admins act as owners
 /// of every project in their org (§18.5); cluster roles grant nothing here
-/// (§18.8).
+/// (§18.8). A thread holds its acting-as user's project role, as `owner`
+/// for an org owner or admin, in its own project only, and no org role
+/// (§18.6).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Access {
     /// `owner`, `admin`, `member` or `viewer`.
@@ -262,6 +264,26 @@ pub async fn access(
                 ..Access::default()
             },
         }),
+        Principal::Thread {
+            project, acting_as, ..
+        } if resource.project == Some(*project) => {
+            let owns = matches!(
+                orgs::org_role(db, resource.org, *acting_as)
+                    .await?
+                    .as_deref(),
+                Some("owner" | "admin")
+            );
+            let project = if owns {
+                Some("owner".to_owned())
+            } else {
+                orgs::project_role(db, *project, *acting_as).await?
+            };
+            Ok(Access {
+                org: None,
+                project,
+                in_project,
+            })
+        }
         _ => Ok(Access {
             in_project,
             ..Access::default()
@@ -294,7 +316,8 @@ pub async fn require(
 
 /// The projects `principal` can see, for list endpoints: those they're a
 /// member of, and all of an org they own or administer. With `org`, that
-/// org's only. Machine principals see none.
+/// org's only. A thread sees its own project, while its acting-as user
+/// does; other machine principals see none.
 pub async fn visible_projects(
     db: &Db,
     principal: &Principal,
@@ -309,6 +332,13 @@ pub async fn visible_projects(
             project: *project,
             role,
         },
+        Principal::Thread {
+            project, acting_as, ..
+        } => {
+            let mut seen = orgs::visible_projects(db, Viewer::User(*acting_as), org).await?;
+            seen.retain(|p| p.id == *project);
+            return Ok(seen);
+        }
         _ => return Ok(Vec::new()),
     };
     orgs::visible_projects(db, viewer, org).await

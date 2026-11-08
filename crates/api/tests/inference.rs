@@ -1106,3 +1106,88 @@ async fn two_nodes_refresh_a_rotating_login_once(pool: PgPool) {
         .collect();
     assert_eq!(tokens, ["Bearer access-1", "Bearer access-1"]);
 }
+
+/// The agents sidecar calls the gateway with its thread token (§14.9,
+/// §17.4): the thread's org's accounts, usage on the thread, for as long as
+/// the token holds.
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn the_sidecars_thread_tokens_reach_the_gateway(pool: PgPool) {
+    let c = Cluster::new(pool.clone(), 1).await;
+    let owner = user(&pool, "owner").await;
+    let acme = org(&pool, "acme", &[(&owner, "owner")]).await;
+    let (status, body) = c
+        .call(Method::POST, "/v1/inference/accounts", Some(owner.key),
+              Some(json!({ "kind": "openai-api-key", "api_key": OPENAI_KEY, "base_url": format!("{}/v1", c.base) })))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let project = Uuid::now_v7();
+    sqlx::query("insert into auth.projects (id, org_id, name) values ($1, $2, 'api')")
+        .bind(project)
+        .bind(acme)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let db = Db::from(pool.clone());
+    let thread = anastro_db::threads::create(
+        &db,
+        anastro_db::threads::NewThread {
+            project_id: project,
+            title: "t",
+            user: owner.id,
+            access: "full",
+            model: None,
+            forked_from: None,
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    let (token, _) = anastro_db::threads::mint_token(&db, thread)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let chat = json!({ "model": "gpt-test", "stream": true,
+                       "messages": [{ "role": "user", "content": "ping" }] });
+    let (status, _, body) = c
+        .gateway("/v1/inference/chat/completions", &token, &[], chat.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let usage = c.usage(1).await;
+    assert_eq!(
+        usage[0],
+        ("gpt-test".into(), 9, 2, "ok".into(), Some(thread))
+    );
+    let (principal, project_id): (String, Option<Uuid>) =
+        sqlx::query_as("select principal, project_id from inference.usage")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (principal, project_id),
+        (format!("thread:{thread}"), Some(project))
+    );
+
+    // Revoked for the thread: refused, as a gateway token would be.
+    sqlx::query("insert into inference.revocations (subject, revoked_before) values ($1, now())")
+        .bind(format!("thread:{thread}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, _, _) = c
+        .gateway("/v1/inference/chat/completions", &token, &[], chat.clone())
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // Archived: its tokens stop working.
+    sqlx::query("delete from inference.revocations")
+        .execute(&pool)
+        .await
+        .unwrap();
+    anastro_db::threads::archive(&db, thread, owner.id)
+        .await
+        .unwrap();
+    let (status, _, _) = c
+        .gateway("/v1/inference/chat/completions", &token, &[], chat)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}

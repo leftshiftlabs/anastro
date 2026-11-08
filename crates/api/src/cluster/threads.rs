@@ -2,9 +2,10 @@
 //! what; the agents sidecar runs them (§14.9), called through the client
 //! generated from `api/openapi/agents.json`.
 //!
-//! Project roles aren't in the Cedar policies yet, so these operations are
-//! `authenticated` and each handler checks the caller's role on the thread's
-//! project (§18.5): viewer to read, editor to steer, owner to add allow rules.
+//! A thread resolves to its project, whose roles decide (`x-resource`,
+//! §18.5): viewer to read, editor to steer, approve, roll back and fork,
+//! owner to add allow rules. Threads are steered by people: thread tokens
+//! can't call these.
 
 use anastro_agents_client as agents;
 use anastro_api_types::Problem;
@@ -13,8 +14,7 @@ use anastro_api_types::threads::{
     MachineAtEntry, Rollback, RolledBack, SendMessage, Steer, SteerMode, Submitted, Thread,
     ThreadAccess, ThreadDetail, ThreadEntries, ThreadEntry, ThreadStatus, ThreadToken,
 };
-use anastro_db::Db;
-use anastro_db::threads::{self as db_threads, NewThread, ProjectRole};
+use anastro_db::threads::{self as db_threads, NewThread};
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
@@ -26,7 +26,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use super::db;
-use crate::auth::Principal;
+use crate::auth::{Access, Principal};
 use crate::{ApiError, AppState};
 
 pub fn router() -> OpenApiRouter<AppState> {
@@ -95,40 +95,17 @@ fn person(principal: &Principal) -> Result<Uuid, ApiError> {
     }
 }
 
-async fn authorize(
-    db: &Db,
-    user: Uuid,
-    project: Uuid,
-    min: ProjectRole,
-) -> Result<ProjectRole, ApiError> {
-    match db_threads::project_role(db, user, project).await? {
-        // Not a member: as if it didn't exist.
-        None => Err(ApiError::new(StatusCode::NOT_FOUND, "no such project")),
-        Some(r) if r < min => Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            format!("needs {min:?} on the project").to_lowercase(),
-        )),
-        Some(r) => Ok(r),
-    }
-}
-
+/// The thread the gate resolved, and the person calling.
 async fn thread_for(
     state: &AppState,
     principal: &Principal,
     id: Uuid,
-    min: ProjectRole,
-) -> Result<(db_threads::Thread, Uuid, ProjectRole), ApiError> {
+) -> Result<(db_threads::Thread, Uuid), ApiError> {
     let user = person(principal)?;
-    let db = db(state)?;
-    let thread = db_threads::get(db, id)
+    let thread = db_threads::get(db(state)?, id)
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such thread"))?;
-    match authorize(db, user, thread.project_id, min).await {
-        Err(e) if e.status == StatusCode::NOT_FOUND => {
-            Err(ApiError::new(StatusCode::NOT_FOUND, "no such thread"))
-        }
-        r => Ok((thread, user, r?)),
-    }
+    Ok((thread, user))
 }
 
 fn access(s: &str) -> ThreadAccess {
@@ -239,7 +216,10 @@ fn machines(m: Vec<db_threads::MachineAt>) -> Vec<MachineAtEntry> {
     path = "/v1/threads",
     tag = "threads",
     operation_id = "create_thread",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "project", "body": "project" })),
+    ),
     request_body = CreateThread,
     responses(
         (status = 201, body = ThreadDetail),
@@ -256,7 +236,6 @@ async fn create_thread(
     let user = person(&principal)?;
     let db = db(&state)?;
     let sidecar = sidecar(&state)?;
-    authorize(db, user, req.project, ProjectRole::Editor).await?;
     let access = req.access.unwrap_or(sidecar.default_access);
     let t = db_threads::create(
         db,
@@ -313,7 +292,10 @@ struct ListQuery {
     path = "/v1/threads",
     tag = "threads",
     operation_id = "list_threads",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(
+        ("x-roles" = json!(["project:viewer"])),
+        ("x-resource" = json!({ "kind": "project", "query": "project" })),
+    ),
     params(ListQuery),
     responses((status = 200, body = Vec<Thread>), (status = 404, body = Problem))
 )]
@@ -322,9 +304,8 @@ async fn list_threads(
     Extension(principal): Extension<Principal>,
     Query(q): Query<ListQuery>,
 ) -> Result<Json<Vec<Thread>>, ApiError> {
-    let user = person(&principal)?;
+    person(&principal)?;
     let db = db(&state)?;
-    authorize(db, user, q.project, ProjectRole::Viewer).await?;
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
     let list = db_threads::list(db, q.project, q.archived, limit).await?;
     Ok(Json(list.iter().map(|t| thread(t, None)).collect()))
@@ -336,7 +317,10 @@ async fn list_threads(
     path = "/v1/threads/{id}",
     tag = "threads",
     operation_id = "get_thread",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(
+        ("x-roles" = json!(["project:viewer"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
     params(("id" = Uuid, Path)),
     responses((status = 200, body = ThreadDetail), (status = 404, body = Problem))
 )]
@@ -345,7 +329,7 @@ async fn get_thread(
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ThreadDetail>, ApiError> {
-    let (t, ..) = thread_for(&state, &principal, id, ProjectRole::Viewer).await?;
+    let (t, ..) = thread_for(&state, &principal, id).await?;
     // Without the sidecar, what Postgres last heard from it.
     let live = match &state.agents {
         Some(a) => a.client.thread_state(&id).await.ok(),
@@ -360,7 +344,10 @@ async fn get_thread(
     path = "/v1/threads/{id}/archive",
     tag = "threads",
     operation_id = "archive_thread",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
     params(("id" = Uuid, Path)),
     responses((status = 200, body = ThreadDetail), (status = 404, body = Problem))
 )]
@@ -369,7 +356,7 @@ async fn archive_thread(
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ThreadDetail>, ApiError> {
-    let (_, user, _) = thread_for(&state, &principal, id, ProjectRole::Editor).await?;
+    let (_, user) = thread_for(&state, &principal, id).await?;
     let db = db(&state)?;
     db_threads::archive(db, id, user).await?;
     let live = sidecar(&state)?
@@ -389,7 +376,10 @@ async fn archive_thread(
     path = "/v1/threads/{id}/messages",
     tag = "threads",
     operation_id = "send_message",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
     params(("id" = Uuid, Path)),
     request_body = SendMessage,
     responses((status = 200, body = Submitted), (status = 404, body = Problem), (status = 409, body = Problem))
@@ -400,7 +390,7 @@ async fn send_message(
     Path(id): Path<Uuid>,
     Json(req): Json<SendMessage>,
 ) -> Result<Json<Submitted>, ApiError> {
-    thread_for(&state, &principal, id, ProjectRole::Editor).await?;
+    thread_for(&state, &principal, id).await?;
     submit(&state, id, req.message, SteerMode::Queue, req.request_id).await
 }
 
@@ -410,7 +400,10 @@ async fn send_message(
     path = "/v1/threads/{id}/steer",
     tag = "threads",
     operation_id = "steer_thread",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
     params(("id" = Uuid, Path)),
     request_body = Steer,
     responses((status = 200, body = Submitted), (status = 404, body = Problem), (status = 409, body = Problem))
@@ -421,7 +414,7 @@ async fn steer_thread(
     Path(id): Path<Uuid>,
     Json(req): Json<Steer>,
 ) -> Result<Json<Submitted>, ApiError> {
-    thread_for(&state, &principal, id, ProjectRole::Editor).await?;
+    thread_for(&state, &principal, id).await?;
     submit(&state, id, req.message, req.mode, req.request_id).await
 }
 
@@ -461,7 +454,10 @@ async fn submit(
     path = "/v1/threads/{id}/approvals/{approval}",
     tag = "threads",
     operation_id = "decide_approval",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
     params(("id" = Uuid, Path), ("approval" = String, Path)),
     request_body = DecideApproval,
     responses(
@@ -475,13 +471,14 @@ async fn submit(
 async fn decide_approval(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    Extension(access): Extension<Access>,
     Path((id, approval_id)): Path<(Uuid, String)>,
     Json(req): Json<DecideApproval>,
 ) -> Result<Json<Approval>, ApiError> {
-    let (t, user, role) = thread_for(&state, &principal, id, ProjectRole::Editor).await?;
+    let (t, user) = thread_for(&state, &principal, id).await?;
     let sidecar = sidecar(&state)?;
     if req.remember {
-        if role < ProjectRole::Owner {
+        if !access.has("project:owner") {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
                 "allow rules are project settings: needs owner",
@@ -534,7 +531,10 @@ async fn decide_approval(
     path = "/v1/threads/{id}/rollback",
     tag = "threads",
     operation_id = "rollback_thread",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
     params(("id" = Uuid, Path)),
     request_body = Rollback,
     responses((status = 200, body = RolledBack), (status = 400, body = Problem), (status = 404, body = Problem))
@@ -545,7 +545,7 @@ async fn rollback_thread(
     Path(id): Path<Uuid>,
     Json(req): Json<Rollback>,
 ) -> Result<Json<RolledBack>, ApiError> {
-    let (t, ..) = thread_for(&state, &principal, id, ProjectRole::Editor).await?;
+    let (t, ..) = thread_for(&state, &principal, id).await?;
     let r = sidecar(&state)?
         .client
         .rollback(
@@ -589,7 +589,10 @@ async fn rollback_thread(
     path = "/v1/threads/{id}/fork",
     tag = "threads",
     operation_id = "fork_thread",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
     params(("id" = Uuid, Path)),
     request_body = Fork,
     responses((status = 201, body = Forked), (status = 400, body = Problem), (status = 404, body = Problem))
@@ -600,7 +603,7 @@ async fn fork_thread(
     Path(id): Path<Uuid>,
     Json(req): Json<Fork>,
 ) -> Result<(StatusCode, Json<Forked>), ApiError> {
-    let (source, user, _) = thread_for(&state, &principal, id, ProjectRole::Editor).await?;
+    let (source, user) = thread_for(&state, &principal, id).await?;
     let db = db(&state)?;
     let title = req.title.unwrap_or_else(|| source.title.clone());
     let t = db_threads::create(
@@ -654,7 +657,10 @@ async fn fork_thread(
     path = "/v1/threads/{id}/abort",
     tag = "threads",
     operation_id = "abort_thread",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
     params(("id" = Uuid, Path)),
     responses((status = 200, body = ThreadDetail), (status = 404, body = Problem))
 )]
@@ -663,7 +669,7 @@ async fn abort_thread(
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ThreadDetail>, ApiError> {
-    let (t, ..) = thread_for(&state, &principal, id, ProjectRole::Editor).await?;
+    let (t, ..) = thread_for(&state, &principal, id).await?;
     let s = sidecar(&state)?
         .client
         .abort(&id)
@@ -678,7 +684,10 @@ async fn abort_thread(
     path = "/v1/threads/{id}/retry",
     tag = "threads",
     operation_id = "retry_thread",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
     params(("id" = Uuid, Path)),
     responses((status = 200, body = Submitted), (status = 404, body = Problem), (status = 409, description = "The thread is busy", body = Problem))
 )]
@@ -687,7 +696,7 @@ async fn retry_thread(
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Submitted>, ApiError> {
-    thread_for(&state, &principal, id, ProjectRole::Editor).await?;
+    thread_for(&state, &principal, id).await?;
     let r = sidecar(&state)?
         .client
         .retry(&id)
@@ -704,7 +713,10 @@ async fn retry_thread(
     path = "/v1/threads/{id}/takeover",
     tag = "threads",
     operation_id = "take_over_thread",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
     params(("id" = Uuid, Path)),
     responses((status = 200, body = Thread), (status = 404, body = Problem), (status = 409, description = "Archived", body = Problem))
 )]
@@ -713,7 +725,7 @@ async fn take_over_thread(
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Thread>, ApiError> {
-    let (_, user, _) = thread_for(&state, &principal, id, ProjectRole::Editor).await?;
+    let (_, user) = thread_for(&state, &principal, id).await?;
     let db = db(&state)?;
     if !db_threads::take_over(db, id, user).await? {
         return Err(ApiError::new(
@@ -744,7 +756,10 @@ struct EntriesQuery {
     path = "/v1/threads/{id}/entries",
     tag = "threads",
     operation_id = "thread_entries",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(
+        ("x-roles" = json!(["project:viewer"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
     params(("id" = Uuid, Path), EntriesQuery),
     responses((status = 200, body = ThreadEntries), (status = 404, body = Problem))
 )]
@@ -754,7 +769,7 @@ async fn thread_entries(
     Path(id): Path<Uuid>,
     Query(q): Query<EntriesQuery>,
 ) -> Result<Json<ThreadEntries>, ApiError> {
-    thread_for(&state, &principal, id, ProjectRole::Viewer).await?;
+    thread_for(&state, &principal, id).await?;
     let page = sidecar(&state)?
         .client
         .entries(
@@ -795,7 +810,10 @@ struct EventsQuery {
     path = "/v1/threads/{id}/events",
     tag = "threads",
     operation_id = "thread_events",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(
+        ("x-roles" = json!(["project:viewer"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
     params(("id" = Uuid, Path), EventsQuery),
     responses(
         (status = 200, content_type = "text/event-stream", body = String),
@@ -808,7 +826,7 @@ async fn thread_events(
     Path(id): Path<Uuid>,
     Query(q): Query<EventsQuery>,
 ) -> Result<Response, ApiError> {
-    thread_for(&state, &principal, id, ProjectRole::Viewer).await?;
+    thread_for(&state, &principal, id).await?;
     let upstream = sidecar(&state)?
         .client
         .events(&id, q.after)

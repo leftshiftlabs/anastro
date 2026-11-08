@@ -94,6 +94,16 @@ pub struct Machine {
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
+    /// Its workspace (§13.11); null when the cluster's filesystem is off and
+    /// its files stay on its host.
+    #[serde(default)]
+    pub workspace: Option<Uuid>,
+    /// The branch of the workspace it mounts: a restore makes a new one.
+    #[serde(default)]
+    pub branch: Option<Uuid>,
+    /// Its head snapshot: what it resumes from (§14.2).
+    #[serde(default)]
+    pub head: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -117,6 +127,49 @@ pub struct CreateMachine {
     pub tolerations: Vec<String>,
     /// Attach it to this thread.
     pub thread: Option<Uuid>,
+    /// Start from this snapshot (`fs_id`) of a machine in a project you can
+    /// see, in the same org; default: an empty workspace (§13.11).
+    #[serde(default)]
+    pub from: Option<String>,
+}
+
+/// `POST /v1/machines/{id}/checkpoint` (§13.11, §14.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Checkpoint {
+    /// The new head snapshot; the same as `fs_before` when nothing changed.
+    pub fs_id: String,
+    /// The head before it; null for the workspace's first snapshot.
+    pub fs_before: Option<String>,
+}
+
+/// `POST /v1/machines/{id}/restore` (§14.8).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RestoreMachine {
+    /// A snapshot in the machine's history.
+    pub fs_id: String,
+}
+
+/// A snapshot in a machine's history (§14.8), newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct MachineSnapshot {
+    pub fs_id: String,
+    pub parent: Option<String>,
+    /// The branch it was committed on.
+    pub branch: Option<Uuid>,
+    /// `sealed` (only on the host that made it so far), `portable` (in the
+    /// object store) or `orphaned`.
+    pub state: String,
+    /// It is the machine's head.
+    pub head: bool,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub committed_at: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct HistoryQuery {
+    /// Default 50, at most 500.
+    pub limit: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, IntoParams)]
@@ -144,9 +197,9 @@ pub struct AttachMachine {
 pub struct BashRequest {
     /// Run as `bash -lc <cmd>`.
     pub cmd: String,
-    /// Checkpoint the machine after the command (§14.5). Accepted; the
-    /// checkpoint itself isn't taken yet, so `fs_before` and `fs_after` are
-    /// null.
+    /// Checkpoint the machine's workspace after the command (§14.5), and
+    /// return `fs_before` and `fs_after`. Called by a thread with
+    /// `X-Anastro-Thread-Entry`, the checkpoint links the entry.
     #[serde(default = "yes")]
     pub commit: bool,
     /// A retry with the same key returns the recorded result and never runs
@@ -178,14 +231,21 @@ pub struct BashResult {
     pub signal: Option<i32>,
     /// Stdout and stderr as they arrived (the record keeps the first MiB).
     pub output: String,
-    /// The host or its connection went away before the command ended. It is
-    /// never run again (§14.10).
+    /// The command didn't end on its own: the caller went away (an
+    /// interrupt-mode steer, §14.6), which sends SIGINT and then SIGKILL, or
+    /// the host or its connection did first. It is never run again
+    /// (§14.10).
     pub interrupted: bool,
     pub error: Option<String>,
     /// This is the recorded result of an earlier call with the same key.
     pub replayed: bool,
+    /// The machine's head before and after the call's checkpoint (§14.5),
+    /// interrupted or not; null without `commit` or a workspace.
     pub fs_before: Option<String>,
     pub fs_after: Option<String>,
+    /// Why a committing call has no checkpoint.
+    #[serde(default)]
+    pub checkpoint_error: Option<String>,
 }
 
 /// `text/event-stream` events of a bash call: `output` events, then one

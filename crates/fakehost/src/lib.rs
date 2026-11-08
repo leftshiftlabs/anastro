@@ -5,15 +5,22 @@
 //! for it, and are reported at the next; commands run from a script. Tests
 //! drive every step, so scheduling, exec routing and host failures replay
 //! the same way every time.
+//!
+//! Machines with a workspace are mounted before they run and unmounted when
+//! they stop or go, and checkpoints are answered (`anastro/host/1`, §13.7):
+//! in memory, or with [`FakeHost::with_dwfs`] against the real catalog (see
+//! [`dwfsd`]).
+
+pub mod dwfsd;
 
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
 use anastro_agent_proto::{
-    DesiredState, Environment, ExecEvent, ExecRequest, Heartbeat, HeartbeatResponse, Inventory,
-    MachineSpec, ObservedMachine, ObservedState, RegisterRequest, RegisterResponse, Resources,
-    SignalRequest, node_proof_message,
+    CheckpointLink, CheckpointRequest, DesiredState, Environment, ExecEvent, ExecRequest,
+    Heartbeat, HeartbeatResponse, Inventory, MachineSpec, ObservedMachine, ObservedState,
+    RegisterRequest, RegisterResponse, Resources, SignalRequest, node_proof_message,
 };
 use anastro_api::agent::{HostLink, Io};
 use anastro_iroh_transport::{EndpointId, Peer, SecretKey, serve_http};
@@ -43,6 +50,8 @@ pub enum Script {
     },
     /// Print this, then never finish: until the host is killed, or a signal.
     Hang { stdout: String },
+    /// As [`Script::Hang`], but only SIGKILL ends it.
+    IgnoreSigint { stdout: String },
 }
 
 type Scripts = Arc<dyn Fn(&str) -> Script + Send + Sync>;
@@ -62,12 +71,21 @@ struct Inner {
     /// Commands run, by machine, in order.
     ran: Vec<(Uuid, String)>,
     signals: Vec<(Uuid, i32)>,
-    /// Output streams of commands still running, to break when killed.
-    running: HashMap<Uuid, Vec<mpsc::Sender<ExecEvent>>>,
+    /// Output streams of commands still running, to break when killed, and
+    /// whether they ignore SIGINT.
+    running: HashMap<Uuid, Vec<(mpsc::Sender<ExecEvent>, bool)>>,
     /// Machines to report as failed instead of starting.
     fail: Vec<Uuid>,
     down: bool,
     trusted: Vec<String>,
+    /// Workspaces mounted, by machine.
+    mounts: dwfsd::Mounts,
+    /// Checkpoints asked for, in order.
+    checkpoints: Vec<(Uuid, Option<CheckpointLink>)>,
+    /// Make each snapshot ID new.
+    seq: u64,
+    /// Answer checkpoints with this error instead.
+    refuse_checkpoints: Option<String>,
 }
 
 /// One fake host agent on one node.
@@ -81,6 +99,7 @@ pub struct FakeHost {
     agent: Router,
     inner: Arc<Mutex<Inner>>,
     scripts: Scripts,
+    dwfsd: Option<dwfsd::Dwfsd>,
 }
 
 impl FakeHost {
@@ -109,7 +128,18 @@ impl FakeHost {
                 stderr: String::new(),
                 code: 0,
             }),
+            dwfsd: None,
         }
+    }
+
+    /// Lease, commit and link in the real catalog, as this host's `dwfsd`
+    /// (its runner is the host agent's endpoint).
+    pub fn with_dwfs(mut self, db: anastro_db::Db) -> Self {
+        self.dwfsd = Some(dwfsd::Dwfsd {
+            db,
+            runner: self.endpoint_id().to_string(),
+        });
+        self
     }
 
     pub fn with_capacity(mut self, cpus: u32, memory_bytes: u64) -> Self {
@@ -219,6 +249,20 @@ impl FakeHost {
             }
         };
         let resp: HeartbeatResponse = self.call("/v1/agent/heartbeat", &hb).await?;
+        let (unmount, mount) = self.converge(&resp);
+        self.converge_mounts(unmount, mount).await?;
+        Ok(resp)
+    }
+
+    /// Take the desired set; return the mounts to drop and to make.
+    #[allow(clippy::type_complexity)]
+    fn converge(
+        &self,
+        resp: &HeartbeatResponse,
+    ) -> (
+        Vec<dwfsd::FakeMount>,
+        Vec<(Uuid, anastro_agent_proto::WorkspaceSpec)>,
+    ) {
         let mut inner = self.inner.lock().unwrap();
         inner.trusted = resp.trusted.clone();
         let mut machines = BTreeMap::new();
@@ -245,7 +289,92 @@ impl FakeHost {
         }
         // Anything not desired is destroyed.
         inner.machines = machines;
-        Ok(resp)
+        let running: Vec<(Uuid, anastro_agent_proto::WorkspaceSpec)> = inner
+            .machines
+            .iter()
+            .filter(|(_, m)| m.state == ObservedState::Running)
+            .filter_map(|(id, m)| Some((*id, m.spec.workspace.clone()?)))
+            .collect();
+        let unmount: Vec<Uuid> = inner
+            .mounts
+            .iter()
+            .filter(|(id, mount)| {
+                !running
+                    .iter()
+                    .any(|(r, w)| r == *id && w.branch == mount.workspace.branch)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let unmount: Vec<_> = unmount
+            .into_iter()
+            .filter_map(|id| inner.mounts.remove(&id))
+            .collect();
+        let mount: Vec<_> = running
+            .into_iter()
+            .filter(|(id, _)| !inner.mounts.contains_key(id))
+            .collect();
+        (unmount, mount)
+    }
+
+    /// Unmount what shouldn't be mounted (checkpointing), then mount what
+    /// should. A machine whose mount fails stays starting.
+    async fn converge_mounts(
+        &self,
+        unmount: Vec<dwfsd::FakeMount>,
+        mount: Vec<(Uuid, anastro_agent_proto::WorkspaceSpec)>,
+    ) -> anyhow::Result<()> {
+        for m in unmount {
+            if let Some(d) = &self.dwfsd {
+                let seq = self.next_seq();
+                d.unmount(m, seq).await?;
+            }
+        }
+        for (id, workspace) in mount {
+            let mounted = match &self.dwfsd {
+                Some(d) => d.mount(&workspace).await,
+                None => Ok(dwfsd::FakeMount {
+                    workspace,
+                    lease: Uuid::nil(),
+                    epoch: 0,
+                    head: None,
+                    dirty: false,
+                }),
+            };
+            let mut inner = self.inner.lock().unwrap();
+            match mounted {
+                Ok(m) => {
+                    inner.mounts.insert(id, m);
+                }
+                Err(e) => {
+                    if let Some(m) = inner.machines.get_mut(&id) {
+                        m.state = ObservedState::Starting;
+                    }
+                    eprintln!("{}: mounting {id}: {e:#}", self.node);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn next_seq(&self) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        inner.seq += 1;
+        inner.seq
+    }
+
+    /// The workspace mounted for a machine.
+    pub fn mount(&self, machine: Uuid) -> Option<dwfsd::FakeMount> {
+        self.inner.lock().unwrap().mounts.get(&machine).cloned()
+    }
+
+    /// Checkpoints asked for, oldest first, with their links.
+    pub fn checkpoints(&self) -> Vec<(Uuid, Option<CheckpointLink>)> {
+        self.inner.lock().unwrap().checkpoints.clone()
+    }
+
+    /// Answer every checkpoint with a 409 saying `why` (a fenced lease).
+    pub fn refuse_checkpoints(&self, why: &str) {
+        self.inner.lock().unwrap().refuse_checkpoints = Some(why.into());
     }
 
     pub fn machines(&self) -> BTreeMap<Uuid, FakeMachine> {
@@ -291,6 +420,7 @@ impl FakeHost {
         Router::new()
             .route("/v1/machines/{id}/exec", post(exec))
             .route("/v1/machines/{id}/signal", post(signal))
+            .route("/v1/machines/{id}/checkpoint", post(checkpoint))
             .route("/v1/machines/{id}/terminal", axum::routing::get(terminal))
             .with_state(self.clone())
     }
@@ -310,6 +440,9 @@ async fn exec(
             _ => return (StatusCode::NOT_FOUND, "no such running machine").into_response(),
         }
         inner.ran.push((id, req.command.clone()));
+        if let Some(m) = inner.mounts.get_mut(&id) {
+            m.dirty = true;
+        }
         (host.scripts)(&req.command)
     };
     let (tx, mut rx) = mpsc::channel::<ExecEvent>(16);
@@ -333,16 +466,8 @@ async fn exec(
                 tx.try_send(event).expect("room for a script");
             }
         }
-        Script::Hang { stdout } => {
-            tx.try_send(ExecEvent::Stdout { data: stdout }).ok();
-            host.inner
-                .lock()
-                .unwrap()
-                .running
-                .entry(id)
-                .or_default()
-                .push(tx);
-        }
+        Script::Hang { stdout } => hang(&host, id, tx, stdout, false),
+        Script::IgnoreSigint { stdout } => hang(&host, id, tx, stdout, true),
     }
     let lines = futures::stream::poll_fn(move |cx| rx.poll_recv(cx)).map(|e| {
         let mut line = serde_json::to_vec(&e).expect("exec events serialize");
@@ -355,6 +480,17 @@ async fn exec(
         .expect("valid response")
 }
 
+fn hang(host: &FakeHost, id: Uuid, tx: mpsc::Sender<ExecEvent>, stdout: String, stubborn: bool) {
+    tx.try_send(ExecEvent::Stdout { data: stdout }).ok();
+    host.inner
+        .lock()
+        .unwrap()
+        .running
+        .entry(id)
+        .or_default()
+        .push((tx, stubborn));
+}
+
 async fn signal(
     State(host): State<FakeHost>,
     Path(id): Path<Uuid>,
@@ -362,14 +498,70 @@ async fn signal(
 ) -> StatusCode {
     let mut inner = host.inner.lock().unwrap();
     inner.signals.push((id, req.signal));
-    for tx in inner.running.remove(&id).unwrap_or_default() {
+    let running = inner.running.remove(&id).unwrap_or_default();
+    let (ended, left): (Vec<_>, Vec<_>) = running
+        .into_iter()
+        .partition(|(_, stubborn)| !stubborn || req.signal == 9);
+    for (tx, _) in ended {
         tx.try_send(ExecEvent::Exit {
             code: None,
             signal: Some(req.signal),
         })
         .ok();
     }
+    if !left.is_empty() {
+        inner.running.insert(id, left);
+    }
     StatusCode::NO_CONTENT
+}
+
+/// The guest flushes, `dwfsd` commits (§13.7): 409 without a mount.
+async fn checkpoint(
+    State(host): State<FakeHost>,
+    Path(id): Path<Uuid>,
+    axum::Json(req): axum::Json<CheckpointRequest>,
+) -> Response {
+    let (mount, refused) = {
+        let mut inner = host.inner.lock().unwrap();
+        inner.checkpoints.push((id, req.link.clone()));
+        (
+            inner.mounts.get(&id).cloned(),
+            inner.refuse_checkpoints.clone(),
+        )
+    };
+    let Some(mut mount) = mount else {
+        return (
+            StatusCode::CONFLICT,
+            "no workspace mounted for that machine",
+        )
+            .into_response();
+    };
+    if let Some(why) = refused {
+        return (StatusCode::CONFLICT, why).into_response();
+    }
+    let seq = host.next_seq();
+    let answer = match &host.dwfsd {
+        Some(d) => match d.checkpoint(&mut mount, req.link.as_ref(), seq).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(why)) => return (StatusCode::CONFLICT, why).into_response(),
+            Err(e) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response();
+            }
+        },
+        None => {
+            let parent = mount.head.clone();
+            if mount.dirty || parent.is_none() {
+                mount.head = Some(format!("{:064x}", u128::from(seq)));
+            }
+            mount.dirty = false;
+            anastro_agent_proto::Checkpointed {
+                parent,
+                snapshot: mount.head.clone().expect("set"),
+            }
+        }
+    };
+    host.inner.lock().unwrap().mounts.insert(id, mount);
+    axum::Json(answer).into_response()
 }
 
 /// A terminal that echoes what it's sent, upper-cased so it's told apart.

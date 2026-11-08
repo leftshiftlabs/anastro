@@ -1,24 +1,34 @@
 //! Machines (§14.1–§14.4, §14.8, §15.5): create, list, spin down, resume,
-//! destroy, attach and detach. `apid` records what's asked for; `schedd`
-//! places machines and the host agents converge on it (§6.6).
+//! destroy, attach and detach; checkpoints, history and restores of their
+//! workspaces (§13.11). `apid` records what's asked for; `schedd` places
+//! machines and the host agents converge on it (§6.6).
+//!
+//! A machine resolves to its project, whose roles decide (`x-resource`,
+//! §18.5). Thread tokens act as their acting-as user in their own project
+//! (§18.6), and only on machines attached to them, but for reading and
+//! attaching.
 
 use anastro_agent_proto as proto;
 use anastro_api_types::Problem;
 use anastro_api_types::machines::{
-    AttachMachine, CreateMachine, Creator, CreatorKind, DesiredMachineState, Environment, Machine,
-    MachineQuery, MachineResources, MachineState,
+    AttachMachine, Checkpoint, CreateMachine, Creator, CreatorKind, DesiredMachineState,
+    Environment, HistoryQuery, Machine, MachineQuery, MachineResources, MachineSnapshot,
+    MachineState, RestoreMachine,
 };
 use anastro_db::Db;
 use anastro_db::machines::{self as db, Created, Filter, NewMachine, Request, Transition};
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::{Extension, Json};
+use dwfs_control::SnapshotId;
+use dwfs_control::catalog;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
-use super::access::{self, ProjectRole};
 use super::db as database;
-use crate::auth::Principal;
+use super::exec::{Host, link};
+use crate::auth::resource::{self, Kind};
+use crate::auth::{Access, Principal, Resource};
 use crate::{ApiError, AppState};
 
 const GIB: u64 = 1 << 30;
@@ -34,6 +44,9 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(resume_machine))
         .routes(routes!(attach_machine))
         .routes(routes!(detach_machine))
+        .routes(routes!(checkpoint_machine))
+        .routes(routes!(machine_history))
+        .routes(routes!(restore_machine))
         .merge(super::exec::router())
         .merge(super::terminal::router())
         .merge(super::hosts::router())
@@ -79,6 +92,9 @@ pub(super) fn machine(m: db::Machine) -> Machine {
         running_since: m.running_since,
         created_at: m.created_at,
         updated_at: m.updated_at,
+        workspace: m.workspace_id,
+        branch: m.branch_id,
+        head: m.head,
     }
 }
 
@@ -108,18 +124,30 @@ fn state_name(s: MachineState) -> &'static str {
     }
 }
 
-/// The machine, if the caller holds at least `min` in its project.
-pub(super) async fn authorized(
+fn not_found() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "no such machine")
+}
+
+fn forbidden(detail: &str) -> ApiError {
+    ApiError::new(StatusCode::FORBIDDEN, detail)
+}
+
+/// The machine the gate resolved, for a caller allowed to act on it: a
+/// thread only on a machine attached to it (§14.3: a machine has one writer).
+pub(super) async fn machine_for(
     db: &Db,
     principal: &Principal,
     id: Uuid,
-    min: ProjectRole,
-    what: &str,
-) -> Result<(db::Machine, ProjectRole), ApiError> {
-    let not_found = || ApiError::new(StatusCode::NOT_FOUND, "no such machine");
+) -> Result<db::Machine, ApiError> {
     let m = db::get(db, id).await?.ok_or_else(not_found)?;
-    let role = access::require(db, principal, m.project_id, min, what).await?;
-    Ok((m, role))
+    if let Principal::Thread { id: thread, .. } = principal
+        && m.thread_id != Some(*thread)
+    {
+        return Err(forbidden(
+            "a thread works only on machines attached to it: attach it first",
+        ));
+    }
+    Ok(m)
 }
 
 fn valid_name(name: &str) -> bool {
@@ -139,52 +167,115 @@ fn transition(t: Transition) -> Result<Json<Machine>, ApiError> {
     match t {
         Transition::Changed(m) | Transition::Unchanged(m) => Ok(Json(machine(*m))),
         Transition::Conflict(why) => Err(ApiError::new(StatusCode::CONFLICT, why)),
-        Transition::NotFound => Err(ApiError::new(StatusCode::NOT_FOUND, "no such machine")),
+        Transition::NotFound => Err(not_found()),
     }
 }
 
+/// Who a new machine belongs to and who made it (§14.1, §18.6): a user owns
+/// what they create; a thread's machines are owned by its acting-as user.
+fn owner(principal: &Principal) -> Result<(Uuid, &'static str, Uuid), ApiError> {
+    match principal {
+        Principal::User { id, .. } => Ok((*id, "user", *id)),
+        Principal::ServiceAccount { id, .. } => Ok((*id, "service_account", *id)),
+        Principal::Thread { id, acting_as, .. } => Ok((*acting_as, "thread", *id)),
+        _ => Err(forbidden(
+            "machines are made by users, service accounts and threads",
+        )),
+    }
+}
+
+/// The snapshot to fork a new machine's workspace from (§13.11): one in the
+/// org's workspaces, of a machine in a project the caller can see.
+async fn fork_source(
+    db: &Db,
+    principal: &Principal,
+    org: Uuid,
+    fs_id: &str,
+) -> Result<SnapshotId, ApiError> {
+    let id: SnapshotId = fs_id.parse().map_err(|e| bad(format!("from: {e}")))?;
+    let unknown = || {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no such snapshot in a project you can see",
+        )
+    };
+    let (_, snapshot_org, projects) = db::snapshot_workspace(db, id.as_str())
+        .await?
+        .ok_or_else(unknown)?;
+    if snapshot_org != org {
+        return Err(unknown());
+    }
+    for p in projects {
+        if resource::require(
+            db,
+            principal,
+            Kind::Project,
+            &p.to_string(),
+            "project:viewer",
+        )
+        .await
+        .is_ok()
+        {
+            return Ok(id);
+        }
+    }
+    Err(unknown())
+}
+
 /// Create a machine in a project, running, and optionally attached to a
-/// thread. It starts once `schedd` places it on a host.
+/// thread (a thread may attach it only to itself). With the filesystem on it
+/// gets a workspace (§13.11): empty, or forked from the snapshot `from`. It
+/// starts once `schedd` places it on a host.
 #[utoipa::path(
     post,
     path = "/v1/machines",
     tag = "machines",
     operation_id = "create_machine",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(
+        ("x-roles" = json!(["project:editor", "thread"])),
+        ("x-resource" = json!({ "kind": "project", "body": "project" })),
+    ),
     request_body = CreateMachine,
     responses(
         (status = 201, body = Machine),
         (status = 400, body = Problem),
-        (status = 404, description = "No such project, or not yours", body = Problem),
+        (status = 403, body = Problem),
+        (status = 404, description = "No such project, thread or snapshot", body = Problem),
         (status = 409, description = "The name is taken in the project", body = Problem),
     )
 )]
 async fn create_machine(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    Extension(project): Extension<Resource>,
     Json(req): Json<CreateMachine>,
 ) -> Result<(StatusCode, Json<Machine>), ApiError> {
     let db = database(&state)?;
-    access::require(
-        db,
-        &principal,
-        req.project,
-        ProjectRole::Editor,
-        "create machines",
-    )
-    .await?;
-    let Principal::User { id: user, .. } = &principal else {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "only users create machines",
-        ));
-    };
+    let (owner, creator_kind, creator) = owner(&principal)?;
     if let Some(name) = &req.name
         && !valid_name(name)
     {
         return Err(bad(
             "name must be 1-63 lowercase letters, digits and dashes, not starting or ending with a dash",
         ));
+    }
+    if let Some(thread) = req.thread {
+        if let Principal::Thread { id, .. } = &principal
+            && *id != thread
+        {
+            return Err(forbidden("a thread attaches machines only to itself"));
+        }
+        let (t, _) = resource::require(
+            db,
+            &principal,
+            Kind::Thread,
+            &thread.to_string(),
+            "project:editor",
+        )
+        .await?;
+        if t.project != Some(project.id) {
+            return Err(bad("the thread is in another project"));
+        }
     }
     let cpus = req.cpus.unwrap_or(DEFAULT_CPUS);
     let memory_bytes = req.memory_bytes.unwrap_or(DEFAULT_MEMORY);
@@ -203,27 +294,51 @@ async fn create_machine(
         Environment::Nix { flake } if !flake.trim().is_empty() => proto::Environment::Nix { flake },
         Environment::Nix { .. } => return Err(bad("a nix environment needs a flake")),
     };
-    let created = db::create(
-        db,
-        NewMachine {
-            project_id: req.project,
-            name: req.name,
-            owner_id: *user,
-            creator_kind: "user",
-            creator_id: *user,
-            thread_id: req.thread,
-            environment,
-            cpus,
-            memory_bytes,
-            disk_bytes,
-            env: req.env,
-            tolerations: req.tolerations,
-        },
-        &principal.subject(),
-    )
-    .await?;
-    match created {
-        Created::Created(m) => Ok((StatusCode::CREATED, Json(machine(*m)))),
+    let from = match &req.from {
+        Some(_) if !state.workspaces => {
+            return Err(bad(
+                "the cluster's filesystem is off: machines have no snapshots",
+            ));
+        }
+        Some(fs_id) => Some(fork_source(db, &principal, project.org, fs_id).await?),
+        None => None,
+    };
+
+    let id = Uuid::now_v7();
+    let name = req.name.unwrap_or_else(|| db::default_name(id));
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let workspace = if state.workspaces {
+        let ws_name = format!("machine:{id}");
+        let ws = match &from {
+            Some(snapshot) => catalog::fork_workspace(&mut tx, snapshot, &ws_name).await?,
+            None => catalog::create_workspace(&mut tx, project.org, &ws_name).await?,
+        };
+        Some((ws.workspace, ws.branch))
+    } else {
+        None
+    };
+    let new = NewMachine {
+        id,
+        project_id: project.id,
+        name,
+        owner_id: owner,
+        creator_kind,
+        creator_id: creator,
+        thread_id: req.thread,
+        environment,
+        cpus,
+        memory_bytes,
+        disk_bytes,
+        env: req.env,
+        tolerations: req.tolerations,
+        workspace,
+    };
+    match db::create_in(&mut tx, new, &principal.subject()).await? {
+        Created::Created(m) => {
+            tx.commit().await?;
+            Ok((StatusCode::CREATED, Json(machine(*m))))
+        }
         Created::NameTaken => Err(ApiError::new(
             StatusCode::CONFLICT,
             "a machine with that name exists in the project",
@@ -231,15 +346,16 @@ async fn create_machine(
     }
 }
 
-/// Machines in the projects you can see (§14.4), oldest first.
+/// Machines in the projects you can see (§14.4), oldest first. A thread
+/// sees its own project's.
 #[utoipa::path(
     get,
     path = "/v1/machines",
     tag = "machines",
     operation_id = "list_machines",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(("x-roles" = json!(["authenticated", "thread"]))),
     params(MachineQuery),
-    responses((status = 200, body = Vec<Machine>), (status = 404, body = Problem))
+    responses((status = 200, body = Vec<Machine>), (status = 403, body = Problem), (status = 404, body = Problem))
 )]
 async fn list_machines(
     State(state): State<AppState>,
@@ -249,10 +365,21 @@ async fn list_machines(
     let db = database(&state)?;
     let projects = match q.project {
         Some(p) => {
-            access::require(db, &principal, p, ProjectRole::Viewer, "list its machines").await?;
+            resource::require(
+                db,
+                &principal,
+                Kind::Project,
+                &p.to_string(),
+                "project:viewer",
+            )
+            .await?;
             vec![p]
         }
-        None => access::visible_projects(db, &principal).await?,
+        None => resource::visible_projects(db, &principal, None)
+            .await?
+            .into_iter()
+            .map(|p| p.id)
+            .collect(),
     };
     let filter = Filter {
         projects,
@@ -275,48 +402,70 @@ async fn list_machines(
     path = "/v1/machines/{id}",
     tag = "machines",
     operation_id = "get_machine",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(
+        ("x-roles" = json!(["project:viewer", "thread"])),
+        ("x-resource" = json!({ "kind": "machine", "path": "id" })),
+    ),
     params(("id" = Uuid, Path)),
     responses((status = 200, body = Machine), (status = 404, body = Problem))
 )]
 async fn get_machine(
     State(state): State<AppState>,
-    Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Machine>, ApiError> {
     let db = database(&state)?;
-    let (m, _) = authorized(db, &principal, id, ProjectRole::Viewer, "see it").await?;
-    Ok(Json(machine(m)))
+    Ok(Json(machine(db::get(db, id).await?.ok_or_else(not_found)?)))
 }
 
-/// Destroy a machine and its disk. Its host tears it down at its next
-/// heartbeat. TODO(§14.2): take a final checkpoint first.
+/// Checkpoint a running machine with a workspace before it stops or goes, so
+/// its head is what it last had (§13.11). Best effort: the host's `dwfsd`
+/// checkpoints again as it unmounts.
+async fn final_checkpoint(state: &AppState, m: &db::Machine, link: Option<proto::CheckpointLink>) {
+    if m.workspace_id.is_none() || m.state != "running" {
+        return;
+    }
+    let done = async { Host::of(state, m).await?.checkpoint(m.id, link).await };
+    if let Err(e) = done.await {
+        tracing::warn!(machine = %m.id, error = %e, "checkpoint before stopping");
+    }
+}
+
+/// Destroy a machine and its disk, after a last checkpoint (§14.2). Its host
+/// tears it down at its next heartbeat; then `schedd` retires its workspace's
+/// branches, and its snapshots follow the retention rules (§13.11).
 #[utoipa::path(
     delete,
     path = "/v1/machines/{id}",
     tag = "machines",
     operation_id = "destroy_machine",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(
+        ("x-roles" = json!(["project:editor", "thread"])),
+        ("x-resource" = json!({ "kind": "machine", "path": "id" })),
+    ),
     params(("id" = Uuid, Path)),
-    responses((status = 200, body = Machine), (status = 404, body = Problem))
+    responses((status = 200, body = Machine), (status = 403, body = Problem), (status = 404, body = Problem))
 )]
 async fn destroy_machine(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
 ) -> Result<Json<Machine>, ApiError> {
-    lifecycle(&state, &principal, id, Request::Destroy, "destroy it").await
+    lifecycle(&state, &principal, id, Request::Destroy, &headers).await
 }
 
-/// Stop a machine and release its compute; it stays attached and resumes on
-/// next use (§14.2). Until checkpoints exist its disk stays on its host, so
-/// it resumes there.
+/// Checkpoint a machine and stop it, releasing its compute; it stays
+/// attached and resumes on next use (§14.2), on any suitable host from its
+/// head snapshot when it has a workspace.
 #[utoipa::path(
     post,
     path = "/v1/machines/{id}/spin-down",
     tag = "machines",
     operation_id = "spin_down_machine",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(
+        ("x-roles" = json!(["project:editor", "thread"])),
+        ("x-resource" = json!({ "kind": "machine", "path": "id" })),
+    ),
     params(("id" = Uuid, Path)),
     responses((status = 200, body = Machine), (status = 404, body = Problem), (status = 409, body = Problem))
 )]
@@ -324,8 +473,9 @@ async fn spin_down_machine(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
 ) -> Result<Json<Machine>, ApiError> {
-    lifecycle(&state, &principal, id, Request::SpinDown, "spin it down").await
+    lifecycle(&state, &principal, id, Request::SpinDown, &headers).await
 }
 
 /// Start a stopped or failed machine again.
@@ -334,7 +484,10 @@ async fn spin_down_machine(
     path = "/v1/machines/{id}/resume",
     tag = "machines",
     operation_id = "resume_machine",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(
+        ("x-roles" = json!(["project:editor", "thread"])),
+        ("x-resource" = json!({ "kind": "machine", "path": "id" })),
+    ),
     params(("id" = Uuid, Path)),
     responses((status = 200, body = Machine), (status = 404, body = Problem), (status = 409, body = Problem))
 )]
@@ -342,8 +495,9 @@ async fn resume_machine(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
 ) -> Result<Json<Machine>, ApiError> {
-    lifecycle(&state, &principal, id, Request::Resume, "resume it").await
+    lifecycle(&state, &principal, id, Request::Resume, &headers).await
 }
 
 async fn lifecycle(
@@ -351,38 +505,64 @@ async fn lifecycle(
     principal: &Principal,
     id: Uuid,
     req: Request,
-    what: &str,
+    headers: &HeaderMap,
 ) -> Result<Json<Machine>, ApiError> {
     let db = database(state)?;
-    authorized(db, principal, id, ProjectRole::Editor, what).await?;
+    let m = machine_for(db, principal, id).await?;
+    if matches!(req, Request::SpinDown | Request::Destroy) && m.desired_state == "running" {
+        final_checkpoint(state, &m, link(principal, headers, id)).await;
+    }
     transition(db::request(db, id, req, &principal.subject()).await?)
 }
 
-/// Hand a machine to a thread (§14.3). One held by another thread moves only
-/// with `force`, by a project owner.
+/// Hand a machine to a thread (§14.3) in the machine's project. One held by
+/// another thread moves only with `force`, by a project owner. A thread may
+/// take only unattached machines, for itself.
 #[utoipa::path(
     post,
     path = "/v1/machines/{id}/attach",
     tag = "machines",
     operation_id = "attach_machine",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(
+        ("x-roles" = json!(["project:editor", "thread"])),
+        ("x-resource" = json!({ "kind": "machine", "path": "id" })),
+    ),
     params(("id" = Uuid, Path)),
     request_body = AttachMachine,
-    responses((status = 200, body = Machine), (status = 404, body = Problem), (status = 409, body = Problem))
+    responses((status = 200, body = Machine), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem))
 )]
 async fn attach_machine(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    Extension(access): Extension<Access>,
+    Extension(m): Extension<Resource>,
     Path(id): Path<Uuid>,
     Json(req): Json<AttachMachine>,
 ) -> Result<Json<Machine>, ApiError> {
     let db = database(&state)?;
-    let (_, role) = authorized(db, &principal, id, ProjectRole::Editor, "attach it").await?;
-    if req.force && role < ProjectRole::Owner {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
+    if let Principal::Thread { id: me, .. } = &principal {
+        if req.thread != *me {
+            return Err(forbidden("a thread attaches machines only to itself"));
+        }
+        if req.force {
+            return Err(forbidden("only people take a machine from another thread"));
+        }
+    }
+    if req.force && !access.has("project:owner") {
+        return Err(forbidden(
             "only project owners take a machine from another thread",
         ));
+    }
+    let (t, _) = resource::require(
+        db,
+        &principal,
+        Kind::Thread,
+        &req.thread.to_string(),
+        "project:editor",
+    )
+    .await?;
+    if t.project != m.project {
+        return Err(bad("the thread is in another project"));
     }
     transition(db::attach(db, id, req.thread, req.force, &principal.subject()).await?)
 }
@@ -393,9 +573,12 @@ async fn attach_machine(
     path = "/v1/machines/{id}/detach",
     tag = "machines",
     operation_id = "detach_machine",
-    extensions(("x-roles" = json!(["authenticated"]))),
+    extensions(
+        ("x-roles" = json!(["project:editor", "thread"])),
+        ("x-resource" = json!({ "kind": "machine", "path": "id" })),
+    ),
     params(("id" = Uuid, Path)),
-    responses((status = 200, body = Machine), (status = 404, body = Problem))
+    responses((status = 200, body = Machine), (status = 403, body = Problem), (status = 404, body = Problem))
 )]
 async fn detach_machine(
     State(state): State<AppState>,
@@ -403,8 +586,187 @@ async fn detach_machine(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Machine>, ApiError> {
     let db = database(&state)?;
-    authorized(db, &principal, id, ProjectRole::Editor, "detach it").await?;
+    machine_for(db, &principal, id).await?;
     transition(db::detach(db, id, &principal.subject()).await?)
+}
+
+/// Snapshot the machine's workspace now, without running a command
+/// (`Machine.Checkpoint`, §13.11). From a thread with
+/// `X-Anastro-Thread-Entry`, the snapshot is linked to that entry (§14.5).
+/// A stopped machine's head is its last checkpoint already.
+#[utoipa::path(
+    post,
+    path = "/v1/machines/{id}/checkpoint",
+    tag = "machines",
+    operation_id = "checkpoint_machine",
+    extensions(
+        ("x-roles" = json!(["project:editor", "thread"])),
+        ("x-resource" = json!({ "kind": "machine", "path": "id" })),
+    ),
+    params(
+        ("id" = Uuid, Path),
+        ("X-Anastro-Thread-Entry" = Option<String>, Header, description = "`<conversation>/<task>`: the thread entry the snapshot links (thread tokens only)"),
+    ),
+    responses(
+        (status = 200, body = Checkpoint),
+        (status = 403, body = Problem),
+        (status = 404, body = Problem),
+        (status = 409, description = "No workspace, the machine is starting or going, or its lease was fenced", body = Problem),
+        (status = 503, description = "Its host can't be reached", body = Problem),
+    )
+)]
+async fn checkpoint_machine(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Json<Checkpoint>, ApiError> {
+    let db = database(&state)?;
+    let m = machine_for(db, &principal, id).await?;
+    if m.workspace_id.is_none() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "the machine has no workspace: the cluster's filesystem was off when it was made",
+        ));
+    }
+    if m.state == "stopped" && m.desired_state == "stopped" {
+        let head = m.head.ok_or_else(|| {
+            ApiError::new(StatusCode::CONFLICT, "the machine has no snapshot yet")
+        })?;
+        return Ok(Json(Checkpoint {
+            fs_id: head.clone(),
+            fs_before: Some(head),
+        }));
+    }
+    if m.state != "running" || m.desired_state != "running" {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!("the machine is {}: checkpoint it once it runs", m.state),
+        ));
+    }
+    let c = Host::of(&state, &m)
+        .await?
+        .checkpoint(id, link(&principal, &headers, id))
+        .await?;
+    db::touch(db, id).await?;
+    Ok(Json(Checkpoint {
+        fs_id: c.snapshot,
+        fs_before: c.parent,
+    }))
+}
+
+/// The machine's snapshots, newest first (§14.8): every branch of its
+/// workspace, so what a restore left is still listed.
+#[utoipa::path(
+    get,
+    path = "/v1/machines/{id}/history",
+    tag = "machines",
+    operation_id = "machine_history",
+    extensions(
+        ("x-roles" = json!(["project:viewer", "thread"])),
+        ("x-resource" = json!({ "kind": "machine", "path": "id" })),
+    ),
+    params(("id" = Uuid, Path), HistoryQuery),
+    responses((status = 200, body = Vec<MachineSnapshot>), (status = 404, body = Problem))
+)]
+async fn machine_history(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Query(q): Query<HistoryQuery>,
+) -> Result<Json<Vec<MachineSnapshot>>, ApiError> {
+    let db = database(&state)?;
+    let m = db::get(db, id).await?.ok_or_else(not_found)?;
+    let Some(workspace) = m.workspace_id else {
+        return Ok(Json(Vec::new()));
+    };
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    Ok(Json(
+        db::history(db, workspace, limit)
+            .await?
+            .into_iter()
+            .map(|s| MachineSnapshot {
+                head: m.head.as_deref() == Some(s.id.as_str()),
+                fs_id: s.id,
+                parent: s.parent,
+                branch: s.branch_id,
+                state: s.state,
+                committed_at: s.committed_at,
+            })
+            .collect(),
+    ))
+}
+
+/// Remount an earlier snapshot (§14.8, `Machine.Restore`): a running machine
+/// is checkpointed first, then moves to a new branch of its workspace from
+/// `fs_id`, which its host mounts in place of the old one. The old branch
+/// stays in its history, so a restore can be undone with another. From a
+/// thread with `X-Anastro-Thread-Entry`, the restored snapshot is linked to
+/// that entry.
+#[utoipa::path(
+    post,
+    path = "/v1/machines/{id}/restore",
+    tag = "machines",
+    operation_id = "restore_machine",
+    extensions(
+        ("x-roles" = json!(["project:editor", "thread"])),
+        ("x-resource" = json!({ "kind": "machine", "path": "id" })),
+    ),
+    params(("id" = Uuid, Path)),
+    request_body = RestoreMachine,
+    responses(
+        (status = 200, body = Machine),
+        (status = 400, description = "Not a snapshot of this machine's workspace", body = Problem),
+        (status = 403, body = Problem),
+        (status = 404, body = Problem),
+        (status = 409, description = "No workspace, destroyed, or the snapshot is being collected", body = Problem),
+        (status = 503, description = "The running machine couldn't be checkpointed first", body = Problem),
+    )
+)]
+async fn restore_machine(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(req): Json<RestoreMachine>,
+) -> Result<Json<Machine>, ApiError> {
+    let db = database(&state)?;
+    let m = machine_for(db, &principal, id).await?;
+    let Some(workspace) = m.workspace_id else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "the machine has no workspace to restore",
+        ));
+    };
+    let fs_id: SnapshotId = req.fs_id.parse().map_err(|e| bad(format!("fs_id: {e}")))?;
+    match db::snapshot_workspace(db, fs_id.as_str()).await? {
+        Some((w, ..)) if w == workspace => {}
+        _ => return Err(bad("that isn't a snapshot of this machine's workspace")),
+    }
+    let link = link(&principal, &headers, id);
+    if m.state == "running" && m.desired_state == "running" {
+        Host::of(&state, &m).await?.checkpoint(id, None).await?;
+    }
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let branch = catalog::create_branch(&mut tx, &fs_id, Some(workspace)).await?;
+    // The restored head is the machine's files from this entry on (§14.5).
+    if let Some((thread, conversation, entry)) = link.as_ref().and_then(|l| {
+        let (c, e) = l.entry.split_once('/')?;
+        Some((l.thread, c.parse().ok()?, e.parse().ok()?))
+    }) {
+        anastro_db::threads::link_checkpoint(
+            &mut tx,
+            thread,
+            conversation,
+            entry,
+            id,
+            fs_id.as_str(),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    drop(conn);
+    transition(db::set_branch(db, id, branch.id, &principal.subject()).await?)
 }
 
 #[cfg(test)]

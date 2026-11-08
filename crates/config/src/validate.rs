@@ -343,6 +343,9 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
         duration(path, value, &mut err);
     }
 
+    if let Some(grace) = &cfg.pidurable.steer_grace {
+        duration("pidurable.steer_grace", grace, &mut err);
+    }
     if let Some(max) = cfg.inference.token_ttl.get("personal_max") {
         duration("inference.token_ttl.personal_max", max, &mut err);
     }

@@ -7,7 +7,11 @@
 //!    (§6.7, §14.10).
 //! 2. Machines a host was given but didn't start in time fail.
 //! 3. Pending machines are placed ([`place`]), oldest first.
-//! 4. Running machines idle for `[machines] idle_spin_down` are spun down
+//! 4. Workspaces follow their machines (§13.10, §13.11): each machine's host
+//!    holds an RW grant on its workspace and other hosts lose theirs; a
+//!    writer on a branch whose machine went elsewhere (a lost host) is
+//!    fenced; destroyed machines' branches are retired.
+//! 5. Running machines idle for `[machines] idle_spin_down` are spun down
 //!    (§14.2).
 //!
 //! Every step is level-triggered and idempotent, so a pass after a failover
@@ -23,12 +27,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anastro_config::Schedule;
+use anastro_api_types::dwfs::LeaseMode;
 use anastro_db::Db;
 use anastro_db::leader::{self, Leadership};
 use anastro_db::machines::{self as db, HostChange};
 use dwfs_control::gc::GcOptions;
 use dwfs_control::store::ObjectStore;
 use time::OffsetDateTime;
+use dwfs_control::catalog;
 use uuid::Uuid;
 
 pub use place::{Candidate, Need, place as choose};
@@ -127,11 +133,24 @@ pub struct Pass {
     pub placed: Vec<(Uuid, Uuid)>,
     /// Machine and why it waits.
     pub waiting: Vec<(Uuid, String)>,
+    /// Workspace and the runner granted it.
+    pub granted: Vec<(Uuid, String)>,
+    /// Branches whose writer was fenced.
+    pub fenced: Vec<Uuid>,
+    pub retired: Vec<Uuid>,
     pub spun_down: Vec<Uuid>,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+    #[error(transparent)]
+    Catalog(#[from] catalog::Error),
+}
+
 /// One pass. Safe to run at any time, but only the leader should.
-pub async fn pass(db: &Db, opts: &Options) -> Result<Pass, sqlx::Error> {
+pub async fn pass(db: &Db, opts: &Options) -> Result<Pass, Error> {
     let mut out = Pass {
         hosts: db::expire_hosts(db, opts.unreachable_after, opts.lost_after).await?,
         failed: db::fail_stuck(db, opts.start_timeout).await?,
@@ -139,18 +158,33 @@ pub async fn pass(db: &Db, opts: &Options) -> Result<Pass, sqlx::Error> {
     };
     for change in &out.hosts {
         tracing::warn!(host = %change.host, node = change.node, state = change.state, moved = change.machines.len(), "host");
+        for m in &change.machines {
+            if let Some(branch) = db::get(db, *m).await?.and_then(|m| m.branch_id) {
+                catalog::fence_branch(&mut *db.write().await?, branch).await?;
+                out.fenced.push(branch);
+            }
+        }
     }
 
     let pending = db::pending(db, 256).await?;
     if !pending.is_empty() {
         let single = db::single_node(db).await?;
-        let mut hosts: Vec<Candidate> = db::list_hosts(db)
-            .await?
+        let listed = db::list_hosts(db).await?;
+        let mut hosts: Vec<Candidate> = listed
             .iter()
             .map(|h| Candidate::from_host(h, single))
             .collect();
         for m in pending {
-            let need = Need::of(&m);
+            let mut need = Need::of(&m);
+            // Still unmounting on its last host: it waits for it there.
+            if let (Some(previous), Some(branch)) = (m.host_id, m.branch_id)
+                && let Some(writer) = db::branch_writer(db, branch).await?
+                && listed
+                    .iter()
+                    .any(|h| h.id == previous && h.endpoint_id == writer && h.state == "ready")
+            {
+                need.pinned = Some(previous);
+            }
             match choose(&need, &hosts) {
                 Ok(host) => {
                     let node = hosts
@@ -172,11 +206,42 @@ pub async fn pass(db: &Db, opts: &Options) -> Result<Pass, sqlx::Error> {
         }
     }
 
+    workspaces(db, &mut out).await?;
+
     out.spun_down = db::spin_down_idle(db, opts.idle_spin_down).await?;
     for id in &out.spun_down {
         tracing::info!(machine = %id, "spun down idle machine");
     }
     Ok(out)
+}
+
+/// Step 4: grants, fences and retirements, each found afresh every pass.
+async fn workspaces(db: &Db, out: &mut Pass) -> Result<(), Error> {
+    for (workspace, runner) in db::missing_grants(db).await? {
+        catalog::grant(
+            &mut *db.write().await?,
+            workspace,
+            &runner,
+            LeaseMode::Rw,
+            None,
+        )
+        .await?;
+        out.granted.push((workspace, runner));
+    }
+    for (branch, runner) in db::foreign_writers(db).await? {
+        tracing::warn!(%branch, runner, "fencing a writer its machine left");
+        catalog::fence_branch(&mut *db.write().await?, branch).await?;
+        out.fenced.push(branch);
+    }
+    for (workspace, runner) in db::stale_grants(db).await? {
+        catalog::revoke_grant(&mut *db.write().await?, workspace, &runner).await?;
+    }
+    for branch in db::retirable_branches(db).await? {
+        if catalog::retire_branch(&mut *db.write().await?, branch).await? {
+            out.retired.push(branch);
+        }
+    }
+    Ok(())
 }
 
 /// Run until the process stops: wait to lead, then pass on every event (the

@@ -2,10 +2,12 @@
 //! resource, against the meaning of `x-roles` (§16.3): `public` is anyone,
 //! `authenticated` is any user or service account, and a role is granted by
 //! holding it or a role that implies it, at the cluster or at the resource's
-//! org or project.
+//! org or project. `thread` admits thread tokens: on a resource, holding one
+//! of the operation's project roles (as their acting-as user, §18.6);
+//! without one, any thread.
 
 use anastro_api::auth::policy::{
-    AUTHENTICATED, CLUSTER_RULES, Operation, PUBLIC, Policies, ROLES, Scope, operations,
+    AUTHENTICATED, CLUSTER_RULES, Operation, PUBLIC, Policies, ROLES, Scope, THREAD, operations,
 };
 use anastro_api::auth::resource::SCOPED_ROLES;
 use anastro_api::auth::{Access, Kind, Principal, Resource};
@@ -44,7 +46,16 @@ fn principals() -> Vec<(Principal, Vec<&'static str>)> {
         (user(Some("cluster:operator")), vec!["cluster:operator"]),
         (user(Some("cluster:admin")), vec!["cluster:admin"]),
         (service_account(), vec![]),
+        (thread(), vec!["thread"]),
     ]
+}
+
+fn thread() -> Principal {
+    Principal::Thread {
+        id: Uuid::now_v7(),
+        project: Uuid::now_v7(),
+        acting_as: Uuid::now_v7(),
+    }
 }
 
 /// What a principal can hold at a resource: nothing, one role, or an org role
@@ -109,18 +120,19 @@ fn expected(op: &Operation, principal: &Principal, held: &[&str], access: &Acces
         return false;
     }
     let roles = closure(held);
+    let threads = op.roles.iter().any(|r| r == THREAD);
     op.roles.iter().any(|r| match r.as_str() {
         PUBLIC => true,
         AUTHENTICATED => matches!(
             principal,
             Principal::User { .. } | Principal::ServiceAccount { .. }
         ),
-        r if scoped(r) => {
-            matches!(
-                principal,
-                Principal::User { .. } | Principal::ServiceAccount { .. }
-            ) && access.has(r)
-        }
+        r if scoped(r) => match principal {
+            Principal::User { .. } | Principal::ServiceAccount { .. } => access.has(r),
+            Principal::Thread { .. } => threads && access.has(r),
+            _ => false,
+        },
+        THREAD if op.resource.is_some() => false,
         r => roles.iter().any(|h| h == r),
     })
 }
@@ -288,6 +300,72 @@ fn machines_take_their_projects_roles() {
     assert!(decide(Some("admin"), None), "org admins own its projects");
     assert!(!decide(None, Some("viewer")));
     assert!(!decide(Some("member"), None));
+}
+
+/// A thread on a machine operation that lists `thread` is decided by its
+/// acting-as user's project role; on one that doesn't, by nothing.
+#[test]
+fn threads_act_as_their_user_where_operations_admit_them() {
+    let admitting = spec(
+        "/v1/machines/{id}/bash",
+        serde_json::json!({
+            "x-roles": ["project:editor", "thread"],
+            "x-resource": { "kind": "machine", "path": "id" },
+        }),
+    );
+    let policies = Policies::from_spec(&admitting).unwrap();
+    let machine = resource(Kind::Machine, true);
+    let decide = |principal: &Principal, project: Option<&str>| {
+        let access = Access {
+            org: None,
+            project: project.map(Into::into),
+            in_project: true,
+        };
+        let scope = Scope {
+            resource: &machine,
+            access: &access,
+        };
+        policies.decide(principal, "op", Some(scope))
+    };
+    assert!(decide(&thread(), Some("editor")));
+    assert!(decide(&thread(), Some("owner")));
+    assert!(!decide(&thread(), Some("viewer")));
+    assert!(!decide(&thread(), None), "another project's machine");
+    assert!(decide(&user(None), Some("editor")));
+
+    let people_only = spec_of("project:editor");
+    let policies = Policies::from_spec(&people_only).unwrap();
+    let access = Access {
+        org: None,
+        project: Some("owner".into()),
+        in_project: true,
+    };
+    let scope = Scope {
+        resource: &machine,
+        access: &access,
+    };
+    assert!(!policies.decide(&thread(), "op", Some(scope)));
+
+    let err = operations(&spec(
+        "/v1/machines/{id}",
+        serde_json::json!({
+            "x-roles": ["authenticated", "thread"],
+            "x-resource": { "kind": "machine", "path": "id" },
+        }),
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("thread on a resource needs"), "{err}");
+}
+
+fn spec_of(role: &str) -> utoipa::openapi::OpenApi {
+    spec(
+        "/v1/machines/{id}/bash",
+        serde_json::json!({
+            "x-roles": [role],
+            "x-resource": { "kind": "machine", "path": "id" },
+        }),
+    )
 }
 
 #[test]

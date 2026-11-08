@@ -568,12 +568,17 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Machines in the projects you can see (§14.4), oldest first. */
+        /**
+         * Machines in the projects you can see (§14.4), oldest first. A thread
+         *     sees its own project's.
+         */
         get: operations["list_machines"];
         put?: never;
         /**
          * Create a machine in a project, running, and optionally attached to a
-         *     thread. It starts once `schedd` places it on a host.
+         *     thread (a thread may attach it only to itself). With the filesystem on it
+         *     gets a workspace (§13.11): empty, or forked from the snapshot `from`. It
+         *     starts once `schedd` places it on a host.
          */
         post: operations["create_machine"];
         delete?: never;
@@ -593,8 +598,9 @@ export interface paths {
         put?: never;
         post?: never;
         /**
-         * Destroy a machine and its disk. Its host tears it down at its next
-         *     heartbeat. TODO(§14.2): take a final checkpoint first.
+         * Destroy a machine and its disk, after a last checkpoint (§14.2). Its host
+         *     tears it down at its next heartbeat; then `schedd` retires its workspace's
+         *     branches, and its snapshots follow the retention rules (§13.11).
          */
         delete: operations["destroy_machine"];
         options?: never;
@@ -612,8 +618,9 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Hand a machine to a thread (§14.3). One held by another thread moves only
-         *     with `force`, by a project owner.
+         * Hand a machine to a thread (§14.3) in the machine's project. One held by
+         *     another thread moves only with `force`, by a project owner. A thread may
+         *     take only unattached machines, for itself.
          */
         post: operations["attach_machine"];
         delete?: never;
@@ -635,10 +642,34 @@ export interface paths {
          * Run a command in a machine: `bash -lc <cmd>`. A stopped machine is resumed
          *     first. With `Accept: text/event-stream` the output streams as it comes
          *     (`output` events, then a `result`); otherwise the call returns the result
-         *     once the command ends. The command keeps running, and its result is
-         *     recorded, if the caller goes away.
+         *     once the command ends. If the caller goes away first, the command is
+         *     interrupted (SIGINT, then SIGKILL after `steer_grace`) and its result
+         *     recorded. With `commit` the machine's workspace is checkpointed after
+         *     it. The key is `idempotency_key`, or the `Idempotency-Key` header.
          */
         post: operations["bash"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/machines/{id}/checkpoint": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Snapshot the machine's workspace now, without running a command
+         *     (`Machine.Checkpoint`, §13.11). From a thread with
+         *     `X-Anastro-Thread-Entry`, the snapshot is linked to that entry (§14.5).
+         *     A stopped machine's head is its last checkpoint already.
+         */
+        post: operations["checkpoint_machine"];
         delete?: never;
         options?: never;
         head?: never;
@@ -656,6 +687,50 @@ export interface paths {
         put?: never;
         /** Let go of a machine; it keeps running until it's spun down (§14.2). */
         post: operations["detach_machine"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/machines/{id}/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The machine's snapshots, newest first (§14.8): every branch of its
+         *     workspace, so what a restore left is still listed.
+         */
+        get: operations["machine_history"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/machines/{id}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Remount an earlier snapshot (§14.8, `Machine.Restore`): a running machine
+         *     is checkpointed first, then moves to a new branch of its workspace from
+         *     `fs_id`, which its host mounts in place of the old one. The old branch
+         *     stays in its history, so a restore can be undone with another. From a
+         *     thread with `X-Anastro-Thread-Entry`, the restored snapshot is linked to
+         *     that entry.
+         */
+        post: operations["restore_machine"];
         delete?: never;
         options?: never;
         head?: never;
@@ -706,9 +781,9 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Stop a machine and release its compute; it stays attached and resumes on
-         *     next use (§14.2). Until checkpoints exist its disk stays on its host, so
-         *     it resumes there.
+         * Checkpoint a machine and stop it, releasing its compute; it stays
+         *     attached and resumes on next use (§14.2), on any suitable host from its
+         *     head snapshot when it has a workspace.
          */
         post: operations["spin_down_machine"];
         delete?: never;
@@ -1354,9 +1429,9 @@ export interface components {
             /** @description Run as `bash -lc <cmd>`. */
             cmd: string;
             /**
-             * @description Checkpoint the machine after the command (§14.5). Accepted; the
-             *     checkpoint itself isn't taken yet, so `fs_before` and `fs_after` are
-             *     null.
+             * @description Checkpoint the machine's workspace after the command (§14.5), and
+             *     return `fs_before` and `fs_after`. Called by a thread with
+             *     `X-Anastro-Thread-Entry`, the checkpoint links the entry.
              */
             commit?: boolean;
             cwd?: string | null;
@@ -1373,6 +1448,8 @@ export interface components {
         };
         /** @description How a bash call ended. */
         BashResult: {
+            /** @description Why a committing call has no checkpoint. */
+            checkpoint_error?: string | null;
             error?: string | null;
             /**
              * Format: int32
@@ -1380,10 +1457,16 @@ export interface components {
              */
             exit_code?: number | null;
             fs_after?: string | null;
+            /**
+             * @description The machine's head before and after the call's checkpoint (§14.5),
+             *     interrupted or not; null without `commit` or a workspace.
+             */
             fs_before?: string | null;
             /**
-             * @description The host or its connection went away before the command ended. It is
-             *     never run again (§14.10).
+             * @description The command didn't end on its own: the caller went away (an
+             *     interrupt-mode steer, §14.6), which sends SIGINT and then SIGKILL, or
+             *     the host or its connection did first. It is never run again
+             *     (§14.10).
              */
             interrupted: boolean;
             /** @description Stdout and stderr as they arrived (the record keeps the first MiB). */
@@ -1404,6 +1487,13 @@ export interface components {
              */
             left_at_entry: number;
         };
+        /** @description `POST /v1/machines/{id}/checkpoint` (§13.11, §14.3). */
+        Checkpoint: {
+            /** @description The head before it; null for the workspace's first snapshot. */
+            fs_before?: string | null;
+            /** @description The new head snapshot; the same as `fs_before` when nothing changed. */
+            fs_id: string;
+        };
         /** @enum {string} */
         ComponentStatus: "ok" | "down" | "disabled";
         CreateMachine: {
@@ -1422,6 +1512,11 @@ export interface components {
                 [key: string]: string;
             };
             environment?: components["schemas"]["Environment"] | null;
+            /**
+             * @description Start from this snapshot (`fs_id`) of a machine in a project you can
+             *     see, in the same org; default: an empty workspace (§13.11).
+             */
+            from?: string | null;
             /**
              * Format: int64
              * @description Default: 4 GiB.
@@ -1722,6 +1817,11 @@ export interface components {
         /** @enum {string} */
         LoginStatus: "pending" | "linked" | "expired" | "failed";
         Machine: {
+            /**
+             * Format: uuid
+             * @description The branch of the workspace it mounts: a restore makes a new one.
+             */
+            branch?: string | null;
             /** Format: date-time */
             created_at: string;
             created_by: components["schemas"]["Creator"];
@@ -1734,6 +1834,8 @@ export interface components {
              * @description Bumped on every change to what the machine should be.
              */
             generation: number;
+            /** @description Its head snapshot: what it resumes from (§14.2). */
+            head?: string | null;
             /**
              * Format: uuid
              * @description The host it runs on, or keeps its disk on while stopped.
@@ -1766,6 +1868,12 @@ export interface components {
             thread?: string | null;
             /** Format: date-time */
             updated_at: string;
+            /**
+             * Format: uuid
+             * @description Its workspace (§13.11); null when the cluster's filesystem is off and
+             *     its files stay on its host.
+             */
+            workspace?: string | null;
         };
         /** @description A machine's files as of an entry: its latest checkpoint link at or before it (§14.5). */
         MachineAtEntry: {
@@ -1782,6 +1890,25 @@ export interface components {
             disk_bytes: number;
             /** Format: int64 */
             memory_bytes: number;
+        };
+        /** @description A snapshot in a machine's history (§14.8), newest first. */
+        MachineSnapshot: {
+            /**
+             * Format: uuid
+             * @description The branch it was committed on.
+             */
+            branch?: string | null;
+            /** Format: date-time */
+            committed_at?: string | null;
+            fs_id: string;
+            /** @description It is the machine's head. */
+            head: boolean;
+            parent?: string | null;
+            /**
+             * @description `sealed` (only on the host that made it so far), `portable` (in the
+             *     object store) or `orphaned`.
+             */
+            state: string;
         };
         /**
          * @description Where a machine is in its lifecycle (§14.2).
@@ -1880,6 +2007,11 @@ export interface components {
         };
         RenameProject: {
             name: string;
+        };
+        /** @description `POST /v1/machines/{id}/restore` (§14.8). */
+        RestoreMachine: {
+            /** @description A snapshot in the machine's history. */
+            fs_id: string;
         };
         Rollback: {
             /**
@@ -3310,6 +3442,14 @@ export interface operations {
                     "application/json": components["schemas"]["Machine"][];
                 };
             };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -3349,7 +3489,15 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description No such project, or not yours */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such project, thread or snapshot */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -3417,6 +3565,14 @@ export interface operations {
                     "application/json": components["schemas"]["Machine"];
                 };
             };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -3450,6 +3606,14 @@ export interface operations {
                     "application/json": components["schemas"]["Machine"];
                 };
             };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -3471,7 +3635,12 @@ export interface operations {
     bash: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description A retry with the same key gets the recorded result */
+                "Idempotency-Key"?: string | null;
+                /** @description `<conversation>/<task>`: the thread entry the checkpoint links (thread tokens only) */
+                "X-Anastro-Thread-Entry"?: string | null;
+            };
             path: {
                 id: string;
             };
@@ -3490,6 +3659,15 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["BashResult"];
                     "text/event-stream": components["schemas"]["BashEvent"];
+                };
+            };
+            /** @description A thread may only use machines attached to it */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
             404: {
@@ -3520,6 +3698,64 @@ export interface operations {
             };
         };
     };
+    checkpoint_machine: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description `<conversation>/<task>`: the thread entry the snapshot links (thread tokens only) */
+                "X-Anastro-Thread-Entry"?: string | null;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Checkpoint"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No workspace, the machine is starting or going, or its lease was fenced */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Its host can't be reached */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     detach_machine: {
         parameters: {
             query?: never;
@@ -3539,7 +3775,115 @@ export interface operations {
                     "application/json": components["schemas"]["Machine"];
                 };
             };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    machine_history: {
+        parameters: {
+            query?: {
+                /** @description Default 50, at most 500. */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MachineSnapshot"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    restore_machine: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RestoreMachine"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Machine"];
+                };
+            };
+            /** @description Not a snapshot of this machine's workspace */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No workspace, destroyed, or the snapshot is being collected */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The running machine couldn't be checkpointed first */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

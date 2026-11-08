@@ -1,24 +1,40 @@
 // Generated from the x-roles in api/openapi/cluster.json by `cargo xtask codegen`. Do not edit.
 
-@id("abort_thread:authenticated")
+@id("abort_thread:project:editor")
 permit (principal, action == Action::"abort_thread", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 @id("approve_device_login:authenticated")
 permit (principal, action == Action::"approve_device_login", resource)
 when { principal is User || principal is ServiceAccount };
 
-@id("archive_thread:authenticated")
+@id("archive_thread:project:editor")
 permit (principal, action == Action::"archive_thread", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
-@id("attach_machine:authenticated")
+@id("attach_machine:project:editor")
 permit (principal, action == Action::"attach_machine", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
-@id("bash:authenticated")
+@id("attach_machine:thread:project:editor")
+permit (principal is Thread, action == Action::"attach_machine", resource)
+when { resource has project_editor && principal in resource.project_editor };
+
+@id("bash:project:editor")
 permit (principal, action == Action::"bash", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("bash:thread:project:editor")
+permit (principal is Thread, action == Action::"bash", resource)
+when { resource has project_editor && principal in resource.project_editor };
+
+@id("checkpoint_machine:project:editor")
+permit (principal, action == Action::"checkpoint_machine", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("checkpoint_machine:thread:project:editor")
+permit (principal is Thread, action == Action::"checkpoint_machine", resource)
+when { resource has project_editor && principal in resource.project_editor };
 
 @id("cluster_audit:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"cluster_audit", resource);
@@ -30,9 +46,13 @@ permit (principal in Role::"cluster:operator", action == Action::"cordon_host", 
 permit (principal, action == Action::"create_inference_token", resource)
 when { principal is User || principal is ServiceAccount };
 
-@id("create_machine:authenticated")
+@id("create_machine:project:editor")
 permit (principal, action == Action::"create_machine", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("create_machine:thread:project:editor")
+permit (principal is Thread, action == Action::"create_machine", resource)
+when { resource has project_editor && principal in resource.project_editor };
 
 @id("create_org:authenticated")
 permit (principal, action == Action::"create_org", resource)
@@ -40,62 +60,70 @@ when { principal is User || principal is ServiceAccount };
 
 @id("create_org_service_account:org:admin")
 permit (principal, action == Action::"create_org_service_account", resource)
-when { resource has org_admin && principal in resource.org_admin };
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
 @id("create_project:org:member")
 permit (principal, action == Action::"create_project", resource)
-when { resource has org_member && principal in resource.org_member };
+when { (principal is User || principal is ServiceAccount) && resource has org_member && principal in resource.org_member };
 
 @id("create_project_service_account:project:owner")
 permit (principal, action == Action::"create_project_service_account", resource)
-when { resource has project_owner && principal in resource.project_owner };
+when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
 @id("create_service_account_token:org:admin")
 permit (principal, action == Action::"create_service_account_token", resource)
-when { resource has org_admin && principal in resource.org_admin };
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
 @id("create_service_account_token:project:owner")
 permit (principal, action == Action::"create_service_account_token", resource)
-when { resource has project_owner && principal in resource.project_owner };
+when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
-@id("create_thread:authenticated")
+@id("create_thread:project:editor")
 permit (principal, action == Action::"create_thread", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
-@id("decide_approval:authenticated")
+@id("decide_approval:project:editor")
 permit (principal, action == Action::"decide_approval", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 @id("delete_org:org:owner")
 permit (principal, action == Action::"delete_org", resource)
-when { resource has org_owner && principal in resource.org_owner };
+when { (principal is User || principal is ServiceAccount) && resource has org_owner && principal in resource.org_owner };
 
 @id("delete_project:project:owner")
 permit (principal, action == Action::"delete_project", resource)
-when { resource has project_owner && principal in resource.project_owner };
+when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
 @id("delete_service_account:org:admin")
 permit (principal, action == Action::"delete_service_account", resource)
-when { resource has org_admin && principal in resource.org_admin };
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
 @id("delete_service_account:project:owner")
 permit (principal, action == Action::"delete_service_account", resource)
-when { resource has project_owner && principal in resource.project_owner };
+when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
-@id("destroy_machine:authenticated")
+@id("destroy_machine:project:editor")
 permit (principal, action == Action::"destroy_machine", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
-@id("detach_machine:authenticated")
+@id("destroy_machine:thread:project:editor")
+permit (principal is Thread, action == Action::"destroy_machine", resource)
+when { resource has project_editor && principal in resource.project_editor };
+
+@id("detach_machine:project:editor")
 permit (principal, action == Action::"detach_machine", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("detach_machine:thread:project:editor")
+permit (principal is Thread, action == Action::"detach_machine", resource)
+when { resource has project_editor && principal in resource.project_editor };
 
 @id("device_login_status:public")
 permit (principal, action == Action::"device_login_status", resource);
 
-@id("fork_thread:authenticated")
+@id("fork_thread:project:editor")
 permit (principal, action == Action::"fork_thread", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 @id("fs_reindex:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"fs_reindex", resource);
@@ -114,32 +142,36 @@ when { principal is User || principal is ServiceAccount };
 permit (principal, action == Action::"get_inference_login", resource)
 when { principal is User || principal is ServiceAccount };
 
-@id("get_machine:authenticated")
+@id("get_machine:project:viewer")
 permit (principal, action == Action::"get_machine", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
+@id("get_machine:thread:project:viewer")
+permit (principal is Thread, action == Action::"get_machine", resource)
+when { resource has project_viewer && principal in resource.project_viewer };
 
 @id("get_org:org:viewer")
 permit (principal, action == Action::"get_org", resource)
-when { resource has org_viewer && principal in resource.org_viewer };
+when { (principal is User || principal is ServiceAccount) && resource has org_viewer && principal in resource.org_viewer };
 
 @id("get_org:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"get_org", resource);
 
 @id("get_project:project:viewer")
 permit (principal, action == Action::"get_project", resource)
-when { resource has project_viewer && principal in resource.project_viewer };
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
 @id("get_service_account:org:admin")
 permit (principal, action == Action::"get_service_account", resource)
-when { resource has org_admin && principal in resource.org_admin };
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
 @id("get_service_account:project:viewer")
 permit (principal, action == Action::"get_service_account", resource)
-when { resource has project_viewer && principal in resource.project_viewer };
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
-@id("get_thread:authenticated")
+@id("get_thread:project:viewer")
 permit (principal, action == Action::"get_thread", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
 @id("health:public")
 permit (principal, action == Action::"health", resource);
@@ -164,7 +196,7 @@ permit (principal, action == Action::"inference_usage", resource);
 
 @id("leave_org:org:viewer")
 permit (principal, action == Action::"leave_org", resource)
-when { resource has org_viewer && principal in resource.org_viewer };
+when { (principal is User || principal is ServiceAccount) && resource has org_viewer && principal in resource.org_viewer };
 
 @id("link_inference_account:authenticated")
 permit (principal, action == Action::"link_inference_account", resource)
@@ -192,16 +224,19 @@ when { principal is User || principal is ServiceAccount };
 permit (principal, action == Action::"list_machines", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("list_machines:thread")
+permit (principal in Role::"thread", action == Action::"list_machines", resource);
+
 @id("list_nodes:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"list_nodes", resource);
 
 @id("list_org_members:org:viewer")
 permit (principal, action == Action::"list_org_members", resource)
-when { resource has org_viewer && principal in resource.org_viewer };
+when { (principal is User || principal is ServiceAccount) && resource has org_viewer && principal in resource.org_viewer };
 
 @id("list_org_service_accounts:org:admin")
 permit (principal, action == Action::"list_org_service_accounts", resource)
-when { resource has org_admin && principal in resource.org_admin };
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
 @id("list_orgs:authenticated")
 permit (principal, action == Action::"list_orgs", resource)
@@ -209,30 +244,38 @@ when { principal is User || principal is ServiceAccount };
 
 @id("list_project_members:project:viewer")
 permit (principal, action == Action::"list_project_members", resource)
-when { resource has project_viewer && principal in resource.project_viewer };
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
 @id("list_project_service_accounts:project:viewer")
 permit (principal, action == Action::"list_project_service_accounts", resource)
-when { resource has project_viewer && principal in resource.project_viewer };
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
 @id("list_projects:authenticated")
 permit (principal, action == Action::"list_projects", resource)
 when { principal is User || principal is ServiceAccount };
 
-@id("list_threads:authenticated")
+@id("list_threads:project:viewer")
 permit (principal, action == Action::"list_threads", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
-@id("machine_terminal:authenticated")
+@id("machine_history:project:viewer")
+permit (principal, action == Action::"machine_history", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
+@id("machine_history:thread:project:viewer")
+permit (principal is Thread, action == Action::"machine_history", resource)
+when { resource has project_viewer && principal in resource.project_viewer };
+
+@id("machine_terminal:project:editor")
 permit (principal, action == Action::"machine_terminal", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 @id("mint_thread_token:agents")
 permit (principal in Role::"agents", action == Action::"mint_thread_token", resource);
 
 @id("org_audit:org:admin")
 permit (principal, action == Action::"org_audit", resource)
-when { resource has org_admin && principal in resource.org_admin };
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
 @id("reauth_inference_account:authenticated")
 permit (principal, action == Action::"reauth_inference_account", resource)
@@ -244,27 +287,39 @@ when { principal is User || principal is ServiceAccount };
 
 @id("remove_org_member:org:admin")
 permit (principal, action == Action::"remove_org_member", resource)
-when { resource has org_admin && principal in resource.org_admin };
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
 @id("remove_project_member:project:owner")
 permit (principal, action == Action::"remove_project_member", resource)
-when { resource has project_owner && principal in resource.project_owner };
+when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
 @id("rename_org:org:owner")
 permit (principal, action == Action::"rename_org", resource)
-when { resource has org_owner && principal in resource.org_owner };
+when { (principal is User || principal is ServiceAccount) && resource has org_owner && principal in resource.org_owner };
 
 @id("rename_project:project:owner")
 permit (principal, action == Action::"rename_project", resource)
-when { resource has project_owner && principal in resource.project_owner };
+when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
-@id("resume_machine:authenticated")
+@id("restore_machine:project:editor")
+permit (principal, action == Action::"restore_machine", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("restore_machine:thread:project:editor")
+permit (principal is Thread, action == Action::"restore_machine", resource)
+when { resource has project_editor && principal in resource.project_editor };
+
+@id("resume_machine:project:editor")
 permit (principal, action == Action::"resume_machine", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
-@id("retry_thread:authenticated")
+@id("resume_machine:thread:project:editor")
+permit (principal is Thread, action == Action::"resume_machine", resource)
+when { resource has project_editor && principal in resource.project_editor };
+
+@id("retry_thread:project:editor")
 permit (principal, action == Action::"retry_thread", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 @id("revoke_device:authenticated")
 permit (principal, action == Action::"revoke_device", resource)
@@ -276,19 +331,19 @@ when { principal is User || principal is ServiceAccount };
 
 @id("revoke_service_account_tokens:org:admin")
 permit (principal, action == Action::"revoke_service_account_tokens", resource)
-when { resource has org_admin && principal in resource.org_admin };
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
 @id("revoke_service_account_tokens:project:owner")
 permit (principal, action == Action::"revoke_service_account_tokens", resource)
-when { resource has project_owner && principal in resource.project_owner };
+when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
-@id("rollback_thread:authenticated")
+@id("rollback_thread:project:editor")
 permit (principal, action == Action::"rollback_thread", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
-@id("send_message:authenticated")
+@id("send_message:project:editor")
 permit (principal, action == Action::"send_message", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 @id("set_default_inference_account:authenticated")
 permit (principal, action == Action::"set_default_inference_account", resource)
@@ -296,42 +351,50 @@ when { principal is User || principal is ServiceAccount };
 
 @id("set_org_member:org:admin")
 permit (principal, action == Action::"set_org_member", resource)
-when { resource has org_admin && principal in resource.org_admin };
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
 @id("set_project_member:project:owner")
 permit (principal, action == Action::"set_project_member", resource)
-when { resource has project_owner && principal in resource.project_owner };
+when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
-@id("signal_machine:authenticated")
+@id("signal_machine:project:editor")
 permit (principal, action == Action::"signal_machine", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
-@id("spin_down_machine:authenticated")
+@id("signal_machine:thread:project:editor")
+permit (principal is Thread, action == Action::"signal_machine", resource)
+when { resource has project_editor && principal in resource.project_editor };
+
+@id("spin_down_machine:project:editor")
 permit (principal, action == Action::"spin_down_machine", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("spin_down_machine:thread:project:editor")
+permit (principal is Thread, action == Action::"spin_down_machine", resource)
+when { resource has project_editor && principal in resource.project_editor };
 
 @id("start_device_login:public")
 permit (principal, action == Action::"start_device_login", resource);
 
-@id("steer_thread:authenticated")
+@id("steer_thread:project:editor")
 permit (principal, action == Action::"steer_thread", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
-@id("take_over_thread:authenticated")
+@id("take_over_thread:project:editor")
 permit (principal, action == Action::"take_over_thread", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 @id("test_inference_account:authenticated")
 permit (principal, action == Action::"test_inference_account", resource)
 when { principal is User || principal is ServiceAccount };
 
-@id("thread_entries:authenticated")
+@id("thread_entries:project:viewer")
 permit (principal, action == Action::"thread_entries", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
-@id("thread_events:authenticated")
+@id("thread_events:project:viewer")
 permit (principal, action == Action::"thread_events", resource)
-when { principal is User || principal is ServiceAccount };
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
 @id("uncordon_host:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"uncordon_host", resource);

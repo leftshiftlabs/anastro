@@ -50,9 +50,23 @@ pub struct Machine {
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
     pub destroyed_at: Option<OffsetDateTime>,
+    /// Its workspace and the branch it mounts (§13.11), with the
+    /// workspace's org and the branch's head.
+    pub workspace_id: Option<Uuid>,
+    pub branch_id: Option<Uuid>,
+    pub workspace_org: Option<Uuid>,
+    pub head: Option<String>,
 }
 
 impl Machine {
+    pub fn workspace(&self) -> Option<proto::WorkspaceSpec> {
+        Some(proto::WorkspaceSpec {
+            org: self.workspace_org?,
+            workspace: self.workspace_id?,
+            branch: self.branch_id?,
+        })
+    }
+
     fn spec(&self) -> proto::MachineSpec {
         proto::MachineSpec {
             name: self.name.clone(),
@@ -62,7 +76,7 @@ impl Machine {
             environment: serde_json::from_value(self.environment.clone())
                 .unwrap_or(proto::Environment::Base),
             env: serde_json::from_value(self.env.clone()).unwrap_or_default(),
-            workspace: None,
+            workspace: self.workspace(),
         }
     }
 }
@@ -72,15 +86,20 @@ macro_rules! machine {
         "select m.id, m.project_id, m.name, m.owner_id, m.creator_kind, m.creator_id, \
     m.thread_id, m.state, m.desired_state, m.generation, m.host_id, h.node as host_node, \
     m.environment, m.cpus, m.memory_bytes, m.disk_bytes, m.env, m.tolerations, m.ip, m.error, \
-    m.last_activity, m.running_since, m.created_at, m.updated_at, m.destroyed_at \
-    from machines.machines m left join machines.hosts h on h.id = m.host_id"
+    m.last_activity, m.running_since, m.created_at, m.updated_at, m.destroyed_at, \
+    m.workspace_id, m.branch_id, w.org_id as workspace_org, b.head \
+    from machines.machines m left join machines.hosts h on h.id = m.host_id \
+    left join dwfs.workspaces w on w.id = m.workspace_id left join dwfs.branches b on b.id = m.branch_id"
     };
 }
 
 #[derive(Debug, Clone)]
 pub struct NewMachine {
+    /// Made by the caller ([`Uuid::now_v7`]), which names the workspace
+    /// after it.
+    pub id: Uuid,
     pub project_id: Uuid,
-    pub name: Option<String>,
+    pub name: String,
     pub owner_id: Uuid,
     pub creator_kind: &'static str,
     pub creator_id: Uuid,
@@ -91,6 +110,13 @@ pub struct NewMachine {
     pub disk_bytes: u64,
     pub env: BTreeMap<String, String>,
     pub tolerations: Vec<String>,
+    /// Its workspace and branch, made in the same transaction (§13.11).
+    pub workspace: Option<(Uuid, Uuid)>,
+}
+
+/// The name a machine gets when it's given none.
+pub fn default_name(id: Uuid) -> String {
+    format!("m-{}", &id.simple().to_string()[24..])
 }
 
 #[derive(Debug)]
@@ -101,21 +127,32 @@ pub enum Created {
 
 /// A new machine, pending until `schedd` places it.
 pub async fn create(db: &Db, new: NewMachine, actor: &str) -> Result<Created, sqlx::Error> {
-    let id = Uuid::now_v7();
-    let name = new
-        .name
-        .clone()
-        .unwrap_or_else(|| format!("m-{}", &id.simple().to_string()[24..]));
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
+    let created = create_in(&mut tx, new, actor).await?;
+    if matches!(created, Created::Created(_)) {
+        tx.commit().await?;
+    }
+    Ok(created)
+}
+
+/// [`create`] in the caller's transaction, which made the machine's
+/// workspace. On [`Created::NameTaken`] the caller rolls back.
+pub async fn create_in(
+    tx: &mut Transaction<'_, Postgres>,
+    new: NewMachine,
+    actor: &str,
+) -> Result<Created, sqlx::Error> {
+    let id = new.id;
     let inserted = sqlx::query(
         "insert into machines.machines (id, project_id, name, owner_id, creator_kind, creator_id, \
-         thread_id, environment, cpus, memory_bytes, disk_bytes, env, tolerations) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) on conflict do nothing",
+         thread_id, environment, cpus, memory_bytes, disk_bytes, env, tolerations, workspace_id, \
+         branch_id) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+         on conflict do nothing",
     )
     .bind(id)
     .bind(new.project_id)
-    .bind(&name)
+    .bind(&new.name)
     .bind(new.owner_id)
     .bind(new.creator_kind)
     .bind(new.creator_id)
@@ -126,30 +163,37 @@ pub async fn create(db: &Db, new: NewMachine, actor: &str) -> Result<Created, sq
     .bind(new.disk_bytes as i64)
     .bind(serde_json::to_value(&new.env).expect("env serializes"))
     .bind(&new.tolerations)
-    .execute(&mut *tx)
+    .bind(new.workspace.map(|w| w.0))
+    .bind(new.workspace.map(|w| w.1))
+    .execute(&mut **tx)
     .await?
     .rows_affected();
     if inserted == 0 {
         return Ok(Created::NameTaken);
     }
-    let machine = fetch(&mut tx, id).await?.expect("just inserted");
+    let machine = fetch(tx, id).await?.expect("just inserted");
     event(
-        &mut tx,
+        tx,
         "machine.created",
         &machine,
-        json!({ "actor": actor, "name": name, "owner": new.owner_id, "environment": machine.environment }),
+        json!({
+            "actor": actor,
+            "name": new.name,
+            "owner": new.owner_id,
+            "environment": machine.environment,
+            "workspace": machine.workspace_id,
+        }),
     )
     .await?;
     if let Some(thread) = new.thread_id {
         event(
-            &mut tx,
+            tx,
             "machine.attached",
             &machine,
             json!({ "actor": actor, "thread": thread }),
         )
         .await?;
     }
-    tx.commit().await?;
     Ok(Created::Created(Box::new(machine)))
 }
 
@@ -419,36 +463,6 @@ pub async fn touch(db: &Db, id: Uuid) -> Result<(), sqlx::Error> {
         .execute(&mut *conn)
         .await?;
     Ok(())
-}
-
-/// A user's roles in a project: its membership, and `owner` for the org's
-/// owners and admins (§18.5).
-pub async fn project_roles(db: &Db, user: Uuid, project: Uuid) -> Result<Vec<String>, sqlx::Error> {
-    let mut conn = db.read().await?;
-    sqlx::query_scalar(
-        "select role from auth.project_members where project_id = $1 and user_id = $2 \
-         union all \
-         select 'owner' from auth.org_members om join auth.projects p on p.org_id = om.org_id \
-         where p.id = $1 and om.user_id = $2 and om.role in ('owner', 'admin')",
-    )
-    .bind(project)
-    .bind(user)
-    .fetch_all(&mut *conn)
-    .await
-}
-
-/// Projects a user can see.
-pub async fn visible_projects(db: &Db, user: Uuid) -> Result<Vec<Uuid>, sqlx::Error> {
-    let mut conn = db.read().await?;
-    sqlx::query_scalar(
-        "select project_id from auth.project_members where user_id = $1 \
-         union \
-         select p.id from auth.projects p join auth.org_members om on om.org_id = p.org_id \
-         where om.user_id = $1 and om.role in ('owner', 'admin')",
-    )
-    .bind(user)
-    .fetch_all(&mut *conn)
-    .await
 }
 
 // ---- Hosts ----
@@ -921,7 +935,8 @@ pub struct HostChange {
 /// is `unreachable` and its machines stay put; past `lost` it is `lost`: its
 /// running machines go back to pending to be placed elsewhere, its stopped
 /// ones lose their host (their disk was there), and the bash runs on them
-/// are recorded as interrupted, never re-run.
+/// are recorded as interrupted, never re-run. `schedd` then fences their
+/// branches (§13.7).
 pub async fn expire_hosts(
     db: &Db,
     unreachable: std::time::Duration,
@@ -986,8 +1001,9 @@ async fn lose_machines(
             "running" => "pending",
             _ => "stopped",
         };
-        // TODO(§13.7): with checkpoints, a moved machine resumes from its
-        // head snapshot. Until then it starts again from its environment.
+        // A machine with a workspace resumes elsewhere from its branch's
+        // last Portable snapshot once `schedd` fences the lost writer
+        // (§13.7); one without starts again from its environment.
         sqlx::query(
             "update machines.machines set host_id = null, state = $2, ip = null, \
              running_since = null, generation = generation + 1, error = 'host lost', updated_at = now(), \
@@ -1108,6 +1124,9 @@ pub struct BashRun {
     pub error: Option<String>,
     pub started_at: OffsetDateTime,
     pub finished_at: Option<OffsetDateTime>,
+    pub fs_before: Option<String>,
+    pub fs_after: Option<String>,
+    pub checkpoint_error: Option<String>,
 }
 
 #[derive(Debug)]
@@ -1189,6 +1208,10 @@ pub struct RunResult {
     pub signal: Option<i32>,
     pub output: String,
     pub error: Option<String>,
+    /// The checkpoint a committing call took after it (§14.5).
+    pub fs_before: Option<String>,
+    pub fs_after: Option<String>,
+    pub checkpoint_error: Option<String>,
 }
 
 /// Record how a run ended. A run already ended (the host was declared lost
@@ -1206,7 +1229,8 @@ pub async fn finish_run(db: &Db, id: Uuid, result: &RunResult) -> Result<(), sql
     let mut tx = conn.begin().await?;
     let machine: Option<Uuid> = sqlx::query_scalar(
         "update machines.bash_runs set status = $2, exit_code = $3, signal = $4, output = $5, \
-         error = $6, finished_at = now() where id = $1 and status = 'running' returning machine_id",
+         error = $6, fs_before = $7, fs_after = $8, checkpoint_error = $9, finished_at = now() \
+         where id = $1 and status = 'running' returning machine_id",
     )
     .bind(id)
     .bind(if result.exited {
@@ -1218,6 +1242,9 @@ pub async fn finish_run(db: &Db, id: Uuid, result: &RunResult) -> Result<(), sql
     .bind(result.signal)
     .bind(output)
     .bind(&result.error)
+    .bind(&result.fs_before)
+    .bind(&result.fs_after)
+    .bind(&result.checkpoint_error)
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(machine) = machine {
@@ -1234,9 +1261,176 @@ pub async fn finish_run(db: &Db, id: Uuid, result: &RunResult) -> Result<(), sql
                 "status": if result.exited { "exited" } else { "interrupted" },
                 "exit_code": result.exit_code,
                 "signal": result.signal,
+                "fs_before": result.fs_before,
+                "fs_after": result.fs_after,
             }),
         )
         .await?;
     }
     tx.commit().await
+}
+
+// ---- Workspaces (§13.11, §14.8) ----
+
+/// Move the machine to another branch of its workspace (a restore, §14.8):
+/// its host remounts at the next heartbeat. The old branch stays in its
+/// history.
+pub async fn set_branch(
+    db: &Db,
+    id: Uuid,
+    branch: Uuid,
+    actor: &str,
+) -> Result<Transition, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let Some(m) = lock(&mut tx, id).await? else {
+        return Ok(Transition::NotFound);
+    };
+    if m.desired_state == "destroyed" {
+        return Ok(Transition::Conflict("the machine is destroyed".into()));
+    }
+    sqlx::query(
+        "update machines.machines set branch_id = $2, generation = generation + 1, \
+         updated_at = now() where id = $1",
+    )
+    .bind(id)
+    .bind(branch)
+    .execute(&mut *tx)
+    .await?;
+    event(
+        &mut tx,
+        "machine.restored",
+        &m,
+        json!({ "actor": actor, "from_branch": m.branch_id, "branch": branch, "from_head": m.head }),
+    )
+    .await?;
+    let m = fetch(&mut tx, id).await?.expect("locked");
+    tx.commit().await?;
+    Ok(Transition::Changed(Box::new(m)))
+}
+
+/// A snapshot in a machine's history: committed on one of its workspace's
+/// branches.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct HistoryEntry {
+    pub id: String,
+    pub parent: Option<String>,
+    pub branch_id: Option<Uuid>,
+    pub state: String,
+    pub created_at: OffsetDateTime,
+    pub committed_at: Option<OffsetDateTime>,
+}
+
+/// The machine's committed snapshots, newest first (§14.8): every branch of
+/// its workspace, so what a restore left behind is still there.
+pub async fn history(
+    db: &Db,
+    workspace: Uuid,
+    limit: i64,
+) -> Result<Vec<HistoryEntry>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(
+        "select id, parent, branch_id, state, created_at, committed_at from dwfs.snapshots \
+         where workspace_id = $1 and committed_at is not null \
+         order by seq desc limit $2",
+    )
+    .bind(workspace)
+    .bind(limit)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// The workspace a snapshot was committed in, and the machines working in
+/// it (destroyed ones too), for deciding who may fork or restore it.
+pub async fn snapshot_workspace(
+    db: &Db,
+    snapshot: &str,
+) -> Result<Option<(Uuid, Uuid, Vec<Uuid>)>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    let row: Option<(Uuid, Uuid)> =
+        sqlx::query_as("select workspace_id, org_id from dwfs.snapshots where id = $1")
+            .bind(snapshot)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((workspace, org)) = row else {
+        return Ok(None);
+    };
+    let projects: Vec<Uuid> = sqlx::query_scalar(
+        "select distinct project_id from machines.machines where workspace_id = $1",
+    )
+    .bind(workspace)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(Some((workspace, org, projects)))
+}
+
+/// Workspaces whose machines sit on a host that holds no grant for them:
+/// `(workspace, host endpoint)`, for `schedd` to grant RW (§13.10).
+pub async fn missing_grants(db: &Db) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(
+        "select m.workspace_id, h.endpoint_id from machines.machines m \
+         join machines.hosts h on h.id = m.host_id \
+         where m.workspace_id is not null and m.state <> 'destroyed' \
+           and not exists (select from dwfs.grants g where g.workspace_id = m.workspace_id \
+                           and g.runner = h.endpoint_id and g.mode = 'rw')",
+    )
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// Grants held by runners that aren't the host of the workspace's machine
+/// any more: `(workspace, runner)`, for `schedd` to revoke.
+pub async fn stale_grants(db: &Db) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(
+        "select g.workspace_id, g.runner from dwfs.grants g \
+         join machines.machines m on m.workspace_id = g.workspace_id \
+         left join machines.hosts h on h.id = m.host_id \
+         where h.endpoint_id is distinct from g.runner \
+           and not exists (select from dwfs.leases l where l.workspace_id = g.workspace_id \
+                           and l.runner = g.runner and l.released_at is null and l.expires_at > now())",
+    )
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// Branches of destroyed machines' workspaces that are still retention
+/// roots, for `schedd` to retire (§13.11).
+pub async fn retirable_branches(db: &Db) -> Result<Vec<Uuid>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_scalar(
+        "select b.id from machines.machines m join dwfs.branches b on b.workspace_id = m.workspace_id \
+         where m.state = 'destroyed' and b.retired_at is null",
+    )
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// The runner holding a live RW lease on the branch, if any.
+pub async fn branch_writer(db: &Db, branch: Uuid) -> Result<Option<String>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_scalar(
+        "select runner from dwfs.leases where branch_id = $1 and mode = 'rw' \
+         and released_at is null and expires_at > now() order by epoch desc limit 1",
+    )
+    .bind(branch)
+    .fetch_optional(&mut *conn)
+    .await
+}
+
+/// Writers a placed machine's new host must not share its branch with:
+/// unreleased, unexpired leases on the branch held by another runner
+/// (`(branch, runner)`). A lost host's lease is fenced this way (§13.7).
+pub async fn foreign_writers(db: &Db) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(
+        "select distinct l.branch_id, l.runner from machines.machines m \
+         join machines.hosts h on h.id = m.host_id \
+         join dwfs.leases l on l.branch_id = m.branch_id \
+         where m.state in ('starting', 'running') and l.mode = 'rw' \
+           and l.released_at is null and l.expires_at > now() and l.runner <> h.endpoint_id",
+    )
+    .fetch_all(&mut *conn)
+    .await
 }

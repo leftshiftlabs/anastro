@@ -156,6 +156,11 @@ pub struct Args {
         default_value = "supervised"
     )]
     threads_default_access: String,
+
+    /// `[pidurable] steer_grace`: SIGINT to SIGKILL for a bash call whose
+    /// caller went away (§14.6).
+    #[arg(long, env = "ANASTRO_STEER_GRACE", value_parser = duration)]
+    steer_grace: Option<Duration>,
 }
 
 fn inference(args: &Args) -> anyhow::Result<Option<std::sync::Arc<anastro_api::Inference>>> {
@@ -218,6 +223,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         }
     };
 
+    #[allow(clippy::needless_update)]
     let state = AppState {
         db: db.clone(),
         inference: inference(&args)?,
@@ -237,6 +243,10 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 as std::sync::Arc<dyn anastro_api::agent::HostLink>
         }),
         node_config: args.node_config.clone(),
+        // The filesystem is on wherever machined gives apid the lease key.
+        workspaces: args.dwfs_lease_key_file.is_some(),
+        steer_grace: args.steer_grace,
+        ..Default::default()
     };
     let app = anastro_api::app(
         state.clone(),

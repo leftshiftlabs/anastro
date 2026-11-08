@@ -33,6 +33,13 @@ pub struct AppState {
     pub node_config: Option<PathBuf>,
     /// The agents sidecar on this node; without it the thread API is unavailable (§14.9).
     pub agents: Option<cluster::threads::Agents>,
+    /// The cluster's filesystem is on: new machines get DWFS workspaces,
+    /// which their hosts' `dwfsd` mounts (§13.11). Without it a machine's
+    /// files stay on its host.
+    pub workspaces: bool,
+    /// `[pidurable] steer_grace`: how long a bash call whose caller went away
+    /// has between SIGINT and SIGKILL (§14.6). Default 5 s.
+    pub steer_grace: Option<std::time::Duration>,
 }
 
 pub struct ServeOptions {

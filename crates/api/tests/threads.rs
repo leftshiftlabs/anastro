@@ -338,7 +338,7 @@ async fn people_create_and_steer_threads_by_their_project_role(pool: PgPool) {
         )
         .await
         .0,
-        StatusCode::NOT_FOUND
+        StatusCode::FORBIDDEN
     );
     assert_eq!(
         api.call(Method::POST, "/v1/threads", Who::Nobody, Some(create))
@@ -371,7 +371,7 @@ async fn people_create_and_steer_threads_by_their_project_role(pool: PgPool) {
         )
         .await
         .0,
-        StatusCode::NOT_FOUND
+        StatusCode::FORBIDDEN
     );
     let (_, entries) = api
         .call(
