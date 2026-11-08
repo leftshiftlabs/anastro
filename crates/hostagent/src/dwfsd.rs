@@ -197,6 +197,13 @@ pub mod fake {
             self.calls.lock().unwrap().clone()
         }
 
+        /// What a lease that can't be renewed does to a mount.
+        pub fn pause(&self, machine: Uuid, paused: bool) {
+            if let Some(m) = self.mounts.lock().unwrap().get_mut(&machine) {
+                m.0.paused = paused;
+            }
+        }
+
         /// What a `dwfsd` restart does to its mounts.
         pub fn forget(&self) {
             self.mounts.lock().unwrap().clear();

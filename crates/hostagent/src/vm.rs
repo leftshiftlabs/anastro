@@ -129,6 +129,17 @@ struct Record {
     session: Option<Uuid>,
 }
 
+/// A running machine's workspace mount, as `dwfsd` reports it.
+enum Share {
+    /// The mount its `virtiofsd` shares; `hold` while its lease can't be
+    /// renewed or was fenced.
+    Live { hold: bool },
+    /// `dwfsd` holds no mount for it, or a newer one.
+    Lost,
+    /// No workspace, or no answer from `dwfsd`.
+    Unknown,
+}
+
 #[derive(Debug, Clone)]
 struct Status {
     state: ObservedState,
@@ -520,12 +531,19 @@ impl Manager {
                     }
                     self.release(m).await;
                     self.start(m, &record).await
-                } else if self.mount_lost(m, &record).await {
-                    tracing::warn!(machine = %m.id, "its workspace mount is gone (dwfsd restarted?); restarting it");
-                    self.stop(m).await;
-                    self.start(m, &record).await
                 } else {
-                    Ok(())
+                    match self.share(m, &record).await {
+                        Share::Lost => {
+                            tracing::warn!(machine = %m.id, "its workspace mount is gone (dwfsd restarted?); restarting it");
+                            self.stop(m).await;
+                            self.start(m, &record).await
+                        }
+                        Share::Live { hold } => {
+                            self.hold(m, hold).await;
+                            Ok(())
+                        }
+                        Share::Unknown => Ok(()),
+                    }
                 }
             }
             DesiredState::Stopped => {
@@ -562,19 +580,45 @@ impl Manager {
         }
     }
 
-    /// The workspace its VM shares isn't `dwfsd`'s live mount any more. An
+    /// Whether the workspace its VM shares is still `dwfsd`'s live mount. An
     /// unreachable `dwfsd` isn't a reason to restart anything.
-    async fn mount_lost(&self, m: &Machine, record: &Record) -> bool {
+    async fn share(&self, m: &Machine, record: &Record) -> Share {
         let (Some(d), Some(_)) = (&self.settings.dwfsd, &record.spec.workspace) else {
-            return false;
+            return Share::Unknown;
         };
         match d.get(m.id).await {
-            Ok(Some(mount)) => Some(mount.session) != record.session,
-            Ok(None) => true,
+            Ok(Some(mount)) if Some(mount.session) == record.session => Share::Live {
+                hold: mount.paused || mount.fenced,
+            },
+            Ok(_) => Share::Lost,
             Err(e) => {
                 tracing::warn!(machine = %m.id, error = %e, "asking dwfsd about its mount");
-                false
+                Share::Unknown
             }
+        }
+    }
+
+    /// §13.7: while its workspace's lease can't be renewed (or was fenced),
+    /// the machine is paused along with its mount, and resumed once the
+    /// lease renews.
+    async fn hold(&self, m: &Machine, hold: bool) {
+        let api = m.api();
+        let Ok(info) = api.info().await else {
+            return;
+        };
+        let done = match (hold, info.state.as_str()) {
+            (true, "Running") => {
+                tracing::warn!(machine = %m.id, "its workspace lease can't be renewed; pausing it");
+                api.pause().await
+            }
+            (false, "Paused") => {
+                tracing::info!(machine = %m.id, "its workspace lease renewed; resuming it");
+                api.resume().await
+            }
+            _ => return,
+        };
+        if let Err(e) = done {
+            tracing::warn!(machine = %m.id, error = format!("{e:#}"), "pausing or resuming");
         }
     }
 
@@ -635,9 +679,13 @@ impl Manager {
     }
 
     /// Its VM runs.
+    /// Booted, and not shut down: running, or paused with its workspace.
     async fn alive(&self, m: &Machine) -> bool {
         self.supervisor.running(&m.vm_unit()).await
-            && m.api().info().await.is_ok_and(|i| i.state == "Running")
+            && m.api()
+                .info()
+                .await
+                .is_ok_and(|i| matches!(i.state.as_str(), "Running" | "Paused"))
     }
 
     async fn start(&self, m: &Arc<Machine>, record: &Record) -> anyhow::Result<()> {
@@ -853,6 +901,10 @@ impl Manager {
         m.set(|s| s.state = ObservedState::Stopping);
         if self.supervisor.running(&m.vm_unit()).await {
             let api = m.api();
+            // A paused guest can't power itself off.
+            if api.info().await.is_ok_and(|i| i.state == "Paused") {
+                let _ = api.resume().await;
+            }
             let asked = match guest::shutdown(&m.vsock()).await {
                 Ok(()) => true,
                 Err(_) => api.power_button().await.is_ok(),
@@ -1366,6 +1418,23 @@ pub mod tests {
         assert_eq!(status, axum::http::StatusCode::OK, "{body}");
         assert_eq!(body["snapshot"], "s1");
         assert_eq!(dwfsd.calls().last().unwrap(), "checkpoint c/7");
+
+        // A lease that can't be renewed pauses the machine with its mount,
+        // until it renews.
+        let vm_state = || {
+            vmm.vms.lock().unwrap()[&format!("anastro-vm-{id}")]
+                .lock()
+                .unwrap()
+                .state
+                .clone()
+        };
+        dwfsd.pause(id, true);
+        until(&manager, &run, |_| vm_state() == "Paused").await;
+        assert_eq!(manager.observed()[0].state, ObservedState::Running);
+        dwfsd.pause(id, false);
+        until(&manager, &run, |_| vm_state() == "Running").await;
+        dwfsd.pause(id, true);
+        until(&manager, &run, |_| vm_state() == "Paused").await;
 
         // dwfsd restarted: the VM's share is dead, so the machine restarts
         // on a new mount.
