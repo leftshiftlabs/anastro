@@ -109,7 +109,8 @@ pub mod fake {
     /// - `Exec` of `echo <words>`: `<words>\n` on stdout, exit 0; of `env`:
     ///   the request's environment, `K=V` lines; of `sleep`: waits for a
     ///   signal and exits with it; anything else: exit 127.
-    /// - `Terminal`: echoes bytes back, upper-cased.
+    /// - `Terminal`: its environment as `K=V` lines, then echoes bytes back,
+    ///   upper-cased.
     pub fn serve(
         socket: &Path,
         on_shutdown: impl Fn() + Send + Sync + 'static,
@@ -205,7 +206,12 @@ pub mod fake {
                             }
                             send(&mut s, &GuestEvent::Done).await.ok();
                         }
-                        GuestRequest::Terminal { .. } => {
+                        GuestRequest::Terminal { env, .. } => {
+                            let vars: String =
+                                env.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+                            if s.write_all(vars.as_bytes()).await.is_err() {
+                                return;
+                            }
                             let mut buf = [0u8; 1024];
                             loop {
                                 let n = match s.read(&mut buf).await {

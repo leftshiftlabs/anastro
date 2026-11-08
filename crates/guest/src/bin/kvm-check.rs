@@ -192,7 +192,11 @@ async fn checks(vm: &TestVm, workspace: &std::path::Path) -> anyhow::Result<()> 
 
 async fn terminal(vm: &TestVm) -> anyhow::Result<()> {
     let mut t = vm
-        .request(&GuestRequest::Terminal { rows: 24, cols: 80 })
+        .request(&GuestRequest::Terminal {
+            rows: 24,
+            cols: 80,
+            env: Default::default(),
+        })
         .await?;
     t.w.write_all(b"stty size; echo M$((40+2))\r").await?;
     expect(&mut t, "24 80").await?;

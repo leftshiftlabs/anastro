@@ -3,6 +3,8 @@
 //! connection carries one request, as a length-prefixed JSON frame (u32 big
 //! endian, then the JSON), and then frames of the response.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::ExecRequest;
@@ -24,8 +26,14 @@ pub enum GuestRequest {
     /// own, to every running exec's, answered by [`GuestEvent::Done`].
     Signal { signal: i32 },
     /// A login shell on a PTY: then raw bytes both ways. The host agent sends
-    /// window sizes as `\x1b[8;<rows>;<cols>t` in its byte stream.
-    Terminal { rows: u16, cols: u16 },
+    /// window sizes as `\x1b[8;<rows>;<cols>t` in its byte stream. `env` is
+    /// added to the shell's environment, as an exec's is (`MachineSpec.env`).
+    Terminal {
+        rows: u16,
+        cols: u16,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+    },
     /// Flush every filesystem (`syncfs`), for checkpoints (§13.7). Answered by
     /// [`GuestEvent::Done`] once they're flushed.
     Sync,

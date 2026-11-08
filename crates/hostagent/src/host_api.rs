@@ -202,6 +202,7 @@ async fn terminal(
     let open = GuestRequest::Terminal {
         rows: size.rows.unwrap_or(24),
         cols: size.cols.unwrap_or(80),
+        env: m.env(),
     };
     guest::send(&mut stream, &open).await.map_err(unreachable)?;
     m.touch();
@@ -387,6 +388,10 @@ mod tests {
         let resp = client.send_streaming(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
         let mut io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+        // The shell gets the machine's environment.
+        let mut env = [0u8; 12];
+        io.read_exact(&mut env).await.unwrap();
+        assert_eq!(&env, b"FROM_SPEC=1\n");
         io.write_all(b"ls\r").await.unwrap();
         let mut buf = [0u8; 3];
         io.read_exact(&mut buf).await.unwrap();

@@ -96,7 +96,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, execs: Ex
                 Ok(()) => write_frame(&mut w, &GuestEvent::Done).await,
                 Err(e) => reply_error(&mut w, e).await,
             },
-            GuestRequest::Terminal { rows, cols } => terminal(rows, cols, r, w).await,
+            GuestRequest::Terminal { rows, cols, env } => terminal(rows, cols, &env, r, w).await,
             GuestRequest::Sync => match tokio::task::spawn_blocking(sync_all).await? {
                 Ok(()) => write_frame(&mut w, &GuestEvent::Done).await,
                 Err(e) => reply_error(&mut w, format!("syncfs: {e}")).await,
@@ -332,6 +332,7 @@ async fn pump(mut out: impl AsyncRead + Unpin, stderr: bool, tx: mpsc::Sender<Ex
 async fn terminal(
     rows: u16,
     cols: u16,
+    env: &BTreeMap<String, String>,
     mut r: impl AsyncRead + Unpin,
     mut w: impl AsyncWrite + Unpin,
 ) -> io::Result<()> {
@@ -343,6 +344,7 @@ async fn terminal(
             .env_clear()
             .envs(base_env())
             .env("TERM", "xterm-256color")
+            .envs(env)
             .current_dir(resolve_cwd(None))
             .spawn(pts)?;
         Ok::<_, pty_process::Error>((pty, child))
