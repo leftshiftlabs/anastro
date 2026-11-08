@@ -66,6 +66,16 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_DWFS_SOCKET")]
     apid_dwfs_socket: Option<PathBuf>,
 
+    /// Forward host agents' `anastro/agent/1` streams to `apid` on this Unix
+    /// socket (§2.3).
+    #[arg(long, env = "ANASTRO_AGENT_SOCKET")]
+    apid_agent_socket: Option<PathBuf>,
+
+    /// Dial enrolled host agents' `anastro/host/1` for `apid` from here (§5.2):
+    /// `apid` has no endpoint of its own. Readable by the `anastro` group.
+    #[arg(long, env = "ANASTRO_HOST_DIAL_SOCKET")]
+    host_dial_socket: Option<PathBuf>,
+
     /// `apid`'s control socket, to pause its writes at a Postgres cutover (§6.2).
     #[arg(
         long,
@@ -315,6 +325,32 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The socket `apid` asks to dial host agents through: root's, for the
+/// `anastro` group (`apid` and `schedd`) where there is one.
+fn dial_socket(path: &Path) -> anyhow::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("removing {}", path.display()));
+        }
+        _ => {}
+    }
+    let listener = tokio::net::UnixListener::bind(path)
+        .with_context(|| format!("binding {}", path.display()))?;
+    let mode = match services::gid("anastro") {
+        Ok(gid) => {
+            std::os::unix::fs::chown(path, None, Some(gid))?;
+            0o660
+        }
+        Err(_) => 0o600,
+    };
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    Ok(listener)
+}
+
 /// What every phase serves the node API with.
 struct Net<'a> {
     key: &'a SecretKey,
@@ -358,11 +394,31 @@ async fn serve(
     if let Some(socket) = args.apid_dwfs_socket.clone().filter(|_| with_apid) {
         handlers.push((iroh::DWFS_ALPN, Handler::Forward(socket)));
     }
+    if let Some(socket) = args.apid_agent_socket.clone().filter(|_| with_apid) {
+        handlers.push((iroh::AGENT_ALPN, Handler::Forward(socket)));
+    }
     // Unsealed, it can unseal its peers (§8.4).
     if with_apid {
         handlers.push((iroh::UNSEAL_ALPN, Handler::Router(unseal)));
     }
     let router = iroh::serve(endpoint, handlers, net.enrolled.clone());
+    if let Some(socket) = args.host_dial_socket.as_deref().filter(|_| with_apid) {
+        let listener = dial_socket(socket)?;
+        let identities = net.identities.clone();
+        let hosts: iroh::Allowed = Arc::new(move |id| {
+            matches!(
+                identities.borrow().get(id),
+                Some(anastro_db::auth::Identity::Host { .. })
+            )
+        });
+        tokio::spawn(iroh::serve_dial(
+            listener,
+            router.endpoint().clone(),
+            iroh::HOST_ALPN,
+            hosts,
+        ));
+        tracing::info!(socket = %socket.display(), "dialing host agents for apid");
+    }
     tracing::info!(node, addr = %args.iroh_listen, endpoint_id = %net.key.public(), home_relay = ?net.home_relay, "machined serving anastro/node/1");
     Ok(router)
 }

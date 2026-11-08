@@ -7,6 +7,7 @@
 //! `apid` over a Unix socket, prefixed with the peer's endpoint ID
 //! ([`Handler::Forward`]).
 
+mod dial;
 mod enrolled;
 mod relay;
 
@@ -14,8 +15,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
 use iroh::RelayMap;
 use iroh::endpoint::{
@@ -26,9 +26,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tower::ServiceExt;
 
+pub use bytes::Bytes;
+pub use dial::{Allowed, dial, serve_dial};
 pub use enrolled::{EndpointSet, Enrolled, render as render_enrolled};
+pub use http_body_util::Full;
 pub use hyper::body::Incoming;
-pub use hyper::{Method, StatusCode};
+pub use hyper::{Method, StatusCode, header};
 pub use iroh::protocol::Router as ProtocolRouter;
 pub use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey, Signature, TransportAddr};
 pub use relay::Relay;
@@ -47,6 +50,17 @@ pub const DWFS_ALPN: &[u8] = b"dwfs/1";
 /// new key isn't yet: the one request it serves proves who may ask with an
 /// operator-signed config pinned to the caller's key.
 pub const UNSEAL_ALPN: &[u8] = b"anastro/unseal/1";
+/// Host agents (`anastro-agent-proto`, §5.2). Open to endpoints that aren't
+/// enrolled, since registering is what enrolls a host agent; `apid` serves
+/// them nothing else until then.
+pub const AGENT_ALPN: &[u8] = b"anastro/agent/1";
+/// Served by host agents; `apid` dials it through `machined` ([`serve_dial`]).
+pub const HOST_ALPN: &[u8] = b"anastro/host/1";
+
+/// ALPNs unenrolled peers may reach: each checks its callers itself.
+fn open_alpn(alpn: &[u8]) -> bool {
+    alpn == UNSEAL_ALPN || alpn == AGENT_ALPN
+}
 
 /// The authenticated iroh peer of a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,7 +174,7 @@ struct RequireEnrolled(Enrolled);
 impl EndpointHooks for RequireEnrolled {
     async fn after_handshake(&self, conn: &Connection) -> AfterHandshakeOutcome {
         let id = conn.remote_id();
-        if self.0.contains(&id) || conn.alpn() == UNSEAL_ALPN {
+        if self.0.contains(&id) || open_alpn(conn.alpn()) {
             AfterHandshakeOutcome::accept()
         } else {
             tracing::info!(peer = %id.fmt_short(), "rejected unenrolled iroh peer");
@@ -194,7 +208,7 @@ pub fn serve(
             alpn,
             Http {
                 handler,
-                enrolled: enrolled.clone().filter(|_| alpn != UNSEAL_ALPN),
+                enrolled: enrolled.clone().filter(|_| !open_alpn(alpn)),
             },
         );
     }
@@ -244,7 +258,9 @@ impl ProtocolHandler for Http {
     }
 }
 
-async fn serve_http<S>(io: S, peer: Peer, router: axum::Router)
+/// Serve one HTTP/1.1 connection on `io` as `peer`: what each iroh stream
+/// carries. Upgrades (terminals) are allowed.
+pub async fn serve_http<S>(io: S, peer: Peer, router: axum::Router)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -254,6 +270,7 @@ where
     });
     if let Err(e) = hyper::server::conn::http1::Builder::new()
         .serve_connection(TokioIo::new(io), service)
+        .with_upgrades()
         .await
     {
         tracing::debug!(error = %e, "http connection");
@@ -363,14 +380,7 @@ impl Client {
         req: hyper::Request<Full<Bytes>>,
     ) -> anyhow::Result<hyper::Response<Incoming>> {
         let (send, recv) = self.conn.open_bi().await?;
-        let io = TokioIo::new(tokio::io::join(recv, send));
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
-        tokio::spawn(async move {
-            if let Err(e) = conn.await {
-                tracing::debug!(error = %e, "iroh http client connection");
-            }
-        });
-        Ok(sender.send_request(req).await?)
+        send_over(tokio::io::join(recv, send), req).await
     }
 
     pub async fn get(&self, path: &str) -> anyhow::Result<hyper::Response<Bytes>> {
@@ -398,7 +408,38 @@ impl Client {
     }
 }
 
-fn build(
+/// Send one request on its own connection over `io` (an iroh stream, or one
+/// [`dial`] opened). The response body arrives as it is written.
+pub async fn send_over<S>(
+    io: S,
+    req: hyper::Request<Full<Bytes>>,
+) -> anyhow::Result<hyper::Response<Incoming>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
+    tokio::spawn(async move {
+        if let Err(e) = conn.with_upgrades().await {
+            tracing::debug!(error = %e, "http client connection");
+        }
+    });
+    Ok(sender.send_request(req).await?)
+}
+
+/// The connection a 101 response handed over, as a byte stream (terminals).
+pub type Upgraded = TokioIo<hyper::upgrade::Upgraded>;
+
+pub async fn upgraded(resp: hyper::Response<Incoming>) -> anyhow::Result<Upgraded> {
+    anyhow::ensure!(
+        resp.status() == StatusCode::SWITCHING_PROTOCOLS,
+        "expected 101 Switching Protocols, got {}",
+        resp.status()
+    );
+    Ok(TokioIo::new(hyper::upgrade::on(resp).await?))
+}
+
+/// A request with an optional JSON body, for [`send_over`].
+pub fn build(
     method: Method,
     path: &str,
     json: Option<Vec<u8>>,

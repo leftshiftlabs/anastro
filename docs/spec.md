@@ -142,6 +142,8 @@ flowchart TB
 | Devices | No GPU/USB passthrough on converged nodes in v1. |
 | Upgrades | A node that reboots (an upgrade, a config change, a reset) is drained first: its running machines **live-move** to other hosts and keep running, and it takes none until it's back (§9.6). On a single-node cluster there's nowhere to move them: they're paused and saved to `vm_disk` across the reboot, and resume where they were. |
 
+What's built so far: `schedd` places machines this way. A host's node is converged when it's also a registered control-plane node (`auth.nodes`); such a host carries `controlplane:trusted-only` unless the cluster is that one node, and a machine lands on it only if it lists the taint in its `tolerations` (there's no trusted-workload policy beyond that yet). Of the hosts a machine fits on, dedicated workers come first, then hosts that list its environment, then the one with the most memory left. Not yet: the slices, `max_cpu`/`max_memory` (a host offers its whole inventory), and the node-side preflight for `/dev/kvm`.
+
 **Security note:** a VM escape on a converged node reaches the database, the in-memory KEK, and the cluster CA. Use converged mode for trusted workloads and testing; run untrusted workloads on dedicated workers.
 
 **Validation rules**
@@ -495,6 +497,9 @@ A node has one iroh identity (§5.1), so one endpoint, owned by `machined`. It s
 | `dwfs-key/1` | `keyd` | Lease-bound key unwrap, only with the built-in key provider (§13.13). |
 | `iroh-blobs` | Runners (not CP) | DWFS pack sharing between runners (§13.8). Listed for completeness. |
 | `anastro/migrate/1` | Host agents (not CP) | A live move's VM state, between the two hosts' Cloud Hypervisors (§9.6). Listed for completeness. |
+| `anastro/host/1` | Host agents (not CP) | Commands, terminals and signals in machines. `apid` has no endpoint of its own: it asks `machined` over a local socket (`ANASTRO_HOST_DIAL_SOCKET`, `anastro` group only) to open a stream with the node's key, and `machined` dials only enrolled host agents. Host agents take it only from the control-plane endpoints each heartbeat names. |
+
+`anastro/agent/1` and `anastro/host/1` are described by the Rust types in `crates/agent-proto`, not an OpenAPI document: only Anastro's own processes speak them. `machined` forwards `anastro/agent/1` to `apid` on a socket of its own (`ANASTRO_AGENT_SOCKET`), and admits unenrolled peers to it, as it does `anastro/unseal/1`: registering is what enrolls a host agent, and `apid` serves nothing else to an endpoint that isn't a registered host. A registration carries the node's proof: the node key's signature over `anastro-host-agent:<host endpoint ID>`, checked against the node's endpoint in `auth.nodes` (control-plane nodes) or in the node's signed config (`endpoints`, §4.4; `apid` reads `machined`'s copy). Heartbeats every 5 s report what runs and get back the host's whole desired set and the control-plane endpoints.
 
 ### 5.3 API definition: OpenAPI is the contract
 
@@ -669,6 +674,8 @@ Pi Durable (§14) keeps its conversations in the built-in Postgres. Three schema
 
 `apid` never writes Pi's tables, so Pi's invariants stay Pi's. It reads them (for the UI and for retention) and owns the link table that ties Pi's log to DWFS.
 
+What's built so far: the `machines` schema (migration 0005). `machines.machines` holds each machine's project, owner, creator (user, thread or service account), attached thread (a plain UUID until the threads schema exists), name (unique in its project among machines that exist), state and desired state, a generation bumped on every change to what it should be, host, environment, resources, environment variables, tolerations, address, last activity and timestamps. `machines.hosts` holds each host agent: its node, endpoint, inventory, the node's taints, whether it's cordoned, what it last reported free, its state (`ready`, `unreachable`, `lost`) and last heartbeat. `machines.bash_runs` records bash calls by `(machine, idempotency key)`. Not yet: branches and history policy, which come with DWFS.
+
 **Why the same database:**
 - A checkpoint link and the DWFS branch-head CAS commit in **one transaction**, so a thread's log and its machines' files can never disagree (§14.5).
 - Retention is a query, not a publication protocol (§13.11), and the foreign key makes it impossible for a live link to reference a deleted snapshot.
@@ -691,6 +698,8 @@ Every state change is also an event row, written in the same transaction as the 
 - `pg_notify` is only a doorbell. Consumers wake on it, or on a few-second fallback timer, and read `WHERE id > last_id` up to a safe watermark (so a slower transaction's lower ID isn't skipped). On reconnect, after a failover or a major-upgrade cutover (§6.5), they simply catch up from their cursor.
 - Delivery is at-least-once, so handlers are idempotent.
 - Host failure is detected from silence, not from messages: hosts renew a lease with each heartbeat, and a level-triggered reconciler on the `schedd` leader turns expired leases into `HostUnreachable` / `HostLost` events in the same transaction that changes host state.
+
+What's built so far for hosts: a heartbeat renews the host's lease (`last_heartbeat`); `schedd` makes a host silent for 15 s `unreachable` (`host.unreachable`) and one silent for 60 s `lost` (`host.lost`), in the transaction that moves its machines (§14.10). A heartbeat from a host that wasn't ready is `host.recovered`. `schedd` wakes on the `anastro_events` doorbell or every 2 s. Consumer cursors aren't used yet: its passes are level-triggered over the tables.
 
 ---
 
@@ -1030,7 +1039,7 @@ A rolling upgrade or reboot never stops a machine. The pattern is a Kubernetes n
 
 **Mac hosts** aren't live-moved (Virtualization.framework's saved state restores only on the Mac that saved it): draining a Mac host moves its machines gracefully (§13.7), each paused for its checkpoint and remount.
 
-Nothing of this is built yet: there are no machines or host agents so far. What's needed beyond Cloud Hypervisor's own migration is moving virtio-fs state (§13.15: Cloud Hypervisor doesn't migrate vhost-user devices' state yet), the guest agent's resumable sessions, and per-machine addresses.
+Of this, only the cordon is built: `anastroctl hosts cordon <host>` (`POST /v1/hosts/{host}/cordon`, `cluster:operator`) gives a host `draining:NoSchedule`, which no machine tolerates, and `uncordon` takes it away; `[machines.drain]` is in the config. Not yet: drains, live moves and rebalancing. What's needed beyond Cloud Hypervisor's own migration is moving virtio-fs state (§13.15: Cloud Hypervisor doesn't migrate vhost-user devices' state yet), the guest agent's resumable sessions, and per-machine addresses.
 
 ---
 
@@ -1090,6 +1099,7 @@ Every node keeps a list of the endpoint IDs allowed to reach it: control-plane n
 - **Relays** admit only enrolled endpoints. iroh's relay handshake proves key possession before the access check, so strangers can't use the cluster's relays for bandwidth or reach a node through them.
 - **iroh endpoints** reject unenrolled peers in the `after_handshake` hook, before any request is read. This is defense in depth below authorization (§18.5), not a replacement for it.
 - **Revocation takes effect within seconds on every node.** Relays disconnect a revoked endpoint, and `machined` closes its open connections, as soon as the set changes.
+- **Host agents** are enrolled by registering (§5.2): once `apid` has checked the node's proof, the host's endpoint is in the set every node's `apid` publishes, as a `host` identity, which holds no role on the node or cluster API. Not yet: removing a host (its endpoint stays enrolled while its row exists), and the relays: an unregistered host agent isn't admitted by them, so it must reach a control-plane node directly (or be on it, converged) to register.
 - **Metadata.** Cloudflare and the relays can see which endpoints talk, when, and how much. Payloads are end-to-end encrypted between the two endpoints.
 
 ---
@@ -1708,6 +1718,20 @@ The agent works through these tools (all calls into the same machine API the CLI
 - **Filters:** attached / unattached, running / stopped, created by a thread / created directly, by owner.
 - Every create, attach, detach, spin-down, resume, move and destroy is an event (§6.7) and an audit record (§18.7).
 
+What's built so far:
+
+- **The machine API** (§15.5): `POST /v1/machines`, `GET /v1/machines?project=&attached=&state=&thread=`, `GET`/`DELETE /v1/machines/{id}`, `POST /v1/machines/{id}/spin-down | resume | attach | detach | bash | signal`, and `GET /v1/machines/{id}/terminal`. A machine resolves to its project, and the caller's project role decides: `viewer` reads, `editor` changes and runs, `owner` takes a machine from another thread with `force`; the org's owners and admins count as project owners. Until the shared resolver exists (§18.5) the operations say `authenticated` in `x-roles` and the handlers check the project role; a caller with no role in the project gets 404. Only users create machines so far (owner and creator are the caller).
+- **Lifecycle.** A new or resumed machine is `pending` until `schedd` places it (`starting`), and runs once its host reports it running for its current generation. Spin-down and destroy are desired states the host converges on at its next heartbeat; a destroyed machine is gone once its host no longer reports it. A machine the host doesn't start within 10 minutes fails, and resuming it tries again. Until checkpoints exist (§13.7) a spun-down machine's disk stays on its host, so it resumes there, waiting for room if it has to; destroy takes no final checkpoint.
+- **Idle spin-down**: `schedd` spins down running machines whose last activity (a bash call, a terminal, a signal, or what the host agent reports) is older than `[machines] idle_spin_down`, unless a bash call is under way.
+- **bash**: `apid` finds the machine's host and proxies to its host agent's `anastro/host/1` (`POST /v1/machines/{id}/exec`, newline-delimited events). A stopped machine is resumed first. With `Accept: text/event-stream` the output streams as `output` events and a `result`; otherwise the call returns `{run, exit_code, signal, output, interrupted, error, replayed, fs_before, fs_after}`. `commit` is accepted, but no checkpoint is taken yet, so `fs_before` and `fs_after` are null.
+- **Terminals**: `GET /v1/machines/{id}/terminal` upgrades to a WebSocket bridged to the host agent's terminal (`Upgrade: anastro-terminal` on `anastro/host/1`).
+- **Events** for every change: `machine.created`, `.scheduled`, `.unschedulable`, `.starting`/`.running`/`.stopping`/`.stopped`/`.failed` (as hosts report them), `.spin_down`, `.resume`, `.destroy`, `.destroyed`, `.attached`, `.detached`, `.host_lost`, `.bash`; `host.registered`, `.cordoned`, `.uncordoned`, `.unreachable`, `.lost`, `.recovered`. Authenticated mutating calls are audited by the gate (§18.7).
+- **`anastroctl machine create | list | get | spin-down | resume | destroy | attach | detach | signal`** (also `machines`), taking a machine's ID or its name; `anastroctl bash <machine> "<cmd>"` streams the output and exits with the command's code; `anastroctl hosts list | cordon | uncordon`. `--project` takes the project's ID.
+- **`schedd`** runs on every control-plane node, rendered and started by `machined`; the one holding `pg_try_advisory_lock` on a connection of its own leads. It isn't paused and repointed at a Postgres cutover as `apid` is (§6.2): its writes fail while the database is read-only, and the next pass catches up.
+- **Tests** drive `apid`, `schedd`'s passes and fake host agents (`crates/fakehost`) in one process against real Postgres: placement, taints, cordons, capacity, failures, idle spin-down, bash routing and replays, terminals, host loss.
+
+Not yet: `move`, `history` and `restore`, the thread's log entries for these actions, the UI, machine creation by threads and service accounts, project defaults (environment, capabilities), `[machines] destroy_after_archive`, and a terminal in `anastroctl`.
+
 ### 14.5 How the filesystem is recorded in a thread
 
 A committing tool call on an attached machine runs this inside `apid`:
@@ -1799,6 +1823,8 @@ flowchart LR
 | Machine host mid-`bash` | The step has `fs_before` but no result. Pi records an interrupted result; the machine is resumed on another host from its last committed snapshot; the agent decides what to do next. Commands are never re-run automatically. |
 | Machine host while idle | The machine is resumed elsewhere from its head snapshot on next use. |
 | A tool call reached `anastrod` but the response was lost | The retry carries the same idempotency key; `anastrod` returns the recorded result. |
+
+What's built so far: a bash call is recorded under its idempotency key before it runs (default: a new key per call), and a retry with the key gets the recorded result, waiting for it if the first call is still running; the command never runs twice. One whose host or stream goes away first is recorded as interrupted. When a host is lost, its bash runs are interrupted in the same transaction, its running machines go back to pending and are placed elsewhere, and its stopped ones lose their host. Until there are snapshots (§13.7) a moved machine starts again from its environment, without its files. A lost host that comes back gets a desired set without them, and destroys its copies, so a machine is never meant to run on two hosts; nothing fences the old copy while the host is partitioned (DWFS leases will, §13.7).
 
 ---
 
@@ -1899,6 +1925,8 @@ POST   /v1/machines/{id}/restore             # {fs_id}
 GET    /v1/machines/{id}/terminal            # WebSocket (x-websocket)
 POST   /v1/projects/{id}/commit | /pr        # through the GitHub App
 ```
+
+The machine half is built, as §14.4 describes, plus `POST /v1/machines/{id}/signal` (signal what a bash call started) and `GET /v1/hosts`, `GET /v1/hosts/{host}`, `POST /v1/hosts/{host}/cordon | uncordon` (by host ID or node name). `bash` takes `{cmd, commit, idempotency_key, cwd, env, timeout_secs}`. The terminal WebSocket takes keystrokes as binary messages and `{"type":"resize","rows":…,"cols":…}` as text, and sends the terminal's output as binary. Not yet: `/move`, `/history`, `/restore`, and the thread and project operations here.
 
 ---
 

@@ -488,6 +488,159 @@
         ]
       }
     },
+    "/v1/hosts": {
+      "get": {
+        "tags": [
+          "hosts"
+        ],
+        "summary": "Every registered host agent, with what its machines take.",
+        "operationId": "list_hosts",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Host"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:viewer"
+        ]
+      }
+    },
+    "/v1/hosts/{host}": {
+      "get": {
+        "tags": [
+          "hosts"
+        ],
+        "operationId": "get_host",
+        "parameters": [
+          {
+            "name": "host",
+            "in": "path",
+            "description": "Host ID or node name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Host"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:viewer"
+        ]
+      }
+    },
+    "/v1/hosts/{host}/cordon": {
+      "post": {
+        "tags": [
+          "hosts"
+        ],
+        "summary": "Cordon a host: it carries `draining:NoSchedule`, so no new machine lands\non it and no stopped one resumes on it (§9.6). Its running machines stay.",
+        "operationId": "cordon_host",
+        "parameters": [
+          {
+            "name": "host",
+            "in": "path",
+            "description": "Host ID or node name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Host"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:operator"
+        ]
+      }
+    },
+    "/v1/hosts/{host}/uncordon": {
+      "post": {
+        "tags": [
+          "hosts"
+        ],
+        "operationId": "uncordon_host",
+        "parameters": [
+          {
+            "name": "host",
+            "in": "path",
+            "description": "Host ID or node name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Host"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:operator"
+        ]
+      }
+    },
     "/v1/inference/accounts": {
       "get": {
         "tags": [
@@ -1456,6 +1609,667 @@
         "x-roles": [
           "public"
         ]
+      }
+    },
+    "/v1/machines": {
+      "get": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "Machines in the projects you can see (§14.4), oldest first.",
+        "operationId": "list_machines",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "query",
+            "description": "Only this project's machines. Default: every project you can see.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "attached",
+            "in": "query",
+            "description": "Only attached (`true`) or unattached (`false`) machines.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/MachineState"
+            }
+          },
+          {
+            "name": "thread",
+            "in": "query",
+            "description": "Only machines attached to this thread.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Machine"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      },
+      "post": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "Create a machine in a project, running, and optionally attached to a\nthread. It starts once `schedd` places it on a host.",
+        "operationId": "create_machine",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateMachine"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Machine"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such project, or not yours",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name is taken in the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/machines/{id}": {
+      "get": {
+        "tags": [
+          "machines"
+        ],
+        "operationId": "get_machine",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Machine"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      },
+      "delete": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "Destroy a machine and its disk. Its host tears it down at its next\nheartbeat. TODO(§14.2): take a final checkpoint first.",
+        "operationId": "destroy_machine",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Machine"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/machines/{id}/attach": {
+      "post": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "Hand a machine to a thread (§14.3). One held by another thread moves only\nwith `force`, by a project owner.",
+        "operationId": "attach_machine",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AttachMachine"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Machine"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/machines/{id}/bash": {
+      "post": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "Run a command in a machine: `bash -lc <cmd>`. A stopped machine is resumed\nfirst. With `Accept: text/event-stream` the output streams as it comes\n(`output` events, then a `result`); otherwise the call returns the result\nonce the command ends. The command keeps running, and its result is\nrecorded, if the caller goes away.",
+        "operationId": "bash",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BashRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BashResult"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/BashEvent"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The machine is destroyed or failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The machine didn't start, or its host can't be reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/machines/{id}/detach": {
+      "post": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "Let go of a machine; it keeps running until it's spun down (§14.2).",
+        "operationId": "detach_machine",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Machine"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/machines/{id}/resume": {
+      "post": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "Start a stopped or failed machine again.",
+        "operationId": "resume_machine",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Machine"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/machines/{id}/signal": {
+      "post": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "Send a signal to every process a running bash call in the machine started.",
+        "operationId": "signal_machine",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SignalMachine"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Sent"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The machine isn't running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/machines/{id}/spin-down": {
+      "post": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "Stop a machine and release its compute; it stays attached and resumes on\nnext use (§14.2). Until checkpoints exist its disk stays on its host, so\nit resumes there.",
+        "operationId": "spin_down_machine",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Machine"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/machines/{id}/terminal": {
+      "get": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "A login shell in the machine, over a WebSocket. Counts as activity.",
+        "operationId": "machine_terminal",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "rows",
+            "in": "query",
+            "description": "Default 24.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cols",
+            "in": "query",
+            "description": "Default 80.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching to the WebSocket"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The machine isn't running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      },
+      "x-websocket": {
+        "client": {
+          "binary": "keystrokes",
+          "text": {
+            "type": "resize",
+            "rows": "integer",
+            "cols": "integer"
+          }
+        },
+        "server": {
+          "binary": "terminal output"
+        }
       }
     },
     "/v1/orgs": {
@@ -2855,6 +3669,22 @@
           }
         }
       },
+      "AttachMachine": {
+        "type": "object",
+        "required": [
+          "thread"
+        ],
+        "properties": {
+          "force": {
+            "type": "boolean",
+            "description": "Take it from the thread that holds it. Project owners only."
+          },
+          "thread": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
       "AuditEvent": {
         "type": "object",
         "description": "An audit record (§18.7), or a change it records: an event (§6.7).",
@@ -2887,6 +3717,162 @@
           }
         }
       },
+      "BashEvent": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "stream",
+              "data",
+              "type"
+            ],
+            "properties": {
+              "data": {
+                "type": "string"
+              },
+              "stream": {
+                "$ref": "#/components/schemas/OutputStream"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "output"
+                ]
+              }
+            }
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/BashResult"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "result"
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "description": "`text/event-stream` events of a bash call: `output` events, then one\n`result`."
+      },
+      "BashRequest": {
+        "type": "object",
+        "description": "`POST /v1/machines/{id}/bash`.",
+        "required": [
+          "cmd"
+        ],
+        "properties": {
+          "cmd": {
+            "type": "string",
+            "description": "Run as `bash -lc <cmd>`."
+          },
+          "commit": {
+            "type": "boolean",
+            "description": "Checkpoint the machine after the command (§14.5). Accepted; the\ncheckpoint itself isn't taken yet, so `fs_before` and `fs_after` are\nnull."
+          },
+          "cwd": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "env": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "idempotency_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A retry with the same key returns the recorded result and never runs\nthe command again (§14.9). Default: a new key, so every call runs."
+          },
+          "timeout_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "BashResult": {
+        "type": "object",
+        "description": "How a bash call ended.",
+        "required": [
+          "run",
+          "output",
+          "interrupted",
+          "replayed"
+        ],
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exit_code": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Null when killed by a signal, or interrupted."
+          },
+          "fs_after": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fs_before": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "interrupted": {
+            "type": "boolean",
+            "description": "The host or its connection went away before the command ended. It is\nnever run again (§14.10)."
+          },
+          "output": {
+            "type": "string",
+            "description": "Stdout and stderr as they arrived (the record keeps the first MiB)."
+          },
+          "replayed": {
+            "type": "boolean",
+            "description": "This is the recorded result of an earlier call with the same key."
+          },
+          "run": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "signal": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
       "ComponentStatus": {
         "type": "string",
         "enum": [
@@ -2894,6 +3880,88 @@
           "down",
           "disabled"
         ]
+      },
+      "CreateMachine": {
+        "type": "object",
+        "required": [
+          "project"
+        ],
+        "properties": {
+          "cpus": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Default: 2.",
+            "minimum": 0
+          },
+          "disk_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Default: 20 GiB.",
+            "minimum": 0
+          },
+          "env": {
+            "type": "object",
+            "description": "Added to the environment of every process started in it.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "environment": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Environment",
+                "description": "Default: `base`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "memory_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Default: 4 GiB.",
+            "minimum": 0
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Unique in the project among machines that exist. Default: generated."
+          },
+          "project": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "thread": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Attach it to this thread."
+          },
+          "tolerations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Host taints it may land on, e.g. `controlplane:trusted-only` (§2.3)."
+          }
+        }
       },
       "CreateOrg": {
         "type": "object",
@@ -3004,6 +4072,38 @@
           }
         }
       },
+      "Creator": {
+        "type": "object",
+        "required": [
+          "kind",
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/CreatorKind"
+          }
+        }
+      },
+      "CreatorKind": {
+        "type": "string",
+        "enum": [
+          "user",
+          "thread",
+          "service_account"
+        ]
+      },
+      "DesiredMachineState": {
+        "type": "string",
+        "enum": [
+          "running",
+          "stopped",
+          "destroyed"
+        ]
+      },
       "Device": {
         "type": "object",
         "required": [
@@ -3084,6 +4184,45 @@
           "approved",
           "expired"
         ]
+      },
+      "Environment": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The guest image shipped with Anastro.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "base"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A Nix flake output that builds a guest environment, e.g.\n`github:acme/envs#node`.",
+            "required": [
+              "flake",
+              "kind"
+            ],
+            "properties": {
+              "flake": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "nix"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "What a machine boots."
       },
       "FsStatus": {
         "type": "object",
@@ -3175,6 +4314,142 @@
         "enum": [
           "ok",
           "degraded"
+        ]
+      },
+      "Host": {
+        "type": "object",
+        "required": [
+          "id",
+          "node",
+          "endpoint_id",
+          "state",
+          "cordoned",
+          "taints",
+          "converged",
+          "allocated",
+          "machines",
+          "last_heartbeat",
+          "registered_at"
+        ],
+        "properties": {
+          "allocated": {
+            "$ref": "#/components/schemas/MachineResources",
+            "description": "What its machines take."
+          },
+          "converged": {
+            "type": "boolean",
+            "description": "The node also runs the control plane."
+          },
+          "cordoned": {
+            "type": "boolean",
+            "description": "`anastroctl hosts cordon`: no new machine lands on it."
+          },
+          "endpoint_id": {
+            "type": "string"
+          },
+          "free": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MachineResources",
+                "description": "What it reported free."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "inventory": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HostInventory"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_heartbeat": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "machines": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "node": {
+            "type": "string"
+          },
+          "registered_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "state": {
+            "$ref": "#/components/schemas/HostState"
+          },
+          "taints": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What the scheduler sees: the node's, plus `draining:NoSchedule` while\ncordoned and `controlplane:trusted-only` on a converged node (§2.3)."
+          }
+        }
+      },
+      "HostInventory": {
+        "type": "object",
+        "required": [
+          "arch",
+          "cpus",
+          "memory_bytes",
+          "disk_bytes",
+          "migration_group",
+          "hypervisor",
+          "environments"
+        ],
+        "properties": {
+          "arch": {
+            "type": "string"
+          },
+          "cpus": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "disk_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "environments": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "hypervisor": {
+            "type": "string"
+          },
+          "memory_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "migration_group": {
+            "type": "string"
+          }
+        }
+      },
+      "HostState": {
+        "type": "string",
+        "enum": [
+          "ready",
+          "unreachable",
+          "lost"
         ]
       },
       "InferenceAccount": {
@@ -3470,6 +4745,160 @@
           "failed"
         ]
       },
+      "Machine": {
+        "type": "object",
+        "required": [
+          "id",
+          "project",
+          "name",
+          "state",
+          "desired_state",
+          "generation",
+          "environment",
+          "resources",
+          "owner",
+          "created_by",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "created_by": {
+            "$ref": "#/components/schemas/Creator"
+          },
+          "desired_state": {
+            "$ref": "#/components/schemas/DesiredMachineState"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/Environment"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it failed, or why it waits for a host."
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bumped on every change to what the machine should be.",
+            "minimum": 0
+          },
+          "host": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The host it runs on, or keeps its disk on while stopped."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "ip": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its address on its host's machine network."
+          },
+          "last_activity": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "name": {
+            "type": "string"
+          },
+          "node": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "That host's node."
+          },
+          "owner": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Whose access it acts with when unattached (§18.6)."
+          },
+          "project": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "resources": {
+            "$ref": "#/components/schemas/MachineResources"
+          },
+          "running_since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "state": {
+            "$ref": "#/components/schemas/MachineState"
+          },
+          "thread": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The thread it's attached to."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "MachineResources": {
+        "type": "object",
+        "required": [
+          "cpus",
+          "memory_bytes",
+          "disk_bytes"
+        ],
+        "properties": {
+          "cpus": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "disk_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "memory_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "MachineState": {
+        "type": "string",
+        "description": "Where a machine is in its lifecycle (§14.2).",
+        "enum": [
+          "pending",
+          "starting",
+          "running",
+          "stopping",
+          "stopped",
+          "failed",
+          "destroying",
+          "destroyed"
+        ]
+      },
       "Member": {
         "type": "object",
         "required": [
@@ -3607,6 +5036,13 @@
           "admin",
           "member",
           "viewer"
+        ]
+      },
+      "OutputStream": {
+        "type": "string",
+        "enum": [
+          "stdout",
+          "stderr"
         ]
       },
       "Problem": {
@@ -3800,6 +5236,19 @@
         "properties": {
           "role": {
             "$ref": "#/components/schemas/ProjectRole"
+          }
+        }
+      },
+      "SignalMachine": {
+        "type": "object",
+        "required": [
+          "signal"
+        ],
+        "properties": {
+          "signal": {
+            "type": "integer",
+            "format": "int32",
+            "description": "e.g. 2 (SIGINT), 15 (SIGTERM), 9 (SIGKILL)."
           }
         }
       },
@@ -4109,6 +5558,14 @@
     {
       "name": "fs",
       "description": "Workspace filesystem GC and restores (§13)"
+    },
+    {
+      "name": "machines",
+      "description": "Machines: sandboxes with their own workspace (§14)"
+    },
+    {
+      "name": "hosts",
+      "description": "Worker hosts machines run on"
     }
   ]
 }

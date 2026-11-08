@@ -1,0 +1,467 @@
+//! A host agent in the test's own process (§16.3): it registers and
+//! heartbeats against `apid`'s `anastro/agent/1` router, and serves
+//! `anastro/host/1` to `apid` through [`FakeLink`], with nothing but memory
+//! behind it. Machines reach the desired state at the heartbeat that asks
+//! for it, and are reported at the next; commands run from a script. Tests
+//! drive every step, so scheduling, exec routing and host failures replay
+//! the same way every time.
+
+use std::collections::{BTreeMap, HashMap};
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+
+use anastro_agent_proto::{
+    DesiredState, Environment, ExecEvent, ExecRequest, Heartbeat, HeartbeatResponse, Inventory,
+    MachineSpec, ObservedMachine, ObservedState, RegisterRequest, RegisterResponse, Resources,
+    SignalRequest, node_proof_message,
+};
+use anastro_api::agent::{HostLink, Io};
+use anastro_iroh_transport::{EndpointId, Peer, SecretKey, serve_http};
+use anyhow::Context as _;
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::{Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use futures::StreamExt as _;
+use futures::future::BoxFuture;
+use http_body_util::BodyExt;
+use time::OffsetDateTime;
+use tokio::sync::mpsc;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+/// What a command does in a fake machine.
+#[derive(Debug, Clone)]
+pub enum Script {
+    /// Print these and exit with the code.
+    Exit {
+        stdout: String,
+        stderr: String,
+        code: i32,
+    },
+    /// Print this, then never finish: until the host is killed, or a signal.
+    Hang { stdout: String },
+}
+
+type Scripts = Arc<dyn Fn(&str) -> Script + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub struct FakeMachine {
+    pub generation: u64,
+    pub state: ObservedState,
+    pub spec: MachineSpec,
+    pub last_activity: Option<OffsetDateTime>,
+}
+
+#[derive(Default)]
+struct Inner {
+    host_id: Option<Uuid>,
+    machines: BTreeMap<Uuid, FakeMachine>,
+    /// Commands run, by machine, in order.
+    ran: Vec<(Uuid, String)>,
+    signals: Vec<(Uuid, i32)>,
+    /// Output streams of commands still running, to break when killed.
+    running: HashMap<Uuid, Vec<mpsc::Sender<ExecEvent>>>,
+    /// Machines to report as failed instead of starting.
+    fail: Vec<Uuid>,
+    down: bool,
+    trusted: Vec<String>,
+}
+
+/// One fake host agent on one node.
+#[derive(Clone)]
+pub struct FakeHost {
+    pub node: String,
+    key: SecretKey,
+    node_key: SecretKey,
+    pub inventory: Inventory,
+    pub taints: Vec<String>,
+    agent: Router,
+    inner: Arc<Mutex<Inner>>,
+    scripts: Scripts,
+}
+
+impl FakeHost {
+    /// A host on `node`, whose key is `node_key`, talking to `agent` (`apid`'s
+    /// `anastro/agent/1` router).
+    pub fn new(node: &str, node_key: SecretKey, agent: Router) -> Self {
+        Self {
+            node: node.into(),
+            key: SecretKey::generate(),
+            node_key,
+            inventory: Inventory {
+                arch: "x86_64".into(),
+                cpus: 8,
+                memory_bytes: 32 << 30,
+                disk_bytes: 500 << 30,
+                migration_group: "test".into(),
+                hypervisor: "fake".into(),
+                addrs: Vec::new(),
+                environments: vec!["base".into()],
+            },
+            taints: Vec::new(),
+            agent,
+            inner: Arc::default(),
+            scripts: Arc::new(|cmd| Script::Exit {
+                stdout: format!("ran: {cmd}\n"),
+                stderr: String::new(),
+                code: 0,
+            }),
+        }
+    }
+
+    pub fn with_capacity(mut self, cpus: u32, memory_bytes: u64) -> Self {
+        self.inventory.cpus = cpus;
+        self.inventory.memory_bytes = memory_bytes;
+        self
+    }
+
+    pub fn with_taints(mut self, taints: &[&str]) -> Self {
+        self.taints = taints.iter().map(|t| (*t).to_owned()).collect();
+        self
+    }
+
+    pub fn with_scripts(mut self, f: impl Fn(&str) -> Script + Send + Sync + 'static) -> Self {
+        self.scripts = Arc::new(f);
+        self
+    }
+
+    pub fn endpoint_id(&self) -> EndpointId {
+        self.key.public()
+    }
+
+    pub fn host_id(&self) -> Option<Uuid> {
+        self.inner.lock().unwrap().host_id
+    }
+
+    /// The node key's proof for this host agent's endpoint, as `machined`
+    /// writes it.
+    pub fn proof(&self) -> String {
+        let sig = self
+            .node_key
+            .sign(&node_proof_message(&self.endpoint_id().to_string()));
+        data_encoding::HEXLOWER.encode(&sig.to_bytes())
+    }
+
+    async fn call<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &impl serde::Serialize,
+    ) -> anyhow::Result<T> {
+        let mut req = Request::post(path)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(body)?))?;
+        req.extensions_mut().insert(Peer(self.endpoint_id()));
+        let resp = self.agent.clone().oneshot(req).await?;
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await?.to_bytes();
+        anyhow::ensure!(
+            status.is_success(),
+            "{path}: {status}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub async fn register(&self) -> anyhow::Result<Uuid> {
+        self.register_with(self.proof()).await
+    }
+
+    pub async fn register_with(&self, node_proof: String) -> anyhow::Result<Uuid> {
+        let resp: RegisterResponse = self
+            .call(
+                "/v1/agent/register",
+                &RegisterRequest {
+                    node: self.node.clone(),
+                    node_proof,
+                    inventory: self.inventory.clone(),
+                    taints: self.taints.clone(),
+                },
+            )
+            .await?;
+        self.inner.lock().unwrap().host_id = Some(resp.host_id);
+        Ok(resp.host_id)
+    }
+
+    /// Report what runs, then converge on the desired set it gets back.
+    pub async fn heartbeat(&self) -> anyhow::Result<HeartbeatResponse> {
+        let hb = {
+            let inner = self.inner.lock().unwrap();
+            anyhow::ensure!(!inner.down, "{} is down", self.node);
+            let used = inner
+                .machines
+                .values()
+                .filter(|m| m.state == ObservedState::Running)
+                .fold((0, 0), |(c, m), x| {
+                    (c + x.spec.cpus, m + x.spec.memory_bytes)
+                });
+            Heartbeat {
+                host_id: inner.host_id.context("not registered")?,
+                machines: inner
+                    .machines
+                    .iter()
+                    .map(|(id, m)| ObservedMachine {
+                        machine_id: *id,
+                        generation: m.generation,
+                        state: m.state,
+                        ip: (m.state == ObservedState::Running).then(|| "10.200.0.2".into()),
+                        last_activity: m.last_activity,
+                        error: (m.state == ObservedState::Failed).then(|| "fake failure".into()),
+                    })
+                    .collect(),
+                free: Resources {
+                    cpus: self.inventory.cpus.saturating_sub(used.0),
+                    memory_bytes: self.inventory.memory_bytes.saturating_sub(used.1),
+                    disk_bytes: self.inventory.disk_bytes,
+                },
+            }
+        };
+        let resp: HeartbeatResponse = self.call("/v1/agent/heartbeat", &hb).await?;
+        let mut inner = self.inner.lock().unwrap();
+        inner.trusted = resp.trusted.clone();
+        let mut machines = BTreeMap::new();
+        for d in &resp.desired {
+            let fail = inner.fail.contains(&d.machine_id);
+            let state = match d.state {
+                DesiredState::Running if fail => ObservedState::Failed,
+                DesiredState::Running => ObservedState::Running,
+                DesiredState::Stopped => ObservedState::Stopped,
+            };
+            let last_activity = inner
+                .machines
+                .get(&d.machine_id)
+                .and_then(|m| m.last_activity);
+            machines.insert(
+                d.machine_id,
+                FakeMachine {
+                    generation: d.generation,
+                    state,
+                    spec: d.spec.clone(),
+                    last_activity,
+                },
+            );
+        }
+        // Anything not desired is destroyed.
+        inner.machines = machines;
+        Ok(resp)
+    }
+
+    pub fn machines(&self) -> BTreeMap<Uuid, FakeMachine> {
+        self.inner.lock().unwrap().machines.clone()
+    }
+
+    /// Commands it has run, oldest first.
+    pub fn ran(&self) -> Vec<(Uuid, String)> {
+        self.inner.lock().unwrap().ran.clone()
+    }
+
+    pub fn signals(&self) -> Vec<(Uuid, i32)> {
+        self.inner.lock().unwrap().signals.clone()
+    }
+
+    pub fn trusted(&self) -> Vec<String> {
+        self.inner.lock().unwrap().trusted.clone()
+    }
+
+    /// Report this machine as failed whenever it should run.
+    pub fn fail(&self, machine: Uuid) {
+        self.inner.lock().unwrap().fail.push(machine);
+    }
+
+    /// The host dies: it stops heartbeating, refuses connections, and every
+    /// command's stream breaks.
+    pub fn kill(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.down = true;
+        inner.running.clear();
+    }
+
+    pub fn revive(&self) {
+        self.inner.lock().unwrap().down = false;
+    }
+
+    pub fn is_down(&self) -> bool {
+        self.inner.lock().unwrap().down
+    }
+
+    /// `anastro/host/1`.
+    pub fn router(&self) -> Router {
+        Router::new()
+            .route("/v1/machines/{id}/exec", post(exec))
+            .route("/v1/machines/{id}/signal", post(signal))
+            .route("/v1/machines/{id}/terminal", axum::routing::get(terminal))
+            .with_state(self.clone())
+    }
+}
+
+async fn exec(
+    State(host): State<FakeHost>,
+    Path(id): Path<Uuid>,
+    axum::Json(req): axum::Json<ExecRequest>,
+) -> Response {
+    let script = {
+        let mut inner = host.inner.lock().unwrap();
+        match inner.machines.get_mut(&id) {
+            Some(m) if m.state == ObservedState::Running => {
+                m.last_activity = Some(OffsetDateTime::now_utc());
+            }
+            _ => return (StatusCode::NOT_FOUND, "no such running machine").into_response(),
+        }
+        inner.ran.push((id, req.command.clone()));
+        (host.scripts)(&req.command)
+    };
+    let (tx, mut rx) = mpsc::channel::<ExecEvent>(16);
+    match script {
+        Script::Exit {
+            stdout,
+            stderr,
+            code,
+        } => {
+            for event in [
+                (!stdout.is_empty()).then_some(ExecEvent::Stdout { data: stdout }),
+                (!stderr.is_empty()).then_some(ExecEvent::Stderr { data: stderr }),
+                Some(ExecEvent::Exit {
+                    code: Some(code),
+                    signal: None,
+                }),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                tx.try_send(event).expect("room for a script");
+            }
+        }
+        Script::Hang { stdout } => {
+            tx.try_send(ExecEvent::Stdout { data: stdout }).ok();
+            host.inner
+                .lock()
+                .unwrap()
+                .running
+                .entry(id)
+                .or_default()
+                .push(tx);
+        }
+    }
+    let lines = futures::stream::poll_fn(move |cx| rx.poll_recv(cx)).map(|e| {
+        let mut line = serde_json::to_vec(&e).expect("exec events serialize");
+        line.push(b'\n');
+        Ok::<_, Infallible>(line)
+    });
+    Response::builder()
+        .header("content-type", "application/x-ndjson")
+        .body(Body::from_stream(lines))
+        .expect("valid response")
+}
+
+async fn signal(
+    State(host): State<FakeHost>,
+    Path(id): Path<Uuid>,
+    axum::Json(req): axum::Json<SignalRequest>,
+) -> StatusCode {
+    let mut inner = host.inner.lock().unwrap();
+    inner.signals.push((id, req.signal));
+    for tx in inner.running.remove(&id).unwrap_or_default() {
+        tx.try_send(ExecEvent::Exit {
+            code: None,
+            signal: Some(req.signal),
+        })
+        .ok();
+    }
+    StatusCode::NO_CONTENT
+}
+
+/// A terminal that echoes what it's sent, upper-cased so it's told apart.
+async fn terminal(
+    State(host): State<FakeHost>,
+    Path(id): Path<Uuid>,
+    mut req: Request<Body>,
+) -> Response {
+    let running = host
+        .inner
+        .lock()
+        .unwrap()
+        .machines
+        .get(&id)
+        .is_some_and(|m| m.state == ObservedState::Running);
+    let wants = req
+        .headers()
+        .get("upgrade")
+        .is_some_and(|v| v == anastro_agent_proto::TERMINAL_UPGRADE);
+    if !running || !wants {
+        return (StatusCode::BAD_REQUEST, "no terminal").into_response();
+    }
+    let on = hyper::upgrade::on(&mut req);
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(upgraded) = on.await else { return };
+        let mut io = hyper_util::rt::TokioIo::new(upgraded);
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = io.read(&mut buf).await {
+            if n == 0 || io.write_all(&buf[..n].to_ascii_uppercase()).await.is_err() {
+                break;
+            }
+        }
+    });
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header("connection", "upgrade")
+        .header("upgrade", anastro_agent_proto::TERMINAL_UPGRADE)
+        .body(Body::empty())
+        .expect("valid response")
+}
+
+/// `apid`'s way to the fake hosts: each stream is served in process.
+#[derive(Clone, Default)]
+pub struct FakeLink {
+    hosts: Arc<Mutex<HashMap<String, FakeHost>>>,
+    /// Who `apid` dials as: a control-plane node's endpoint.
+    pub caller: Option<EndpointId>,
+}
+
+impl FakeLink {
+    pub fn add(&self, host: &FakeHost) {
+        self.hosts
+            .lock()
+            .unwrap()
+            .insert(host.endpoint_id().to_string(), host.clone());
+    }
+}
+
+impl HostLink for FakeLink {
+    fn open<'a>(
+        &'a self,
+        endpoint_id: &'a str,
+        _addrs: &'a [String],
+    ) -> BoxFuture<'a, anyhow::Result<Box<dyn Io>>> {
+        Box::pin(async move {
+            let host = self
+                .hosts
+                .lock()
+                .unwrap()
+                .get(endpoint_id)
+                .cloned()
+                .with_context(|| format!("no host agent at {endpoint_id}"))?;
+            anyhow::ensure!(!host.is_down(), "{}: connection refused", host.node);
+            let (client, server) = tokio::io::duplex(64 << 10);
+            let caller = self
+                .caller
+                .unwrap_or_else(|| SecretKey::generate().public());
+            tokio::spawn(serve_http(server, Peer(caller), host.router()));
+            Ok(Box::new(client) as Box<dyn Io>)
+        })
+    }
+}
+
+/// A spec for tests that build desired machines by hand.
+pub fn spec(name: &str) -> MachineSpec {
+    MachineSpec {
+        name: name.into(),
+        cpus: 1,
+        memory_bytes: 1 << 30,
+        disk_bytes: 10 << 30,
+        environment: Environment::Base,
+        env: BTreeMap::new(),
+    }
+}

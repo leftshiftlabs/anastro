@@ -1,11 +1,16 @@
 //! Cluster API (`anastro/api/1`, `api/openapi/cluster.json`).
 
+pub mod access;
 mod auth;
+mod exec;
 mod fs;
+mod hosts;
 pub mod inference;
+mod machines;
 mod nodes;
 mod orgs;
 mod system;
+mod terminal;
 
 use anastro_db::Db;
 use axum::http::StatusCode;
@@ -26,6 +31,8 @@ use crate::{ApiError, AppState};
         (name = "service-accounts", description = "Service accounts and their tokens"),
         (name = "inference", description = "Inference accounts and the model gateway (§17)"),
         (name = "fs", description = "Workspace filesystem GC and restores (§13)"),
+        (name = "machines", description = "Machines: sandboxes with their own workspace (§14)"),
+        (name = "hosts", description = "Worker hosts machines run on"),
     ),
     components(schemas(anastro_api_types::Problem))
 )]
@@ -39,9 +46,10 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(orgs::router())
         .merge(inference::router())
         .merge(fs::router())
+        .merge(machines::router())
 }
 
-fn db(state: &AppState) -> Result<&Db, ApiError> {
+pub(crate) fn db(state: &AppState) -> Result<&Db, ApiError> {
     state
         .db
         .as_ref()

@@ -4,11 +4,26 @@
 permit (principal, action == Action::"approve_device_login", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("attach_machine:authenticated")
+permit (principal, action == Action::"attach_machine", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("bash:authenticated")
+permit (principal, action == Action::"bash", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("cluster_audit:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"cluster_audit", resource);
 
+@id("cordon_host:cluster:operator")
+permit (principal in Role::"cluster:operator", action == Action::"cordon_host", resource);
+
 @id("create_inference_token:authenticated")
 permit (principal, action == Action::"create_inference_token", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("create_machine:authenticated")
+permit (principal, action == Action::"create_machine", resource)
 when { principal is User || principal is ServiceAccount };
 
 @id("create_org:authenticated")
@@ -51,6 +66,14 @@ when { resource has org_admin && principal in resource.org_admin };
 permit (principal, action == Action::"delete_service_account", resource)
 when { resource has project_owner && principal in resource.project_owner };
 
+@id("destroy_machine:authenticated")
+permit (principal, action == Action::"destroy_machine", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("detach_machine:authenticated")
+permit (principal, action == Action::"detach_machine", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("device_login_status:public")
 permit (principal, action == Action::"device_login_status", resource);
 
@@ -60,12 +83,19 @@ permit (principal in Role::"cluster:admin", action == Action::"fs_reindex", reso
 @id("fs_status:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"fs_status", resource);
 
+@id("get_host:cluster:viewer")
+permit (principal in Role::"cluster:viewer", action == Action::"get_host", resource);
+
 @id("get_inference_account:authenticated")
 permit (principal, action == Action::"get_inference_account", resource)
 when { principal is User || principal is ServiceAccount };
 
 @id("get_inference_login:authenticated")
 permit (principal, action == Action::"get_inference_login", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("get_machine:authenticated")
+permit (principal, action == Action::"get_machine", resource)
 when { principal is User || principal is ServiceAccount };
 
 @id("get_org:org:viewer")
@@ -123,12 +153,19 @@ permit (principal in Role::"cluster:admin", action == Action::"list_all_orgs", r
 permit (principal, action == Action::"list_devices", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("list_hosts:cluster:viewer")
+permit (principal in Role::"cluster:viewer", action == Action::"list_hosts", resource);
+
 @id("list_inference_accounts:authenticated")
 permit (principal, action == Action::"list_inference_accounts", resource)
 when { principal is User || principal is ServiceAccount };
 
 @id("list_inference_tokens:authenticated")
 permit (principal, action == Action::"list_inference_tokens", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("list_machines:authenticated")
+permit (principal, action == Action::"list_machines", resource)
 when { principal is User || principal is ServiceAccount };
 
 @id("list_nodes:cluster:viewer")
@@ -156,6 +193,10 @@ when { resource has project_viewer && principal in resource.project_viewer };
 
 @id("list_projects:authenticated")
 permit (principal, action == Action::"list_projects", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("machine_terminal:authenticated")
+permit (principal, action == Action::"machine_terminal", resource)
 when { principal is User || principal is ServiceAccount };
 
 @id("org_audit:org:admin")
@@ -186,6 +227,10 @@ when { resource has org_owner && principal in resource.org_owner };
 permit (principal, action == Action::"rename_project", resource)
 when { resource has project_owner && principal in resource.project_owner };
 
+@id("resume_machine:authenticated")
+permit (principal, action == Action::"resume_machine", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("revoke_device:authenticated")
 permit (principal, action == Action::"revoke_device", resource)
 when { principal is User || principal is ServiceAccount };
@@ -214,12 +259,23 @@ when { resource has org_admin && principal in resource.org_admin };
 permit (principal, action == Action::"set_project_member", resource)
 when { resource has project_owner && principal in resource.project_owner };
 
+@id("signal_machine:authenticated")
+permit (principal, action == Action::"signal_machine", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("spin_down_machine:authenticated")
+permit (principal, action == Action::"spin_down_machine", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("start_device_login:public")
 permit (principal, action == Action::"start_device_login", resource);
 
 @id("test_inference_account:authenticated")
 permit (principal, action == Action::"test_inference_account", resource)
 when { principal is User || principal is ServiceAccount };
+
+@id("uncordon_host:cluster:operator")
+permit (principal in Role::"cluster:operator", action == Action::"uncordon_host", resource);
 
 @id("update_inference_account:authenticated")
 permit (principal, action == Action::"update_inference_account", resource)

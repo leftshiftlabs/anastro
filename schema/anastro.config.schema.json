@@ -136,6 +136,13 @@
         "history": {
           "keep_last": 50,
           "keep_age": "30d"
+        },
+        "drain": {
+          "parallel": 2,
+          "max_pause": "1s",
+          "timeout": "30m",
+          "on_no_capacity": "wait",
+          "rebalance": true
         }
       }
     },
@@ -966,6 +973,7 @@
       "type": "object",
       "properties": {
         "idle_spin_down": {
+          "description": "Stop a running machine with no command, terminal or service activity\nfor this long (§14.2). `schedd` reads it.",
           "type": "string"
         },
         "destroy_after_archive": {
@@ -976,6 +984,16 @@
           "default": {
             "keep_last": 50,
             "keep_age": "30d"
+          }
+        },
+        "drain": {
+          "$ref": "#/$defs/MachineDrain",
+          "default": {
+            "parallel": 2,
+            "max_pause": "1s",
+            "timeout": "30m",
+            "on_no_capacity": "wait",
+            "rebalance": true
           }
         }
       },
@@ -1001,6 +1019,55 @@
       "required": [
         "keep_last",
         "keep_age"
+      ]
+    },
+    "MachineDrain": {
+      "description": "How a node that reboots is drained of its machines (§9.6).",
+      "type": "object",
+      "properties": {
+        "parallel": {
+          "description": "Live moves at a time per draining host.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_pause": {
+          "description": "Longest a machine may be paused in a live move.",
+          "type": "string"
+        },
+        "timeout": {
+          "description": "For the whole drain; the rollout halts after it.",
+          "type": "string"
+        },
+        "on_no_capacity": {
+          "$ref": "#/$defs/OnNoCapacity"
+        },
+        "rebalance": {
+          "description": "After a rollout, even out hosts with live moves.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "parallel",
+        "max_pause",
+        "timeout",
+        "on_no_capacity",
+        "rebalance"
+      ]
+    },
+    "OnNoCapacity": {
+      "oneOf": [
+        {
+          "description": "Hold the drain until the machines fit elsewhere, up to `timeout`.",
+          "type": "string",
+          "const": "wait"
+        },
+        {
+          "description": "Checkpoint and stop what doesn't fit.",
+          "type": "string",
+          "const": "stop"
+        }
       ]
     },
     "Inference": {

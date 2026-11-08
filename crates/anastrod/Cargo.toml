@@ -15,6 +15,7 @@ anastro-inference.workspace = true
 anastro-dwfs-control.workspace = true
 anastro-iroh-transport.workspace = true
 anastro-keyd.workspace = true
+anastro-scheduler.workspace = true
 anastro-telemetry.workspace = true
 anyhow.workspace = true
 axum.workspace = true

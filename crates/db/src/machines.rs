@@ -1,0 +1,1241 @@
+//! Machines, hosts and bash runs (`machines` schema, §6.6, §14).
+//!
+//! `apid` writes what is asked for: a machine's desired state, bumping its
+//! generation. Host agents report what runs through `apid`'s heartbeat, which
+//! counts a report only for the generation it was reached for. `schedd`
+//! places pending machines and reconciles hosts that fall silent. Every
+//! change is an event in the same transaction (§6.7).
+
+use std::collections::BTreeMap;
+
+use anastro_agent_proto as proto;
+use serde_json::{Value, json};
+use sqlx::{PgConnection, Postgres, Transaction};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::{Db, emit_event};
+
+/// The most output a bash run keeps; the rest is dropped from the record
+/// (still streamed to the caller).
+pub const MAX_OUTPUT: usize = 1 << 20;
+
+pub const DRAINING: &str = "draining:NoSchedule";
+pub const TRUSTED_ONLY: &str = "controlplane:trusted-only";
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Machine {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub name: String,
+    pub owner_id: Uuid,
+    pub creator_kind: String,
+    pub creator_id: Uuid,
+    pub thread_id: Option<Uuid>,
+    pub state: String,
+    pub desired_state: String,
+    pub generation: i64,
+    pub host_id: Option<Uuid>,
+    pub host_node: Option<String>,
+    pub environment: Value,
+    pub cpus: i32,
+    pub memory_bytes: i64,
+    pub disk_bytes: i64,
+    pub env: Value,
+    pub tolerations: Vec<String>,
+    pub ip: Option<String>,
+    pub error: Option<String>,
+    pub last_activity: Option<OffsetDateTime>,
+    pub running_since: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+    pub destroyed_at: Option<OffsetDateTime>,
+}
+
+impl Machine {
+    fn spec(&self) -> proto::MachineSpec {
+        proto::MachineSpec {
+            name: self.name.clone(),
+            cpus: self.cpus as u32,
+            memory_bytes: self.memory_bytes as u64,
+            disk_bytes: self.disk_bytes as u64,
+            environment: serde_json::from_value(self.environment.clone())
+                .unwrap_or(proto::Environment::Base),
+            env: serde_json::from_value(self.env.clone()).unwrap_or_default(),
+        }
+    }
+}
+
+macro_rules! machine {
+    () => {
+        "select m.id, m.project_id, m.name, m.owner_id, m.creator_kind, m.creator_id, \
+    m.thread_id, m.state, m.desired_state, m.generation, m.host_id, h.node as host_node, \
+    m.environment, m.cpus, m.memory_bytes, m.disk_bytes, m.env, m.tolerations, m.ip, m.error, \
+    m.last_activity, m.running_since, m.created_at, m.updated_at, m.destroyed_at \
+    from machines.machines m left join machines.hosts h on h.id = m.host_id"
+    };
+}
+
+#[derive(Debug, Clone)]
+pub struct NewMachine {
+    pub project_id: Uuid,
+    pub name: Option<String>,
+    pub owner_id: Uuid,
+    pub creator_kind: &'static str,
+    pub creator_id: Uuid,
+    pub thread_id: Option<Uuid>,
+    pub environment: proto::Environment,
+    pub cpus: u32,
+    pub memory_bytes: u64,
+    pub disk_bytes: u64,
+    pub env: BTreeMap<String, String>,
+    pub tolerations: Vec<String>,
+}
+
+#[derive(Debug)]
+pub enum Created {
+    Created(Box<Machine>),
+    NameTaken,
+}
+
+/// A new machine, pending until `schedd` places it.
+pub async fn create(db: &Db, new: NewMachine, actor: &str) -> Result<Created, sqlx::Error> {
+    let id = Uuid::now_v7();
+    let name = new
+        .name
+        .clone()
+        .unwrap_or_else(|| format!("m-{}", &id.simple().to_string()[24..]));
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let inserted = sqlx::query(
+        "insert into machines.machines (id, project_id, name, owner_id, creator_kind, creator_id, \
+         thread_id, environment, cpus, memory_bytes, disk_bytes, env, tolerations) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) on conflict do nothing",
+    )
+    .bind(id)
+    .bind(new.project_id)
+    .bind(&name)
+    .bind(new.owner_id)
+    .bind(new.creator_kind)
+    .bind(new.creator_id)
+    .bind(new.thread_id)
+    .bind(serde_json::to_value(&new.environment).expect("environment serializes"))
+    .bind(new.cpus as i32)
+    .bind(new.memory_bytes as i64)
+    .bind(new.disk_bytes as i64)
+    .bind(serde_json::to_value(&new.env).expect("env serializes"))
+    .bind(&new.tolerations)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if inserted == 0 {
+        return Ok(Created::NameTaken);
+    }
+    let machine = fetch(&mut tx, id).await?.expect("just inserted");
+    event(
+        &mut tx,
+        "machine.created",
+        &machine,
+        json!({ "actor": actor, "name": name, "owner": new.owner_id, "environment": machine.environment }),
+    )
+    .await?;
+    if let Some(thread) = new.thread_id {
+        event(
+            &mut tx,
+            "machine.attached",
+            &machine,
+            json!({ "actor": actor, "thread": thread }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(Created::Created(Box::new(machine)))
+}
+
+async fn fetch(conn: &mut PgConnection, id: Uuid) -> Result<Option<Machine>, sqlx::Error> {
+    sqlx::query_as(concat!(machine!(), " where m.id = $1"))
+        .bind(id)
+        .fetch_optional(conn)
+        .await
+}
+
+async fn lock(conn: &mut PgConnection, id: Uuid) -> Result<Option<Machine>, sqlx::Error> {
+    sqlx::query_as(concat!(machine!(), " where m.id = $1 for update of m"))
+        .bind(id)
+        .fetch_optional(conn)
+        .await
+}
+
+async fn event(
+    tx: &mut Transaction<'_, Postgres>,
+    type_: &str,
+    machine: &Machine,
+    mut payload: Value,
+) -> Result<(), sqlx::Error> {
+    payload["project"] = json!(machine.project_id);
+    emit_event(
+        &mut **tx,
+        type_,
+        &format!("machine:{}", machine.id),
+        payload,
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn get(db: &Db, id: Uuid) -> Result<Option<Machine>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    fetch(&mut conn, id).await
+}
+
+/// The machine called `name` in one of `projects`, if it still exists.
+pub async fn find_by_name(
+    db: &Db,
+    projects: &[Uuid],
+    name: &str,
+) -> Result<Vec<Machine>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(concat!(machine!(), " where m.name = $1 and m.project_id = any($2) and m.state <> 'destroyed' order by m.created_at"
+    ))
+    .bind(name)
+    .bind(projects)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Filter {
+    /// Only these projects.
+    pub projects: Vec<Uuid>,
+    pub state: Option<String>,
+    pub attached: Option<bool>,
+    pub thread: Option<Uuid>,
+    /// Include destroyed machines.
+    pub destroyed: bool,
+}
+
+pub async fn list(db: &Db, filter: &Filter) -> Result<Vec<Machine>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(concat!(
+        machine!(),
+        " where m.project_id = any($1) \
+           and ($2::text is null or m.state = $2) \
+           and ($3::boolean is null or (m.thread_id is not null) = $3) \
+           and ($4::uuid is null or m.thread_id = $4) \
+           and ($5 or m.state <> 'destroyed') \
+         order by m.created_at"
+    ))
+    .bind(&filter.projects)
+    .bind(&filter.state)
+    .bind(filter.attached)
+    .bind(filter.thread)
+    .bind(filter.destroyed)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// What a lifecycle request did.
+#[derive(Debug)]
+pub enum Transition {
+    Changed(Box<Machine>),
+    /// Already there (or on its way): nothing changed.
+    Unchanged(Box<Machine>),
+    /// Not allowed from the machine's state.
+    Conflict(String),
+    NotFound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Request {
+    SpinDown,
+    Resume,
+    Destroy,
+}
+
+/// Spin down, resume or destroy (§14.2). The host converges on the new
+/// desired state at its next heartbeat; a machine with no host takes it at once.
+pub async fn request(
+    db: &Db,
+    id: Uuid,
+    req: Request,
+    actor: &str,
+) -> Result<Transition, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let Some(m) = lock(&mut tx, id).await? else {
+        return Ok(Transition::NotFound);
+    };
+    if m.desired_state == "destroyed" {
+        return Ok(match req {
+            Request::Destroy => Transition::Unchanged(Box::new(m)),
+            _ => Transition::Conflict("the machine is destroyed".into()),
+        });
+    }
+    let (desired, state, type_) = match req {
+        Request::SpinDown => {
+            if m.desired_state == "stopped" {
+                return Ok(Transition::Unchanged(Box::new(m)));
+            }
+            // A machine that never reached a host, or waits for room on its
+            // own, has nothing to stop.
+            let state = if m.state == "pending" || m.host_id.is_none() {
+                "stopped"
+            } else {
+                m.state.as_str()
+            };
+            ("stopped", state.to_owned(), "machine.spin_down")
+        }
+        Request::Resume => {
+            if m.desired_state == "running" && m.state != "failed" {
+                return Ok(Transition::Unchanged(Box::new(m)));
+            }
+            ("running", "pending".to_owned(), "machine.resume")
+        }
+        Request::Destroy => {
+            let state = if m.host_id.is_none() {
+                "destroyed"
+            } else {
+                "destroying"
+            };
+            ("destroyed", state.to_owned(), "machine.destroy")
+        }
+    };
+    sqlx::query(
+        "update machines.machines set desired_state = $2, state = $3, generation = generation + 1, \
+         error = null, updated_at = now(), \
+         destroyed_at = case when $3 = 'destroyed' then now() end, \
+         thread_id = case when $3 = 'destroyed' then null else thread_id end \
+         where id = $1",
+    )
+    .bind(id)
+    .bind(desired)
+    .bind(&state)
+    .execute(&mut *tx)
+    .await?;
+    event(
+        &mut tx,
+        type_,
+        &m,
+        json!({ "actor": actor, "from": m.state, "state": state }),
+    )
+    .await?;
+    if state == "destroyed" {
+        event(&mut tx, "machine.destroyed", &m, json!({ "actor": actor })).await?;
+    }
+    let m = fetch(&mut tx, id).await?.expect("locked");
+    tx.commit().await?;
+    Ok(Transition::Changed(Box::new(m)))
+}
+
+/// Attach to a thread (§14.3). A machine another thread holds moves only with
+/// `force`.
+pub async fn attach(
+    db: &Db,
+    id: Uuid,
+    thread: Uuid,
+    force: bool,
+    actor: &str,
+) -> Result<Transition, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let Some(m) = lock(&mut tx, id).await? else {
+        return Ok(Transition::NotFound);
+    };
+    if m.desired_state == "destroyed" {
+        return Ok(Transition::Conflict("the machine is destroyed".into()));
+    }
+    match m.thread_id {
+        Some(t) if t == thread => return Ok(Transition::Unchanged(Box::new(m))),
+        Some(t) if !force => {
+            return Ok(Transition::Conflict(format!(
+                "attached to thread {t}; it must detach it first, or a project owner can force it"
+            )));
+        }
+        _ => {}
+    }
+    set_thread(&mut tx, id, Some(thread)).await?;
+    if let Some(previous) = m.thread_id {
+        event(
+            &mut tx,
+            "machine.detached",
+            &m,
+            json!({ "actor": actor, "thread": previous, "forced": true }),
+        )
+        .await?;
+    }
+    event(
+        &mut tx,
+        "machine.attached",
+        &m,
+        json!({ "actor": actor, "thread": thread }),
+    )
+    .await?;
+    let m = fetch(&mut tx, id).await?.expect("locked");
+    tx.commit().await?;
+    Ok(Transition::Changed(Box::new(m)))
+}
+
+pub async fn detach(db: &Db, id: Uuid, actor: &str) -> Result<Transition, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let Some(m) = lock(&mut tx, id).await? else {
+        return Ok(Transition::NotFound);
+    };
+    let Some(thread) = m.thread_id else {
+        return Ok(Transition::Unchanged(Box::new(m)));
+    };
+    set_thread(&mut tx, id, None).await?;
+    event(
+        &mut tx,
+        "machine.detached",
+        &m,
+        json!({ "actor": actor, "thread": thread }),
+    )
+    .await?;
+    let m = fetch(&mut tx, id).await?.expect("locked");
+    tx.commit().await?;
+    Ok(Transition::Changed(Box::new(m)))
+}
+
+async fn set_thread(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    thread: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("update machines.machines set thread_id = $2, updated_at = now() where id = $1")
+        .bind(id)
+        .bind(thread)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Command, terminal or service activity seen by `apid`, for idle spin-down.
+pub async fn touch(db: &Db, id: Uuid) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query("update machines.machines set last_activity = now() where id = $1")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// A user's roles in a project: its membership, and `owner` for the org's
+/// owners and admins (§18.5).
+pub async fn project_roles(db: &Db, user: Uuid, project: Uuid) -> Result<Vec<String>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_scalar(
+        "select role from auth.project_members where project_id = $1 and user_id = $2 \
+         union all \
+         select 'owner' from auth.org_members om join auth.projects p on p.org_id = om.org_id \
+         where p.id = $1 and om.user_id = $2 and om.role in ('owner', 'admin')",
+    )
+    .bind(project)
+    .bind(user)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// Projects a user can see.
+pub async fn visible_projects(db: &Db, user: Uuid) -> Result<Vec<Uuid>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_scalar(
+        "select project_id from auth.project_members where user_id = $1 \
+         union \
+         select p.id from auth.projects p join auth.org_members om on om.org_id = p.org_id \
+         where om.user_id = $1 and om.role in ('owner', 'admin')",
+    )
+    .bind(user)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+// ---- Hosts ----
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Host {
+    pub id: Uuid,
+    pub node: String,
+    pub endpoint_id: String,
+    pub inventory: Value,
+    /// From the node's config.
+    pub taints: Vec<String>,
+    pub cordoned: bool,
+    pub free: Value,
+    pub state: String,
+    pub last_heartbeat: OffsetDateTime,
+    pub registered_at: OffsetDateTime,
+    /// The node also runs the control plane (§2.3).
+    pub controlplane: bool,
+    /// What the machines placed on it take: CPUs and memory of those that
+    /// run or are about to, disk of all of them.
+    pub used_cpus: i64,
+    pub used_memory_bytes: i64,
+    pub used_disk_bytes: i64,
+    pub machines: i64,
+}
+
+impl Host {
+    pub fn inventory(&self) -> Option<proto::Inventory> {
+        serde_json::from_value(self.inventory.clone()).ok()
+    }
+
+    /// The taints the scheduler sees: the config's, `draining:NoSchedule`
+    /// while cordoned, and `controlplane:trusted-only` on a converged node
+    /// unless the cluster is this one node (§2.3).
+    pub fn effective_taints(&self, single_node: bool) -> Vec<String> {
+        let mut taints: Vec<String> = self.taints.clone();
+        if self.controlplane && !single_node && !taints.iter().any(|t| t == TRUSTED_ONLY) {
+            taints.push(TRUSTED_ONLY.into());
+        }
+        if single_node {
+            taints.retain(|t| t != TRUSTED_ONLY);
+        }
+        if self.cordoned {
+            taints.push(DRAINING.into());
+        }
+        taints
+    }
+}
+
+macro_rules! host {
+    () => {
+        "select h.id, h.node, h.endpoint_id, h.inventory, h.taints, h.cordoned, h.free, \
+    h.state, h.last_heartbeat, h.registered_at, \
+    exists (select from auth.nodes n where n.name = h.node) as controlplane, \
+    coalesce(u.cpus, 0)::bigint as used_cpus, coalesce(u.memory, 0)::bigint as used_memory_bytes, \
+    coalesce(u.disk, 0)::bigint as used_disk_bytes, coalesce(u.machines, 0)::bigint as machines \
+    from machines.hosts h left join lateral ( \
+      select sum(m.cpus) filter (where m.state in ('starting', 'running', 'stopping') or (m.desired_state = 'running' and m.state <> 'pending')) as cpus, \
+             sum(m.memory_bytes) filter (where m.state in ('starting', 'running', 'stopping') or (m.desired_state = 'running' and m.state <> 'pending')) as memory, \
+             sum(m.disk_bytes) as disk, count(*) as machines \
+      from machines.machines m where m.host_id = h.id and m.state <> 'destroyed') u on true"
+    };
+}
+
+pub async fn list_hosts(db: &Db) -> Result<Vec<Host>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(concat!(host!(), " order by h.node"))
+        .fetch_all(&mut *conn)
+        .await
+}
+
+pub async fn get_host(db: &Db, id: Uuid) -> Result<Option<Host>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(concat!(host!(), " where h.id = $1"))
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+}
+
+pub async fn host_by_node(db: &Db, node: &str) -> Result<Option<Host>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(concat!(host!(), " where h.node = $1"))
+        .bind(node)
+        .fetch_optional(&mut *conn)
+        .await
+}
+
+/// The cluster is one node: every host and control-plane node is the same.
+pub async fn single_node(db: &Db) -> Result<bool, sqlx::Error> {
+    let mut conn = db.read().await?;
+    let (n,): (i64,) = sqlx::query_as(
+        "select count(*) from (select name from auth.nodes union select node from machines.hosts) n",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(n <= 1)
+}
+
+/// Record a host agent once its node vouched for it. A node keeps its host
+/// ID across a new host agent key: its machines' disks are still there.
+pub async fn register_host(
+    db: &Db,
+    node: &str,
+    endpoint_id: &str,
+    inventory: &proto::Inventory,
+    taints: &[String],
+) -> Result<Uuid, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let previous: Option<(Uuid, String, String)> = sqlx::query_as(
+        "select id, endpoint_id, state from machines.hosts where node = $1 for update",
+    )
+    .bind(node)
+    .fetch_optional(&mut *tx)
+    .await?;
+    // Another node's old key can't stay registered under it.
+    sqlx::query("delete from machines.hosts where endpoint_id = $1 and node <> $2")
+        .bind(endpoint_id)
+        .bind(node)
+        .execute(&mut *tx)
+        .await?;
+    let inventory = serde_json::to_value(inventory).expect("inventory serializes");
+    let id = match &previous {
+        Some((id, _, _)) => {
+            sqlx::query(
+                "update machines.hosts set endpoint_id = $2, inventory = $3, taints = $4, \
+                 state = 'ready', last_heartbeat = now(), updated_at = now() where id = $1",
+            )
+            .bind(id)
+            .bind(endpoint_id)
+            .bind(&inventory)
+            .bind(taints)
+            .execute(&mut *tx)
+            .await?;
+            *id
+        }
+        None => {
+            let id = Uuid::now_v7();
+            sqlx::query(
+                "insert into machines.hosts (id, node, endpoint_id, inventory, taints) \
+                 values ($1, $2, $3, $4, $5)",
+            )
+            .bind(id)
+            .bind(node)
+            .bind(endpoint_id)
+            .bind(&inventory)
+            .bind(taints)
+            .execute(&mut *tx)
+            .await?;
+            id
+        }
+    };
+    emit_event(
+        &mut *tx,
+        "host.registered",
+        &format!("host:{id}"),
+        json!({
+            "node": node,
+            "endpoint_id": endpoint_id,
+            "previous": previous.as_ref().map(|(_, e, _)| e),
+            "inventory": inventory,
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// Endpoint IDs a host agent accepts `anastro/host/1` from: the control
+/// plane's nodes (§5.2).
+pub async fn trusted_endpoints(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("select endpoint_id from auth.nodes order by name")
+        .fetch_all(conn)
+        .await
+}
+
+/// The endpoint a control-plane node registered (§11.4).
+pub async fn node_endpoint(db: &Db, name: &str) -> Result<Option<String>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_scalar("select endpoint_id from auth.nodes where name = $1")
+        .bind(name)
+        .fetch_optional(&mut *conn)
+        .await
+}
+
+/// Host agents' endpoints, for the enrolled set (§11.4).
+pub async fn host_endpoints(
+    conn: &mut PgConnection,
+) -> Result<Vec<(String, Uuid, String)>, sqlx::Error> {
+    sqlx::query_as("select endpoint_id, id, node from machines.hosts")
+        .fetch_all(conn)
+        .await
+}
+
+#[derive(Debug)]
+pub enum Beat {
+    Ok(proto::HeartbeatResponse),
+    /// No such host, or it registered another endpoint since.
+    Unknown,
+}
+
+/// Record what a host runs and return what it should (level-triggered: the
+/// full desired set every time).
+pub async fn heartbeat(
+    db: &Db,
+    endpoint_id: &str,
+    hb: &proto::Heartbeat,
+    interval_secs: u64,
+) -> Result<Beat, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let host: Option<(String, String)> =
+        sqlx::query_as("select endpoint_id, state from machines.hosts where id = $1 for update")
+            .bind(hb.host_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((endpoint, state)) = host else {
+        return Ok(Beat::Unknown);
+    };
+    if endpoint != endpoint_id {
+        return Ok(Beat::Unknown);
+    }
+    sqlx::query(
+        "update machines.hosts set last_heartbeat = now(), state = 'ready', free = $2, \
+         updated_at = case when state <> 'ready' then now() else updated_at end where id = $1",
+    )
+    .bind(hb.host_id)
+    .bind(json!({
+        "cpus": hb.free.cpus,
+        "memory_bytes": hb.free.memory_bytes,
+        "disk_bytes": hb.free.disk_bytes,
+    }))
+    .execute(&mut *tx)
+    .await?;
+    if state != "ready" {
+        emit_event(
+            &mut *tx,
+            "host.recovered",
+            &format!("host:{}", hb.host_id),
+            json!({ "from": state }),
+        )
+        .await?;
+    }
+
+    let machines: Vec<Machine> =
+        sqlx::query_as(concat!(machine!(), " where m.host_id = $1 for update of m"))
+            .bind(hb.host_id)
+            .fetch_all(&mut *tx)
+            .await?;
+    for m in &machines {
+        if let Some(o) = hb.machines.iter().find(|o| o.machine_id == m.id) {
+            observe(&mut tx, m, o).await?;
+        } else if m.desired_state == "destroyed" {
+            // Gone from the host: destroyed.
+            sqlx::query(
+                "update machines.machines set state = 'destroyed', host_id = null, ip = null, \
+                 destroyed_at = now(), updated_at = now() where id = $1",
+            )
+            .bind(m.id)
+            .execute(&mut *tx)
+            .await?;
+            event(
+                &mut tx,
+                "machine.destroyed",
+                m,
+                json!({ "host": hb.host_id }),
+            )
+            .await?;
+        }
+    }
+
+    let machines: Vec<Machine> = sqlx::query_as(concat!(
+        machine!(),
+        " where m.host_id = $1 and m.desired_state <> 'destroyed' order by m.created_at"
+    ))
+    .bind(hb.host_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let desired = machines
+        .iter()
+        .map(|m| proto::DesiredMachine {
+            machine_id: m.id,
+            generation: m.generation as u64,
+            // A machine waiting for room on its host keeps its disk there.
+            state: if m.desired_state == "running" && m.state != "pending" {
+                proto::DesiredState::Running
+            } else {
+                proto::DesiredState::Stopped
+            },
+            spec: m.spec(),
+        })
+        .collect();
+    let trusted = trusted_endpoints(&mut tx).await?;
+    tx.commit().await?;
+    Ok(Beat::Ok(proto::HeartbeatResponse {
+        desired,
+        trusted,
+        heartbeat_interval_secs: interval_secs,
+    }))
+}
+
+/// Take one machine's report. Only a report for the current generation
+/// changes its state; any report counts as activity.
+async fn observe(
+    tx: &mut Transaction<'_, Postgres>,
+    m: &Machine,
+    o: &proto::ObservedMachine,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update machines.machines set last_activity = greatest(last_activity, $2) where id = $1",
+    )
+    .bind(m.id)
+    .bind(o.last_activity)
+    .execute(&mut **tx)
+    .await?;
+    if o.generation as i64 != m.generation || m.state == "destroying" || m.state == "pending" {
+        return Ok(());
+    }
+    let state = match o.state {
+        proto::ObservedState::Starting => "starting",
+        proto::ObservedState::Running => "running",
+        proto::ObservedState::Stopping => "stopping",
+        proto::ObservedState::Stopped => "stopped",
+        proto::ObservedState::Failed => "failed",
+    };
+    if state == m.state && o.ip == m.ip && o.error == m.error {
+        return Ok(());
+    }
+    sqlx::query(
+        "update machines.machines set state = $2, ip = $3, error = $4, updated_at = now(), \
+         running_since = case when $2 = 'running' then coalesce(running_since, now()) end where id = $1",
+    )
+    .bind(m.id)
+    .bind(state)
+    .bind(&o.ip)
+    .bind(&o.error)
+    .execute(&mut **tx)
+    .await?;
+    if state != m.state {
+        event(
+            tx,
+            &format!("machine.{state}"),
+            m,
+            json!({ "from": m.state, "host": m.host_id, "error": o.error }),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn cordon(
+    db: &Db,
+    id: Uuid,
+    cordoned: bool,
+    actor: &str,
+) -> Result<Option<bool>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let changed: Option<bool> = sqlx::query_scalar(
+        "update machines.hosts h set cordoned = $2, updated_at = now() \
+         from (select id, cordoned as before from machines.hosts where id = $1 for update) o \
+         where h.id = o.id returning o.before <> $2",
+    )
+    .bind(id)
+    .bind(cordoned)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if changed == Some(true) {
+        emit_event(
+            &mut *tx,
+            if cordoned {
+                "host.cordoned"
+            } else {
+                "host.uncordoned"
+            },
+            &format!("host:{id}"),
+            json!({ "actor": actor }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(changed)
+}
+
+// ---- Scheduling and reconciling (schedd) ----
+
+/// Machines waiting for a host, oldest first.
+pub async fn pending(db: &Db, limit: i64) -> Result<Vec<Machine>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(concat!(
+        machine!(),
+        " where m.state = 'pending' and m.desired_state = 'running' order by m.created_at limit $1"
+    ))
+    .bind(limit)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// Place a pending machine on `host`, if nothing changed it since it was read.
+pub async fn assign(
+    db: &Db,
+    id: Uuid,
+    generation: i64,
+    host: Uuid,
+    node: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let Some(m) = lock(&mut tx, id).await? else {
+        return Ok(false);
+    };
+    if m.generation != generation || m.state != "pending" || m.desired_state != "running" {
+        return Ok(false);
+    }
+    sqlx::query(
+        "update machines.machines set host_id = $2, state = 'starting', generation = generation + 1, \
+         error = null, updated_at = now() where id = $1",
+    )
+    .bind(id)
+    .bind(host)
+    .execute(&mut *tx)
+    .await?;
+    event(
+        &mut tx,
+        "machine.scheduled",
+        &m,
+        json!({ "host": host, "node": node, "previous_host": m.host_id }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Say why a pending machine waits, once.
+pub async fn unschedulable(db: &Db, id: Uuid, why: &str) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let Some(m) = lock(&mut tx, id).await? else {
+        return Ok(());
+    };
+    if m.error.as_deref() == Some(why) || m.state != "pending" {
+        return Ok(());
+    }
+    sqlx::query("update machines.machines set error = $2, updated_at = now() where id = $1")
+        .bind(id)
+        .bind(why)
+        .execute(&mut *tx)
+        .await?;
+    event(
+        &mut tx,
+        "machine.unschedulable",
+        &m,
+        json!({ "reason": why }),
+    )
+    .await?;
+    tx.commit().await
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostChange {
+    pub host: Uuid,
+    pub node: String,
+    pub state: &'static str,
+    /// Machines moved off it (lost only).
+    pub machines: Vec<Uuid>,
+}
+
+/// Hosts that stopped heartbeating (§6.7, §14.10). Past `unreachable` a host
+/// is `unreachable` and its machines stay put; past `lost` it is `lost`: its
+/// running machines go back to pending to be placed elsewhere, its stopped
+/// ones lose their host (their disk was there), and the bash runs on them
+/// are recorded as interrupted, never re-run.
+pub async fn expire_hosts(
+    db: &Db,
+    unreachable: std::time::Duration,
+    lost: std::time::Duration,
+) -> Result<Vec<HostChange>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let mut changes = Vec::new();
+    let silent: Vec<(Uuid, String, String, bool)> = sqlx::query_as(
+        "select id, node, state, last_heartbeat < now() - make_interval(secs => $2) from machines.hosts \
+         where state <> 'lost' and last_heartbeat < now() - make_interval(secs => $1) for update",
+    )
+    .bind(unreachable.as_secs_f64())
+    .bind(lost.as_secs_f64())
+    .fetch_all(&mut *tx)
+    .await?;
+    for (host, node, state, is_lost) in silent {
+        let new = if is_lost { "lost" } else { "unreachable" };
+        if new == state {
+            continue;
+        }
+        sqlx::query("update machines.hosts set state = $2, updated_at = now() where id = $1")
+            .bind(host)
+            .bind(new)
+            .execute(&mut *tx)
+            .await?;
+        let mut moved = Vec::new();
+        if is_lost {
+            moved = lose_machines(&mut tx, host).await?;
+        }
+        emit_event(
+            &mut *tx,
+            &format!("host.{new}"),
+            &format!("host:{host}"),
+            json!({ "node": node, "from": state, "machines": moved }),
+        )
+        .await?;
+        changes.push(HostChange {
+            host,
+            node,
+            state: new,
+            machines: moved,
+        });
+    }
+    tx.commit().await?;
+    Ok(changes)
+}
+
+async fn lose_machines(
+    tx: &mut Transaction<'_, Postgres>,
+    host: Uuid,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    let machines: Vec<Machine> =
+        sqlx::query_as(concat!(machine!(), " where m.host_id = $1 for update of m"))
+            .bind(host)
+            .fetch_all(&mut **tx)
+            .await?;
+    let mut moved = Vec::new();
+    for m in &machines {
+        let state = match m.desired_state.as_str() {
+            "destroyed" => "destroyed",
+            "running" => "pending",
+            _ => "stopped",
+        };
+        // TODO(§13.7): with checkpoints, a moved machine resumes from its
+        // head snapshot. Until then it starts again from its environment.
+        sqlx::query(
+            "update machines.machines set host_id = null, state = $2, ip = null, \
+             running_since = null, generation = generation + 1, error = 'host lost', updated_at = now(), \
+             destroyed_at = case when $2 = 'destroyed' then now() end where id = $1",
+        )
+        .bind(m.id)
+        .bind(state)
+        .execute(&mut **tx)
+        .await?;
+        let interrupted = sqlx::query(
+            "update machines.bash_runs set status = 'interrupted', error = 'the machine''s host was lost', \
+             finished_at = now() where machine_id = $1 and status = 'running'",
+        )
+        .bind(m.id)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        event(
+            tx,
+            if state == "destroyed" {
+                "machine.destroyed"
+            } else {
+                "machine.host_lost"
+            },
+            m,
+            json!({ "host": host, "state": state, "interrupted_runs": interrupted }),
+        )
+        .await?;
+        moved.push(m.id);
+    }
+    Ok(moved)
+}
+
+/// Spin down running machines with no command, terminal or service activity
+/// for `idle` (§14.2), attached or not. A machine with a bash call under way
+/// isn't idle.
+pub async fn spin_down_idle(db: &Db, idle: std::time::Duration) -> Result<Vec<Uuid>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let idle_machines: Vec<Machine> = sqlx::query_as(concat!(machine!(), " where m.state = 'running' and m.desired_state = 'running' \
+           and greatest(m.last_activity, m.running_since) < now() - make_interval(secs => $1) \
+           and not exists (select from machines.bash_runs r where r.machine_id = m.id and r.status = 'running') \
+         for update of m skip locked"
+    ))
+    .bind(idle.as_secs_f64())
+    .fetch_all(&mut *tx)
+    .await?;
+    for m in &idle_machines {
+        sqlx::query(
+            "update machines.machines set desired_state = 'stopped', generation = generation + 1, \
+             updated_at = now() where id = $1",
+        )
+        .bind(m.id)
+        .execute(&mut *tx)
+        .await?;
+        event(
+            &mut tx,
+            "machine.spin_down",
+            m,
+            json!({ "actor": "schedd", "reason": "idle", "last_activity": m.last_activity }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(idle_machines.into_iter().map(|m| m.id).collect())
+}
+
+/// Machines a host was given but hasn't started within `timeout` fail, with
+/// the reason; resuming one tries again.
+pub async fn fail_stuck(db: &Db, timeout: std::time::Duration) -> Result<Vec<Uuid>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let stuck: Vec<Machine> = sqlx::query_as(concat!(
+        machine!(),
+        " where m.state = 'starting' and m.updated_at < now() - make_interval(secs => $1) \
+         for update of m skip locked"
+    ))
+    .bind(timeout.as_secs_f64())
+    .fetch_all(&mut *tx)
+    .await?;
+    for m in &stuck {
+        sqlx::query(
+            "update machines.machines set state = 'failed', error = $2, updated_at = now() where id = $1",
+        )
+        .bind(m.id)
+        .bind(format!(
+            "the host didn't start it within {}s",
+            timeout.as_secs()
+        ))
+        .execute(&mut *tx)
+        .await?;
+        event(
+            &mut tx,
+            "machine.failed",
+            m,
+            json!({ "from": "starting", "host": m.host_id, "error": "start timed out" }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(stuck.into_iter().map(|m| m.id).collect())
+}
+
+// ---- Bash runs ----
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct BashRun {
+    pub id: Uuid,
+    pub machine_id: Uuid,
+    pub idempotency_key: String,
+    pub command: String,
+    pub commit: bool,
+    pub status: String,
+    pub host_id: Option<Uuid>,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub output: String,
+    pub error: Option<String>,
+    pub started_at: OffsetDateTime,
+    pub finished_at: Option<OffsetDateTime>,
+}
+
+#[derive(Debug)]
+pub enum StartRun {
+    Started(Uuid),
+    /// A run with this key exists: its record, never a second run.
+    Existing(Box<BashRun>),
+}
+
+/// Claim an idempotency key for a command on a machine (§14.9).
+pub async fn start_run(
+    db: &Db,
+    machine: Uuid,
+    key: &str,
+    command: &str,
+    commit: bool,
+    host: Option<Uuid>,
+) -> Result<StartRun, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let id = Uuid::now_v7();
+    let inserted = sqlx::query(
+        "insert into machines.bash_runs (id, machine_id, idempotency_key, command, commit, host_id) \
+         values ($1, $2, $3, $4, $5, $6) on conflict (machine_id, idempotency_key) do nothing",
+    )
+    .bind(id)
+    .bind(machine)
+    .bind(key)
+    .bind(command)
+    .bind(commit)
+    .bind(host)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if inserted == 1 {
+        sqlx::query("update machines.machines set last_activity = now() where id = $1")
+            .bind(machine)
+            .execute(&mut *conn)
+            .await?;
+        return Ok(StartRun::Started(id));
+    }
+    let run = sqlx::query_as(
+        "select * from machines.bash_runs where machine_id = $1 and idempotency_key = $2",
+    )
+    .bind(machine)
+    .bind(key)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(StartRun::Existing(Box::new(run)))
+}
+
+pub async fn find_run(
+    db: &Db,
+    machine: Uuid,
+    key: &str,
+) -> Result<Option<Box<BashRun>>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    Ok(sqlx::query_as::<_, BashRun>(
+        "select * from machines.bash_runs where machine_id = $1 and idempotency_key = $2",
+    )
+    .bind(machine)
+    .bind(key)
+    .fetch_optional(&mut *conn)
+    .await?
+    .map(Box::new))
+}
+
+pub async fn get_run(db: &Db, id: Uuid) -> Result<Option<BashRun>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as("select * from machines.bash_runs where id = $1")
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RunResult {
+    pub exited: bool,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub output: String,
+    pub error: Option<String>,
+}
+
+/// Record how a run ended. A run already ended (the host was declared lost
+/// meanwhile) keeps its first record.
+pub async fn finish_run(db: &Db, id: Uuid, result: &RunResult) -> Result<(), sqlx::Error> {
+    let mut output = result.output.as_str();
+    if output.len() > MAX_OUTPUT {
+        let mut end = MAX_OUTPUT;
+        while !output.is_char_boundary(end) {
+            end -= 1;
+        }
+        output = &output[..end];
+    }
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let machine: Option<Uuid> = sqlx::query_scalar(
+        "update machines.bash_runs set status = $2, exit_code = $3, signal = $4, output = $5, \
+         error = $6, finished_at = now() where id = $1 and status = 'running' returning machine_id",
+    )
+    .bind(id)
+    .bind(if result.exited {
+        "exited"
+    } else {
+        "interrupted"
+    })
+    .bind(result.exit_code)
+    .bind(result.signal)
+    .bind(output)
+    .bind(&result.error)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(machine) = machine {
+        sqlx::query("update machines.machines set last_activity = now() where id = $1")
+            .bind(machine)
+            .execute(&mut *tx)
+            .await?;
+        emit_event(
+            &mut *tx,
+            "machine.bash",
+            &format!("machine:{machine}"),
+            json!({
+                "run": id,
+                "status": if result.exited { "exited" } else { "interrupted" },
+                "exit_code": result.exit_code,
+                "signal": result.signal,
+            }),
+        )
+        .await?;
+    }
+    tx.commit().await
+}

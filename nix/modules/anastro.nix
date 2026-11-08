@@ -58,6 +58,10 @@ let
   apiSocket = "/run/anastro-apid/api.sock";
   # machined forwards dwfs/1 streams to apid here (§13.10).
   dwfsSocket = "/run/anastro-apid/dwfs.sock";
+  # Host agents' anastro/agent/1, forwarded by machined like api/1 (§2.3).
+  agentSocket = "/run/anastro-apid/agent.sock";
+  # machined dials host agents' anastro/host/1 for apid through it (§5.2).
+  hostDialSocket = "/run/anastro/host-dial.sock";
   # machined pauses apid's writes through it at a Postgres cutover (§6.2).
   apidControlSocket = "/run/anastro-apid/control.sock";
   # keyd (§13.13): machined forwards dwfs-key/1 streams to the first, apid
@@ -330,6 +334,8 @@ in
         ANASTRO_IDENTITIES_FILE = identitiesFile;
         ANASTRO_API_SOCKET = apiSocket;
         ANASTRO_DWFS_SOCKET = dwfsSocket;
+        ANASTRO_AGENT_SOCKET = agentSocket;
+        ANASTRO_HOST_DIAL_SOCKET = hostDialSocket;
         ANASTRO_APID_CONTROL_SOCKET = apidControlSocket;
         ANASTRO_KEYD_FORWARD_SOCKET = keydSocket;
         ANASTRO_MANAGE_SERVICES = "true";
@@ -388,8 +394,12 @@ in
         ANASTRO_LISTEN = cfg.apid.listen;
         ANASTRO_API_SOCKET = apiSocket;
         ANASTRO_DWFS_SOCKET = dwfsSocket;
+        ANASTRO_AGENT_SOCKET = agentSocket;
+        ANASTRO_HOST_DIAL_SOCKET = hostDialSocket;
         ANASTRO_CONTROL_SOCKET = apidControlSocket;
         ANASTRO_NODE_ID_FILE = "${nodeStateDir}/iroh.id";
+        # The signed config's endpoints vouch for worker nodes' host agents.
+        ANASTRO_NODE_CONFIG = "${nodeStateDir}/config.json";
         ANASTRO_IDENTITIES_FILE = identitiesFile;
         ANASTRO_BOOTSTRAP_ADMIN_FILE = cfg.bootstrapAdminFile;
         ANASTRO_RELAY_ENROLLED = cfg.enrolledFile;
@@ -412,6 +422,33 @@ in
           cfg.stateDir
           (builtins.dirOf cfg.enrolledFile)
         ];
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_INET6"
+          "AF_UNIX"
+        ];
+      };
+    };
+
+    # §2.1: scheduler and reconcilers. Every control-plane node runs one; the
+    # one holding the advisory lock leads.
+    systemd.services.anastro-schedd = {
+      description = "Anastro scheduler (schedd)";
+      wants = [ "network-online.target" ];
+      after = [
+        "network-online.target"
+        "anastro-apid.service"
+      ];
+      unitConfig.StartLimitIntervalSec = 0;
+      environment.RUST_LOG = "info";
+      serviceConfig = hardening // {
+        ExecStart = "${anastrod} schedd";
+        # Database and [machines]: rendered by machined.
+        EnvironmentFile = "${runDir}/schedd/schedd.env";
+        User = "anastro";
+        Group = "anastro";
+        Restart = "always";
+        RestartSec = 2;
         RestrictAddressFamilies = [
           "AF_INET"
           "AF_INET6"

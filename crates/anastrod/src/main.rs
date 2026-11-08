@@ -4,6 +4,7 @@ mod apid;
 mod enrollment;
 mod machined;
 mod relay;
+mod schedd;
 
 use clap::{Parser, Subcommand};
 
@@ -25,7 +26,7 @@ enum Role {
     /// Node API, config apply, service supervision, upgrades.
     Machined(Box<machined::Args>),
     /// Scheduler, reconcilers, DWFS GC and repacking (leader only).
-    Schedd,
+    Schedd(schedd::Args),
     /// Holds the cluster KEK; decrypts secrets for local consumers.
     Secretd,
     /// Built-in DWFS key provider.
@@ -53,16 +54,18 @@ async fn main() -> anyhow::Result<()> {
         Role::Relay(args) => relay::run(args).await,
         Role::Machined(args) => machined::run(*args).await,
         Role::Keyd(args) => anastro_keyd::run(args, shutdown_signal()).await,
+        Role::Schedd(args) => schedd::run(args).await,
         other => {
             let name = match other {
-                Role::Schedd => "schedd",
                 Role::Secretd => "secretd",
                 Role::Opd => "opd",
                 Role::Hostagent => "hostagent",
                 Role::Dwfsd => "dwfsd",
-                Role::Apid(_) | Role::Relay(_) | Role::Machined(_) | Role::Keyd(_) => {
-                    unreachable!()
-                }
+                Role::Apid(_)
+                | Role::Relay(_)
+                | Role::Machined(_)
+                | Role::Keyd(_)
+                | Role::Schedd(_) => unreachable!(),
             };
             anyhow::bail!("role `{name}` is not implemented yet")
         }

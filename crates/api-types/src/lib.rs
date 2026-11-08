@@ -2,6 +2,7 @@
 
 pub mod dwfs;
 pub mod inference;
+pub mod machines;
 pub mod orgs;
 pub mod storage;
 

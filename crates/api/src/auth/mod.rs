@@ -76,6 +76,10 @@ impl From<Identity> for Principal {
                 device,
             },
             Identity::Node { name } => Self::Node { name },
+            // Enrolled so it gets past the handshake to `anastro/agent/1`
+            // and `dwfs/1`, which check it themselves; it holds no role on
+            // these APIs.
+            Identity::Host { .. } => Self::Anonymous,
         }
     }
 }

@@ -16,6 +16,9 @@ use serde_json::json;
 use tokio::process::Command;
 
 pub const APID: &str = "anastro-apid.service";
+/// Scheduler and reconcilers; every control-plane node runs one, the one
+/// holding the lock leads (§2.1).
+pub const SCHEDD: &str = "anastro-schedd.service";
 pub const RELAY: &str = "anastro-relay.service";
 pub const KEYD: &str = "anastro-keyd.service";
 pub const PATRONI: &str = "patroni.service";
@@ -458,6 +461,37 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         });
         services.push(("keyd".into(), KEYD.into()));
     }
+    // schedd reaches the database as apid does.
+    let mut schedd_env: Vec<(&str, String)> = apid_env
+        .iter()
+        .filter(|(k, _)| *k == "ANASTRO_DATABASE_URL")
+        .cloned()
+        .collect();
+    schedd_env.push((
+        "ANASTRO_IDLE_SPIN_DOWN",
+        cfg.machines.idle_spin_down.clone(),
+    ));
+    if ha {
+        files.push(File {
+            path: run("schedd/db-password"),
+            content: secret("postgres/anastro")?,
+            mode: 0o640,
+            group: Some("anastro"),
+            unit: Some(SCHEDD),
+        });
+        schedd_env.push((
+            "ANASTRO_DATABASE_PASSWORD_FILE",
+            run("schedd/db-password").to_string_lossy().into_owned(),
+        ));
+    }
+    files.push(File {
+        path: run("schedd/schedd.env"),
+        content: env_file(&schedd_env),
+        mode: 0o640,
+        group: Some("anastro"),
+        unit: Some(SCHEDD),
+    });
+    services.push(("schedd".into(), SCHEDD.into()));
 
     if cfg.iroh.run_relay {
         let ip = ip.context("iroh.run_relay needs node.network.interfaces[0].addresses")?;
@@ -1016,9 +1050,9 @@ async fn converge(cfg: &Config, plan: &Plan, layout: &Layout) -> anyhow::Result<
     Ok(())
 }
 
-/// Patroni and `apid` don't run on a node held for a restore.
+/// Patroni, `apid` and `schedd` don't run on a node held for a restore.
 pub(super) fn held(unit: &str, layout: &Layout) -> bool {
-    (unit == PATRONI || unit == APID) && layout.restore_hold.exists()
+    (unit == PATRONI || unit == APID || unit == SCHEDD) && layout.restore_hold.exists()
 }
 
 async fn run(cmd: &mut Command) -> anyhow::Result<()> {
@@ -1033,7 +1067,7 @@ async fn run(cmd: &mut Command) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn gid(group: &str) -> anyhow::Result<u32> {
+pub fn gid(group: &str) -> anyhow::Result<u32> {
     let groups = std::fs::read_to_string("/etc/group")?;
     groups
         .lines()
@@ -1137,7 +1171,7 @@ mod tests {
         assert!(plan.ha);
         assert_eq!(plan.patroni_url().as_deref(), Some("http://10.0.0.2:8008"));
         let names: Vec<_> = plan.services.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["etcd", "postgres", "apid", "relay"]);
+        assert_eq!(names, ["etcd", "postgres", "apid", "schedd", "relay"]);
         assert!(file(&plan, "etcd.env").content.contains(
             "ETCD_INITIAL_CLUSTER=\"cp1=http://10.0.0.1:2380,cp2=http://10.0.0.2:2380,cp3=http://10.0.0.3:2380\""
         ));
@@ -1227,7 +1261,7 @@ mod tests {
         assert_eq!(keyd_missing(&cfg, &layout(&dir)), ["dwfs/root_key"]);
         std::fs::write(dir.join("dwfs/root_key"), "00").unwrap();
         let plan = super::plan(&cfg, &layout(&dir)).unwrap();
-        assert_eq!(names(&plan), ["etcd", "postgres", "apid", "keyd"]);
+        assert_eq!(names(&plan), ["etcd", "postgres", "apid", "keyd", "schedd"]);
         let conf = &file(&plan, "anastro-keyd.service.d/50-anastro.conf").content;
         assert!(
             conf.contains(&format!(
@@ -1266,7 +1300,10 @@ mod tests {
         std::fs::write(&layout.postgres_state, state("replicating", 17, "null")).unwrap();
         let plan = plan(&cfg, &layout).unwrap();
         let names: Vec<_> = plan.services.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["etcd", "postgres", "postgres-other", "apid"]);
+        assert_eq!(
+            names,
+            ["etcd", "postgres", "postgres-other", "apid", "schedd"]
+        );
         let blue = yml(&plan, "patroni/patroni.yml");
         let green = yml(&plan, "patroni-other/patroni.yml");
         assert_eq!(blue["postgresql"]["listen"], "10.0.0.2:5432");
@@ -1325,7 +1362,10 @@ mod tests {
             .iter()
             .map(|(n, u)| (n.as_str(), u.as_str()))
             .collect();
-        assert_eq!(names, [("postgres", POSTGRESQL), ("apid", APID)]);
+        assert_eq!(
+            names,
+            [("postgres", POSTGRESQL), ("apid", APID), ("schedd", SCHEDD)]
+        );
         assert_eq!(
             file(&plan, "postgresql.conf").content,
             "max_connections = 250\n"

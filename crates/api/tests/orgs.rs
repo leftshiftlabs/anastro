@@ -625,21 +625,29 @@ async fn machines_resolve_to_their_project(pool: PgPool) {
     else {
         panic!("not created");
     };
-    // Stands in for the machines schema (§6.6) until it lands.
-    sqlx::raw_sql(
-        "create schema machines; \
-         create table machines.machines (id uuid primary key, project_id uuid not null references auth.projects (id))",
+    let anastro_db::machines::Created::Created(machine) = anastro_db::machines::create(
+        &db,
+        anastro_db::machines::NewMachine {
+            project_id: project.id,
+            name: None,
+            owner_id: alice,
+            creator_kind: "user",
+            creator_id: alice,
+            thread_id: None,
+            environment: anastro_agent_proto::Environment::Base,
+            cpus: 1,
+            memory_bytes: 1 << 30,
+            disk_bytes: 1 << 30,
+            env: Default::default(),
+            tolerations: vec![],
+        },
+        "test",
     )
-    .execute(&pool)
     .await
-    .unwrap();
-    let machine = Uuid::now_v7();
-    sqlx::query("insert into machines.machines values ($1, $2)")
-        .bind(machine)
-        .bind(project.id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    .unwrap() else {
+        panic!("not created");
+    };
+    let machine = machine.id;
 
     let found = resource::resolve(&db, Kind::Machine, &machine.to_string())
         .await

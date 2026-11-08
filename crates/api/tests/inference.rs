@@ -289,6 +289,7 @@ impl Cluster {
                     AppState {
                         db: Some(pool.clone().into()),
                         inference: Some(inf.clone()),
+                        ..Default::default()
                     },
                     ServeOptions { ui_dir: None },
                 )

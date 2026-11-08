@@ -16,16 +16,18 @@ anastro-config = { path = "crates/config" }
 anastro-db = { path = "crates/db" }
 anastro-inference = { path = "crates/inference" }
 anastro-dwfs-control = { path = "crates/dwfs-control" }
+anastro-fakehost = { path = "crates/fakehost" }
 anastro-iroh-transport = { path = "crates/iroh-transport" }
 anastro-keyd = { path = "crates/keyd" }
 anastro-objstore = { path = "crates/objstore" }
+anastro-scheduler = { path = "crates/scheduler" }
 anastro-telemetry = { path = "crates/telemetry" }
 
 anyhow = "1"
 async-trait = "0.1"
 blake3 = "1"
 cedar-policy = "4"
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4", features = ["derive", "env"] }
 proptest = "1"
 schemars = "1"

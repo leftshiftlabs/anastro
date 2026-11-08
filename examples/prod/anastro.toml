@@ -129,6 +129,13 @@ destroy_after_archive = "7d"            # machines a thread created, after the t
 keep_last = 50
 keep_age  = "30d"
 
+[machines.drain]                        # §9.6: before a node reboots
+parallel        = 2                     # live moves at a time per draining host
+max_pause       = "1s"                  # longest a machine may be paused in a live move
+timeout         = "30m"                 # for the whole drain; the rollout halts after it
+on_no_capacity  = "wait"                # or "stop": checkpoint and stop what doesn't fit
+rebalance       = true                  # after a rollout, even out hosts with live moves
+
 # ---- Inference (§17). Accounts themselves are linked at runtime (UI / anastroctl), not here. ----
 
 [inference]

@@ -33,7 +33,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use super::NodeState;
 use super::backup::{Backups, backups, internal, list, output, psql};
 use super::pg_upgrade;
-use super::services::{self, APID, Layout, PATRONI, POSTGRESQL};
+use super::services::{self, APID, Layout, PATRONI, POSTGRESQL, SCHEDD};
 use crate::ApiError;
 
 /// Settings recovery runs with, dropped once the database is promoted.
@@ -202,6 +202,7 @@ async fn run(state: NodeState, req: RestoreRequest) -> Result<RestoreResult, Api
         tracing::error!(error = ?e.detail, "fencing DWFS runners after the restore");
     }
     systemctl("start", APID).await?;
+    systemctl("start", SCHEDD).await?;
     if era.is_some() {
         pg_upgrade::restart_machined();
     }
@@ -255,6 +256,7 @@ async fn restore_single(
     target: Option<OffsetDateTime>,
 ) -> Result<u32, ApiError> {
     systemctl("stop", APID).await?;
+    systemctl("stop", SCHEDD).await?;
     systemctl("stop", POSTGRESQL).await?;
     let previous = previous(b);
     if previous.exists() {
@@ -292,6 +294,7 @@ async fn restore_single(
             std::fs::rename(&previous, &b.pgdata).map_err(internal)?;
             systemctl("start", POSTGRESQL).await?;
             systemctl("start", APID).await?;
+            systemctl("start", SCHEDD).await?;
             Err(e)
         }
     }
@@ -418,6 +421,7 @@ async fn hold_node(state: NodeState) -> Result<RestoreStep, ApiError> {
     let _applying = state.config.applying.lock().await;
     std::fs::write(&layout.restore_hold, "").map_err(internal)?;
     systemctl("stop", APID).await?;
+    systemctl("stop", SCHEDD).await?;
     systemctl("stop", PATRONI).await?;
     step.actions.push("stopped apid and Patroni".into());
     let previous = previous(b);
@@ -474,6 +478,7 @@ async fn release_node(state: NodeState, req: RestoreRelease) -> Result<RestoreSt
     std::fs::remove_file(&layout.restore_hold).map_err(internal)?;
     systemctl("start", PATRONI).await?;
     systemctl("start", APID).await?;
+    systemctl("start", SCHEDD).await?;
     step.actions.push("started Patroni and apid".into());
     tracing::warn!(abort = req.abort, "released from a restore");
     Ok(step)
