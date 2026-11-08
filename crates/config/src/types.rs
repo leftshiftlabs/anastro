@@ -636,6 +636,19 @@ pub struct Inference {
     pub policy: InferencePolicy,
 }
 
+/// The account kinds the gateway serves (§17.1).
+pub const INFERENCE_KINDS: [&str; 3] = ["codex-oauth", "openai-api-key", "anthropic-api-key"];
+
+impl Inference {
+    /// The longest personal gateway token (`token_ttl.personal_max`, 24 h).
+    pub fn personal_max(&self) -> std::time::Duration {
+        self.token_ttl
+            .get("personal_max")
+            .and_then(|v| humantime::parse_duration(v).ok())
+            .unwrap_or(std::time::Duration::from_secs(24 * 3600))
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InferencePolicy {

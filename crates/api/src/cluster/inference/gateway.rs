@@ -1,0 +1,822 @@
+//! The gateway (§17.3): model API endpoints Pi sessions call with a gateway
+//! token. Each request picks an account of the caller's org, goes to its
+//! provider with the account's credential, streams back untouched, and is
+//! recorded as usage. Callers never see a credential, and provider keys
+//! sent to the gateway are refused.
+
+use std::sync::Arc;
+
+use anastro_api_types::Problem;
+use anastro_api_types::inference::{Model, ModelList, UsageEntry};
+use anastro_db::Db;
+use anastro_db::inference::{self as store, Account, Refusal, UsageRecord};
+use anastro_inference::provider::{self, Prepared};
+use anastro_inference::{AccountKind, Credential, Dialect, Meter, TokenKind, token};
+use axum::body::{Body, Bytes};
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
+use futures::StreamExt;
+use serde::Deserialize;
+use serde_json::Value;
+use time::OffsetDateTime;
+use utoipa::IntoParams;
+use utoipa_axum::{router::OpenApiRouter, routes};
+use uuid::Uuid;
+
+use super::{Inference, Refused, inference, kind_of};
+use crate::auth::Principal;
+use crate::cluster::db;
+use crate::{ApiError, AppState};
+
+/// Choose one of the org's accounts by ID.
+pub const ACCOUNT_HEADER: &str = "anastro-account";
+/// The org, by ID or name, for callers authenticated by their device rather
+/// than a token (`anastroctl inference proxy`).
+pub const ORG_HEADER: &str = "anastro-org";
+
+pub fn router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(responses))
+        .routes(routes!(chat_completions))
+        .routes(routes!(messages))
+        .routes(routes!(anthropic_messages))
+        .routes(routes!(list_models))
+        .routes(routes!(usage))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST))
+}
+
+/// Pi sends a thread's whole context every turn (§17.3), images and
+/// encrypted reasoning included: far past axum's 2 MiB default.
+const MAX_REQUEST: usize = 64 << 20;
+
+/// OpenAI Responses, streaming or not: the native shape for `codex-oauth`
+/// and `openai-api-key` accounts. Authenticate with a gateway token as
+/// `Authorization: Bearer`; choose an account with `anastro-account`.
+#[utoipa::path(
+    post,
+    path = "/v1/inference/responses",
+    tag = "inference",
+    operation_id = "inference_responses",
+    extensions(("x-roles" = json!(["public"]))),
+    request_body(content = Value, description = "An OpenAI Responses request"),
+    responses(
+        (status = 200, description = "The response, or its events (`text/event-stream`) when `stream` is true", body = Value),
+        (status = 401, description = "No valid gateway token", body = Problem),
+        (status = 403, description = "Not allowed, or the account needs re-authentication (`anastro-inference-error`)", body = Problem),
+        (status = 429, description = "The account's limit or budget is reached (`retry-after`)", body = Problem),
+    )
+)]
+async fn responses(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    gateway(&state, &principal, &headers, body, Dialect::Responses).await
+}
+
+/// OpenAI Chat Completions, for `openai-api-key` accounts and the
+/// OpenAI-compatible APIs they point at.
+#[utoipa::path(
+    post,
+    path = "/v1/inference/chat/completions",
+    tag = "inference",
+    operation_id = "inference_chat_completions",
+    extensions(("x-roles" = json!(["public"]))),
+    request_body(content = Value, description = "An OpenAI Chat Completions request"),
+    responses(
+        (status = 200, description = "The completion, or its chunks (`text/event-stream`)", body = Value),
+        (status = 401, body = Problem),
+        (status = 403, body = Problem),
+        (status = 429, body = Problem),
+    )
+)]
+async fn chat_completions(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    gateway(&state, &principal, &headers, body, Dialect::ChatCompletions).await
+}
+
+/// Anthropic Messages, for `anthropic-api-key` accounts. Takes the token as
+/// `x-api-key` too.
+#[utoipa::path(
+    post,
+    path = "/v1/inference/messages",
+    tag = "inference",
+    operation_id = "inference_messages",
+    extensions(("x-roles" = json!(["public"]))),
+    request_body(content = Value, description = "An Anthropic Messages request"),
+    responses(
+        (status = 200, description = "The message, or its events (`text/event-stream`)", body = Value),
+        (status = 401, body = Problem),
+        (status = 403, body = Problem),
+        (status = 429, body = Problem),
+    )
+)]
+async fn messages(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    gateway(&state, &principal, &headers, body, Dialect::Messages).await
+}
+
+/// `inference_messages` where Anthropic SDKs look for it: their base URL is
+/// `<node>/v1/inference/anthropic`, to which they add `/v1/messages`.
+#[utoipa::path(
+    post,
+    path = "/v1/inference/anthropic/v1/messages",
+    tag = "inference",
+    operation_id = "inference_anthropic_messages",
+    extensions(("x-roles" = json!(["public"]))),
+    request_body(content = Value, description = "An Anthropic Messages request"),
+    responses(
+        (status = 200, description = "The message, or its events (`text/event-stream`)", body = Value),
+        (status = 401, body = Problem),
+        (status = 403, body = Problem),
+        (status = 429, body = Problem),
+    )
+)]
+async fn anthropic_messages(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    gateway(&state, &principal, &headers, body, Dialect::Messages).await
+}
+
+/// Who is calling the gateway, and what for.
+#[derive(Debug, Clone)]
+pub(super) struct Caller {
+    pub org: Uuid,
+    pub user: Uuid,
+    pub principal: String,
+    pub project: Option<Uuid>,
+    pub thread: Option<Uuid>,
+    pub machine: Option<Uuid>,
+    pub accounts: Vec<Uuid>,
+    pub models: Vec<String>,
+}
+
+/// A gateway token from `Authorization: Bearer` or `x-api-key`.
+fn presented(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer ").or(v.strip_prefix("bearer ")))
+        .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()))
+        .map(str::trim)
+}
+
+/// Authenticate the caller: a gateway token, checked against revocations and
+/// org membership on every request (§18.4), or a signed-in device with the
+/// org it names.
+pub(super) async fn caller(
+    inf: &Inference,
+    db: &Db,
+    principal: &Principal,
+    headers: &HeaderMap,
+    org: Option<&str>,
+) -> Result<Caller, Refused> {
+    let unauthorized =
+        |detail: &str| Refused::new(StatusCode::UNAUTHORIZED, "invalid_token", detail);
+    if let Some(token) = presented(headers) {
+        if !token::looks_like_token(token) {
+            return Err(unauthorized(
+                "not an Anastro gateway token: the gateway never takes provider keys",
+            ));
+        }
+        let claims = inf
+            .verify(token)
+            .map_err(|e| unauthorized(&e.to_string()))?;
+        let personal = (claims.kind == TokenKind::Personal).then_some(claims.id);
+        match store::check_token(
+            db,
+            claims.org,
+            claims.project,
+            claims.acting_as,
+            &claims.subjects(),
+            claims.issued_at(),
+            personal,
+        )
+        .await?
+        {
+            Ok(()) => {}
+            Err(Refusal::NotMember) => {
+                return Err(Refused::new(
+                    StatusCode::FORBIDDEN,
+                    "not_member",
+                    "the token's user is no longer in its org or project",
+                ));
+            }
+            Err(Refusal::Revoked) => return Err(unauthorized("token revoked")),
+        }
+        return Ok(Caller {
+            org: claims.org,
+            user: claims.acting_as,
+            principal: claims.principal(),
+            project: claims.project,
+            thread: claims.thread,
+            machine: claims.machine,
+            accounts: claims.accounts,
+            models: claims.models,
+        });
+    }
+    let Principal::User { id, .. } = principal else {
+        return Err(unauthorized(
+            "send a gateway token as `Authorization: Bearer <token>` or `x-api-key`",
+        ));
+    };
+    let org = org.or_else(|| headers.get(ORG_HEADER).and_then(|v| v.to_str().ok()));
+    let (org, _) = store::resolve_org(db, *id, org).await?.ok_or_else(|| {
+        Refused::new(
+            StatusCode::FORBIDDEN,
+            "not_member",
+            "no such org, or you're not in it; name one with the anastro-org header",
+        )
+    })?;
+    Ok(Caller {
+        org,
+        user: *id,
+        principal: format!("user:{id}"),
+        project: None,
+        thread: None,
+        machine: None,
+        accounts: Vec::new(),
+        models: Vec::new(),
+    })
+}
+
+/// The account to use: the one asked for, else the token's first, else the
+/// org's default, else its oldest; always one that takes `dialect` as is.
+async fn choose(
+    db: &Db,
+    caller: &Caller,
+    dialect: Dialect,
+    requested: Option<Uuid>,
+) -> Result<Account, Refused> {
+    let accounts: Vec<Account> = store::list_accounts(db, &[caller.org])
+        .await?
+        .into_iter()
+        .filter(|a| kind_of(a).speaks(dialect))
+        .filter(|a| caller.accounts.is_empty() || caller.accounts.contains(&a.id))
+        .collect();
+    let found = match requested {
+        Some(id) => accounts.iter().find(|a| a.id == id),
+        None => caller
+            .accounts
+            .iter()
+            .find_map(|id| accounts.iter().find(|a| a.id == *id))
+            .or_else(|| accounts.iter().find(|a| a.is_default))
+            .or_else(|| accounts.first()),
+    };
+    found.cloned().ok_or_else(|| {
+        let what = if requested.is_some() {
+            "that account isn't one this caller may use for".to_owned()
+        } else {
+            "the org has no inference account that takes".to_owned()
+        };
+        Refused::new(
+            StatusCode::NOT_FOUND,
+            "no_account",
+            format!("{what} {} requests", dialect.as_str()),
+        )
+    })
+}
+
+/// The upstream response to a request on `account`, with its status checked
+/// first: the account usable, within its budget, and the credential fresh. A
+/// Codex 401 refreshes the login and retries once; a limit marks the account
+/// `limited` (§17.3).
+pub(super) async fn send(
+    inf: &Inference,
+    db: &Db,
+    account: &Account,
+    dialect: Dialect,
+    body: Value,
+    forwarded: &[(String, String)],
+    session: &str,
+) -> Result<(reqwest::Response, Prepared), Refused> {
+    let now = OffsetDateTime::now_utc();
+    match account.status.as_str() {
+        "needs_reauth" | "not_eligible" | "revoked" => {
+            let detail = account.status_detail.as_deref().unwrap_or(&account.status);
+            return Err(Refused::needs_reauth(account, detail));
+        }
+        "limited" => {
+            if let Some(until) = account.limited_until.filter(|t| *t > now) {
+                return Err(Refused::limited(account, until));
+            }
+        }
+        _ => {}
+    }
+    if let Some(budget) = account.daily_token_budget {
+        let used = store::tokens_today(db, account.id).await?;
+        if used >= budget {
+            let midnight = (now + time::Duration::days(1)).replace_time(time::Time::MIDNIGHT);
+            let mut r = Refused::limited(account, midnight);
+            r.code = "budget";
+            r.detail = format!(
+                "{:?} used its daily budget of {budget} tokens; it resets at midnight UTC",
+                account.label
+            );
+            return Err(r);
+        }
+    }
+
+    let kind = kind_of(account);
+    let (mut version, mut cred) = inf.credential(db, account).await?;
+    let mut retried = false;
+    loop {
+        let prepared = provider::prepare(
+            kind,
+            dialect,
+            account.base_url.as_deref(),
+            &inf.codex,
+            &cred,
+            body.clone(),
+            forwarded,
+            session,
+        )
+        .map_err(|e| Refused::new(StatusCode::BAD_REQUEST, "bad_request", e.to_string()))?;
+        let mut req = inf.http.post(&prepared.url).body(prepared.body.clone());
+        for (k, v) in &prepared.headers {
+            req = req.header(k, v);
+        }
+        let resp = req.send().await.map_err(|e| {
+            Refused::new(
+                StatusCode::BAD_GATEWAY,
+                "upstream",
+                format!("reaching the provider: {}", e.without_url()),
+            )
+        })?;
+        let status = resp.status();
+        let limits = provider::limit_headers(
+            resp.headers()
+                .iter()
+                .filter_map(|(k, v)| Some((k.as_str(), v.to_str().ok()?))),
+        );
+        if !limits.is_empty() {
+            let db = db.clone();
+            let id = account.id;
+            let mut limits = limits;
+            limits.insert("observed_at".into(), Value::String(stamp(now)));
+            tokio::spawn(async move {
+                if let Err(e) = store::record_limits(&db, id, Value::Object(limits)).await {
+                    tracing::warn!(account = %id, error = %e, "recording limits");
+                }
+            });
+        }
+
+        if status == StatusCode::UNAUTHORIZED && matches!(&*cred, Credential::Codex(_)) && !retried
+        {
+            retried = true;
+            (version, cred) = inf.refresh(db, account, version).await?;
+            continue;
+        }
+        if status == StatusCode::UNAUTHORIZED {
+            let detail = "the provider rejected the account's credentials";
+            store::mark(db, account.id, "needs_reauth", Some(detail), None).await?;
+            return Err(Refused::needs_reauth(account, detail));
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let headers: Vec<(String, String)> = resp
+                .headers()
+                .iter()
+                .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
+                .collect();
+            let body: Value = resp.json().await.unwrap_or_default();
+            let secs =
+                provider::reset_after(headers.iter().map(|(k, v)| (k.as_str(), v.as_str())), &body)
+                    .unwrap_or(60);
+            let until = now + time::Duration::seconds(secs as i64);
+            let detail = body["error"]["message"].as_str().unwrap_or("limit reached");
+            store::mark(db, account.id, "limited", Some(detail), Some(until)).await?;
+            return Err(Refused::limited(account, until));
+        }
+        if status.is_success() && account.status == "limited" {
+            store::mark(db, account.id, "active", None, None).await?;
+        }
+        return Ok((resp, prepared));
+    }
+}
+
+fn stamp(t: OffsetDateTime) -> String {
+    t.format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
+/// Writes a request's usage when it's done, however it ends: completed, cut
+/// off, failed, or dropped by the caller mid-stream.
+struct Recorder {
+    db: Db,
+    record: UsageRecord,
+    meter: Meter,
+    /// The upstream body ended.
+    ended: bool,
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        let m = &self.meter;
+        let mut record = std::mem::take(&mut self.record);
+        record.input_tokens = m.usage.input_tokens;
+        record.output_tokens = m.usage.output_tokens;
+        record.cached_tokens = m.usage.cached_tokens;
+        record.outcome = if m.completed {
+            "ok"
+        } else if m.error.is_some() {
+            "error"
+        } else if self.ended {
+            "cut_off"
+        } else {
+            "cancelled"
+        }
+        .into();
+        // A limit reported mid-stream (a Codex window running out).
+        let limited = m
+            .error_code
+            .as_deref()
+            .is_some_and(provider::limit_code)
+            .then(|| {
+                let secs = m.resets_in.unwrap_or(60) as i64;
+                (
+                    OffsetDateTime::now_utc() + time::Duration::seconds(secs),
+                    m.error.clone(),
+                )
+            });
+        let db = self.db.clone();
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        rt.spawn(async move {
+            if let Some((until, detail)) = limited
+                && let Err(e) = store::mark(
+                    &db,
+                    record.account,
+                    "limited",
+                    detail.as_deref(),
+                    Some(until),
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "marking an account limited");
+            }
+            if let Err(e) = store::record_usage(&db, &record).await {
+                tracing::warn!(error = %e, "recording inference usage");
+            }
+        });
+    }
+}
+
+async fn gateway(
+    state: &AppState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    body: Bytes,
+    dialect: Dialect,
+) -> Response {
+    match serve(state, principal, headers, body, dialect).await {
+        Ok(r) => r,
+        Err(r) => r.into_response(),
+    }
+}
+
+async fn serve(
+    state: &AppState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    body: Bytes,
+    dialect: Dialect,
+) -> Result<Response, Refused> {
+    let inf = inference(state)?;
+    let db = db(state)?;
+    let caller = caller(inf, db, principal, headers, None).await?;
+    let bad = |d: &str| Refused::new(StatusCode::BAD_REQUEST, "bad_request", d);
+    let body: Value =
+        serde_json::from_slice(&body).map_err(|_| bad("the request body must be JSON"))?;
+    let model = body["model"]
+        .as_str()
+        .ok_or_else(|| bad("the request has no model"))?
+        .to_owned();
+    if !caller.models.is_empty() && !caller.models.contains(&model) {
+        return Err(Refused::new(
+            StatusCode::FORBIDDEN,
+            "model_not_allowed",
+            format!("this token may not call {model:?}"),
+        ));
+    }
+    let requested = match headers.get(super::gateway::ACCOUNT_HEADER) {
+        Some(v) => Some(
+            v.to_str()
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| bad("anastro-account must be an account ID"))?,
+        ),
+        None => None,
+    };
+    let account = choose(db, &caller, dialect, requested).await?;
+    let forwarded: Vec<(String, String)> = provider::FORWARDED_HEADERS
+        .iter()
+        .filter_map(|h| Some((h.to_string(), headers.get(*h)?.to_str().ok()?.to_owned())))
+        .collect();
+    let session = caller.thread.unwrap_or_else(Uuid::now_v7).to_string();
+    let (resp, prepared) = send(inf, db, &account, dialect, body, &forwarded, &session).await?;
+
+    let status = resp.status();
+    let codex = kind_of(&account) == AccountKind::CodexOauth;
+    let mut recorder = Recorder {
+        db: db.clone(),
+        record: UsageRecord {
+            org: caller.org,
+            account: account.id,
+            user: Some(caller.user),
+            principal: caller.principal.clone(),
+            project: caller.project,
+            thread: caller.thread,
+            machine: caller.machine,
+            model: prepared.model.clone(),
+            ..Default::default()
+        },
+        meter: Meter::new(dialect, codex && !prepared.client_stream),
+        ended: false,
+    };
+    let account_header = HeaderValue::from_str(&account.id.to_string()).expect("uuid is ascii");
+
+    if !status.is_success() {
+        // Provider errors carry no credentials: pass them on.
+        let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
+        let bytes = resp.bytes().await.unwrap_or_default();
+        recorder.meter.error = Some(format!("provider answered {status}"));
+        recorder.ended = true;
+        let mut res = (status, bytes).into_response();
+        if let Some(ct) = content_type {
+            res.headers_mut().insert(header::CONTENT_TYPE, ct);
+        }
+        res.headers_mut().insert(ACCOUNT_HEADER, account_header);
+        return Ok(res);
+    }
+
+    if prepared.client_stream {
+        let upstream = resp.bytes_stream();
+        let stream = futures::stream::unfold(
+            (upstream, recorder, false),
+            move |(mut up, mut rec, done)| async move {
+                if done {
+                    return None;
+                }
+                match up.next().await {
+                    Some(Ok(chunk)) => {
+                        rec.meter.feed(&chunk);
+                        Some((Ok::<Bytes, std::io::Error>(chunk), (up, rec, false)))
+                    }
+                    end => {
+                        rec.ended = true;
+                        if let Some(Err(e)) = end {
+                            tracing::warn!(error = %e.without_url(), "provider stream broke");
+                        }
+                        if rec.meter.completed || rec.meter.error.is_some() {
+                            return None;
+                        }
+                        let tail = provider::cut_off_event(
+                            dialect,
+                            "the provider's stream ended before the response completed",
+                        );
+                        Some((Ok(Bytes::from(tail)), (up, rec, true)))
+                    }
+                }
+            },
+        );
+        let mut res = Response::new(Body::from_stream(stream));
+        let h = res.headers_mut();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        h.insert(ACCOUNT_HEADER, account_header);
+        return Ok(res);
+    }
+
+    let result = if codex {
+        // The backend always streams; collect it for a caller that didn't ask to.
+        let mut up = resp.bytes_stream();
+        while let Some(chunk) = up.next().await {
+            match chunk {
+                Ok(c) => recorder.meter.feed(&c),
+                Err(e) => {
+                    recorder.meter.error = Some(format!("stream broke: {}", e.without_url()));
+                    break;
+                }
+            }
+        }
+        recorder.ended = true;
+        match recorder.meter.collected() {
+            Some(r) if recorder.meter.completed => Ok(r),
+            _ => Err(recorder.meter.error.clone().unwrap_or_else(|| {
+                "the provider's stream ended before the response completed".into()
+            })),
+        }
+    } else {
+        let parsed = resp.json::<Value>().await;
+        recorder.ended = true;
+        match parsed {
+            Ok(v) => {
+                recorder.meter.body(&v);
+                Ok(v)
+            }
+            Err(e) => Err(format!(
+                "reading the provider's response: {}",
+                e.without_url()
+            )),
+        }
+    };
+    match result {
+        Ok(v) => {
+            let mut res = Json(v).into_response();
+            res.headers_mut().insert(ACCOUNT_HEADER, account_header);
+            Ok(res)
+        }
+        Err(detail) => Err(Refused::new(StatusCode::BAD_GATEWAY, "upstream", detail)),
+    }
+}
+
+/// Models the caller may use, per account, in the OpenAI list shape. Each
+/// entry names its account, to send as `anastro-account`.
+#[utoipa::path(
+    get,
+    path = "/v1/inference/models",
+    tag = "inference",
+    operation_id = "inference_models",
+    extensions(("x-roles" = json!(["public"]))),
+    responses(
+        (status = 200, body = ModelList),
+        (status = 401, body = Problem),
+    )
+)]
+async fn list_models(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+) -> Result<Json<ModelList>, Refused> {
+    let inf = inference(&state)?;
+    let db = db(&state)?;
+    let caller = caller(inf, db, &principal, &headers, None).await?;
+    let accounts = store::list_accounts(db, &[caller.org]).await?;
+    let mut data = Vec::new();
+    for account in accounts {
+        if !caller.accounts.is_empty() && !caller.accounts.contains(&account.id) {
+            continue;
+        }
+        if matches!(
+            account.status.as_str(),
+            "needs_reauth" | "revoked" | "not_eligible"
+        ) {
+            continue;
+        }
+        let ids = match models_of(inf, db, &account).await {
+            Ok(ids) => ids,
+            Err(e) => {
+                tracing::warn!(account = %account.id, error = %e, "listing models");
+                continue;
+            }
+        };
+        data.extend(
+            ids.into_iter()
+                .filter(|m| caller.models.is_empty() || caller.models.contains(m))
+                .map(|id| Model {
+                    id,
+                    object: "model".into(),
+                    owned_by: account.label.clone(),
+                    account: account.id,
+                    account_kind: account.kind.clone(),
+                }),
+        );
+    }
+    Ok(Json(ModelList {
+        object: "list".into(),
+        data,
+    }))
+}
+
+/// A Codex account's models are pinned data; an API's, its own list.
+async fn models_of(inf: &Inference, db: &Db, account: &Account) -> Result<Vec<String>, String> {
+    let kind = kind_of(account);
+    if kind == AccountKind::CodexOauth {
+        return Ok(inf.codex.models.clone());
+    }
+    let (_, cred) = inf
+        .credential(db, account)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let Some((url, headers)) = provider::models_request(kind, account.base_url.as_deref(), &cred)
+    else {
+        return Ok(Vec::new());
+    };
+    let mut req = inf
+        .http
+        .get(url)
+        .timeout(std::time::Duration::from_secs(10));
+    for (k, v) in headers {
+        req = req.header(k, v);
+    }
+    let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("provider answered {}", resp.status()));
+    }
+    let v: Value = resp.json().await.map_err(|e| e.without_url().to_string())?;
+    Ok(v["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["id"].as_str().map(str::to_owned))
+        .collect())
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+struct UsageQuery {
+    /// For signed-in devices: the org, by ID or name (or the `anastro-org` header).
+    org: Option<String>,
+    /// RFC 3339; default 30 days ago.
+    since: Option<String>,
+    /// Everyone's usage in the org: org owners and admins only.
+    #[serde(default)]
+    all: bool,
+}
+
+/// The caller's usage in their org, per day, account, thread, machine and
+/// model.
+#[utoipa::path(
+    get,
+    path = "/v1/inference/usage",
+    tag = "inference",
+    operation_id = "inference_usage",
+    extensions(("x-roles" = json!(["public"]))),
+    params(UsageQuery),
+    responses(
+        (status = 200, body = Vec<UsageEntry>),
+        (status = 401, body = Problem),
+        (status = 403, body = Problem),
+    )
+)]
+async fn usage(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    Query(q): Query<UsageQuery>,
+) -> Result<Json<Vec<UsageEntry>>, Refused> {
+    let inf = inference(&state)?;
+    let db = db(&state)?;
+    let caller = caller(inf, db, &principal, &headers, q.org.as_deref()).await?;
+    let since = match q.since {
+        Some(s) => OffsetDateTime::parse(&s, &time::format_description::well_known::Rfc3339)
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "since must be RFC 3339"))?,
+        None => OffsetDateTime::now_utc() - time::Duration::days(30),
+    };
+    let user = if q.all {
+        let role = match principal {
+            Principal::User { id, .. } if presented(&headers).is_none() => {
+                store::org_role(db, caller.org, id).await?
+            }
+            _ => None,
+        };
+        if !matches!(role.as_deref(), Some("owner" | "admin")) {
+            return Err(Refused::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "everyone's usage is for org owners and admins, signed in",
+            ));
+        }
+        None
+    } else {
+        Some(caller.user)
+    };
+    let rows = store::usage(db, caller.org, user, since).await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|r| UsageEntry {
+                day: r.day.to_string(),
+                account: r.account_id,
+                user: r.user_id,
+                thread: r.thread_id,
+                machine: r.machine_id,
+                model: r.model,
+                requests: r.requests,
+                input_tokens: r.input_tokens,
+                output_tokens: r.output_tokens,
+                cached_tokens: r.cached_tokens,
+            })
+            .collect(),
+    ))
+}
+
+pub(super) fn shared(state: &AppState) -> Result<(Arc<Inference>, Db), ApiError> {
+    Ok((inference(state)?.clone(), db(state)?.clone()))
+}

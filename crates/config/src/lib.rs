@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 pub use schedule::Schedule;
 pub use secrets::{
-    DWFS_LEASE_SIGNING_KEY, DWFS_ROOT_KEY, POSTGRES_HA, postgres_ha, required_secrets,
+    DWFS_LEASE_SIGNING_KEY, DWFS_ROOT_KEY, INFERENCE, POSTGRES_HA, postgres_ha, required_secrets,
     valid_secret_path, wanted_secrets,
 };
 

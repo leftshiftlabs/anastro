@@ -414,6 +414,976 @@
         ]
       }
     },
+    "/v1/inference/accounts": {
+      "get": {
+        "tags": [
+          "inference"
+        ],
+        "summary": "The inference accounts of your orgs, without credentials.",
+        "operationId": "list_inference_accounts",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Org ID or name; default: every org you're in.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/InferenceAccount"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      },
+      "post": {
+        "tags": [
+          "inference"
+        ],
+        "summary": "Link an account to an org (§17.2). API keys and imported Codex logins link\nat once (201); a Codex device-code login starts (202) and links once the\ncode is entered.",
+        "operationId": "link_inference_account",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkAccount"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Linked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkOutcome"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Waiting for the device code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkOutcome"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/inference/accounts/{id}": {
+      "get": {
+        "tags": [
+          "inference"
+        ],
+        "operationId": "get_inference_account",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InferenceAccount"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      },
+      "delete": {
+        "tags": [
+          "inference"
+        ],
+        "summary": "Remove an account: its credentials are deleted. Codex logins aren't\nrevoked at OpenAI; sign out of other sessions there to end them.",
+        "operationId": "remove_inference_account",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      },
+      "patch": {
+        "tags": [
+          "inference"
+        ],
+        "summary": "Rename an account, or set its daily token budget.",
+        "operationId": "update_inference_account",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateAccount"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InferenceAccount"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/inference/accounts/{id}/default": {
+      "post": {
+        "tags": [
+          "inference"
+        ],
+        "summary": "Make an account the org's default for new threads.",
+        "operationId": "set_default_inference_account",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InferenceAccount"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/inference/accounts/{id}/reauth": {
+      "post": {
+        "tags": [
+          "inference"
+        ],
+        "summary": "Replace an account's credentials, keeping its ID and the threads using it:\na new API key, an imported Codex login, or a new device code.",
+        "operationId": "reauth_inference_account",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Reauth"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Re-authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkOutcome"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Waiting for the device code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkOutcome"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/inference/accounts/{id}/test": {
+      "post": {
+        "tags": [
+          "inference"
+        ],
+        "summary": "A tiny streamed request through the account: checks its credential, plan\nand limits. Not recorded as anyone's usage.",
+        "operationId": "test_inference_account",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestAccount"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/inference/anthropic/v1/messages": {
+      "post": {
+        "tags": [
+          "inference"
+        ],
+        "summary": "`inference_messages` where Anthropic SDKs look for it: their base URL is\n`<node>/v1/inference/anthropic`, to which they add `/v1/messages`.",
+        "operationId": "inference_anthropic_messages",
+        "requestBody": {
+          "description": "An Anthropic Messages request",
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The message, or its events (`text/event-stream`)",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
+    "/v1/inference/chat/completions": {
+      "post": {
+        "tags": [
+          "inference"
+        ],
+        "summary": "OpenAI Chat Completions, for `openai-api-key` accounts and the\nOpenAI-compatible APIs they point at.",
+        "operationId": "inference_chat_completions",
+        "requestBody": {
+          "description": "An OpenAI Chat Completions request",
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The completion, or its chunks (`text/event-stream`)",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
+    "/v1/inference/logins/{id}": {
+      "get": {
+        "tags": [
+          "inference"
+        ],
+        "summary": "A device-code login's progress.",
+        "operationId": "get_inference_login",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InferenceLogin"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/inference/messages": {
+      "post": {
+        "tags": [
+          "inference"
+        ],
+        "summary": "Anthropic Messages, for `anthropic-api-key` accounts. Takes the token as\n`x-api-key` too.",
+        "operationId": "inference_messages",
+        "requestBody": {
+          "description": "An Anthropic Messages request",
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The message, or its events (`text/event-stream`)",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
+    "/v1/inference/models": {
+      "get": {
+        "tags": [
+          "inference"
+        ],
+        "summary": "Models the caller may use, per account, in the OpenAI list shape. Each\nentry names its account, to send as `anastro-account`.",
+        "operationId": "inference_models",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelList"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
+    "/v1/inference/responses": {
+      "post": {
+        "tags": [
+          "inference"
+        ],
+        "summary": "OpenAI Responses, streaming or not: the native shape for `codex-oauth`\nand `openai-api-key` accounts. Authenticate with a gateway token as\n`Authorization: Bearer`; choose an account with `anastro-account`.",
+        "operationId": "inference_responses",
+        "requestBody": {
+          "description": "An OpenAI Responses request",
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The response, or its events (`text/event-stream`) when `stream` is true",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "No valid gateway token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed, or the account needs re-authentication (`anastro-inference-error`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "The account's limit or budget is reached (`retry-after`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
+    "/v1/inference/tokens": {
+      "get": {
+        "tags": [
+          "inference"
+        ],
+        "summary": "Your personal gateway tokens that haven't expired.",
+        "operationId": "list_inference_tokens",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/GatewayToken"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      },
+      "post": {
+        "tags": [
+          "inference"
+        ],
+        "summary": "Issue a personal gateway token for your own Pi sessions (§17.4), at most\n`inference.token_ttl.personal_max` long. Shown once.",
+        "operationId": "create_inference_token",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateToken"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedToken"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/inference/tokens/{id}": {
+      "delete": {
+        "tags": [
+          "inference"
+        ],
+        "summary": "Revoke a personal token. The next request with it is refused, on every node.",
+        "operationId": "revoke_inference_token",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/inference/usage": {
+      "get": {
+        "tags": [
+          "inference"
+        ],
+        "summary": "The caller's usage in their org, per day, account, thread, machine and\nmodel.",
+        "operationId": "inference_usage",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "For signed-in devices: the org, by ID or name (or the `anastro-org` header).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "description": "RFC 3339; default 30 days ago.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "all",
+            "in": "query",
+            "description": "Everyone's usage in the org: org owners and admins only.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/UsageEntry"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
     "/v1/orgs": {
       "get": {
         "tags": [
@@ -1781,6 +2751,16 @@
   },
   "components": {
     "schemas": {
+      "AccountStatus": {
+        "type": "string",
+        "enum": [
+          "active",
+          "needs_reauth",
+          "limited",
+          "not_eligible",
+          "revoked"
+        ]
+      },
       "ApproveDevice": {
         "type": "object",
         "required": [
@@ -1914,6 +2894,42 @@
           }
         }
       },
+      "CreateToken": {
+        "type": "object",
+        "description": "`POST /v1/inference/tokens`: a personal gateway token (§17.4).",
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Accounts it may use, in order; default: any in the org."
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Models it may call; default: any."
+          },
+          "org": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ttl_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Default and maximum: `inference.token_ttl.personal_max` (24 h).",
+            "minimum": 0
+          }
+        }
+      },
       "Device": {
         "type": "object",
         "required": [
@@ -1995,6 +3011,40 @@
           "expired"
         ]
       },
+      "GatewayToken": {
+        "type": "object",
+        "required": [
+          "id",
+          "org",
+          "issued_at",
+          "expires_at"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "issued_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "org": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "revoked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
       "Health": {
         "type": "object",
         "required": [
@@ -2015,6 +3065,299 @@
         "enum": [
           "ok",
           "degraded"
+        ]
+      },
+      "InferenceAccount": {
+        "type": "object",
+        "description": "An inference account linked to an org (§17.1). Never carries credentials.",
+        "required": [
+          "id",
+          "org",
+          "kind",
+          "label",
+          "status",
+          "limits",
+          "credential_version",
+          "default",
+          "linked_at"
+        ],
+        "properties": {
+          "account_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The provider's account ID (ChatGPT account for `codex-oauth`)."
+          },
+          "base_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "An OpenAI- or Anthropic-compatible API instead of the provider's own."
+          },
+          "credential_version": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "daily_token_budget": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "default": {
+            "type": "boolean",
+            "description": "The org's default for new threads."
+          },
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`codex-oauth`, `openai-api-key` or `anthropic-api-key`."
+          },
+          "label": {
+            "type": "string"
+          },
+          "last_refresh": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "limited_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "limits": {
+            "description": "Usage-window headers the provider last reported."
+          },
+          "linked_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "linked_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "org": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "plan": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/AccountStatus"
+          },
+          "status_detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "InferenceLogin": {
+        "type": "object",
+        "description": "A device-code login: open `verification_uri` on any signed-in device and\nenter `user_code` (§17.2).",
+        "required": [
+          "id",
+          "org",
+          "kind",
+          "label",
+          "status",
+          "verification_uri",
+          "user_code",
+          "expires_at"
+        ],
+        "properties": {
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The account it links, or re-authenticates; set once linked."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "org": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "status": {
+            "$ref": "#/components/schemas/LoginStatus"
+          },
+          "user_code": {
+            "type": "string"
+          },
+          "verification_uri": {
+            "type": "string"
+          }
+        }
+      },
+      "IssuedToken": {
+        "type": "object",
+        "required": [
+          "id",
+          "org",
+          "token",
+          "expires_at"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "org": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "token": {
+            "type": "string",
+            "description": "Shown once. Send it as `Authorization: Bearer` or `x-api-key`."
+          }
+        }
+      },
+      "LinkAccount": {
+        "type": "object",
+        "description": "`POST /v1/inference/accounts`. API-key kinds need `api_key`; `codex-oauth`\nstarts a device-code login unless `codex_auth` imports one.",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "api_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For API-key kinds: another OpenAI- or Anthropic-compatible API (https)."
+          },
+          "codex_auth": {
+            "description": "A Codex CLI login (`~/.codex/auth.json`) to move here."
+          },
+          "daily_token_budget": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "org": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Org ID or name; default: your personal org, or your only one."
+          }
+        }
+      },
+      "LinkOutcome": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "account",
+              "state"
+            ],
+            "properties": {
+              "account": {
+                "$ref": "#/components/schemas/InferenceAccount"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "linked"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Waiting for the device code; poll `GET /v1/inference/logins/{id}`.",
+            "required": [
+              "login",
+              "state"
+            ],
+            "properties": {
+              "login": {
+                "$ref": "#/components/schemas/InferenceLogin"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "pending"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "What linking or re-authenticating did."
+      },
+      "LoginStatus": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "linked",
+          "expired",
+          "failed"
         ]
       },
       "Member": {
@@ -2039,6 +3382,57 @@
           "user_id": {
             "type": "string",
             "format": "uuid"
+          }
+        }
+      },
+      "Model": {
+        "type": "object",
+        "required": [
+          "id",
+          "object",
+          "owned_by",
+          "account",
+          "account_kind"
+        ],
+        "properties": {
+          "account": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Send as the `anastro-account` header to use this account."
+          },
+          "account_kind": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "object": {
+            "type": "string",
+            "description": "Always `model`."
+          },
+          "owned_by": {
+            "type": "string",
+            "description": "The account's label."
+          }
+        }
+      },
+      "ModelList": {
+        "type": "object",
+        "description": "`GET /v1/inference/models`, in the OpenAI list shape.",
+        "required": [
+          "object",
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Model"
+            }
+          },
+          "object": {
+            "type": "string",
+            "description": "Always `list`."
           }
         }
       },
@@ -2173,6 +3567,19 @@
           "viewer"
         ]
       },
+      "Reauth": {
+        "type": "object",
+        "description": "`POST /v1/inference/accounts/{id}/reauth`: a new API key, a Codex login to\nimport, or neither for a new device code.",
+        "properties": {
+          "api_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "codex_auth": {}
+        }
+      },
       "RenameOrg": {
         "type": "object",
         "required": [
@@ -2287,6 +3694,131 @@
           "name": {
             "type": "string",
             "description": "Shown to the approver and in the device list."
+          }
+        }
+      },
+      "TestAccount": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Default: a small model of the account's kind."
+          }
+        }
+      },
+      "TestResult": {
+        "type": "object",
+        "required": [
+          "ok",
+          "model",
+          "latency_ms",
+          "account"
+        ],
+        "properties": {
+          "account": {
+            "$ref": "#/components/schemas/InferenceAccount"
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latency_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "model": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      },
+      "UpdateAccount": {
+        "type": "object",
+        "description": "`PATCH /v1/inference/accounts/{id}`.",
+        "properties": {
+          "daily_token_budget": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Tokens per UTC day; 0 removes the budget."
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "UsageEntry": {
+        "type": "object",
+        "required": [
+          "day",
+          "account",
+          "model",
+          "requests",
+          "input_tokens",
+          "output_tokens",
+          "cached_tokens"
+        ],
+        "properties": {
+          "account": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "cached_tokens": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "day": {
+            "type": "string",
+            "description": "UTC, `YYYY-MM-DD`."
+          },
+          "input_tokens": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "machine": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "model": {
+            "type": "string"
+          },
+          "output_tokens": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "requests": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "thread": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "user": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
           }
         }
       },
@@ -2446,6 +3978,10 @@
     {
       "name": "service-accounts",
       "description": "Service accounts and their tokens"
+    },
+    {
+      "name": "inference",
+      "description": "Inference accounts and the model gateway (§17)"
     }
   ]
 }

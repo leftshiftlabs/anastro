@@ -1,6 +1,7 @@
 //! Cluster API (`anastro/api/1`, `api/openapi/cluster.json`).
 
 mod auth;
+pub mod inference;
 mod nodes;
 mod orgs;
 mod system;
@@ -22,6 +23,7 @@ use crate::{ApiError, AppState};
         (name = "orgs", description = "Orgs, their members and audit log"),
         (name = "projects", description = "Projects and their members"),
         (name = "service-accounts", description = "Service accounts and their tokens"),
+        (name = "inference", description = "Inference accounts and the model gateway (§17)"),
     ),
     components(schemas(anastro_api_types::Problem))
 )]
@@ -33,6 +35,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(auth::router())
         .merge(nodes::router())
         .merge(orgs::router())
+        .merge(inference::router())
 }
 
 fn db(state: &AppState) -> Result<&Db, ApiError> {

@@ -14,11 +14,15 @@ use tower_http::{services::ServeDir, trace::TraceLayer};
 use utoipa::openapi::OpenApi;
 use utoipa_scalar::{Scalar, Servable};
 
+pub use cluster::inference::{Inference, MachineGrant, ThreadGrant};
 pub use problem::ApiError;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct AppState {
     pub db: Option<Db>,
+    /// The inference gateway's keys and caches (§17); None when inference
+    /// isn't enabled.
+    pub inference: Option<Arc<Inference>>,
 }
 
 pub struct ServeOptions {

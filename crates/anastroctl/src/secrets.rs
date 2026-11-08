@@ -11,8 +11,8 @@ use std::str::FromStr;
 use age::secrecy::ExposeSecret;
 use anastro_api_types::{SecretValues, SecretsStatus};
 use anastro_config::{
-    DWFS_LEASE_SIGNING_KEY, DWFS_ROOT_KEY, POSTGRES_HA, Repo, required_secrets, valid_secret_path,
-    wanted_secrets,
+    DWFS_LEASE_SIGNING_KEY, DWFS_ROOT_KEY, INFERENCE, POSTGRES_HA, Repo, required_secrets,
+    valid_secret_path, wanted_secrets,
 };
 use anastro_iroh_transport::Method;
 use anyhow::{Context as _, bail};
@@ -134,16 +134,21 @@ pub fn check_path(path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Generate the cluster's own Postgres passwords and DWFS keys (§13.10,
-/// §13.13) that the bundle lacks. The DWFS root key is bootstrap-class:
-/// without it every workspace is lost, so keep the bundle.
+/// Generate the cluster's own Postgres passwords, the DWFS keys (§13.10,
+/// §13.13) and the inference keys (32 bytes, §17) that the bundle lacks. The
+/// DWFS root key is bootstrap-class: without it every workspace is lost, so
+/// keep the bundle.
 pub fn init(bundle: &mut Bundle) -> anyhow::Result<Vec<&'static str>> {
     let mut added = Vec::new();
-    for path in POSTGRES_HA {
+    let sizes = POSTGRES_HA
+        .iter()
+        .map(|p| (*p, 24))
+        .chain(INFERENCE.iter().map(|p| (*p, 32)));
+    for (path, size) in sizes {
         if bundle.contains_key(path) {
             continue;
         }
-        let mut bytes = [0u8; 24];
+        let mut bytes = vec![0u8; size];
         getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("random: {e}"))?;
         bundle.insert(path.into(), data_encoding::BASE64URL_NOPAD.encode(&bytes));
         added.push(path);
@@ -172,8 +177,11 @@ pub fn values(repo: &Repo, bundle: &Bundle, node: &str) -> anyhow::Result<Secret
         bail!(
             "{node}: {BUNDLE} has no {} (set with `anastroctl secret set`{})",
             missing.join(", "),
-            if missing.iter().any(|m| m.starts_with("postgres/")) {
-                ", or `anastroctl secret init` for postgres/*"
+            if missing
+                .iter()
+                .any(|m| POSTGRES_HA.contains(m) || INFERENCE.contains(m))
+            {
+                ", or `anastroctl secret init` for postgres/*, inference/kek and tokens/signing_key"
             } else {
                 ""
             }

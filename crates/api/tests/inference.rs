@@ -1,0 +1,1107 @@
+//! Inference accounts and the gateway end to end (§17), on real Postgres,
+//! against a fake provider: Anthropic and OpenAI APIs, the Codex backend and
+//! its OAuth issuer, on one local server.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anastro_api::{AppState, Inference, ServeOptions, ThreadGrant, app};
+use anastro_db::{Db, PgPool};
+use anastro_inference::codex::{CodexConfig, unsigned_jwt};
+use anastro_inference::{Kek, Signer, sse};
+use anastro_iroh_transport::{EndpointId, Peer, SecretKey};
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::State;
+use axum::http::{HeaderMap, Method, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const ANTHROPIC_KEY: &str = "sk-ant-test-0123456789";
+const OPENAI_KEY: &str = "sk-openai-test-0123456789";
+
+/// What the fake provider saw and how it behaves.
+#[derive(Default)]
+struct Fake {
+    requests: Vec<(String, HeaderMap, Value)>,
+    /// The Codex access token the backend takes; the refresh token the issuer takes.
+    access: String,
+    refresh: String,
+    refreshes: u32,
+    reject_refresh: bool,
+    /// Device-code polls answered "pending" before the approval.
+    pending_polls: u32,
+    /// `expires_in` of issued Codex tokens.
+    expires_in: i64,
+}
+
+type Shared = Arc<Mutex<Fake>>;
+
+fn id_token() -> String {
+    unsigned_jwt(&json!({
+        "email": "frank@example.com",
+        "https://api.openai.com/auth": { "chatgpt_account_id": "acct_1", "chatgpt_plan_type": "pro" },
+    }))
+}
+
+fn events(list: &[(&str, Value)]) -> Response {
+    let body: String = list
+        .iter()
+        .map(|(e, d)| sse::encode(e, &d.to_string()))
+        .collect();
+    ([("content-type", "text/event-stream")], body).into_response()
+}
+
+fn responses_stream(model: &str) -> Response {
+    let completed = json!({ "type": "response.completed", "response": {
+        "id": "resp_1", "status": "completed", "model": model, "output": [],
+        "usage": { "input_tokens": 20, "output_tokens": 4, "input_tokens_details": { "cached_tokens": 8 } } } });
+    let item = json!({ "type": "response.output_item.done", "item": {
+        "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "pong" }] } });
+    let mut list = vec![
+        (
+            "response.created",
+            json!({ "type": "response.created", "response": { "id": "resp_1" } }),
+        ),
+        (
+            "response.output_text.delta",
+            json!({ "type": "response.output_text.delta", "delta": "pong" }),
+        ),
+        ("response.output_item.done", item),
+    ];
+    if model != "cutoff" {
+        list.push(("response.completed", completed));
+    }
+    events(&list)
+}
+
+async fn record(fake: &Shared, path: &str, headers: &HeaderMap, body: &Bytes) -> Value {
+    let v: Value = serde_json::from_slice(body).unwrap_or_default();
+    fake.lock()
+        .unwrap()
+        .requests
+        .push((path.into(), headers.clone(), v.clone()));
+    v
+}
+
+fn header<'a>(h: &'a HeaderMap, name: &str) -> &'a str {
+    h.get(name).and_then(|v| v.to_str().ok()).unwrap_or("")
+}
+
+async fn anthropic(State(fake): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+    let v = record(&fake, "/v1/messages", &headers, &body).await;
+    if header(&headers, "x-api-key") != ANTHROPIC_KEY {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "type": "error", "error": { "type": "authentication_error", "message": "invalid x-api-key" } }))).into_response();
+    }
+    if v["stream"] == true {
+        return events(&[
+            (
+                "message_start",
+                json!({ "type": "message_start", "message": { "id": "msg_1", "usage": { "input_tokens": 10, "cache_read_input_tokens": 2, "output_tokens": 1 } } }),
+            ),
+            (
+                "content_block_delta",
+                json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "pong" } }),
+            ),
+            (
+                "message_delta",
+                json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn" }, "usage": { "output_tokens": 5 } }),
+            ),
+            ("message_stop", json!({ "type": "message_stop" })),
+        ]);
+    }
+    Json(
+        json!({ "id": "msg_1", "type": "message", "content": [{ "type": "text", "text": "pong" }],
+                 "usage": { "input_tokens": 10, "output_tokens": 5 } }),
+    )
+    .into_response()
+}
+
+use axum::Json;
+
+async fn openai_responses(State(fake): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+    let v = record(&fake, "/v1/responses", &headers, &body).await;
+    if header(&headers, "authorization") != format!("Bearer {OPENAI_KEY}") {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": { "message": "bad key" } })),
+        )
+            .into_response();
+    }
+    let model = v["model"].as_str().unwrap_or_default();
+    if model == "limited" {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [
+                ("retry-after", "120"),
+                ("x-ratelimit-remaining-requests", "0"),
+            ],
+            Json(json!({ "error": { "message": "Rate limit reached", "type": "requests" } })),
+        )
+            .into_response();
+    }
+    if v["stream"] == true {
+        return responses_stream(model);
+    }
+    Json(json!({ "id": "resp_1", "status": "completed", "output": [],
+                 "usage": { "input_tokens": 7, "output_tokens": 3 } }))
+    .into_response()
+}
+
+async fn openai_chat(State(fake): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+    let v = record(&fake, "/v1/chat/completions", &headers, &body).await;
+    let mut out = String::from("data: {\"choices\":[{\"delta\":{\"content\":\"pong\"}}]}\n\n");
+    if v["stream_options"]["include_usage"] == true {
+        out += "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":2}}\n\n";
+    }
+    out += "data: [DONE]\n\n";
+    ([("content-type", "text/event-stream")], out).into_response()
+}
+
+async fn openai_models() -> Json<Value> {
+    Json(json!({ "object": "list", "data": [{ "id": "gpt-test", "object": "model" }] }))
+}
+
+async fn codex_backend(State(fake): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+    let v = record(&fake, "/backend-api/codex/responses", &headers, &body).await;
+    let access = fake.lock().unwrap().access.clone();
+    if header(&headers, "authorization") != format!("Bearer {access}") {
+        return (StatusCode::UNAUTHORIZED, "expired").into_response();
+    }
+    if header(&headers, "chatgpt-account-id") != "acct_1"
+        || v["stream"] != true
+        || v["store"] != false
+        || v.get("temperature").is_some()
+    {
+        return (StatusCode::BAD_REQUEST, "codex terms").into_response();
+    }
+    let mut res = responses_stream(v["model"].as_str().unwrap_or_default());
+    res.headers_mut()
+        .insert("x-codex-primary-used-percent", "12".parse().unwrap());
+    res
+}
+
+async fn usercode(State(fake): State<Shared>, headers: HeaderMap, body: Bytes) -> Json<Value> {
+    record(&fake, "/usercode", &headers, &body).await;
+    Json(json!({ "device_auth_id": "dev_1", "user_code": "ABCD-1234", "interval": "1" }))
+}
+
+async fn device_token(State(fake): State<Shared>, body: Bytes) -> Response {
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["device_auth_id"], "dev_1");
+    let mut f = fake.lock().unwrap();
+    if f.pending_polls > 0 {
+        f.pending_polls -= 1;
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    Json(json!({ "authorization_code": "code_1", "code_verifier": "verifier", "code_challenge": "c" }))
+        .into_response()
+}
+
+async fn oauth_token(State(fake): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+    // Slow enough that concurrent refreshes overlap.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut f = fake.lock().unwrap();
+    let issue = |f: &mut Fake| {
+        f.refreshes += 1;
+        f.access = format!("access-{}", f.refreshes);
+        f.refresh = format!("refresh-{}", f.refreshes);
+        Json(
+            json!({ "access_token": f.access, "refresh_token": f.refresh,
+                     "id_token": id_token(), "expires_in": f.expires_in }),
+        )
+        .into_response()
+    };
+    if header(&headers, "content-type") == "application/x-www-form-urlencoded" {
+        let form = String::from_utf8_lossy(&body);
+        assert!(form.contains("grant_type=authorization_code") && form.contains("code=code_1"));
+        assert!(form.contains("code_verifier=verifier"));
+        return issue(&mut f);
+    }
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["grant_type"], "refresh_token");
+    if f.reject_refresh || v["refresh_token"] != f.refresh.as_str() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_grant" })),
+        )
+            .into_response();
+    }
+    issue(&mut f)
+}
+
+async fn fake_provider() -> (String, Shared) {
+    let fake: Shared = Arc::new(Mutex::new(Fake {
+        expires_in: 3600,
+        ..Default::default()
+    }));
+    let router = Router::new()
+        .route("/v1/messages", post(anthropic))
+        .route("/v1/responses", post(openai_responses))
+        .route("/v1/chat/completions", post(openai_chat))
+        .route("/v1/models", get(openai_models))
+        .route("/backend-api/codex/responses", post(codex_backend))
+        .route("/api/accounts/deviceauth/usercode", post(usercode))
+        .route("/api/accounts/deviceauth/token", post(device_token))
+        .route("/oauth/token", post(oauth_token))
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .with_state(fake.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (base, fake)
+}
+
+struct Cluster {
+    pool: PgPool,
+    nodes: Vec<Router>,
+    inference: Vec<Arc<Inference>>,
+    fake: Shared,
+    base: String,
+}
+
+impl Cluster {
+    /// `n` apid nodes on one database, with the same keys.
+    async fn new(pool: PgPool, n: usize) -> Self {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (base, fake) = fake_provider().await;
+        let mut codex = CodexConfig::pinned();
+        codex.issuer = base.clone();
+        codex.backend = format!("{base}/backend-api/codex");
+        let (kek, signer) = (Kek::generate(), Signer::generate());
+        let inference: Vec<Arc<Inference>> = (0..n)
+            .map(|_| {
+                Arc::new(
+                    Inference::new(kek.clone(), signer.clone())
+                        .with_codex(codex.clone())
+                        .with_http_base_urls(true),
+                )
+            })
+            .collect();
+        let nodes = inference
+            .iter()
+            .map(|inf| {
+                app(
+                    AppState {
+                        db: Some(pool.clone().into()),
+                        inference: Some(inf.clone()),
+                    },
+                    ServeOptions { ui_dir: None },
+                )
+            })
+            .collect();
+        Self {
+            pool,
+            nodes,
+            inference,
+            fake,
+            base,
+        }
+    }
+
+    async fn call_on(
+        &self,
+        node: usize,
+        method: Method,
+        path: &str,
+        peer: Option<EndpointId>,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (StatusCode, HeaderMap, Bytes) {
+        let mut req = Request::builder().method(method).uri(path);
+        if body.is_some() {
+            req = req.header("content-type", "application/json");
+        }
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let mut req = req
+            .body(body.map_or(Body::empty(), |b| Body::from(b.to_string())))
+            .unwrap();
+        if let Some(id) = peer {
+            req.extensions_mut().insert(Peer(id));
+        }
+        let res = self.nodes[node].clone().oneshot(req).await.unwrap();
+        let (parts, body) = res.into_parts();
+        (
+            parts.status,
+            parts.headers,
+            body.collect().await.unwrap().to_bytes(),
+        )
+    }
+
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        peer: Option<EndpointId>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let (status, _, bytes) = self.call_on(0, method, path, peer, &[], body).await;
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    /// A gateway call with a token, as Pi's provider makes it.
+    async fn gateway(
+        &self,
+        path: &str,
+        token: &str,
+        extra: &[(&str, &str)],
+        body: Value,
+    ) -> (StatusCode, HeaderMap, Bytes) {
+        let auth = format!("Bearer {token}");
+        let mut headers = vec![("authorization", auth.as_str())];
+        headers.extend_from_slice(extra);
+        self.call_on(0, Method::POST, path, None, &headers, Some(body))
+            .await
+    }
+
+    fn upstream(&self, path: &str) -> Vec<(HeaderMap, Value)> {
+        self.fake
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|(p, ..)| p == path)
+            .map(|(_, h, b)| (h.clone(), b.clone()))
+            .collect()
+    }
+
+    /// Usage rows are written once a response ends; wait for `n`.
+    async fn usage(&self, n: i64) -> Vec<(String, i64, i64, String, Option<Uuid>)> {
+        for _ in 0..100 {
+            let (count,): (i64,) = sqlx::query_as("select count(*) from inference.usage")
+                .fetch_one(&self.pool)
+                .await
+                .unwrap();
+            if count >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        sqlx::query_as(
+            "select model, input_tokens, output_tokens, outcome, thread_id from inference.usage order by id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
+}
+
+struct User {
+    id: Uuid,
+    key: EndpointId,
+}
+
+async fn user(pool: &PgPool, name: &str) -> User {
+    let id = Uuid::now_v7();
+    let key = SecretKey::generate().public();
+    sqlx::query("insert into auth.users (id, name) values ($1, $2)")
+        .bind(id)
+        .bind(name)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("insert into auth.devices (endpoint_id, user_id, name) values ($1, $2, 'laptop')")
+        .bind(key.to_string())
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    User { id, key }
+}
+
+async fn org(pool: &PgPool, name: &str, members: &[(&User, &str)]) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query("insert into auth.orgs (id, name) values ($1, $2)")
+        .bind(id)
+        .bind(name)
+        .execute(pool)
+        .await
+        .unwrap();
+    for (u, role) in members {
+        sqlx::query("insert into auth.org_members (org_id, user_id, role) values ($1, $2, $3)")
+            .bind(id)
+            .bind(u.id)
+            .bind(role)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    id
+}
+
+fn sse_events(bytes: &Bytes) -> Vec<sse::Event> {
+    sse::Parser::default().feed(bytes)
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn api_keys_link_serve_and_never_leak(pool: PgPool) {
+    let c = Cluster::new(pool.clone(), 1).await;
+    let owner = user(&pool, "owner").await;
+    let member = user(&pool, "member").await;
+    let stranger = user(&pool, "stranger").await;
+    let acme = org(&pool, "acme", &[(&owner, "owner"), (&member, "member")]).await;
+    org(&pool, "elsewhere", &[(&stranger, "owner")]).await;
+
+    let link = json!({ "org": "acme", "kind": "anthropic-api-key", "label": "Team Claude",
+                       "api_key": ANTHROPIC_KEY, "base_url": c.base });
+    let (status, _) = c
+        .call(
+            Method::POST,
+            "/v1/inference/accounts",
+            Some(member.key),
+            Some(link.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "members don't link accounts");
+    let (status, _) = c
+        .call(
+            Method::POST,
+            "/v1/inference/accounts",
+            None,
+            Some(link.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = c
+        .call(
+            Method::POST,
+            "/v1/inference/accounts",
+            Some(owner.key),
+            Some(link),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["state"], "linked");
+    let account = body["account"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(body["account"]["org"], acme.to_string());
+    assert_eq!(
+        body["account"]["default"], true,
+        "an org's first account is its default"
+    );
+    assert!(!body.to_string().contains(ANTHROPIC_KEY));
+
+    // Sealed at rest: neither the database nor its events hold the key.
+    let (ct,): (Vec<u8>,) = sqlx::query_as("select ciphertext from inference.credentials")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !ct.windows(ANTHROPIC_KEY.len())
+            .any(|w| w == ANTHROPIC_KEY.as_bytes())
+    );
+    let (events,): (String,) =
+        sqlx::query_as("select string_agg(payload::text, ' ') from core.events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!events.contains(ANTHROPIC_KEY));
+
+    let (_, list) = c
+        .call(
+            Method::GET,
+            "/v1/inference/accounts",
+            Some(member.key),
+            None,
+        )
+        .await;
+    assert_eq!(
+        list.as_array().unwrap().len(),
+        1,
+        "members see the org's accounts"
+    );
+    let (_, list) = c
+        .call(
+            Method::GET,
+            "/v1/inference/accounts",
+            Some(stranger.key),
+            None,
+        )
+        .await;
+    assert_eq!(list, json!([]));
+    let (status, _) = c
+        .call(
+            Method::GET,
+            &format!("/v1/inference/accounts/{account}"),
+            Some(stranger.key),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A personal token, used the way the Anthropic SDK sends it.
+    let (status, issued) = c
+        .call(
+            Method::POST,
+            "/v1/inference/tokens",
+            Some(member.key),
+            Some(json!({ "org": "acme", "ttl_seconds": 3600 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{issued}");
+    let token = issued["token"].as_str().unwrap().to_owned();
+    let (status, _) = c
+        .call(
+            Method::POST,
+            "/v1/inference/tokens",
+            Some(member.key),
+            Some(json!({ "org": "acme", "ttl_seconds": 90000 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "longer than personal_max");
+
+    let request = json!({ "model": "claude-test", "max_tokens": 16, "stream": true,
+                          "messages": [{ "role": "user", "content": "ping" }] });
+    let (status, headers, body) = c
+        .call_on(
+            0,
+            Method::POST,
+            "/v1/inference/anthropic/v1/messages",
+            None,
+            &[
+                ("x-api-key", token.as_str()),
+                ("anthropic-version", "2023-06-01"),
+            ],
+            Some(request.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header(&headers, "content-type"), "text/event-stream");
+    assert_eq!(header(&headers, "anastro-account"), account);
+    let names: Vec<String> = sse_events(&body).into_iter().map(|e| e.event).collect();
+    assert_eq!(
+        names,
+        [
+            "message_start",
+            "content_block_delta",
+            "message_delta",
+            "message_stop"
+        ]
+    );
+    let seen = c.upstream("/v1/messages");
+    assert_eq!(header(&seen[0].0, "x-api-key"), ANTHROPIC_KEY);
+    assert!(
+        seen[0]
+            .0
+            .iter()
+            .all(|(_, v)| !v.to_str().unwrap_or("").contains(&token)),
+        "the gateway token never reaches the provider"
+    );
+
+    let mut plain = request.clone();
+    plain["stream"] = json!(false);
+    let (status, _, body) = c
+        .gateway("/v1/inference/messages", &token, &[], plain)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["content"][0]["text"],
+        "pong"
+    );
+
+    let usage = c.usage(2).await;
+    assert_eq!(usage[0], ("claude-test".into(), 12, 5, "ok".into(), None));
+    assert_eq!(usage[1].1 + usage[1].2, 15);
+    let (status, rows) = c
+        .call(Method::GET, "/v1/inference/usage", Some(member.key), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rows[0]["requests"], 2);
+    let (status, _) = c
+        .call(
+            Method::GET,
+            "/v1/inference/usage?all=true",
+            Some(member.key),
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "everyone's usage is for admins"
+    );
+
+    // Provider keys are refused, never forwarded; so are revoked tokens.
+    let (status, _, body) = c
+        .gateway(
+            "/v1/inference/messages",
+            ANTHROPIC_KEY,
+            &[],
+            request.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(!String::from_utf8_lossy(&body).contains(ANTHROPIC_KEY));
+    let id = issued["id"].as_str().unwrap();
+    let (status, _) = c
+        .call(
+            Method::DELETE,
+            &format!("/v1/inference/tokens/{id}"),
+            Some(member.key),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = c
+        .gateway("/v1/inference/messages", &token, &[], request.clone())
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Removal deletes the credentials.
+    let (status, _) = c
+        .call(
+            Method::DELETE,
+            &format!("/v1/inference/accounts/{account}"),
+            Some(owner.key),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (n,): (i64,) = sqlx::query_as("select count(*) from inference.credentials")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn thread_tokens_limits_cutoffs_and_budgets(pool: PgPool) {
+    let c = Cluster::new(pool.clone(), 1).await;
+    let owner = user(&pool, "owner").await;
+    let acme = org(&pool, "acme", &[(&owner, "owner")]).await;
+    let (status, body) = c
+        .call(Method::POST, "/v1/inference/accounts", Some(owner.key),
+              Some(json!({ "kind": "openai-api-key", "api_key": OPENAI_KEY, "base_url": format!("{}/v1", c.base) })))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let account = body["account"]["id"].as_str().unwrap().to_owned();
+
+    let thread = Uuid::now_v7();
+    let token = c.inference[0].mint_thread_token(ThreadGrant {
+        org: acme,
+        project: Uuid::now_v7(),
+        thread,
+        acting_as: owner.id,
+        accounts: vec![account.parse().unwrap()],
+        models: vec![],
+        expires_at: time::OffsetDateTime::now_utc() + time::Duration::minutes(5),
+    });
+
+    let request = |model: &str| json!({ "model": model, "stream": true, "input": "ping" });
+    let (status, headers, body) = c
+        .gateway("/v1/inference/responses", &token, &[], request("gpt-test"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        header(&headers, "anastro-account"),
+        account,
+        "the token's account"
+    );
+    assert_eq!(
+        sse_events(&body).last().unwrap().event,
+        "response.completed"
+    );
+
+    // A stream that stops early is an error, never a short answer.
+    let (status, _, body) = c
+        .gateway("/v1/inference/responses", &token, &[], request("cutoff"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let last = sse_events(&body).pop().unwrap();
+    assert_eq!(last.event, "error");
+    assert!(last.data.contains("stream_cut_off"));
+
+    let (status, _, _) = c
+        .gateway(
+            "/v1/inference/chat/completions",
+            &token,
+            &[],
+            // Past axum's default body limit: long threads are.
+            json!({ "model": "gpt-test", "stream": true,
+                    "messages": [{ "role": "user", "content": "x".repeat(3 << 20) }] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let chat = c.upstream("/v1/chat/completions");
+    assert_eq!(chat[0].1["stream_options"]["include_usage"], true);
+
+    let usage = c.usage(3).await;
+    assert_eq!(
+        usage[0],
+        ("gpt-test".into(), 20, 4, "ok".into(), Some(thread))
+    );
+    assert_eq!(usage[1].3, "cut_off");
+    assert_eq!((usage[2].1, usage[2].2), (9, 2));
+
+    let auth = format!("Bearer {token}");
+    let (status, _, models) = c
+        .call_on(
+            0,
+            Method::GET,
+            "/v1/inference/models",
+            None,
+            &[("authorization", auth.as_str())],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let models: Value = serde_json::from_slice(&models).unwrap();
+    assert_eq!(
+        models["data"],
+        json!([{ "id": "gpt-test", "object": "model", "owned_by": "OpenAI",
+                                        "account": account, "account_kind": "openai-api-key" }]),
+        "only the token's account"
+    );
+
+    // A limit marks the account limited; the gateway then answers for it.
+    let (status, headers, _) = c
+        .gateway("/v1/inference/responses", &token, &[], request("limited"))
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(header(&headers, "anastro-inference-error"), "limited");
+    assert!(header(&headers, "retry-after").parse::<u64>().unwrap() > 100);
+    let before = c.upstream("/v1/responses").len();
+    let (status, _, body) = c
+        .gateway("/v1/inference/responses", &token, &[], request("gpt-test"))
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(String::from_utf8_lossy(&body).contains("resets at"));
+    assert_eq!(
+        c.upstream("/v1/responses").len(),
+        before,
+        "not sent upstream"
+    );
+    let mut acct = Value::Null;
+    for _ in 0..50 {
+        (_, acct) = c
+            .call(
+                Method::GET,
+                &format!("/v1/inference/accounts/{account}"),
+                Some(owner.key),
+                None,
+            )
+            .await;
+        if acct["limits"]
+            .get("x-ratelimit-remaining-requests")
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(acct["status"], "limited");
+    assert_eq!(acct["limits"]["x-ratelimit-remaining-requests"], "0");
+
+    // Budgets: once spent, the account pauses rather than failing.
+    sqlx::query("update inference.accounts set status = 'active', limited_until = null")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, _) = c
+        .call(
+            Method::PATCH,
+            &format!("/v1/inference/accounts/{account}"),
+            Some(owner.key),
+            Some(json!({ "daily_token_budget": 30 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, headers, _) = c
+        .gateway("/v1/inference/responses", &token, &[], request("gpt-test"))
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(header(&headers, "anastro-inference-error"), "budget");
+
+    // Revoking the thread's tokens stops them on the next request.
+    sqlx::query("update inference.accounts set daily_token_budget = null")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let issued = time::OffsetDateTime::now_utc() + time::Duration::seconds(1);
+    anastro_db::inference::revoke_before(
+        &Db::from(pool.clone()),
+        &format!("thread:{thread}"),
+        issued,
+    )
+    .await
+    .unwrap();
+    let (status, _, _) = c
+        .gateway("/v1/inference/responses", &token, &[], request("gpt-test"))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // So does the acting-as user leaving the org.
+    let token = c.inference[0].mint_thread_token(ThreadGrant {
+        org: acme,
+        project: Uuid::now_v7(),
+        thread: Uuid::now_v7(),
+        acting_as: owner.id,
+        accounts: vec![],
+        models: vec!["gpt-test".into()],
+        expires_at: time::OffsetDateTime::now_utc() + time::Duration::minutes(5),
+    });
+    let (status, _, _) = c
+        .gateway(
+            "/v1/inference/responses",
+            &token,
+            &[],
+            request("other-model"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "outside the token's models");
+    let member = user(&pool, "member").await;
+    sqlx::query("insert into auth.org_members (org_id, user_id, role) values ($1, $2, 'member')")
+        .bind(acme)
+        .bind(member.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let theirs = c.inference[0].mint_thread_token(ThreadGrant {
+        org: acme,
+        project: Uuid::now_v7(),
+        thread: Uuid::now_v7(),
+        acting_as: member.id,
+        accounts: vec![],
+        models: vec![],
+        expires_at: time::OffsetDateTime::now_utc() + time::Duration::minutes(5),
+    });
+    let (status, _, _) = c
+        .gateway("/v1/inference/responses", &theirs, &[], request("gpt-test"))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "not in the thread's project");
+    sqlx::query("delete from auth.org_members")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, headers, _) = c
+        .gateway("/v1/inference/responses", &token, &[], request("gpt-test"))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(header(&headers, "anastro-inference-error"), "not_member");
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn codex_device_login_refresh_and_reauth(pool: PgPool) {
+    let c = Cluster::new(pool.clone(), 1).await;
+    let owner = user(&pool, "owner").await;
+    let acme = org(&pool, "acme", &[(&owner, "owner")]).await;
+    c.fake.lock().unwrap().pending_polls = 1;
+
+    let (status, body) = c
+        .call(
+            Method::POST,
+            "/v1/inference/accounts",
+            Some(owner.key),
+            Some(json!({ "kind": "codex-oauth", "label": "Frank's Pro" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["login"]["user_code"], "ABCD-1234");
+    assert_eq!(
+        body["login"]["verification_uri"],
+        format!("{}/codex/device", c.base)
+    );
+    let login = body["login"]["id"].as_str().unwrap().to_owned();
+    let mut state = Value::Null;
+    for _ in 0..50 {
+        (_, state) = c
+            .call(
+                Method::GET,
+                &format!("/v1/inference/logins/{login}"),
+                Some(owner.key),
+                None,
+            )
+            .await;
+        if state["status"] != "pending" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(state["status"], "linked", "{state}");
+    let account = state["account"].as_str().unwrap().to_owned();
+    let (_, acct) = c
+        .call(
+            Method::GET,
+            &format!("/v1/inference/accounts/{account}"),
+            Some(owner.key),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (acct["plan"].as_str(), acct["account_id"].as_str()),
+        (Some("pro"), Some("acct_1"))
+    );
+    assert_eq!(acct["email"], "frank@example.com");
+
+    // The device's own identity works without a token (`inference proxy`).
+    let request = json!({ "model": "gpt-5", "temperature": 0.3,
+                          "input": [{ "role": "system", "content": "Be brief." }, { "role": "user", "content": "ping" }] });
+    let (status, _, body) = c
+        .call_on(
+            0,
+            Method::POST,
+            "/v1/inference/responses",
+            Some(owner.key),
+            &[("anastro-org", "acme")],
+            Some(request.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["status"], "completed");
+    assert_eq!(
+        body["output"][0]["content"][0]["text"], "pong",
+        "collected from the stream"
+    );
+    let sent = c.upstream("/backend-api/codex/responses");
+    assert_eq!(sent[0].1["instructions"], "Be brief.");
+    assert_eq!(header(&sent[0].0, "originator"), "codex_cli_rs");
+
+    // An expired access token: the gateway refreshes once and retries.
+    c.fake.lock().unwrap().access = "expired".into();
+    let (status, _, _) = c
+        .call_on(
+            0,
+            Method::POST,
+            "/v1/inference/responses",
+            Some(owner.key),
+            &[],
+            Some(request.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, acct) = c
+        .call(
+            Method::GET,
+            &format!("/v1/inference/accounts/{account}"),
+            Some(owner.key),
+            None,
+        )
+        .await;
+    assert_eq!(acct["credential_version"], 2);
+
+    // A refused refresh needs re-authentication, and says so.
+    {
+        let mut f = c.fake.lock().unwrap();
+        f.reject_refresh = true;
+        f.access = "gone".into();
+    }
+    let (status, headers, _) = c
+        .call_on(
+            0,
+            Method::POST,
+            "/v1/inference/responses",
+            Some(owner.key),
+            &[],
+            Some(request.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(header(&headers, "anastro-inference-error"), "needs_reauth");
+    let (_, acct) = c
+        .call(
+            Method::GET,
+            &format!("/v1/inference/accounts/{account}"),
+            Some(owner.key),
+            None,
+        )
+        .await;
+    assert_eq!(acct["status"], "needs_reauth");
+    let (n,): (i64,) = sqlx::query_as(
+        "select count(*) from core.events where type = 'inference.account.needs_reauth'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(n, 1);
+
+    // Re-authenticating by importing a Codex CLI login keeps the account.
+    let access =
+        unsigned_jwt(&json!({ "exp": time::OffsetDateTime::now_utc().unix_timestamp() + 3600 }));
+    {
+        let mut f = c.fake.lock().unwrap();
+        f.reject_refresh = false;
+        f.access = access.clone();
+    }
+    let auth = json!({ "tokens": { "access_token": access, "refresh_token": "imported", "id_token": id_token() } });
+    let (status, body) = c
+        .call(
+            Method::POST,
+            &format!("/v1/inference/accounts/{account}/reauth"),
+            Some(owner.key),
+            Some(json!({ "codex_auth": auth })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["account"]["status"], "active");
+    assert_eq!(body["account"]["id"], account);
+    let (status, result) = c
+        .call(
+            Method::POST,
+            &format!("/v1/inference/accounts/{account}/test"),
+            Some(owner.key),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["ok"], true, "{result}");
+    let _ = acme;
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn two_nodes_refresh_a_rotating_login_once(pool: PgPool) {
+    let c = Cluster::new(pool.clone(), 2).await;
+    let owner = user(&pool, "owner").await;
+    org(&pool, "acme", &[(&owner, "owner")]).await;
+    // An imported login whose access token is about to expire, so both nodes
+    // want to refresh it at once.
+    let stale =
+        unsigned_jwt(&json!({ "exp": time::OffsetDateTime::now_utc().unix_timestamp() + 30 }));
+    {
+        let mut f = c.fake.lock().unwrap();
+        f.access = stale.clone();
+        f.refresh = "refresh-0".into();
+    }
+    let auth = json!({ "tokens": { "access_token": stale, "refresh_token": "refresh-0", "id_token": id_token() } });
+    let (status, _) = c
+        .call(
+            Method::POST,
+            "/v1/inference/accounts",
+            Some(owner.key),
+            Some(json!({ "kind": "codex-oauth", "codex_auth": auth })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let request = json!({ "model": "gpt-5", "stream": true, "input": "ping" });
+    let calls = (0..2).map(|node| {
+        c.call_on(
+            node,
+            Method::POST,
+            "/v1/inference/responses",
+            Some(owner.key),
+            &[],
+            Some(request.clone()),
+        )
+    });
+    let results = futures::future::join_all(calls).await;
+    for (status, _, body) in &results {
+        assert_eq!(*status, StatusCode::OK, "{}", String::from_utf8_lossy(body));
+    }
+    assert_eq!(
+        c.fake.lock().unwrap().refreshes,
+        1,
+        "one refresh across both nodes"
+    );
+    let tokens: Vec<String> = c
+        .upstream("/backend-api/codex/responses")
+        .iter()
+        .map(|(h, _)| header(h, "authorization").to_owned())
+        .collect();
+    assert_eq!(tokens, ["Bearer access-1", "Bearer access-1"]);
+}

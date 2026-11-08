@@ -7,6 +7,10 @@ when { principal is User || principal is ServiceAccount };
 @id("cluster_audit:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"cluster_audit", resource);
 
+@id("create_inference_token:authenticated")
+permit (principal, action == Action::"create_inference_token", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("create_org:authenticated")
 permit (principal, action == Action::"create_org", resource)
 when { principal is User || principal is ServiceAccount };
@@ -50,6 +54,14 @@ when { resource has project_owner && principal in resource.project_owner };
 @id("device_login_status:public")
 permit (principal, action == Action::"device_login_status", resource);
 
+@id("get_inference_account:authenticated")
+permit (principal, action == Action::"get_inference_account", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("get_inference_login:authenticated")
+permit (principal, action == Action::"get_inference_login", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("get_org:org:viewer")
 permit (principal, action == Action::"get_org", resource)
 when { resource has org_viewer && principal in resource.org_viewer };
@@ -72,15 +84,45 @@ when { resource has project_viewer && principal in resource.project_viewer };
 @id("health:public")
 permit (principal, action == Action::"health", resource);
 
+@id("inference_anthropic_messages:public")
+permit (principal, action == Action::"inference_anthropic_messages", resource);
+
+@id("inference_chat_completions:public")
+permit (principal, action == Action::"inference_chat_completions", resource);
+
+@id("inference_messages:public")
+permit (principal, action == Action::"inference_messages", resource);
+
+@id("inference_models:public")
+permit (principal, action == Action::"inference_models", resource);
+
+@id("inference_responses:public")
+permit (principal, action == Action::"inference_responses", resource);
+
+@id("inference_usage:public")
+permit (principal, action == Action::"inference_usage", resource);
+
 @id("leave_org:org:viewer")
 permit (principal, action == Action::"leave_org", resource)
 when { resource has org_viewer && principal in resource.org_viewer };
+
+@id("link_inference_account:authenticated")
+permit (principal, action == Action::"link_inference_account", resource)
+when { principal is User || principal is ServiceAccount };
 
 @id("list_all_orgs:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"list_all_orgs", resource);
 
 @id("list_devices:authenticated")
 permit (principal, action == Action::"list_devices", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("list_inference_accounts:authenticated")
+permit (principal, action == Action::"list_inference_accounts", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("list_inference_tokens:authenticated")
+permit (principal, action == Action::"list_inference_tokens", resource)
 when { principal is User || principal is ServiceAccount };
 
 @id("list_nodes:cluster:viewer")
@@ -114,6 +156,14 @@ when { principal is User || principal is ServiceAccount };
 permit (principal, action == Action::"org_audit", resource)
 when { resource has org_admin && principal in resource.org_admin };
 
+@id("reauth_inference_account:authenticated")
+permit (principal, action == Action::"reauth_inference_account", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("remove_inference_account:authenticated")
+permit (principal, action == Action::"remove_inference_account", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("remove_org_member:org:admin")
 permit (principal, action == Action::"remove_org_member", resource)
 when { resource has org_admin && principal in resource.org_admin };
@@ -134,6 +184,10 @@ when { resource has project_owner && principal in resource.project_owner };
 permit (principal, action == Action::"revoke_device", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("revoke_inference_token:authenticated")
+permit (principal, action == Action::"revoke_inference_token", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("revoke_service_account_tokens:org:admin")
 permit (principal, action == Action::"revoke_service_account_tokens", resource)
 when { resource has org_admin && principal in resource.org_admin };
@@ -141,6 +195,10 @@ when { resource has org_admin && principal in resource.org_admin };
 @id("revoke_service_account_tokens:project:owner")
 permit (principal, action == Action::"revoke_service_account_tokens", resource)
 when { resource has project_owner && principal in resource.project_owner };
+
+@id("set_default_inference_account:authenticated")
+permit (principal, action == Action::"set_default_inference_account", resource)
+when { principal is User || principal is ServiceAccount };
 
 @id("set_org_member:org:admin")
 permit (principal, action == Action::"set_org_member", resource)
@@ -152,6 +210,14 @@ when { resource has project_owner && principal in resource.project_owner };
 
 @id("start_device_login:public")
 permit (principal, action == Action::"start_device_login", resource);
+
+@id("test_inference_account:authenticated")
+permit (principal, action == Action::"test_inference_account", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("update_inference_account:authenticated")
+permit (principal, action == Action::"update_inference_account", resource)
+when { principal is User || principal is ServiceAccount };
 
 @id("version:public")
 permit (principal, action == Action::"version", resource);

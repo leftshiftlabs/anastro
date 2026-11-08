@@ -3,6 +3,7 @@
 mod auth;
 mod bootstrap;
 mod config;
+mod inference;
 mod node;
 mod orgs;
 mod remote;
@@ -164,6 +165,11 @@ enum Cmd {
     Devices {
         #[command(subcommand)]
         cmd: DevicesCmd,
+    },
+    /// Inference accounts, gateway tokens and the local gateway proxy (§17).
+    Inference {
+        #[command(subcommand)]
+        cmd: inference::Cmd,
     },
     /// Registered control-plane nodes.
     Nodes,
@@ -462,8 +468,8 @@ enum SecretCmd {
     /// Print this age identity's recipient (creating the identity if needed),
     /// for [secrets] recipients.
     Identity,
-    /// Generate the cluster's own Postgres passwords and DWFS keys the bundle
-    /// lacks.
+    /// Generate the cluster's own Postgres passwords, DWFS keys and inference
+    /// keys the bundle lacks.
     Init,
     /// Set a secret, from stdin or a prompt.
     Set { path: String },
@@ -840,6 +846,18 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 } => auth::revoke(&session, &device).await,
                 _ => unreachable!(),
             };
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
+        Cmd::Inference {
+            cmd: inference::Cmd::Proxy { listen, org },
+        } => {
+            inference::proxy(&client_file, cli.context.as_deref(), listen, org).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Inference { cmd } => {
+            let session = open(cli.as_operator).await?;
+            let result = inference::run(&session, cmd).await;
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
         }

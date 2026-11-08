@@ -9,6 +9,7 @@ publish.workspace = true
 anastro-api-types.workspace = true
 anastro-config.workspace = true
 anastro-db.workspace = true
+anastro-inference.workspace = true
 anastro-iroh-transport.workspace = true
 anastro-objstore.workspace = true
 anyhow.workspace = true
@@ -34,6 +35,7 @@ utoipa-scalar.workspace = true
 [dev-dependencies]
 tower.workspace = true
 http-body-util = "0.1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 [lints]
 workspace = true
