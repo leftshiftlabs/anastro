@@ -659,10 +659,12 @@ impl Manager {
                 ch::Disk {
                     path: guest.rootfs.clone(),
                     readonly: true,
+                    image_type: "Raw".into(),
                 },
                 ch::Disk {
                     path: m.dir.join("rw.img"),
                     readonly: false,
+                    image_type: "Raw".into(),
                 },
             ],
             net: port

@@ -179,6 +179,8 @@ pub struct Payload {
 pub struct Disk {
     pub path: PathBuf,
     pub readonly: bool,
+    /// `Raw`: Cloud Hypervisor won't guess a writable image's format.
+    pub image_type: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
