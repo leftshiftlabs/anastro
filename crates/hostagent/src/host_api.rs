@@ -112,6 +112,8 @@ async fn exec(
     Json(mut req): Json<ExecRequest>,
 ) -> Result<Response, Problem> {
     let m = running(&manager, id)?;
+    // After its workspace's [[rebuild]] hooks (§13.5).
+    drop(m.hooks.read().await);
     let session = match manager.secrets() {
         Some(d) => Some(d.session(&m).await),
         None => None,
