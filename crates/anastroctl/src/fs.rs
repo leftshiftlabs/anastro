@@ -198,7 +198,7 @@ async fn browse(session: &Session, cmd: FsCmd) -> anyhow::Result<()> {
         }
         FsCmd::Status | FsCmd::Reindex { .. } | FsCmd::Gc { .. } => {
             unreachable!("not a browse command")
-        },
+        }
     }
     Ok(())
 }
