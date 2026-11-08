@@ -1,0 +1,719 @@
+// Hosts threads on Pi Durable (§14.9).
+//
+// A thread is a Pi conversation. A thread and the threads forked from it share
+// one Pi session (one Harness over one `PostgresStorage`), since Pi forks are
+// conversations of the same session; rollbacks fork the thread's conversation
+// at the entry and make the fork its current branch, so the abandoned entries
+// stay a side branch (§14.7). One sidecar at a time drives a session, under a
+// Postgres lease it renews; another takes over a session whose holder stopped
+// renewing (§14.10). Requests for a session another sidecar holds are queued
+// in `pi.commands` for it (see `commands.ts`).
+import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
+import { createModels, type MutableModels, type Provider } from "@earendil-works/pi-ai/models";
+import {
+  createRegistry,
+  defineExtension,
+  Harness,
+  LiveDoc,
+  section,
+  type Conversation,
+  type ConversationId,
+  type EntryId,
+  type EntryRecord,
+  type LiveState,
+  type Report,
+} from "@earendil-works/pi-durable";
+import type { Cluster } from "./anastrod/client";
+import { ApprovalsDoc, decide, pending, UnknownApproval, type AllowRule, type Approval, type ApprovalsState } from "./approvals";
+import type { Sql } from "./db";
+import { claim, LEASE_TTL_MS, orphaned, release, renew } from "./leases";
+import { gatewayProvider, providerId } from "./models";
+import { PostgresStorage, type Fence } from "./storage";
+import { machineTools, MACHINES_PROMPT, type ThreadInfo } from "./tools";
+
+export type ThreadStatus = "idle" | "running" | "waiting" | "failed" | "archived";
+export type Access = "supervised" | "full";
+export type SteerMode = "next_round" | "interrupt" | "queue";
+
+export type ThreadState = {
+  thread_id: string;
+  session_id: string;
+  conversation_id: number;
+  status: ThreadStatus;
+  run_failure?: string;
+  pending_approvals: Approval[];
+  branches: { conversation_id: number; left_at_entry: number }[];
+};
+
+export type HostOptions = {
+  sql: Sql;
+  /** Unique to this process: the lease holder. */
+  holder: string;
+  /** Base URL of the inference gateway (`…/v1/inference`). */
+  gateway: string;
+  defaultModel: string;
+  /** A thread token (§17.4): for model calls and the machine tools. `fresh` after a 401. */
+  token(thread: string, fresh: boolean): Promise<string>;
+  cluster(thread: string): Cluster;
+  /** Defaults to reading `threads.allow_rules`. */
+  allowRules?(project: string): Promise<AllowRule[]>;
+  /** The model provider for a thread; defaults to the inference gateway. Tests swap in a fake. */
+  provider?(thread: string, model: string): Provider;
+  leaseTtlMs?: number;
+  /** Close a session nothing runs in after this long. */
+  idleMs?: number;
+  now?(): number;
+  onReport?(report: Report): void;
+};
+
+type Row = {
+  thread_id: string;
+  session_id: string;
+  conversation_id: number;
+  project_id: string;
+  access: Access;
+  model: string | null;
+  status: ThreadStatus;
+};
+
+export class HostError extends Error {
+  constructor(
+    readonly status: 400 | 404 | 409 | 503,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/** The session is driven by another sidecar; forward the request to it. */
+export class HeldElsewhere extends Error {
+  constructor(
+    readonly session: string,
+    readonly holder: string,
+  ) {
+    super(`session ${session} is held by ${holder}`);
+  }
+}
+
+class OpenSession {
+  readonly threads = new Map<string, Row>();
+  readonly byConversation = new Map<number, string>();
+  readonly observed = new Map<number, () => void>();
+  renewTimer: ReturnType<typeof setInterval> | undefined;
+  lastBusy = Date.now();
+  closed = false;
+
+  constructor(
+    readonly id: string,
+    readonly harness: Harness,
+    readonly models: MutableModels,
+    readonly fence: Fence,
+  ) {}
+
+  add(row: Row) {
+    this.threads.set(row.thread_id, row);
+    this.byConversation.set(row.conversation_id, row.thread_id);
+  }
+}
+
+export class Host {
+  private readonly sessions = new Map<string, Promise<OpenSession>>();
+  private readonly listeners = new Map<string, Set<(event: HostEvent) => void>>();
+  private readonly statusWrites = new Map<string, ThreadStatus>();
+  private recoveryTimer: ReturnType<typeof setInterval> | undefined;
+  private stopped = false;
+
+  constructor(private readonly opts: HostOptions) {}
+
+  private now() {
+    return this.opts.now?.() ?? Date.now();
+  }
+
+  /** Look for sessions a dead sidecar left with work in them, and take them over (§14.10). */
+  startRecovery(intervalMs = 5_000) {
+    const tick = async () => {
+      if (this.stopped) return;
+      try {
+        for (const session of await orphaned(this.opts.sql)) {
+          if (!this.sessions.has(session)) await this.open(session).catch(() => undefined);
+        }
+        await this.closeIdle();
+      } catch (error) {
+        console.error("recovery:", error);
+      }
+    };
+    this.recoveryTimer = setInterval(tick, intervalMs);
+    void tick();
+  }
+
+  async stop() {
+    this.stopped = true;
+    if (this.recoveryTimer) clearInterval(this.recoveryTimer);
+    for (const id of [...this.sessions.keys()]) await this.closeSession(id, true);
+  }
+
+  // Sessions
+
+  private async row(thread: string): Promise<Row> {
+    const rows = await this.opts.sql<Row[]>`
+      select thread_id, session_id, conversation_id, project_id, access, model, status
+      from pi.threads where thread_id = ${thread}`;
+    if (rows[0] === undefined) throw new HostError(404, `no thread ${thread}`);
+    return rows[0];
+  }
+
+  /** The open session a thread lives in, claiming it if nobody holds it. */
+  private async sessionOf(thread: string): Promise<{ session: OpenSession; row: Row }> {
+    const row = await this.row(thread);
+    const session = await this.open(row.session_id);
+    const current = session.threads.get(thread);
+    if (current === undefined) {
+      // Created by another sidecar since this one opened the session.
+      session.add(row);
+      this.register(session, row);
+    }
+    return { session, row: session.threads.get(thread)! };
+  }
+
+  /** Whether this process drives the thread's session now. */
+  async holds(thread: string): Promise<boolean> {
+    const row = await this.row(thread);
+    return this.sessions.has(row.session_id);
+  }
+
+  private open(id: string): Promise<OpenSession> {
+    let opening = this.sessions.get(id);
+    if (opening === undefined) {
+      opening = this.openSession(id);
+      this.sessions.set(id, opening);
+      opening.catch(() => this.sessions.delete(id));
+    }
+    return opening;
+  }
+
+  private async openSession(id: string): Promise<OpenSession> {
+    const sql = this.opts.sql;
+    await sql`insert into pi.sessions (id) values (${id}) on conflict do nothing`;
+    const ttl = this.opts.leaseTtlMs ?? LEASE_TTL_MS;
+    const fence = await claim(sql, id, this.opts.holder, ttl);
+    if (fence === undefined) {
+      const [h] = await sql<{ holder: string }[]>`select holder from pi.leases where session_id = ${id}`;
+      throw new HeldElsewhere(id, h?.holder ?? "another sidecar");
+    }
+    const storage = await PostgresStorage.open(sql, id, fence);
+    const models = createModels();
+    let session!: OpenSession;
+    const registry = createRegistry();
+    registry.install(
+      machineTools({
+        thread: (conversationId) => {
+          const thread = session.byConversation.get(conversationId);
+          const row = thread === undefined ? undefined : session.threads.get(thread);
+          return row && ({ thread: row.thread_id, project: row.project_id, access: row.access } satisfies ThreadInfo);
+        },
+        cluster: (thread) => this.opts.cluster(thread),
+        allowRules: (project) => (this.opts.allowRules ?? ((p) => allowRules(sql, p)))(project),
+      }),
+    );
+    registry.install(defineExtension({ name: "anastro", sections: [section("anastro", () => MACHINES_PROMPT, { tag: false })] }));
+    const harness = await Harness.open(
+      storage,
+      {
+        models,
+        registry,
+        ...(this.opts.now ? { now: this.opts.now } : {}),
+        settings: { progress: { partialIntervalMs: 250, outputIntervalMs: 250 } },
+        onReport: (report) => {
+          this.opts.onReport?.(report);
+          if (report.kind === "storage_failed") void this.closeSession(id, false);
+        },
+      },
+      context,
+    );
+    session = new OpenSession(id, harness, models, fence);
+    for (const row of await sql<Row[]>`
+      select thread_id, session_id, conversation_id, project_id, access, model, status
+      from pi.threads where session_id = ${id}`) {
+      session.add(row);
+      this.register(session, row);
+    }
+    session.renewTimer = setInterval(
+      () =>
+        void renew(sql, id, fence, ttl)
+          .then((held) => {
+            if (!held) void this.closeSession(id, false);
+          })
+          .catch((error) => console.error(`renewing ${id}:`, error)),
+      Math.max(1_000, Math.floor(ttl / 4)),
+    );
+    void harness.closed.then(() => void this.closeSession(id, false));
+    harness.resume();
+    return session;
+  }
+
+  /** A thread's model provider, and a watch that keeps its status current. */
+  private register(session: OpenSession, row: Row) {
+    session.models.setProvider(this.providerFor(row));
+    this.observe(session, row.conversation_id);
+  }
+
+  private observe(session: OpenSession, conversationId: number) {
+    if (session.observed.has(conversationId)) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const changed = () => {
+      timer ??= setTimeout(() => {
+        timer = undefined;
+        const thread = session.byConversation.get(conversationId);
+        if (thread !== undefined) void this.refresh(session, thread).catch(() => undefined);
+      }, 50);
+    };
+    session.observed.set(conversationId, () => {});
+    void session.harness
+      .observeConversation(
+        conversationId as ConversationId,
+        {
+          advance: (call) => {
+            if (call.kind !== "value") return;
+            const thread = session.byConversation.get(conversationId);
+            if (thread !== undefined) this.emitEntries(thread, conversationId, call.value.entries);
+            changed();
+          },
+          end: () => {},
+        },
+        context,
+      )
+      .then((observation) => {
+        session.observed.set(conversationId, () => observation.detach());
+        const thread = session.byConversation.get(conversationId);
+        if (thread !== undefined) this.emitEntries(thread, conversationId, observation.value.entries);
+        changed();
+      })
+      .catch(() => session.observed.delete(conversationId));
+  }
+
+  private lastEntry = new Map<string, number>();
+
+  private emitEntries(thread: string, conversationId: number, entries: readonly EntryRecord[]) {
+    const last = this.lastEntry.get(thread) ?? 0;
+    let newest = last;
+    for (const entry of entries) {
+      if (entry.id <= last) continue;
+      newest = Math.max(newest, entry.id);
+      this.emit(thread, { type: "entry", data: { conversation_id: conversationId, entry } });
+    }
+    this.lastEntry.set(thread, newest);
+  }
+
+  /** Recompute a thread's status, publish it, and store it for apid's lists. */
+  private async refresh(session: OpenSession, thread: string): Promise<ThreadState> {
+    const row = session.threads.get(thread)!;
+    const conversationId = row.conversation_id as ConversationId;
+    const live = (await session.harness.snapshot(LiveDoc, conversationId, context)) as LiveState | undefined;
+    const approvals = (await session.harness.snapshot(ApprovalsDoc, conversationId, context)) as ApprovalsState | undefined;
+    if (live?.run !== undefined) session.lastBusy = Date.now();
+    const state = await this.stateOf(row, live, approvals);
+    if (this.statusWrites.get(thread) !== state.status) {
+      this.statusWrites.set(thread, state.status);
+      row.status = state.status;
+      await this.opts.sql`
+        update pi.threads set status = ${state.status}, updated_at = now()
+        where thread_id = ${thread} and status <> 'archived'`;
+    }
+    this.emit(thread, { type: "status", data: state });
+    if (live !== undefined) this.emit(thread, { type: "live", data: { conversation_id: row.conversation_id, live } });
+    return state;
+  }
+
+  private async stateOf(row: Row, live: LiveState | undefined, approvals: ApprovalsState | undefined): Promise<ThreadState> {
+    const running = new Set((live?.tools ?? []).filter((t) => t.status !== "done").map((t) => t.callId));
+    // An approval whose call no longer runs (a restart interrupted it) isn't waiting for anyone.
+    const waiting = pending(approvals).filter((a) => running.has(a.callId));
+    const status: ThreadStatus =
+      row.status === "archived"
+        ? "archived"
+        : waiting.length > 0
+          ? "waiting"
+          : live?.run !== undefined
+            ? "running"
+            : live?.runFailure !== undefined
+              ? "failed"
+              : "idle";
+    const branches = await this.opts.sql<{ conversation_id: number; left_at_entry: number }[]>`
+      select conversation_id, left_at_entry from pi.branches where thread_id = ${row.thread_id} order by created_at`;
+    return {
+      thread_id: row.thread_id,
+      session_id: row.session_id,
+      conversation_id: row.conversation_id,
+      status,
+      ...(live?.runFailure ? { run_failure: live.runFailure.reason } : {}),
+      pending_approvals: waiting,
+      branches: [...branches],
+    };
+  }
+
+  private async closeSession(id: string, releaseLease: boolean) {
+    const opening = this.sessions.get(id);
+    if (opening === undefined) return;
+    this.sessions.delete(id);
+    const session = await opening.catch(() => undefined);
+    if (session === undefined || session.closed) return;
+    session.closed = true;
+    if (session.renewTimer) clearInterval(session.renewTimer);
+    for (const detach of session.observed.values()) detach();
+    await session.harness.close(context).catch(() => undefined);
+    if (releaseLease) await release(this.opts.sql, id, session.fence).catch(() => undefined);
+    for (const thread of session.threads.keys()) this.statusWrites.delete(thread);
+  }
+
+  /** Close sessions nothing has run in for `idleMs`, so memory follows the active threads. */
+  private async closeIdle() {
+    const idleMs = this.opts.idleMs ?? 10 * 60_000;
+    for (const [id, opening] of this.sessions) {
+      const session = await opening.catch(() => undefined);
+      if (session === undefined) continue;
+      const busy = [...session.threads.values()].some((r) => r.status === "running" || r.status === "waiting");
+      if (!busy && Date.now() - session.lastBusy > idleMs) await this.closeSession(id, true);
+    }
+  }
+
+  // Threads
+
+  /** Create a thread in a new session, and start it on `message` if given. Idempotent per thread ID. */
+  async create(req: {
+    thread_id: string;
+    project_id: string;
+    access: Access;
+    model?: string;
+    message?: string;
+    request_id?: string;
+  }): Promise<ThreadState> {
+    const existing = await this.opts.sql<{ n: number }[]>`select 1 as n from pi.threads where thread_id = ${req.thread_id}`;
+    if (existing.length === 0) {
+      const sessionId = crypto.randomUUID();
+      await this.opts.sql`insert into pi.sessions (id) values (${sessionId})`;
+      const session = await this.open(sessionId);
+      const model = req.model ?? this.opts.defaultModel;
+      const row: Row = {
+        thread_id: req.thread_id,
+        session_id: sessionId,
+        conversation_id: 0,
+        project_id: req.project_id,
+        access: req.access,
+        model,
+        status: "idle",
+      };
+      session.models.setProvider(this.providerFor(row));
+      const root = await session.harness.root(context, { agent: { model: { provider: providerId(req.thread_id), modelId: model } } });
+      row.conversation_id = root.id;
+      await this.opts.sql`
+        insert into pi.threads (thread_id, session_id, conversation_id, project_id, access, model)
+        values (${row.thread_id}, ${sessionId}, ${root.id}, ${row.project_id}, ${row.access}, ${model})`;
+      session.add(row);
+      this.register(session, row);
+    }
+    if (req.message !== undefined) {
+      await this.submit(req.thread_id, { message: req.message, mode: "queue", request_id: req.request_id ?? `create:${req.thread_id}` });
+    }
+    return this.state(req.thread_id);
+  }
+
+  private providerFor(row: Row): Provider {
+    const model = row.model ?? this.opts.defaultModel;
+    return (
+      this.opts.provider?.(row.thread_id, model) ??
+      gatewayProvider({ thread: row.thread_id, gateway: this.opts.gateway, model, token: (t) => this.opts.token(t, false) })
+    );
+  }
+
+  private async conversation(session: OpenSession, row: Row): Promise<Conversation> {
+    const conversation = await session.harness.conversation(row.conversation_id as ConversationId, context);
+    if (conversation === undefined) throw new HostError(404, `thread ${row.thread_id} has no conversation`);
+    return conversation;
+  }
+
+  private notArchived(row: Row) {
+    if (row.status === "archived") throw new HostError(409, `thread ${row.thread_id} is archived`);
+  }
+
+  /**
+   * Send a message (§14.6). `queue` runs after the current work (or now, when idle); `next_round` joins the running
+   * work after the current tool round; `interrupt` also aborts the tool calls running now, so a running `bash` is
+   * interrupted and recorded as such, then delivers the message.
+   */
+  async submit(thread: string, req: { message: string; mode: SteerMode; request_id?: string }): Promise<{ submission_id: number }> {
+    const { session, row } = await this.sessionOf(thread);
+    this.notArchived(row);
+    const conversation = await this.conversation(session, row);
+    const submission = await conversation.submit(
+      {
+        type: "input",
+        content: req.message,
+        whenBusy: req.mode === "queue" ? "followUp" : "steer",
+        ...(req.request_id ? { requestId: req.request_id } : {}),
+      },
+      context,
+    );
+    if (req.mode === "interrupt") await this.interruptTools(session, row);
+    session.lastBusy = Date.now();
+    return { submission_id: submission.id };
+  }
+
+  private async interruptTools(session: OpenSession, row: Row) {
+    const live = (await session.harness.snapshot(LiveDoc, row.conversation_id as ConversationId, context)) as LiveState | undefined;
+    for (const tool of live?.tools ?? []) {
+      if (tool.taskId !== undefined && tool.status !== "done") await session.harness.abortTask(tool.taskId, context);
+    }
+  }
+
+  /** Continue a run that ended without an answer (`/retry`). */
+  async retry(thread: string): Promise<{ submission_id: number }> {
+    const { session, row } = await this.sessionOf(thread);
+    this.notArchived(row);
+    const conversation = await this.conversation(session, row);
+    try {
+      const submission = await conversation.submit({ type: "continue" }, context);
+      return { submission_id: submission.id };
+    } catch (error) {
+      if ((error as Error).name === "ConversationBusy") throw new HostError(409, "the thread is busy");
+      throw error;
+    }
+  }
+
+  /** Stop the thread's current work and withdraw what was queued. */
+  async abort(thread: string): Promise<ThreadState> {
+    const { session, row } = await this.sessionOf(thread);
+    await (await this.conversation(session, row)).abort(context);
+    return this.refresh(session, thread);
+  }
+
+  async archive(thread: string): Promise<ThreadState> {
+    const { session, row } = await this.sessionOf(thread);
+    await (await this.conversation(session, row)).abort(context);
+    row.status = "archived";
+    await this.opts.sql`update pi.threads set status = 'archived', updated_at = now() where thread_id = ${thread}`;
+    return this.refresh(session, thread);
+  }
+
+  async decide(
+    thread: string,
+    approval: string,
+    req: { decision: "approved" | "denied"; decided_by: string },
+  ): Promise<Approval> {
+    const { session, row } = await this.sessionOf(thread);
+    const conversation = await this.conversation(session, row);
+    try {
+      const decided = await decide(conversation, approval, req.decision, req.decided_by, this.now(), context);
+      await this.refresh(session, thread);
+      return decided;
+    } catch (error) {
+      if (error instanceof UnknownApproval) throw new HostError(409, error.message);
+      throw error;
+    }
+  }
+
+  /**
+   * Roll the thread's log back to `to_entry` (§14.7): stop its work, fork its branch (or the side branch
+   * `conversation_id` names, to roll forward) at the entry, and make the fork current. The abandoned entries stay
+   * a side branch.
+   */
+  async rollback(thread: string, req: { to_entry: number; conversation_id?: number }): Promise<ThreadState & { previous_conversation_id: number }> {
+    const { session, row } = await this.sessionOf(thread);
+    this.notArchived(row);
+    const current = await this.conversation(session, row);
+    const sourceId = req.conversation_id ?? row.conversation_id;
+    if (sourceId !== row.conversation_id) {
+      const known = await this.opts.sql`
+        select 1 from pi.branches where thread_id = ${thread} and conversation_id = ${sourceId}`;
+      if (known.length === 0) throw new HostError(404, `conversation ${sourceId} isn't a branch of thread ${thread}`);
+    }
+    const source = await session.harness.conversation(sourceId as ConversationId, context);
+    if (source === undefined) throw new HostError(404, `no conversation ${sourceId}`);
+    const visible = await source.entries({ minEntryId: req.to_entry as EntryId, maxEntryId: req.to_entry as EntryId }, 1, undefined, context);
+    if (visible.items.length === 0) throw new HostError(400, `entry ${req.to_entry} isn't in that branch`);
+    await current.abort(context);
+    const fork = await source.fork(req.to_entry as EntryId, { ownership: { kind: "ownerless" } }, context);
+    const previous = row.conversation_id;
+    await this.opts.sql.begin(async (tx) => {
+      await tx`update pi.threads set conversation_id = ${fork.id}, updated_at = now() where thread_id = ${thread}`;
+      await tx`
+        insert into pi.branches (thread_id, conversation_id, left_at_entry)
+        values (${thread}, ${previous}, ${req.to_entry}) on conflict do nothing`;
+      await tx`delete from pi.branches where thread_id = ${thread} and conversation_id = ${fork.id}`;
+    });
+    session.byConversation.delete(previous);
+    row.conversation_id = fork.id;
+    session.byConversation.set(fork.id, thread);
+    this.lastEntry.delete(thread);
+    this.observe(session, fork.id);
+    return { ...(await this.refresh(session, thread)), previous_conversation_id: previous };
+  }
+
+  /** A new thread from this one's log up to `at_entry` (§14.7), in the same session. */
+  async fork(thread: string, req: { at_entry: number; thread_id: string; model?: string }): Promise<ThreadState> {
+    const { session, row } = await this.sessionOf(thread);
+    const existing = await this.opts.sql`select 1 from pi.threads where thread_id = ${req.thread_id}`;
+    if (existing.length > 0) return this.state(req.thread_id);
+    const source = await this.conversation(session, row);
+    const visible = await source.entries({ minEntryId: req.at_entry as EntryId, maxEntryId: req.at_entry as EntryId }, 1, undefined, context);
+    if (visible.items.length === 0) throw new HostError(400, `entry ${req.at_entry} isn't in thread ${thread}`);
+    const model = req.model ?? row.model ?? this.opts.defaultModel;
+    const child: Row = { ...row, thread_id: req.thread_id, model, status: "idle", conversation_id: 0 };
+    session.models.setProvider(this.providerFor(child));
+    const fork = await source.fork(
+      req.at_entry as EntryId,
+      { ownership: { kind: "ownerless" }, agent: { model: { provider: providerId(req.thread_id), modelId: model } } },
+      context,
+    );
+    child.conversation_id = fork.id;
+    await this.opts.sql`
+      insert into pi.threads (thread_id, session_id, conversation_id, project_id, access, model)
+      values (${child.thread_id}, ${row.session_id}, ${fork.id}, ${child.project_id}, ${child.access}, ${model})`;
+    session.add(child);
+    this.register(session, child);
+    return this.state(req.thread_id);
+  }
+
+  /** The thread's state, from the open session when this sidecar holds it, else from Postgres. */
+  async state(thread: string): Promise<ThreadState> {
+    const row = await this.row(thread);
+    const opening = this.sessions.get(row.session_id);
+    if (opening !== undefined) {
+      const session = await opening;
+      if (!session.threads.has(thread)) {
+        session.add(row);
+        this.register(session, row);
+      }
+      return this.refresh(session, thread);
+    }
+    const storage = await PostgresStorage.open(this.opts.sql, row.session_id);
+    const live = await readDoc<LiveState>(storage, "pi.live", row.conversation_id);
+    const approvals = await readDoc<ApprovalsState>(storage, "anastro.approvals", row.conversation_id);
+    await storage.close(context);
+    return this.stateOf(row, live, approvals);
+  }
+
+  /**
+   * A page of the thread's log read from Postgres: newest first before `before`, or oldest first after `after`.
+   * `conversation_id` picks a side branch.
+   */
+  async entries(
+    thread: string,
+    req: { before?: number; after?: number; limit: number; conversation_id?: number },
+  ): Promise<{ entries: { conversation_id: number; entry: EntryRecord }[]; next_before?: number; next_after?: number }> {
+    const row = await this.row(thread);
+    const conversationId = req.conversation_id ?? row.conversation_id;
+    if (conversationId !== row.conversation_id) {
+      const known = await this.opts.sql`
+        select 1 from pi.branches where thread_id = ${thread} and conversation_id = ${conversationId}`;
+      if (known.length === 0) throw new HostError(404, `conversation ${conversationId} isn't a branch of thread ${thread}`);
+    }
+    const storage = await PostgresStorage.open(this.opts.sql, row.session_id);
+    try {
+      const ascending = req.after !== undefined;
+      const page = await storage.scanEntries(
+        {
+          conversationId: conversationId as ConversationId,
+          order: ascending ? "ascending" : "descending",
+          ...(req.before !== undefined ? { maxEntryId: (req.before - 1) as EntryId } : {}),
+          ...(req.after !== undefined ? { minEntryId: (req.after + 1) as EntryId } : {}),
+        },
+        req.limit,
+        undefined,
+        context,
+      );
+      const entries = page.items.map((entry) => ({ conversation_id: conversationId, entry }));
+      const last = page.items.at(-1);
+      if (page.next === undefined || last === undefined) return { entries };
+      return ascending ? { entries, next_after: last.id } : { entries, next_before: last.id };
+    } finally {
+      await storage.close(context);
+    }
+  }
+
+  // Events
+
+  /** Subscribe to a thread's events: new entries, live progress, status. Opens its session when nobody holds it. */
+  async subscribe(thread: string, listener: (event: HostEvent) => void): Promise<() => void> {
+    let set = this.listeners.get(thread);
+    if (set === undefined) {
+      set = new Set();
+      this.listeners.set(thread, set);
+    }
+    set.add(listener);
+    const unsubscribe = () => {
+      set.delete(listener);
+      if (set.size === 0) this.listeners.delete(thread);
+    };
+    try {
+      const { session } = await this.sessionOf(thread);
+      listener({ type: "status", data: await this.refresh(session, thread) });
+    } catch (error) {
+      if (!(error instanceof HeldElsewhere)) {
+        unsubscribe();
+        throw error;
+      }
+      // Another sidecar drives it: follow what it stores.
+      return this.follow(thread, listener, unsubscribe);
+    }
+    return unsubscribe;
+  }
+
+  private async follow(thread: string, listener: (event: HostEvent) => void, unsubscribe: () => void) {
+    let status = await this.state(thread);
+    listener({ type: "status", data: status });
+    let after: number = (await this.entries(thread, { limit: 1 })).entries[0]?.entry.id ?? 0;
+    let stopped = false;
+    const poll = async () => {
+      while (!stopped) {
+        await new Promise((r) => setTimeout(r, 1_000));
+        if (stopped) return;
+        try {
+          const page = await this.entries(thread, { after, limit: 100 });
+          for (const e of page.entries) {
+            after = Math.max(after, e.entry.id);
+            listener({ type: "entry", data: e });
+          }
+          const next = await this.state(thread);
+          if (JSON.stringify(next) !== JSON.stringify(status)) listener({ type: "status", data: (status = next) });
+        } catch {
+          // Try again on the next tick.
+        }
+      }
+    };
+    void poll();
+    return () => {
+      stopped = true;
+      unsubscribe();
+    };
+  }
+
+  private emit(thread: string, event: HostEvent) {
+    for (const listener of this.listeners.get(thread) ?? []) {
+      try {
+        listener(event);
+      } catch {
+        // A listener's failure is its own.
+      }
+    }
+  }
+}
+
+export type HostEvent =
+  | { type: "entry"; data: { conversation_id: number; entry: EntryRecord } }
+  | { type: "live"; data: { conversation_id: number; live: LiveState } }
+  | { type: "status"; data: ThreadState };
+
+async function readDoc<T>(storage: PostgresStorage, kind: string, conversationId: number): Promise<T | undefined> {
+  const record = await storage.findDocument(
+    { kind, scope: { kind: "conversation", conversationId: conversationId as ConversationId } },
+    "current",
+    context as Context,
+  );
+  if (record === undefined) return undefined;
+  return (await storage.document(record.id, "current", context))?.value as T | undefined;
+}
+
+async function allowRules(sql: Sql, project: string): Promise<AllowRule[]> {
+  return [...(await sql<AllowRule[]>`select tool, pattern from threads.allow_rules where project_id = ${project}`)];
+}
+

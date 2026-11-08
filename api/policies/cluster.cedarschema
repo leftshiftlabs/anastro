@@ -6,6 +6,7 @@
     entity Node in [Role];
     entity Operator in [Role];
     entity Runner in [Role];
+    entity Agents in [Role];
     entity Anonymous;
     entity Cluster;
     entity Org {
@@ -41,7 +42,7 @@
   project_editor?: Group,
   project_viewer?: Group,
 };
-    entity Thread in [Project] {
+    entity Thread in [Project, Role] {
       org_owner?: Group,
   org_admin?: Group,
   org_member?: Group,
@@ -51,7 +52,9 @@
   project_viewer?: Group,
 };
     
-action "approve_device_login",
+action "abort_thread",
+  "approve_device_login",
+  "archive_thread",
   "attach_machine",
   "bash",
   "cluster_audit",
@@ -59,15 +62,19 @@ action "approve_device_login",
   "create_inference_token",
   "create_machine",
   "create_org",
+  "create_thread",
+  "decide_approval",
   "destroy_machine",
   "detach_machine",
   "device_login_status",
+  "fork_thread",
   "fs_reindex",
   "fs_status",
   "get_host",
   "get_inference_account",
   "get_inference_login",
   "get_machine",
+  "get_thread",
   "health",
   "inference_anthropic_messages",
   "inference_chat_completions",
@@ -85,22 +92,31 @@ action "approve_device_login",
   "list_nodes",
   "list_orgs",
   "list_projects",
+  "list_threads",
   "machine_terminal",
+  "mint_thread_token",
   "reauth_inference_account",
   "remove_inference_account",
   "resume_machine",
+  "retry_thread",
   "revoke_device",
   "revoke_inference_token",
+  "rollback_thread",
+  "send_message",
   "set_default_inference_account",
   "signal_machine",
   "spin_down_machine",
   "start_device_login",
+  "steer_thread",
+  "take_over_thread",
   "test_inference_account",
+  "thread_entries",
+  "thread_events",
   "uncordon_host",
   "update_inference_account",
   "version",
   "whoami" appliesTo {
-  principal: [User, ServiceAccount, Node, Operator, Runner, Anonymous],
+  principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
   resource: [Cluster],
 };
 
@@ -115,7 +131,7 @@ action "create_org_service_account",
   "remove_org_member",
   "rename_org",
   "set_org_member" appliesTo {
-  principal: [User, ServiceAccount, Node, Operator, Runner, Anonymous],
+  principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
   resource: [Org],
 };
 
@@ -127,7 +143,7 @@ action "create_project_service_account",
   "remove_project_member",
   "rename_project",
   "set_project_member" appliesTo {
-  principal: [User, ServiceAccount, Node, Operator, Runner, Anonymous],
+  principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
   resource: [Project],
 };
 
@@ -135,6 +151,6 @@ action "create_service_account_token",
   "delete_service_account",
   "get_service_account",
   "revoke_service_account_tokens" appliesTo {
-  principal: [User, ServiceAccount, Node, Operator, Runner, Anonymous],
+  principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
   resource: [ServiceAccount],
 };

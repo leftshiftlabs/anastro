@@ -11,6 +11,7 @@ mod nodes;
 mod orgs;
 mod system;
 mod terminal;
+pub mod threads;
 
 use anastro_db::Db;
 use axum::http::StatusCode;
@@ -33,6 +34,7 @@ use crate::{ApiError, AppState};
         (name = "fs", description = "Workspace filesystem GC and restores (§13)"),
         (name = "machines", description = "Machines: sandboxes with their own workspace (§14)"),
         (name = "hosts", description = "Worker hosts machines run on"),
+        (name = "threads", description = "Threads: conversations run by the agents sidecar (§14)"),
     ),
     components(schemas(anastro_api_types::Problem))
 )]
@@ -47,6 +49,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(inference::router())
         .merge(fs::router())
         .merge(machines::router())
+        .merge(threads::router())
 }
 
 pub(crate) fn db(state: &AppState) -> Result<&Db, ApiError> {

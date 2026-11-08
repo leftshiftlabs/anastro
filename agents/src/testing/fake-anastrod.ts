@@ -1,0 +1,113 @@
+// An in-memory anastrod for the sidecar's tests (§16.3): the machine API of
+// §15.5, in the fields the tools read, recording each call.
+import { anastrod, type Cluster } from "../anastrod/client";
+
+/** The machine fields the tools read; the fake keeps no more. */
+export type FakeMachine = {
+  id: string;
+  name: string;
+  project: string;
+  state: string;
+  host?: string | null;
+  thread?: string | null;
+  head?: string | null;
+};
+type FakeBash = {
+  exit_code: number | null;
+  output: string;
+  fs_before?: string | null;
+  fs_after?: string | null;
+  interrupted?: boolean;
+};
+
+export type Call = { method: string; path: string; body: unknown; headers: Record<string, string> };
+
+export class FakeAnastrod {
+  readonly machines = new Map<string, FakeMachine>();
+  readonly calls: Call[] = [];
+  /** Recorded bash results by idempotency key, as apid keeps them. */
+  readonly results = new Map<string, FakeBash>();
+  executions = 0;
+  /** What a bash command does; may wait on `signal` (an interrupt aborts the request). */
+  bash: (cmd: string, signal: AbortSignal | null) => Promise<FakeBash> = async (cmd) => ({
+    exit_code: 0,
+    output: `ran ${cmd}\n`,
+    fs_before: "snap-1",
+    fs_after: "snap-2",
+  });
+  private seq = 0;
+
+  client(thread: string, token = `token-${thread}`): Cluster {
+    return anastrod({
+      baseUrl: "http://anastrod.test",
+      token: async () => token,
+      fetch: ((input: Request) => this.handle(input)) as unknown as typeof fetch,
+    });
+  }
+
+  private json(status: number, body: unknown) {
+    return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  }
+
+  private async handle(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const body = request.method === "GET" || request.method === "DELETE" ? undefined : await request.json().catch(() => undefined);
+    const headers = Object.fromEntries(request.headers.entries());
+    this.calls.push({ method: request.method, path: url.pathname + url.search, body, headers });
+    const parts = url.pathname.split("/").filter(Boolean); // v1 machines {id} {action}
+    if (parts[0] !== "v1" || parts[1] !== "machines") return this.json(404, { detail: "not found" });
+    const id = parts[2];
+    const action = parts[3];
+    if (id === undefined) {
+      if (request.method === "GET") {
+        const project = url.searchParams.get("project");
+        return this.json(200, [...this.machines.values()].filter((m) => !project || m.project === project));
+      }
+      const b = body as { project: string; name?: string; thread?: string };
+      const m: FakeMachine = {
+        id: crypto.randomUUID(),
+        name: b.name ?? `m${++this.seq}`,
+        project: b.project,
+        state: "running",
+        host: "cp1",
+        thread: b.thread ?? null,
+        head: null,
+      };
+      this.machines.set(m.id, m);
+      return this.json(201, m);
+    }
+    const m = this.machines.get(id);
+    if (m === undefined) return this.json(404, { detail: `no machine ${id}` });
+    switch (action) {
+      case undefined:
+        if (request.method === "DELETE") m.state = "destroyed";
+        return this.json(200, m);
+      case "attach":
+        m.thread = (body as { thread: string }).thread;
+        return this.json(200, m);
+      case "detach":
+        m.thread = null;
+        return this.json(200, m);
+      case "spin-down":
+        m.state = "stopped";
+        return this.json(200, m);
+      case "bash": {
+        const key = headers["idempotency-key"] ?? "";
+        const recorded = this.results.get(key);
+        if (recorded) return this.json(200, recorded);
+        this.executions++;
+        const result = await this.bash((body as { cmd: string }).cmd, request.signal);
+        this.results.set(key, result);
+        m.head = result.fs_after ?? m.head;
+        return this.json(200, result);
+      }
+      case "checkpoint":
+        return this.json(200, { fs_id: `snap-${++this.seq}` });
+      case "restore":
+        m.head = (body as { fs_id: string }).fs_id;
+        return this.json(200, m);
+      default:
+        return this.json(404, { detail: "not found" });
+    }
+  }
+}

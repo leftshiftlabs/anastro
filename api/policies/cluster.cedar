@@ -1,7 +1,15 @@
 // Generated from the x-roles in api/openapi/cluster.json by `cargo xtask codegen`. Do not edit.
 
+@id("abort_thread:authenticated")
+permit (principal, action == Action::"abort_thread", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("approve_device_login:authenticated")
 permit (principal, action == Action::"approve_device_login", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("archive_thread:authenticated")
+permit (principal, action == Action::"archive_thread", resource)
 when { principal is User || principal is ServiceAccount };
 
 @id("attach_machine:authenticated")
@@ -50,6 +58,14 @@ when { resource has org_admin && principal in resource.org_admin };
 permit (principal, action == Action::"create_service_account_token", resource)
 when { resource has project_owner && principal in resource.project_owner };
 
+@id("create_thread:authenticated")
+permit (principal, action == Action::"create_thread", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("decide_approval:authenticated")
+permit (principal, action == Action::"decide_approval", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("delete_org:org:owner")
 permit (principal, action == Action::"delete_org", resource)
 when { resource has org_owner && principal in resource.org_owner };
@@ -76,6 +92,10 @@ when { principal is User || principal is ServiceAccount };
 
 @id("device_login_status:public")
 permit (principal, action == Action::"device_login_status", resource);
+
+@id("fork_thread:authenticated")
+permit (principal, action == Action::"fork_thread", resource)
+when { principal is User || principal is ServiceAccount };
 
 @id("fs_reindex:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"fs_reindex", resource);
@@ -116,6 +136,10 @@ when { resource has org_admin && principal in resource.org_admin };
 @id("get_service_account:project:viewer")
 permit (principal, action == Action::"get_service_account", resource)
 when { resource has project_viewer && principal in resource.project_viewer };
+
+@id("get_thread:authenticated")
+permit (principal, action == Action::"get_thread", resource)
+when { principal is User || principal is ServiceAccount };
 
 @id("health:public")
 permit (principal, action == Action::"health", resource);
@@ -195,9 +219,16 @@ when { resource has project_viewer && principal in resource.project_viewer };
 permit (principal, action == Action::"list_projects", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("list_threads:authenticated")
+permit (principal, action == Action::"list_threads", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("machine_terminal:authenticated")
 permit (principal, action == Action::"machine_terminal", resource)
 when { principal is User || principal is ServiceAccount };
+
+@id("mint_thread_token:agents")
+permit (principal in Role::"agents", action == Action::"mint_thread_token", resource);
 
 @id("org_audit:org:admin")
 permit (principal, action == Action::"org_audit", resource)
@@ -231,6 +262,10 @@ when { resource has project_owner && principal in resource.project_owner };
 permit (principal, action == Action::"resume_machine", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("retry_thread:authenticated")
+permit (principal, action == Action::"retry_thread", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("revoke_device:authenticated")
 permit (principal, action == Action::"revoke_device", resource)
 when { principal is User || principal is ServiceAccount };
@@ -246,6 +281,14 @@ when { resource has org_admin && principal in resource.org_admin };
 @id("revoke_service_account_tokens:project:owner")
 permit (principal, action == Action::"revoke_service_account_tokens", resource)
 when { resource has project_owner && principal in resource.project_owner };
+
+@id("rollback_thread:authenticated")
+permit (principal, action == Action::"rollback_thread", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("send_message:authenticated")
+permit (principal, action == Action::"send_message", resource)
+when { principal is User || principal is ServiceAccount };
 
 @id("set_default_inference_account:authenticated")
 permit (principal, action == Action::"set_default_inference_account", resource)
@@ -270,8 +313,24 @@ when { principal is User || principal is ServiceAccount };
 @id("start_device_login:public")
 permit (principal, action == Action::"start_device_login", resource);
 
+@id("steer_thread:authenticated")
+permit (principal, action == Action::"steer_thread", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("take_over_thread:authenticated")
+permit (principal, action == Action::"take_over_thread", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("test_inference_account:authenticated")
 permit (principal, action == Action::"test_inference_account", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("thread_entries:authenticated")
+permit (principal, action == Action::"thread_entries", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("thread_events:authenticated")
+permit (principal, action == Action::"thread_events", resource)
 when { principal is User || principal is ServiceAccount };
 
 @id("uncordon_host:cluster:operator")

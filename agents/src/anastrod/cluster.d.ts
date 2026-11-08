@@ -1013,6 +1013,265 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/threads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A project's threads, newest first. */
+        get: operations["list_threads"];
+        put?: never;
+        /** Start a thread in a project. It has no machines until it (or you) makes or attaches one (§14.1). */
+        post: operations["create_thread"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A thread with its live state: status, pending approvals, side branches. */
+        get: operations["get_thread"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/abort": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stop the thread's current work and withdraw what was queued. */
+        post: operations["abort_thread"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/approvals/{approval}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Decide on a pending approval (§14.6). A person with at least `editor` on
+         *     the project decides, never a thread (§18.6); `remember` adds a project
+         *     "always allow" rule for the command, which takes `owner`.
+         */
+        post: operations["decide_approval"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Archive a thread: its work stops and its tokens are revoked (§14.2). */
+        post: operations["archive_thread"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/entries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A page of the thread's log, including side branches by `branch` (§15.5). */
+        get: operations["thread_entries"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The thread's events as Server-Sent Events: `entry` (a new log entry:
+         *     `{conversation_id, entry}`), `live` (streaming model output and running
+         *     tool output) and `status` (the `AgentsThreadState` the sidecar reports).
+         */
+        get: operations["thread_events"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/fork": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * A new thread from this one's log up to an entry (§14.7), acting as you.
+         *     Returns the machines attached at that entry and their snapshots, for
+         *     recreating them for the new thread.
+         */
+        post: operations["fork_thread"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Send a message. It starts work if the thread is idle, and runs after the current work otherwise. */
+        post: operations["send_message"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Continue a run that ended without an answer (a model error, a crash, a turn limit). */
+        post: operations["retry_thread"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Roll the conversation back to an entry (§14.7). The entries after it stay
+         *     a side branch, which `branch` rolls forward onto. Returns each machine's
+         *     snapshot as of the entry, for restoring the machines.
+         */
+        post: operations["rollback_thread"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/steer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Steer the running work (§14.6): after the current tool round, interrupting it, or queued. */
+        post: operations["steer_thread"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/takeover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Take the thread over: from now on it, and its machines, act as you (§18.6). */
+        post: operations["take_over_thread"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * A thread token (§17.4) for the agents sidecar, which calls the cluster API
+         *     and the inference gateway with it while it drives the thread. Only the
+         *     sidecar's socket reaches this.
+         */
+        post: operations["mint_thread_token"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/version": {
         parameters: {
             query?: never;
@@ -1035,6 +1294,22 @@ export interface components {
     schemas: {
         /** @enum {string} */
         AccountStatus: "active" | "needs_reauth" | "limited" | "not_eligible" | "revoked";
+        Approval: {
+            args: Record<string, never>;
+            decided_by?: string | null;
+            id: string;
+            /**
+             * Format: int64
+             * @description Milliseconds since the epoch.
+             */
+            requested_at: number;
+            status: components["schemas"]["ApprovalStatus"];
+            /** @description What is being approved: the command, or the machine and action. */
+            summary: string;
+            tool: string;
+        };
+        /** @enum {string} */
+        ApprovalStatus: "pending" | "approved" | "denied";
         ApproveDevice: {
             code: string;
             /**
@@ -1120,6 +1395,15 @@ export interface components {
             /** Format: int32 */
             signal?: number | null;
         };
+        Branch: {
+            /** Format: int64 */
+            conversation_id: number;
+            /**
+             * Format: int64
+             * @description The entry the thread was rolled back to when it left this branch.
+             */
+            left_at_entry: number;
+        };
         /** @enum {string} */
         ComponentStatus: "ok" | "down" | "disabled";
         CreateMachine: {
@@ -1180,6 +1464,16 @@ export interface components {
              */
             ttl_seconds?: number | null;
         };
+        CreateThread: {
+            access?: components["schemas"]["ThreadAccess"] | null;
+            /** @description Start the thread on this message. */
+            message?: string | null;
+            /** @description The model to ask the inference gateway for; the sidecar's default otherwise. */
+            model?: string | null;
+            /** Format: uuid */
+            project: string;
+            title?: string;
+        };
         /** @description `POST /v1/inference/tokens`: a personal gateway token (§17.4). */
         CreateToken: {
             /** @description Accounts it may use, in order; default: any in the org. */
@@ -1200,6 +1494,13 @@ export interface components {
         };
         /** @enum {string} */
         CreatorKind: "user" | "thread" | "service_account";
+        DecideApproval: {
+            decision: components["schemas"]["Decision"];
+            /** @description Always allow this command (or action) in the project. Project owners only. */
+            remember?: boolean;
+        };
+        /** @enum {string} */
+        Decision: "approve" | "deny";
         /** @enum {string} */
         DesiredMachineState: "running" | "stopped" | "destroyed";
         Device: {
@@ -1238,6 +1539,16 @@ export interface components {
             flake: string;
             /** @enum {string} */
             kind: "nix";
+        };
+        Fork: {
+            /** Format: int64 */
+            at_entry: number;
+            title?: string | null;
+        };
+        Forked: {
+            /** @description The machines attached at `at_entry` and their snapshots, to recreate for the new thread (§14.7). */
+            machines: components["schemas"]["MachineAtEntry"][];
+            thread: components["schemas"]["ThreadDetail"];
         };
         /** @description DWFS GC and restore state (§13.12, §13.14), on the cluster API. */
         FsStatus: {
@@ -1456,6 +1767,14 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
         };
+        /** @description A machine's files as of an entry: its latest checkpoint link at or before it (§14.5). */
+        MachineAtEntry: {
+            /** Format: int64 */
+            entry: number;
+            /** Format: uuid */
+            machine: string;
+            snapshot: string;
+        };
         MachineResources: {
             /** Format: int32 */
             cpus: number;
@@ -1562,6 +1881,30 @@ export interface components {
         RenameProject: {
             name: string;
         };
+        Rollback: {
+            /**
+             * Format: int64
+             * @description A side branch to roll forward onto (`branches[].conversation_id`); the current branch by default.
+             */
+            branch?: number | null;
+            /** Format: int64 */
+            to_entry: number;
+        };
+        RolledBack: {
+            /** @description Each machine's snapshot as of `to_entry`, to restore (§14.7). */
+            machines: components["schemas"]["MachineAtEntry"][];
+            /**
+             * Format: int64
+             * @description The branch the thread left, now a side branch.
+             */
+            previous_conversation_id: number;
+            thread: components["schemas"]["ThreadDetail"];
+        };
+        SendMessage: {
+            message: string;
+            /** @description Retries with the same ID are admitted once. */
+            request_id?: string | null;
+        };
         ServiceAccount: {
             /** Format: date-time */
             created_at: string;
@@ -1606,6 +1949,17 @@ export interface components {
             /** @description Shown to the approver and in the device list. */
             name: string;
         };
+        Steer: {
+            message: string;
+            mode?: components["schemas"]["SteerMode"];
+            request_id?: string | null;
+        };
+        /** @enum {string} */
+        SteerMode: "next_round" | "interrupt" | "queue";
+        Submitted: {
+            /** Format: int64 */
+            submission_id: number;
+        };
         TestAccount: {
             /** @description Default: a small model of the account's kind. */
             model?: string | null;
@@ -1617,6 +1971,70 @@ export interface components {
             latency_ms: number;
             model: string;
             ok: boolean;
+        };
+        Thread: {
+            access: components["schemas"]["ThreadAccess"];
+            /**
+             * Format: uuid
+             * @description Whose access the thread uses (§18.6).
+             */
+            acting_as: string;
+            /** Format: date-time */
+            archived_at?: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            created_by: string;
+            /** Format: int64 */
+            forked_at_entry?: number | null;
+            /** Format: uuid */
+            forked_from?: string | null;
+            /** Format: uuid */
+            id: string;
+            model?: string | null;
+            /** Format: uuid */
+            project: string;
+            status: components["schemas"]["ThreadStatus"];
+            title: string;
+        };
+        /** @enum {string} */
+        ThreadAccess: "supervised" | "full";
+        /** @description A thread with its live state. */
+        ThreadDetail: {
+            /** @description Branches rollbacks left behind, oldest first (§14.7). */
+            branches: components["schemas"]["Branch"][];
+            /**
+             * Format: int64
+             * @description The Pi conversation that is the thread's current branch.
+             */
+            conversation_id?: number | null;
+            pending_approvals: components["schemas"]["Approval"][];
+            /** @description Why the last run ended without an answer. */
+            run_failure?: string | null;
+            thread: components["schemas"]["Thread"];
+        };
+        ThreadEntries: {
+            entries: components["schemas"]["ThreadEntry"][];
+            /** Format: int64 */
+            next_after?: number | null;
+            /**
+             * Format: int64
+             * @description Pass as `before` for the next (older) page.
+             */
+            next_before?: number | null;
+        };
+        ThreadEntry: {
+            /** Format: int64 */
+            conversation_id: number;
+            /** @description Pi Durable's entry record: `id`, `kind`, `data`, `model` (messages). */
+            entry: Record<string, never>;
+        };
+        /** @enum {string} */
+        ThreadStatus: "starting" | "idle" | "running" | "waiting" | "failed" | "archived";
+        ThreadToken: {
+            /** Format: date-time */
+            expires_at: string;
+            token: string;
         };
         /** @description `PATCH /v1/inference/accounts/{id}`. */
         UpdateAccount: {
@@ -1684,6 +2102,15 @@ export interface components {
             /** @enum {string} */
             kind: "node";
             name: string;
+        } | {
+            /** Format: uuid */
+            acting_as: string;
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            kind: "thread";
+            /** Format: uuid */
+            project: string;
         };
     };
     responses: never;
@@ -4115,6 +4542,574 @@ export interface operations {
             };
             /** @description ttl_seconds out of range */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_threads: {
+        parameters: {
+            query: {
+                project: string;
+                /** @description Include archived threads. */
+                archived?: boolean;
+                /** @description At most this many, newest first (default 100, at most 500). */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Thread"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_thread: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateThread"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadDetail"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_thread: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadDetail"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    abort_thread: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadDetail"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    decide_approval: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                approval: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DecideApproval"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Approval"];
+                };
+            };
+            /** @description `remember` applies to bash commands */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Already decided, or no longer waiting */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    archive_thread: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadDetail"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    thread_entries: {
+        parameters: {
+            query?: {
+                /** @description Entries before this one, newest first. */
+                before?: number;
+                /** @description Entries after this one, oldest first. */
+                after?: number;
+                /** @description Default 50, at most 500. */
+                limit?: number;
+                /** @description A side branch (`branches[].conversation_id`) instead of the current one. */
+                branch?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadEntries"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    thread_events: {
+        parameters: {
+            query?: {
+                /** @description Send the log's entries after this one first. */
+                after?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    fork_thread: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Fork"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Forked"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    send_message: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SendMessage"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Submitted"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    retry_thread: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Submitted"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The thread is busy */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rollback_thread: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Rollback"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RolledBack"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    steer_thread: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Steer"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Submitted"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    take_over_thread: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Thread"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Archived */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    mint_thread_token: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadToken"];
+                };
+            };
+            /** @description No such thread, or archived */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -68,6 +68,9 @@ let
   # asks the second for keys.
   keydSocket = "/run/anastro-keyd/dwfs-key.sock";
   keydAdminSocket = "/run/anastro-keyd/admin.sock";
+  # apid's socket for the agents sidecar (§14.9): it mints thread tokens
+  # there. Only apid and the sidecar's group can enter the directory.
+  agentsApiDir = "/run/anastro-agents-api";
   # `local` stores (§12.1) live here: Postgres archives into the backups one.
   objectsDir = "/var/lib/anastro-objects";
 
@@ -232,6 +235,13 @@ in
       '';
     };
 
+    agentsPackage = mkOption {
+      type = types.package;
+      default = pkgs.callPackage ../agents.nix { };
+      defaultText = lib.literalExpression "pkgs.callPackage ./nix/agents.nix { }";
+      description = "The Pi Durable sidecar (`anastro-agents`, §14.9), with the Bun it runs on.";
+    };
+
     irohListen = mkOption {
       type = types.str;
       default = "0.0.0.0:7444";
@@ -286,6 +296,11 @@ in
       group = "anastro-keyd";
     };
     users.groups.anastro-keyd = { };
+    users.users.anastro-agents = {
+      isSystemUser = true;
+      group = "anastro-agents";
+    };
+    users.groups.anastro-agents = { };
     users.users.patroni = {
       isSystemUser = true;
       group = "patroni";
@@ -302,6 +317,7 @@ in
       "d ${cfg.stateDir} 0750 anastro anastro -"
       "d ${builtins.dirOf cfg.enrolledFile} 0755 anastro anastro -"
       "d ${objectsDir} 0755 root root -"
+      "d ${agentsApiDir} 0750 anastro anastro-agents -"
     ];
 
     # Patroni stops Postgres if it can't keep the watchdog fed (§6.1).
@@ -421,7 +437,48 @@ in
         ReadWritePaths = [
           cfg.stateDir
           (builtins.dirOf cfg.enrolledFile)
+          agentsApiDir
         ];
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_INET6"
+          "AF_UNIX"
+        ];
+      };
+    };
+
+    # §14.9: the Pi Durable sidecar, when the config turns threads on. It
+    # talks to apid on this node (loopback and its socket) and to Postgres,
+    # in a slice of its own so busy threads can't starve Postgres. No
+    # MemoryDenyWriteExecute: Bun's JIT writes code.
+    systemd.slices.anastro-agents = {
+      description = "Anastro agents sidecar";
+      sliceConfig = {
+        CPUWeight = 50;
+        MemoryHigh = "60%";
+        MemoryMax = "70%";
+      };
+    };
+    systemd.services.anastro-agents = {
+      description = "Anastro agents sidecar (Pi Durable)";
+      after = [
+        "network-online.target"
+        "anastro-apid.service"
+      ];
+      wants = [ "network-online.target" ];
+      unitConfig.StartLimitIntervalSec = 0;
+      environment.ANASTRO_APID_URL = "http://${cfg.apid.listen}";
+      serviceConfig = builtins.removeAttrs hardening [ "MemoryDenyWriteExecute" ] // {
+        ExecStart = lib.getExe cfg.agentsPackage;
+        # Database, listen address and apid's socket: rendered by machined.
+        EnvironmentFile = "${runDir}/agents/agents.env";
+        User = "anastro-agents";
+        Group = "anastro-agents";
+        Slice = "anastro-agents.slice";
+        Restart = "always";
+        RestartSec = 2;
+        # SIGTERM releases its leases so another node takes its threads at once.
+        TimeoutStopSec = 15;
         RestrictAddressFamilies = [
           "AF_INET"
           "AF_INET6"
@@ -552,6 +609,14 @@ in
           ensureDBOwnership = true;
         }
       ];
+      # The agents sidecar uses apid's role for now (§14.9).
+      identMap = ''
+        anastro anastro anastro
+        anastro anastro-agents anastro
+      '';
+      authentication = lib.mkBefore ''
+        local anastro anastro peer map=anastro
+      '';
       settings = {
         archive_mode = "on";
         archive_timeout = 60;

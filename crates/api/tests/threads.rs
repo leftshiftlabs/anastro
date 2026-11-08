@@ -1,0 +1,643 @@
+//! The thread API (§15.5) against a fake agents sidecar that speaks
+//! `api/openapi/agents.json`, on real Postgres (`just test`).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use anastro_api::auth::AgentsSocket;
+use anastro_api::cluster::threads::Agents;
+use anastro_api::{AppState, ServeOptions, app};
+use anastro_api_types::threads::ThreadAccess;
+use anastro_db::{Db, PgPool};
+use anastro_iroh_transport::{EndpointId, Peer, SecretKey};
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::{Method, Request, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+/// What the fake sidecar was asked, and the threads it knows.
+#[derive(Default)]
+struct Fake {
+    calls: Vec<(String, Value)>,
+    threads: HashMap<Uuid, Value>,
+    pending: Vec<Value>,
+}
+
+type Shared = Arc<Mutex<Fake>>;
+
+fn state_of(thread: Uuid, conversation: i64, pending: &[Value]) -> Value {
+    json!({
+        "thread_id": thread,
+        "session_id": "00000000-0000-7000-8000-00000000000a",
+        "conversation_id": conversation,
+        "status": if pending.is_empty() { "idle" } else { "waiting" },
+        "pending_approvals": pending,
+        "branches": [],
+    })
+}
+
+fn record(fake: &Shared, op: &str, body: Value) {
+    fake.lock().unwrap().calls.push((op.to_owned(), body));
+}
+
+async fn sidecar(fake: Shared) -> String {
+    let app = Router::new()
+        .route(
+            "/threads",
+            post(|State(f): State<Shared>, Json(b): Json<Value>| async move {
+                record(&f, "create", b.clone());
+                let id: Uuid = b["thread_id"].as_str().unwrap().parse().unwrap();
+                let s = state_of(id, 1, &[]);
+                f.lock().unwrap().threads.insert(id, s.clone());
+                Json(s)
+            }),
+        )
+        .route(
+            "/threads/{id}",
+            get(|State(f): State<Shared>, Path(id): Path<Uuid>| async move {
+                let f = f.lock().unwrap();
+                match f.threads.get(&id) {
+                    Some(_) => Ok(Json(state_of(id, 1, &f.pending))),
+                    None => Err((
+                        StatusCode::NOT_FOUND,
+                        Json(json!({"title": "Not Found", "status": 404, "detail": "no thread"})),
+                    )),
+                }
+            }),
+        )
+        .route(
+            "/threads/{id}/submit",
+            post(|State(f): State<Shared>, Json(b): Json<Value>| async move {
+                record(&f, "submit", b);
+                Json(json!({ "submission_id": 7 }))
+            }),
+        )
+        .route(
+            "/threads/{id}/archive",
+            post(|State(f): State<Shared>, Path(id): Path<Uuid>| async move {
+                record(&f, "archive", Value::Null);
+                let mut s = state_of(id, 1, &[]);
+                s["status"] = json!("archived");
+                Json(s)
+            }),
+        )
+        .route(
+            "/threads/{id}/approvals/{approval}",
+            post(
+                |State(f): State<Shared>,
+                 Path((_, approval)): Path<(Uuid, String)>,
+                 Json(b): Json<Value>| async move {
+                    record(&f, "decide", b.clone());
+                    let mut f = f.lock().unwrap();
+                    let mut a = f
+                        .pending
+                        .iter()
+                        .find(|a| a["id"] == approval)
+                        .cloned()
+                        .unwrap();
+                    f.pending.clear();
+                    a["status"] = b["decision"].clone();
+                    a["decided_by"] = b["decided_by"].clone();
+                    Json(a)
+                },
+            ),
+        )
+        .route(
+            "/threads/{id}/rollback",
+            post(
+                |State(f): State<Shared>, Path(id): Path<Uuid>, Json(b): Json<Value>| async move {
+                    record(&f, "rollback", b);
+                    let mut s = state_of(id, 30, &[]);
+                    s["branches"] = json!([{ "conversation_id": 1, "left_at_entry": 20 }]);
+                    s["previous_conversation_id"] = json!(1);
+                    Json(s)
+                },
+            ),
+        )
+        .route(
+            "/threads/{id}/fork",
+            post(|State(f): State<Shared>, Json(b): Json<Value>| async move {
+                record(&f, "fork", b.clone());
+                let id: Uuid = b["thread_id"].as_str().unwrap().parse().unwrap();
+                Json(state_of(id, 40, &[]))
+            }),
+        )
+        .route(
+            "/threads/{id}/entries",
+            get(|| async {
+                Json(json!({ "entries": [{ "conversation_id": 1, "entry": { "id": 3, "kind": "pi.user" } }] }))
+            }),
+        )
+        .with_state(fake);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    format!("http://{addr}")
+}
+
+struct Api {
+    app: Router,
+    fake: Shared,
+}
+
+impl Api {
+    async fn new(pool: PgPool) -> Self {
+        let fake = Shared::default();
+        let url = sidecar(fake.clone()).await;
+        Self::with(pool, Some(url), fake)
+    }
+
+    fn with(pool: PgPool, url: Option<String>, fake: Shared) -> Self {
+        // reqwest's TLS is built without a provider, as in anastrod (which installs ring).
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let app = app(
+            AppState {
+                db: Some(pool.into()),
+                agents: url.map(|url| Agents {
+                    client: anastro_agents_client::Client::new(url),
+                    default_access: ThreadAccess::Supervised,
+                }),
+                ..Default::default()
+            },
+            ServeOptions { ui_dir: None },
+        );
+        Self { app, fake }
+    }
+
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        who: Who,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(path);
+        if body.is_some() {
+            req = req.header("content-type", "application/json");
+        }
+        if let Who::Token(t) = &who {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        let mut req = req
+            .body(body.map_or(Body::empty(), |b| Body::from(b.to_string())))
+            .unwrap();
+        match who {
+            Who::Peer(id) => {
+                req.extensions_mut().insert(Peer(id));
+            }
+            Who::Agents => {
+                req.extensions_mut().insert(AgentsSocket);
+            }
+            Who::Token(_) | Who::Nobody => {}
+        }
+        let res = self.app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    fn calls(&self, op: &str) -> Vec<Value> {
+        let f = self.fake.lock().unwrap();
+        f.calls
+            .iter()
+            .filter(|(o, _)| o == op)
+            .map(|(_, b)| b.clone())
+            .collect()
+    }
+}
+
+#[derive(Clone)]
+enum Who {
+    Peer(EndpointId),
+    Token(String),
+    Agents,
+    Nobody,
+}
+
+/// A user with one device; returns the device to call as, and the user's ID.
+async fn person(pool: &PgPool, name: &str) -> (Who, Uuid) {
+    let key = SecretKey::generate().public();
+    let id = Uuid::now_v7();
+    sqlx::query("insert into auth.users (id, name) values ($1, $2)")
+        .bind(id)
+        .bind(name)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("insert into auth.devices (endpoint_id, user_id, name) values ($1, $2, 'laptop')")
+        .bind(key.to_string())
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    (Who::Peer(key), id)
+}
+
+/// A project in a fresh org; members get these roles.
+async fn project(pool: &PgPool, members: &[(Uuid, &str)]) -> Uuid {
+    let (org, project) = (Uuid::now_v7(), Uuid::now_v7());
+    sqlx::query("insert into auth.orgs (id, name) values ($1, $2)")
+        .bind(org)
+        .bind(format!("org-{org}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("insert into auth.projects (id, org_id, name) values ($1, $2, 'api')")
+        .bind(project)
+        .bind(org)
+        .execute(pool)
+        .await
+        .unwrap();
+    for (user, role) in members {
+        sqlx::query(
+            "insert into auth.project_members (project_id, user_id, role) values ($1, $2, $3)",
+        )
+        .bind(project)
+        .bind(user)
+        .bind(role)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    project
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn people_create_and_steer_threads_by_their_project_role(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (vic, vic_id) = person(&pool, "vic").await;
+    let (stranger, _) = person(&pool, "stranger").await;
+    let p = project(&pool, &[(alice_id, "editor"), (vic_id, "viewer")]).await;
+
+    let create = json!({ "project": p, "title": "Fix flaky auth test", "message": "go" });
+    let (status, body) = api
+        .call(
+            Method::POST,
+            "/v1/threads",
+            alice.clone(),
+            Some(create.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["thread"]["acting_as"], json!(alice_id));
+    assert_eq!(body["thread"]["access"], "supervised");
+    assert_eq!(body["thread"]["status"], "idle");
+    let id = body["thread"]["id"].as_str().unwrap().to_owned();
+    let sent = &api.calls("create")[0];
+    assert_eq!(sent["access"], "supervised");
+    assert_eq!(sent["message"], "go");
+    assert_eq!(sent["project_id"], json!(p));
+
+    assert_eq!(
+        api.call(
+            Method::POST,
+            "/v1/threads",
+            vic.clone(),
+            Some(create.clone())
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        api.call(
+            Method::POST,
+            "/v1/threads",
+            stranger.clone(),
+            Some(create.clone())
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        api.call(Method::POST, "/v1/threads", Who::Nobody, Some(create))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let (status, list) = api
+        .call(
+            Method::GET,
+            &format!("/v1/threads?project={p}"),
+            vic.clone(),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    let (status, got) = api
+        .call(Method::GET, &format!("/v1/threads/{id}"), vic.clone(), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(got["conversation_id"], 1);
+    assert_eq!(
+        api.call(
+            Method::GET,
+            &format!("/v1/threads/{id}"),
+            stranger.clone(),
+            None
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, entries) = api
+        .call(
+            Method::GET,
+            &format!("/v1/threads/{id}/entries"),
+            vic.clone(),
+            None,
+        )
+        .await;
+    assert_eq!(entries["entries"][0]["entry"]["kind"], "pi.user");
+
+    let steer = json!({ "message": "use pnpm", "mode": "interrupt" });
+    assert_eq!(
+        api.call(
+            Method::POST,
+            &format!("/v1/threads/{id}/steer"),
+            vic.clone(),
+            Some(steer.clone())
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, body) = api
+        .call(
+            Method::POST,
+            &format!("/v1/threads/{id}/steer"),
+            alice.clone(),
+            Some(steer),
+        )
+        .await;
+    assert_eq!(
+        (status, body["submission_id"].clone()),
+        (StatusCode::OK, json!(7))
+    );
+    api.call(
+        Method::POST,
+        &format!("/v1/threads/{id}/messages"),
+        alice.clone(),
+        Some(json!({ "message": "then this" })),
+    )
+    .await;
+    let modes: Vec<Value> = api
+        .calls("submit")
+        .iter()
+        .map(|b| b["mode"].clone())
+        .collect();
+    assert_eq!(modes, [json!("interrupt"), json!("queue")]);
+
+    let (status, archived) = api
+        .call(
+            Method::POST,
+            &format!("/v1/threads/{id}/archive"),
+            alice.clone(),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(archived["thread"]["status"], "archived");
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_thread_token_acts_for_the_thread_and_no_further(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (bob, bob_id) = person(&pool, "bob").await;
+    let p = project(&pool, &[(alice_id, "editor"), (bob_id, "owner")]).await;
+    let (_, body) = api
+        .call(
+            Method::POST,
+            "/v1/threads",
+            alice.clone(),
+            Some(json!({ "project": p })),
+        )
+        .await;
+    let id = body["thread"]["id"].as_str().unwrap().to_owned();
+
+    // Only the sidecar's socket mints tokens.
+    let mint = format!("/v1/threads/{id}/token");
+    assert_eq!(
+        api.call(Method::POST, &mint, alice.clone(), None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        api.call(Method::POST, &mint, Who::Nobody, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, minted) = api.call(Method::POST, &mint, Who::Agents, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let token = Who::Token(minted["token"].as_str().unwrap().to_owned());
+
+    let (_, me) = api
+        .call(Method::GET, "/v1/auth/whoami", token.clone(), None)
+        .await;
+    assert_eq!(
+        me,
+        json!({ "kind": "thread", "id": id, "project": p, "acting_as": alice_id })
+    );
+    // A thread can't do what only people do: approve its own actions, list devices, steer.
+    api.fake.lock().unwrap().pending.push(json!({
+        "id": "a1", "call_id": "c1", "tool": "bash", "summary": "box$ pnpm test",
+        "args": { "machine": "box", "command": "pnpm test" }, "status": "pending", "requested_at": 1,
+    }));
+    let decide = format!("/v1/threads/{id}/approvals/a1");
+    let approve = json!({ "decision": "approve" });
+    assert_eq!(
+        api.call(Method::POST, &decide, token.clone(), Some(approve.clone()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        api.call(Method::GET, "/v1/auth/devices", token.clone(), None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    // A token that isn't one is refused, as a service account's would be.
+    assert_eq!(
+        api.call(
+            Method::GET,
+            "/v1/auth/whoami",
+            Who::Token("anth_forged".into()),
+            None
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Remembering a command is an owner's call.
+    let remember = json!({ "decision": "approve", "remember": true });
+    assert_eq!(
+        api.call(Method::POST, &decide, alice.clone(), Some(remember.clone()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, decided) = api
+        .call(Method::POST, &decide, bob.clone(), Some(remember))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert_eq!(decided["status"], "approved");
+    assert_eq!(decided["decided_by"], format!("user:{bob_id}"));
+    let (rules,): (i64,) = sqlx::query_as(
+        "select count(*) from threads.allow_rules where project_id = $1 and tool = 'bash' and pattern = 'pnpm test'",
+    )
+    .bind(p)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rules, 1);
+
+    // A takeover: the old token stops, the thread acts as bob from now on.
+    let (status, taken) = api
+        .call(
+            Method::POST,
+            &format!("/v1/threads/{id}/takeover"),
+            bob.clone(),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(taken["acting_as"], json!(bob_id));
+    assert_eq!(
+        api.call(Method::GET, "/v1/auth/whoami", token, None)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn rollback_and_fork_report_each_machines_snapshot(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let p = project(&pool, &[(alice_id, "editor")]).await;
+    let (_, body) = api
+        .call(
+            Method::POST,
+            "/v1/threads",
+            alice.clone(),
+            Some(json!({ "project": p })),
+        )
+        .await;
+    let id: Uuid = body["thread"]["id"].as_str().unwrap().parse().unwrap();
+
+    // What the sidecar would have written: the session, its conversations and the thread's place in it.
+    let session: Uuid = "00000000-0000-7000-8000-00000000000a".parse().unwrap();
+    sqlx::query("insert into pi.sessions (id) values ($1)")
+        .bind(session)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (conv, record) in [
+        (1i64, r#"{"id":1}"#),
+        (30, r#"{"id":30,"parent":{"conversationId":1,"at":20}}"#),
+    ] {
+        sqlx::query("insert into pi.conversations (session_id, id, record) values ($1, $2, $3)")
+            .bind(session)
+            .bind(conv)
+            .bind(record)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("insert into pi.threads (thread_id, session_id, conversation_id, project_id, access) values ($1, $2, 1, $3, 'supervised')")
+        .bind(id).bind(session).bind(p).execute(&pool).await.unwrap();
+    let machine = Uuid::now_v7();
+    let mut conn = pool.acquire().await.unwrap();
+    for (entry, snapshot) in [(12, "s12"), (25, "s25")] {
+        anastro_db::threads::link_checkpoint(&mut conn, id, 1, entry, machine, snapshot)
+            .await
+            .unwrap();
+    }
+
+    let (status, rolled) = api
+        .call(
+            Method::POST,
+            &format!("/v1/threads/{id}/rollback"),
+            alice.clone(),
+            Some(json!({ "to_entry": 20 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rolled}");
+    assert_eq!(rolled["previous_conversation_id"], 1);
+    assert_eq!(rolled["thread"]["branches"][0]["left_at_entry"], 20);
+    assert_eq!(
+        rolled["machines"],
+        json!([{ "machine": machine, "snapshot": "s12", "entry": 12 }])
+    );
+    assert_eq!(api.calls("rollback")[0], json!({ "to_entry": 20 }));
+
+    let (status, forked) = api
+        .call(
+            Method::POST,
+            &format!("/v1/threads/{id}/fork"),
+            alice.clone(),
+            Some(json!({ "at_entry": 30 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{forked}");
+    assert_eq!(forked["thread"]["thread"]["forked_from"], json!(id));
+    assert_eq!(forked["thread"]["thread"]["forked_at_entry"], 30);
+    assert_eq!(
+        forked["machines"],
+        json!([{ "machine": machine, "snapshot": "s25", "entry": 25 }])
+    );
+    assert_eq!(
+        api.calls("fork")[0]["thread_id"],
+        forked["thread"]["thread"]["id"]
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn without_the_sidecar_nothing_is_half_created(pool: PgPool) {
+    let api = Api::with(
+        pool.clone(),
+        Some("http://127.0.0.1:1".into()),
+        Shared::default(),
+    );
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let p = project(&pool, &[(alice_id, "editor")]).await;
+    let (status, _) = api
+        .call(
+            Method::POST,
+            "/v1/threads",
+            alice.clone(),
+            Some(json!({ "project": p })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (n,): (i64,) = sqlx::query_as("select count(*) from threads.threads")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+
+    let disabled = Api::with(pool.clone(), None, Shared::default());
+    assert_eq!(
+        disabled
+            .call(
+                Method::POST,
+                "/v1/threads",
+                alice,
+                Some(json!({ "project": p }))
+            )
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let _ = Db::from(pool);
+}

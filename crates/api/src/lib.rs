@@ -31,6 +31,8 @@ pub struct AppState {
     /// `machined`'s signed config, whose endpoints vouch for worker nodes'
     /// host agents (§4.4).
     pub node_config: Option<PathBuf>,
+    /// The agents sidecar on this node; without it the thread API is unavailable (§14.9).
+    pub agents: Option<cluster::threads::Agents>,
 }
 
 pub struct ServeOptions {

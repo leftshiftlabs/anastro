@@ -7,6 +7,7 @@ pub mod leader;
 pub mod machines;
 pub mod orgs;
 mod pause;
+pub mod threads;
 
 use std::time::Duration;
 

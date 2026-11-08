@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 anastro-agent-proto = { path = "crates/agent-proto" }
+anastro-agents-client = { path = "crates/agents-client" }
 anastro-api = { path = "crates/api" }
 anastro-api-types = { path = "crates/api-types" }
 anastro-config = { path = "crates/config" }

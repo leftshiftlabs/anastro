@@ -38,6 +38,10 @@ pub const ROLES: &[(&str, Option<&str>)] = &[
     ("cluster:viewer", None),
     ("node", None),
     ("runner", None),
+    // Thread tokens (§18.6), only where an operation lists it.
+    ("thread", None),
+    // The agents sidecar on this node (§14.9).
+    ("agents", None),
 ];
 
 /// Hand-written rules for the cluster API, added to the generated ones and
@@ -262,7 +266,7 @@ pub fn schema(ops: &[Operation], source: &str) -> String {
             format!(
                 "
 action {} appliesTo {{
-  principal: [User, ServiceAccount, Node, Operator, Runner, Anonymous],
+  principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
   resource: [{ty}],
 }};
 ",
@@ -278,6 +282,7 @@ action {} appliesTo {{
     entity Node in [Role];
     entity Operator in [Role];
     entity Runner in [Role];
+    entity Agents in [Role];
     entity Anonymous;
     entity Cluster;
     entity Org {{
@@ -288,7 +293,7 @@ action {} appliesTo {{
     {org}{project}}};
     entity Machine in [Project] {{
     {org}{project}}};
-    entity Thread in [Project] {{
+    entity Thread in [Project, Role] {{
     {org}{project}}};
     {actions}",
         header(source),
@@ -410,6 +415,14 @@ impl Policies {
             Principal::Runner { endpoint } => {
                 parents.insert(uid("Role", "runner"));
                 uid("Runner", endpoint)
+            }
+            Principal::Thread { id, .. } => {
+                parents.insert(uid("Role", "thread"));
+                uid("Thread", &id.to_string())
+            }
+            Principal::Agents => {
+                parents.insert(uid("Role", "agents"));
+                uid("Agents", "agents")
             }
         };
 

@@ -3614,6 +3614,883 @@
         ]
       }
     },
+    "/v1/threads": {
+      "get": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "A project's threads, newest first.",
+        "operationId": "list_threads",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "archived",
+            "in": "query",
+            "description": "Include archived threads.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "At most this many, newest first (default 100, at most 500).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Thread"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      },
+      "post": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "Start a thread in a project. It has no machines until it (or you) makes or attaches one (§14.1).",
+        "operationId": "create_thread",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateThread"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadDetail"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/threads/{id}": {
+      "get": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "A thread with its live state: status, pending approvals, side branches.",
+        "operationId": "get_thread",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/threads/{id}/abort": {
+      "post": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "Stop the thread's current work and withdraw what was queued.",
+        "operationId": "abort_thread",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/threads/{id}/approvals/{approval}": {
+      "post": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "Decide on a pending approval (§14.6). A person with at least `editor` on\nthe project decides, never a thread (§18.6); `remember` adds a project\n\"always allow\" rule for the command, which takes `owner`.",
+        "operationId": "decide_approval",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "approval",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecideApproval"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Approval"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`remember` applies to bash commands",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Already decided, or no longer waiting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/threads/{id}/archive": {
+      "post": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "Archive a thread: its work stops and its tokens are revoked (§14.2).",
+        "operationId": "archive_thread",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/threads/{id}/entries": {
+      "get": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "A page of the thread's log, including side branches by `branch` (§15.5).",
+        "operationId": "thread_entries",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Entries before this one, newest first.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Entries after this one, oldest first.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Default 50, at most 500.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "branch",
+            "in": "query",
+            "description": "A side branch (`branches[].conversation_id`) instead of the current one.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadEntries"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/threads/{id}/events": {
+      "get": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "The thread's events as Server-Sent Events: `entry` (a new log entry:\n`{conversation_id, entry}`), `live` (streaming model output and running\ntool output) and `status` (the `AgentsThreadState` the sidecar reports).",
+        "operationId": "thread_events",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Send the log's entries after this one first.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/threads/{id}/fork": {
+      "post": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "A new thread from this one's log up to an entry (§14.7), acting as you.\nReturns the machines attached at that entry and their snapshots, for\nrecreating them for the new thread.",
+        "operationId": "fork_thread",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Fork"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Forked"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/threads/{id}/messages": {
+      "post": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "Send a message. It starts work if the thread is idle, and runs after the current work otherwise.",
+        "operationId": "send_message",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendMessage"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Submitted"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/threads/{id}/retry": {
+      "post": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "Continue a run that ended without an answer (a model error, a crash, a turn limit).",
+        "operationId": "retry_thread",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Submitted"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The thread is busy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/threads/{id}/rollback": {
+      "post": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "Roll the conversation back to an entry (§14.7). The entries after it stay\na side branch, which `branch` rolls forward onto. Returns each machine's\nsnapshot as of the entry, for restoring the machines.",
+        "operationId": "rollback_thread",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Rollback"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RolledBack"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/threads/{id}/steer": {
+      "post": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "Steer the running work (§14.6): after the current tool round, interrupting it, or queued.",
+        "operationId": "steer_thread",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Steer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Submitted"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/threads/{id}/takeover": {
+      "post": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "Take the thread over: from now on it, and its machines, act as you (§18.6).",
+        "operationId": "take_over_thread",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Thread"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Archived",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/threads/{id}/token": {
+      "post": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "A thread token (§17.4) for the agents sidecar, which calls the cluster API\nand the inference gateway with it while it drives the thread. Only the\nsidecar's socket reaches this.",
+        "operationId": "mint_thread_token",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadToken"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such thread, or archived",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "agents"
+        ]
+      }
+    },
     "/v1/version": {
       "get": {
         "tags": [
@@ -3647,6 +4524,54 @@
           "limited",
           "not_eligible",
           "revoked"
+        ]
+      },
+      "Approval": {
+        "type": "object",
+        "required": [
+          "id",
+          "tool",
+          "summary",
+          "args",
+          "status",
+          "requested_at"
+        ],
+        "properties": {
+          "args": {
+            "type": "object"
+          },
+          "decided_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "requested_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Milliseconds since the epoch."
+          },
+          "status": {
+            "$ref": "#/components/schemas/ApprovalStatus"
+          },
+          "summary": {
+            "type": "string",
+            "description": "What is being approved: the command, or the machine and action."
+          },
+          "tool": {
+            "type": "string"
+          }
+        }
+      },
+      "ApprovalStatus": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "approved",
+          "denied"
         ]
       },
       "ApproveDevice": {
@@ -3873,6 +4798,24 @@
           }
         }
       },
+      "Branch": {
+        "type": "object",
+        "required": [
+          "conversation_id",
+          "left_at_entry"
+        ],
+        "properties": {
+          "conversation_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "left_at_entry": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The entry the thread was rolled back to when it left this branch."
+          }
+        }
+      },
       "ComponentStatus": {
         "type": "string",
         "enum": [
@@ -4036,6 +4979,46 @@
           }
         }
       },
+      "CreateThread": {
+        "type": "object",
+        "required": [
+          "project"
+        ],
+        "properties": {
+          "access": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ThreadAccess",
+                "description": "Defaults to `[threads] default_access`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Start the thread on this message."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The model to ask the inference gateway for; the sidecar's default otherwise."
+          },
+          "project": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
       "CreateToken": {
         "type": "object",
         "description": "`POST /v1/inference/tokens`: a personal gateway token (§17.4).",
@@ -4094,6 +5077,28 @@
           "user",
           "thread",
           "service_account"
+        ]
+      },
+      "DecideApproval": {
+        "type": "object",
+        "required": [
+          "decision"
+        ],
+        "properties": {
+          "decision": {
+            "$ref": "#/components/schemas/Decision"
+          },
+          "remember": {
+            "type": "boolean",
+            "description": "Always allow this command (or action) in the project. Project owners only."
+          }
+        }
+      },
+      "Decision": {
+        "type": "string",
+        "enum": [
+          "approve",
+          "deny"
         ]
       },
       "DesiredMachineState": {
@@ -4223,6 +5228,43 @@
           }
         ],
         "description": "What a machine boots."
+      },
+      "Fork": {
+        "type": "object",
+        "required": [
+          "at_entry"
+        ],
+        "properties": {
+          "at_entry": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "Forked": {
+        "type": "object",
+        "required": [
+          "thread",
+          "machines"
+        ],
+        "properties": {
+          "machines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MachineAtEntry"
+            },
+            "description": "The machines attached at `at_entry` and their snapshots, to recreate for the new thread (§14.7)."
+          },
+          "thread": {
+            "$ref": "#/components/schemas/ThreadDetail"
+          }
+        }
       },
       "FsStatus": {
         "type": "object",
@@ -4860,6 +5902,28 @@
           }
         }
       },
+      "MachineAtEntry": {
+        "type": "object",
+        "description": "A machine's files as of an entry: its latest checkpoint link at or before it (§14.5).",
+        "required": [
+          "machine",
+          "snapshot",
+          "entry"
+        ],
+        "properties": {
+          "entry": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "machine": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "snapshot": {
+            "type": "string"
+          }
+        }
+      },
       "MachineResources": {
         "type": "object",
         "required": [
@@ -5161,6 +6225,69 @@
           }
         }
       },
+      "Rollback": {
+        "type": "object",
+        "required": [
+          "to_entry"
+        ],
+        "properties": {
+          "branch": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "A side branch to roll forward onto (`branches[].conversation_id`); the current branch by default."
+          },
+          "to_entry": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "RolledBack": {
+        "type": "object",
+        "required": [
+          "thread",
+          "previous_conversation_id",
+          "machines"
+        ],
+        "properties": {
+          "machines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MachineAtEntry"
+            },
+            "description": "Each machine's snapshot as of `to_entry`, to restore (§14.7)."
+          },
+          "previous_conversation_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The branch the thread left, now a side branch."
+          },
+          "thread": {
+            "$ref": "#/components/schemas/ThreadDetail"
+          }
+        }
+      },
+      "SendMessage": {
+        "type": "object",
+        "required": [
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Retries with the same ID are admitted once."
+          }
+        }
+      },
       "ServiceAccount": {
         "type": "object",
         "required": [
@@ -5269,6 +6396,46 @@
           }
         }
       },
+      "Steer": {
+        "type": "object",
+        "required": [
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/SteerMode"
+          },
+          "request_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SteerMode": {
+        "type": "string",
+        "enum": [
+          "next_round",
+          "interrupt",
+          "queue"
+        ]
+      },
+      "Submitted": {
+        "type": "object",
+        "required": [
+          "submission_id"
+        ],
+        "properties": {
+          "submission_id": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "TestAccount": {
         "type": "object",
         "properties": {
@@ -5309,6 +6476,200 @@
           },
           "ok": {
             "type": "boolean"
+          }
+        }
+      },
+      "Thread": {
+        "type": "object",
+        "required": [
+          "id",
+          "project",
+          "title",
+          "acting_as",
+          "created_by",
+          "access",
+          "status",
+          "created_at"
+        ],
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/ThreadAccess"
+          },
+          "acting_as": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Whose access the thread uses (§18.6)."
+          },
+          "archived_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "created_by": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "forked_at_entry": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "forked_from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ThreadStatus"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "ThreadAccess": {
+        "type": "string",
+        "enum": [
+          "supervised",
+          "full"
+        ]
+      },
+      "ThreadDetail": {
+        "type": "object",
+        "description": "A thread with its live state.",
+        "required": [
+          "thread",
+          "pending_approvals",
+          "branches"
+        ],
+        "properties": {
+          "branches": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Branch"
+            },
+            "description": "Branches rollbacks left behind, oldest first (§14.7)."
+          },
+          "conversation_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The Pi conversation that is the thread's current branch."
+          },
+          "pending_approvals": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Approval"
+            }
+          },
+          "run_failure": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the last run ended without an answer."
+          },
+          "thread": {
+            "$ref": "#/components/schemas/Thread"
+          }
+        }
+      },
+      "ThreadEntries": {
+        "type": "object",
+        "required": [
+          "entries"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ThreadEntry"
+            }
+          },
+          "next_after": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "next_before": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Pass as `before` for the next (older) page."
+          }
+        }
+      },
+      "ThreadEntry": {
+        "type": "object",
+        "required": [
+          "conversation_id",
+          "entry"
+        ],
+        "properties": {
+          "conversation_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "entry": {
+            "type": "object",
+            "description": "Pi Durable's entry record: `id`, `kind`, `data`, `model` (messages)."
+          }
+        }
+      },
+      "ThreadStatus": {
+        "type": "string",
+        "enum": [
+          "starting",
+          "idle",
+          "running",
+          "waiting",
+          "failed",
+          "archived"
+        ]
+      },
+      "ThreadToken": {
+        "type": "object",
+        "required": [
+          "token",
+          "expires_at"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "token": {
+            "type": "string"
           }
         }
       },
@@ -5520,6 +6881,36 @@
                 "type": "string"
               }
             }
+          },
+          {
+            "type": "object",
+            "description": "A thread's token (§18.6): the sidecar, acting for the thread's user.",
+            "required": [
+              "id",
+              "project",
+              "acting_as",
+              "kind"
+            ],
+            "properties": {
+              "acting_as": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "thread"
+                ]
+              },
+              "project": {
+                "type": "string",
+                "format": "uuid"
+              }
+            }
           }
         ],
         "description": "The caller as the API sees it."
@@ -5566,6 +6957,10 @@
     {
       "name": "hosts",
       "description": "Worker hosts machines run on"
+    },
+    {
+      "name": "threads",
+      "description": "Threads: conversations run by the agents sidecar (§14)"
     }
   ]
 }

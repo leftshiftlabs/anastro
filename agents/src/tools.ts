@@ -1,0 +1,316 @@
+// The machine tools a thread works through (§14.3), calling the cluster API
+// as the thread (§18.6). Tool names use `_` where the spec writes `.`
+// (`machine.create` is `machine_create`): model providers allow only
+// `[a-zA-Z0-9_-]` in function names.
+//
+// Every call carries the Pi `(thread, task)` of its tool call as its
+// idempotency key, so a call retried after a crash is answered from the
+// recorded result instead of running twice (§14.9, §14.10), and names its
+// conversation and task so apid writes the checkpoint link (§14.5).
+import type { Context, JsonValue } from "@earendil-works/chord";
+import {
+  defineExtension,
+  defineTool,
+  type Extension,
+  type JsonObject,
+  type ToolExecutionApi,
+  type ToolExecutionResult,
+} from "@earendil-works/pi-durable";
+import { bool, obj, opt, str } from "@earendil-works/pi-schema";
+import type { Cluster } from "./anastrod/client";
+import type { BashResult, Machine } from "./anastrod/machines";
+import { allowed, requestApproval, type AllowRule } from "./approvals";
+
+export type ThreadInfo = { thread: string; project: string; access: "supervised" | "full" };
+
+export type ToolDeps = {
+  /** The thread a conversation of this session belongs to. */
+  thread(conversationId: number): ThreadInfo | undefined;
+  cluster(thread: string): Cluster;
+  allowRules(project: string): Promise<AllowRule[]>;
+};
+
+const text = (t: string, isError = false): ToolExecutionResult => ({ output: [{ type: "text", text: t }], isError });
+
+class ToolError extends Error {}
+
+function headers(info: ThreadInfo, api: ToolExecutionApi) {
+  return {
+    "idempotency-key": `${info.thread}/${api.taskId}`,
+    "x-anastro-thread-entry": `${api.conversationId}/${api.taskId}`,
+  };
+}
+
+async function unwrap<T>(res: { data?: T; error?: unknown; response: Response }): Promise<T> {
+  if (res.error !== undefined || res.data === undefined) {
+    const detail =
+      typeof res.error === "object" && res.error !== null && "detail" in res.error
+        ? String((res.error as { detail: unknown }).detail)
+        : `${res.response.status} ${res.response.statusText}`;
+    throw new ToolError(detail);
+  }
+  return res.data;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** A machine by ID, or by name among the project's machines. */
+async function resolve(cluster: Cluster, info: ThreadInfo, machine: string, context: Context): Promise<string> {
+  if (UUID.test(machine)) return machine;
+  const list = await unwrap(
+    await cluster.GET("/v1/machines", { params: { query: { project: info.project } }, signal: context.abortSignal }),
+  );
+  const found = list.find((m) => m.name === machine);
+  if (found === undefined) throw new ToolError(`no machine named ${machine} in this project`);
+  return found.id;
+}
+
+const describe = (m: Machine) => `${m.name} (${m.id}): ${m.state}${m.host ? ` on ${m.host}` : ""}`;
+
+type Gate = { tool: string; summary: string; args: JsonObject; subject: string };
+
+/**
+ * In supervised mode, ask a person first unless a project rule allows it. Returns an error result when denied,
+ * `undefined` to go ahead.
+ */
+async function gate(deps: ToolDeps, info: ThreadInfo, api: ToolExecutionApi, context: Context, g: Gate) {
+  if (info.access === "full") return undefined;
+  if (allowed(await deps.allowRules(info.project), g.tool, g.subject)) return undefined;
+  const decision = await requestApproval(api, context, { tool: g.tool, summary: g.summary, args: g.args });
+  return decision.status === "approved" ? undefined : text(`denied by ${decision.decidedBy ?? "a person"}: ${g.summary}`, true);
+}
+
+export function machineTools(deps: ToolDeps): Extension {
+  const run = <A extends JsonObject>(
+    body: (a: A, info: ThreadInfo, cluster: Cluster, api: ToolExecutionApi, context: Context) => Promise<ToolExecutionResult>,
+  ) => {
+    return async (args: A, api: ToolExecutionApi, context: Context): Promise<ToolExecutionResult> => {
+      const info = deps.thread(api.conversationId);
+      if (info === undefined) return text("this conversation isn't a thread", true);
+      try {
+        return await body(args, info, deps.cluster(info.thread), api, context);
+      } catch (error) {
+        if (error instanceof ToolError) return text(error.message, true);
+        throw error;
+      }
+    };
+  };
+
+  const tools = [
+    defineTool({
+      name: "machine_create",
+      description:
+        "Create a machine (a sandbox with its own workspace) in this thread's project and attach it to this thread. " +
+        "Spin it down or detach it when you're done with it.",
+      parameters: obj({
+        name: opt(str()),
+        environment: opt(str({ description: "Nix environment, e.g. github:acme/envs#node" })),
+      }),
+      execute: run(async (a, info, cluster, api, context) => {
+        const environment = a.environment ? { kind: "nix" as const, flake: a.environment } : { kind: "base" as const };
+        const m = await unwrap(
+          await cluster.POST("/v1/machines", {
+            body: { project: info.project, thread: info.thread, name: a.name, environment },
+            headers: headers(info, api),
+            signal: context.abortSignal,
+          }),
+        );
+        return text(`created ${describe(m)}`);
+      }),
+    }),
+    defineTool({
+      name: "machine_list",
+      description: "Machines attached to this thread, and unattached machines in the project you may attach.",
+      parameters: obj({}),
+      replay: "safe",
+      execute: run(async (_a, info, cluster, _api, context) => {
+        const list = await unwrap(
+          await cluster.GET("/v1/machines", { params: { query: { project: info.project } }, signal: context.abortSignal }),
+        );
+        const mine = list.filter((m) => m.thread === info.thread);
+        const free = list.filter((m) => !m.thread && m.state !== "destroyed");
+        const lines = [
+          "attached:",
+          ...(mine.length ? mine.map((m) => `  ${describe(m)}`) : ["  (none)"]),
+          "unattached:",
+          ...(free.length ? free.map((m) => `  ${describe(m)}`) : ["  (none)"]),
+        ];
+        return text(lines.join("\n"));
+      }),
+    }),
+    defineTool({
+      name: "machine_attach",
+      description: "Attach an unattached machine in the project to this thread.",
+      parameters: obj({ machine: str({ description: "machine ID or name" }) }),
+      execute: run(async (a, info, cluster, api, context) => {
+        const id = await resolve(cluster, info, a.machine, context);
+        const m = await unwrap(
+          await cluster.POST("/v1/machines/{id}/attach", {
+            params: { path: { id } },
+            body: { thread: info.thread },
+            headers: headers(info, api),
+            signal: context.abortSignal,
+          }),
+        );
+        return text(`attached ${describe(m)}`);
+      }),
+    }),
+    ...(["detach", "spin_down"] as const).map((action) =>
+      defineTool({
+        name: `machine_${action}`,
+        description:
+          action === "detach"
+            ? "Let go of an attached machine. It keeps running until it's idle long enough to spin down."
+            : "Checkpoint and stop an attached machine. It stays attached and resumes on next use.",
+        parameters: obj({ machine: str({ description: "machine ID or name" }) }),
+        execute: run(async (a, info, cluster, api, context) => {
+          const id = await resolve(cluster, info, a.machine, context);
+          const path = action === "detach" ? "/v1/machines/{id}/detach" : "/v1/machines/{id}/spin-down";
+          const m = await unwrap(
+            await cluster.POST(path, { params: { path: { id } }, headers: headers(info, api), signal: context.abortSignal }),
+          );
+          return text(`${action === "detach" ? "detached" : "spun down"} ${describe(m)}`);
+        }),
+      }),
+    ),
+    defineTool({
+      name: "machine_destroy",
+      description: "Destroy an attached machine. Its snapshots follow the retention rules.",
+      parameters: obj({ machine: str({ description: "machine ID or name" }) }),
+      execute: run(async (a, info, cluster, api, context) => {
+        const id = await resolve(cluster, info, a.machine, context);
+        const denied = await gate(deps, info, api, context, {
+          tool: "machine_destroy",
+          summary: `destroy machine ${a.machine}`,
+          args: a,
+          subject: id,
+        });
+        if (denied) return denied;
+        const m = await unwrap(
+          await cluster.DELETE("/v1/machines/{id}", { params: { path: { id } }, headers: headers(info, api), signal: context.abortSignal }),
+        );
+        return text(`destroyed ${describe(m)}`);
+      }),
+    }),
+    defineTool({
+      name: "machine_move",
+      description: "Move an attached machine to another host, or to a Mac with a capability.",
+      parameters: obj({
+        machine: str({ description: "machine ID or name" }),
+        selector: str({ description: "host name or capability, e.g. macos" }),
+      }),
+      execute: run(async (a, info, cluster, api, context) => {
+        const id = await resolve(cluster, info, a.machine, context);
+        const m = await unwrap(
+          await cluster.POST("/v1/machines/{id}/move", {
+            params: { path: { id } },
+            body: { selector: a.selector },
+            headers: headers(info, api),
+            signal: context.abortSignal,
+          }),
+        );
+        return text(`moved ${describe(m)}`);
+      }),
+    }),
+    defineTool({
+      name: "bash",
+      description:
+        "Run a shell command on an attached machine. By default it checkpoints the machine's files afterwards " +
+        "(commit) and returns the exit code, output and the snapshots before and after.",
+      parameters: obj({
+        machine: str({ description: "machine ID or name" }),
+        command: str(),
+        commit: opt(bool({ description: "checkpoint afterwards (default true)" })),
+      }),
+      execute: run(async (a, info, cluster, api, context) => {
+        const id = await resolve(cluster, info, a.machine, context);
+        const denied = await gate(deps, info, api, context, {
+          tool: "bash",
+          summary: `${a.machine}$ ${a.command}`,
+          args: a,
+          subject: a.command,
+        });
+        if (denied) return denied;
+        // Aborting the request (an interrupt-mode steer, §14.6) is how the command is interrupted: apid sends
+        // SIGINT, then SIGKILL after `steer_grace`, and checkpoints what it left.
+        const r = (await unwrap(
+          await cluster.POST("/v1/machines/{id}/bash", {
+            params: { path: { id } },
+            body: { cmd: a.command, commit: a.commit ?? true },
+            headers: headers(info, api),
+            signal: context.abortSignal,
+          }),
+        )) as BashResult;
+        await api.details({ exit_code: r.exit_code ?? null, fs_before: r.fs_before ?? null, fs_after: r.fs_after ?? null }, context);
+        const status = r.interrupted ? "interrupted" : `exit ${r.exit_code}`;
+        const fs = r.fs_after ? `\n[${status}; fs_before ${r.fs_before ?? "-"}, fs_after ${r.fs_after}]` : `\n[${status}]`;
+        return { ...text(r.output + fs, r.exit_code !== 0), details: r as unknown as JsonValue };
+      }),
+    }),
+    defineTool({
+      name: "fs_checkpoint",
+      description: "Snapshot an attached machine's files now, without running a command.",
+      parameters: obj({ machine: str({ description: "machine ID or name" }) }),
+      replay: "safe",
+      execute: run(async (a, info, cluster, api, context) => {
+        const id = await resolve(cluster, info, a.machine, context);
+        const r = await unwrap(
+          await cluster.POST("/v1/machines/{id}/checkpoint", {
+            params: { path: { id } },
+            headers: headers(info, api),
+            signal: context.abortSignal,
+          }),
+        );
+        return text(`checkpointed ${a.machine}: ${r.fs_id}`);
+      }),
+    }),
+    defineTool({
+      name: "fs_diff",
+      description: "Compare two snapshots of an attached machine (to defaults to its head).",
+      parameters: obj({ machine: str({ description: "machine ID or name" }), from: str(), to: opt(str()) }),
+      replay: "safe",
+      execute: run(async (a, info, cluster, _api, context) => {
+        const id = await resolve(cluster, info, a.machine, context);
+        const r = await unwrap(
+          await cluster.GET("/v1/machines/{id}/diff", {
+            params: { path: { id }, query: { from: a.from, ...(a.to ? { to: a.to } : {}) } },
+            signal: context.abortSignal,
+          }),
+        );
+        return text(r.diff || "(no changes)");
+      }),
+    }),
+    defineTool({
+      name: "fs_restore",
+      description: "Remount an earlier snapshot of an attached machine (on a new branch; the current one is kept).",
+      parameters: obj({ machine: str({ description: "machine ID or name" }), fs_id: str() }),
+      execute: run(async (a, info, cluster, api, context) => {
+        const id = await resolve(cluster, info, a.machine, context);
+        const denied = await gate(deps, info, api, context, {
+          tool: "fs_restore",
+          summary: `restore ${a.machine} to ${a.fs_id}`,
+          args: a,
+          subject: a.fs_id,
+        });
+        if (denied) return denied;
+        const m = await unwrap(
+          await cluster.POST("/v1/machines/{id}/restore", {
+            params: { path: { id } },
+            body: { fs_id: a.fs_id },
+            headers: headers(info, api),
+            signal: context.abortSignal,
+          }),
+        );
+        return text(`restored ${describe(m)}`);
+      }),
+    }),
+  ];
+
+  return defineExtension({ name: "anastro-machines", tools: tools as never });
+}
+
+/** The system prompt section that tells the agent how to treat machines (§14.3). */
+export const MACHINES_PROMPT =
+  "You work on machines: sandboxes with their own workspace. A new thread has none; create one with " +
+  "machine_create, or attach an unattached one, when you need to run anything. Every committing bash call " +
+  "snapshots the machine's files. When you're finished with a machine, spin it down or detach it.";

@@ -59,6 +59,16 @@ pub enum Principal {
     Runner {
         endpoint: String,
     },
+    /// A thread token (§17.4, §18.6): the agents sidecar calling for a thread,
+    /// with no more than its acting-as user's access. Only operations whose
+    /// `x-roles` list `thread` admit it.
+    Thread {
+        id: Uuid,
+        project: Uuid,
+        acting_as: Uuid,
+    },
+    /// The agents sidecar on this node, over the socket only it can reach (§14.9).
+    Agents,
 }
 
 impl From<Identity> for Principal {
@@ -106,6 +116,8 @@ impl Principal {
             Self::Node { name } => format!("node:{name}"),
             Self::Operator { key } => format!("operator:{key}"),
             Self::Runner { endpoint } => format!("runner:{endpoint}"),
+            Self::Thread { id, .. } => format!("thread:{id}"),
+            Self::Agents => "agents".into(),
         }
     }
 
@@ -126,6 +138,8 @@ impl Principal {
             Self::Node { .. } => Some("node_key"),
             Self::Operator { .. } => Some("operator_key"),
             Self::Runner { .. } => Some("runner_key"),
+            Self::Thread { .. } => Some("thread_token"),
+            Self::Agents => Some("agents_socket"),
         }
     }
 }
@@ -161,6 +175,10 @@ pub fn parse_snapshot(text: &str) -> anyhow::Result<Snapshot> {
         })
         .collect()
 }
+
+/// Marks requests that came in on apid's agents socket (§14.9).
+#[derive(Debug, Clone, Copy)]
+pub struct AgentsSocket;
 
 #[derive(Clone)]
 pub(crate) struct Gate {
@@ -224,7 +242,11 @@ async fn authorize(
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(|v| v.trim().to_owned());
     let peer = req.extensions().get::<Peer>().map(|p| p.0);
-    let principal = authenticate(gate, bearer, peer).await?;
+    let principal = if req.extensions().get::<AgentsSocket>().is_some() {
+        Principal::Agents
+    } else {
+        authenticate(gate, bearer, peer).await?
+    };
     let public = op.roles.iter().any(|r| r == policy::PUBLIC);
     if principal == Principal::Anonymous && !public {
         tracing::info!(operation = op.id, "denied anonymous");
@@ -291,14 +313,39 @@ async fn authorize(
     Ok(response)
 }
 
-/// Who is calling: a service account's bearer token if there is one, else the
-/// iroh peer. Other bearer tokens (the inference gateway's, §17.4) are left to
-/// the operation that takes them.
+/// Who is calling: a thread's or a service account's bearer token if there is
+/// one, else the iroh peer. Other bearer tokens (the inference gateway's,
+/// §17.4) are left to the operation that takes them.
 async fn authenticate(
     gate: &Gate,
     bearer: Option<String>,
     peer: Option<EndpointId>,
 ) -> Result<Principal, ApiError> {
+    if let (Some(token), Identities::Db(db)) = (
+        bearer
+            .as_deref()
+            .filter(|b| b.starts_with(anastro_db::threads::TOKEN_PREFIX)),
+        &gate.identities,
+    ) {
+        return match anastro_db::threads::identify_token(db, token).await {
+            Ok(Some(t)) => Ok(Principal::Thread {
+                id: t.thread,
+                project: t.project,
+                acting_as: t.acting_as,
+            }),
+            Ok(None) => Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "invalid or expired token",
+            )),
+            Err(e) => {
+                tracing::error!(error = %e, "resolving a thread token");
+                Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "database unavailable",
+                ))
+            }
+        };
+    }
     if let Some(bearer) = bearer.filter(|b| b.starts_with(token::PREFIX)) {
         let Identities::Db(db) = &gate.identities else {
             return Err(ApiError::new(
@@ -428,6 +475,10 @@ async fn audit(
         Principal::User { device, .. } => Some(device.as_str()),
         _ => None,
     };
+    let acting_as = match principal {
+        Principal::Thread { acting_as, .. } => Some(*acting_as),
+        _ => None,
+    };
     let payload = serde_json::json!({
         "action": operation,
         "decision": decision,
@@ -438,6 +489,7 @@ async fn audit(
         "org": resource.map(|r| r.org),
         "project": resource.and_then(|r| r.project),
         "request_id": request_id,
+        "acting_as": acting_as,
     });
     let Some(db) = &gate.audit else {
         tracing::info!(subject = %principal.subject(), %payload, "audit");

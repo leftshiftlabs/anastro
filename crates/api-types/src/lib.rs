@@ -5,6 +5,7 @@ pub mod inference;
 pub mod machines;
 pub mod orgs;
 pub mod storage;
+pub mod threads;
 
 use std::collections::BTreeMap;
 
@@ -81,6 +82,12 @@ pub enum WhoAmI {
     },
     Node {
         name: String,
+    },
+    /// A thread's token (§18.6): the sidecar, acting for the thread's user.
+    Thread {
+        id: Uuid,
+        project: Uuid,
+        acting_as: Uuid,
     },
 }
 
