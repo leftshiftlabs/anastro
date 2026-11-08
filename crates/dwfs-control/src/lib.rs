@@ -9,9 +9,11 @@
 //! - [`gc::run_once`]: one GC pass (§13.12); [`restore`]: restores and orphan
 //!   adoption (§13.14).
 //! - [`format`]: the plaintext parts of snapshot objects and packs.
-//! - [`store`]: what DWFS needs from the workspaces store (§12).
+//! - [`store`]: what DWFS needs from the workspaces store (§12), and
+//!   [`config`]: how `apid` and `schedd` get it from the node's config.
 
 pub mod catalog;
+pub mod config;
 pub mod format;
 pub mod gc;
 pub mod ids;

@@ -265,23 +265,32 @@ impl Minter {
         pack_id: &str,
         ttl: Duration,
     ) -> anyhow::Result<PresignedPut> {
-        if pack_id.len() != 64
-            || !pack_id
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
+        if !is_id(pack_id) {
             bail!("{pack_id:?} is not a pack ID (BLAKE3, 64 lowercase hex)");
         }
+        self.presign_object(&pack_key(org, pack_id), ttl)
+    }
+
+    /// A URL that stores one DWFS object, `o/<org>/packs/<id>` or
+    /// `o/<org>/snap/<id>` (§12.2), for `ttl`. Both are content-addressed, so
+    /// the URL, which can't overwrite, can only ever store those bytes.
+    pub fn presign_object(&self, object: &str, ttl: Duration) -> anyhow::Result<PresignedPut> {
+        let id = match object.split('/').collect::<Vec<_>>().as_slice() {
+            ["o", org, "packs" | "snap", id] if org.parse::<Uuid>().is_ok() && is_id(id) => {
+                (*id).to_owned()
+            }
+            _ => bail!("{object:?} is not a DWFS pack or snapshot key"),
+        };
         let now = OffsetDateTime::now_utc();
         let cfg = &self.root.config;
         if cfg.read_only {
             bail!("storage.{} is read-only", self.root.name);
         }
-        let key = format!("{}{}", cfg.prefix(), pack_key(org, pack_id));
+        let key = format!("{}{object}", cfg.prefix());
         let (url, headers) = match cfg.provider {
             StoreProvider::Local => {
                 let path = Path::new(cfg.path.as_deref().context("a local store has a path")?)
-                    .join(pack_key(org, pack_id));
+                    .join(object);
                 (format!("file://{}", path.display()), BTreeMap::new())
             }
             StoreProvider::R2 | StoreProvider::S3 => {
@@ -320,12 +329,16 @@ impl Minter {
             }
         };
         Ok(PresignedPut {
-            pack_id: pack_id.into(),
+            pack_id: id,
             url,
             headers,
             expires_at: now + ttl,
         })
     }
+}
+
+fn is_id(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn host(url: &reqwest::Url) -> anyhow::Result<String> {

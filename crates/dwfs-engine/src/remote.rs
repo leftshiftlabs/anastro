@@ -203,6 +203,28 @@ impl ObjectSink for Remote {
 #[async_trait::async_trait]
 pub trait Presigner: Send + Sync {
     async fn presign(&self, keys: &[ObjectKey]) -> Result<Vec<String>>;
+
+    /// With the headers each PUT must send: `PresignPuts` signs
+    /// `If-None-Match: *` into S3 and R2 URLs, so they can't overwrite.
+    async fn presign_with_headers(&self, keys: &[ObjectKey]) -> Result<Vec<PresignedPut>> {
+        Ok(self
+            .presign(keys)
+            .await?
+            .into_iter()
+            .map(|url| PresignedPut {
+                url,
+                headers: Vec::new(),
+            })
+            .collect())
+    }
+}
+
+/// One URL from [`Presigner::presign_with_headers`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresignedPut {
+    /// `https://…`, or `file://<path>` for a `local` store on this node.
+    pub url: String,
+    pub headers: Vec<(String, String)>,
 }
 
 /// Uploads through presigned PUT URLs, so the runner never holds
@@ -223,24 +245,51 @@ impl PresignedSink {
 
 #[async_trait::async_trait]
 impl ObjectSink for PresignedSink {
+    /// An object already stored counts as stored: a `412` from a PUT that
+    /// can't overwrite, or a file already in place. Keys are content hashes.
     async fn put(&self, key: &ObjectKey, bytes: Bytes) -> Result<()> {
-        let url = self
+        let put = self
             .presigner
-            .presign(std::slice::from_ref(key))
+            .presign_with_headers(std::slice::from_ref(key))
             .await?
             .pop()
             .ok_or_else(|| Error::Other("no presigned URL returned".into()))?;
-        let resp = self
-            .http
-            .put(url)
-            .body(bytes)
+        if let Some(path) = put.url.strip_prefix("file://") {
+            let path = std::path::PathBuf::from(path);
+            return tokio::task::spawn_blocking(move || put_file(&path, &bytes))
+                .await
+                .map_err(|e| Error::Other(format!("presigned PUT: {e}")))?;
+        }
+        let mut req = self.http.put(&put.url).body(bytes);
+        for (k, v) in &put.headers {
+            req = req.header(k, v);
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| Error::Other(format!("presigned PUT: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(Error::Other(format!("presigned PUT: {}", resp.status())));
+        match resp.status() {
+            s if s.is_success() || s == reqwest::StatusCode::PRECONDITION_FAILED => Ok(()),
+            s => Err(Error::Other(format!("presigned PUT: {s}"))),
         }
-        Ok(())
+    }
+}
+
+/// A `local` store's conditional PUT: written beside, then linked into place
+/// only if nothing is there.
+fn put_file(path: &std::path::Path, body: &[u8]) -> Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| Error::Other(format!("{} has no directory", path.display())))?;
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".{}.tmp", Uuid::new_v4()));
+    std::fs::write(&tmp, body)?;
+    std::fs::File::open(&tmp)?.sync_all()?;
+    let linked = std::fs::hard_link(&tmp, path);
+    std::fs::remove_file(&tmp).ok();
+    match linked {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e.into()),
+        _ => Ok(()),
     }
 }
 

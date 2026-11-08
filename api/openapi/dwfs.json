@@ -1332,12 +1332,22 @@
             "type": "string",
             "format": "date-time"
           },
+          "headers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "key": {
             "type": "string",
             "description": "The object key: `o/<org>/packs/<id>` or `o/<org>/snap/<id>`."
           },
           "url": {
-            "type": "string"
+            "type": "string",
+            "description": "`PUT` the object here with `headers`. It can't overwrite: an object\nalready there answers 412, which means it's stored. For a `local`\nstore it's `file://`, written on the same node only if absent."
           }
         }
       },
@@ -1505,7 +1515,7 @@
       },
       "TempCredentials": {
         "type": "object",
-        "description": "Read-only, lease-scoped object-store credentials for `o/<org>/` (§12.3).",
+        "description": "Read-only, lease-scoped object-store credentials for `o/<org>/` (§12.3).\nFor a `local` store (single-node clusters) `endpoint` is `file://<dir>`,\nread directly on the node, with `prefix` under it and no keys.\n[`crate::storage::TempCredentials`] is the same thing, which\n`anastro_objstore::reader` opens.",
         "required": [
           "endpoint",
           "bucket",
@@ -1528,9 +1538,15 @@
             "type": "string",
             "format": "date-time"
           },
+          "path_style": {
+            "type": "boolean"
+          },
           "prefix": {
             "type": "string",
             "description": "Every key the credentials reach starts with this (`<prefix>o/<org>/`)."
+          },
+          "region": {
+            "type": "string"
           },
           "secret_access_key": {
             "type": "string"

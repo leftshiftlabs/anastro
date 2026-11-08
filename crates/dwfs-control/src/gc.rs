@@ -64,16 +64,22 @@ impl Default for GcOptions {
 
 impl GcOptions {
     pub fn from_config(cfg: &anastro_config::Config) -> anyhow::Result<Self> {
+        Self::from_parts(&cfg.filesystem, &cfg.machines.history)
+    }
+
+    pub fn from_parts(
+        fs: &anastro_config::Filesystem,
+        history: &anastro_config::MachineHistory,
+    ) -> anyhow::Result<Self> {
         let d = |name: &str, v: &str| {
             humantime::parse_duration(v).map_err(|e| anyhow::anyhow!("{name}: {e}"))
         };
-        let fs = &cfg.filesystem;
         Ok(Self {
             grace: d("filesystem.gc.grace", &fs.gc.grace)?,
             delete_after: d("filesystem.gc.delete_after", &fs.gc.delete_after)?,
             orphan_retention: d("filesystem.gc.orphan_retention", &fs.gc.orphan_retention)?,
-            history_keep_last: cfg.machines.history.keep_last,
-            history_keep_age: d("machines.history.keep_age", &cfg.machines.history.keep_age)?,
+            history_keep_last: history.keep_last,
+            history_keep_age: d("machines.history.keep_age", &history.keep_age)?,
             repack: Some(RepackPolicy::from_config(fs)?),
             extra_roots: Vec::new(),
         })

@@ -380,13 +380,14 @@ async fn presign_puts(
         .chain(snapshots.iter().map(|s| snapshot_key(l.org, s)));
     let mut out = Vec::new();
     for key in keys {
-        let url = creds.presign_put(&key, expires_at).await.map_err(|e| {
+        let p = creds.presign_put(&key, expires_at).await.map_err(|e| {
             tracing::warn!(error = %e, key, "presigning");
             ApiError::new(StatusCode::BAD_GATEWAY, "couldn't presign the upload")
         })?;
         out.push(PresignedPut {
             key,
-            url,
+            url: p.url,
+            headers: p.headers,
             expires_at,
         });
     }
