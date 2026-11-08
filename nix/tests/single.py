@@ -169,7 +169,8 @@ with subtest("machined owns the node key; apid registers it"):
     node1.succeed("jq -e '.config | contains(\"node1\")' /var/lib/anastro-node/config.json")
     node1.succeed("ip -4 addr show eth1 | grep -q 192.168.1.1/24")
     node1.succeed("grep -q MACAddress=52:54:00:12:01:01 /run/systemd/network/10-anastro-0.network")
-    node1.fail("test -e /etc/anastro")
+    # /etc/anastro holds only the guest image machines boot (§14.2).
+    node1.succeed("[ \"$(ls /etc/anastro)\" = guest-base ]")
     node1.wait_until_succeeds(
         f"runuser -u anastro -- psql -d anastro -tAc \"select name from auth.nodes where endpoint_id = '{node_id}'\" | grep -qx node1"
     )
