@@ -37,14 +37,8 @@ wait_for() {
 expect() { [ "$2" = "$1" ] || fail "$3: expected $(printf %q "$1"), got $(printf %q "$2")"; }
 contains() { grep -qF -- "$1" <<<"$2" || fail "$3: no $(printf %q "$1") in: $2"; }
 lacks() { ! grep -qF -- "$1" <<<"$2" || fail "$3: $(printf %q "$1") in: $2"; }
-run() {
-  local o e
-  o=$(mktemp) e=$(mktemp)
-  code=0
-  "$@" >"$o" 2>"$e" || code=$?
-  out=$(cat "$o") err=$(cat "$e")
-  rm -f "$o" "$e"
-}
+# A command's stdout in $out.
+run() { out=$("$@"); }
 active() { on systemctl is-active --quiet "$1"; }
 
 # The thread's log, `<entry> <kind> <text>` a line.
