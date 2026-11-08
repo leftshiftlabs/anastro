@@ -1026,6 +1026,9 @@ async fn workspaces_follow_their_machines(pool: PgPool) {
     assert_eq!(status, StatusCode::OK, "{r}");
     assert_ne!(r["branch"], first_branch);
     assert_eq!(r["head"], x.as_str());
+    // It restarts to remount: starting until its host says it runs again,
+    // so a bash call meanwhile waits rather than reaching the old VM.
+    assert_eq!(r["state"], "starting");
     let hb = h1.heartbeat().await.unwrap();
     assert_eq!(
         hb.desired[0].spec.workspace.as_ref().unwrap().branch,
@@ -1035,6 +1038,9 @@ async fn workspaces_follow_their_machines(pool: PgPool) {
         h1.mount(id_of(&id)).unwrap().head.as_deref(),
         Some(x.as_str())
     );
+    assert_eq!(c.machine(&id).await["state"], "starting");
+    h1.heartbeat().await.unwrap();
+    assert_eq!(c.machine(&id).await["state"], "running");
     let r = c.bash_with(&id, json!({ "cmd": "touch d" }), &[]).await;
     assert_eq!(r["fs_before"], x.as_str());
     assert_eq!(
