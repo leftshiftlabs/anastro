@@ -4,6 +4,7 @@ mod auth;
 mod bootstrap;
 mod config;
 mod node;
+mod orgs;
 mod remote;
 mod secrets;
 
@@ -49,6 +50,11 @@ struct Cli {
     /// works before anyone has logged in, or with the cluster's database down.
     #[arg(long, global = true)]
     as_operator: bool,
+
+    /// The org to act in (default: the context's `org`, else your personal
+    /// org), by name or ID (§18.8).
+    #[arg(long, global = true, env = "ANASTRO_ORG")]
+    org: Option<String>,
 
     #[command(subcommand)]
     cmd: Cmd,
@@ -160,6 +166,24 @@ enum Cmd {
     },
     /// Registered control-plane nodes.
     Nodes,
+    /// Orgs you belong to, and the current org's members (§18.8).
+    #[command(visible_alias = "orgs")]
+    Org {
+        #[command(subcommand)]
+        cmd: orgs::OrgCmd,
+    },
+    /// Projects in the current org, and their members.
+    #[command(visible_alias = "projects")]
+    Project {
+        #[command(subcommand)]
+        cmd: orgs::ProjectCmd,
+    },
+    /// Service accounts and their short-lived tokens (§18.4).
+    #[command(name = "service-accounts", visible_alias = "service-account")]
+    ServiceAccounts {
+        #[command(subcommand)]
+        cmd: orgs::ServiceAccountCmd,
+    },
     /// anastrod version on each node.
     Version {
         /// Only these nodes (default: all in the context).
@@ -783,6 +807,18 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 Cmd::Devices {
                     cmd: DevicesCmd::Revoke { device },
                 } => auth::revoke(&session, &device).await,
+                _ => unreachable!(),
+            };
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
+        Cmd::Org { .. } | Cmd::Project { .. } | Cmd::ServiceAccounts { .. } => {
+            let session = open(cli.as_operator).await?;
+            let org = cli.org.as_deref();
+            let result = match cli.cmd {
+                Cmd::Org { cmd } => orgs::org_cmd(&session, org, cmd).await,
+                Cmd::Project { cmd } => orgs::project_cmd(&session, org, cmd).await,
+                Cmd::ServiceAccounts { cmd } => orgs::service_account_cmd(&session, org, cmd).await,
                 _ => unreachable!(),
             };
             session.close().await;

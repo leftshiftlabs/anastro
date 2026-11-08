@@ -124,6 +124,9 @@ pub async fn whoami(session: &Session) -> anyhow::Result<()> {
             cluster_role.map(|r| format!(" ({r})")).unwrap_or_default(),
             short(&device)
         ),
+        WhoAmI::ServiceAccount { name, role, .. } => {
+            println!("service account {name} ({role})")
+        }
         WhoAmI::Node { name } => println!("node {name}"),
     }
     Ok(())

@@ -29,6 +29,9 @@ pub struct Context {
     /// The cluster's HTTPS API (§5.5). Used before this device is enrolled
     /// (`anastroctl login`); everything else goes over iroh.
     pub https_api: Option<String>,
+    /// The org commands act in when `--org` doesn't say (§18.8); without
+    /// either, your personal org.
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -120,6 +123,7 @@ impl Session {
             Context {
                 nodes: Vec::new(),
                 https_api: None,
+                org: None,
             },
             Path::new(""),
             As::Operator(Box::new(key)),
@@ -251,6 +255,10 @@ impl Session {
         tokio::time::timeout(CONNECT_TIMEOUT, Client::connect(&self.endpoint, addr, alpn))
             .await
             .with_context(|| format!("{}: timed out connecting", node.name))?
+    }
+
+    pub fn context(&self) -> &Context {
+        &self.context
     }
 
     pub async fn close(self) {
