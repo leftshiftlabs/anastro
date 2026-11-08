@@ -38,8 +38,8 @@ enum Role {
     Relay(relay::Args),
     /// Worker host agent: runs machines as Cloud Hypervisor microVMs (§2.3).
     Hostagent(Box<anastro_hostagent::Args>),
-    /// DWFS runner engine.
-    Dwfsd,
+    /// DWFS runner: mounts machines' workspaces with FUSE (§13.2).
+    Dwfsd(Box<anastro_dwfsd::Args>),
 }
 
 #[tokio::main]
@@ -57,17 +57,18 @@ async fn main() -> anyhow::Result<()> {
         Role::Keyd(args) => anastro_keyd::run(args, shutdown_signal()).await,
         Role::Schedd(args) => schedd::run(args).await,
         Role::Hostagent(args) => anastro_hostagent::run(*args).await,
+        Role::Dwfsd(args) => anastro_dwfsd::run(*args).await,
         other => {
             let name = match other {
                 Role::Secretd => "secretd",
                 Role::Opd => "opd",
-                Role::Dwfsd => "dwfsd",
                 Role::Apid(_)
                 | Role::Relay(_)
                 | Role::Machined(_)
                 | Role::Keyd(_)
                 | Role::Schedd(_)
-                | Role::Hostagent(_) => {
+                | Role::Hostagent(_)
+                | Role::Dwfsd(_) => {
                     unreachable!()
                 }
             };
