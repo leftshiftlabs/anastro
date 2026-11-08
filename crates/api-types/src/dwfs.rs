@@ -181,6 +181,14 @@ pub struct Lease {
     pub providers: Vec<String>,
     pub renew_every_secs: u64,
     pub pause_after_secs: u64,
+    /// The lineage's LMK as the key provider wrapped it (base64), for the
+    /// runner to unwrap with `token` on `dwfs-key/1` (§13.13). On
+    /// `AcquireLease`, once the provider has made it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapped_lmk: Option<String>,
+    /// The org's OCK, wrapped: RW leases only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapped_ock: Option<String>,
 }
 
 /// `PresignPuts([pack_id])`, plus the snapshot objects the lease uploads.

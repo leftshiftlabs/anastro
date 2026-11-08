@@ -77,6 +77,14 @@ impl Ch {
         self.put("vm.shutdown").await
     }
 
+    pub async fn pause(&self) -> anyhow::Result<()> {
+        self.put("vm.pause").await
+    }
+
+    pub async fn resume(&self) -> anyhow::Result<()> {
+        self.put("vm.resume").await
+    }
+
     pub async fn delete(&self) -> anyhow::Result<()> {
         self.put("vm.delete").await
     }
@@ -297,6 +305,8 @@ pub mod mock {
                                 vm.state = "Running".into();
                             }
                             "vm.shutdown" | "vm.power-button" => vm.state = "Shutdown".into(),
+                            "vm.pause" => vm.state = "Paused".into(),
+                            "vm.resume" => vm.state = "Running".into(),
                             "vm.delete" => {
                                 vm.config = None;
                             }

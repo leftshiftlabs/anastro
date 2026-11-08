@@ -80,6 +80,17 @@ async fn runners_lease_commit_and_locate(pool: PgPool) {
         .unwrap();
         ws
     };
+    // What keyd stores (§13.13); the lease hands them out.
+    sqlx::query("update dwfs.orgs set wrapped_ock = 'ock' where org_id = $1")
+        .bind(org)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("update dwfs.lineages set wrapped_lmk = 'lmk' where id = $1")
+        .bind(ws.lineage)
+        .execute(&pool)
+        .await
+        .unwrap();
     let acquire = json!({"mode": "rw", "branch": ws.branch});
 
     let (status, _) = call(
@@ -112,6 +123,10 @@ async fn runners_lease_commit_and_locate(pool: PgPool) {
     assert_eq!(status, StatusCode::CREATED, "{lease}");
     assert_eq!(lease["epoch"], 1);
     assert!(lease["credentials"].is_null());
+    assert_eq!(
+        (lease["wrapped_lmk"].as_str(), lease["wrapped_ock"].as_str()),
+        (Some("bG1r"), Some("b2Nr"))
+    );
     let key: EndpointId = lease["token_key"].as_str().unwrap().parse().unwrap();
     assert_eq!(key, signer.public());
     let claims = token::verify_for(

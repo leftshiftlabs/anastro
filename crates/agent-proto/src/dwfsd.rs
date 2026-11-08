@@ -10,9 +10,19 @@ use crate::{CheckpointLink, Checkpointed, WorkspaceSpec};
 
 pub const SOCKET: &str = "/run/anastro-dwfsd/dwfsd.sock";
 
+/// `dwfsd` reaches the control plane through the host agent: runners
+/// authenticate with the host agent's iroh key (§13.2), and the host agent
+/// forwards each request on this root-only socket over its own endpoint.
+/// `/dwfs/1/<path>` goes to `dwfs/1` (`apid`), `/dwfs-key/1/<path>` to
+/// `dwfs-key/1` (`keyd`), on whichever control-plane node answers.
+pub const UPSTREAM_SOCKET: &str = "/run/anastro-hostagent/upstream.sock";
+pub const UPSTREAM_DWFS: &str = "/dwfs/1";
+pub const UPSTREAM_KEY: &str = "/dwfs-key/1";
+
 /// `PUT /v1/mounts/{machine}`: lease the branch RW (`AcquireLease`), mount
 /// its head at `path` with FUSE, and answer once the mount is up. Idempotent:
-/// an existing mount of the same branch is kept. Answered by [`Mount`].
+/// an existing mount of the same branch is kept; one of another branch (a
+/// restore) is checkpointed and unmounted first. Answered by [`Mount`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MountRequest {
     pub workspace: WorkspaceSpec,
@@ -25,8 +35,19 @@ pub struct Mount {
     pub machine: Uuid,
     pub branch: Uuid,
     pub epoch: u64,
-    /// The snapshot mounted (the branch head); null for an empty branch.
+    /// The branch head as `dwfsd` last committed it; null for an empty
+    /// branch.
     pub head: Option<String>,
+    /// New each time the FUSE mount is made: a `virtiofsd` started on an
+    /// older one shares a dead mount, and its machine has to restart.
+    #[serde(default)]
+    pub session: Uuid,
+    /// The lease couldn't be renewed for `pause_after`, or was fenced: the
+    /// mount is read-only (§13.7).
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub fenced: bool,
 }
 
 /// `POST /v1/mounts/{machine}/checkpoint`, after the guest's `syncfs`:
@@ -44,5 +65,5 @@ pub struct CheckpointMount {
 pub type Unmounted = Option<Checkpointed>;
 
 /// `GET /v1/mounts`: every mount, for the host agent to adopt after a
-/// restart.
+/// restart; `GET /v1/mounts/{machine}` is one [`Mount`], or 404.
 pub type Mounts = Vec<Mount>;

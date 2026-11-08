@@ -1,0 +1,246 @@
+//! The runner against a control plane in memory, writing through the
+//! volume (no kernel): checkpoints, links, uploads in order, unmounting,
+//! another host mounting the head, restarts, and fencing.
+
+mod common;
+
+use std::sync::Arc;
+
+use anastro_agent_proto::CheckpointLink;
+use anastro_agent_proto::dwfsd::MountRequest;
+use anastro_dwfs_engine::Volume;
+use anastro_dwfs_engine::model::{Kind, ROOT_INO};
+use anastro_dwfsd::runner::Runner;
+use axum::http::StatusCode;
+use common::{Direct, Fake, settings, until};
+use uuid::Uuid;
+
+async fn write(vol: Arc<Volume>, name: &'static str, data: &'static [u8]) {
+    tokio::task::spawn_blocking(move || {
+        let ino = match vol.lookup(ROOT_INO, name.as_bytes()) {
+            Ok(a) => a.ino,
+            Err(_) => {
+                vol.create(ROOT_INO, name.as_bytes(), Kind::File, 0o644)?
+                    .ino
+            }
+        };
+        vol.write(ino, 0, data).map(drop)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+async fn read(vol: Arc<Volume>, name: &'static str) -> Vec<u8> {
+    tokio::task::spawn_blocking(move || {
+        let a = vol.lookup(ROOT_INO, name.as_bytes())?;
+        vol.read(a.ino, 0, a.size as u32)
+    })
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+fn req(fake: &Fake, dir: &std::path::Path) -> MountRequest {
+    MountRequest {
+        workspace: fake.spec(),
+        path: dir.join("mnt").display().to_string(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checkpoints_upload_in_order_and_mount_elsewhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(&dir.path().join("bucket"));
+    let host_a = Runner::new(
+        fake.clone(),
+        Arc::new(Direct),
+        settings(&dir.path().join("a")),
+    );
+    let machine = Uuid::new_v4();
+
+    let m = host_a.mount(machine, req(&fake, dir.path())).await.unwrap();
+    assert_eq!(
+        (m.branch, m.epoch, m.head.as_deref()),
+        (fake.branch, 1, None)
+    );
+    // Idempotent: the same mount, not a second lease.
+    let again = host_a.mount(machine, req(&fake, dir.path())).await.unwrap();
+    assert_eq!(again.session, m.session);
+    // Another machine can't mount the same branch here.
+    let e = host_a
+        .mount(Uuid::new_v4(), req(&fake, &dir.path().join("x")))
+        .await
+        .unwrap_err();
+    assert_eq!(e.status, StatusCode::CONFLICT);
+
+    let vol = host_a.volume(machine).unwrap();
+    write(vol.clone(), "a.txt", b"one").await;
+    let link = CheckpointLink {
+        thread: Uuid::new_v4(),
+        entry: "c/1".into(),
+        machine,
+    };
+    let c1 = host_a
+        .checkpoint(machine, Some(link.clone()))
+        .await
+        .unwrap();
+    assert_eq!(c1.parent, None);
+    assert_eq!(fake.head().as_deref(), Some(c1.snapshot.as_str()));
+    assert_eq!(
+        fake.state.lock().unwrap().links,
+        [(c1.snapshot.clone(), api_link(&link))]
+    );
+    until("the first snapshot to be portable", || {
+        fake.portable(&c1.snapshot)
+    })
+    .await;
+
+    // Nothing changed: the same snapshot, and the link still names it.
+    let link2 = CheckpointLink {
+        entry: "c/2".into(),
+        ..link.clone()
+    };
+    let c2 = host_a
+        .checkpoint(machine, Some(link2.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        (c2.parent.as_deref(), c2.snapshot.as_str()),
+        (Some(c1.snapshot.as_str()), c1.snapshot.as_str())
+    );
+    assert_eq!(fake.state.lock().unwrap().links.len(), 2);
+
+    // Unmounting checkpoints, then lets the lease go once it's uploaded.
+    write(vol.clone(), "b.txt", b"two").await;
+    let big: &'static [u8] = Vec::leak(vec![7; 256 << 10]);
+    write(vol.clone(), "big", big).await;
+    let last = host_a.unmount(machine, true).await.unwrap().unwrap();
+    assert_eq!(last.parent.as_deref(), Some(c1.snapshot.as_str()));
+    assert!(host_a.list().is_empty());
+    until("the lease to be released", || fake.released()).await;
+    assert!(fake.portable(&last.snapshot));
+    drop(vol);
+
+    // Another host mounts the head from the store alone.
+    let host_b = Runner::new(
+        fake.clone(),
+        Arc::new(Direct),
+        settings(&dir.path().join("b")),
+    );
+    let m = host_b.mount(machine, req(&fake, dir.path())).await.unwrap();
+    assert_eq!(
+        (m.epoch, m.head.as_deref()),
+        (2, Some(last.snapshot.as_str()))
+    );
+    // The head's prefetch hints are fetched before anything reads them.
+    let cache = dir.path().join(format!("b/orgs/{}/cache", fake.org));
+    until("the prefetch hints to be fetched", || files(&cache) > 0).await;
+    let vol = host_b.volume(machine).unwrap();
+    assert_eq!(read(vol.clone(), "a.txt").await, b"one");
+    assert_eq!(read(vol.clone(), "b.txt").await, b"two");
+    assert_eq!(read(vol, "big").await, big);
+}
+
+fn files(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, |d| {
+        d.flatten()
+            .map(|e| match e.file_type() {
+                Ok(t) if t.is_dir() => files(&e.path()),
+                _ => 1,
+            })
+            .sum()
+    })
+}
+
+fn api_link(l: &CheckpointLink) -> anastro_api_types::dwfs::CheckpointLink {
+    anastro_api_types::dwfs::CheckpointLink {
+        thread: l.thread,
+        entry: l.entry.clone(),
+        machine: l.machine,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_commits_what_it_sealed() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(&dir.path().join("bucket"));
+    let state = dir.path().join("a");
+    let machine = Uuid::new_v4();
+    let sealed = {
+        let r = Runner::new(fake.clone(), Arc::new(Direct), settings(&state));
+        r.mount(machine, req(&fake, dir.path())).await.unwrap();
+        write(r.volume(machine).unwrap(), "a.txt", b"before the crash").await;
+        fake.state.lock().unwrap().away = true;
+        let e = r.checkpoint(machine, None).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::BAD_GATEWAY, "{e}");
+        assert_eq!(fake.head(), None);
+        r.shutdown().await;
+        fake.state.lock().unwrap().away = false;
+        anastro_dwfs_engine::Volume::local_head(&state, fake.branch)
+            .unwrap()
+            .unwrap()
+    };
+
+    // Same host, new process: the seal commits, and gets uploaded.
+    let r = Runner::new(fake.clone(), Arc::new(Direct), settings(&state));
+    let m = r.mount(machine, req(&fake, dir.path())).await.unwrap();
+    assert_eq!(m.head, Some(sealed.to_string()));
+    until("the seal to be portable", || {
+        fake.portable(&sealed.to_string())
+    })
+    .await;
+    assert_eq!(
+        read(r.volume(machine).unwrap(), "a.txt").await,
+        b"before the crash"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fenced_mount_turns_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(&dir.path().join("bucket"));
+    let r = Runner::new(
+        fake.clone(),
+        Arc::new(Direct),
+        settings(&dir.path().join("a")),
+    );
+    let machine = Uuid::new_v4();
+    r.mount(machine, req(&fake, dir.path())).await.unwrap();
+    let vol = r.volume(machine).unwrap();
+    write(vol.clone(), "a.txt", b"x").await;
+    r.checkpoint(machine, None).await.unwrap();
+
+    fake.fence();
+    until("the renewal to see the fence", || {
+        r.get(machine).unwrap().fenced
+    })
+    .await;
+    assert!(vol.is_read_only());
+    let e = r.checkpoint(machine, None).await.unwrap_err();
+    assert_eq!(e.status, StatusCode::CONFLICT);
+    // Unmounting a fenced mount still works; there's nothing to save.
+    assert!(r.unmount(machine, true).await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_pause_while_the_lease_cant_be_renewed() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(&dir.path().join("bucket"));
+    let r = Runner::new(
+        fake.clone(),
+        Arc::new(Direct),
+        settings(&dir.path().join("a")),
+    );
+    let machine = Uuid::new_v4();
+    r.mount(machine, req(&fake, dir.path())).await.unwrap();
+    let vol = r.volume(machine).unwrap();
+
+    fake.state.lock().unwrap().away = true;
+    until("writes to pause", || r.get(machine).unwrap().paused).await;
+    assert!(vol.is_read_only());
+    fake.state.lock().unwrap().away = false;
+    until("writes to resume", || !r.get(machine).unwrap().paused).await;
+    assert!(!vol.is_read_only());
+    write(vol, "a.txt", b"x").await;
+}

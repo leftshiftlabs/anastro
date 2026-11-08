@@ -37,6 +37,9 @@ pub const PATRONI_OTHER: &str = "patroni-other.service";
 pub const POSTGRESQL: &str = "postgresql.service";
 pub const ETCD: &str = "etcd.service";
 pub const HOSTAGENT: &str = "anastro-hostagent.service";
+/// The DWFS runner beside the host agent, on a worker with the filesystem on
+/// (§13.2).
+pub const DWFSD: &str = "anastro-dwfsd.service";
 /// Where machines run, capped by `node.worker.max_cpu`/`max_memory` (§2.3).
 pub const WORKLOADS: &str = "workloads.slice";
 /// Without `node.worker.vm_disk`, what machines may take of the node's own
@@ -712,6 +715,9 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
 
     if node.roles.contains(&Role::Worker) {
         worker(node, cidr, layout, &mut files)?;
+        if cfg.filesystem.enabled {
+            services.push(("dwfsd".into(), DWFSD.into()));
+        }
         services.push(("hostagent".into(), HOSTAGENT.into()));
     }
 
@@ -1766,6 +1772,7 @@ mod tests {
             file(&plan, "hostagent.env").content,
             "ANASTRO_VM_DIR_CAP=\"50%\"\nANASTRO_MAX_CPU=\"50%\"\nANASTRO_MAX_MEMORY=\"60%\"\nANASTRO_DENY_EGRESS=\"10.0.0.0/24\"\n"
         );
+        assert!(!plan.services.iter().any(|(_, u)| u == DWFSD));
         let cpus = std::thread::available_parallelism().unwrap().get() * 50;
         assert_eq!(
             plan.files
@@ -1775,6 +1782,17 @@ mod tests {
                 .content,
             format!("[Slice]\nCPUQuota={cpus}%\nMemoryMax=60%\n")
         );
+
+        // With the filesystem on, machines' workspaces need the host's dwfsd.
+        let dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(dir.join("dwfs")).unwrap();
+        std::fs::write(dir.join("dwfs/lease_signing_key"), "00").unwrap();
+        let mut fs = c.clone();
+        fs.filesystem.enabled = true;
+        let plan = super::plan(&fs, &layout(&dir)).unwrap();
+        let units: Vec<&str> = plan.services.iter().map(|(_, u)| u.as_str()).collect();
+        assert_eq!(units[units.len() - 2..], [DWFSD, HOSTAGENT]);
+        std::fs::remove_dir_all(dir).ok();
 
         c.node.as_mut().unwrap().worker.as_mut().unwrap().max_cpu = Some("lots".into());
         assert!(plan_err(&c).contains("max_cpu"));

@@ -12,7 +12,9 @@
 //! - `/dev/vda`: the guest image's root filesystem, read-only;
 //! - `/dev/vdb`: the machine's own disk, ext4 labeled `anastro-rw`, kept
 //!   while it's stopped (the writable layer over the root);
-//! - virtio-fs tag `workspace`: the machine's workspace (§13.15);
+//! - virtio-fs tag `workspace`: the machine's workspace (§13.15): the
+//!   host's `dwfsd` mounts its branch there before the machine boots, and
+//!   checkpoints and unmounts it once the machine is stopped;
 //! - vsock CID 3, the guest agent listening on port
 //!   [`anastro_agent_proto::guest::VSOCK_PORT`];
 //! - `eth0` configured by the kernel's `ip=` (address, gateway, DNS), and
@@ -24,9 +26,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use anastro_agent_proto::dwfsd::MountRequest;
 use anastro_agent_proto::{
     DesiredMachine, DesiredState, Environment, MachineSpec, ObservedMachine, ObservedState,
-    Resources,
+    Resources, WorkspaceSpec,
 };
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -35,6 +38,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::ch::{self, Ch};
+use crate::dwfsd::Dwfsd;
 use crate::guest;
 use crate::net::{Network, Port};
 use crate::supervise::{Supervisor, Unit};
@@ -89,9 +93,12 @@ pub struct Settings {
     /// On `node.worker.vm_disk`: `machines/<id>/` per machine.
     pub vm_dir: PathBuf,
     /// Each machine's workspace is `<workspaces>/<id>`, shared into it with
-    /// virtio-fs. A plain directory for now: `dwfsd`'s FUSE mount of the
-    /// machine's workspace takes this path (§13.15).
+    /// virtio-fs: `dwfsd`'s FUSE mount of its branch, or a plain directory
+    /// for a machine without one (§13.15).
     pub workspaces: PathBuf,
+    /// The host's `dwfsd`; without it, a machine with a workspace can't
+    /// start.
+    pub dwfsd: Option<Dwfsd>,
     pub guest: Option<GuestImage>,
     pub cloud_hypervisor: String,
     pub virtiofsd: String,
@@ -116,6 +123,21 @@ struct Record {
     slot: u32,
     /// What the running VM was booted with, if it runs.
     booted: Option<MachineSpec>,
+    /// The `dwfsd` mount its `virtiofsd` shares, while it's mounted: a new
+    /// session means the one the VM sees is dead.
+    #[serde(default)]
+    session: Option<Uuid>,
+}
+
+/// A running machine's workspace mount, as `dwfsd` reports it.
+enum Share {
+    /// The mount its `virtiofsd` shares; `hold` while its lease can't be
+    /// renewed or was fenced.
+    Live { hold: bool },
+    /// `dwfsd` holds no mount for it, or a newer one.
+    Lost,
+    /// No workspace, or no answer from `dwfsd`.
+    Unknown,
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +195,10 @@ impl Machine {
 
     pub fn state(&self) -> ObservedState {
         self.status.lock().expect("status").state
+    }
+
+    pub fn workspace(&self) -> Option<WorkspaceSpec> {
+        self.record.lock().expect("record").spec.workspace.clone()
     }
 
     /// The environment every process in it gets (`MachineSpec.env`).
@@ -298,6 +324,10 @@ impl Manager {
         Ok(manager)
     }
 
+    pub fn dwfsd(&self) -> Option<&Dwfsd> {
+        self.settings.dwfsd.as_ref()
+    }
+
     pub fn get(&self, id: Uuid) -> Option<Arc<Machine>> {
         self.machines.lock().expect("machines").get(&id).cloned()
     }
@@ -321,6 +351,33 @@ impl Manager {
 
     pub fn secrets(&self) -> Option<&Arc<crate::secrets::Delivery>> {
         self.secrets.get()
+    }
+
+    /// After a restart: the workspaces of machines that don't run any more
+    /// are checkpointed and unmounted; one that should run mounts again
+    /// when it starts.
+    pub async fn adopt_mounts(&self) {
+        let Some(d) = &self.settings.dwfsd else {
+            return;
+        };
+        let mounts = match d.list().await {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(error = %e, "listing dwfsd's mounts");
+                return;
+            }
+        };
+        for mount in mounts {
+            let running = self
+                .get(mount.machine)
+                .is_some_and(|m| m.state() == ObservedState::Running);
+            if !running {
+                tracing::info!(machine = %mount.machine, "unmounting the workspace of a machine that isn't running");
+                if let Err(e) = d.unmount(mount.machine, true).await {
+                    tracing::warn!(machine = %mount.machine, error = %e, "unmounting");
+                }
+            }
+        }
     }
 
     pub fn observed(&self) -> Vec<ObservedMachine> {
@@ -409,6 +466,7 @@ impl Manager {
                         spec: d.spec.clone(),
                         slot,
                         booted: None,
+                        session: None,
                     };
                     let dir = self
                         .settings
@@ -510,12 +568,25 @@ impl Manager {
                     self.release(m).await;
                     self.start(m, &record).await
                 } else {
-                    Ok(())
+                    match self.share(m, &record).await {
+                        Share::Lost => {
+                            tracing::warn!(machine = %m.id, "its workspace mount is gone (dwfsd restarted?); restarting it");
+                            self.stop(m).await;
+                            self.start(m, &record).await
+                        }
+                        Share::Live { hold } => {
+                            self.hold(m, hold).await;
+                            Ok(())
+                        }
+                        Share::Unknown => Ok(()),
+                    }
                 }
             }
             DesiredState::Stopped => {
                 if status.state != ObservedState::Stopped || self.alive(m).await {
                     self.stop(m).await;
+                } else if record.session.is_some() {
+                    self.unmount(m).await;
                 }
                 Ok(())
             }
@@ -545,10 +616,112 @@ impl Manager {
         }
     }
 
+    /// Whether the workspace its VM shares is still `dwfsd`'s live mount. An
+    /// unreachable `dwfsd` isn't a reason to restart anything.
+    async fn share(&self, m: &Machine, record: &Record) -> Share {
+        let (Some(d), Some(_)) = (&self.settings.dwfsd, &record.spec.workspace) else {
+            return Share::Unknown;
+        };
+        match d.get(m.id).await {
+            Ok(Some(mount)) if Some(mount.session) == record.session => Share::Live {
+                hold: mount.paused || mount.fenced,
+            },
+            Ok(_) => Share::Lost,
+            Err(e) => {
+                tracing::warn!(machine = %m.id, error = %e, "asking dwfsd about its mount");
+                Share::Unknown
+            }
+        }
+    }
+
+    /// §13.7: while its workspace's lease can't be renewed (or was fenced),
+    /// the machine is paused along with its mount, and resumed once the
+    /// lease renews.
+    async fn hold(&self, m: &Machine, hold: bool) {
+        let api = m.api();
+        let Ok(info) = api.info().await else {
+            return;
+        };
+        let done = match (hold, info.state.as_str()) {
+            (true, "Running") => {
+                tracing::warn!(machine = %m.id, "its workspace lease can't be renewed; pausing it");
+                api.pause().await
+            }
+            (false, "Paused") => {
+                tracing::info!(machine = %m.id, "its workspace lease renewed; resuming it");
+                api.resume().await
+            }
+            _ => return,
+        };
+        if let Err(e) = done {
+            tracing::warn!(machine = %m.id, error = format!("{e:#}"), "pausing or resuming");
+        }
+    }
+
+    /// `dwfsd` mounts the machine's workspace at `path` before `virtiofsd`
+    /// shares it (§13.15); the mount's session.
+    async fn mount(
+        &self,
+        m: &Machine,
+        record: &Record,
+        path: &Path,
+    ) -> anyhow::Result<Option<Uuid>> {
+        let Some(ws) = &record.spec.workspace else {
+            return Ok(None);
+        };
+        let dwfsd = self
+            .settings
+            .dwfsd
+            .as_ref()
+            .context("the machine has a workspace, and this host runs no dwfsd")?;
+        let req = MountRequest {
+            workspace: ws.clone(),
+            path: path.display().to_string(),
+        };
+        let mount = dwfsd
+            .mount(m.id, &req)
+            .await
+            .context("mounting the workspace")?;
+        tracing::info!(machine = %m.id, branch = %mount.branch, head = ?mount.head, "workspace mounted");
+        Ok(Some(mount.session))
+    }
+
+    /// Checkpoint and unmount the workspace, once nothing in the machine
+    /// uses it; whether it's unmounted.
+    async fn unmount(&self, m: &Machine) -> bool {
+        let had = {
+            let r = m.record.lock().expect("record");
+            r.spec.workspace.is_some() || r.session.is_some()
+        };
+        let Some(d) = self.settings.dwfsd.as_ref().filter(|_| had) else {
+            return true;
+        };
+        match d.unmount(m.id, true).await {
+            Ok(c) => {
+                if let Some(c) = c {
+                    tracing::info!(machine = %m.id, snapshot = c.snapshot, "workspace checkpointed and unmounted");
+                }
+                let had = m.record.lock().expect("record").session.take().is_some();
+                if had && let Err(e) = m.save() {
+                    tracing::error!(machine = %m.id, error = format!("{e:#}"), "saving the machine's record");
+                }
+                true
+            }
+            Err(e) => {
+                tracing::error!(machine = %m.id, error = %e, "unmounting the workspace");
+                false
+            }
+        }
+    }
+
     /// Its VM runs.
+    /// Booted, and not shut down: running, or paused with its workspace.
     async fn alive(&self, m: &Machine) -> bool {
         self.supervisor.running(&m.vm_unit()).await
-            && m.api().info().await.is_ok_and(|i| i.state == "Running")
+            && m.api()
+                .info()
+                .await
+                .is_ok_and(|i| matches!(i.state.as_str(), "Running" | "Paused"))
     }
 
     async fn start(&self, m: &Arc<Machine>, record: &Record) -> anyhow::Result<()> {
@@ -563,7 +736,11 @@ impl Manager {
         m.set(|s| s.state = ObservedState::Starting);
         let workspace = self.settings.workspaces.join(m.id.to_string());
         std::fs::create_dir_all(&m.dir)?;
-        std::fs::create_dir_all(&workspace)?;
+        // `dwfsd` makes the directory it mounts on (and clears a dead mount).
+        if record.spec.workspace.is_none() {
+            std::fs::create_dir_all(&workspace)?;
+        }
+        let session = self.mount(m, record, &workspace).await?;
         let owner = self.settings.vm_user.as_deref().map(user_ids).transpose()?;
         if let Some((uid, gid)) = owner {
             std::os::unix::fs::chown(&m.dir, Some(uid), Some(gid))?;
@@ -634,7 +811,11 @@ impl Manager {
         api.create(&self.vm_config(m, record, guest, port.as_ref()))
             .await?;
         api.boot().await?;
-        m.record.lock().expect("record").booted = Some(record.spec.clone());
+        {
+            let mut r = m.record.lock().expect("record");
+            r.booted = Some(record.spec.clone());
+            r.session = session;
+        }
         m.save()?;
 
         let deadline = Instant::now() + GUEST_READY;
@@ -757,6 +938,10 @@ impl Manager {
         m.set(|s| s.state = ObservedState::Stopping);
         if self.supervisor.running(&m.vm_unit()).await {
             let api = m.api();
+            // A paused guest can't power itself off.
+            if api.info().await.is_ok_and(|i| i.state == "Paused") {
+                let _ = api.resume().await;
+            }
             let asked = match guest::shutdown(&m.vsock()).await {
                 Ok(()) => true,
                 Err(_) => api.power_button().await.is_ok(),
@@ -774,6 +959,7 @@ impl Manager {
             let _ = api.shutdown_vmm().await;
         }
         self.release(m).await;
+        self.unmount(m).await;
         m.set(|s| s.state = ObservedState::Stopped);
     }
 
@@ -809,6 +995,12 @@ impl Manager {
     /// Stop it and delete everything it had here.
     async fn destroy(&self, m: &Arc<Machine>) {
         self.stop(m).await;
+        let workspace = self.settings.workspaces.join(m.id.to_string());
+        if is_mount_point(&workspace) {
+            // Deleting through the mount would delete the branch's files.
+            tracing::error!(machine = %m.id, "its workspace is still mounted; destroying it later");
+            return;
+        }
         for dir in [
             m.dir.clone(),
             self.settings.workspaces.join(m.id.to_string()),
@@ -876,6 +1068,19 @@ fn needs_restart(booted: &MachineSpec, spec: &MachineSpec) -> bool {
         || booted.memory_bytes != spec.memory_bytes
         || booted.disk_bytes != spec.disk_bytes
         || booted.environment != spec.environment
+        || booted.workspace != spec.workspace
+}
+
+/// Something is mounted on `path`.
+fn is_mount_point(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev());
+    match (dev(path), path.parent().map(dev)) {
+        (Ok(d), Some(Ok(p))) => d != p,
+        // A mount whose daemon died answers ENOTCONN.
+        (Err(e), _) => e.kind() != std::io::ErrorKind::NotFound,
+        _ => false,
+    }
 }
 
 /// The machine's name as a hostname.
@@ -1086,6 +1291,10 @@ pub mod tests {
     }
 
     async fn open(dir: &Path, vmm: &Arc<fake::Vmm>) -> Arc<Manager> {
+        open_with(dir, vmm, None).await
+    }
+
+    async fn open_with(dir: &Path, vmm: &Arc<fake::Vmm>, dwfsd: Option<Dwfsd>) -> Arc<Manager> {
         let image = dir.join("image");
         std::fs::create_dir_all(&image).unwrap();
         std::fs::write(image.join("kernel"), "").unwrap();
@@ -1094,6 +1303,7 @@ pub mod tests {
             Settings {
                 vm_dir: dir.join("vms"),
                 workspaces: dir.join("ws"),
+                dwfsd,
                 guest: Some(GuestImage::load(&image).unwrap()),
                 cloud_hypervisor: "cloud-hypervisor".into(),
                 virtiofsd: "virtiofsd".into(),
@@ -1194,6 +1404,116 @@ pub mod tests {
         until(&h.manager, &[], |s| s.is_empty()).await;
         assert!(!h.vmm.running(&vm));
         assert!(!disk.parent().unwrap().exists(), "destroyed with its files");
+    }
+
+    #[tokio::test]
+    async fn a_workspace_is_mounted_checkpointed_and_unmounted() {
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vmm = Arc::new(fake::Vmm::default());
+        let socket = dir.path().join("dwfsd.sock");
+        let dwfsd = crate::dwfsd::fake::serve(&socket);
+        let manager = open_with(dir.path(), &vmm, Some(Dwfsd::new(&socket))).await;
+        let id = Uuid::new_v4();
+        let ws = WorkspaceSpec {
+            org: Uuid::new_v4(),
+            workspace: Uuid::new_v4(),
+            branch: Uuid::new_v4(),
+        };
+        let mut with_ws = spec("box");
+        with_ws.workspace = Some(ws.clone());
+        let run = [desired(id, 1, DesiredState::Running, with_ws.clone())];
+        until(&manager, &run, |s| s[0].state == ObservedState::Running).await;
+        assert_eq!(dwfsd.calls(), [format!("mount {}", ws.branch)]);
+
+        // host/1: the guest flushes, then dwfsd seals and commits with the link.
+        let checkpoint = |body: serde_json::Value| {
+            let router = crate::host_api::router(manager.clone());
+            async move {
+                let resp = router
+                    .oneshot(
+                        axum::http::Request::post(format!("/v1/machines/{id}/checkpoint"))
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                )
+            }
+        };
+        let link =
+            serde_json::json!({"link": {"thread": Uuid::new_v4(), "entry": "c/7", "machine": id}});
+        let (status, body) = checkpoint(link).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body["snapshot"], "s1");
+        assert_eq!(dwfsd.calls().last().unwrap(), "checkpoint c/7");
+
+        // A lease that can't be renewed pauses the machine with its mount,
+        // until it renews.
+        let vm_state = || {
+            vmm.vms.lock().unwrap()[&format!("anastro-vm-{id}")]
+                .lock()
+                .unwrap()
+                .state
+                .clone()
+        };
+        dwfsd.pause(id, true);
+        until(&manager, &run, |_| vm_state() == "Paused").await;
+        assert_eq!(manager.observed()[0].state, ObservedState::Running);
+        dwfsd.pause(id, false);
+        until(&manager, &run, |_| vm_state() == "Running").await;
+        dwfsd.pause(id, true);
+        until(&manager, &run, |_| vm_state() == "Paused").await;
+
+        // dwfsd restarted: the VM's share is dead, so the machine restarts
+        // on a new mount.
+        dwfsd.forget();
+        until(&manager, &run, |_| dwfsd.calls().len() == 4).await;
+        until(&manager, &run, |s| s[0].state == ObservedState::Running).await;
+        assert_eq!(
+            dwfsd.calls()[2..],
+            [
+                "unmount checkpoint=true".to_string(),
+                format!("mount {}", ws.branch)
+            ]
+        );
+
+        // Stopping checkpoints and unmounts once the VM is down.
+        let stop = [desired(id, 2, DesiredState::Stopped, with_ws.clone())];
+        until(&manager, &stop, |s| s[0].state == ObservedState::Stopped).await;
+        assert_eq!(dwfsd.calls().last().unwrap(), "unmount checkpoint=true");
+        let (status, _) = checkpoint(serde_json::json!({})).await;
+        assert_eq!(status, axum::http::StatusCode::CONFLICT, "nothing mounted");
+
+        // A machine without a workspace has nothing to checkpoint.
+        let other = Uuid::new_v4();
+        let plain = [
+            desired(id, 2, DesiredState::Stopped, with_ws),
+            desired(other, 1, DesiredState::Running, spec("plain")),
+        ];
+        until(&manager, &plain, |s| {
+            state(s, other) == Some(ObservedState::Running)
+        })
+        .await;
+        let resp = crate::host_api::router(manager.clone())
+            .oneshot(
+                axum::http::Request::post(format!("/v1/machines/{other}/checkpoint"))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::CONFLICT);
     }
 
     #[tokio::test]

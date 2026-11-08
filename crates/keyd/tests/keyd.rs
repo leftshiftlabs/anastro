@@ -267,6 +267,61 @@ async fn every_org_gets_a_kek(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn the_catalog_gets_its_wrapped_keys(pool: PgPool) {
+    use data_encoding::BASE64;
+    let w = world(pool).await;
+    let org = org(&w.pool).await;
+    let lineage = Uuid::now_v7();
+    sqlx::query("insert into dwfs.orgs (org_id) values ($1)")
+        .bind(org)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query("insert into dwfs.lineages (id, org_id) values ($1, $2)")
+        .bind(lineage)
+        .bind(org)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.keyd.sweep().await.unwrap();
+    let (ock, lmk): (Vec<u8>, Vec<u8>) = sqlx::query_as(
+        "select o.wrapped_ock, l.wrapped_lmk from dwfs.orgs o, dwfs.lineages l where o.org_id = $1 and l.id = $2",
+    )
+    .bind(org)
+    .bind(lineage)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    // Kept on the next sweep.
+    w.keyd.sweep().await.unwrap();
+    let again: (Vec<u8>,) = sqlx::query_as("select wrapped_ock from dwfs.orgs where org_id = $1")
+        .bind(org)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(again.0, ock);
+
+    // What a runner sends back, base64 as the lease carries them.
+    let token = w.token(org, lineage, LeaseMode::Rw, Duration::seconds(60));
+    let keys = vec![
+        WrappedKey {
+            kind: KeyKind::Lmk,
+            lineage: Some(lineage),
+            wrapped: BASE64.encode(&lmk),
+        },
+        WrappedKey {
+            kind: KeyKind::Ock,
+            lineage: None,
+            wrapped: BASE64.encode(&ock),
+        },
+    ];
+    let (status, body) = w.unwrap(w.runner, token, keys).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let resp: UnwrapResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(resp.keys.len(), 2);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn apid_reaches_keyd_over_its_socket(pool: PgPool) {
     let w = world(pool).await;
     let org = org(&w.pool).await;

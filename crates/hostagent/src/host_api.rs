@@ -14,6 +14,10 @@
 //! - `GET /v1/machines/{id}/terminal?rows=&cols=` with `Upgrade: <any>`:
 //!   `101`, then the terminal's raw bytes both ways (window sizes in band,
 //!   as [`anastro_agent_proto::guest::GuestRequest::Terminal`] says).
+//! - `POST /v1/machines/{id}/checkpoint`: a [`CheckpointRequest`]; the
+//!   guest flushes, then `dwfsd` seals and commits the workspace (§13.7),
+//!   answering [`Checkpointed`]. 409 for a machine without a workspace or
+//!   mount, or whose lease is fenced.
 //!
 //! Errors are `application/problem+json`: 404 for a machine this host
 //! doesn't have, 409 for one that isn't running, 502 when its guest agent
@@ -22,8 +26,11 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
+use anastro_agent_proto::dwfsd::CheckpointMount;
 use anastro_agent_proto::guest::{GuestEvent, GuestRequest};
-use anastro_agent_proto::{ExecEvent, ExecRequest, ObservedState, SignalRequest};
+use anastro_agent_proto::{
+    CheckpointRequest, Checkpointed, ExecEvent, ExecRequest, ObservedState, SignalRequest,
+};
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
@@ -45,6 +52,7 @@ pub fn router(manager: Arc<Manager>) -> Router {
         .route("/v1/machines/{id}/exec", post(exec))
         .route("/v1/machines/{id}/signal", post(signal))
         .route("/v1/machines/{id}/terminal", get(terminal))
+        .route("/v1/machines/{id}/checkpoint", post(checkpoint))
         .with_state(manager)
 }
 
@@ -217,6 +225,44 @@ async fn signal(
     tracing::info!(machine = %id, signal = req.signal, execs = n, "signal");
     m.touch();
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// How long the guest has to flush for a checkpoint (§13.7).
+const GUEST_SYNC: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn checkpoint(
+    State(manager): State<Arc<Manager>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<CheckpointRequest>,
+) -> Result<Json<Checkpointed>, Problem> {
+    let m = machine(&manager, id)?;
+    if m.workspace().is_none() {
+        return Err(Problem(
+            StatusCode::CONFLICT,
+            format!("machine {id} has no workspace"),
+        ));
+    }
+    let dwfsd = manager
+        .dwfsd()
+        .ok_or_else(|| Problem(StatusCode::CONFLICT, "this host runs no dwfsd".into()))?;
+    if m.state() == ObservedState::Running {
+        guest::sync(&m.vsock(), GUEST_SYNC)
+            .await
+            .map_err(unreachable)?;
+    }
+    let c = dwfsd
+        .checkpoint(id, &CheckpointMount { link: req.link })
+        .await
+        .map_err(|e| {
+            let status = match e.status {
+                Some(StatusCode::CONFLICT | StatusCode::NOT_FOUND) => StatusCode::CONFLICT,
+                Some(StatusCode::SERVICE_UNAVAILABLE) => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            Problem(status, e.to_string())
+        })?;
+    tracing::info!(machine = %id, parent = ?c.parent, snapshot = c.snapshot, "checkpoint");
+    Ok(Json(c))
 }
 
 #[derive(Debug, Deserialize)]

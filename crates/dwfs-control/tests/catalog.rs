@@ -7,6 +7,25 @@ use dwfs_control::catalog::{self, Error, Target};
 use dwfs_control::store::MemoryStore;
 use sqlx::PgPool;
 
+/// Records the links it's asked to write.
+#[derive(Default)]
+struct Links(std::sync::Mutex<Vec<(String, anastro_api_types::dwfs::CheckpointLink)>>);
+
+impl catalog::LinkWriter for Links {
+    fn write<'a>(
+        &'a self,
+        _conn: &'a mut sqlx::PgConnection,
+        snapshot: &'a dwfs_control::ids::SnapshotId,
+        link: &'a anastro_api_types::dwfs::CheckpointLink,
+    ) -> futures::future::BoxFuture<'a, Result<(), sqlx::Error>> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((snapshot.to_string(), link.clone()));
+        Box::pin(async { Ok(()) })
+    }
+}
+
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn leases_epochs_and_the_head_cas(pool: PgPool) {
     let db = Db::from(pool);
@@ -48,6 +67,34 @@ async fn leases_epochs_and_the_head_cas(pool: PgPool) {
         (r.head, r.outcome)
     };
     assert_eq!(again, CommitOutcome::Ok);
+
+    // A checkpoint that changed nothing commits the head again, with its link.
+    let links = Links::default();
+    let link = anastro_api_types::dwfs::CheckpointLink {
+        thread: uuid::Uuid::new_v4(),
+        entry: "c/9".into(),
+        machine: uuid::Uuid::new_v4(),
+    };
+    {
+        let mut conn = db.write().await.unwrap();
+        let r = catalog::commit_snapshot(
+            &mut conn,
+            "a",
+            &catalog::Commit {
+                lease: a.id,
+                expected_parent: Some(s1.clone()),
+                epoch: a.epoch,
+                snapshot: s1.clone(),
+                manifest_key: dwfs_control::ids::snapshot_key(org, &s1),
+                format_version: "1.0".into(),
+            },
+            Some((&links, &link)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.outcome, CommitOutcome::Ok);
+    }
+    assert_eq!(*links.0.lock().unwrap(), [(s1.to_string(), link)]);
 
     let (s2, out) = commit(&db, &store, &a, Some(&s1), &[oid(2)], &[]).await;
     assert_eq!(out, CommitOutcome::Ok);

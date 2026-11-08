@@ -1,5 +1,6 @@
 //! `keyd.org_keks` (migration 0009).
 
+use anastro_agent_proto::dwfs_key::KeyKind;
 use anastro_db::Db;
 use uuid::Uuid;
 
@@ -110,6 +111,50 @@ pub async fn orgs_without_kek(db: &Db) -> Result<Vec<Uuid>, sqlx::Error> {
     .fetch_all(&mut *conn)
     .await?;
     Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
+/// DWFS orgs without a wrapped OCK, and lineages (with their org) without a
+/// wrapped LMK, that aren't shredded: the catalog's key columns keyd fills
+/// (§13.9).
+pub async fn missing_keys(db: &Db) -> Result<(Vec<Uuid>, Vec<(Uuid, Uuid)>), sqlx::Error> {
+    let mut conn = db.read().await?;
+    let orgs: Vec<(Uuid,)> = sqlx::query_as(
+        "select o.org_id from dwfs.orgs o join keyd.org_keks k on k.org_id = o.org_id
+          where o.wrapped_ock is null and k.sealed is not null",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let lineages: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "select l.org_id, l.id from dwfs.lineages l join keyd.org_keks k on k.org_id = l.org_id
+          where l.wrapped_lmk is null and k.sealed is not null",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok((orgs.into_iter().map(|(o,)| o).collect(), lineages))
+}
+
+/// Fill a key column, unless another `keyd` got there first.
+pub async fn store_wrapped(
+    db: &Db,
+    kind: KeyKind,
+    id: Uuid,
+    sealed: &[u8],
+) -> Result<(), sqlx::Error> {
+    let sql = match kind {
+        KeyKind::Ock => {
+            "update dwfs.orgs set wrapped_ock = $2 where org_id = $1 and wrapped_ock is null"
+        }
+        KeyKind::Lmk => {
+            "update dwfs.lineages set wrapped_lmk = $2 where id = $1 and wrapped_lmk is null"
+        }
+    };
+    let mut conn = db.write().await?;
+    sqlx::query(sql)
+        .bind(id)
+        .bind(sealed)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 /// Every unwrap is recorded, with the lease and the runner (§13.13).
