@@ -146,3 +146,105 @@ async fn forward(State(up): State<Arc<Upstream>>, req: Request) -> Response {
     )
         .into_response()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proof::ControlPlaneNode;
+    use anastro_iroh_transport::{self as iroh, Peer, SecretKey};
+    use axum::Extension;
+    use axum::http::Method;
+    use tower::ServiceExt;
+
+    fn echo(alpn: &'static str) -> Router {
+        Router::new().fallback(
+            move |Extension(Peer(p)): Extension<Peer>, req: Request| async move {
+                let path = req.uri().to_string();
+                let body = axum::body::to_bytes(req.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                axum::Json(serde_json::json!({
+                    "alpn": alpn, "peer": p.to_string(), "path": path,
+                    "body": String::from_utf8_lossy(&body),
+                }))
+            },
+        )
+    }
+
+    async fn call(app: &Router, method: Method, path: &str, body: &str) -> serde_json::Value {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert!(resp.status().is_success(), "{}", resp.status());
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// `dwfsd`'s requests reach `dwfs/1` and `dwfs-key/1` as this host
+    /// agent's endpoint, on the first control-plane node that answers.
+    #[tokio::test]
+    async fn forwards_as_the_host_agent() {
+        let opts = iroh::Options {
+            listen: Some("127.0.0.1:0".parse().unwrap()),
+            ..Default::default()
+        };
+        let cp = iroh::bind(SecretKey::generate(), &opts).await.unwrap();
+        let addr = cp.addr();
+        let _router = iroh::serve(
+            cp,
+            vec![
+                (DWFS_ALPN, iroh::Handler::Router(echo("dwfs"))),
+                (KEY_ALPN, iroh::Handler::Router(echo("key"))),
+            ],
+            None,
+        );
+        let host = iroh::bind(SecretKey::generate(), &opts).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let proof = dir.path().join("proof.json");
+        let control_plane = vec![
+            ControlPlaneNode {
+                name: "gone".into(),
+                endpoint_id: "not an endpoint".into(),
+                addrs: vec![],
+            },
+            ControlPlaneNode {
+                name: "cp1".into(),
+                endpoint_id: addr.id.to_string(),
+                addrs: addr.ip_addrs().copied().collect(),
+            },
+        ];
+        let p = NodeProof::sign(&SecretKey::generate(), "w1", host.id(), control_plane, None);
+        std::fs::write(&proof, serde_json::to_vec(&p).unwrap()).unwrap();
+        let app = router(Upstream::new(host.clone(), proof));
+
+        let v = call(&app, Method::POST, "/dwfs/1/v1/leases?x=1", "{\"a\":1}").await;
+        assert_eq!(
+            (v["alpn"].as_str(), v["path"].as_str(), v["body"].as_str()),
+            (Some("dwfs"), Some("/v1/leases?x=1"), Some("{\"a\":1}"))
+        );
+        assert_eq!(v["peer"], host.id().to_string());
+        let v = call(&app, Method::POST, "/dwfs-key/1/v1/unwrap", "{}").await;
+        assert_eq!(
+            (v["alpn"].as_str(), v["path"].as_str()),
+            (Some("key"), Some("/v1/unwrap"))
+        );
+        assert_eq!(v["peer"], host.id().to_string());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/else")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+}
