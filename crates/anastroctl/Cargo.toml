@@ -32,5 +32,8 @@ toml.workspace = true
 toml_edit = "0.25"
 uuid.workspace = true
 
+[dev-dependencies]
+axum.workspace = true
+
 [lints]
 workspace = true

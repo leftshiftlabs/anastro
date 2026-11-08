@@ -1,0 +1,618 @@
+//! `anastroctl ui` (§15.1, §18.3): the web UI on loopback, forwarded over iroh
+//! as this device, so the browser is you without a web session.
+//!
+//! Whatever reaches the port acts as you, so the proxy serves only the browser
+//! it opened. The link it prints carries a single-use code, traded for an
+//! `HttpOnly`, `SameSite=Strict` cookie that every request must carry. Other
+//! localhost ports share cookies and count as the same site, so a request must
+//! also name this listener as its `Host` (no DNS rebinding), and come from
+//! this origin: an `Origin` that isn't it, or a `Sec-Fetch-Site` other than
+//! `same-origin` or `none` (the address bar), is refused.
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use anastro_api_types::WhoAmI;
+use anastro_iroh_transport::{API_ALPN, Client};
+use anyhow::{Context as _, bail};
+use http_body_util::{BodyExt, Either, Empty, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::header::{self, HeaderMap, HeaderValue};
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use tokio::net::TcpListener;
+
+use crate::remote::{As, Session};
+
+/// The proxy's own page, where the printed link signs the browser in.
+const SIGN_IN: &str = "/.anastroctl/sign-in";
+
+pub type Connect =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = anyhow::Result<Client>> + Send>> + Send + Sync>;
+
+type Body = Either<Incoming, Either<Full<Bytes>, Empty<Bytes>>>;
+
+pub async fn ui(
+    client_file: &Path,
+    context: Option<&str>,
+    listen: SocketAddr,
+    open: bool,
+) -> anyhow::Result<()> {
+    if !listen.ip().is_loopback() {
+        bail!("the UI listens on loopback only");
+    }
+    let session = Arc::new(Session::open(client_file, context, As::Device).await?);
+    let connect: Connect = {
+        let session = session.clone();
+        Arc::new(move || {
+            let session = session.clone();
+            Box::pin(async move {
+                let mut last = None;
+                for node in session.nodes(&[])? {
+                    match session.client(&node, API_ALPN).await {
+                        Ok(c) => return Ok(c),
+                        Err(e) => last = Some(e.context(node.name)),
+                    }
+                }
+                Err(last.unwrap_or_else(|| anyhow::anyhow!("context has no nodes")))
+            })
+        })
+    };
+    let client = connect().await?;
+    let resp = client.get("/v1/auth/whoami").await?;
+    if !resp.status().is_success() {
+        bail!(
+            "{}",
+            crate::remote::problem(resp.status().as_u16(), resp.body())
+        );
+    }
+    let me: WhoAmI = serde_json::from_slice(resp.body()).context("decoding whoami")?;
+    let WhoAmI::User { name, .. } = me else {
+        bail!("this device isn't signed in as a user; run `anastroctl login`");
+    };
+
+    let listener = TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("binding {listen}"))?;
+    let addr = listener.local_addr()?;
+    let proxy = Arc::new(Proxy::new(addr, connect, Some(client))?);
+    let link = proxy.link();
+    println!("the web UI as {name}, on http://{addr}/; Ctrl-C to stop");
+    println!("sign in (once) with {link}");
+    if open {
+        open_browser(&link);
+    }
+    serve(proxy, listener, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await;
+    Ok(())
+}
+
+fn open_browser(url: &str) {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let spawned = std::process::Command::new(opener)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if let Err(e) = spawned {
+        eprintln!("couldn't open a browser ({opener}: {e}); open the link above");
+    }
+}
+
+pub struct Proxy {
+    /// `Host` values that name this listener.
+    hosts: [String; 2],
+    cookie: String,
+    code: Mutex<Option<String>>,
+    token: Mutex<Option<String>>,
+    connect: Connect,
+    client: tokio::sync::Mutex<Option<Client>>,
+}
+
+fn random() -> anyhow::Result<String> {
+    let mut b = [0u8; 32];
+    getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("random: {e}"))?;
+    Ok(data_encoding::HEXLOWER.encode(&b))
+}
+
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0, |acc, (x, y)| acc | (x ^ y))
+            == 0
+}
+
+impl Proxy {
+    pub fn new(addr: SocketAddr, connect: Connect, client: Option<Client>) -> anyhow::Result<Self> {
+        Ok(Self {
+            hosts: [addr.to_string(), format!("localhost:{}", addr.port())],
+            cookie: format!("anastroctl_ui_{}", addr.port()),
+            code: Mutex::new(Some(random()?)),
+            token: Mutex::new(None),
+            connect,
+            client: tokio::sync::Mutex::new(client),
+        })
+    }
+
+    /// The single-use sign-in link.
+    pub fn link(&self) -> String {
+        let code = self.code.lock().unwrap().clone().unwrap_or_default();
+        format!("http://{}{SIGN_IN}?code={code}", self.hosts[0])
+    }
+
+    /// Why a request isn't from this origin, if it isn't.
+    fn foreign(&self, headers: &HeaderMap) -> Option<&'static str> {
+        let get = |name| {
+            headers
+                .get(name)
+                .and_then(|v: &HeaderValue| v.to_str().ok())
+        };
+        let Some(host) = get(header::HOST).filter(|h| self.hosts.iter().any(|ok| ok == h)) else {
+            return Some("this proxy answers only to its own address");
+        };
+        if get(header::ORIGIN).is_some_and(|o| o != format!("http://{host}")) {
+            return Some("cross-origin requests are refused");
+        }
+        if get(header::HeaderName::from_static("sec-fetch-site"))
+            .is_some_and(|s| s != "same-origin" && s != "none")
+        {
+            return Some("requests from other sites are refused");
+        }
+        None
+    }
+
+    fn signed_in(&self, headers: &HeaderMap) -> bool {
+        let Some(token) = self.token.lock().unwrap().clone() else {
+            return false;
+        };
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(';'))
+            .filter_map(|c| c.trim().split_once('='))
+            .any(|(k, v)| k == self.cookie && same(v, &token))
+    }
+
+    fn sign_in(&self, query: Option<&str>) -> Response<Body> {
+        let given = query
+            .unwrap_or("")
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("code="))
+            .unwrap_or("");
+        let mut code = self.code.lock().unwrap();
+        if !code.as_deref().is_some_and(|c| same(c, given)) {
+            return page(
+                StatusCode::FORBIDDEN,
+                "This sign-in link is wrong or was used already. Run anastroctl ui again for a new one.",
+            );
+        }
+        *code = None;
+        let token = match random() {
+            Ok(t) => t,
+            Err(e) => return page(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        };
+        let cookie = format!("{}={token}; HttpOnly; SameSite=Strict; Path=/", self.cookie);
+        *self.token.lock().unwrap() = Some(token);
+        Response::builder()
+            .status(StatusCode::SEE_OTHER)
+            .header(header::LOCATION, "/")
+            .header(header::SET_COOKIE, cookie)
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Either::Right(Either::Right(Empty::new())))
+            .expect("valid response")
+    }
+
+    pub async fn handle(&self, req: Request<Incoming>) -> Response<Body> {
+        if let Some(why) = self.foreign(req.headers()) {
+            return page(StatusCode::FORBIDDEN, why);
+        }
+        if req.uri().path() == SIGN_IN {
+            return self.sign_in(req.uri().query());
+        }
+        if !self.signed_in(req.headers()) {
+            return page(
+                StatusCode::UNAUTHORIZED,
+                "Signed out. Open the link anastroctl ui printed, or run it again.",
+            );
+        }
+        // Signing out of the UI ends this browser's turn with the proxy; the
+        // device itself stays signed in.
+        if req.method() == Method::POST && req.uri().path() == "/v1/auth/sign-out" {
+            *self.token.lock().unwrap() = None;
+            return Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .header(
+                    header::SET_COOKIE,
+                    format!(
+                        "{}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
+                        self.cookie
+                    ),
+                )
+                .body(Either::Right(Either::Right(Empty::new())))
+                .expect("valid response");
+        }
+        self.forward(req).await
+    }
+
+    async fn client(&self) -> anyhow::Result<Client> {
+        let mut client = self.client.lock().await;
+        if let Some(c) = &*client {
+            return Ok(c.clone());
+        }
+        let c = (self.connect)().await?;
+        *client = Some(c.clone());
+        Ok(c)
+    }
+
+    async fn forward(&self, mut req: Request<Incoming>) -> Response<Body> {
+        let upgrade = req.headers().contains_key(header::UPGRADE);
+        let local = upgrade.then(|| hyper::upgrade::on(&mut req));
+        let (parts, body) = req.into_parts();
+        let body = match body.collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(e) => {
+                return page(
+                    StatusCode::BAD_REQUEST,
+                    &format!("reading the request: {e}"),
+                );
+            }
+        };
+        let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+        let mut out = Request::builder()
+            .method(parts.method)
+            .uri(path)
+            .header(header::HOST, "anastro");
+        for (k, v) in &parts.headers {
+            // This device is the credential: nothing the browser holds goes on.
+            let skip = match k.as_str() {
+                "host" | "cookie" | "authorization" | "origin" | "content-length"
+                | "transfer-encoding" | "keep-alive" | "proxy-connection" | "te" | "trailer" => {
+                    true
+                }
+                "connection" | "upgrade" => !upgrade,
+                _ => false,
+            };
+            if !skip {
+                out = out.header(k, v);
+            }
+        }
+        let out = match out.body(Full::new(body)) {
+            Ok(r) => r,
+            Err(e) => return page(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
+        let sent = match self.client().await {
+            Ok(client) => client.send_streaming(out).await,
+            Err(e) => Err(e),
+        };
+        let mut resp = match sent {
+            Ok(r) => r,
+            Err(e) => {
+                // Dial again next time: the node may have restarted.
+                *self.client.lock().await = None;
+                return page(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("reaching the cluster: {e:#}"),
+                );
+            }
+        };
+        // Cookies for localhost would reach every local port.
+        resp.headers_mut().remove(header::SET_COOKIE);
+        if let (StatusCode::SWITCHING_PROTOCOLS, Some(local)) = (resp.status(), local) {
+            let remote = hyper::upgrade::on(&mut resp);
+            tokio::spawn(async move {
+                if let (Ok(a), Ok(b)) = tokio::join!(local, remote) {
+                    let _ =
+                        tokio::io::copy_bidirectional(&mut TokioIo::new(a), &mut TokioIo::new(b))
+                            .await;
+                }
+            });
+            let (parts, _) = resp.into_parts();
+            return Response::from_parts(parts, Either::Right(Either::Right(Empty::new())));
+        }
+        resp.map(Either::Left)
+    }
+}
+
+fn page(status: StatusCode, text: &str) -> Response<Body> {
+    let html = format!(
+        "<!doctype html><meta charset=utf-8><title>anastroctl ui</title><p>{}</p>\n",
+        text.replace('&', "&amp;").replace('<', "&lt;")
+    );
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_FRAME_OPTIONS, "DENY")
+        .body(Either::Right(Either::Left(Full::new(Bytes::from(html)))))
+        .expect("valid response")
+}
+
+pub async fn serve(proxy: Arc<Proxy>, listener: TcpListener, shutdown: impl Future<Output = ()>) {
+    tokio::pin!(shutdown);
+    loop {
+        let stream = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((s, _)) => s,
+                Err(e) => {
+                    eprintln!("accepting: {e}");
+                    continue;
+                }
+            },
+            () = &mut shutdown => break,
+        };
+        let proxy = proxy.clone();
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |req| {
+                let proxy = proxy.clone();
+                async move { Ok::<_, std::convert::Infallible>(proxy.handle(req).await) }
+            });
+            // Browsers drop connections mid-stream (event streams, on leaving a page).
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .with_upgrades()
+                .await;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anastro_iroh_transport::{
+        EndpointAddr, Handler, Options, Peer, SecretKey, bind, send_over, upgraded,
+    };
+    use axum::extract::ws::WebSocketUpgrade;
+    use axum::routing::get;
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::{Message, protocol::Role};
+
+    fn local() -> Options {
+        Options {
+            listen: Some("127.0.0.1:0".parse().unwrap()),
+            ..Default::default()
+        }
+    }
+
+    /// A node's API: who the caller is and what reached it, a cookie it
+    /// tries to set, and a WebSocket echo.
+    fn api() -> axum::Router {
+        axum::Router::new()
+            .route(
+                "/v1/auth/whoami",
+                get(
+                    |axum::Extension(Peer(id)): axum::Extension<Peer>, h: HeaderMap| async move {
+                        let has = |n: &str| h.contains_key(n);
+                        serde_json::json!({
+                            "peer": id.to_string(),
+                            "host": h.get("host").and_then(|v| v.to_str().ok()),
+                            "cookie": has("cookie"),
+                            "authorization": has("authorization"),
+                            "origin": has("origin"),
+                        })
+                        .to_string()
+                    },
+                ),
+            )
+            .route(
+                "/cookie",
+                get(|| async { ([(header::SET_COOKIE, "anastro_session=x")], "ok") }),
+            )
+            .route(
+                "/ws",
+                get(|ws: WebSocketUpgrade| async {
+                    ws.on_upgrade(|mut s| async move {
+                        while let Some(Ok(m)) = s.recv().await {
+                            if s.send(m).await.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                }),
+            )
+    }
+
+    struct Stack {
+        addr: SocketAddr,
+        device: String,
+        proxy: Arc<Proxy>,
+        _node: anastro_iroh_transport::ProtocolRouter,
+    }
+
+    async fn stack() -> Stack {
+        let node = bind(SecretKey::generate(), &local()).await.unwrap();
+        let node_addr = EndpointAddr::new(node.id()).with_ip_addr(node.bound_sockets()[0]);
+        let node =
+            anastro_iroh_transport::serve(node, vec![(API_ALPN, Handler::Router(api()))], None);
+        let key = SecretKey::generate();
+        let device = key.public().to_string();
+        let endpoint = bind(key, &local()).await.unwrap();
+        let connect: Connect = Arc::new(move || {
+            let (endpoint, addr) = (endpoint.clone(), node_addr.clone());
+            Box::pin(async move { Client::connect(&endpoint, addr, API_ALPN).await })
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let proxy = Arc::new(Proxy::new(addr, connect, None).unwrap());
+        tokio::spawn(serve(proxy.clone(), listener, std::future::pending()));
+        Stack {
+            addr,
+            device,
+            proxy,
+            _node: node,
+        }
+    }
+
+    impl Stack {
+        fn request(&self, path: &str, headers: &[(&str, &str)]) -> hyper::http::request::Builder {
+            let mut req = Request::get(path);
+            if !headers.iter().any(|(k, _)| *k == "host") {
+                req = req.header("host", self.addr.to_string());
+            }
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            req
+        }
+
+        async fn send(&self, req: hyper::http::request::Builder) -> Response<Incoming> {
+            let tcp = tokio::net::TcpStream::connect(self.addr).await.unwrap();
+            send_over(tcp, req.body(Full::new(Bytes::new())).unwrap())
+                .await
+                .unwrap()
+        }
+
+        async fn get(
+            &self,
+            path: &str,
+            headers: &[(&str, &str)],
+        ) -> (StatusCode, HeaderMap, String) {
+            let resp = self.send(self.request(path, headers)).await;
+            let (parts, body) = resp.into_parts();
+            let body = body.collect().await.unwrap().to_bytes();
+            (
+                parts.status,
+                parts.headers,
+                String::from_utf8_lossy(&body).into_owned(),
+            )
+        }
+
+        /// Follow the printed link; the cookie it sets.
+        async fn sign_in(&self) -> String {
+            let link = self.proxy.link();
+            let path = link.strip_prefix(&format!("http://{}", self.addr)).unwrap();
+            let (status, headers, _) = self.get(path, &[("sec-fetch-site", "none")]).await;
+            assert_eq!(status, StatusCode::SEE_OTHER);
+            assert_eq!(headers["location"], "/");
+            let set = headers["set-cookie"].to_str().unwrap();
+            assert!(
+                set.contains("HttpOnly") && set.contains("SameSite=Strict"),
+                "{set}"
+            );
+            set.split(';').next().unwrap().to_owned()
+        }
+    }
+
+    #[tokio::test]
+    async fn forwards_as_the_device_once_signed_in() {
+        let s = stack().await;
+        assert_eq!(
+            s.get("/v1/auth/whoami", &[]).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let wrong = format!("{SIGN_IN}?code=nope");
+        assert_eq!(s.get(&wrong, &[]).await.0, StatusCode::FORBIDDEN);
+
+        let link = s.proxy.link();
+        let cookie = s.sign_in().await;
+        // The link works once.
+        let path = link.strip_prefix(&format!("http://{}", s.addr)).unwrap();
+        assert_eq!(s.get(path, &[]).await.0, StatusCode::FORBIDDEN);
+
+        let origin = format!("http://{}", s.addr);
+        let mine = [
+            ("cookie", cookie.as_str()),
+            ("authorization", "Bearer someone-else"),
+            ("origin", origin.as_str()),
+            ("sec-fetch-site", "same-origin"),
+        ];
+        let (status, _, body) = s.get("/v1/auth/whoami", &mine).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let seen: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(seen["peer"], s.device);
+        assert_eq!(seen["host"], "anastro");
+        // Nothing of the browser's goes on: the device is the credential.
+        assert_eq!(seen["cookie"], false);
+        assert_eq!(seen["authorization"], false);
+        assert_eq!(seen["origin"], false);
+
+        // localhost names this listener too.
+        let host = format!("localhost:{}", s.addr.port());
+        let (status, ..) = s
+            .get("/v1/auth/whoami", &[("cookie", &cookie), ("host", &host)])
+            .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // The node's cookies stay out of localhost.
+        let (status, headers, _) = s.get("/cookie", &[("cookie", &cookie)]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!headers.contains_key("set-cookie"));
+    }
+
+    #[tokio::test]
+    async fn refuses_other_origins_even_with_the_cookie() {
+        let s = stack().await;
+        let cookie = s.sign_in().await;
+        let refused: &[(&str, &str)] = &[
+            // Another local app: cookies don't care about ports.
+            ("origin", "http://localhost:3000"),
+            ("origin", "null"),
+            ("sec-fetch-site", "same-site"),
+            ("sec-fetch-site", "cross-site"),
+            // DNS rebinding: an attacker's name for 127.0.0.1.
+            ("host", "evil.example"),
+        ];
+        for extra in refused {
+            let (status, ..) = s
+                .get("/v1/auth/whoami", &[("cookie", &cookie), *extra])
+                .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{extra:?}");
+        }
+        let (status, ..) = s.get("/v1/auth/whoami", &[("cookie", &cookie)]).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn signing_out_ends_the_browsers_turn() {
+        let s = stack().await;
+        let cookie = s.sign_in().await;
+        let req = s
+            .request("/v1/auth/sign-out", &[("cookie", &cookie)])
+            .method(Method::POST);
+        let resp = s.send(req).await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        let clear = resp.headers()["set-cookie"].to_str().unwrap();
+        assert!(clear.contains("Max-Age=0"), "{clear}");
+        assert_eq!(
+            s.get("/v1/auth/whoami", &[("cookie", &cookie)]).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn websockets_go_through() {
+        let s = stack().await;
+        let cookie = s.sign_in().await;
+        let origin = format!("http://{}", s.addr);
+        let req = s.request(
+            "/ws",
+            &[
+                ("cookie", &cookie),
+                ("origin", &origin),
+                ("connection", "upgrade"),
+                ("upgrade", "websocket"),
+                ("sec-websocket-version", "13"),
+                ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ],
+        );
+        let resp = s.send(req).await;
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let io = upgraded(resp).await.unwrap();
+        let mut ws = WebSocketStream::from_raw_socket(io, Role::Client, None).await;
+        ws.send(Message::text("hello")).await.unwrap();
+        let back = ws.next().await.unwrap().unwrap();
+        assert_eq!(back, Message::text("hello"));
+    }
+}
