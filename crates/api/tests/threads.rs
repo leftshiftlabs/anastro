@@ -30,6 +30,30 @@ struct Fake {
 
 type Shared = Arc<Mutex<Fake>>;
 
+/// A DWFS snapshot row for `name`, as checkpoint links must name one
+/// (migration 0010); its ID is `name` in hex, padded to 64 digits.
+async fn snapshot(pool: &PgPool, name: &str) -> String {
+    let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+    let id = format!("{hex:0<64}");
+    let org = Uuid::now_v7();
+    sqlx::query(
+        "with o as (insert into auth.orgs (id, name) values ($2, $3) returning id), \
+              d as (insert into dwfs.orgs (org_id) select id from o returning org_id), \
+              l as (insert into dwfs.lineages (id, org_id) select $2, org_id from d returning id, org_id), \
+              w as (insert into dwfs.workspaces (id, org_id, lineage_id, name) \
+                    select $2, org_id, id, 'ws' from l returning id, org_id, lineage_id) \
+         insert into dwfs.snapshots (id, org_id, lineage_id, workspace_id, epoch, state, format_version, manifest_key) \
+         select $1, org_id, lineage_id, id, 1, 'sealed', '1.0', 'k' from w",
+    )
+    .bind(&id)
+    .bind(org)
+    .bind(format!("org-{org}"))
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
 fn state_of(thread: Uuid, conversation: i64, pending: &[Value]) -> Value {
     json!({
         "thread_id": thread,
@@ -558,7 +582,8 @@ async fn rollback_and_fork_report_each_machines_snapshot(pool: PgPool) {
         .bind(id).bind(session).bind(p).execute(&pool).await.unwrap();
     let machine = Uuid::now_v7();
     let mut conn = pool.acquire().await.unwrap();
-    for (entry, snapshot) in [(12, "s12"), (25, "s25")] {
+    let (s12, s25) = (snapshot(&pool, "s12").await, snapshot(&pool, "s25").await);
+    for (entry, snapshot) in [(12, &s12), (25, &s25)] {
         anastro_db::threads::link_checkpoint(&mut conn, id, 1, entry, machine, snapshot)
             .await
             .unwrap();
@@ -577,7 +602,7 @@ async fn rollback_and_fork_report_each_machines_snapshot(pool: PgPool) {
     assert_eq!(rolled["thread"]["branches"][0]["left_at_entry"], 20);
     assert_eq!(
         rolled["machines"],
-        json!([{ "machine": machine, "snapshot": "s12", "entry": 12 }])
+        json!([{ "machine": machine, "snapshot": s12, "entry": 12 }])
     );
     assert_eq!(api.calls("rollback")[0], json!({ "to_entry": 20 }));
 
@@ -594,7 +619,7 @@ async fn rollback_and_fork_report_each_machines_snapshot(pool: PgPool) {
     assert_eq!(forked["thread"]["thread"]["forked_at_entry"], 30);
     assert_eq!(
         forked["machines"],
-        json!([{ "machine": machine, "snapshot": "s25", "entry": 25 }])
+        json!([{ "machine": machine, "snapshot": s25, "entry": 25 }])
     );
     assert_eq!(
         api.calls("fork")[0]["thread_id"],

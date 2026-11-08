@@ -146,10 +146,8 @@ pub async fn run(
             .get(&key)
             .await?
             .with_context(|| format!("{key} isn't in the store"))?;
-        if PackId::of(&bytes) != p.id {
-            bail!("{key} doesn't match its ID");
-        }
-        let index: HashMap<ObjectId, format::PackEntry> = format::pack_index(&bytes)?
+        let index: HashMap<ObjectId, format::PackEntry> = format::pack_index(&p.id, &bytes)
+            .with_context(|| key.clone())?
             .into_iter()
             .map(|e| (e.id, e))
             .collect();

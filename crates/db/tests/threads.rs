@@ -15,6 +15,30 @@ async fn user(pool: &PgPool, name: &str) -> Uuid {
     id
 }
 
+/// A DWFS snapshot row for `name`, as checkpoint links must name one
+/// (migration 0010); its ID is `name` in hex, padded to 64 digits.
+async fn snapshot(pool: &PgPool, name: &str) -> String {
+    let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+    let id = format!("{hex:0<64}");
+    let org = Uuid::now_v7();
+    sqlx::query(
+        "with o as (insert into auth.orgs (id, name) values ($2, $3) returning id), \
+              d as (insert into dwfs.orgs (org_id) select id from o returning org_id), \
+              l as (insert into dwfs.lineages (id, org_id) select $2, org_id from d returning id, org_id), \
+              w as (insert into dwfs.workspaces (id, org_id, lineage_id, name) \
+                    select $2, org_id, id, 'ws' from l returning id, org_id, lineage_id) \
+         insert into dwfs.snapshots (id, org_id, lineage_id, workspace_id, epoch, state, format_version, manifest_key) \
+         select $1, org_id, lineage_id, id, 1, 'sealed', '1.0', 'k' from w",
+    )
+    .bind(&id)
+    .bind(org)
+    .bind(format!("org-{org}"))
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
 /// An org with `owner` as its owner, and a project in it.
 async fn project(pool: &PgPool, owner: Uuid) -> Uuid {
     let (org, project) = (Uuid::now_v7(), Uuid::now_v7());
@@ -191,6 +215,11 @@ async fn machines_at_an_entry_follow_the_fork_chain(pool: PgPool) {
     }
 
     let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+    let mut snaps = std::collections::HashMap::new();
+    for name in ["a@10", "b@18", "a@25", "b@35"] {
+        snaps.insert(snapshot(&pool, name).await, name);
+    }
+    let sid = |name: &str| snaps.iter().find(|(_, n)| **n == name).unwrap().0.clone();
     let mut conn = pool.acquire().await.unwrap();
     for (thread, conversation, entry, machine, snapshot) in [
         (parent.id, 1, 10, a, "a@10"),
@@ -198,26 +227,36 @@ async fn machines_at_an_entry_follow_the_fork_chain(pool: PgPool) {
         (parent.id, 1, 25, a, "a@25"), // after the fork point: not the child's
         (child.id, 30, 35, b, "b@35"),
     ] {
-        threads::link_checkpoint(&mut conn, thread, conversation, entry, machine, snapshot)
-            .await
-            .unwrap();
+        threads::link_checkpoint(
+            &mut conn,
+            thread,
+            conversation,
+            entry,
+            machine,
+            &sid(snapshot),
+        )
+        .await
+        .unwrap();
     }
     // A retried call records nothing new.
-    threads::link_checkpoint(&mut conn, parent.id, 1, 10, a, "a@10")
+    threads::link_checkpoint(&mut conn, parent.id, 1, 10, a, &sid("a@10"))
         .await
         .unwrap();
 
     let at = |conversation, entry| {
         let db = db.clone();
+        let snaps = snaps.clone();
         async move {
             let mut v = threads::machines_at(&db, session, conversation, entry)
                 .await
                 .unwrap();
-            v.sort_by_key(|m| m.snapshot_id.clone());
-            v.into_iter().map(|m| m.snapshot_id).collect::<Vec<_>>()
+            v.sort_by_key(|m| snaps[&m.snapshot_id]);
+            v.into_iter()
+                .map(|m| snaps[&m.snapshot_id])
+                .collect::<Vec<_>>()
         }
     };
-    assert_eq!(at(1, 9).await, Vec::<String>::new());
+    assert_eq!(at(1, 9).await, Vec::<&str>::new());
     assert_eq!(at(1, 19).await, ["a@10", "b@18"]);
     assert_eq!(at(1, 40).await, ["a@25", "b@18"]);
     assert_eq!(at(30, 40).await, ["a@10", "b@35"]);
@@ -227,7 +266,7 @@ async fn machines_at_an_entry_follow_the_fork_chain(pool: PgPool) {
         one,
         [MachineAt {
             machine_id: a,
-            snapshot_id: "a@10".into(),
+            snapshot_id: sid("a@10"),
             entry_id: 10
         }]
     );

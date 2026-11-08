@@ -12,6 +12,7 @@ name = "dwfs_control"
 anastro-api-types.workspace = true
 anastro-config.workspace = true
 anastro-db.workspace = true
+anastro-dwfs-engine.workspace = true
 anastro-iroh-transport.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
@@ -32,6 +33,7 @@ uuid.workspace = true
 [dev-dependencies]
 anastro-agent-proto.workspace = true
 proptest.workspace = true
+tempfile = "3"
 
 [lints]
 workspace = true

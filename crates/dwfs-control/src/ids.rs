@@ -18,7 +18,9 @@ macro_rules! hex_id {
         pub struct $name(String);
 
         impl $name {
-            /// The ID of content: BLAKE3 of its bytes.
+            /// BLAKE3 of `bytes`: a pack's ID. Snapshot IDs hash more than
+            /// the object's bytes (`anastro_dwfs_engine::snapshot`); this
+            /// gives tests arbitrary ones.
             pub fn of(bytes: &[u8]) -> Self {
                 Self(blake3::hash(bytes).to_hex().to_string())
             }
@@ -61,7 +63,8 @@ macro_rules! hex_id {
 }
 
 hex_id!(
-    /// `BLAKE3(encrypted snapshot object)`, the `fs_id` of the API (§13.3).
+    /// A snapshot's ID, the `fs_id` of the API: a BLAKE3 hash over its
+    /// parent, epoch, format version, ref manifest and encrypted body (§13.3).
     SnapshotId,
     "snapshot ID"
 );

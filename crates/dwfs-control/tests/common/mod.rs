@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use anastro_api_types::dwfs::{CommitOutcome, LeaseMode};
 use anastro_db::Db;
-use bytes::Bytes;
+use anastro_dwfs_engine::crypto::{Key32, MetaKeys};
+use anastro_dwfs_engine::snapshot::{BlockDelta, NodeRef, RefManifest, RootRef, SnapshotBody};
 use dwfs_control::catalog::{self, Commit, Lease, LeaseTiming, Location, NewWorkspace, Target};
-use dwfs_control::format::{EntryKind, SnapshotObject, encode_pack};
+use dwfs_control::format::{EntryKind, encode_pack};
 use dwfs_control::ids::{ObjectId, PackId, SnapshotId, pack_key, snapshot_key};
 use dwfs_control::store::MemoryStore;
 use time::OffsetDateTime;
@@ -103,6 +104,59 @@ pub async fn upload_pack(
     pack
 }
 
+/// A snapshot object as the engine writes it, whose manifest adds `added`
+/// and removes `removed` as tree nodes, and changes `blocks` by their counts.
+pub fn snapshot_object(
+    parent: Option<&SnapshotId>,
+    epoch: i64,
+    added: &[ObjectId],
+    removed: &[ObjectId],
+    blocks: &[(ObjectId, i64)],
+) -> (SnapshotId, Vec<u8>) {
+    let manifest = RefManifest {
+        nodes_added: added
+            .iter()
+            .map(|i| NodeRef {
+                id: anastro_dwfs_engine::ids::NodeId(i.0),
+                len: 128,
+            })
+            .collect(),
+        nodes_removed: removed
+            .iter()
+            .map(|i| anastro_dwfs_engine::ids::NodeId(i.0))
+            .collect(),
+        blocks: blocks
+            .iter()
+            .map(|(i, refs)| BlockDelta {
+                id: anastro_dwfs_engine::ids::BlockId(i.0),
+                len: 128,
+                refs: *refs,
+            })
+            .collect(),
+        packs: Vec::new(),
+    };
+    // A fresh root, so every call is a new snapshot.
+    let mut root = [0u8; 32];
+    root[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    let body = SnapshotBody {
+        root: RootRef {
+            id: anastro_dwfs_engine::ids::NodeId(root),
+            loc: None,
+        },
+        next_ino: 2,
+        sealed_at_ns: 0,
+        org: Uuid::nil(),
+        lineage: Uuid::nil(),
+        branch: None,
+        prefetch: Vec::new(),
+    };
+    let parent = parent.map(|p| p.as_str().parse().unwrap());
+    let meta = MetaKeys::new(&Key32::from_bytes([7; 32]));
+    let (id, bytes) =
+        anastro_dwfs_engine::snapshot::build(&meta, parent, epoch as u64, &manifest, &body);
+    (id.to_hex().parse().unwrap(), bytes)
+}
+
 /// Seal a snapshot object, upload it and commit it.
 pub async fn commit(
     db: &Db,
@@ -112,17 +166,9 @@ pub async fn commit(
     added: &[ObjectId],
     removed: &[ObjectId],
 ) -> (SnapshotId, CommitOutcome) {
-    let body = Bytes::from(Uuid::new_v4().as_bytes().to_vec());
-    let obj = SnapshotObject::new(
-        parent.cloned(),
-        lease.epoch,
-        added.to_vec(),
-        removed.to_vec(),
-        body,
-    );
-    let id = obj.id().clone();
+    let (id, bytes) = snapshot_object(parent, lease.epoch, added, removed, &[]);
     let key = snapshot_key(lease.org, &id);
-    store.insert_at(&key, obj.encode(), long_ago());
+    store.insert_at(&key, bytes, long_ago());
     let mut conn = db.write().await.unwrap();
     let r = catalog::commit_snapshot(
         &mut conn,
