@@ -307,7 +307,11 @@ async fn apply_config(
 /// doesn't wait out a failover. Everything else takes the new config as the
 /// node boots.
 pub(super) async fn hand_off(state: &NodeState) -> Result<Vec<String>, ApiError> {
-    if let Some(cfg) = state.config.config().filter(services::ha) {
+    if let Some(cfg) = state
+        .config
+        .config()
+        .filter(|c| services::ha(c) && services::controlplane(c))
+    {
         etcd::quorum_without(&cfg, &state.node, "rebooting")
             .await
             .map_err(|why| ApiError::new(StatusCode::CONFLICT, why))?;

@@ -84,7 +84,11 @@ async fn run(state: NodeState, req: ResetRequest) -> Result<ResetResult, ApiErro
         .ok_or_else(|| conflict("machined doesn't manage this node, so it can't reset it"))?;
     let _applying = state.config.applying.lock().await;
     let mut actions = Vec::new();
-    if let Some(cfg) = state.config.config().filter(services::ha) {
+    if let Some(cfg) = state
+        .config
+        .config()
+        .filter(|c| services::ha(c) && services::controlplane(c))
+    {
         match etcd::quorum_without(&cfg, &state.node, "resetting").await {
             Ok(()) => {}
             Err(why) if req.force => actions.push(format!("{why}; resetting it anyway")),
