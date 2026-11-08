@@ -51,6 +51,9 @@ in
   # Docker owns eth0's address and /etc/resolv.conf: machined configures eth0
   # from the node file (the same address), and nothing else takes DHCP.
   networking.useDHCP = lib.mkForce false;
+  # Without udev (and with /sys writable) networkd leaves every link
+  # "pending", so network-online would wait out its two minutes.
+  systemd.network.wait-online.enable = false;
   services.resolved.enable = false;
   nix.enable = false;
   documentation.enable = false;
