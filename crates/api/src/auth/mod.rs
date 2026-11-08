@@ -2,6 +2,8 @@
 //! operation, on both transports.
 
 pub mod policy;
+pub mod resource;
+pub mod token;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -9,8 +11,9 @@ use std::sync::Arc;
 use anastro_db::Db;
 use anastro_db::auth::Identity;
 use anastro_iroh_transport::{EndpointId, EndpointSet, Peer};
-use axum::extract::{MatchedPath, Request, State};
-use axum::http::{Method, StatusCode};
+use axum::body::Body;
+use axum::extract::{FromRequestParts, MatchedPath, RawPathParams, Request, State};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use tokio::sync::watch;
@@ -18,6 +21,8 @@ use uuid::Uuid;
 
 use crate::ApiError;
 pub use policy::Policies;
+use policy::{ResourceSpec, Scope, Source};
+pub use resource::{Access, Kind, Resource};
 
 /// The authenticated caller, available to handlers as `Extension<Principal>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +36,15 @@ pub enum Principal {
         cluster_role: Option<String>,
         /// The device key this request came from.
         device: String,
+    },
+    /// A service account, by one of its short-lived tokens (§18.4). Belongs to
+    /// `org`, or to `project` in it, with `role` there.
+    ServiceAccount {
+        id: Uuid,
+        name: String,
+        org: Uuid,
+        project: Option<Uuid>,
+        role: String,
     },
     Node {
         name: String,
@@ -61,13 +75,46 @@ impl From<Identity> for Principal {
     }
 }
 
+impl From<anastro_db::orgs::ServiceAccount> for Principal {
+    fn from(sa: anastro_db::orgs::ServiceAccount) -> Self {
+        Self::ServiceAccount {
+            id: sa.id,
+            name: sa.name,
+            org: sa.org_id,
+            project: sa.project_id,
+            role: sa.role,
+        }
+    }
+}
+
 impl Principal {
-    fn subject(&self) -> String {
+    /// `user:<id>`, `service_account:<id>`, ...: how events name who acted.
+    pub fn subject(&self) -> String {
         match self {
             Self::Anonymous => "anonymous".into(),
             Self::User { id, .. } => format!("user:{id}"),
+            Self::ServiceAccount { id, .. } => format!("service_account:{id}"),
             Self::Node { name } => format!("node:{name}"),
             Self::Operator { key } => format!("operator:{key}"),
+        }
+    }
+
+    /// The user, if a user is calling.
+    pub fn user(&self) -> Option<Uuid> {
+        match self {
+            Self::User { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// What proved who it is (§18.7).
+    fn credential(&self) -> Option<&'static str> {
+        match self {
+            Self::Anonymous => None,
+            Self::User { .. } => Some("device_key"),
+            Self::ServiceAccount { .. } => Some("service_account_token"),
+            Self::Node { .. } => Some("node_key"),
+            Self::Operator { .. } => Some("operator_key"),
         }
     }
 }
@@ -114,31 +161,153 @@ pub(crate) struct Gate {
     pub operators: Option<watch::Receiver<EndpointSet>>,
 }
 
-/// Resolve the caller, decide with Cedar, and audit (§18.7). Installed with
-/// `route_layer`, so it only sees requests that matched an operation.
+/// Largest JSON body the gate reads for a `body` x-resource.
+const MAX_SCOPED_BODY: usize = 1 << 20;
+
+/// Authenticate the caller, resolve the resource, decide with Cedar, and
+/// audit (§18.5, §18.7). Installed with `route_layer`, so it only sees
+/// requests that matched an operation.
 pub(crate) async fn gate(
     State(gate): State<Gate>,
     matched: Option<MatchedPath>,
-    mut req: Request,
+    req: Request,
     next: Next,
 ) -> Response {
     let method = req.method().clone();
-    let Some(operation) = matched
+    let Some(op) = matched
         .as_ref()
         .and_then(|p| gate.policies.operation(&method, p.as_str()))
-        .map(str::to_owned)
+        .and_then(|id| gate.policies.get(id))
+        .cloned()
     else {
         tracing::error!(%method, path = ?matched.map(|p| p.as_str().to_owned()), "route without an operation");
         return ApiError::new(StatusCode::FORBIDDEN, "no such operation").into_response();
     };
+    let request_id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.len() <= 64)
+        .map_or_else(|| Uuid::now_v7().to_string(), str::to_owned);
+    let mut response = match authorize(&gate, &op, &request_id, req, next).await {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    };
+    if let Ok(v) = HeaderValue::from_str(&request_id) {
+        response.headers_mut().insert("x-request-id", v);
+    }
+    response
+}
 
+async fn authorize(
+    gate: &Gate,
+    op: &policy::Operation,
+    request_id: &str,
+    req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let bearer = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|v| v.trim().to_owned());
     let peer = req.extensions().get::<Peer>().map(|p| p.0);
+    let principal = authenticate(gate, bearer, peer).await?;
+    let public = op.roles.iter().any(|r| r == policy::PUBLIC);
+    if principal == Principal::Anonymous && !public {
+        tracing::info!(operation = op.id, "denied anonymous");
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "sign in to use this operation",
+        ));
+    }
+
+    let (mut req, scope) = match &op.resource {
+        None => (req, None),
+        Some(spec) => {
+            let (req, key) = resource_key(spec, req).await?;
+            let db = match &gate.identities {
+                Identities::Db(db) => db,
+                _ => {
+                    return Err(ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "no database to resolve resources in",
+                    ));
+                }
+            };
+            let resource = resource::resolve(db, spec.kind, &key)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::new(StatusCode::NOT_FOUND, format!("no such {}", spec.kind))
+                })?;
+            let access = resource::access(db, &principal, &resource).await?;
+            (req, Some((resource, access)))
+        }
+    };
+
+    let allowed = gate.policies.decide(
+        &principal,
+        &op.id,
+        scope
+            .as_ref()
+            .map(|(resource, access)| Scope { resource, access }),
+    );
+    let resource = scope.as_ref().map(|(r, _)| r);
+    if !allowed {
+        tracing::info!(principal = %principal.subject(), operation = op.id, "denied");
+        audit(gate, &principal, &op.id, resource, "deny", None, request_id).await;
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "not allowed"));
+    }
+
+    let mutating = !matches!(
+        req.method(),
+        &Method::GET | &Method::HEAD | &Method::OPTIONS
+    );
+    req.extensions_mut().insert(principal.clone());
+    if let Some((resource, access)) = scope.clone() {
+        req.extensions_mut().insert(resource);
+        req.extensions_mut().insert(access);
+    }
+    let response = next.run(req).await;
+    if mutating && principal != Principal::Anonymous {
+        let status = Some(response.status().as_u16());
+        audit(
+            gate, &principal, &op.id, resource, "allow", status, request_id,
+        )
+        .await;
+    }
+    Ok(response)
+}
+
+/// Who is calling: a bearer token if there is one, else the iroh peer.
+async fn authenticate(
+    gate: &Gate,
+    bearer: Option<String>,
+    peer: Option<EndpointId>,
+) -> Result<Principal, ApiError> {
+    if let Some(bearer) = bearer {
+        let Identities::Db(db) = &gate.identities else {
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "tokens aren't accepted here",
+            ));
+        };
+        return match token::service_account(db, &bearer).await? {
+            Some(sa) => Ok(sa.into()),
+            None => Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "invalid or expired token",
+            )),
+        };
+    }
+
     let operator = |id: &EndpointId| {
         gate.operators
             .as_ref()
             .is_some_and(|ops| ops.borrow().contains(id))
     };
-    let principal = match (peer, &gate.identities) {
+    Ok(match (peer, &gate.identities) {
         (Some(id), _) if operator(&id) => Principal::Operator {
             key: id.to_string(),
         },
@@ -147,8 +316,10 @@ pub(crate) async fn gate(
                 Ok(identity) => identity.map_or(Principal::Anonymous, Principal::from),
                 Err(e) => {
                     tracing::error!(error = %e, "resolving principal");
-                    return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "database unavailable")
-                        .into_response();
+                    return Err(ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "database unavailable",
+                    ));
                 }
             }
         }
@@ -158,60 +329,107 @@ pub(crate) async fn gate(
             .cloned()
             .map_or(Principal::Anonymous, Principal::from),
         _ => Principal::Anonymous,
-    };
-
-    if !gate.policies.allows(&principal, &operation) {
-        tracing::info!(principal = %principal.subject(), operation, "denied");
-        // Unauthenticated denials are logged, not stored: a flood of anonymous
-        // requests must not turn into database writes.
-        if principal != Principal::Anonymous {
-            audit(&gate, &principal, &operation, "deny", None).await;
-        }
-        return if principal == Principal::Anonymous {
-            ApiError::new(StatusCode::UNAUTHORIZED, "sign in to use this operation")
-        } else {
-            ApiError::new(StatusCode::FORBIDDEN, "not allowed")
-        }
-        .into_response();
-    }
-
-    let mutating = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
-    req.extensions_mut().insert(principal.clone());
-    let response = next.run(req).await;
-    if mutating && principal != Principal::Anonymous {
-        audit(
-            &gate,
-            &principal,
-            &operation,
-            "allow",
-            Some(response.status().as_u16()),
-        )
-        .await;
-    }
-    response
+    })
 }
 
+/// The key `spec` names in the request. A `body` key means reading the body,
+/// which is put back for the handler.
+async fn resource_key(spec: &ResourceSpec, req: Request) -> Result<(Request, String), ApiError> {
+    let missing = |what: &str| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("missing {what}, the {} this acts on", spec.kind),
+        )
+    };
+    match &spec.from {
+        Source::Path(name) => {
+            let (mut parts, body) = req.into_parts();
+            let params = RawPathParams::from_request_parts(&mut parts, &())
+                .await
+                .map_err(|_| missing(name))?;
+            let key = params
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.to_owned())
+                .ok_or_else(|| missing(name))?;
+            Ok((Request::from_parts(parts, body), key))
+        }
+        Source::Query(name) => {
+            let key = req
+                .uri()
+                .query()
+                .and_then(|q| url_pairs(q).find(|(k, _)| k == name).map(|(_, v)| v))
+                .ok_or_else(|| missing(name))?;
+            Ok((req, key))
+        }
+        Source::Body(field) => {
+            let (parts, body) = req.into_parts();
+            let bytes = axum::body::to_bytes(body, MAX_SCOPED_BODY)
+                .await
+                .map_err(|_| ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "body too large"))?;
+            let key = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|v| v[field.as_str()].as_str().map(str::to_owned))
+                .ok_or_else(|| missing(field))?;
+            Ok((Request::from_parts(parts, Body::from(bytes)), key))
+        }
+    }
+}
+
+/// `a=1&b=x%20y` → `(a, 1), (b, x y)`.
+fn url_pairs(query: &str) -> impl Iterator<Item = (String, String)> + '_ {
+    query.split('&').filter_map(|kv| {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        Some((decode(k)?, decode(v)?))
+    })
+}
+
+fn decode(s: &str) -> Option<String> {
+    let s = s.replace('+', " ");
+    let mut out = Vec::with_capacity(s.len());
+    let mut bytes = s.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let hex = [bytes.next()?, bytes.next()?];
+            out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+        } else {
+            out.push(b);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// One audit record (§18.7): who, by what credential, did what to which
+/// resource, and what was decided. Records carry the resource's org and
+/// project, so an org's audit log is a filter.
 async fn audit(
     gate: &Gate,
     principal: &Principal,
     operation: &str,
+    resource: Option<&Resource>,
     decision: &str,
     status: Option<u16>,
+    request_id: &str,
 ) {
     let device = match principal {
         Principal::User { device, .. } => Some(device.as_str()),
         _ => None,
     };
-    let Some(db) = &gate.audit else {
-        tracing::info!(subject = %principal.subject(), operation, decision, status, device, "audit");
-        return;
-    };
     let payload = serde_json::json!({
         "action": operation,
         "decision": decision,
         "status": status,
+        "credential": principal.credential(),
         "device": device,
+        "resource": resource.map(Resource::subject),
+        "org": resource.map(|r| r.org),
+        "project": resource.and_then(|r| r.project),
+        "request_id": request_id,
     });
+    let Some(db) = &gate.audit else {
+        tracing::info!(subject = %principal.subject(), %payload, "audit");
+        return;
+    };
     let written = async {
         let mut conn = db.write().await?;
         anastro_db::emit_event(&mut *conn, "audit.request", &principal.subject(), payload).await

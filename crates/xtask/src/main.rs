@@ -19,15 +19,19 @@ fn root() -> PathBuf {
 
 fn codegen(check: bool) -> anyhow::Result<()> {
     let cluster = anastro_api::cluster_openapi();
-    let (cluster_schema, cluster_policies) =
-        anastro_api::policies(&cluster, "api/openapi/cluster.json")?;
+    let (cluster_schema, cluster_policies) = anastro_api::policies_with_rules(
+        &cluster,
+        "api/openapi/cluster.json",
+        anastro_api::auth::policy::CLUSTER_RULES,
+    )?;
     let node = anastro_api::node_openapi();
     let (node_schema, node_policies) = anastro_api::policies(&node, "api/openapi/node.json")?;
     let maintenance = anastro_api::maintenance_openapi();
     let (maintenance_schema, maintenance_policies) =
         anastro_api::policies(&maintenance, "api/openapi/maintenance.json")?;
 
-    let json = |v: serde_json::Value| -> anyhow::Result<String> {
+    let json = |mut v: serde_json::Value| -> anyhow::Result<String> {
+        sort_extensions(&mut v);
         Ok(serde_json::to_string_pretty(&v)? + "\n")
     };
     let outputs = [
@@ -74,4 +78,34 @@ fn codegen(check: bool) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// utoipa keeps an operation's extensions in a `HashMap`, so one with two
+/// (`x-roles` and `x-resource`) would come out in either order: sort each
+/// object's `x-` keys among themselves, in the places they hold.
+fn sort_extensions(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(map) => {
+            let entries: Vec<(String, serde_json::Value)> =
+                std::mem::take(map).into_iter().collect();
+            let mut ext: Vec<(String, serde_json::Value)> = entries
+                .iter()
+                .filter(|(k, _)| k.starts_with("x-"))
+                .cloned()
+                .collect();
+            ext.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut ext = ext.into_iter();
+            for (k, val) in entries {
+                let (k, val) = if k.starts_with("x-") {
+                    ext.next().expect("as many as taken")
+                } else {
+                    (k, val)
+                };
+                map.insert(k, val);
+            }
+            map.values_mut().for_each(sort_extensions);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(sort_extensions),
+        _ => {}
+    }
 }

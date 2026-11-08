@@ -48,6 +48,19 @@ async fn whoami(Extension(principal): Extension<Principal>) -> Json<WhoAmI> {
             cluster_role,
             device,
         },
+        Principal::ServiceAccount {
+            id,
+            name,
+            org,
+            project,
+            role,
+        } => WhoAmI::ServiceAccount {
+            id,
+            name,
+            org,
+            project,
+            role,
+        },
         Principal::Node { name } => WhoAmI::Node { name },
         // Only the node API admits operator keys.
         Principal::Operator { .. } => WhoAmI::Anonymous,

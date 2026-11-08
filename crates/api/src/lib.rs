@@ -63,7 +63,10 @@ pub fn maintenance_app(state: node::maintenance::Maintenance) -> Router {
 /// The full HTTP app served by `apid`: cluster API, docs, and the UI.
 pub fn app(state: AppState, opts: ServeOptions) -> Router {
     let (router, spec) = cluster::router().split_for_parts();
-    let policies = Arc::new(auth::Policies::from_spec(&spec).expect("x-roles compile to policies"));
+    let policies = Arc::new(
+        auth::Policies::from_spec_with_rules(&spec, auth::policy::CLUSTER_RULES)
+            .expect("x-roles compile to policies"),
+    );
     let gate = auth::Gate {
         identities: state
             .db
@@ -118,9 +121,19 @@ pub fn maintenance_openapi() -> OpenApi {
 /// (`api/policies/<name>.cedarschema`, `api/policies/<name>.cedar`). `source`
 /// names the spec file in the header.
 pub fn policies(spec: &OpenApi, source: &str) -> anyhow::Result<(String, String)> {
+    policies_with_rules(spec, source, "")
+}
+
+/// [`policies`], followed by hand-written rules: for the cluster API,
+/// [`auth::policy::CLUSTER_RULES`].
+pub fn policies_with_rules(
+    spec: &OpenApi,
+    source: &str,
+    rules: &str,
+) -> anyhow::Result<(String, String)> {
     let ops = auth::policy::operations(spec)?;
     Ok((
         auth::policy::schema(&ops, source),
-        auth::policy::policies(&ops, source),
+        auth::policy::policies_with_rules(&ops, source, rules),
     ))
 }

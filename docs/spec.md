@@ -507,7 +507,7 @@ Every API Anastro serves (cluster, node, `dwfs/1`, threads and machines) is defi
   - TypeScript for the web UI: `openapi-typescript` types plus `openapi-fetch`.
   - Rust for `anastroctl`, host agents and `dwfsd`'s control-plane client: generated from the documents by an in-repo build step that reuses the server's shared type crate. This keeps the server on OpenAPI 3.1 (`utoipa`); generators that only accept 3.0, such as `progenitor`, aren't used.
   - MCP tools: generated from operations tagged `x-mcp: true` (operation ID → tool name, request schema → tool input schema).
-- **Authorization is declared in the spec.** Each operation carries `x-roles` (the minimum role at the resource's scope); they compile into Cedar policies (§18.5), enforced by one middleware layer on both transports. An operation without `x-roles` fails the build. Besides roles, `x-roles` accepts `public` (anyone, including unauthenticated callers) and `authenticated` (any signed-in user). The generated Cedar schema and policies are committed under `api/policies/` and drift-checked like the OpenAPI documents.
+- **Authorization is declared in the spec.** Each operation carries `x-roles` (the minimum role at the resource's scope); they compile into Cedar policies (§18.5), enforced by one middleware layer on both transports. An operation without `x-roles` fails the build. Besides roles, `x-roles` accepts `public` (anyone, including unauthenticated callers) and `authenticated` (any signed-in user or service account). An operation with an org or project role (`org:admin`, `project:editor`) also carries `x-resource`, naming the kind of resource it acts on and where its ID is: `{"kind": "machine", "path": "id"}`, or `"query"` / `"body"` (a top-level field of the JSON body) for one the path doesn't name; one without fails the build. The generated Cedar schema and policies are committed under `api/policies/` and drift-checked like the OpenAPI documents.
 - **Errors** use RFC 9457 `application/problem+json`.
 - **Streaming:** logs, events, exec output and thread events are Server-Sent Events (`text/event-stream`) with event schemas in the spec. Interactive terminals are a WebSocket endpoint documented with an `x-websocket` extension and message schemas, since OpenAPI cannot fully describe WebSockets.
 - **Two transports, one router:**
@@ -550,6 +550,7 @@ nodes = [
 ]
 https_api   = "https://anastro.example.com"     # browsers and API tokens only (§18.2)
 operator_key = "keychain:anastro/prod"
+org         = "acme"                            # optional: the org commands act in (§18.8); else your personal org
 ```
 
 A control-plane node's address is static: its pinned `node_id` plus its home relay, which is fixed to its own relay (§11.3). No discovery service is involved. `addrs` are optional direct hints; iroh tries them alongside the relay and upgrades to a direct path when it can. Clients need no home relay of their own: they send through the node's relay, and the node answers over the same one.
@@ -2130,6 +2131,8 @@ flowchart TB
 
 All of this lives in Postgres (`auth` schema), is covered by backups, and is managed through the API, CLI and UI.
 
+What's built so far: orgs, their members (`owner`, `admin`, `member`, `viewer`), projects and their members (`owner`, `editor`, `viewer`), and service accounts, in `auth.orgs`, `auth.org_members`, `auth.projects`, `auth.project_members` and `auth.service_accounts`. Org, project and service-account names are 1–40 lowercase letters, digits and inner dashes, and never a UUID, since paths take an org by ID or name; projects are named within their org. A project member must be a member of its org, and leaving an org (or being removed) leaves its projects. A service account belongs to an org, with an org role, or to one project, with a project role: an org's service account has no role in projects it doesn't administer, and there's no adding one to other projects yet. Not yet: user disabling, credentials other than device keys, and passkeys, OIDC and Cloudflare Access (§18.2).
+
 ### 18.2 Authentication
 
 | Method | Used by | How |
@@ -2175,6 +2178,8 @@ sequenceDiagram
   - Approving shows the device's name and short endpoint ID, which the new device also prints, so a swapped request is visible and can be revoked.
   - A device is approved as one of the approver's own devices. A key that is already a device or a node can't be approved again; a revoked device makes a new key.
 
+What's built so far: the bootstrap-admin file and device logins as described. Every user gets their personal org in the transaction that creates them (`create_user`, which the bootstrap admin goes through; device logins add devices to existing users and create none), named after them as a slug (`Frank Chiarulli` → `frank-chiarulli`), or with a suffix of their ID when a shared org has the name. Migration 0004 gives users from before it theirs. Not yet: recovery links, invites, auto-provisioning, and approving devices from the web UI.
+
 ### 18.4 Tokens Anastro issues
 
 Every token Anastro issues is short-lived, signed, bound to a principal, and narrower than the principal it came from.
@@ -2192,6 +2197,8 @@ Every token Anastro issues is short-lived, signed, bound to a principal, and nar
 | Lease token (DWFS, §13.10) | Runner, branch, epoch | Lease | Expiry, fencing |
 
 Tokens carry an issued-at time; each user, project and service account has a `revoked_before` timestamp, and any token issued before it is rejected. That makes "remove from project" or "disable user" take effect on the next request everywhere, without tracking individual tokens.
+
+What's built so far: service-account tokens, minted by someone who manages the account (`POST /v1/service-accounts/{id}/tokens`, an hour by default, a minute to a day) and sent as `Authorization: Bearer anastro_sat_…`. They aren't signed: each is 244 random bits, shown once, and stored as its SHA-256 hash with its issue and expiry times (`auth.service_account_tokens`), so `apid` checks one with a lookup, the way it identifies a device key, and the database never holds a token that works. Revoking (`POST /v1/service-accounts/{id}/revoke-tokens`) sets the account's `revoked_before`; deleting it deletes its tokens. A service account can't mint its own tokens (a hand-written Cedar rule, §18.5), so none outlives the person who issued it a day's worth. Only `apid` accepts them; the node API ignores them. Not yet: signed tokens and the key they need (§8.6), exchanging a stored credential or workload identity for a token, API tokens, and the other tokens in the table.
 
 ### 18.5 Authorization
 
@@ -2235,6 +2242,8 @@ unless { context.auth_age_seconds < 300 && context.auth_method in ["passkey", "o
 - Policies live in the repository, are validated against a Cedar schema in CI, and have their own test suite (§16.3).
 - **Deny by default**: an operation with no `x-roles` fails the build.
 
+What's built so far: the decision function is the gate in front of every operation (`crates/api/src/auth`), on both transports. It authenticates the caller: a service-account bearer token, else the iroh peer (a device, a node, or on the node API an operator key). For an operation with `x-resource` (§5.3) it reads the resource's ID from the path, query or JSON body, resolves it to its org and project (`auth::resource::resolve`: orgs, projects and service accounts, and machines and threads through `machines.machines` and `threads.threads`, which must have `id` and `project_id` columns), and finds the caller's roles there (`auth::resource::access`): no such resource is a 404, before any decision. Cedar then decides. Cluster roles are `Role` entities the principal is in. Org and project roles are `Group` entities built for the request (`org:<id>:admin`, `project:<id>:editor`), each in the next lesser role's, with the org's `admin` group in its projects' `owner` group: **org owners and admins act as owners of every project in their org**, without being its members. The resource names its groups in attributes, so `x-roles = ["project:editor"]` compiles to `permit (principal, action == Action::"…", resource) when { resource has project_editor && principal in resource.project_editor };`. Handlers find the `Resource` and `Access` in their request extensions; one that touches a second resource checks it with `auth::resource::require(db, principal, kind, id, role)`, and list endpoints filter with `auth::resource::visible_projects`. Hand-written rules are in `crates/api/src/auth/cluster.rules.cedar`, appended to the generated `api/policies/cluster.cedar` and validated with it. The policy tests decide every operation as every kind of principal holding every combination of roles at its resource. Not yet: context in decisions (auth age and method, acting-as), thread and machine principals, and caching decisions or invalidating them through the doorbell; `machined` doesn't resolve resources (the node API has no scoped operations).
+
 ### 18.6 Agents act on someone's behalf
 
 - A thread acts **as the user who started it**, and its tokens carry that user as `acting_as`. A machine acts as the acting-as user of the thread it's attached to, or as its owner when unattached; that decides whose project access, git permissions and secrets it can use; inference accounts come from the org (§17.1). Neither can do more than that user can, and is narrowed further: it can't reveal secrets, change membership, link inference accounts, or call cluster or org admin operations.
@@ -2246,11 +2255,15 @@ unless { context.auth_age_seconds < 300 && context.auth_method in ["passkey", "o
 
 Every authenticated mutating request, and every denied request from an authenticated principal, writes an event (§6.7): principal, acting-as, credential type, action, resource, decision and request ID. Anonymous denials are logged but not stored, so unauthenticated traffic can't turn into database writes. Secret reveals, role changes, device approvals, inference-account links and token creation are always recorded. Ops → Audit filters by user, project, action and decision, and audit events are exported with the rest of telemetry.
 
+What's built so far: `audit.request` events (subject the principal) carrying the operation, decision, response status, credential type (`device_key`, `service_account_token`, `node_key`, `operator_key`), device, resource (`project:<id>`), its org and project, and a request ID (the caller's `x-request-id`, else a new one, echoed in the response). Each change to an org, its members, projects, project members or service accounts, and each service-account token minted, is its own event in the same transaction (`org.created`, `org.member.added`, `org.member.role_changed`, `org.member.removed`, `project.*`, `service_account.created`, `service_account.token_created`, …), with the org, the user and role, and `by`, who did it. **`GET /v1/orgs/{org}/audit`** (`org:admin`; `anastroctl org audit`) lists the org's, newest first, filtered by actor, project, action (an operation or event type), time and ID; **`GET /v1/cluster/audit`** (`cluster:admin`) the whole cluster's. Not yet: acting-as, the UI, and the OTLP export.
+
 ### 18.8 Orgs
 
 - Every user gets a **personal org**, which they own, when their account is created. Anyone can create more orgs and invite people to them; a user can belong to several, and the org switcher appears once they do.
 - Each org has its own KEK, created by `keyd` when the org is created (§13.13), its own storage prefix (`o/<org>/`), its own integrations (GitHub installations, 1Password connections, inference accounts) and its own members and projects.
 - Org owners and admins manage the org; cluster admins operate the cluster and can see org metadata, but cluster roles don't grant access to an org's threads, machines or files without membership.
+
+What's built so far: `/v1/orgs` (yours, personal first, with your role; create, rename, delete), `/v1/orgs/{org}/members` (admins add and remove members; only owners make, change or remove owners, and an org always keeps one; `POST /v1/orgs/{org}/leave`), `/v1/projects` (the ones you can see; any org member creates one and owns it), `/v1/projects/{id}` and its `members`, service accounts under `/v1/orgs/{org}/service-accounts`, `/v1/projects/{id}/service-accounts` and `/v1/service-accounts/{id}`, and `GET /v1/cluster/orgs` for cluster admins (metadata only). A personal org has its owner as its only member and goes with them; deleting a shared org or a project is refused while something outside the `auth` schema still references it. Not yet: invites, the org switcher, and each org's KEK, storage prefix and integrations.
 
 ### 18.9 Configuration and CLI
 
@@ -2280,6 +2293,8 @@ audience    = "secret:auth/cf_access_aud"
 
 ```
 anastroctl users list | invite <email> [--role] [--project] | disable <user> | set-role <user> <role>
+anastroctl [--org <org>] org list | create <name> | rename <name> | delete | leave | members [add|remove|set-role] | audit
+anastroctl projects list | create <name> | rename <p> <name> | delete <p>
 anastroctl projects members <project> [add|remove|set-role]
 anastroctl devices list | approve <code> | revoke <device>
 anastroctl tokens create [--project] [--scope] --ttl 30d | list | revoke <id>
@@ -2287,6 +2302,8 @@ anastroctl service-accounts create <name> --project <p> | token <name>
 anastroctl auth whoami | sessions | revoke-session <id>
 anastroctl audit [--user] [--project] [--action] [--since]
 ```
+
+What's built so far: `anastroctl org …` (alias `orgs`), `anastroctl project …` (alias `projects`) and `anastroctl service-accounts list | create <name> [--project] --role | token <name> [--project] [--ttl 1h] | revoke-tokens | delete`, over iroh with the device key. Each acts in one org: `--org` (or `ANASTRO_ORG`), else the context's `org` in the client file (§5.5), else your personal org; projects and service accounts are named within it, and `org list` marks the current one. Org audit is `anastroctl org audit [--user] [--project] [--action] [--since] [--limit]`. Not yet: the `[auth]` config, `users`, `tokens`, `auth sessions`, and a cluster-wide `audit`.
 
 ## 19. Git access and secrets
 

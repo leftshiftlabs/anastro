@@ -1,21 +1,104 @@
 // Generated from the x-roles in api/openapi/cluster.json by `cargo xtask codegen`. Do not edit.
 
 entity Role in [Role];
-entity User in [Role];
+entity Group in [Group];
+entity User in [Role, Group];
 entity Node in [Role];
 entity Operator in [Role];
 entity Anonymous;
 entity Cluster;
+entity Org {
+  org_owner?: Group,
+  org_admin?: Group,
+  org_member?: Group,
+  org_viewer?: Group,
+};
+entity Project in [Org] {
+  org_owner?: Group,
+  org_admin?: Group,
+  org_member?: Group,
+  org_viewer?: Group,
+  project_owner?: Group,
+  project_editor?: Group,
+  project_viewer?: Group,
+};
+entity ServiceAccount in [Role, Group] {
+  org_owner?: Group,
+  org_admin?: Group,
+  org_member?: Group,
+  org_viewer?: Group,
+  project_owner?: Group,
+  project_editor?: Group,
+  project_viewer?: Group,
+};
+entity Machine in [Project] {
+  org_owner?: Group,
+  org_admin?: Group,
+  org_member?: Group,
+  org_viewer?: Group,
+  project_owner?: Group,
+  project_editor?: Group,
+  project_viewer?: Group,
+};
+entity Thread in [Project] {
+  org_owner?: Group,
+  org_admin?: Group,
+  org_member?: Group,
+  org_viewer?: Group,
+  project_owner?: Group,
+  project_editor?: Group,
+  project_viewer?: Group,
+};
 
 action "approve_device_login",
+  "cluster_audit",
+  "create_org",
   "device_login_status",
   "health",
+  "list_all_orgs",
   "list_devices",
   "list_nodes",
+  "list_orgs",
+  "list_projects",
   "revoke_device",
   "start_device_login",
   "version",
   "whoami" appliesTo {
-  principal: [User, Node, Operator, Anonymous],
+  principal: [User, ServiceAccount, Node, Operator, Anonymous],
   resource: [Cluster],
+};
+
+action "create_org_service_account",
+  "create_project",
+  "delete_org",
+  "get_org",
+  "leave_org",
+  "list_org_members",
+  "list_org_service_accounts",
+  "org_audit",
+  "remove_org_member",
+  "rename_org",
+  "set_org_member" appliesTo {
+  principal: [User, ServiceAccount, Node, Operator, Anonymous],
+  resource: [Org],
+};
+
+action "create_project_service_account",
+  "delete_project",
+  "get_project",
+  "list_project_members",
+  "list_project_service_accounts",
+  "remove_project_member",
+  "rename_project",
+  "set_project_member" appliesTo {
+  principal: [User, ServiceAccount, Node, Operator, Anonymous],
+  resource: [Project],
+};
+
+action "create_service_account_token",
+  "delete_service_account",
+  "get_service_account",
+  "revoke_service_account_tokens" appliesTo {
+  principal: [User, ServiceAccount, Node, Operator, Anonymous],
+  resource: [ServiceAccount],
 };

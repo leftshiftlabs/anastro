@@ -1,0 +1,314 @@
+//! Needs Postgres: `just db-up`, then DATABASE_URL (set by `just test`).
+
+use anastro_db::orgs::{self, Created, Delete, Remove, SetMember, Viewer};
+use anastro_db::{Db, PgPool, auth};
+use uuid::Uuid;
+
+async fn user(pool: &PgPool, name: &str) -> Uuid {
+    let mut tx = pool.begin().await.unwrap();
+    let id = auth::create_user(&mut tx, name, None).await.unwrap();
+    tx.commit().await.unwrap();
+    id
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn every_user_gets_a_personal_org(pool: PgPool) {
+    let db = Db::from(pool.clone());
+    assert!(auth::bootstrap_admin(&db, "admin", "dev-1").await.unwrap());
+    let alice = user(&pool, "Alice Smith").await;
+    // A shared org already has the name the next user's would get.
+    let Created::Created(_) = orgs::create_org(&db, "bob", alice).await.unwrap() else {
+        panic!("not created");
+    };
+    let bob = user(&pool, "bob").await;
+
+    let mine = orgs::user_orgs(&db, alice).await.unwrap();
+    assert_eq!(mine[0].0.name, "alice-smith");
+    assert_eq!(mine[0].0.personal_of, Some(alice));
+    assert_eq!(mine[0].1, "owner");
+    let theirs = orgs::user_orgs(&db, bob).await.unwrap();
+    assert_eq!(theirs.len(), 1);
+    assert!(theirs[0].0.name.starts_with("bob-"), "{}", theirs[0].0.name);
+
+    let admin = orgs::find_org(&db, "admin").await.unwrap().unwrap();
+    assert!(admin.personal_of.is_some());
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn orgs_keep_an_owner(pool: PgPool) {
+    let db = Db::from(pool.clone());
+    let alice = user(&pool, "alice").await;
+    let bob = user(&pool, "bob").await;
+    let Created::Created(org) = orgs::create_org(&db, "acme", alice).await.unwrap() else {
+        panic!("not created");
+    };
+    assert_eq!(
+        orgs::create_org(&db, "acme", bob).await.unwrap(),
+        Created::NameTaken
+    );
+
+    let by = "user:test";
+    assert_eq!(
+        orgs::set_org_member(&db, org.id, bob, "member", by)
+            .await
+            .unwrap(),
+        SetMember::Added
+    );
+    assert_eq!(
+        orgs::set_org_member(&db, org.id, alice, "admin", by)
+            .await
+            .unwrap(),
+        SetMember::LastOwner
+    );
+    assert_eq!(
+        orgs::remove_org_member(&db, org.id, alice, by)
+            .await
+            .unwrap(),
+        Remove::LastOwner
+    );
+    assert_eq!(
+        orgs::set_org_member(&db, org.id, bob, "owner", by)
+            .await
+            .unwrap(),
+        SetMember::Changed {
+            from: "member".into()
+        }
+    );
+    assert_eq!(
+        orgs::remove_org_member(&db, org.id, alice, by)
+            .await
+            .unwrap(),
+        Remove::Removed
+    );
+    let members = orgs::org_members(&db, org.id).await.unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].name, "bob");
+
+    // Personal orgs have their owner alone, and go with them.
+    let personal = orgs::find_org(&db, "alice").await.unwrap().unwrap();
+    assert_eq!(
+        orgs::set_org_member(&db, personal.id, bob, "member", by)
+            .await
+            .unwrap(),
+        SetMember::Personal
+    );
+    assert_eq!(
+        orgs::delete_org(&db, personal.id, by).await.unwrap(),
+        Delete::Personal
+    );
+    assert_eq!(
+        orgs::delete_org(&db, org.id, by).await.unwrap(),
+        Delete::Deleted
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn projects_and_who_sees_them(pool: PgPool) {
+    let db = Db::from(pool.clone());
+    let alice = user(&pool, "alice").await;
+    let bob = user(&pool, "bob").await;
+    let carol = user(&pool, "carol").await;
+    let by = "user:test";
+    let Created::Created(org) = orgs::create_org(&db, "acme", alice).await.unwrap() else {
+        panic!("not created");
+    };
+    orgs::set_org_member(&db, org.id, bob, "member", by)
+        .await
+        .unwrap();
+    let Created::Created(api) = orgs::create_project(&db, org.id, "api", Some(bob), by)
+        .await
+        .unwrap()
+    else {
+        panic!("not created");
+    };
+    let Created::Created(web) = orgs::create_project(&db, org.id, "web", None, by)
+        .await
+        .unwrap()
+    else {
+        panic!("not created");
+    };
+    assert_eq!(
+        orgs::project_role(&db, api.id, bob)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("owner")
+    );
+    let names = |ps: Vec<orgs::Project>| ps.into_iter().map(|p| p.name).collect::<Vec<_>>();
+    assert_eq!(
+        names(
+            orgs::visible_projects(&db, Viewer::User(alice), None)
+                .await
+                .unwrap()
+        ),
+        ["api", "web"],
+        "org owners see every project"
+    );
+    assert_eq!(
+        names(
+            orgs::visible_projects(&db, Viewer::User(bob), None)
+                .await
+                .unwrap()
+        ),
+        ["api"]
+    );
+    assert!(
+        orgs::visible_projects(&db, Viewer::User(carol), None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    assert_eq!(
+        orgs::set_project_member(&db, web.id, carol, "viewer", by)
+            .await
+            .unwrap(),
+        SetMember::NotInOrg
+    );
+    assert_eq!(
+        orgs::set_project_member(&db, web.id, bob, "editor", by)
+            .await
+            .unwrap(),
+        SetMember::Added
+    );
+    // Leaving the org leaves its projects.
+    orgs::remove_org_member(&db, org.id, bob, by).await.unwrap();
+    assert!(
+        orgs::visible_projects(&db, Viewer::User(bob), None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let Created::Created(sa) =
+        orgs::create_service_account(&db, org.id, Some(api.id), "ci", "editor", Some(alice), by)
+            .await
+            .unwrap()
+    else {
+        panic!("not created");
+    };
+    assert_eq!(
+        names(
+            orgs::visible_projects(
+                &db,
+                Viewer::ServiceAccount {
+                    org: org.id,
+                    project: sa.project_id,
+                    role: &sa.role
+                },
+                None
+            )
+            .await
+            .unwrap()
+        ),
+        ["api"]
+    );
+    assert_eq!(
+        orgs::create_service_account(&db, org.id, Some(api.id), "ci", "viewer", None, by)
+            .await
+            .unwrap(),
+        Created::NameTaken
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn service_account_tokens_expire_and_revoke(pool: PgPool) {
+    let db = Db::from(pool.clone());
+    let alice = user(&pool, "alice").await;
+    let by = "user:test";
+    let org = orgs::find_org(&db, "alice").await.unwrap().unwrap();
+    let Created::Created(sa) =
+        orgs::create_service_account(&db, org.id, None, "deploy", "member", Some(alice), by)
+            .await
+            .unwrap()
+    else {
+        panic!("not created");
+    };
+    let soon = time::OffsetDateTime::now_utc() + time::Duration::minutes(5);
+    let past = time::OffsetDateTime::now_utc() - time::Duration::minutes(5);
+    orgs::add_service_account_token(&db, &sa, "live", soon, Some(alice), by)
+        .await
+        .unwrap();
+    orgs::add_service_account_token(&db, &sa, "old", past, Some(alice), by)
+        .await
+        .unwrap();
+    assert_eq!(
+        orgs::service_account_for_token(&db, "live")
+            .await
+            .unwrap()
+            .map(|s| s.id),
+        Some(sa.id)
+    );
+    assert_eq!(
+        orgs::service_account_for_token(&db, "old").await.unwrap(),
+        None
+    );
+    assert_eq!(
+        orgs::service_account_for_token(&db, "nope").await.unwrap(),
+        None
+    );
+
+    assert!(
+        orgs::revoke_service_account_tokens(&db, sa.id, by)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        orgs::service_account_for_token(&db, "live").await.unwrap(),
+        None
+    );
+    orgs::add_service_account_token(&db, &sa, "new", soon, Some(alice), by)
+        .await
+        .unwrap();
+    assert!(
+        orgs::service_account_for_token(&db, "new")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    assert!(orgs::delete_service_account(&db, sa.id, by).await.unwrap());
+    assert_eq!(
+        orgs::service_account_for_token(&db, "new").await.unwrap(),
+        None
+    );
+}
+
+/// Users from before 0004 get their personal org from the migration.
+#[sqlx::test(migrations = false)]
+async fn migration_backfills_personal_orgs(pool: PgPool) {
+    use sqlx::migrate::Migrate;
+    let mut conn = pool.acquire().await.unwrap();
+    conn.ensure_migrations_table("_sqlx_migrations")
+        .await
+        .unwrap();
+    for m in anastro_db::MIGRATOR.iter().filter(|m| m.version < 4) {
+        conn.apply("_sqlx_migrations", m).await.unwrap();
+    }
+    for name in ["Old Admin", "acme"] {
+        sqlx::query("insert into auth.users (id, name) values ($1, $2)")
+            .bind(Uuid::now_v7())
+            .bind(name)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    }
+    sqlx::query("insert into auth.orgs (id, name) values ($1, 'acme')")
+        .bind(Uuid::now_v7())
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    anastro_db::MIGRATOR.run(&pool).await.unwrap();
+    let names: Vec<(String,)> = sqlx::query_as(
+        "select o.name from auth.orgs o join auth.org_members m on m.org_id = o.id \
+         where o.personal_of = m.user_id and m.role = 'owner' order by o.name",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let names: Vec<String> = names.into_iter().map(|(n,)| n).collect();
+    assert_eq!(names.len(), 2);
+    assert!(names.contains(&"old-admin".to_owned()));
+    assert!(names.iter().any(|n| n.starts_with("acme-")), "{names:?}");
+}
