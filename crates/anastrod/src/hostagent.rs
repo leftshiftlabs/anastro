@@ -84,7 +84,7 @@ impl Proof {
 
 /// Where `apid` serves `anastro/agent/1`: this node first, on loopback, if
 /// it's a control-plane node; then the others the signed config names, at
-/// their private addresses.
+/// their private addresses and through their relays (§11.4).
 fn control_plane(
     cfg: &Config,
     signed: Option<&SignedConfig>,
@@ -94,6 +94,7 @@ fn control_plane(
     let Some(node) = &cfg.node else {
         return Vec::new();
     };
+    let relay = |name: &str| cfg.iroh.control_plane_relays.get(name).cloned();
     let mut out = Vec::new();
     if node.roles.contains(&Role::Controlplane) {
         let ip = match listen.ip() {
@@ -104,6 +105,7 @@ fn control_plane(
             name: node.name.clone(),
             endpoint_id: me.to_string(),
             addrs: vec![SocketAddr::new(ip, listen.port())],
+            relay_url: None,
         });
     }
     let members = cfg.network.private.as_ref().map(|p| &p.members);
@@ -120,6 +122,7 @@ fn control_plane(
             name: name.clone(),
             endpoint_id: id.clone(),
             addrs,
+            relay_url: relay(name),
         });
     }
     out
@@ -128,6 +131,19 @@ fn control_plane(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn signed(endpoints: &[(&str, &str)]) -> SignedConfig {
+        SignedConfig {
+            config: String::new(),
+            issued_at: 0,
+            signer: String::new(),
+            signature: String::new(),
+            endpoints: endpoints
+                .iter()
+                .map(|(n, id)| (n.to_string(), id.to_string()))
+                .collect(),
+        }
+    }
 
     #[test]
     fn local_node_first_then_peers() {
@@ -149,13 +165,7 @@ mod tests {
         .unwrap();
         let me = SecretKey::generate().public();
         let cp2 = SecretKey::generate().public().to_string();
-        let signed = SignedConfig {
-            config: String::new(),
-            issued_at: 0,
-            signer: String::new(),
-            signature: String::new(),
-            endpoints: [("cp1".into(), me.to_string()), ("cp2".into(), cp2.clone())].into(),
-        };
+        let signed = signed(&[("cp1", &me.to_string()), ("cp2", &cp2)]);
         let cps = control_plane(&cfg, Some(&signed), me, "0.0.0.0:7444".parse().unwrap());
         assert_eq!(
             cps,
@@ -164,13 +174,50 @@ mod tests {
                     name: "cp1".into(),
                     endpoint_id: me.to_string(),
                     addrs: vec!["127.0.0.1:7444".parse().unwrap()],
+                    relay_url: None,
                 },
                 ControlPlaneNode {
                     name: "cp2".into(),
                     endpoint_id: cp2,
                     addrs: vec!["10.0.0.2:7444".parse().unwrap()],
+                    relay_url: None,
                 },
             ]
+        );
+    }
+
+    /// A worker elsewhere has no private address for the control plane: it
+    /// reaches each node through its relay.
+    #[test]
+    fn a_remote_worker_goes_through_the_relays() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [cluster]
+            name = "prod"
+            id = "c_1"
+            control_plane = ["cp1"]
+            [iroh]
+            run_relay = true
+            control_plane_relays = { cp1 = "https://relay-1.example.com" }
+            [node]
+            name = "w1"
+            roles = ["worker"]
+            install_disk = "/dev/vda"
+            "#,
+        )
+        .unwrap();
+        let me = SecretKey::generate().public();
+        let cp1 = SecretKey::generate().public().to_string();
+        let signed = signed(&[("cp1", &cp1), ("w1", &me.to_string())]);
+        let cps = control_plane(&cfg, Some(&signed), me, "0.0.0.0:7444".parse().unwrap());
+        assert_eq!(
+            cps,
+            [ControlPlaneNode {
+                name: "cp1".into(),
+                endpoint_id: cp1,
+                addrs: vec![],
+                relay_url: Some("https://relay-1.example.com".into()),
+            }]
         );
     }
 }

@@ -82,7 +82,7 @@
             }
           },
           "422": {
-            "description": "Not a valid config",
+            "description": "Not a valid config, or not for this hardware: the worker role without /dev/kvm or enough memory",
             "content": {
               "application/json": {
                 "schema": {
@@ -237,6 +237,16 @@
               "$ref": "#/components/schemas/InterfaceInfo"
             }
           },
+          "kvm": {
+            "type": "boolean",
+            "description": "`/dev/kvm` opens: the node can take the worker role (§2.3)."
+          },
+          "memory_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The node's memory, which a worker's `max_memory` is checked against.",
+            "minimum": 0
+          },
           "version": {
             "type": "string"
           }
@@ -291,7 +301,7 @@
           },
           "endpoints": {
             "type": "object",
-            "description": "The control-plane nodes' endpoint IDs, as the operator's client knows\nthem, signed with the config. This node's entry pins the config to its\nkey; the others are the peers it may ask for its secrets while it's\nsealed (§8.4).",
+            "description": "Nodes' endpoint IDs, as the operator's client knows them, signed with\nthe config: this node's, which pins the config to its key, and the\ncontrol-plane nodes', the peers it may ask for its secrets while it's\nsealed (§8.4). A control-plane node's names the worker nodes too,\nwhose host agents it checks the proofs of (§2.3).",
             "additionalProperties": {
               "type": "string"
             },

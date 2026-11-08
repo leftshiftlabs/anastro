@@ -64,7 +64,43 @@ async fn info(State(m): State<Maintenance>) -> Json<MaintenanceInfo> {
         disks: disks(),
         interfaces: interfaces().await,
         installer: m.install.is_some(),
+        kvm: kvm(),
+        memory_bytes: super::services::memory_total(Path::new(MEMINFO)).unwrap_or_default(),
     })
+}
+
+const MEMINFO: &str = "/proc/meminfo";
+
+/// `/dev/kvm` opens, so machines can run here.
+pub fn kvm() -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_ok()
+}
+
+/// What a first config needs of the hardware (§2.3, validation): the worker
+/// role needs `/dev/kvm`, and enough memory for `max_memory` beside
+/// Postgres's reservation and the OS.
+pub fn preflight(cfg: &anastro_config::Config) -> Result<(), String> {
+    let Some(node) = &cfg.node else {
+        return Ok(());
+    };
+    if !node.roles.contains(&anastro_config::Role::Worker) {
+        return Ok(());
+    }
+    if !kvm() {
+        return Err(format!(
+            "{} has the worker role, but /dev/kvm doesn't open here: turn on hardware virtualization (or nested virtualization in a VM)",
+            node.name
+        ));
+    }
+    let total = super::services::memory_total(Path::new(MEMINFO)).map_err(|e| format!("{e:#}"))?;
+    let converged = node.roles.contains(&anastro_config::Role::Controlplane);
+    super::services::workload_memory(cfg, converged, total)
+        .map(drop)
+        .map_err(|e| format!("{e:#}"))
 }
 
 /// Give the node its first config. It must be signed by one of the operator
@@ -82,7 +118,7 @@ async fn info(State(m): State<Maintenance>) -> Json<MaintenanceInfo> {
         (status = 200, description = "Adopted; the node is starting, or installed and rebooting", body = MaintenanceApplied),
         (status = 403, description = "Not signed by an operator key it lists", body = Problem),
         (status = 409, description = "The node already has a config", body = Problem),
-        (status = 422, description = "Not a valid config", body = Problem),
+        (status = 422, description = "Not a valid config, or not for this hardware: the worker role without /dev/kvm or enough memory", body = Problem),
         (status = 500, description = "Installing failed; the node keeps no config", body = Problem),
     )
 )]
@@ -91,6 +127,10 @@ async fn adopt(
     Json(signed): Json<SignedConfig>,
 ) -> Result<Json<MaintenanceApplied>, ApiError> {
     let cfg = m.store.adopt(signed)?;
+    if let Err(why) = preflight(&cfg) {
+        m.store.forget().ok();
+        return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, why));
+    }
     let node = cfg
         .node
         .as_ref()
@@ -202,4 +242,24 @@ async fn interfaces() -> Vec<InterfaceInfo> {
                 .collect(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_role_needs_kvm() {
+        let cfg = |roles: &str| -> anastro_config::Config {
+            toml::from_str(&format!(
+                "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"n1\"]\n[node]\nname = \"n1\"\nroles = [{roles}]\ninstall_disk = \"/dev/vda\"\n"
+            ))
+            .unwrap()
+        };
+        assert_eq!(preflight(&cfg("\"controlplane\"")), Ok(()));
+        let worker = preflight(&cfg("\"controlplane\", \"worker\""));
+        if !kvm() {
+            assert!(worker.unwrap_err().contains("/dev/kvm"));
+        }
+    }
 }

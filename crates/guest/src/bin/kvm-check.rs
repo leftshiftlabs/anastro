@@ -179,7 +179,7 @@ async fn checks(vm: &TestVm, workspace: &std::path::Path) -> anyhow::Result<()> 
     println!("ok hanging up kills the command");
 
     terminal(vm).await?;
-    println!("ok terminal, resize and exit");
+    println!("ok terminal, env, resize and exit");
 
     vm.exec(cmd("echo synced > /workspace/synced.txt")).await?;
     vm.call(&GuestRequest::Sync).await?;
@@ -192,11 +192,16 @@ async fn checks(vm: &TestVm, workspace: &std::path::Path) -> anyhow::Result<()> 
 
 async fn terminal(vm: &TestVm) -> anyhow::Result<()> {
     let mut t = vm
-        .request(&GuestRequest::Terminal { rows: 24, cols: 80 })
+        .request(&GuestRequest::Terminal {
+            rows: 24,
+            cols: 80,
+            env: [("ANASTRO_T".to_owned(), "from-spec".to_owned())].into(),
+        })
         .await?;
-    t.w.write_all(b"stty size; echo M$((40+2))\r").await?;
+    t.w.write_all(b"stty size; echo M$((40+2)) \"$ANASTRO_T\"-seen\r")
+        .await?;
     expect(&mut t, "24 80").await?;
-    expect(&mut t, "M42").await?;
+    expect(&mut t, "M42 from-spec-seen").await?;
     let resize = resize_sequence(WinSize {
         rows: 50,
         cols: 132,

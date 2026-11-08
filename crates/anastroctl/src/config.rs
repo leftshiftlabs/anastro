@@ -46,10 +46,14 @@ pub fn sign_node(
         }
         bail!("the config repo isn't valid");
     }
-    // Only the control plane: peers that hold the cluster's secrets.
+    // The control plane: peers that hold the cluster's secrets, and where a
+    // worker's host agent registers. The node itself, which pins the config
+    // to it. And on control-plane nodes the workers too: `apid` checks a
+    // host agent's proof against its node's endpoint here (§2.3).
+    let cp = |n: &str| cfg.cluster.control_plane.iter().any(|c| c == n);
     let endpoints = endpoints
         .iter()
-        .filter(|(n, _)| cfg.cluster.control_plane.contains(n))
+        .filter(|(n, _)| cp(node) || cp(n) || *n == node)
         .map(|(n, id)| (n.clone(), id.clone()))
         .collect();
     Ok(sign(key, toml::to_string(&cfg)?, issued_at, endpoints))
@@ -352,6 +356,18 @@ pub async fn maintenance_info(key: SecretKey, ticket: &str) -> anyhow::Result<()
         info.git_sha.map(|s| format!(" ({s})")).unwrap_or_default()
     );
     println!("hostname  {}", info.hostname);
+    println!(
+        "memory    {:.1} GiB",
+        info.memory_bytes as f64 / f64::from(1u32 << 30)
+    );
+    println!(
+        "kvm       {}",
+        if info.kvm {
+            "yes"
+        } else {
+            "no: it can't take the worker role"
+        }
+    );
     if info.installer {
         println!("installer: a config installs it to its node.install_disk");
     }
@@ -431,4 +447,31 @@ pub async fn apply_maintenance(
         addrs.join(", ")
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A worker's config is pinned to it and names the control plane; a
+    /// control-plane node's names the workers too (§2.3).
+    #[test]
+    fn signed_endpoints() {
+        let repo =
+            Repo::load(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/prod")).unwrap();
+        let key = SecretKey::generate();
+        let endpoints: BTreeMap<String, String> = ["cp1", "cp2", "cp3", "w1", "w2"]
+            .iter()
+            .map(|n| (n.to_string(), format!("id-{n}")))
+            .collect();
+        let names = |node: &str| -> Vec<String> {
+            sign_node(&repo, &key, node, 0, &endpoints)
+                .unwrap()
+                .endpoints
+                .into_keys()
+                .collect()
+        };
+        assert_eq!(names("w1"), ["cp1", "cp2", "cp3", "w1"]);
+        assert_eq!(names("cp2"), ["cp1", "cp2", "cp3", "w1", "w2"]);
+    }
 }

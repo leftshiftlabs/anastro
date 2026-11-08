@@ -225,6 +225,10 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         unit_dir: "/run/systemd/system".into(),
         network_dir: "/run/systemd/network".into(),
         apid_control: args.apid_control_socket.clone(),
+        meminfo: "/proc/meminfo".into(),
+        dwfsd: Path::new("/etc/systemd/system")
+            .join(services::DWFSD)
+            .exists(),
     });
     // The network first: a sealed node must be reachable to be unsealed.
     if let (Some(cfg), Some(layout)) = (&config, &layout) {
@@ -323,6 +327,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             proof_file: args.hostagent_proof.clone(),
         }
         .spawn();
+        crate::relay::spawn_nodes_file(store.clone(), args.run_dir.join(services::RELAY_NODES));
     }
 
     let mut state = node_state(&args, config.as_ref(), plan.as_ref(), layout, store)?;
@@ -497,21 +502,30 @@ fn node_state(
         services: plan.services.clone(),
         postgres,
         config: store,
-        backups: Some(Arc::new(Backups::new(
-            layout.walg.clone(),
-            "/run/anastro-backup/walg.env".into(),
-            layout.secrets_dir.clone(),
-            plan.pg_user().into(),
-            plan.pg_socket().into(),
-            plan.pgdata.clone(),
-            plan.pg_bin.clone(),
-            plan.walg_prefix.clone(),
-        ))),
+        // A worker-only node has no Postgres to back up (§2.3).
+        backups: config.is_some_and(controlplane).then(|| {
+            Arc::new(Backups::new(
+                layout.walg.clone(),
+                "/run/anastro-backup/walg.env".into(),
+                layout.secrets_dir.clone(),
+                plan.pg_user().into(),
+                plan.pg_socket().into(),
+                plan.pgdata.clone(),
+                plan.pg_bin.clone(),
+                plan.walg_prefix.clone(),
+            ))
+        }),
         layout: Some(Arc::new(layout)),
         secrets: None,
         reset: reset(args),
         alerts: Default::default(),
     })
+}
+
+fn controlplane(cfg: &Config) -> bool {
+    cfg.node
+        .as_ref()
+        .is_some_and(|n| n.roles.contains(&anastro_config::Role::Controlplane))
 }
 
 /// `machined`'s directory on `/var`, where it keeps the config.
@@ -666,10 +680,14 @@ async fn first_config(store: &ConfigStore, seed: Option<&Path>) -> Config {
             None => read_seed_disk().await,
         };
         let result = found.and_then(|signed| match signed {
-            Some(signed) => store
-                .adopt(signed)
-                .map(Some)
-                .map_err(|e| anyhow::anyhow!("{e}")),
+            Some(signed) => {
+                let cfg = store.adopt(signed).map_err(|e| anyhow::anyhow!("{e}"))?;
+                if let Err(why) = anastro_api::node::maintenance::preflight(&cfg) {
+                    store.forget().context("dropping the config")?;
+                    anyhow::bail!(why);
+                }
+                Ok(Some(cfg))
+            }
             None => Ok(None),
         });
         match result {

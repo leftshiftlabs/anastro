@@ -20,12 +20,15 @@ let
     "init=/usr/bin/anastro-guest"
     "panic=-1"
   ];
-  base = pkgs.runCommand "anastro-guest-base" { passthru = { inherit kernel agent rootfs; }; } ''
-    mkdir $out
-    ln -s ${kernel}/${kernel.file} $out/kernel
-    ln -s ${rootfs} $out/rootfs.img
-    printf '%s' ${lib.escapeShellArg cmdline} > $out/cmdline
-  '';
+  image =
+    name: rootfs:
+    pkgs.runCommand name { passthru = { inherit kernel agent rootfs; }; } ''
+      mkdir $out
+      ln -s ${kernel}/${kernel.file} $out/kernel
+      ln -s ${rootfs} $out/rootfs.img
+      printf '%s' ${lib.escapeShellArg cmdline} > $out/cmdline
+    '';
+  base = image "anastro-guest-base" rootfs;
 in
 {
   inherit
@@ -34,6 +37,22 @@ in
     rootfs
     base
     ;
+
+  # A Nix environment (`Environment::Nix`, §14.2): the base image with more
+  # packages in its root. A flake output of this is what a machine's
+  # `environment = { kind = "nix", flake = "…#name" }` names; the host agent
+  # fetches it from a substituter.
+  environment =
+    {
+      name ? "anastro-guest-env",
+      packages ? [ ],
+    }:
+    image name (
+      pkgs.callPackage ./rootfs.nix {
+        inherit agent;
+        extraPackages = packages;
+      }
+    );
 
   # The KVM test lane's container (nix/guest/kvm.sh): Cloud Hypervisor,
   # virtiofsd and the guest image, named by the environment testvm.rs reads.

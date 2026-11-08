@@ -27,14 +27,14 @@ use tokio::net::{UnixListener, UnixStream};
 use tower::ServiceExt;
 
 pub use bytes::Bytes;
-pub use dial::{Allowed, dial, serve_dial};
+pub use dial::{Allowed, dial, dial_addr, serve_dial};
 pub use enrolled::{EndpointSet, Enrolled, render as render_enrolled};
 pub use http_body_util::Full;
 pub use hyper::body::Incoming;
 pub use hyper::{Method, StatusCode, header};
 pub use iroh::protocol::Router as ProtocolRouter;
 pub use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey, Signature, TransportAddr};
-pub use relay::Relay;
+pub use relay::{Relay, Vouch};
 
 /// QUIC close code for peers that aren't (or are no longer) enrolled.
 const NOT_ENROLLED: VarInt = VarInt::from_u32(403);
@@ -153,15 +153,37 @@ pub struct Options {
 /// dialed by pinned endpoint ID plus the relay URL and address hints we hold for
 /// them. Public n0 infrastructure is never used (§11.3).
 pub async fn bind(key: SecretKey, opts: &Options) -> anyhow::Result<Endpoint> {
+    bind_inner(key, opts, None).await
+}
+
+/// [`bind`], presenting `token` to each of `opts.relays`: for a relay that
+/// admits this endpoint by a voucher rather than enrollment ([`Vouch`]). A
+/// relay reached only through a peer's address gets no token, so list every
+/// relay the endpoint needs.
+pub async fn bind_vouched(
+    key: SecretKey,
+    opts: &Options,
+    token: String,
+) -> anyhow::Result<Endpoint> {
+    bind_inner(key, opts, Some(token)).await
+}
+
+async fn bind_inner(
+    key: SecretKey,
+    opts: &Options,
+    token: Option<String>,
+) -> anyhow::Result<Endpoint> {
     let mut builder = Builder::new(presets::Minimal).secret_key(key);
     if let Some(addr) = opts.listen {
         builder = builder.clear_ip_transports().bind_addr(addr)?;
     }
     // Always keep the relay transport: an empty map means "no home relay", but
     // the endpoint can still send through the relay named in a peer's address.
-    builder = builder.relay_mode(RelayMode::Custom(RelayMap::from_iter(
-        opts.relays.iter().cloned(),
-    )));
+    let mut relays = RelayMap::from_iter(opts.relays.iter().cloned());
+    if let Some(token) = token {
+        relays = relays.with_auth_token(token);
+    }
+    builder = builder.relay_mode(RelayMode::Custom(relays));
     if let Some(enrolled) = &opts.enrolled {
         builder = builder.hooks(RequireEnrolled(enrolled.clone()));
     }

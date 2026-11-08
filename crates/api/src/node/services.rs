@@ -27,6 +27,9 @@ pub const AGENTS_LISTEN: &str = "127.0.0.1:7445";
 /// apid and the sidecar's group can enter.
 pub const AGENTS_API_SOCKET: &str = "/run/anastro-agents-api/apid.sock";
 pub const RELAY: &str = "anastro-relay.service";
+/// Under `run_dir`: the endpoints of the nodes the signed config names, which
+/// `machined` keeps for the relay (§11.4).
+pub const RELAY_NODES: &str = "relay-nodes";
 pub const KEYD: &str = "anastro-keyd.service";
 /// The 1Password resolver (§19.4), and the socket only apid's group reaches.
 pub const OPD: &str = "anastro-opd.service";
@@ -80,6 +83,11 @@ pub struct Layout {
     pub network_dir: PathBuf,
     /// `apid`'s control socket: a cutover pauses its writes through it (§6.2).
     pub apid_control: PathBuf,
+    /// `/proc/meminfo`: what a worker node's machines may use is checked
+    /// against it (§2.3).
+    pub meminfo: PathBuf,
+    /// The image has `anastro-dwfsd.service`.
+    pub dwfsd: bool,
 }
 
 /// Postgres's data directory under Patroni.
@@ -227,15 +235,15 @@ pub fn ha(cfg: &Config) -> bool {
     anastro_config::postgres_ha(cfg)
 }
 
+/// The node runs the control plane; a worker-only node runs none of it (§2.3).
+pub fn controlplane(cfg: &Config) -> bool {
+    cfg.node
+        .as_ref()
+        .is_some_and(|n| n.roles.contains(&Role::Controlplane))
+}
+
 pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
     let node = cfg.node.as_ref().context("the config has no [node]")?;
-    if !node.roles.contains(&Role::Controlplane) {
-        bail!(
-            "{} has no controlplane role; only control-plane nodes are implemented",
-            node.name
-        );
-    }
-    let ha = ha(cfg);
     let ip = node
         .network
         .interfaces
@@ -245,6 +253,10 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         .transpose()
         .context("node.network.interfaces[0].addresses[0]")?;
     let cidr = cfg.network.private.as_ref().map(|p| p.cidr.as_str());
+    if !node.roles.contains(&Role::Controlplane) {
+        return worker_only(cfg, node, ip, layout);
+    }
+    let ha = ha(cfg);
     let run = |name: &str| layout.run_dir.join(name);
     let secret = |name: &str| -> anyhow::Result<String> {
         let path = layout.secrets_dir.join(name);
@@ -679,6 +691,10 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
             content: env_file(&[
                 ("ANASTRO_RELAY_LISTEN", format!("{ip}:3340")),
                 ("ANASTRO_RELAY_OPERATORS", operators.display().to_string()),
+                (
+                    "ANASTRO_RELAY_NODES",
+                    run(RELAY_NODES).display().to_string(),
+                ),
             ]),
             mode: 0o644,
             group: None,
@@ -714,11 +730,7 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
     }
 
     if node.roles.contains(&Role::Worker) {
-        worker(node, cidr, layout, &mut files)?;
-        if cfg.filesystem.enabled {
-            services.push(("dwfsd".into(), DWFSD.into()));
-        }
-        services.push(("hostagent".into(), HOSTAGENT.into()));
+        worker(cfg, node, layout, true, &mut files, &mut services)?;
     }
 
     let firewall = cidr.map(|cidr| {
@@ -767,16 +779,141 @@ pub fn keyd_missing(cfg: &Config, layout: &Layout) -> Vec<&'static str> {
         .collect()
 }
 
-/// A worker node's host agent and the slice its machines run in (§2.3):
-/// `vm_disk` (or, without one, a capped share of the node's own disk), the
-/// caps, and the cluster's network kept out of the machines' reach.
-fn worker(
+/// A worker-only node (§2.3, §4.3): no Postgres, etcd, `apid`, `schedd` or
+/// relay, just the host agent and `dwfsd`. Its host agent registers with
+/// the control-plane nodes its signed config names, like a converged node's.
+fn worker_only(
+    cfg: &Config,
     node: &anastro_config::Node,
-    cidr: Option<&str>,
+    ip: Option<IpAddr>,
     layout: &Layout,
+) -> anyhow::Result<Plan> {
+    if !node.roles.contains(&Role::Worker) {
+        bail!(
+            "{} has neither the controlplane nor the worker role",
+            node.name
+        );
+    }
+    let mut files = Vec::new();
+    let mut services = Vec::new();
+    worker(cfg, node, layout, false, &mut files, &mut services)?;
+    let major = layout.default_major();
+    Ok(Plan {
+        node: node.name.clone(),
+        ha: false,
+        ip,
+        services,
+        files,
+        firewall: None,
+        secure_boot: node.boot.secure_boot,
+        peers: Vec::new(),
+        major,
+        pg_bin: layout.postgres_bin.clone(),
+        pgdata: single_pgdata(major),
+        walg_prefix: None,
+    })
+}
+
+/// The OS keeps this much of a worker node's memory, beyond what Postgres
+/// reserves on a converged node (§2.3, validation).
+pub const OS_MEMORY: u64 = 2 << 30;
+
+/// What Postgres reserves of a converged node's memory (§2.3, §6.3):
+/// `postgres.memory`, an amount or a share; `auto` is its `shared_buffers`,
+/// a quarter of the node's memory.
+pub fn postgres_memory(cfg: &Config, total: u64) -> anyhow::Result<u64> {
+    match cfg.postgres.memory.trim() {
+        "auto" => Ok(total / 4),
+        m => share(total, m).with_context(|| format!("postgres.memory {m:?}")),
+    }
+}
+
+/// What machines may use of a worker node's `total` memory: `max_memory`,
+/// which must leave Postgres's reservation (on a converged node) and 2 GiB
+/// for the OS; unset, all that's left of it.
+pub fn workload_memory(cfg: &Config, converged: bool, total: u64) -> anyhow::Result<u64> {
+    let reserved = if converged {
+        postgres_memory(cfg, total)?
+    } else {
+        0
+    };
+    let left = total.saturating_sub(reserved + OS_MEMORY);
+    let worker = cfg.node.as_ref().and_then(|n| n.worker.as_ref());
+    let Some(max) = worker.and_then(|w| w.max_memory.as_deref()) else {
+        anyhow::ensure!(
+            left > 0,
+            "the node's {} GiB of memory leave machines nothing after {} GiB for Postgres and 2 GiB for the OS",
+            gib(total),
+            gib(reserved)
+        );
+        return Ok(left);
+    };
+    let bytes = share(total, max).with_context(|| format!("node.worker.max_memory {max:?}"))?;
+    anyhow::ensure!(
+        bytes <= left,
+        "node.worker.max_memory {max:?} is {} GiB of the node's {}: with {} GiB for Postgres, it must leave 2 GiB for the OS, so at most {} GiB",
+        gib(bytes),
+        gib(total),
+        gib(reserved),
+        gib(left)
+    );
+    Ok(bytes)
+}
+
+fn gib(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / f64::from(1u32 << 30))
+}
+
+/// `"60%"` of `total`, or an amount in binary units (`"8G"`, `"512MiB"`).
+fn share(total: u64, s: &str) -> anyhow::Result<u64> {
+    let s = s.trim();
+    if let Some(pct) = s.strip_suffix('%') {
+        let pct: f64 = pct.trim().parse()?;
+        anyhow::ensure!((0.0..=100.0).contains(&pct), "not a share");
+        return Ok((total as f64 * pct / 100.0) as u64);
+    }
+    let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (n, unit) = s.split_at(digits);
+    let n: u64 = n.parse().context("not an amount")?;
+    let shift = match unit.trim().trim_end_matches(['B', 'i']) {
+        "" => 0,
+        "K" | "k" => 10,
+        "M" => 20,
+        "G" => 30,
+        "T" => 40,
+        u => bail!("unknown unit {u:?}"),
+    };
+    n.checked_mul(1 << shift).context("too large")
+}
+
+/// The node's memory, from `/proc/meminfo`.
+pub fn memory_total(meminfo: &Path) -> anyhow::Result<u64> {
+    let text = std::fs::read_to_string(meminfo)
+        .with_context(|| format!("reading {}", meminfo.display()))?;
+    text.lines()
+        .find_map(|l| l.strip_prefix("MemTotal:"))
+        .and_then(|v| v.trim().strip_suffix("kB")?.trim().parse::<u64>().ok())
+        .map(|kb| kb * 1024)
+        .with_context(|| format!("{}: no MemTotal", meminfo.display()))
+}
+
+/// A worker node's host agent, `dwfsd`, and the slice its machines run in
+/// (§2.3): `vm_disk` (or, without one, a capped share of the node's own
+/// disk), the caps, and the cluster's network kept out of the machines'
+/// reach. On a converged node the control plane keeps what it needs:
+/// `system.slice` is guaranteed Postgres's memory and outweighs the machines
+/// for CPU and I/O, and Postgres and etcd outweigh the rest of it for I/O.
+fn worker(
+    cfg: &Config,
+    node: &anastro_config::Node,
+    layout: &Layout,
+    converged: bool,
     files: &mut Vec<File>,
+    services: &mut Vec<(String, String)>,
 ) -> anyhow::Result<()> {
     let worker = node.worker.clone().unwrap_or_default();
+    let total = memory_total(&layout.meminfo)?;
+    let memory = workload_memory(cfg, converged, total)?;
     let mut env = Vec::new();
     match &worker.vm_disk {
         Some(disk) => env.push(("ANASTRO_VM_DISK", disk.clone())),
@@ -785,15 +922,19 @@ fn worker(
     if let Some(c) = &worker.max_cpu {
         env.push(("ANASTRO_MAX_CPU", c.clone()));
     }
-    if let Some(m) = &worker.max_memory {
-        env.push(("ANASTRO_MAX_MEMORY", m.clone()));
-    }
-    if let Some(cidr) = cidr {
-        env.push(("ANASTRO_DENY_EGRESS", cidr.to_owned()));
+    env.push(("ANASTRO_MAX_MEMORY", memory.to_string()));
+    if let Some(private) = &cfg.network.private {
+        env.push(("ANASTRO_DENY_EGRESS", private.cidr.clone()));
     }
     if !worker.taints.is_empty() {
         env.push(("ANASTRO_HOST_TAINTS", worker.taints.join(",")));
     }
+    let nix = &cfg.machines.nix;
+    env.push(("ANASTRO_NIX_SUBSTITUTERS", nix.substituters.join(" ")));
+    env.push((
+        "ANASTRO_NIX_TRUSTED_PUBLIC_KEYS",
+        nix.trusted_public_keys.join(" "),
+    ));
     files.push(File {
         path: layout.run_dir.join("hostagent.env"),
         content: env_file(&env),
@@ -812,9 +953,7 @@ fn worker(
         .with_context(|| format!("node.worker.max_cpu {c:?}: a share (50%) or a count"))?;
         slice += &format!("CPUQuota={}%\n", share.round() as u64);
     }
-    if let Some(m) = &worker.max_memory {
-        slice += &format!("MemoryMax={}\n", m.trim());
-    }
+    slice += &format!("MemoryMax={memory}\n");
     files.push(File {
         path: layout
             .unit_dir
@@ -824,6 +963,37 @@ fn worker(
         group: None,
         unit: None,
     });
+    if converged {
+        files.push(File {
+            path: layout.unit_dir.join("system.slice.d/50-anastro.conf"),
+            content: format!(
+                "[Slice]\nCPUWeight=1000\nIOWeight=1000\nMemoryMin={}\n",
+                postgres_memory(cfg, total)?
+            ),
+            mode: 0o644,
+            group: None,
+            unit: None,
+        });
+        let units: &[&str] = if ha(cfg) {
+            &[PATRONI, ETCD]
+        } else {
+            &[POSTGRESQL]
+        };
+        for unit in units {
+            files.push(File {
+                path: layout.unit_dir.join(format!("{unit}.d/50-anastro-io.conf")),
+                content: "[Service]\nIOWeight=1000\n".into(),
+                mode: 0o644,
+                group: None,
+                unit: None,
+            });
+        }
+    }
+    // dwfsd first: the host agent mounts workspaces through it.
+    if cfg.filesystem.enabled && layout.dwfsd {
+        services.push(("dwfsd".into(), DWFSD.into()));
+    }
+    services.push(("hostagent".into(), HOSTAGENT.into()));
     Ok(())
 }
 
@@ -1346,6 +1516,8 @@ mod tests {
             unit_dir: "/run/systemd/system".into(),
             network_dir: "/run/systemd/network".into(),
             apid_control: "/run/anastro-apid/control.sock".into(),
+            meminfo: "/nonexistent/meminfo".into(),
+            dwfsd: true,
         }
     }
 
@@ -1442,7 +1614,7 @@ mod tests {
         );
         assert_eq!(
             file(&plan, "relay.env").content,
-            "ANASTRO_RELAY_LISTEN=\"10.0.0.2:3340\"\nANASTRO_RELAY_OPERATORS=\"/run/anastro/relay-operators\"\n"
+            "ANASTRO_RELAY_LISTEN=\"10.0.0.2:3340\"\nANASTRO_RELAY_OPERATORS=\"/run/anastro/relay-operators\"\nANASTRO_RELAY_NODES=\"/run/anastro/relay-nodes\"\n"
         );
         assert!(
             plan.firewall
@@ -1753,8 +1925,24 @@ mod tests {
             "ANASTRO_APID_AGENTS_SOCKET=\"{AGENTS_API_SOCKET}\""
         )));
     }
+    /// A layout whose node has `gib` GiB of memory.
+    fn sized(gib: u64) -> (Layout, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let meminfo = dir.join("meminfo");
+        std::fs::write(
+            &meminfo,
+            format!("MemTotal:       {} kB\nMemFree:        1 kB\n", gib << 20),
+        )
+        .unwrap();
+        let mut l = layout(Path::new("/nonexistent"));
+        l.meminfo = meminfo;
+        (l, dir)
+    }
+
     #[test]
     fn converged_node() {
+        let (layout, dir) = sized(16);
         let mut c = cfg(r#""cp2""#, "cp2", "");
         let node = c.node.as_mut().unwrap();
         node.roles.push(Role::Worker);
@@ -1763,44 +1951,124 @@ mod tests {
             max_memory: Some("60%".into()),
             ..Default::default()
         });
-        let plan = plan(&c, &layout(Path::new("/nonexistent"))).unwrap();
+        let plan = plan(&c, &layout).unwrap();
         assert_eq!(
             plan.services.last(),
             Some(&("hostagent".to_owned(), HOSTAGENT.to_owned()))
         );
+        let max = (16u64 << 30) * 6 / 10;
         assert_eq!(
             file(&plan, "hostagent.env").content,
-            "ANASTRO_VM_DIR_CAP=\"50%\"\nANASTRO_MAX_CPU=\"50%\"\nANASTRO_MAX_MEMORY=\"60%\"\nANASTRO_DENY_EGRESS=\"10.0.0.0/24\"\n"
+            format!(
+                "ANASTRO_VM_DIR_CAP=\"50%\"\nANASTRO_MAX_CPU=\"50%\"\nANASTRO_MAX_MEMORY=\"{max}\"\nANASTRO_DENY_EGRESS=\"10.0.0.0/24\"\n\
+                 ANASTRO_NIX_SUBSTITUTERS=\"https://cache.nixos.org\"\n\
+                 ANASTRO_NIX_TRUSTED_PUBLIC_KEYS=\"cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=\"\n"
+            )
         );
         assert!(!plan.services.iter().any(|(_, u)| u == DWFSD));
         let cpus = std::thread::available_parallelism().unwrap().get() * 50;
         assert_eq!(
-            plan.files
-                .iter()
-                .find(|f| f.path.ends_with("workloads.slice.d/50-anastro.conf"))
-                .unwrap()
-                .content,
-            format!("[Slice]\nCPUQuota={cpus}%\nMemoryMax=60%\n")
+            file(&plan, "workloads.slice.d/50-anastro.conf").content,
+            format!("[Slice]\nCPUQuota={cpus}%\nMemoryMax={max}\n")
+        );
+        // The control plane keeps Postgres's quarter, and outweighs machines.
+        assert_eq!(
+            file(&plan, "system.slice.d/50-anastro.conf").content,
+            format!(
+                "[Slice]\nCPUWeight=1000\nIOWeight=1000\nMemoryMin={}\n",
+                4u64 << 30
+            )
+        );
+        assert_eq!(
+            file(&plan, "postgresql.service.d/50-anastro-io.conf").content,
+            "[Service]\nIOWeight=1000\n"
         );
 
-        // With the filesystem on, machines' workspaces need the host's dwfsd.
-        let dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(dir.join("dwfs")).unwrap();
-        std::fs::write(dir.join("dwfs/lease_signing_key"), "00").unwrap();
+        // With the filesystem on, machines' workspaces need the host's dwfsd,
+        // up before the host agent mounts through it.
+        let fs_dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(fs_dir.join("dwfs")).unwrap();
+        std::fs::write(fs_dir.join("dwfs/lease_signing_key"), "00").unwrap();
         let mut fs = c.clone();
         fs.filesystem.enabled = true;
-        let plan = super::plan(&fs, &layout(&dir)).unwrap();
+        let mut fs_layout = layout.clone();
+        fs_layout.secrets_dir = fs_dir.clone();
+        let plan = super::plan(&fs, &fs_layout).unwrap();
         let units: Vec<&str> = plan.services.iter().map(|(_, u)| u.as_str()).collect();
         assert_eq!(units[units.len() - 2..], [DWFSD, HOSTAGENT]);
-        std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(fs_dir).ok();
 
+        // 60% and Postgres's 25% leave less than 2 GiB of 8.
+        let (small, small_dir) = sized(8);
+        let e = format!("{:#}", super::plan(&c, &small).unwrap_err());
+        assert!(e.contains("must leave 2 GiB for the OS"), "{e}");
+        // Unset, machines get what's left.
+        c.node.as_mut().unwrap().worker.as_mut().unwrap().max_memory = None;
+        let plan = super::plan(&c, &small).unwrap();
+        assert!(
+            file(&plan, "hostagent.env")
+                .content
+                .contains(&format!("ANASTRO_MAX_MEMORY=\"{}\"", 4u64 << 30))
+        );
+        c.postgres.memory = "7G".into();
+        let e = format!("{:#}", super::plan(&c, &small).unwrap_err());
+        assert!(e.contains("leave machines nothing"), "{e}");
+
+        c.postgres.memory = "auto".into();
         c.node.as_mut().unwrap().worker.as_mut().unwrap().max_cpu = Some("lots".into());
-        assert!(plan_err(&c).contains("max_cpu"));
+        let e = format!("{:#}", super::plan(&c, &layout).unwrap_err());
+        assert!(e.contains("max_cpu"), "{e}");
+        std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(small_dir).ok();
     }
-    fn plan_err(c: &Config) -> String {
-        format!(
-            "{:#}",
-            plan(c, &layout(Path::new("/nonexistent"))).unwrap_err()
-        )
+
+    #[test]
+    fn worker_only_node() {
+        let (layout, dir) = sized(16);
+        let mut c = cfg(
+            r#""cp1", "cp2", "cp3""#,
+            "w1",
+            "[iroh]\nrun_relay = true\n[storage.w]\nprovider = \"s3\"\nbucket = \"w\"\n[filesystem]\nenabled = true\nstore = \"w\"",
+        );
+        let node = c.node.as_mut().unwrap();
+        node.roles = vec![Role::Worker];
+        node.worker = Some(anastro_config::NodeWorker {
+            vm_disk: Some("/dev/vdb".into()),
+            ..Default::default()
+        });
+        // No secrets at all: a worker needs none of the cluster's.
+        let plan = plan(&c, &layout).unwrap();
+        assert!(!plan.ha);
+        let names: Vec<_> = plan.services.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["dwfsd", "hostagent"]);
+        assert!(plan.firewall.is_none());
+        assert!(plan.patroni_url().is_none());
+        let mut nix = c.clone();
+        nix.machines.nix.substituters = vec!["https://a.example.com".into(), "https://b".into()];
+        let env = file(&super::plan(&nix, &layout).unwrap(), "hostagent.env")
+            .content
+            .clone();
+        assert!(
+            env.starts_with(&format!(
+                "ANASTRO_VM_DISK=\"/dev/vdb\"\nANASTRO_MAX_MEMORY=\"{}\"\nANASTRO_DENY_EGRESS=\"10.0.0.0/24\"\n",
+                14u64 << 30
+            )),
+            "{env}"
+        );
+        assert!(
+            env.contains("ANASTRO_NIX_SUBSTITUTERS=\"https://a.example.com https://b\"\n"),
+            "{env}"
+        );
+        assert!(plan.files.iter().all(|f| !f.path.ends_with("apid.env")
+            && !f.path.starts_with("/run/systemd/system/system.slice.d")));
+        let mut without_dwfsd = layout.clone();
+        without_dwfsd.dwfsd = false;
+        let plan = super::plan(&c, &without_dwfsd).unwrap();
+        assert_eq!(plan.services.len(), 1);
+
+        c.node.as_mut().unwrap().roles.clear();
+        let e = format!("{:#}", super::plan(&c, &layout).unwrap_err());
+        assert!(e.contains("neither"), "{e}");
+        std::fs::remove_dir_all(dir).ok();
     }
 }

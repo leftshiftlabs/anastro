@@ -1,0 +1,22 @@
+# nodes/w1.toml: a worker-only node (§2.3). It runs machines and nothing of
+# the control plane; its host agent registers with the control-plane nodes,
+# through their relays when it can't reach them directly (§11.4).
+[node]
+name         = "w1"
+roles        = ["worker"]
+install_disk = "/dev/disk/by-id/nvme-Samsung_SSD_990_PRO_S6Z1NJ0W777777"
+
+[[node.network.interfaces]]
+match = { mac = "a8:a1:59:12:34:77" }
+dhcp  = true
+
+[node.iroh]
+relay_url = "https://relay-1.anastro.example.com"   # a control-plane node's relay
+
+[node.boot]
+secure_boot = true
+
+[node.worker]
+max_cpu    = "90%"
+max_memory = "85%"                        # the OS keeps 2 GiB (§2.3)
+vm_disk    = "/dev/disk/by-id/nvme-Samsung_SSD_990_PRO_S6Z1NJ0W888888"

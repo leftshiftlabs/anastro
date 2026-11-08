@@ -217,7 +217,8 @@ async fn config_diff(
     Ok(Json(ConfigPlan {
         node: state.node.clone(),
         refused: refusal(&state, &checked.changes, q.reboot)
-            .or_else(|| lacking(&state, &checked.config)),
+            .or_else(|| lacking(&state, &checked.config))
+            .or_else(|| hardware(&state, &checked.config)),
         changes: checked.changes.iter().map(change).collect(),
     }))
 }
@@ -248,8 +249,9 @@ async fn apply_config(
 ) -> Result<Json<ConfigApplied>, ApiError> {
     let _applying = state.config.applying.lock().await;
     let checked = check(&state.config, &state.node, &signed)?;
-    if let Some(why) =
-        refusal(&state, &checked.changes, q.reboot).or_else(|| lacking(&state, &checked.config))
+    if let Some(why) = refusal(&state, &checked.changes, q.reboot)
+        .or_else(|| lacking(&state, &checked.config))
+        .or_else(|| hardware(&state, &checked.config))
     {
         return Err(ApiError::new(StatusCode::CONFLICT, why));
     }
@@ -305,7 +307,11 @@ async fn apply_config(
 /// doesn't wait out a failover. Everything else takes the new config as the
 /// node boots.
 pub(super) async fn hand_off(state: &NodeState) -> Result<Vec<String>, ApiError> {
-    if let Some(cfg) = state.config.config().filter(services::ha) {
+    if let Some(cfg) = state
+        .config
+        .config()
+        .filter(|c| services::ha(c) && services::controlplane(c))
+    {
         etcd::quorum_without(&cfg, &state.node, "rebooting")
             .await
             .map_err(|why| ApiError::new(StatusCode::CONFLICT, why))?;
@@ -490,6 +496,13 @@ fn sealed(state: &NodeState) -> bool {
     }
 }
 
+/// On a node `machined` runs, the worker role needs the hardware for it, as
+/// in maintenance mode (§2.3).
+fn hardware(state: &NodeState, cfg: &Config) -> Option<String> {
+    state.layout.as_ref()?;
+    super::maintenance::preflight(cfg).err()
+}
+
 fn lacking(state: &NodeState, cfg: &Config) -> Option<String> {
     if sealed(state) {
         // It stays sealed until it has them, whatever its config.
@@ -541,12 +554,30 @@ async fn take_effect(
     if let Some(layout) = &state.layout {
         let plan = super::services::plan(new, layout)
             .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")))?;
-        super::services::write(&plan.files).map_err(|e| {
+        let written = super::services::write(&plan.files).map_err(|e| {
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("rendering: {e:#}"),
             )
         })?;
+        // The slices' caps and reservations take at a reload; the host agent
+        // reads its settings at start, and its machines outlive a restart
+        // (§2.3).
+        if written.iter().any(|f| f.path.starts_with(&layout.unit_dir)) {
+            run(Command::new("systemctl").arg("daemon-reload")).await?;
+            actions.push("systemd: reloaded the slices' settings".into());
+        }
+        let hostagent = super::services::HOSTAGENT;
+        if written.iter().any(|f| f.unit == Some(hostagent))
+            && Command::new("systemctl")
+                .args(["is-active", "--quiet", hostagent])
+                .status()
+                .await
+                .is_ok_and(|s| s.success())
+        {
+            run(Command::new("systemctl").args(["restart", hostagent])).await?;
+            actions.push(format!("restarted {hostagent}; its machines keep running"));
+        }
     }
     let backups = |p: &str| {
         (p.starts_with("backup.") && !p.starts_with("backup.verify.")) || p.starts_with("storage.")
@@ -578,9 +609,13 @@ async fn take_effect(
         match c.path.as_str() {
             p if backups(p) && state.backups.is_some() => {}
             p if p.starts_with("observability.") => {}
+            p if p.starts_with("node.worker") && state.layout.is_some() => {}
             "cluster.operator_keys" => actions.push(
                 "operator keys: the next config must be signed by one of the new ones".into(),
             ),
+            p if p.starts_with("postgres.") && !super::services::controlplane(new) => {
+                actions.push(format!("{p}: stored; a worker node runs no Postgres"))
+            }
             "postgres.synchronous" => actions.push(synchronous(&state.postgres, new).await?),
             "postgres.max_connections" => {
                 max_connections(state, new.postgres.max_connections, &mut actions).await?

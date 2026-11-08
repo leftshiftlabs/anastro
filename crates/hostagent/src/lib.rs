@@ -14,6 +14,7 @@
 pub mod agent;
 pub mod ch;
 pub mod dwfsd;
+pub mod envs;
 pub mod guest;
 pub mod host_api;
 pub mod inventory;
@@ -101,6 +102,19 @@ pub struct Args {
     /// optionally `initrd` and `cmdline`). Without it, no machine can start.
     #[arg(long, env = "ANASTRO_GUEST_IMAGE")]
     pub guest_image: Option<PathBuf>,
+
+    /// `nix`, to fetch machines' Nix environments into a store on `--vm-dir`
+    /// (§14.2). Without it, only the base image boots.
+    #[arg(long, env = "ANASTRO_NIX")]
+    pub nix: Option<PathBuf>,
+
+    /// `[machines.nix] substituters`: where Nix environments come from.
+    #[arg(long, env = "ANASTRO_NIX_SUBSTITUTERS", value_delimiter = ' ')]
+    pub nix_substituters: Vec<String>,
+
+    /// `[machines.nix] trusted_public_keys`: who signs them.
+    #[arg(long, env = "ANASTRO_NIX_TRUSTED_PUBLIC_KEYS", value_delimiter = ' ')]
+    pub nix_trusted_public_keys: Vec<String>,
 
     #[arg(
         long,
@@ -254,6 +268,19 @@ mod linux {
             },
             other => bail!("--supervisor {other}: systemd or detached"),
         };
+        let nix = args.nix.as_ref().map(|nix| {
+            Arc::new(crate::envs::NixEnvs::new(
+                nix.clone(),
+                args.vm_dir.clone(),
+                args.nix_substituters.clone(),
+                args.nix_trusted_public_keys.clone(),
+            ))
+        });
+        let environments: Vec<String> = guest
+            .iter()
+            .map(|_| "base".to_owned())
+            .chain(nix.iter().flat_map(|n| n.cached()))
+            .collect();
         let manager = Manager::open(
             Settings {
                 workspaces: args
@@ -263,6 +290,7 @@ mod linux {
                 dwfsd: Some(crate::dwfsd::Dwfsd::new(&args.dwfsd_socket)),
                 vm_dir: args.vm_dir.clone(),
                 guest: guest.clone(),
+                nix,
                 cloud_hypervisor: executable(&args.cloud_hypervisor)?,
                 virtiofsd: executable(&args.virtiofsd)?,
                 virtiofsd_sandbox: args.virtiofsd_sandbox.clone(),
@@ -301,19 +329,29 @@ mod linux {
             .collect();
         let (trusted, trusted_rx) = watch::channel(Arc::new(initial));
         let enrolled = Enrolled::from_receiver(trusted_rx);
-        let relays = proof
-            .relay_url
-            .as_deref()
-            .map(str::parse)
-            .transpose()
-            .context("the proof's relay_url")?;
-        let endpoint = iroh::bind(
+        // The node's relay, then the control plane's: each lets this host
+        // agent in by its node's proof until it has registered (§11.4).
+        let mut relays: Vec<iroh::RelayUrl> = Vec::new();
+        for url in proof.relay_url.iter().chain(
+            proof
+                .control_plane
+                .iter()
+                .filter_map(|c| c.relay_url.as_ref()),
+        ) {
+            let url = url.parse().with_context(|| format!("relay {url:?}"))?;
+            if !relays.contains(&url) {
+                relays.push(url);
+            }
+        }
+        let home = relays.first().map(ToString::to_string);
+        let endpoint = iroh::bind_vouched(
             key.clone(),
             &iroh::Options {
                 listen: Some(args.iroh_listen),
-                relays: relays.into_iter().collect(),
+                relays,
                 enrolled: Some(enrolled.clone()),
             },
+            anastro_agent_proto::relay_token(&proof.node_endpoint, &proof.node_proof),
         )
         .await
         .context("binding iroh endpoint")?;
@@ -341,8 +379,13 @@ mod linux {
             disk_bytes: capacity.disk_bytes,
             migration_group: inventory::migration_group(arch, &cpuinfo),
             hypervisor: inventory::hypervisor(&args.cloud_hypervisor).await?,
-            addrs: addrs(&endpoint, args.iroh_listen.port(), args.machine_network).await,
-            environments: guest.iter().map(|_| "base".to_owned()).collect(),
+            // The relay too: a host behind NAT is dialed through it.
+            addrs: addrs(&endpoint, args.iroh_listen.port(), args.machine_network)
+                .await
+                .into_iter()
+                .chain(home)
+                .collect(),
+            environments,
         };
         tracing::info!(?inventory, "inventory");
         // §19: git credentials and secrets, through the agent's session.

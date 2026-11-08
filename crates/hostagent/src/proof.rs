@@ -37,6 +37,10 @@ pub struct ControlPlaneNode {
     pub endpoint_id: String,
     /// Direct address hints.
     pub addrs: Vec<SocketAddr>,
+    /// Its relay (`node.iroh.relay_url`), for a host that can't reach it
+    /// directly (§11.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
 }
 
 impl NodeProof {

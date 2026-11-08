@@ -63,17 +63,26 @@ pub struct GuestImage {
 
 impl GuestImage {
     pub fn load(dir: &Path) -> anyhow::Result<Self> {
-        let kernel = dir.join("kernel");
+        Self::load_rooted(dir, None)
+    }
+
+    /// [`GuestImage::load`] from a store of its own at `root`, whose
+    /// symlinks name paths inside it (§14.2, [`crate::envs`]).
+    pub fn load_rooted(dir: &Path, root: Option<&Path>) -> anyhow::Result<Self> {
+        let at = |f: &str| match root {
+            Some(root) => crate::envs::rooted(root, dir.join(f)),
+            None => Ok(dir.join(f)),
+        };
+        let kernel = at("kernel")?;
         // `rootfs.img` is what nix/guest builds; plain `rootfs` too.
-        let rootfs = ["rootfs.img", "rootfs"]
-            .map(|f| dir.join(f))
-            .into_iter()
-            .find(|p| p.exists())
-            .unwrap_or_else(|| dir.join("rootfs.img"));
+        let rootfs = match at("rootfs.img")? {
+            p if p.exists() => p,
+            p => Some(at("rootfs")?).filter(|r| r.exists()).unwrap_or(p),
+        };
         for f in [&kernel, &rootfs] {
             anyhow::ensure!(f.exists(), "guest image: no {}", f.display());
         }
-        let initrd = Some(dir.join("initrd")).filter(|p| p.exists());
+        let initrd = Some(at("initrd")?).filter(|p| p.exists());
         let cmdline = match std::fs::read_to_string(dir.join("cmdline")) {
             Ok(s) => s.trim().to_owned(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => "root=/dev/vda ro".into(),
@@ -100,6 +109,9 @@ pub struct Settings {
     /// start.
     pub dwfsd: Option<Dwfsd>,
     pub guest: Option<GuestImage>,
+    /// Where `Environment::Nix` machines' images come from; without it they
+    /// fail to start.
+    pub nix: Option<Arc<crate::envs::NixEnvs>>,
     pub cloud_hypervisor: String,
     pub virtiofsd: String,
     /// `virtiofsd --sandbox`: `namespace` (the default), `chroot` or `none`.
@@ -725,15 +737,24 @@ impl Manager {
     }
 
     async fn start(&self, m: &Arc<Machine>, record: &Record) -> anyhow::Result<()> {
-        let guest = self
-            .settings
-            .guest
-            .as_ref()
-            .context("this host has no guest image (--guest-image)")?;
-        if let Environment::Nix { flake } = &record.spec.environment {
-            bail!("environment {flake}: Nix environments can't be built on this host yet");
-        }
         m.set(|s| s.state = ObservedState::Starting);
+        let nix;
+        let guest = match &record.spec.environment {
+            Environment::Base => self
+                .settings
+                .guest
+                .as_ref()
+                .context("this host has no guest image (--guest-image)")?,
+            Environment::Nix { flake } => {
+                let envs = self.settings.nix.as_ref().with_context(|| {
+                    format!(
+                        "environment {flake}: this host can't fetch Nix environments (no --nix)"
+                    )
+                })?;
+                nix = envs.image(flake).await?;
+                &nix
+            }
+        };
         let workspace = self.settings.workspaces.join(m.id.to_string());
         std::fs::create_dir_all(&m.dir)?;
         // `dwfsd` makes the directory it mounts on (and clears a dead mount).
@@ -1286,15 +1307,24 @@ pub mod tests {
     pub async fn host() -> Host {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let vmm = Arc::new(fake::Vmm::default());
-        let manager = open(dir.path(), &vmm).await;
+        let manager = open(dir.path(), &vmm, None).await;
         Host { dir, vmm, manager }
     }
 
-    async fn open(dir: &Path, vmm: &Arc<fake::Vmm>) -> Arc<Manager> {
-        open_with(dir, vmm, None).await
+    async fn open(
+        dir: &Path,
+        vmm: &Arc<fake::Vmm>,
+        nix: Option<Arc<crate::envs::NixEnvs>>,
+    ) -> Arc<Manager> {
+        open_with(dir, vmm, None, nix).await
     }
 
-    async fn open_with(dir: &Path, vmm: &Arc<fake::Vmm>, dwfsd: Option<Dwfsd>) -> Arc<Manager> {
+    async fn open_with(
+        dir: &Path,
+        vmm: &Arc<fake::Vmm>,
+        dwfsd: Option<Dwfsd>,
+        nix: Option<Arc<crate::envs::NixEnvs>>,
+    ) -> Arc<Manager> {
         let image = dir.join("image");
         std::fs::create_dir_all(&image).unwrap();
         std::fs::write(image.join("kernel"), "").unwrap();
@@ -1305,6 +1335,7 @@ pub mod tests {
                 workspaces: dir.join("ws"),
                 dwfsd,
                 guest: Some(GuestImage::load(&image).unwrap()),
+                nix,
                 cloud_hypervisor: "cloud-hypervisor".into(),
                 virtiofsd: "virtiofsd".into(),
                 virtiofsd_sandbox: "none".into(),
@@ -1414,7 +1445,7 @@ pub mod tests {
         let vmm = Arc::new(fake::Vmm::default());
         let socket = dir.path().join("dwfsd.sock");
         let dwfsd = crate::dwfsd::fake::serve(&socket);
-        let manager = open_with(dir.path(), &vmm, Some(Dwfsd::new(&socket))).await;
+        let manager = open_with(dir.path(), &vmm, Some(Dwfsd::new(&socket)), None).await;
         let id = Uuid::new_v4();
         let ws = WorkspaceSpec {
             org: Uuid::new_v4(),
@@ -1528,7 +1559,7 @@ pub mod tests {
         .await;
         drop(h.manager);
 
-        let manager = open(h.dir.path(), &h.vmm).await;
+        let manager = open(h.dir.path(), &h.vmm, None).await;
         assert_eq!(state(&manager.observed(), id), Some(ObservedState::Running));
         until(&manager, &run, |s| s[0].generation == 1).await;
         assert_eq!(h.vmm.creates(&vm), 1, "not restarted");
@@ -1603,6 +1634,45 @@ pub mod tests {
             h.manager.free().cpus,
             6,
             "still wanted running: it keeps its share"
+        );
+    }
+
+    #[tokio::test]
+    async fn boots_nix_environments_from_its_own_store() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vmm = Arc::new(fake::Vmm::default());
+        let envs = crate::envs::NixEnvs::new(
+            crate::envs::tests::fake_nix(dir.path(), false),
+            dir.path().join("vms"),
+            vec!["https://cache.example.com".into()],
+            vec![],
+        );
+        let manager = open(dir.path(), &vmm, Some(Arc::new(envs))).await;
+        let id = Uuid::new_v4();
+        let mut nix = spec("box");
+        nix.environment = Environment::Nix {
+            flake: "github:you/envs#python".into(),
+        };
+        until(
+            &manager,
+            &[desired(id, 1, DesiredState::Running, nix)],
+            |s| state(s, id) == Some(ObservedState::Running),
+        )
+        .await;
+        let config = vmm.vms.lock().unwrap()[&format!("anastro-vm-{id}")]
+            .lock()
+            .unwrap()
+            .config
+            .clone()
+            .unwrap();
+        let store = dir.path().join("vms/nix/nix/store");
+        assert_eq!(config.payload.kernel, store.join("def-kernel/Image"));
+        assert_eq!(config.disks[0].path, store.join("abc-rootfs.img"));
+        assert!(
+            config
+                .payload
+                .cmdline
+                .starts_with("root=/dev/vda ro init=/usr/bin/anastro-guest")
         );
     }
 

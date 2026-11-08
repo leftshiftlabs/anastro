@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use anastro_iroh_transport::{
     API_ALPN, Client, Endpoint, EndpointAddr, Enrolled, Handler, NODE_ALPN, Options, Peer, Relay,
-    RelayUrl, SecretKey, bind, load_or_create_key, serve, serve_forwarded,
+    RelayUrl, SecretKey, bind, bind_vouched, load_or_create_key, serve, serve_forwarded,
 };
 use axum::{Extension, Router, routing::get};
 
@@ -205,6 +205,63 @@ async fn reachable_through_pinned_relay_by_enrolled_peers_only() {
     );
     // Enrolled at the node but not at the relay: no path.
     assert!(whoami(stranger, &local(), addr).await.is_err());
+
+    router.shutdown().await.unwrap();
+    relay.shutdown().await.unwrap();
+}
+
+/// A relay lets in an endpoint that isn't enrolled when the token it presents
+/// vouches for it: a host agent with its node's proof (§11.4).
+#[tokio::test]
+async fn relays_admit_vouched_for_endpoints() {
+    let node_key = SecretKey::generate();
+    let vouched = SecretKey::generate();
+    let forger = SecretKey::generate();
+    let vouched_id = vouched.public();
+    let relay = Relay::spawn_vouched(
+        "127.0.0.1:0".parse().unwrap(),
+        Enrolled::fixed([node_key.public()]),
+        Some(std::sync::Arc::new(move |id, token| {
+            *id == vouched_id && token == "proof"
+        })),
+    )
+    .await
+    .unwrap();
+    let url: RelayUrl = format!("http://{}", relay.http_addr().unwrap())
+        .parse()
+        .unwrap();
+    let with_relay = Options {
+        relays: vec![url.clone()],
+        ..local()
+    };
+    let node = bind(node_key, &with_relay).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), node.online())
+        .await
+        .expect("node registers with its home relay");
+    let addr = EndpointAddr::new(node.id()).with_relay_url(url);
+    let router = serve(node, api(), None);
+
+    let call = |key: SecretKey, token: Option<&str>| {
+        let (opts, addr) = (with_relay.clone(), addr.clone());
+        let token = token.map(str::to_owned);
+        async move {
+            let ep = match token {
+                Some(t) => bind_vouched(key, &opts, t).await?,
+                None => bind(key, &opts).await?,
+            };
+            let client =
+                tokio::time::timeout(Duration::from_secs(5), Client::connect(&ep, addr, API_ALPN))
+                    .await??;
+            let resp = client.get("/whoami").await?;
+            anyhow::Ok(String::from_utf8(resp.body().to_vec())?)
+        }
+    };
+    assert_eq!(
+        call(vouched.clone(), Some("proof")).await.unwrap(),
+        vouched.public().to_string()
+    );
+    assert!(call(vouched, None).await.is_err(), "no token");
+    assert!(call(forger, Some("proof")).await.is_err(), "not its proof");
 
     router.shutdown().await.unwrap();
     relay.shutdown().await.unwrap();

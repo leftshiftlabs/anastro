@@ -114,6 +114,7 @@ async fn check(
         })
     };
     if let Some(layout) = state.layout.as_deref()
+        && services::controlplane(cfg)
         && services::keyd_wanted(cfg)
     {
         let missing = services::keyd_missing(cfg, layout);
@@ -136,6 +137,10 @@ async fn check(
                 format!("{} isn't running", services::KEYD),
             );
         }
+    }
+    // A worker-only node runs none of what the rest checks (§2.3).
+    if !services::controlplane(cfg) {
+        return (alerts, facts);
     }
     facts.primary = match &state.postgres {
         Postgres::Single { .. } => true,

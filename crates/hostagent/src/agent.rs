@@ -121,8 +121,14 @@ impl Agent {
             Ok(id) => id,
             Err(e) => return End::Failed(anyhow::anyhow!("{}: endpoint ID: {e}", cp.name)),
         };
-        let addr =
-            EndpointAddr::new(id).with_addrs(cp.addrs.iter().copied().map(TransportAddr::Ip));
+        let relay = cp.relay_url.as_deref().and_then(|u| u.parse().ok());
+        let addr = EndpointAddr::new(id).with_addrs(
+            cp.addrs
+                .iter()
+                .copied()
+                .map(TransportAddr::Ip)
+                .chain(relay.map(TransportAddr::Relay)),
+        );
         let client =
             match tokio::time::timeout(CONNECT, Client::connect(&self.endpoint, addr, AGENT_ALPN))
                 .await

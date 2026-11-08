@@ -211,11 +211,13 @@ mod tests {
                 name: "gone".into(),
                 endpoint_id: "not an endpoint".into(),
                 addrs: vec![],
+                relay_url: None,
             },
             ControlPlaneNode {
                 name: "cp1".into(),
                 endpoint_id: addr.id.to_string(),
                 addrs: addr.ip_addrs().copied().collect(),
+                relay_url: None,
             },
         ];
         let p = NodeProof::sign(&SecretKey::generate(), "w1", host.id(), control_plane, None);

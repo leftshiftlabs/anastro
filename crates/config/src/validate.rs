@@ -461,6 +461,19 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
                     "{url:?} is not run by this node (iroh.run_relay = false) nor listed in iroh.relays"
                 ),
             ),
+            (Some(url), true)
+                if !is_cp
+                    && !cfg.iroh.control_plane_relays.is_empty()
+                    && !cfg.iroh.control_plane_relays.values().any(|u| u == url)
+                    && !cfg.iroh.relays.contains(url) =>
+            {
+                err(
+                    "node.iroh.relay_url",
+                    format!(
+                        "{url:?} is neither a control-plane node's relay nor listed in iroh.relays"
+                    ),
+                )
+            }
             _ => {}
         }
         if let Some(url) = &node.iroh.relay_url
@@ -498,7 +511,8 @@ pub fn validate_nodes<'a>(nodes: impl IntoIterator<Item = (&'a str, &'a Config)>
     let mut issues = Vec::new();
     for (name, cfg) in nodes {
         let Some(node) = &cfg.node else { continue };
-        if !cfg.iroh.run_relay {
+        // Only control-plane nodes run one; a worker's is one of theirs.
+        if !cfg.iroh.run_relay || !node.roles.contains(&Role::Controlplane) {
             continue;
         }
         if let Some(url) = &node.iroh.relay_url

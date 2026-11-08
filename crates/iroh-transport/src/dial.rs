@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
@@ -108,14 +108,21 @@ fn parse_request(line: &str) -> anyhow::Result<EndpointAddr> {
             a.split(',')
                 .filter(|a| !a.is_empty())
                 .map(|a| {
-                    a.parse::<SocketAddr>()
-                        .with_context(|| format!("address {a:?}"))
+                    if a.starts_with("http://") || a.starts_with("https://") {
+                        a.parse::<RelayUrl>()
+                            .map(TransportAddr::Relay)
+                            .with_context(|| format!("relay {a:?}"))
+                    } else {
+                        a.parse::<SocketAddr>()
+                            .map(TransportAddr::Ip)
+                            .with_context(|| format!("address {a:?}"))
+                    }
                 })
                 .collect::<anyhow::Result<Vec<_>>>()
         })
         .transpose()?
         .unwrap_or_default();
-    Ok(EndpointAddr::new(id).with_addrs(addrs.into_iter().map(TransportAddr::Ip)))
+    Ok(EndpointAddr::new(id).with_addrs(addrs))
 }
 
 /// One line, a byte at a time so nothing after it is consumed.
@@ -138,12 +145,30 @@ pub async fn dial(
     id: EndpointId,
     addrs: &[SocketAddr],
 ) -> anyhow::Result<UnixStream> {
+    dial_addr(
+        socket,
+        &EndpointAddr::new(id).with_addrs(addrs.iter().copied().map(TransportAddr::Ip)),
+    )
+    .await
+}
+
+/// [`dial`] with every hint `addr` has: direct addresses and relay URLs (a
+/// host agent behind NAT is reached through its relay, §11.3).
+pub async fn dial_addr(socket: &Path, addr: &EndpointAddr) -> anyhow::Result<UnixStream> {
     let mut stream = UnixStream::connect(socket)
         .await
         .with_context(|| format!("connecting to {}", socket.display()))?;
-    let addrs: Vec<String> = addrs.iter().map(ToString::to_string).collect();
+    let hints: Vec<String> = addr
+        .addrs
+        .iter()
+        .filter_map(|a| match a {
+            TransportAddr::Ip(ip) => Some(ip.to_string()),
+            TransportAddr::Relay(url) => Some(url.to_string()),
+            _ => None,
+        })
+        .collect();
     stream
-        .write_all(format!("{id} {}\n", addrs.join(",")).as_bytes())
+        .write_all(format!("{} {}\n", addr.id, hints.join(",")).as_bytes())
         .await?;
     let answer = read_line(&mut stream).await?;
     match answer.strip_prefix("error: ") {
@@ -166,6 +191,13 @@ mod tests {
         assert_eq!(
             parse_request(&format!("{id} ")).unwrap().ip_addrs().count(),
             0
+        );
+        let relayed =
+            parse_request(&format!("{id} 10.0.0.5:7444,https://relay-1.example.com/")).unwrap();
+        assert_eq!(relayed.ip_addrs().count(), 1);
+        assert_eq!(
+            relayed.relay_urls().next().unwrap().as_str(),
+            "https://relay-1.example.com/"
         );
         assert!(parse_request("nope").is_err());
     }

@@ -126,15 +126,21 @@ async fn timeout_kills() {
 }
 
 #[tokio::test]
-async fn terminal_with_resize() {
+async fn terminal_with_resize_and_env() {
     let a = Agent::start("terminal").await;
     let mut t = a
-        .request(&GuestRequest::Terminal { rows: 30, cols: 90 })
+        .request(&GuestRequest::Terminal {
+            rows: 30,
+            cols: 90,
+            env: [("ANASTRO_T".to_owned(), "from-spec".to_owned())].into(),
+        })
         .await;
-    t.w.write_all(b"stty size\r").await.unwrap();
+    t.w.write_all(b"stty size; echo \"$ANASTRO_T\"-seen\r")
+        .await
+        .unwrap();
     let mut out = Vec::new();
     let mut buf = [0u8; 1024];
-    while !String::from_utf8_lossy(&out).contains("30 90") {
+    while !String::from_utf8_lossy(&out).contains("from-spec-seen") {
         let n = timeout(Duration::from_secs(10), t.r.read(&mut buf))
             .await
             .unwrap()
@@ -150,5 +156,6 @@ async fn terminal_with_resize() {
         .unwrap()
         .unwrap();
     let out = String::from_utf8_lossy(&out);
+    assert!(out.contains("30 90"), "{out}");
     assert!(out.contains("33 101"), "{out}");
 }

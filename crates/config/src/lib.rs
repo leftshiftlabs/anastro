@@ -89,7 +89,48 @@ impl Repo {
         {
             private.insert("members".into(), toml::Value::Table(members));
         }
+        let relays = self.control_plane_relays()?;
+        if !relays.is_empty() {
+            let iroh = merged
+                .entry("iroh")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if let Some(iroh) = iroh.as_table_mut() {
+                iroh.insert("control_plane_relays".into(), toml::Value::Table(relays));
+            }
+        }
         parse(&path, merged)
+    }
+
+    /// Control-plane nodes' `node.iroh.relay_url`s.
+    fn control_plane_relays(&self) -> Result<toml::Table, Error> {
+        let mut relays = toml::Table::new();
+        for name in self.control_plane() {
+            let path = self.root.join("nodes").join(format!("{name}.toml"));
+            if !path.exists() {
+                continue;
+            }
+            let url = read_table(&path)?
+                .get("node")
+                .and_then(|n| n.get("iroh"))
+                .and_then(|i| i.get("relay_url"))
+                .and_then(|u| u.as_str())
+                .map(str::to_owned);
+            if let Some(url) = url {
+                relays.insert(name, toml::Value::String(url));
+            }
+        }
+        Ok(relays)
+    }
+
+    fn control_plane(&self) -> Vec<String> {
+        self.cluster
+            .get("cluster")
+            .and_then(|c| c.get("control_plane"))
+            .and_then(|c| c.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|n| n.as_str().map(str::to_owned))
+            .collect()
     }
 
     /// Control-plane nodes' private addresses: the first address of each one's

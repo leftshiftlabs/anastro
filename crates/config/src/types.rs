@@ -187,6 +187,12 @@ pub struct Iroh {
     /// `node.iroh.relay_url` (§11.3).
     #[serde(default)]
     pub run_relay: bool,
+    /// Each control-plane node's `node.iroh.relay_url`. Filled in from the
+    /// node files when rendering a node's config, like
+    /// `network.private.members`: a worker's host agent reaches the control
+    /// plane through them (§11.4).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub control_plane_relays: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -601,6 +607,8 @@ pub struct Machines {
     pub history: MachineHistory,
     #[serde(default)]
     pub drain: MachineDrain,
+    #[serde(default)]
+    pub nix: MachineNix,
 }
 
 impl Default for Machines {
@@ -610,6 +618,28 @@ impl Default for Machines {
             destroy_after_archive: "7d".into(),
             history: MachineHistory::default(),
             drain: MachineDrain::default(),
+            nix: MachineNix::default(),
+        }
+    }
+}
+
+/// Where host agents fetch machines' Nix environments from (§14.2). Hosts
+/// build nothing: an environment must be in one of these caches, signed by
+/// one of these keys.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MachineNix {
+    pub substituters: Vec<String>,
+    pub trusted_public_keys: Vec<String>,
+}
+
+impl Default for MachineNix {
+    fn default() -> Self {
+        Self {
+            substituters: vec!["https://cache.nixos.org".into()],
+            trusted_public_keys: vec![
+                "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=".into(),
+            ],
         }
     }
 }

@@ -252,6 +252,12 @@ pub struct MaintenanceInfo {
     /// Booted from the installer: a config is installed to its
     /// `node.install_disk`, which the node then boots from.
     pub installer: bool,
+    /// `/dev/kvm` opens: the node can take the worker role (§2.3).
+    #[serde(default)]
+    pub kvm: bool,
+    /// The node's memory, which a worker's `max_memory` is checked against.
+    #[serde(default)]
+    pub memory_bytes: u64,
 }
 
 /// What a node did with its first config.
@@ -418,10 +424,11 @@ pub struct SignedConfig {
     /// Ed25519 over `anastro-config/1\n<issued_at>\n<config>`, hex; with
     /// `endpoints`, over `anastro-config/2\n<issued_at>\n<name>=<id>\n…\n\n<config>`.
     pub signature: String,
-    /// The control-plane nodes' endpoint IDs, as the operator's client knows
-    /// them, signed with the config. This node's entry pins the config to its
-    /// key; the others are the peers it may ask for its secrets while it's
-    /// sealed (§8.4).
+    /// Nodes' endpoint IDs, as the operator's client knows them, signed with
+    /// the config: this node's, which pins the config to its key, and the
+    /// control-plane nodes', the peers it may ask for its secrets while it's
+    /// sealed (§8.4). A control-plane node's names the worker nodes too,
+    /// whose host agents it checks the proofs of (§2.3).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub endpoints: BTreeMap<String, String>,
 }

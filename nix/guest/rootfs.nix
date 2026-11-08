@@ -25,6 +25,8 @@
   procps,
   which,
   xz,
+  # What a Nix environment adds (§14.2): each package's `bin` joins `/usr/bin`.
+  extraPackages ? [ ],
 }:
 
 let
@@ -49,7 +51,8 @@ let
       procps
       which
       xz
-    ];
+    ]
+    ++ extraPackages;
     pathsToLink = [ "/bin" ];
     ignoreCollisions = true;
   };

@@ -58,6 +58,18 @@ pub fn node_proof_message(host_endpoint_id: &str) -> Vec<u8> {
     format!("anastro-host-agent:{host_endpoint_id}").into_bytes()
 }
 
+/// What a host agent presents to the cluster's relays, which let it in
+/// before it has registered (§11.4): `<node endpoint>.<node proof>`, the
+/// proof it registers with and the key that signed it.
+pub fn relay_token(node_endpoint: &str, node_proof: &str) -> String {
+    format!("{node_endpoint}.{node_proof}")
+}
+
+/// The node endpoint and proof in a [`relay_token`].
+pub fn parse_relay_token(token: &str) -> Option<(&str, &str)> {
+    token.split_once('.')
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegisterResponse {
     pub host_id: Uuid,
@@ -76,7 +88,8 @@ pub struct Inventory {
     pub migration_group: String,
     /// e.g. `cloud-hypervisor v48.0`.
     pub hypervisor: String,
-    /// Direct addresses the host agent's endpoint listens on, as hints.
+    /// How to reach the host agent's endpoint, as hints: the addresses it
+    /// listens on (`ip:port`), and the URL of the relay it's homed on (§11.3).
     pub addrs: Vec<String>,
     /// Guest environments this host can boot without building (`base`, ...).
     pub environments: Vec<String>,
