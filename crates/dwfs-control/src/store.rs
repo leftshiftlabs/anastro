@@ -398,4 +398,37 @@ mod tests {
         assert!(store.get("../etc/passwd").await.is_err());
         std::fs::remove_dir_all(dir).ok();
     }
+
+    #[tokio::test]
+    async fn a_named_store() {
+        let dir = std::env::temp_dir().join(format!("dwfs-bucket-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Bucket(Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix(&dir).unwrap(),
+        ));
+        assert!(store.list("o/").await.unwrap().is_empty());
+        for key in ["o/a/packs/p1", "o/a/snap/s1", "o/ab/packs/p2"] {
+            store.put(key, Bytes::from_static(b"hello")).await.unwrap();
+        }
+        assert_eq!(store.get("o/a/packs/p1").await.unwrap().unwrap(), "hello");
+        assert!(store.get("o/a/packs/nope").await.unwrap().is_none());
+        assert_eq!(store.get_range("o/a/packs/p1", 1, 3).await.unwrap(), "el");
+        let m = store.head("o/a/snap/s1").await.unwrap().unwrap();
+        assert_eq!((m.key.as_str(), m.size), ("o/a/snap/s1", 5));
+        assert!(m.last_modified > OffsetDateTime::now_utc() - time::Duration::minutes(1));
+        let keys = |prefix: &'static str| {
+            let store = store.clone();
+            async move {
+                let l = store.list(prefix).await.unwrap();
+                l.into_iter().map(|m| m.key).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(keys("o/a/").await, ["o/a/packs/p1", "o/a/snap/s1"]);
+        assert_eq!(keys("o/").await.len(), 3);
+        assert!(keys("o/nope/").await.is_empty());
+        store.delete("o/a/packs/p1").await.unwrap();
+        store.delete("o/a/packs/p1").await.unwrap();
+        assert!(store.head("o/a/packs/p1").await.unwrap().is_none());
+        std::fs::remove_dir_all(dir).ok();
+    }
 }
