@@ -1,0 +1,373 @@
+//! `anastrod hostagent`: runs machines on a worker or converged node (§2.3,
+//! §14). It has its own iroh identity, registers with `apid` over
+//! `anastro/agent/1` with the proof `machined` signs for it, and converges on
+//! the desired set each heartbeat returns: one Cloud Hypervisor microVM per
+//! machine, in `workloads.slice`, with its own disk, tap and `virtiofsd`. It
+//! serves `anastro/host/1` (exec, terminals, signals) to the control plane.
+//!
+//! Linux only: the library builds everywhere, so the rest of the workspace
+//! does, and its tests run against stand-ins for Cloud Hypervisor and the
+//! guest agent.
+
+pub mod agent;
+pub mod ch;
+pub mod guest;
+pub mod host_api;
+pub mod inventory;
+pub mod net;
+pub mod proof;
+#[cfg(target_os = "linux")]
+pub mod storage;
+pub mod supervise;
+pub mod vm;
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+
+use anyhow::{Context, bail};
+use tokio::process::Command;
+
+pub use proof::{ControlPlaneNode, NodeProof};
+
+/// Where `machined` reads the host agent's endpoint ID, and writes its proof.
+pub const STATE_DIR: &str = "/var/lib/anastro-hostagent";
+pub const PROOF: &str = "/run/anastro/hostagent/proof.json";
+/// The host agent's iroh port (UDP), beside `machined`'s 7444 (§11.1).
+pub const IROH_PORT: u16 = 7445;
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct Args {
+    /// The host agent's own iroh key (`iroh.key`) and endpoint ID (`iroh.id`,
+    /// which `machined` signs).
+    #[arg(long, env = "ANASTRO_HOSTAGENT_STATE", default_value = STATE_DIR)]
+    pub state_dir: PathBuf,
+
+    /// The node's proof for this host agent, written by `machined`.
+    #[arg(long, env = "ANASTRO_HOSTAGENT_PROOF", default_value = PROOF)]
+    pub proof: PathBuf,
+
+    /// iroh endpoint address (UDP) for `anastro/host/1`.
+    #[arg(
+        long,
+        env = "ANASTRO_HOSTAGENT_IROH_LISTEN",
+        default_value = "0.0.0.0:7445"
+    )]
+    pub iroh_listen: SocketAddr,
+
+    /// Machines' disks, records and sockets.
+    #[arg(long, env = "ANASTRO_VM_DIR", default_value = "/var/lib/anastro-vms")]
+    pub vm_dir: PathBuf,
+
+    /// `node.worker.vm_disk`: formatted if blank, mounted at `--vm-dir`.
+    #[arg(long, env = "ANASTRO_VM_DISK")]
+    pub vm_disk: Option<PathBuf>,
+
+    /// Without `--vm-disk`: cap the machines' space on the node's own disk with
+    /// a filesystem image of this size (`200G`), mounted at `--vm-dir`.
+    #[arg(long, env = "ANASTRO_VM_DIR_CAP", value_parser = parse_size)]
+    pub vm_dir_cap: Option<u64>,
+
+    /// Each machine's workspace is `<dir>/<machine id>`, shared into it with
+    /// virtio-fs; `dwfsd` mounts workspaces there (§13.15). Default:
+    /// `<vm-dir>/workspaces`.
+    #[arg(long, env = "ANASTRO_WORKSPACES")]
+    pub workspaces: Option<PathBuf>,
+
+    /// The base guest image (a directory with `kernel`, `rootfs`, and
+    /// optionally `initrd` and `cmdline`). Without it, no machine can start.
+    #[arg(long, env = "ANASTRO_GUEST_IMAGE")]
+    pub guest_image: Option<PathBuf>,
+
+    #[arg(
+        long,
+        env = "ANASTRO_CLOUD_HYPERVISOR",
+        default_value = "cloud-hypervisor"
+    )]
+    pub cloud_hypervisor: String,
+
+    #[arg(long, env = "ANASTRO_VIRTIOFSD", default_value = "virtiofsd")]
+    pub virtiofsd: String,
+
+    /// `virtiofsd --sandbox`.
+    #[arg(long, env = "ANASTRO_VIRTIOFSD_SANDBOX", default_value = "namespace")]
+    pub virtiofsd_sandbox: String,
+
+    /// Run `cloud-hypervisor` as this user (in group `kvm`) rather than root.
+    #[arg(long, env = "ANASTRO_VM_USER")]
+    pub vm_user: Option<String>,
+
+    /// `systemd`: each VM a transient unit in `--slice`. `detached`: plain
+    /// processes (containers without systemd).
+    #[arg(long, env = "ANASTRO_HOSTAGENT_SUPERVISOR", default_value = "systemd")]
+    pub supervisor: String,
+
+    #[arg(
+        long,
+        env = "ANASTRO_WORKLOADS_SLICE",
+        default_value = "workloads.slice"
+    )]
+    pub slice: String,
+
+    /// The machines' addresses; the host has the first.
+    #[arg(long, env = "ANASTRO_MACHINE_NETWORK", default_value = "10.213.0.0/16")]
+    pub machine_network: net::Cidr,
+
+    #[arg(long, env = "ANASTRO_MACHINE_BRIDGE", default_value = "anbr0")]
+    pub bridge: String,
+
+    /// DNS servers machines are given.
+    #[arg(
+        long,
+        env = "ANASTRO_MACHINE_DNS",
+        value_delimiter = ',',
+        default_value = "1.1.1.1,9.9.9.9"
+    )]
+    pub dns: Vec<Ipv4Addr>,
+
+    /// More destinations machines may never reach, besides private and
+    /// link-local ranges (e.g. `network.private.cidr`).
+    #[arg(long, env = "ANASTRO_DENY_EGRESS", value_delimiter = ',')]
+    pub deny_egress: Vec<String>,
+
+    /// Give machines no network at all.
+    #[arg(long)]
+    pub no_network: bool,
+
+    /// `node.worker.max_cpu`: a share (`50%`) or a count.
+    #[arg(long, env = "ANASTRO_MAX_CPU")]
+    pub max_cpu: Option<String>,
+
+    /// `node.worker.max_memory`: a share (`60%`) or an amount (`64G`).
+    #[arg(long, env = "ANASTRO_MAX_MEMORY")]
+    pub max_memory: Option<String>,
+}
+
+fn parse_size(s: &str) -> Result<u64, String> {
+    inventory::size(s).map_err(|e| e.to_string())
+}
+
+pub async fn run(args: Args) -> anyhow::Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = args;
+        bail!("the host agent runs on Linux only: machines are KVM microVMs");
+    }
+    #[cfg(target_os = "linux")]
+    linux::run(args).await
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::collections::HashSet;
+    use std::net::IpAddr;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use anastro_agent_proto::{HOST_ALPN, Inventory};
+    use anastro_iroh_transport::{self as iroh, Enrolled, Handler};
+    use tokio::sync::watch;
+
+    use super::*;
+    use crate::supervise::Supervisor;
+    use crate::vm::{GuestImage, Manager, Settings};
+
+    pub async fn run(args: Args) -> anyhow::Result<()> {
+        inventory::check_kvm()?;
+        let key = iroh::load_or_create_key(&args.state_dir.join("iroh.key"))?;
+        iroh::write_atomic(
+            &args.state_dir.join("iroh.id"),
+            format!("{}\n", key.public()).as_bytes(),
+            0o644,
+        )
+        .context("writing the endpoint ID")?;
+        tracing::info!(endpoint_id = %key.public(), "host agent identity");
+
+        storage::prepare(&args.vm_dir, args.vm_disk.as_deref(), args.vm_dir_cap)
+            .await
+            .context("preparing the machines' storage")?;
+        let guest = match &args.guest_image {
+            Some(dir) => match GuestImage::load(dir) {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    tracing::error!(
+                        error = format!("{e:#}"),
+                        "no usable guest image: machines can't start"
+                    );
+                    None
+                }
+            },
+            None => {
+                tracing::warn!("no --guest-image: machines can't start");
+                None
+            }
+        };
+        let mut deny: Vec<String> = net::DEFAULT_DENY.iter().map(|s| (*s).to_owned()).collect();
+        deny.extend(args.deny_egress.iter().filter(|d| !d.is_empty()).cloned());
+        let network = (!args.no_network).then(|| net::Network {
+            bridge: args.bridge.clone(),
+            cidr: args.machine_network,
+            dns: args.dns.clone(),
+            deny,
+            tap_user: args.vm_user.clone(),
+        });
+        let capacity = inventory::capacity(
+            &args.vm_dir,
+            args.max_cpu.as_deref(),
+            args.max_memory.as_deref(),
+        )
+        .await?;
+        let supervisor = match args.supervisor.as_str() {
+            "systemd" => Supervisor::Systemd {
+                slice: args.slice.clone(),
+            },
+            "detached" => Supervisor::Detached {
+                dir: args.vm_dir.join("run"),
+            },
+            other => bail!("--supervisor {other}: systemd or detached"),
+        };
+        let manager = Manager::open(
+            Settings {
+                workspaces: args
+                    .workspaces
+                    .clone()
+                    .unwrap_or_else(|| args.vm_dir.join("workspaces")),
+                vm_dir: args.vm_dir.clone(),
+                guest: guest.clone(),
+                cloud_hypervisor: args.cloud_hypervisor.clone(),
+                virtiofsd: args.virtiofsd.clone(),
+                virtiofsd_sandbox: args.virtiofsd_sandbox.clone(),
+                vm_user: args.vm_user.clone(),
+                net: network,
+                capacity,
+            },
+            supervisor,
+        )
+        .await?;
+        // Machines stay as their records say while the control plane is away.
+        tokio::spawn({
+            let manager = manager.clone();
+            async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    manager.refresh();
+                }
+            }
+        });
+
+        // The proof names the relay and the control plane to let in.
+        let proof = loop {
+            match NodeProof::read(&args.proof) {
+                Ok(Some(p)) if p.verify(key.public()).is_ok() => break p,
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = format!("{e:#}"), "node proof"),
+            }
+            tracing::info!(path = %args.proof.display(), "waiting for machined's proof for this host agent");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
+        let initial: HashSet<_> = proof
+            .control_plane
+            .iter()
+            .filter_map(|c| c.endpoint_id.parse().ok())
+            .collect();
+        let (trusted, trusted_rx) = watch::channel(Arc::new(initial));
+        let enrolled = Enrolled::from_receiver(trusted_rx);
+        let relays = proof
+            .relay_url
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .context("the proof's relay_url")?;
+        let endpoint = iroh::bind(
+            key.clone(),
+            &iroh::Options {
+                listen: Some(args.iroh_listen),
+                relays: relays.into_iter().collect(),
+                enrolled: Some(enrolled.clone()),
+            },
+        )
+        .await
+        .context("binding iroh endpoint")?;
+        let router = iroh::serve(
+            endpoint.clone(),
+            vec![(
+                HOST_ALPN,
+                Handler::Router(host_api::router(manager.clone())),
+            )],
+            Some(enrolled),
+        );
+        tracing::info!(addr = %args.iroh_listen, "host agent serving anastro/host/1");
+
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+        let arch = std::env::consts::ARCH;
+        let inventory = Inventory {
+            arch: arch.into(),
+            cpus: capacity.cpus,
+            memory_bytes: capacity.memory_bytes,
+            disk_bytes: capacity.disk_bytes,
+            migration_group: inventory::migration_group(arch, &cpuinfo),
+            hypervisor: inventory::hypervisor(&args.cloud_hypervisor).await?,
+            addrs: addrs(&endpoint, args.iroh_listen.port(), args.machine_network).await,
+            environments: guest.iter().map(|_| "base".to_owned()).collect(),
+        };
+        tracing::info!(?inventory, "inventory");
+        let agent = agent::Agent {
+            endpoint,
+            proof_path: args.proof.clone(),
+            inventory,
+            manager,
+            trusted,
+        };
+        tokio::select! {
+            _ = agent.run() => {}
+            () = shutdown_signal() => {}
+        }
+        // The machines keep running: the next host agent adopts them.
+        router.shutdown().await.ok();
+        Ok(())
+    }
+
+    /// The addresses peers may reach this endpoint at: the host's own, not
+    /// loopback, link-local or the machines' bridge.
+    async fn addrs(endpoint: &iroh::Endpoint, port: u16, machines: net::Cidr) -> Vec<String> {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let in_machines =
+            |ip: &Ipv4Addr| u32::from(*ip) & u32::from(machines.mask()) == u32::from(machines.addr);
+        let mut out: Vec<String> = endpoint
+            .addr()
+            .ip_addrs()
+            .filter(|a| match a.ip() {
+                IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_link_local() && !in_machines(&v4),
+                IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unicast_link_local(),
+            })
+            .map(|a| SocketAddr::new(a.ip(), port).to_string())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    async fn shutdown_signal() {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+}
+
+/// Run a command; its stderr is the error.
+pub(crate) async fn command(cmd: &mut Command) -> anyhow::Result<()> {
+    let out = cmd
+        .output()
+        .await
+        .with_context(|| format!("running {:?}", cmd.as_std().get_program()))?;
+    if !out.status.success() {
+        bail!(
+            "{:?}: {}",
+            cmd.as_std().get_program(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
