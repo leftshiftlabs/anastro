@@ -19,6 +19,8 @@ pub enum Ceremony {
     Register,
     SignIn,
     Reauth,
+    /// Registering with an invite or recovery link (§18.3).
+    Enroll,
 }
 
 impl Ceremony {
@@ -27,6 +29,7 @@ impl Ceremony {
             Self::Register => "register",
             Self::SignIn => "sign_in",
             Self::Reauth => "reauth",
+            Self::Enroll => "enroll",
         }
     }
 }
@@ -36,6 +39,7 @@ impl Ceremony {
 pub struct Challenge {
     pub user_id: Option<Uuid>,
     pub session_id: Option<Uuid>,
+    pub enrollment_id: Option<Uuid>,
     pub rp_id: String,
     pub state: serde_json::Value,
 }
@@ -47,6 +51,37 @@ pub async fn put_challenge(
     kind: Ceremony,
     user: Option<Uuid>,
     session: Option<Uuid>,
+    rp_id: &str,
+    state: serde_json::Value,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    put(db, kind, user, session, None, rp_id, state).await
+}
+
+/// A registration for whoever holds invite or recovery link `enrollment`.
+pub async fn put_enroll_challenge(
+    db: &Db,
+    enrollment: Uuid,
+    rp_id: &str,
+    state: serde_json::Value,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    put(
+        db,
+        Ceremony::Enroll,
+        None,
+        None,
+        Some(enrollment),
+        rp_id,
+        state,
+    )
+    .await
+}
+
+async fn put(
+    db: &Db,
+    kind: Ceremony,
+    user: Option<Uuid>,
+    session: Option<Uuid>,
+    enrollment: Option<Uuid>,
     rp_id: &str,
     state: serde_json::Value,
 ) -> Result<Option<Uuid>, sqlx::Error> {
@@ -63,13 +98,14 @@ pub async fn put_challenge(
     }
     let id = Uuid::new_v4();
     sqlx::query(
-        "insert into auth.webauthn_challenges (id, kind, user_id, session_id, rp_id, state, expires_at) \
-         values ($1, $2, $3, $4, $5, $6, $7)",
+        "insert into auth.webauthn_challenges (id, kind, user_id, session_id, enrollment_id, rp_id, state, expires_at) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(id)
     .bind(kind.as_str())
     .bind(user)
     .bind(session)
+    .bind(enrollment)
     .bind(rp_id)
     .bind(state)
     .bind(OffsetDateTime::now_utc() + CHALLENGE_TTL)
@@ -88,7 +124,7 @@ pub async fn take_challenge(
     let mut conn = db.write().await?;
     sqlx::query_as(
         "delete from auth.webauthn_challenges where id = $1 and kind = $2 and expires_at > now() \
-         returning user_id, session_id, rp_id, state",
+         returning user_id, session_id, enrollment_id, rp_id, state",
     )
     .bind(id)
     .bind(kind.as_str())
@@ -139,7 +175,23 @@ pub async fn add(
 ) -> Result<Add, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
-    if !crate::sessions::enabled(&mut tx, user).await? {
+    let added = add_in(&mut tx, user, rp_id, name, credential_id, passkey).await?;
+    if matches!(added, Add::Added(_)) {
+        tx.commit().await?;
+    }
+    Ok(added)
+}
+
+/// [`add`], in `tx`.
+pub async fn add_in(
+    tx: &mut Transaction<'_, Postgres>,
+    user: Uuid,
+    rp_id: &str,
+    name: &str,
+    credential_id: &[u8],
+    passkey: serde_json::Value,
+) -> Result<Add, sqlx::Error> {
+    if !crate::sessions::enabled(tx, user).await? {
         return Ok(Add::UserGone);
     }
     let id = Uuid::now_v7();
@@ -153,20 +205,19 @@ pub async fn add(
     .bind(rp_id)
     .bind(name)
     .bind(passkey)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?
     .rows_affected();
     if added == 0 {
         return Ok(Add::Duplicate);
     }
     emit_event(
-        &mut *tx,
+        &mut **tx,
         "passkey.registered",
         &format!("user:{user}"),
         serde_json::json!({ "passkey": id, "name": name, "rp_id": rp_id }),
     )
     .await?;
-    tx.commit().await?;
     Ok(Add::Added(id))
 }
 

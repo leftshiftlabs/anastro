@@ -1146,3 +1146,222 @@ async fn oidc_links_by_verified_email(pool: PgPool) {
         .unwrap();
     assert_eq!(n, 1);
 }
+
+/// Use an invite or recovery link: register `a` with it, as a browser
+/// without a session.
+async fn enroll(
+    api: &Api,
+    token: &str,
+    user_name: Option<&str>,
+    a: &mut Authenticator,
+) -> (StatusCode, HeaderMap, Value) {
+    let (status, headers, ch) = api
+        .call(
+            Method::POST,
+            "/v1/auth/enrollments/passkeys",
+            Call {
+                body: Some(json!({ "token": token, "user_name": user_name })),
+                ..Default::default()
+            },
+        )
+        .await;
+    if status != StatusCode::OK {
+        return (status, headers, ch);
+    }
+    let credential = a.create(&ch["options"], ORIGIN);
+    api.call(
+        Method::POST,
+        "/v1/auth/enrollments/passkeys/complete",
+        Call {
+            body: Some(json!({
+                "token": token, "challenge": ch["challenge"], "credential": credential,
+                "name": "YubiKey", "user_name": user_name, "browser": "Edge on Windows",
+            })),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn invites_and_recovery_links(pool: PgPool) {
+    let (device, admin) = admin(&pool).await;
+    let db = Db::from(pool.clone());
+    let anastro_db::orgs::Created::Created(acme) = anastro_db::orgs::create_org(&db, "acme", admin)
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    anastro_db::orgs::create_project(&db, acme.id, "api", Some(admin), "test")
+        .await
+        .unwrap();
+    let api = Api::new(pool.clone(), WebAuth::default());
+    let as_device = |method, path: &str, body: Option<Value>| {
+        let path = path.to_owned();
+        let api = &api;
+        async move {
+            api.call(
+                method,
+                &path,
+                Call {
+                    peer: Some(device),
+                    body,
+                    ..Default::default()
+                },
+            )
+            .await
+        }
+    };
+
+    // An org admin invites by email, to the org and a project in it.
+    let (status, _, invite) = as_device(
+        Method::POST,
+        "/v1/orgs/acme/invites",
+        Some(json!({ "email": "Dana@Example.com", "project": "api" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{invite}");
+    assert_eq!(
+        (&invite["email"], &invite["role"], &invite["project_role"]),
+        (
+            &json!("dana@example.com"),
+            &json!("member"),
+            &json!("editor")
+        )
+    );
+    let link = invite["link"].as_str().unwrap();
+    let token = link.strip_prefix("/enroll#").unwrap();
+    assert!(token.starts_with("anastro_en_"));
+    let (_, _, pending) = as_device(Method::GET, "/v1/orgs/acme/invites", None).await;
+    assert_eq!(pending[0]["link"], Value::Null, "the link is shown once");
+    // From a web session it's a sensitive action.
+    let session = api.device_code_session(device).await;
+    age_sessions(&pool).await;
+    let (status, _, problem) = api
+        .post(
+            "/v1/orgs/acme/invites",
+            &session,
+            json!({ "email": "x@example.com" }),
+        )
+        .await;
+    assert_eq!(
+        (status, &problem["type"]),
+        (StatusCode::FORBIDDEN, &json!(STEP_UP))
+    );
+    // Personal orgs, owners, and existing users aren't invited.
+    for (path, body) in [
+        (
+            "/v1/orgs/admin/invites",
+            json!({ "email": "y@example.com" }),
+        ),
+        (
+            "/v1/orgs/acme/invites",
+            json!({ "email": "y@example.com", "role": "owner" }),
+        ),
+        ("/v1/orgs/acme/invites", json!({ "email": "not an email" })),
+    ] {
+        let (status, _, body) = as_device(Method::POST, path, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+    }
+
+    // What the link is for, then a passkey with it: the user is made, in the
+    // org and project, and signed in.
+    let (status, _, info) = api
+        .call(
+            Method::POST,
+            "/v1/auth/enrollments/lookup",
+            Call {
+                body: Some(json!({ "token": token })),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        (&info["kind"], &info["org"], &info["project"]),
+        (&json!("invite"), &json!("acme"), &json!("api"))
+    );
+    let mut dana_key = Authenticator::new();
+    let (status, ..) = enroll(&api, token, Some("admin"), &mut dana_key).await;
+    assert_eq!(status, StatusCode::CONFLICT, "a name that's taken");
+    let (status, headers, signed_in) = enroll(&api, token, Some("Dana"), &mut dana_key).await;
+    assert_eq!(status, StatusCode::OK, "{signed_in}");
+    assert_eq!(signed_in["name"], "Dana");
+    let dana = session_cookie(&headers).unwrap();
+    assert_eq!(api.whoami(&dana).await["name"], "Dana");
+    let (org_role, project_role, email): (String, String, String) = sqlx::query_as(
+        "select m.role, pm.role, u.email from auth.users u join auth.org_members m on m.user_id = u.id \
+         join auth.orgs o on o.id = m.org_id and o.name = 'acme' join auth.project_members pm on pm.user_id = u.id \
+         where u.name = 'Dana'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (org_role.as_str(), project_role.as_str(), email.as_str()),
+        ("member", "editor", "dana@example.com")
+    );
+    // Once.
+    let (status, ..) = enroll(&api, token, Some("Dana2"), &mut Authenticator::new()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // Her passkey signs her in from then on.
+    let (status, _, body) = passkey_sign_in(&api, &mut dana_key, ORIGIN).await;
+    assert_eq!((status, &body["name"]), (StatusCode::OK, &json!("Dana")));
+    // An email that's someone's isn't invited again.
+    let (status, ..) = as_device(
+        Method::POST,
+        "/v1/orgs/acme/invites",
+        Some(json!({ "email": "dana@example.com" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Withdrawn invites are gone.
+    let (_, _, other) = as_device(
+        Method::POST,
+        "/v1/orgs/acme/invites",
+        Some(json!({ "email": "erin@example.com" })),
+    )
+    .await;
+    let id = other["id"].as_str().unwrap();
+    let (status, ..) =
+        as_device(Method::DELETE, &format!("/v1/orgs/acme/invites/{id}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let other_token = other["link"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("/enroll#")
+        .unwrap();
+    let (status, ..) = enroll(&api, other_token, None, &mut Authenticator::new()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Recovery: Dana, a member, can't recover the admin; the admin (a
+    // cluster admin) recovers Dana, who registers a new passkey with it.
+    let (status, _, _) = api
+        .post("/v1/users/admin/recovery-links", &dana, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, recovery) =
+        as_device(Method::POST, "/v1/users/Dana/recovery-links", None).await;
+    assert_eq!(status, StatusCode::CREATED, "{recovery}");
+    let token = recovery["link"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("/enroll#")
+        .unwrap();
+    let mut new_key = Authenticator::new();
+    let (status, headers, body) = enroll(&api, token, None, &mut new_key).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        api.whoami(&session_cookie(&headers).unwrap()).await["name"],
+        "Dana"
+    );
+    let (n,): (i64,) = sqlx::query_as("select count(*) from auth.passkeys p join auth.users u on u.id = p.user_id where u.name = 'Dana'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 2);
+    let (status, ..) = enroll(&api, token, None, &mut Authenticator::new()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "once");
+}

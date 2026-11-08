@@ -9,6 +9,7 @@ import { Rows } from "@/components/ui/skeleton";
 import { providerLabel, registerPasskey, startOidc } from "@/lib/auth";
 import { browserName } from "@/lib/browser";
 import { ago } from "@/lib/format";
+import { useCurrent } from "@/lib/org";
 import { cancelled, passkeysSupported } from "@/lib/webauthn";
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
@@ -36,6 +37,7 @@ export function Settings() {
         <Passkeys />
         <Identities />
         <Approve />
+        <InviteMembers />
         <Sessions />
       </div>
     </>
@@ -198,6 +200,62 @@ function Approve() {
         </Button>
         {done && <span className="text-xs text-accent">{done}</span>}
       </form>
+    </Section>
+  );
+}
+
+/** Invite someone to the current org by email: a link to send them (§18.3). */
+function InviteMembers() {
+  const { org } = useCurrent();
+  const [email, setEmail] = useState("");
+  const [role, setRole] = useState("member");
+  const invite = useMutation({
+    mutationFn: (org: string) => call(api.POST("/v1/orgs/{org}/invites", { params: { path: { org } }, body: { email, role } })),
+    onSuccess: () => setEmail(""),
+    onError: report("Inviting"),
+  });
+  if (!org || org.personal || !(org.role === "owner" || org.role === "admin")) return null;
+  const sent = invite.data;
+  const link = sent && (sent.url ?? window.location.origin + (sent.link ?? ""));
+  return (
+    <Section title={`Invite to ${org.name}`}>
+      <form
+        className="flex items-center gap-2 px-4 pb-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          invite.mutate(org.id);
+        }}
+      >
+        <input
+          aria-label="Email"
+          type="email"
+          placeholder="alice@example.com"
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
+          className="w-56 rounded-md border bg-background px-2 py-1"
+        />
+        <select
+          aria-label="Role"
+          value={role}
+          onChange={(e) => setRole(e.target.value)}
+          className="rounded-md border bg-background px-2 py-1"
+        >
+          {["admin", "member", "viewer"].map((r) => (
+            <option key={r}>{r}</option>
+          ))}
+        </select>
+        <Button type="submit" size="sm" disabled={!email.trim() || invite.isPending}>
+          Invite
+        </Button>
+      </form>
+      {sent && link && (
+        <p className="px-4 pb-3 text-xs text-muted">
+          Send {sent.email} this link, privately; it works once, until {new Date(sent.expires_at).toLocaleString()}:{" "}
+          <code className="break-all text-foreground" data-testid="invite-link">
+            {link}
+          </code>
+        </p>
+      )}
     </Section>
   );
 }

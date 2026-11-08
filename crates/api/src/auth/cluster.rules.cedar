@@ -22,7 +22,9 @@ forbid (
     Action::"connect_onepassword",
     Action::"delete_project",
     Action::"remove_passkey",
-    Action::"unlink_oidc_identity"
+    Action::"unlink_oidc_identity",
+    Action::"create_invite",
+    Action::"create_recovery_link"
   ],
   resource
 )

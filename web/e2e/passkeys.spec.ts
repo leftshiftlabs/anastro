@@ -4,7 +4,7 @@ import { PORT, sql } from "./stack";
 // Passkeys are for a hostname, so this runs at localhost rather than 127.0.0.1.
 const UI = `http://localhost:${PORT}`;
 
-test("register a passkey, confirm it's you with it, and sign in with it", async ({ page }) => {
+test("register a passkey, confirm it's you with it, sign in with it, and invite someone", async ({ page, browser }) => {
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
 
@@ -71,6 +71,40 @@ test("register a passkey, confirm it's you with it, and sign in with it", async 
   await expect(page).toHaveURL(`${UI}/`, { timeout: 10_000 });
   await expect(nav.getByRole("button", { name: /Sign out/ })).toBeVisible();
   expect(sql("select approved_by from auth.web_sessions where revoked_at is null")).toBe("passkey:Virtual key");
+
+  // Fresh from a passkey, invite someone to a shared org; they accept in
+  // another browser with a passkey of their own.
+  expect((await page.request.post(`${UI}/v1/orgs`, { data: { name: "acme" } })).ok()).toBe(true);
+  await page.reload();
+  await nav.getByRole("combobox", { name: "Org" }).selectOption({ label: "acme" });
+  await nav.getByRole("link", { name: "Settings" }).click();
+  await page.getByRole("textbox", { name: "Email" }).fill("dana@example.com");
+  await page.getByRole("button", { name: "Invite", exact: true }).click();
+  const link = (await page.getByTestId("invite-link").textContent())!;
+  expect(link).toMatch(new RegExp(`^${UI}/enroll#anastro_en_`));
+
+  const other = await browser.newContext();
+  const dana = await other.newPage();
+  const cdp2 = await other.newCDPSession(dana);
+  await cdp2.send("WebAuthn.enable");
+  await cdp2.send("WebAuthn.addVirtualAuthenticator", {
+    options: {
+      protocol: "ctap2",
+      transport: "internal",
+      hasResidentKey: true,
+      hasUserVerification: true,
+      isUserVerified: true,
+      automaticPresenceSimulation: true,
+    },
+  });
+  await dana.goto(link);
+  await expect(dana.getByRole("heading", { name: "Join acme" })).toBeVisible();
+  await dana.getByRole("textbox", { name: "Your name" }).fill("Dana");
+  await dana.getByRole("button", { name: /Create a passkey/ }).click();
+  await expect(dana).toHaveURL(`${UI}/`, { timeout: 10_000 });
+  await expect(dana.getByRole("complementary", { name: "Navigation" }).getByRole("button", { name: /Sign out/ })).toBeVisible();
+  expect(sql("select o.name from auth.org_members m join auth.orgs o on o.id = m.org_id join auth.users u on u.id = m.user_id where u.name = 'Dana' and o.personal_of is null")).toBe("acme");
+  await other.close();
 
   await nav.getByRole("button", { name: /Sign out/ }).click();
   await expect(page).toHaveURL(/\/sign-in$/);

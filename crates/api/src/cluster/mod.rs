@@ -2,6 +2,7 @@
 
 mod auth;
 mod browse;
+mod enrollments;
 mod exec;
 mod fs;
 mod hosts;
@@ -53,6 +54,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(sessions::router())
         .merge(passkeys::router())
         .merge(oidc::router())
+        .merge(enrollments::router())
         .merge(nodes::router())
         .merge(orgs::router())
         .merge(inference::router())

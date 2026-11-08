@@ -3,7 +3,9 @@
 use std::path::Path;
 use std::time::Duration;
 
-use anastro_api_types::sessions::{ApprovedWebLogin, OidcIdentity, Passkey, WebSession};
+use anastro_api_types::sessions::{
+    ApprovedWebLogin, Invite, OidcIdentity, Passkey, RecoveryLink, WebSession,
+};
 use anastro_api_types::{
     Device, DeviceLogin, DeviceLoginState, DeviceLoginStatus, NodeInfo, StartDeviceLogin, WhoAmI,
 };
@@ -385,6 +387,103 @@ pub async fn unlink_identity(session: &Session, id: &str) -> anyhow::Result<()> 
         .await?;
     println!("unlinked {id}");
     Ok(())
+}
+
+/// How to hand someone a link: the full URL with a UI hostname, else the
+/// path on the UI.
+fn print_link(link: &str, url: Option<&str>, expires_at: OffsetDateTime) -> anyhow::Result<()> {
+    match url {
+        Some(url) => println!("{url}"),
+        None => println!("{link}  (on the web UI: no [api] ui_hostname is set)"),
+    }
+    eprintln!(
+        "single-use, until {}; send it privately: whoever opens it gets the account",
+        expires_at.format(&Rfc3339)?
+    );
+    Ok(())
+}
+
+/// Invite someone to the current org (§18.3).
+pub async fn invite(
+    session: &Session,
+    org_flag: Option<&str>,
+    email: &str,
+    role: Option<&str>,
+    project: Option<&str>,
+    project_role: Option<&str>,
+) -> anyhow::Result<()> {
+    let org = crate::orgs::org(session, org_flag).await?;
+    let invite: Invite = session
+        .call(
+            None,
+            Method::POST,
+            &format!("/v1/orgs/{}/invites", org.id),
+            Some(&json!({ "email": email, "role": role, "project": project, "project_role": project_role })),
+        )
+        .await?;
+    eprintln!(
+        "invited {} to {} as {}",
+        invite.email, org.name, invite.role
+    );
+    print_link(
+        invite.link.as_deref().unwrap_or_default(),
+        invite.url.as_deref(),
+        invite.expires_at,
+    )
+}
+
+pub async fn list_invites(session: &Session, org_flag: Option<&str>) -> anyhow::Result<()> {
+    let org = crate::orgs::org(session, org_flag).await?;
+    let invites: Vec<Invite> = session
+        .call(
+            None,
+            Method::GET,
+            &format!("/v1/orgs/{}/invites", org.id),
+            None,
+        )
+        .await?;
+    println!("{:<36} {:<32} {:<8} EXPIRES", "ID", "EMAIL", "ROLE");
+    for i in invites {
+        println!(
+            "{:<36} {:<32} {:<8} {}",
+            i.id,
+            i.email,
+            i.role,
+            i.expires_at.format(&Rfc3339)?
+        );
+    }
+    Ok(())
+}
+
+pub async fn revoke_invite(
+    session: &Session,
+    org_flag: Option<&str>,
+    id: &str,
+) -> anyhow::Result<()> {
+    let org = crate::orgs::org(session, org_flag).await?;
+    let _: () = session
+        .call(
+            None,
+            Method::DELETE,
+            &format!("/v1/orgs/{}/invites/{id}", org.id),
+            None,
+        )
+        .await?;
+    println!("withdrew invite {id}");
+    Ok(())
+}
+
+/// A recovery link for a user who lost every passkey and device (§18.3).
+pub async fn recover(session: &Session, user: &str) -> anyhow::Result<()> {
+    let link: RecoveryLink = session
+        .call(
+            None,
+            Method::POST,
+            &format!("/v1/users/{user}/recovery-links"),
+            None,
+        )
+        .await?;
+    print_link(&link.link, link.url.as_deref(), link.expires_at)
 }
 
 pub async fn nodes(session: &Session) -> anyhow::Result<()> {

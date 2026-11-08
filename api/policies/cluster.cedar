@@ -71,6 +71,10 @@ permit (principal in Role::"cluster:operator", action == Action::"cordon_host", 
 permit (principal, action == Action::"create_inference_token", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("create_invite:org:admin")
+permit (principal, action == Action::"create_invite", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
+
 @id("create_machine:project:editor")
 permit (principal, action == Action::"create_machine", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -94,6 +98,10 @@ when { (principal is User || principal is ServiceAccount) && resource has org_me
 @id("create_project_service_account:project:owner")
 permit (principal, action == Action::"create_project_service_account", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
+
+@id("create_recovery_link:authenticated")
+permit (principal, action == Action::"create_recovery_link", resource)
+when { principal is User || principal is ServiceAccount };
 
 @id("create_service_account_token:org:admin")
 permit (principal, action == Action::"create_service_account_token", resource)
@@ -161,6 +169,9 @@ when { (principal is User || principal is ServiceAccount) && resource has org_me
 @id("drain_host:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"drain_host", resource);
 
+@id("finish_enrollment:public")
+permit (principal, action == Action::"finish_enrollment", resource);
+
 @id("finish_passkey_reauth:authenticated")
 permit (principal, action == Action::"finish_passkey_reauth", resource)
 when { principal is User || principal is ServiceAccount };
@@ -184,6 +195,9 @@ permit (principal in Role::"cluster:admin", action == Action::"fs_reindex", reso
 
 @id("fs_status:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"fs_status", resource);
+
+@id("get_enrollment:public")
+permit (principal, action == Action::"get_enrollment", resource);
 
 @id("get_git_settings:org:viewer")
 permit (principal, action == Action::"get_git_settings", resource)
@@ -313,6 +327,10 @@ when { principal is User || principal is ServiceAccount };
 @id("list_inference_tokens:authenticated")
 permit (principal, action == Action::"list_inference_tokens", resource)
 when { principal is User || principal is ServiceAccount };
+
+@id("list_invites:org:admin")
+permit (principal, action == Action::"list_invites", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
 @id("list_machines:authenticated")
 permit (principal, action == Action::"list_machines", resource)
@@ -510,6 +528,10 @@ when { principal is User || principal is ServiceAccount };
 permit (principal, action == Action::"revoke_inference_token", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("revoke_invite:org:admin")
+permit (principal, action == Action::"revoke_invite", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
+
 @id("revoke_service_account_tokens:org:admin")
 permit (principal, action == Action::"revoke_service_account_tokens", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
@@ -563,6 +585,9 @@ when { resource has project_editor && principal in resource.project_editor };
 
 @id("start_device_login:public")
 permit (principal, action == Action::"start_device_login", resource);
+
+@id("start_enrollment:public")
+permit (principal, action == Action::"start_enrollment", resource);
 
 @id("start_github_app_manifest:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"start_github_app_manifest", resource);
@@ -675,7 +700,9 @@ forbid (
     Action::"connect_onepassword",
     Action::"delete_project",
     Action::"remove_passkey",
-    Action::"unlink_oidc_identity"
+    Action::"unlink_oidc_identity",
+    Action::"create_invite",
+    Action::"create_recovery_link"
   ],
   resource
 )

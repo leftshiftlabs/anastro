@@ -167,3 +167,83 @@ pub struct OidcIdentity {
     #[serde(with = "time::serde::rfc3339::option")]
     pub last_used_at: Option<OffsetDateTime>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CreateInvite {
+    pub email: String,
+    /// Their org role: `admin`, `member` (default) or `viewer`.
+    pub role: Option<String>,
+    /// A project of the org to add them to, by ID or name.
+    pub project: Option<String>,
+    /// Their role there: `owner`, `editor` (default) or `viewer`.
+    pub project_role: Option<String>,
+}
+
+/// An invite (§18.3). `link` and `url` only when it's made: the link is
+/// its secret.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Invite {
+    pub id: Uuid,
+    pub email: String,
+    pub role: String,
+    pub project: Option<Uuid>,
+    pub project_role: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+    /// `/enroll#<token>`, on the UI.
+    pub link: Option<String>,
+    /// `https://<ui_hostname>/enroll#<token>`, with a UI hostname.
+    pub url: Option<String>,
+}
+
+/// A recovery link (§18.3): shown once.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RecoveryLink {
+    pub link: String,
+    pub url: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct EnrollmentToken {
+    pub token: String,
+}
+
+/// What an invite or recovery link is for.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct EnrollmentInfo {
+    /// `invite` or `recovery`.
+    pub kind: String,
+    pub email: Option<String>,
+    pub org: Option<String>,
+    pub role: Option<String>,
+    pub project: Option<String>,
+    pub project_role: Option<String>,
+    /// A recovery link's user.
+    pub user: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StartEnrollment {
+    pub token: String,
+    /// An invite's new user's name. Default: the email.
+    pub user_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct FinishEnrollment {
+    pub token: String,
+    pub challenge: Uuid,
+    #[schema(value_type = Object)]
+    pub credential: serde_json::Value,
+    /// The passkey's name.
+    pub name: Option<String>,
+    pub user_name: Option<String>,
+    /// How the browser appears in the session list.
+    pub browser: Option<String>,
+}

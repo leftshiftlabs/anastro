@@ -29,15 +29,37 @@ create table auth.passkeys (
 
 create index passkeys_user_idx on auth.passkeys (user_id);
 
+-- Invites and recovery links (§18.3): single-use, expiring links whose
+-- holder registers a passkey as a user and is signed in. The link holds a
+-- random token; only its SHA-256 hash is here.
+create table auth.enrollments (
+    id           uuid        primary key,
+    token_hash   bytea       not null unique,
+    kind         text        not null check (kind in ('invite', 'recovery')),
+    -- Recovery: the user. Invite: the ID the new user gets.
+    user_id      uuid        not null,
+    email        text,
+    org_id       uuid        references auth.orgs (id) on delete cascade,
+    org_role     text,
+    project_id   uuid        references auth.projects (id) on delete cascade,
+    project_role text,
+    issued_by    uuid        references auth.users (id) on delete set null,
+    created_at   timestamptz not null default now(),
+    expires_at   timestamptz not null,
+    used_at      timestamptz
+);
+
 -- Ceremonies in progress: the server's half of each WebAuthn challenge,
 -- single-use and short-lived, so any apid can finish what another started.
 create table auth.webauthn_challenges (
     id         uuid        primary key,
-    kind       text        not null check (kind in ('register', 'sign_in', 'reauth')),
+    kind       text        not null check (kind in ('register', 'sign_in', 'reauth', 'enroll')),
     -- Who registers, or re-authenticates.
     user_id    uuid        references auth.users (id) on delete cascade,
     -- The web session re-authenticating.
     session_id uuid        references auth.web_sessions (id) on delete cascade,
+    -- The invite or recovery link registering.
+    enrollment_id uuid     references auth.enrollments (id) on delete cascade,
     rp_id      text        not null,
     state      jsonb       not null,
     expires_at timestamptz not null

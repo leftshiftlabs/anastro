@@ -112,6 +112,60 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/auth/enrollments/lookup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** What a link is for, before using it. */
+        post: operations["get_enrollment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/enrollments/passkeys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start registering a passkey with a link. */
+        post: operations["start_enrollment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/enrollments/passkeys/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Finish: the passkey is registered, the link used up (an invite's user
+         *     made, in its org and project), and this browser signed in.
+         */
+        post: operations["finish_enrollment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/auth/identities": {
         parameters: {
             query?: never;
@@ -1593,6 +1647,44 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/orgs/{org}/invites": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The org's pending invites. */
+        get: operations["list_invites"];
+        put?: never;
+        /**
+         * Invite someone by email to the org, and optionally a project in it. The
+         *     response's link is the invite: send it to them. A sensitive action.
+         */
+        post: operations["create_invite"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/orgs/{org}/invites/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Withdraw a pending invite. */
+        delete: operations["revoke_invite"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/orgs/{org}/leave": {
         parameters: {
             query?: never;
@@ -2325,6 +2417,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/users/{user}/recovery-links": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * A recovery link for a user who lost every passkey and device: a cluster
+         *     admin's, or an owner's of a shared org they're in. A sensitive action.
+         */
+        post: operations["create_recovery_link"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/version": {
         parameters: {
             query?: never;
@@ -2560,6 +2672,15 @@ export interface components {
         };
         /** @enum {string} */
         ConnectionStatus: "active" | "broken";
+        CreateInvite: {
+            email: string;
+            /** @description A project of the org to add them to, by ID or name. */
+            project?: string | null;
+            /** @description Their role there: `owner`, `editor` (default) or `viewer`. */
+            project_role?: string | null;
+            /** @description Their org role: `admin`, `member` (default) or `viewer`. */
+            role?: string | null;
+        };
         CreateMachine: {
             /**
              * Format: int32
@@ -2700,6 +2821,23 @@ export interface components {
         };
         /** @enum {string} */
         DeviceLoginStatus: "pending" | "approved" | "expired";
+        /** @description What an invite or recovery link is for. */
+        EnrollmentInfo: {
+            email?: string | null;
+            /** Format: date-time */
+            expires_at: string;
+            /** @description `invite` or `recovery`. */
+            kind: string;
+            org?: string | null;
+            project?: string | null;
+            project_role?: string | null;
+            role?: string | null;
+            /** @description A recovery link's user. */
+            user?: string | null;
+        };
+        EnrollmentToken: {
+            token: string;
+        };
         /** @description What a machine boots. */
         Environment: {
             /** @enum {string} */
@@ -2708,6 +2846,17 @@ export interface components {
             flake: string;
             /** @enum {string} */
             kind: "nix";
+        };
+        FinishEnrollment: {
+            /** @description How the browser appears in the session list. */
+            browser?: string | null;
+            /** Format: uuid */
+            challenge: string;
+            credential: Record<string, never>;
+            /** @description The passkey's name. */
+            name?: string | null;
+            token: string;
+            user_name?: string | null;
         };
         Fork: {
             /** Format: int64 */
@@ -3013,6 +3162,27 @@ export interface components {
              *     installation and `state`.
              */
             url: string;
+        };
+        /**
+         * @description An invite (§18.3). `link` and `url` only when it's made: the link is
+         *     its secret.
+         */
+        Invite: {
+            /** Format: date-time */
+            created_at: string;
+            email: string;
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: uuid */
+            id: string;
+            /** @description `/enroll#<token>`, on the UI. */
+            link?: string | null;
+            /** Format: uuid */
+            project?: string | null;
+            project_role?: string | null;
+            role: string;
+            /** @description `https://<ui_hostname>/enroll#<token>`, with a UI hostname. */
+            url?: string | null;
         };
         IssuedToken: {
             /** Format: date-time */
@@ -3388,6 +3558,13 @@ export interface components {
             api_key?: string | null;
             codex_auth?: unknown;
         };
+        /** @description A recovery link (§18.3): shown once. */
+        RecoveryLink: {
+            /** Format: date-time */
+            expires_at: string;
+            link: string;
+            url?: string | null;
+        };
         RegisterPasskey: {
             /** Format: uuid */
             challenge: string;
@@ -3567,6 +3744,11 @@ export interface components {
             endpoint_id: string;
             /** @description Shown to the approver and in the device list. */
             name: string;
+        };
+        StartEnrollment: {
+            token: string;
+            /** @description An invite's new user's name. Default: the email. */
+            user_name?: string | null;
         };
         StartOidc: {
             /** @description For a sign-in: how the browser appears in the session list. */
@@ -3993,6 +4175,125 @@ export interface operations {
             };
             /** @description Not one of your active devices */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_enrollment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EnrollmentToken"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnrollmentInfo"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    start_enrollment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StartEnrollment"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PasskeyChallenge"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description That name is taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    finish_enrollment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FinishEnrollment"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SignedIn"];
+                };
+            };
+            /** @description The credential didn't verify */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -7272,6 +7573,102 @@ export interface operations {
             };
         };
     };
+    list_invites: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The org's ID or name */
+                org: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Invite"][];
+                };
+            };
+        };
+    };
+    create_invite: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The org's ID or name */
+                org: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateInvite"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Invite"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A user has that email */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    revoke_invite: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The org's ID or name */
+                org: string;
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Withdrawn */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such pending invite */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     leave_org: {
         parameters: {
             query?: never;
@@ -8997,6 +9394,44 @@ export interface operations {
                 };
             };
             /** @description No such thread, or archived */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_recovery_link: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The user's ID or name */
+                user: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecoveryLink"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             404: {
                 headers: {
                     [name: string]: unknown;

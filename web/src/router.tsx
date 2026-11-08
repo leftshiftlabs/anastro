@@ -15,6 +15,7 @@ import { useStepUp } from "./components/step-up";
 import { Rows } from "./components/ui/skeleton";
 import { Home, NewThread } from "./routes/home";
 import { Machines, type MachinesSearch } from "./routes/machines";
+import { Enroll } from "./routes/enroll";
 import { Fleet } from "./routes/ops";
 import { Settings } from "./routes/settings";
 import { SignIn } from "./routes/sign-in";
@@ -38,6 +39,9 @@ const signInRoute = createRoute({
     if (me?.kind === "user") throw redirect({ to: "/" });
   },
 });
+
+// Invite and recovery links (§18.3), signed in or not.
+const enrollRoute = createRoute({ getParentRoute: () => rootRoute, path: "/enroll", component: Enroll });
 
 // Everything else needs a signed-in user (§18.2).
 const appRoute = createRoute({
@@ -117,6 +121,7 @@ function Failed({ error, reset }: { error: unknown; reset(): void }) {
 
 const routeTree = rootRoute.addChildren([
   signInRoute,
+  enrollRoute,
   appRoute.addChildren([homeRoute, projectRoute, threadRoute, machinesRoute, fleetRoute, settingsRoute]),
 ]);
 

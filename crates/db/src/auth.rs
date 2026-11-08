@@ -181,7 +181,16 @@ pub async fn create_user(
     name: &str,
     cluster_role: Option<&str>,
 ) -> Result<Uuid, sqlx::Error> {
-    let id = Uuid::now_v7();
+    create_user_with_id(tx, Uuid::now_v7(), name, cluster_role).await
+}
+
+/// [`create_user`], with the ID it gets (an invite's, §18.3).
+pub async fn create_user_with_id(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    name: &str,
+    cluster_role: Option<&str>,
+) -> Result<Uuid, sqlx::Error> {
     sqlx::query("insert into auth.users (id, name, cluster_role) values ($1, $2, $3)")
         .bind(id)
         .bind(name)

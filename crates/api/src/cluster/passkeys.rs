@@ -48,23 +48,23 @@ fn user(principal: &Principal) -> Result<(Uuid, &str), ApiError> {
     }
 }
 
-fn bad(what: &str) -> impl Fn(serde_json::Error) -> ApiError + '_ {
+pub(super) fn bad(what: &str) -> impl Fn(serde_json::Error) -> ApiError + '_ {
     move |e| ApiError::new(StatusCode::BAD_REQUEST, format!("{what}: {e}"))
 }
 
-fn internal(e: serde_json::Error) -> ApiError {
+pub(super) fn internal(e: serde_json::Error) -> ApiError {
     tracing::error!(error = %e, "passkey state");
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "passkey state unusable")
 }
 
-fn too_many() -> ApiError {
+pub(super) fn too_many() -> ApiError {
     ApiError::new(
         StatusCode::TOO_MANY_REQUESTS,
         "too many passkey ceremonies in progress; try again later",
     )
 }
 
-fn expired() -> ApiError {
+pub(super) fn expired() -> ApiError {
     ApiError::new(
         StatusCode::NOT_FOUND,
         "no such passkey challenge: it expired or was used; start again",
@@ -75,7 +75,7 @@ fn refused() -> ApiError {
     ApiError::new(StatusCode::UNAUTHORIZED, "that passkey didn't sign you in")
 }
 
-fn passkey_name(name: Option<&str>) -> Result<String, ApiError> {
+pub(super) fn passkey_name(name: Option<&str>) -> Result<String, ApiError> {
     let name = name.map(str::trim).unwrap_or("passkey");
     if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
         return Err(ApiError::new(
@@ -96,7 +96,10 @@ fn info(p: anastro_db::passkeys::Passkey) -> PasskeyInfo {
     }
 }
 
-fn webauthn(state: &AppState, headers: &HeaderMap) -> Result<(UiOrigin, Webauthn), ApiError> {
+pub(super) fn webauthn(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(UiOrigin, Webauthn), ApiError> {
     let origin = state.auth.origin(headers)?;
     let wa = state.auth.webauthn(&origin)?;
     Ok((origin, wa))

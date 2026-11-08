@@ -188,6 +188,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: PasskeysCmd,
     },
+    /// Invite people to the current org, and recover users (§18.3).
+    #[command(visible_alias = "user")]
+    Users {
+        #[command(subcommand)]
+        cmd: UsersCmd,
+    },
     /// The OIDC identities that sign you in (§18.2).
     #[command(visible_alias = "identity")]
     Identities {
@@ -525,6 +531,29 @@ enum PasskeysCmd {
     Rename { id: String, name: String },
     /// Remove one, by its ID.
     Remove { id: String },
+}
+
+#[derive(Subcommand)]
+enum UsersCmd {
+    /// Invite someone by email to the current org: prints the link to send them.
+    Invite {
+        email: String,
+        /// Their org role: admin, member or viewer.
+        #[arg(long)]
+        role: Option<String>,
+        /// A project of the org to add them to.
+        #[arg(long)]
+        project: Option<String>,
+        /// Their role there: owner, editor or viewer.
+        #[arg(long)]
+        project_role: Option<String>,
+    },
+    /// The current org's pending invites.
+    Invites,
+    /// Withdraw a pending invite, by its ID.
+    Uninvite { id: String },
+    /// A recovery link for a user who lost every passkey and device.
+    Recover { user: String },
 }
 
 #[derive(Subcommand)]
@@ -959,6 +988,33 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     auth::rename_passkey(&session, &id, &name).await
                 }
                 PasskeysCmd::Remove { id } => auth::remove_passkey(&session, &id).await,
+            };
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
+        Cmd::Users { cmd } => {
+            let session = open(cli.as_operator).await?;
+            let org = cli.org.as_deref();
+            let result = match cmd {
+                UsersCmd::Invite {
+                    email,
+                    role,
+                    project,
+                    project_role,
+                } => {
+                    auth::invite(
+                        &session,
+                        org,
+                        &email,
+                        role.as_deref(),
+                        project.as_deref(),
+                        project_role.as_deref(),
+                    )
+                    .await
+                }
+                UsersCmd::Invites => auth::list_invites(&session, org).await,
+                UsersCmd::Uninvite { id } => auth::revoke_invite(&session, org, &id).await,
+                UsersCmd::Recover { user } => auth::recover(&session, &user).await,
             };
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)

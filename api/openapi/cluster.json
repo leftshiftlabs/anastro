@@ -254,6 +254,161 @@
         ]
       }
     },
+    "/v1/auth/enrollments/lookup": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "What a link is for, before using it.",
+        "operationId": "get_enrollment",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnrollmentToken"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnrollmentInfo"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
+    "/v1/auth/enrollments/passkeys": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Start registering a passkey with a link.",
+        "operationId": "start_enrollment",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartEnrollment"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyChallenge"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "That name is taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
+    "/v1/auth/enrollments/passkeys/complete": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Finish: the passkey is registered, the link used up (an invite's user\nmade, in its org and project), and this browser signed in.",
+        "operationId": "finish_enrollment",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FinishEnrollment"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignedIn"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The credential didn't verify",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
     "/v1/auth/identities": {
       "get": {
         "tags": [
@@ -4999,6 +5154,163 @@
         ]
       }
     },
+    "/v1/orgs/{org}/invites": {
+      "get": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "The org's pending invites.",
+        "operationId": "list_invites",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "The org's ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Invite"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:admin"
+        ]
+      },
+      "post": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "Invite someone by email to the org, and optionally a project in it. The\nresponse's link is the invite: send it to them. A sensitive action.",
+        "operationId": "create_invite",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "The org's ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateInvite"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Invite"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A user has that email",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:admin"
+        ]
+      }
+    },
+    "/v1/orgs/{org}/invites/{id}": {
+      "delete": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "Withdraw a pending invite.",
+        "operationId": "revoke_invite",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "The org's ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Withdrawn"
+          },
+          "404": {
+            "description": "No such pending invite",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:admin"
+        ]
+      }
+    },
     "/v1/orgs/{org}/leave": {
       "post": {
         "tags": [
@@ -7910,6 +8222,58 @@
         ]
       }
     },
+    "/v1/users/{user}/recovery-links": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "A recovery link for a user who lost every passkey and device: a cluster\nadmin's, or an owner's of a shared org they're in. A sensitive action.",
+        "operationId": "create_recovery_link",
+        "parameters": [
+          {
+            "name": "user",
+            "in": "path",
+            "description": "The user's ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoveryLink"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
     "/v1/version": {
       "get": {
         "tags": [
@@ -8505,6 +8869,38 @@
           "broken"
         ]
       },
+      "CreateInvite": {
+        "type": "object",
+        "required": [
+          "email"
+        ],
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A project of the org to add them to, by ID or name."
+          },
+          "project_role": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Their role there: `owner`, `editor` (default) or `viewer`."
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Their org role: `admin`, `member` (default) or `viewer`."
+          }
+        }
+      },
       "CreateMachine": {
         "type": "object",
         "required": [
@@ -8914,6 +9310,72 @@
           "expired"
         ]
       },
+      "EnrollmentInfo": {
+        "type": "object",
+        "description": "What an invite or recovery link is for.",
+        "required": [
+          "kind",
+          "expires_at"
+        ],
+        "properties": {
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`invite` or `recovery`."
+          },
+          "org": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "user": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A recovery link's user."
+          }
+        }
+      },
+      "EnrollmentToken": {
+        "type": "object",
+        "required": [
+          "token"
+        ],
+        "properties": {
+          "token": {
+            "type": "string"
+          }
+        }
+      },
       "Environment": {
         "oneOf": [
           {
@@ -8952,6 +9414,46 @@
           }
         ],
         "description": "What a machine boots."
+      },
+      "FinishEnrollment": {
+        "type": "object",
+        "required": [
+          "token",
+          "challenge",
+          "credential"
+        ],
+        "properties": {
+          "browser": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How the browser appears in the session list."
+          },
+          "challenge": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "credential": {
+            "type": "object"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The passkey's name."
+          },
+          "token": {
+            "type": "string"
+          },
+          "user_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
       },
       "Fork": {
         "type": "object",
@@ -9849,6 +10351,64 @@
           "url": {
             "type": "string",
             "description": "Install the app here; GitHub returns to the app's setup URL with the\ninstallation and `state`."
+          }
+        }
+      },
+      "Invite": {
+        "type": "object",
+        "description": "An invite (§18.3). `link` and `url` only when it's made: the link is\nits secret.",
+        "required": [
+          "id",
+          "email",
+          "role",
+          "created_at",
+          "expires_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "email": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "link": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`/enroll#<token>`, on the UI."
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "project_role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "type": "string"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`https://<ui_hostname>/enroll#<token>`, with a UI hostname."
           }
         }
       },
@@ -10877,6 +11437,29 @@
           "codex_auth": {}
         }
       },
+      "RecoveryLink": {
+        "type": "object",
+        "description": "A recovery link (§18.3): shown once.",
+        "required": [
+          "link",
+          "expires_at"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "link": {
+            "type": "string"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "RegisterPasskey": {
         "type": "object",
         "required": [
@@ -11380,6 +11963,24 @@
           "name": {
             "type": "string",
             "description": "Shown to the approver and in the device list."
+          }
+        }
+      },
+      "StartEnrollment": {
+        "type": "object",
+        "required": [
+          "token"
+        ],
+        "properties": {
+          "token": {
+            "type": "string"
+          },
+          "user_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "An invite's new user's name. Default: the email."
           }
         }
       },

@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod control;
+pub mod enrollments;
 pub mod inference;
 pub mod integrations;
 pub mod leader;
