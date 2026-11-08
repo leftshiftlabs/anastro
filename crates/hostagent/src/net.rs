@@ -246,6 +246,15 @@ mod linux {
             );
             Ok(())
         }
+
+        /// The firewall is loaded.
+        pub async fn present(&self) -> bool {
+            Command::new("nft")
+                .args(["list", "table", "inet", super::TABLE])
+                .output()
+                .await
+                .is_ok_and(|o| o.status.success())
+        }
     }
 
     async fn link_exists(name: &str) -> bool {

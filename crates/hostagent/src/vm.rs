@@ -262,8 +262,10 @@ impl Manager {
             if alive {
                 tracing::info!(machine = %m.id, "adopted a running VM");
                 m.tapped.store(true, Ordering::Relaxed);
+                let generation = m.record.lock().expect("record").generation;
                 m.set(|s| {
                     s.state = ObservedState::Running;
+                    s.generation = generation;
                     s.last_activity = Some(OffsetDateTime::now_utc());
                 });
             } else {
@@ -411,6 +413,20 @@ impl Manager {
     /// Hold every machine to its record, as the last heartbeat left it: a VM
     /// that exits comes back while the control plane is out of reach.
     pub fn refresh(self: &Arc<Self>) {
+        // Restarting nftables.service flushes every table, ours included.
+        #[cfg(target_os = "linux")]
+        if self.settings.net.is_some() {
+            let this = self.clone();
+            tokio::spawn(async move {
+                let net = this.settings.net.as_ref().expect("checked");
+                if !net.present().await {
+                    tracing::warn!("the machines' firewall was gone; loading it again");
+                    if let Err(e) = this.firewall().await {
+                        tracing::error!(error = format!("{e:#}"), "loading the machines' firewall");
+                    }
+                }
+            });
+        }
         let machines: Vec<_> = self
             .machines
             .lock()
