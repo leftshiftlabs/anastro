@@ -28,7 +28,9 @@ provider = "local"
 path     = "/var/lib/anastro-objects/workspaces"
 
 [filesystem]
-enabled = true
+# On, the node needs dwfs/lease_signing_key (in secrets.age): nix/tests/single.py
+# would have to unseal it right after the install, before apid can start.
+enabled = false
 store   = "workspaces"
 
 [filesystem.keys]
