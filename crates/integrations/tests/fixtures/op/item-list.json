@@ -1,0 +1,23 @@
+[
+  {
+    "id": "u3i5vgv6xugmyvv4ufw2ccqv2e",
+    "title": "Stripe test",
+    "version": 2,
+    "vault": { "id": "q2kfmnwnbqbjmqb3ss7fw4rkpu", "name": "Anastro – acme" },
+    "category": "API_CREDENTIAL",
+    "last_edited_by": "XHB3LDXJ2BFZPNJPQVIFZT7PEQ",
+    "created_at": "2026-03-02T10:20:00Z",
+    "updated_at": "2026-04-01T09:00:00Z",
+    "additional_information": "sk_test_…"
+  },
+  {
+    "id": "3ex4d7aw5wnjbyqvhxzt6fuajq",
+    "title": "api .env",
+    "version": 1,
+    "vault": { "id": "q2kfmnwnbqbjmqb3ss7fw4rkpu", "name": "Anastro – acme" },
+    "category": "SECURE_NOTE",
+    "tags": ["dev"],
+    "created_at": "2026-03-02T10:21:00Z",
+    "updated_at": "2026-03-02T10:21:00Z"
+  }
+]

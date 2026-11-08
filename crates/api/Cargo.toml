@@ -12,6 +12,7 @@ anastro-api-types.workspace = true
 anastro-config.workspace = true
 anastro-db.workspace = true
 anastro-inference.workspace = true
+anastro-integrations.workspace = true
 anastro-dwfs-control.workspace = true
 anastro-iroh-transport.workspace = true
 anastro-objstore.workspace = true
@@ -37,6 +38,7 @@ utoipa-axum.workspace = true
 utoipa-scalar.workspace = true
 
 [dev-dependencies]
+anastro-integrations = { workspace = true, features = ["fake"] }
 tower.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 futures = "0.3"

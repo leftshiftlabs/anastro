@@ -143,6 +143,7 @@ dependencies = [
  "anastro-dwfs-engine",
  "anastro-fakehost",
  "anastro-inference",
+ "anastro-integrations",
  "anastro-iroh-transport",
  "anastro-objstore",
  "anastro-scheduler",
@@ -314,6 +315,7 @@ dependencies = [
  "pty-process",
  "rustix",
  "serde_json",
+ "time",
  "tokio",
  "tokio-vsock",
 ]
@@ -339,6 +341,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "toml 1.1.8+spec-1.1.0",
  "tracing",
  "uuid",
 ]
@@ -358,6 +361,36 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "time",
+ "uuid",
+]
+
+[[package]]
+name = "anastro-integrations"
+version = "0.1.0"
+dependencies = [
+ "anastro-integrations",
+ "anyhow",
+ "axum",
+ "chacha20poly1305",
+ "clap",
+ "data-encoding",
+ "getrandom 0.4.3",
+ "hkdf 0.12.4",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tower",
+ "tracing",
  "uuid",
 ]
 
@@ -502,6 +535,7 @@ dependencies = [
  "anastro-dwfs-control",
  "anastro-hostagent",
  "anastro-inference",
+ "anastro-integrations",
  "anastro-iroh-transport",
  "anastro-keyd",
  "anastro-scheduler",

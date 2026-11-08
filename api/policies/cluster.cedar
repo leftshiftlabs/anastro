@@ -4,6 +4,10 @@
 permit (principal, action == Action::"abort_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("add_project_repo:project:owner")
+permit (principal, action == Action::"add_project_repo", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
+
 @id("approve_device_login:authenticated")
 permit (principal, action == Action::"approve_device_login", resource)
 when { principal is User || principal is ServiceAccount };
@@ -28,6 +32,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal is Thread, action == Action::"bash", resource)
 when { resource has project_editor && principal in resource.project_editor };
 
+@id("bind_secret:project:owner")
+permit (principal, action == Action::"bind_secret", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
+
 @id("checkpoint_machine:project:editor")
 permit (principal, action == Action::"checkpoint_machine", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -38,6 +46,13 @@ when { resource has project_editor && principal in resource.project_editor };
 
 @id("cluster_audit:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"cluster_audit", resource);
+
+@id("connect_onepassword:org:member")
+permit (principal, action == Action::"connect_onepassword", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_member && principal in resource.org_member };
+
+@id("convert_github_app_manifest:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"convert_github_app_manifest", resource);
 
 @id("cordon_host:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"cordon_host", resource);
@@ -86,6 +101,14 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"decide_approval", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("decide_secret_approval:project:editor")
+permit (principal, action == Action::"decide_secret_approval", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("decide_secret_save:project:editor")
+permit (principal, action == Action::"decide_secret_save", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("delete_org:org:owner")
 permit (principal, action == Action::"delete_org", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_owner && principal in resource.org_owner };
@@ -121,6 +144,10 @@ when { resource has project_editor && principal in resource.project_editor };
 @id("device_login_status:public")
 permit (principal, action == Action::"device_login_status", resource);
 
+@id("disconnect_onepassword:org:member")
+permit (principal, action == Action::"disconnect_onepassword", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_member && principal in resource.org_member };
+
 @id("fork_thread:project:editor")
 permit (principal, action == Action::"fork_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -130,6 +157,18 @@ permit (principal in Role::"cluster:admin", action == Action::"fs_reindex", reso
 
 @id("fs_status:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"fs_status", resource);
+
+@id("get_git_settings:org:viewer")
+permit (principal, action == Action::"get_git_settings", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_viewer && principal in resource.org_viewer };
+
+@id("get_github_app:authenticated")
+permit (principal, action == Action::"get_github_app", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("get_github_user:authenticated")
+permit (principal, action == Action::"get_github_user", resource)
+when { principal is User || principal is ServiceAccount };
 
 @id("get_host:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"get_host", resource);
@@ -149,6 +188,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("get_machine:thread:project:viewer")
 permit (principal is Thread, action == Action::"get_machine", resource)
 when { resource has project_viewer && principal in resource.project_viewer };
+
+@id("get_op_item:org:member")
+permit (principal, action == Action::"get_op_item", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_member && principal in resource.org_member };
 
 @id("get_org:org:viewer")
 permit (principal, action == Action::"get_org", resource)
@@ -173,8 +216,17 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"get_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
+@id("github_setup:public")
+permit (principal, action == Action::"github_setup", resource);
+
+@id("github_webhook:public")
+permit (principal, action == Action::"github_webhook", resource);
+
 @id("health:public")
 permit (principal, action == Action::"health", resource);
+
+@id("import_github_app:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"import_github_app", resource);
 
 @id("inference_anthropic_messages:public")
 permit (principal, action == Action::"inference_anthropic_messages", resource);
@@ -194,9 +246,21 @@ permit (principal, action == Action::"inference_responses", resource);
 @id("inference_usage:public")
 permit (principal, action == Action::"inference_usage", resource);
 
+@id("install_github_app:org:admin")
+permit (principal, action == Action::"install_github_app", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
+
 @id("leave_org:org:viewer")
 permit (principal, action == Action::"leave_org", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_viewer && principal in resource.org_viewer };
+
+@id("link_github_installation:org:admin")
+permit (principal, action == Action::"link_github_installation", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
+
+@id("link_github_user:authenticated")
+permit (principal, action == Action::"link_github_user", resource)
+when { principal is User || principal is ServiceAccount };
 
 @id("link_inference_account:authenticated")
 permit (principal, action == Action::"link_inference_account", resource)
@@ -208,6 +272,9 @@ permit (principal in Role::"cluster:admin", action == Action::"list_all_orgs", r
 @id("list_devices:authenticated")
 permit (principal, action == Action::"list_devices", resource)
 when { principal is User || principal is ServiceAccount };
+
+@id("list_github_installations:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"list_github_installations", resource);
 
 @id("list_hosts:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"list_hosts", resource);
@@ -230,6 +297,18 @@ permit (principal in Role::"thread", action == Action::"list_machines", resource
 @id("list_nodes:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"list_nodes", resource);
 
+@id("list_op_connections:org:member")
+permit (principal, action == Action::"list_op_connections", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_member && principal in resource.org_member };
+
+@id("list_op_items:org:member")
+permit (principal, action == Action::"list_op_items", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_member && principal in resource.org_member };
+
+@id("list_org_github_installations:org:viewer")
+permit (principal, action == Action::"list_org_github_installations", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_viewer && principal in resource.org_viewer };
+
 @id("list_org_members:org:viewer")
 permit (principal, action == Action::"list_org_members", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_viewer && principal in resource.org_viewer };
@@ -246,6 +325,14 @@ when { principal is User || principal is ServiceAccount };
 permit (principal, action == Action::"list_project_members", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
+@id("list_project_repos:project:viewer")
+permit (principal, action == Action::"list_project_repos", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
+@id("list_project_secrets:project:viewer")
+permit (principal, action == Action::"list_project_secrets", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
 @id("list_project_service_accounts:project:viewer")
 permit (principal, action == Action::"list_project_service_accounts", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
@@ -253,6 +340,14 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("list_projects:authenticated")
 permit (principal, action == Action::"list_projects", resource)
 when { principal is User || principal is ServiceAccount };
+
+@id("list_secret_approvals:project:editor")
+permit (principal, action == Action::"list_secret_approvals", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("list_secret_saves:project:editor")
+permit (principal, action == Action::"list_secret_saves", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 @id("list_threads:project:viewer")
 permit (principal, action == Action::"list_threads", resource)
@@ -277,6 +372,14 @@ permit (principal in Role::"agents", action == Action::"mint_thread_token", reso
 permit (principal, action == Action::"org_audit", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
+@id("put_git_settings:org:admin")
+permit (principal, action == Action::"put_git_settings", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
+
+@id("put_secret_settings:project:owner")
+permit (principal, action == Action::"put_secret_settings", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
+
 @id("reauth_inference_account:authenticated")
 permit (principal, action == Action::"reauth_inference_account", resource)
 when { principal is User || principal is ServiceAccount };
@@ -291,6 +394,10 @@ when { (principal is User || principal is ServiceAccount) && resource has org_ad
 
 @id("remove_project_member:project:owner")
 permit (principal, action == Action::"remove_project_member", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
+
+@id("remove_project_repo:project:owner")
+permit (principal, action == Action::"remove_project_repo", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
 @id("rename_org:org:owner")
@@ -376,6 +483,13 @@ when { resource has project_editor && principal in resource.project_editor };
 @id("start_device_login:public")
 permit (principal, action == Action::"start_device_login", resource);
 
+@id("start_github_app_manifest:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"start_github_app_manifest", resource);
+
+@id("start_github_user_link:authenticated")
+permit (principal, action == Action::"start_github_user_link", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("steer_thread:project:editor")
 permit (principal, action == Action::"steer_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -396,12 +510,28 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"thread_events", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
+@id("unbind_secret:project:owner")
+permit (principal, action == Action::"unbind_secret", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
+
 @id("uncordon_host:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"uncordon_host", resource);
+
+@id("unlink_github_installation:org:admin")
+permit (principal, action == Action::"unlink_github_installation", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
+
+@id("unlink_github_user:authenticated")
+permit (principal, action == Action::"unlink_github_user", resource)
+when { principal is User || principal is ServiceAccount };
 
 @id("update_inference_account:authenticated")
 permit (principal, action == Action::"update_inference_account", resource)
 when { principal is User || principal is ServiceAccount };
+
+@id("update_op_connection:org:member")
+permit (principal, action == Action::"update_op_connection", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_member && principal in resource.org_member };
 
 @id("version:public")
 permit (principal, action == Action::"version", resource);

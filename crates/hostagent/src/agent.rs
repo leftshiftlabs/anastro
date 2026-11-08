@@ -36,6 +36,8 @@ pub struct Agent {
     /// all: the control-plane nodes the proof names and the last heartbeat's
     /// `trusted`.
     pub trusted: watch::Sender<EndpointSet>,
+    /// The current session's client, for requests on machines' behalf (§19).
+    pub link: Arc<crate::secrets::ControlLink>,
 }
 
 /// Why a session with a control-plane node ended.
@@ -143,6 +145,7 @@ impl Agent {
                 Err(e) => return End::Failed(e.context("registering")),
             };
         tracing::info!(node = cp.name, host_id = %registered.host_id, "registered");
+        self.link.set(Some(client.clone()));
         loop {
             let interval = match self.heartbeat(&client, proof, registered.host_id).await {
                 Ok(next) => next,
@@ -193,7 +196,7 @@ fn is_unknown(e: &anyhow::Error) -> bool {
     })
 }
 
-async fn call<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
+pub(crate) async fn call<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
     client: &Client,
     path: &str,
     body: &Req,

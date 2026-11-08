@@ -11,6 +11,8 @@
 //! - [`guest`]: the host agent and the guest agent, over vsock.
 //! - [`lease`] and [`dwfs_key`]: DWFS lease tokens, and the key provider
 //!   runners unwrap keys with (`dwfs-key/1`, §13.13).
+//! - [`secrets`]: git credentials and secrets for machines, on
+//!   `anastro/agent/1` and from inside the guest (§19).
 //!
 //! Both iroh protocols carry HTTP/1.1 over each QUIC bidirectional stream, as
 //! `anastro/api/1` does (§5.3), with JSON bodies.
@@ -19,6 +21,7 @@ pub mod dwfs_key;
 pub mod dwfsd;
 pub mod guest;
 pub mod lease;
+pub mod secrets;
 
 use std::collections::BTreeMap;
 

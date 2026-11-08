@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod control;
 pub mod inference;
+pub mod integrations;
 pub mod leader;
 pub mod machines;
 pub mod orgs;

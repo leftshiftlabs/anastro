@@ -9,6 +9,15 @@ publish.workspace = true
 name = "anastro-guest"
 path = "src/main.rs"
 
+# Git's credential helper and the secret saver in every machine (§19.3, §19.7).
+[[bin]]
+name = "git-credential-anastro"
+path = "src/bin/git-credential-anastro.rs"
+
+[[bin]]
+name = "anastro-secret"
+path = "src/bin/anastro-secret.rs"
+
 # Boots the guest image under Cloud Hypervisor and checks the agent (`just kvm-test`).
 [[bin]]
 name = "anastro-guest-kvm-check"
@@ -18,6 +27,7 @@ path = "src/bin/kvm-check.rs"
 anastro-agent-proto = { workspace = true, features = ["tokio"] }
 anyhow.workspace = true
 serde_json.workspace = true
+time.workspace = true
 tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

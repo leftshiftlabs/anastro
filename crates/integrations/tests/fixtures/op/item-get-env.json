@@ -1,0 +1,13 @@
+{
+  "id": "3ex4d7aw5wnjbyqvhxzt6fuajq",
+  "title": "api .env",
+  "version": 1,
+  "vault": { "id": "q2kfmnwnbqbjmqb3ss7fw4rkpu", "name": "Anastro – acme" },
+  "category": "SECURE_NOTE",
+  "tags": ["dev"],
+  "created_at": "2026-03-02T10:21:00Z",
+  "updated_at": "2026-03-02T10:21:00Z",
+  "fields": [
+    { "id": "notesPlain", "type": "STRING", "purpose": "NOTES", "label": "notesPlain", "value": "DATABASE_URL=postgres://app:hunter2@db/app\nREDIS_URL=redis://cache\n", "reference": "op://Anastro – acme/api .env/notesPlain" }
+  ]
+}

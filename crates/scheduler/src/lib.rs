@@ -26,15 +26,15 @@ pub mod place;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anastro_config::Schedule;
 use anastro_api_types::dwfs::LeaseMode;
+use anastro_config::Schedule;
 use anastro_db::Db;
 use anastro_db::leader::{self, Leadership};
 use anastro_db::machines::{self as db, HostChange};
+use dwfs_control::catalog;
 use dwfs_control::gc::GcOptions;
 use dwfs_control::store::ObjectStore;
 use time::OffsetDateTime;
-use dwfs_control::catalog;
 use uuid::Uuid;
 
 pub use place::{Candidate, Need, place as choose};

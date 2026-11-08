@@ -1,0 +1,523 @@
+//! Git credentials and secrets for this host's machines (§19.3, §19.6): what
+//! the host agent asks `apid` for on a machine's behalf, holds in memory, and
+//! hands the machine just in time.
+//!
+//! - At each start of a machine (its first command after a boot) the host
+//!   agent sends `apid` the workspace's `[[secret]]` declarations and gets
+//!   the values back: env secrets go into every process it starts there,
+//!   file secrets into the workspace's local layer (§13.5), and every value
+//!   into the machine's scrub set. It asks again every `recheck_secs`, with
+//!   the version it holds, so revocations land without reading 1Password.
+//! - Machines ask for git credentials on vsock port
+//!   [`HOST_PORT`](anastro_agent_proto::secrets::HOST_PORT), which reaches the
+//!   machine's own socket here: kept in memory until shortly before they
+//!   expire, never written into the workspace.
+//! - A machine that stops loses its values and file secrets.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anastro_agent_proto::ObservedState;
+use anastro_agent_proto::secrets::{
+    DeclaredSecret, GitCredential, GitCredentialRequest, HOST_PORT, HostReply, HostRequest,
+    MachineSecrets, SaveSecret, SecretTarget, SecretsRequest, host_socket,
+};
+use anastro_iroh_transport::Client;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::scrub;
+use crate::vm::{Machine, Manager};
+
+/// The session with `apid` the agent keeps, for calls outside heartbeats.
+#[derive(Default)]
+pub struct ControlLink {
+    client: Mutex<Option<Client>>,
+}
+
+impl ControlLink {
+    pub fn set(&self, client: Option<Client>) {
+        *self.client.lock().expect("link") = client;
+    }
+
+    pub async fn call<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &Req,
+    ) -> anyhow::Result<Resp> {
+        let client = self
+            .client
+            .lock()
+            .expect("link")
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("no control-plane node is reachable"))?;
+        crate::agent::call(&client, path, body).await
+    }
+}
+
+/// Where answers come from: `apid` in production, a stand-in in tests.
+pub trait Source: Send + Sync + 'static {
+    fn secrets<'a>(
+        &'a self,
+        machine: Uuid,
+        req: &'a SecretsRequest,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<MachineSecrets>>;
+    fn git_credential<'a>(
+        &'a self,
+        machine: Uuid,
+        req: &'a GitCredentialRequest,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<GitCredential>>;
+    fn save<'a>(
+        &'a self,
+        machine: Uuid,
+        req: &'a SaveSecret,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<anastro_agent_proto::secrets::SecretSaved>>;
+}
+
+impl Source for ControlLink {
+    fn secrets<'a>(
+        &'a self,
+        machine: Uuid,
+        req: &'a SecretsRequest,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<MachineSecrets>> {
+        Box::pin(async move {
+            self.call(&format!("/v1/agent/machines/{machine}/secrets"), req)
+                .await
+        })
+    }
+
+    fn git_credential<'a>(
+        &'a self,
+        machine: Uuid,
+        req: &'a GitCredentialRequest,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<GitCredential>> {
+        Box::pin(async move {
+            self.call(&format!("/v1/agent/machines/{machine}/git-credential"), req)
+                .await
+        })
+    }
+
+    fn save<'a>(
+        &'a self,
+        machine: Uuid,
+        req: &'a SaveSecret,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<anastro_agent_proto::secrets::SecretSaved>>
+    {
+        Box::pin(async move {
+            self.call(&format!("/v1/agent/machines/{machine}/secrets/save"), req)
+                .await
+        })
+    }
+}
+
+/// What a machine was given for its current boot.
+struct Delivered {
+    boot_count: u64,
+    boot: Uuid,
+    version: Option<String>,
+    /// Git identity, and the env secrets by variable.
+    env: BTreeMap<String, String>,
+    /// Workspace-relative paths of the file secrets written.
+    files: Vec<String>,
+    scrub: scrub::Shared,
+    checked: Option<Instant>,
+    recheck: Duration,
+}
+
+/// What a command in the machine runs with.
+pub struct Session {
+    pub env: BTreeMap<String, String>,
+    pub scrub: scrub::Shared,
+}
+
+/// Git credentials kept for a machine, by `host/owner/repo`.
+type Credentials = HashMap<String, GitCredential>;
+
+pub struct Delivery {
+    source: Arc<dyn Source>,
+    workspaces: PathBuf,
+    machines: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<Delivered>>>>,
+    credentials: Mutex<HashMap<Uuid, Credentials>>,
+}
+
+/// A credential is reused until this long before it expires.
+const CREDENTIAL_MARGIN: time::Duration = time::Duration::minutes(5);
+
+impl Delivery {
+    pub fn new(source: Arc<dyn Source>, workspaces: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            source,
+            workspaces,
+            machines: Mutex::default(),
+            credentials: Mutex::default(),
+        })
+    }
+
+    fn workspace(&self, id: Uuid) -> PathBuf {
+        self.workspaces.join(id.to_string())
+    }
+
+    /// The machine's environment and scrub set for a command, asking `apid`
+    /// first if this is a new boot or it's time to check again. Without
+    /// `apid`, a running machine keeps what it has.
+    pub async fn session(&self, m: &Machine) -> Session {
+        let entry = self
+            .machines
+            .lock()
+            .expect("machines")
+            .entry(m.id)
+            .or_insert_with(|| {
+                Arc::new(tokio::sync::Mutex::new(Delivered {
+                    boot_count: u64::MAX,
+                    boot: Uuid::nil(),
+                    version: None,
+                    env: BTreeMap::new(),
+                    files: Vec::new(),
+                    scrub: scrub::Shared::default(),
+                    checked: None,
+                    recheck: Duration::ZERO,
+                }))
+            })
+            .clone();
+        let mut d = entry.lock().await;
+        if d.boot_count != m.boots() {
+            self.clear(m.id, &mut d);
+            d.boot_count = m.boots();
+            d.boot = Uuid::now_v7();
+            d.checked = None;
+        }
+        if d.checked.is_none_or(|t| t.elapsed() >= d.recheck) {
+            self.refresh(m.id, &mut d).await;
+        }
+        Session {
+            env: d.env.clone(),
+            scrub: d.scrub.clone(),
+        }
+    }
+
+    async fn refresh(&self, id: Uuid, d: &mut Delivered) {
+        let req = SecretsRequest {
+            boot: d.boot,
+            declared: declared(&self.workspace(id)),
+            have: d.version.clone(),
+        };
+        let got = match self.source.secrets(id, &req).await {
+            Ok(got) => got,
+            Err(e) => {
+                tracing::warn!(machine = %id, error = format!("{e:#}"), "asking for the machine's secrets");
+                d.checked = Some(Instant::now());
+                d.recheck = Duration::from_secs(10);
+                return;
+            }
+        };
+        d.checked = Some(Instant::now());
+        d.recheck = Duration::from_secs(got.recheck_secs.clamp(1, 3600));
+        for w in &got.withheld {
+            tracing::info!(machine = %id, name = w.name, reason = ?w.reason, detail = w.detail, "secret withheld");
+        }
+        if got.unchanged {
+            return;
+        }
+        self.clear(id, d);
+        d.version = Some(got.version);
+        let mut patterns = scrub::Patterns::default();
+        d.env = got.env;
+        for s in got.secrets {
+            patterns.add(&s.name, &s.value);
+            match s.target {
+                SecretTarget::Env { var } => {
+                    d.env.insert(var, s.value);
+                }
+                SecretTarget::File { path, mode } => {
+                    match write_file(&self.workspace(id), &path, mode, &s.value) {
+                        Ok(()) => d.files.push(path),
+                        Err(e) => {
+                            tracing::warn!(machine = %id, path, error = format!("{e:#}"), "writing a file secret")
+                        }
+                    }
+                }
+            }
+        }
+        *d.scrub.write().expect("patterns") = patterns;
+        tracing::info!(machine = %id, env = d.env.len(), files = d.files.len(), "delivered the machine's secrets");
+    }
+
+    /// Drop the values and remove the file secrets.
+    fn clear(&self, id: Uuid, d: &mut Delivered) {
+        for path in d.files.drain(..) {
+            let _ = std::fs::remove_file(self.workspace(id).join(path));
+        }
+        d.env.clear();
+        d.version = None;
+        // Output already in flight keeps being scrubbed of the old values.
+        self.credentials.lock().expect("credentials").remove(&id);
+    }
+
+    /// Machines that stopped or went: their values and files go (§19.6).
+    pub fn release_stopped(&self, manager: &Manager) {
+        let gone: Vec<_> = {
+            let machines = self.machines.lock().expect("machines");
+            machines
+                .iter()
+                .filter(|(id, _)| {
+                    manager
+                        .get(**id)
+                        .is_none_or(|m| m.state() != ObservedState::Running)
+                })
+                .map(|(id, d)| (*id, d.clone()))
+                .collect()
+        };
+        for (id, d) in gone {
+            if let Ok(mut d) = d.try_lock() {
+                self.clear(id, &mut d);
+                tracing::info!(machine = %id, "released the machine's secrets");
+            }
+            self.machines.lock().expect("machines").remove(&id);
+        }
+    }
+
+    /// A machine's own request on its host port.
+    pub async fn answer(&self, m: &Machine, req: HostRequest) -> HostReply {
+        let error = |e: anyhow::Error| HostReply::Error {
+            message: format!("{e:#}"),
+        };
+        match req {
+            HostRequest::GitCredential(req) => {
+                let key = credential_key(&req);
+                let now = OffsetDateTime::now_utc();
+                let cached = self
+                    .credentials
+                    .lock()
+                    .expect("credentials")
+                    .get(&m.id)
+                    .and_then(|c| c.get(&key))
+                    .filter(|c| c.expires_at - CREDENTIAL_MARGIN > now)
+                    .cloned();
+                if let Some(c) = cached {
+                    return HostReply::GitCredential(c);
+                }
+                match self.source.git_credential(m.id, &req).await {
+                    Ok(c) => {
+                        self.credentials
+                            .lock()
+                            .expect("credentials")
+                            .entry(m.id)
+                            .or_default()
+                            .insert(key, c.clone());
+                        HostReply::GitCredential(c)
+                    }
+                    Err(e) => error(e),
+                }
+            }
+            HostRequest::GitReject(req) => {
+                if let Some(c) = self.credentials.lock().expect("credentials").get_mut(&m.id) {
+                    c.remove(&credential_key(&req));
+                }
+                HostReply::Done
+            }
+            HostRequest::SaveSecret(mut req) => {
+                // Scrubbed from now on, whatever apid makes of it, and out
+                // of the command shown on the approval card.
+                let session = self.session(m).await;
+                {
+                    let mut patterns = session.scrub.write().expect("patterns");
+                    patterns.add(&req.name, &req.value);
+                    req.command = req.command.map(|c| {
+                        String::from_utf8_lossy(&patterns.scrub(c.as_bytes())).into_owned()
+                    });
+                }
+                match self.source.save(m.id, &req).await {
+                    Ok(saved) => HostReply::Saved(saved),
+                    Err(e) => error(e),
+                }
+            }
+        }
+    }
+}
+
+fn credential_key(req: &GitCredentialRequest) -> String {
+    let path = req
+        .path
+        .as_deref()
+        .unwrap_or("")
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
+    let mut parts = path.split('/');
+    let owner = parts.next().unwrap_or("");
+    let repo = parts.next().unwrap_or("").trim_end_matches(".git");
+    format!("{}/{owner}/{repo}", req.host.to_ascii_lowercase())
+}
+
+/// The workspace's `[[secret]]`s (§19.5); none if `.dwfs.toml` doesn't parse.
+pub fn declared(workspace: &Path) -> Vec<DeclaredSecret> {
+    #[derive(serde::Deserialize)]
+    struct File {
+        #[serde(default)]
+        secret: Vec<DeclaredSecret>,
+    }
+    let Ok(text) = std::fs::read_to_string(workspace.join(".dwfs.toml")) else {
+        return Vec::new();
+    };
+    match toml::from_str::<File>(&text) {
+        Ok(f) => f.secret,
+        Err(e) => {
+            tracing::warn!(workspace = %workspace.display(), error = %e, "reading .dwfs.toml's [[secret]]s");
+            Vec::new()
+        }
+    }
+}
+
+/// A file secret, inside the workspace, with its mode from the start.
+fn write_file(workspace: &Path, rel: &str, mode: u32, value: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    anyhow::ensure!(
+        !rel.starts_with('/')
+            && !rel
+                .split('/')
+                .any(|p| p.is_empty() || p == "." || p == ".."),
+        "{rel:?} isn't inside the workspace"
+    );
+    let path = workspace.join(rel);
+    let dir = path.parent().unwrap_or(workspace);
+    std::fs::create_dir_all(dir)?;
+    // The machine owns the workspace: not through a directory symlink it
+    // left there to point outside it. Creating exclusively doesn't follow
+    // one in the file's own place.
+    anyhow::ensure!(
+        dir.canonicalize()?.starts_with(workspace.canonicalize()?),
+        "{rel:?} leads outside the workspace"
+    );
+    let _ = std::fs::remove_file(&path);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&path)?;
+    f.write_all(value.as_bytes())?;
+    Ok(())
+}
+
+/// Each machine's host port: a Unix socket beside its vsock socket, only
+/// Cloud Hypervisor's user can reach, served while the machine exists.
+pub async fn serve_host_ports(
+    manager: Arc<Manager>,
+    delivery: Arc<Delivery>,
+    owner: Option<(u32, u32)>,
+) {
+    let mut listening: HashMap<Uuid, tokio::task::JoinHandle<()>> = HashMap::new();
+    loop {
+        let machines = manager.machines();
+        listening.retain(|id, task| {
+            let keep = machines.iter().any(|m| m.id == *id) && !task.is_finished();
+            if !keep {
+                task.abort();
+            }
+            keep
+        });
+        for m in machines {
+            if listening.contains_key(&m.id) || !m.dir().exists() {
+                continue;
+            }
+            let path = host_socket(&m.vsock(), HOST_PORT);
+            match bind(&path, owner) {
+                Ok(listener) => {
+                    let delivery = delivery.clone();
+                    listening.insert(
+                        m.id,
+                        tokio::spawn(async move { host_port(listener, m, delivery).await }),
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(machine = %m.id, error = format!("{e:#}"), "binding the machine's host port")
+                }
+            }
+        }
+        delivery.release_stopped(&manager);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+fn bind(path: &Path, owner: Option<(u32, u32)>) -> anyhow::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::remove_file(path);
+    let listener = tokio::net::UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    if let Some((uid, gid)) = owner {
+        std::os::unix::fs::chown(path, Some(uid), Some(gid))?;
+    }
+    Ok(listener)
+}
+
+async fn host_port(listener: tokio::net::UnixListener, m: Arc<Machine>, delivery: Arc<Delivery>) {
+    use anastro_agent_proto::guest::{read_frame, write_frame};
+    loop {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let (m, delivery) = (m.clone(), delivery.clone());
+        tokio::spawn(async move {
+            let reply = match read_frame::<HostRequest>(&mut stream).await {
+                Ok(Some(req)) => delivery.answer(&m, req).await,
+                Ok(None) => return,
+                Err(e) => HostReply::Error {
+                    message: format!("bad request: {e}"),
+                },
+            };
+            m.touch();
+            let _ = write_frame(&mut stream, &reply).await;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declarations_and_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(declared(dir.path()).is_empty());
+        std::fs::write(
+            dir.path().join(".dwfs.toml"),
+            "format = 1\n[[secret]]\nname = \"K\"\nenv = \"K\"\n[[secret]]\nname = \"e\"\npath = \".env\"\nmode = \"0600\"\n",
+        )
+        .unwrap();
+        let d = declared(dir.path());
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[1].path.as_deref(), Some(".env"));
+
+        write_file(dir.path(), "config/.env", 0o640, "A=1").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(dir.path().join("config/.env")).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o640);
+        assert!(write_file(dir.path(), "../x", 0o600, "").is_err());
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("out")).unwrap();
+        assert!(write_file(dir.path(), "out/.env", 0o600, "x").is_err());
+        assert!(!outside.path().join(".env").exists());
+        std::os::unix::fs::symlink("/nonexistent", dir.path().join("link")).unwrap();
+        write_file(dir.path(), "link", 0o600, "x").unwrap();
+        assert!(
+            !std::fs::symlink_metadata(dir.path().join("link"))
+                .unwrap()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn credential_keys_name_the_repository() {
+        let req = |path: &str| GitCredentialRequest {
+            protocol: "https".into(),
+            host: "GitHub.com".into(),
+            path: Some(path.into()),
+        };
+        assert_eq!(credential_key(&req("Acme/API.git")), "github.com/acme/api");
+        assert_eq!(
+            credential_key(&req("acme/api/info/refs")),
+            "github.com/acme/api"
+        );
+    }
+}

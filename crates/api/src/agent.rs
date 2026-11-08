@@ -67,6 +67,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/v1/agent/register", post(register))
         .route("/v1/agent/heartbeat", post(heartbeat))
+        .merge(crate::cluster::integrations::agent_router())
 }
 
 pub fn app(state: AppState) -> Router {

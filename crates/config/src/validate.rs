@@ -361,6 +361,20 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
         }
     }
 
+    let op = &cfg.integrations.onepassword;
+    if op.cache.as_deref().is_some_and(|c| c != "machine") {
+        err(
+            "integrations.onepassword.cache",
+            "\"machine\" is the only cache: values live for the machine's current start".into(),
+        );
+    }
+    if !op.connect_url.is_empty() && !op.connect_url.starts_with("https://") {
+        err(
+            "integrations.onepassword.connect_url",
+            "a 1Password Connect server is reached over https://".into(),
+        );
+    }
+
     let schedules = [
         (
             "backup.policy.base_backup",

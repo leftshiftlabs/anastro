@@ -5,6 +5,7 @@ mod exec;
 mod fs;
 mod hosts;
 pub mod inference;
+pub mod integrations;
 mod machines;
 mod nodes;
 mod orgs;
@@ -34,6 +35,8 @@ use crate::{ApiError, AppState};
         (name = "machines", description = "Machines: sandboxes with their own workspace (§14)"),
         (name = "hosts", description = "Worker hosts machines run on"),
         (name = "threads", description = "Threads: conversations run by the agents sidecar (§14)"),
+        (name = "integrations", description = "The GitHub App, repositories and git settings (§19.1, §19.2)"),
+        (name = "secrets", description = "Secrets from 1Password: connections, bindings, approvals, saves (§19.4–§19.7)"),
     ),
     components(schemas(anastro_api_types::Problem))
 )]
@@ -49,6 +52,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(fs::router())
         .merge(machines::router())
         .merge(threads::router())
+        .merge(integrations::router())
 }
 
 pub(crate) fn db(state: &AppState) -> Result<&Db, ApiError> {

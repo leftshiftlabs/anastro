@@ -32,8 +32,9 @@ enum Role {
     Secretd,
     /// Built-in DWFS key provider.
     Keyd(anastro_keyd::Args),
-    /// 1Password resolver.
-    Opd,
+    /// 1Password resolver: reads and saves project secrets with the org's
+    /// service account tokens, for apid only (§19.4).
+    Opd(Box<anastro_integrations::opd::server::Args>),
     /// iroh relay for enrolled endpoints, behind Cloudflare Tunnel (§11.3).
     Relay(relay::Args),
     /// Worker host agent: runs machines as Cloud Hypervisor microVMs (§2.3).
@@ -57,17 +58,18 @@ async fn main() -> anyhow::Result<()> {
         Role::Keyd(args) => anastro_keyd::run(args, shutdown_signal()).await,
         Role::Schedd(args) => schedd::run(args).await,
         Role::Hostagent(args) => anastro_hostagent::run(*args).await,
+        Role::Opd(args) => anastro_integrations::opd::server::run(*args).await,
         other => {
             let name = match other {
                 Role::Secretd => "secretd",
-                Role::Opd => "opd",
                 Role::Dwfsd => "dwfsd",
                 Role::Apid(_)
                 | Role::Relay(_)
                 | Role::Machined(_)
                 | Role::Keyd(_)
                 | Role::Schedd(_)
-                | Role::Hostagent(_) => {
+                | Role::Hostagent(_)
+                | Role::Opd(_) => {
                     unreachable!()
                 }
             };

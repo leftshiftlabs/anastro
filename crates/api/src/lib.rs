@@ -40,6 +40,9 @@ pub struct AppState {
     /// `[pidurable] steer_grace`: how long a bash call whose caller went away
     /// has between SIGINT and SIGKILL (§14.6). Default 5 s.
     pub steer_grace: Option<std::time::Duration>,
+    /// The GitHub App and 1Password through `opd` (§19); None without
+    /// `integrations/kek`.
+    pub integrations: Option<Arc<cluster::integrations::Integrations>>,
 }
 
 pub struct ServeOptions {

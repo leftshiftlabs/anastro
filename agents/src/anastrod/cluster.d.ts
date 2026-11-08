@@ -561,6 +561,163 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/integrations/github/app": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The cluster's GitHub App, if it has one. */
+        get: operations["get_github_app"];
+        /**
+         * Register an app made by hand: its ID and private key, and for user links
+         *     and webhooks its client ID, client secret and webhook secret.
+         */
+        put: operations["import_github_app"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/integrations/github/app/conversions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Finish the manifest flow with GitHub's code: the new app's key and
+         *     secrets go into the cluster's store.
+         */
+        post: operations["convert_github_app_manifest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/integrations/github/app/manifest": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start GitHub's app-manifest flow (§19.1): post the manifest from a
+         *     browser, and GitHub sends it back to `redirect_url` with a code.
+         */
+        post: operations["start_github_app_manifest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/integrations/github/installations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Every installation of the app, as GitHub reports them now, and the org
+         *     each belongs to.
+         */
+        get: operations["list_github_installations"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/integrations/github/setup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * GitHub's setup redirect after an install, carrying the state the install
+         *     started with: that state, not the browser, says which org it's for.
+         */
+        get: operations["github_setup"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/integrations/github/user": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Your linked GitHub account. */
+        get: operations["get_github_user"];
+        put?: never;
+        /** Finish linking with GitHub's code and the state the link started with. */
+        post: operations["link_github_user"];
+        delete: operations["unlink_github_user"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/integrations/github/user/authorize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start linking your GitHub account through the app's user authorization. */
+        post: operations["start_github_user_link"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/integrations/github/webhook": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Webhooks from GitHub (§19.1), signed with the app's webhook secret:
+         *     installation changes, and pull request and check events, which become
+         *     events (§6.7).
+         */
+        post: operations["github_webhook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/machines": {
         parameters: {
             query?: never;
@@ -867,6 +1024,81 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/orgs/{org}/git": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The org's git identity and branch policy (§19.2). */
+        get: operations["get_git_settings"];
+        put: operations["put_git_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/orgs/{org}/github/install": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Where an org admin installs the app for this org: GitHub returns to the
+         *     app's setup URL with the installation and the state, which links it.
+         */
+        post: operations["install_github_app"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/orgs/{org}/github/installations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The org's installations: its git access (§19.1). */
+        get: operations["list_org_github_installations"];
+        put?: never;
+        /**
+         * Link an installation to the org, with the state its install began with;
+         *     cluster admins may link any installation that isn't another org's.
+         */
+        post: operations["link_github_installation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/orgs/{org}/github/installations/{installation}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Unlink an installation: the org's projects lose its repositories. */
+        delete: operations["unlink_github_installation"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/orgs/{org}/leave": {
         parameters: {
             query?: never;
@@ -916,6 +1148,82 @@ export interface paths {
         post?: never;
         /** Remove a user from the org and its projects. */
         delete: operations["remove_org_member"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/orgs/{org}/secrets/connections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The org's connections, and your personal ones; never tokens. */
+        get: operations["list_op_connections"];
+        put?: never;
+        /**
+         * Connect a 1Password service account (§19.4): an org connection (org
+         *     admins), or a personal one for your own threads and machines.
+         */
+        post: operations["connect_onepassword"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/orgs/{org}/secrets/connections/{connection}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Disconnect: its bindings go with it, and machines lose those secrets at
+         *     their next check (§19.6). Delete the service account in 1Password too.
+         */
+        delete: operations["disconnect_onepassword"];
+        options?: never;
+        head?: never;
+        /** Change which vaults the org may use, and the write vault. */
+        patch: operations["update_op_connection"];
+        trace?: never;
+    };
+    "/v1/orgs/{org}/secrets/connections/{connection}/vaults/{vault}/items": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The binding picker: items in an enabled vault, by name. */
+        get: operations["list_op_items"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/orgs/{org}/secrets/connections/{connection}/vaults/{vault}/items/{item}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** An item's fields, by name, each with its reference. */
+        get: operations["get_op_item"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -1012,6 +1320,178 @@ export interface paths {
         put: operations["set_project_member"];
         post?: never;
         delete: operations["remove_project_member"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/repos": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The repositories the project uses. */
+        get: operations["list_project_repos"];
+        put?: never;
+        /** Add a repository from the org's installations, read-only or read-write. */
+        post: operations["add_project_repo"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/repos/{owner}/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove a repository: machines' next git requests for it fail, and the
+         *     tokens they hold are revoked.
+         */
+        delete: operations["remove_project_repo"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/secret-approvals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Machines waiting for a binding's approval. */
+        get: operations["list_secret_approvals"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/secret-approvals/{approval}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve or deny a machine's use of a binding. People only: never the
+         *     thread whose machine asks (§18.6).
+         */
+        post: operations["decide_secret_approval"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/secret-saves": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** What agents saved, newest first: the approval cards (§19.7). */
+        get: operations["list_secret_saves"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/secret-saves/{save}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve a pending save, optionally renamed or sent to another enabled
+         *     vault of its connection, or reject it (its value is dropped).
+         */
+        post: operations["decide_secret_save"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/secret-settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * `[secrets]` for the project (§19.7): whether agents may save, and whether
+         *     a save waits for approval.
+         */
+        put: operations["put_secret_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/secrets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The project's secrets: names, sources and when each was last resolved,
+         *     the names machines need that aren't bound, and its settings. Never values.
+         */
+        get: operations["list_project_secrets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/secrets/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Bind a name to a 1Password field (§19.5). The field must exist; its value
+         *     isn't read.
+         */
+        put: operations["bind_secret"];
+        post?: never;
+        delete: operations["unbind_secret"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1369,6 +1849,38 @@ export interface components {
     schemas: {
         /** @enum {string} */
         AccountStatus: "active" | "needs_reauth" | "limited" | "not_eligible" | "revoked";
+        AddRepo: {
+            /** @description `owner/name`. */
+            repo: string;
+            write?: boolean;
+        };
+        /** @description GitHub's one-time code from the manifest flow's redirect. */
+        AppConversion: {
+            code: string;
+            state: string;
+        };
+        /** @description Post `manifest` (as the form field `manifest`) to `post_url` from a browser. */
+        AppManifest: {
+            manifest: unknown;
+            post_url: string;
+            state: string;
+        };
+        /** @description `POST /v1/integrations/github/app/manifest`: start the manifest flow. */
+        AppManifestRequest: {
+            /** @description Ask for administration: write, so Anastro can set up branch rulesets. */
+            administration?: boolean;
+            /**
+             * @description Register the app under this GitHub organization; default: the
+             *     signed-in GitHub user.
+             */
+            github_org?: string | null;
+            name?: string | null;
+            /**
+             * @description Where GitHub sends the browser back with `code` and `state` (the UI,
+             *     or `anastroctl`'s loopback listener).
+             */
+            redirect_url: string;
+        };
         Approval: {
             args: Record<string, never>;
             decided_by?: string | null;
@@ -1410,6 +1922,13 @@ export interface components {
             subject: string;
             /** @description `audit.request` for a request; `org.member.added`, ... for a change. */
             type: string;
+        };
+        AuthorizeRequest: {
+            redirect_uri?: string | null;
+        };
+        AuthorizeUrl: {
+            state: string;
+            url: string;
         };
         /**
          * @description `text/event-stream` events of a bash call: `output` events, then one
@@ -1478,6 +1997,17 @@ export interface components {
             /** Format: int32 */
             signal?: number | null;
         };
+        BindSecret: {
+            approval?: components["schemas"]["Approval"];
+            /**
+             * Format: uuid
+             * @description Which connection resolves it; default: the org's only one that has
+             *     the vault enabled.
+             */
+            connection?: string | null;
+            /** @description `op://vault/item[/section]/field`. */
+            reference: string;
+        };
         Branch: {
             /** Format: int64 */
             conversation_id: number;
@@ -1495,7 +2025,28 @@ export interface components {
             fs_id: string;
         };
         /** @enum {string} */
+        CommitSigning: "verified" | "unsigned";
+        /** @enum {string} */
         ComponentStatus: "ok" | "down" | "disabled";
+        /**
+         * @description `anastroctl secrets connect-1password`: the token comes in once and is
+         *     never shown again.
+         */
+        ConnectOnePassword: {
+            label?: string | null;
+            /** @description Only for the caller's own threads and machines. */
+            personal?: boolean;
+            token: string;
+            /**
+             * @description The vaults the org may use, by name or ID; default: every vault the
+             *     token sees.
+             */
+            vaults?: string[] | null;
+            /** @description The vault agents save to (§19.7); it must be enabled. */
+            write_vault?: string | null;
+        };
+        /** @enum {string} */
+        ConnectionStatus: "active" | "broken";
         CreateMachine: {
             /**
              * Format: int32
@@ -1589,10 +2140,20 @@ export interface components {
         };
         /** @enum {string} */
         CreatorKind: "user" | "thread" | "service_account";
+        Decide: {
+            approve: boolean;
+        };
         DecideApproval: {
             decision: components["schemas"]["Decision"];
             /** @description Always allow this command (or action) in the project. Project owners only. */
             remember?: boolean;
+        };
+        /** @description Approve (optionally renamed, or to another enabled write vault) or reject. */
+        DecideSave: {
+            approve: boolean;
+            name?: string | null;
+            /** @description A vault of the same connection, by name or ID. */
+            vault?: string | null;
         };
         /** @enum {string} */
         Decision: "approve" | "deny";
@@ -1674,6 +2235,69 @@ export interface components {
             /** Format: date-time */
             revoked_at?: string | null;
         };
+        /** @enum {string} */
+        GitAuthor: "user" | "bot" | "fixed";
+        /** @enum {string} */
+        GitCommitter: "bot" | "author";
+        /** @description An org's git identity and branch policy (§19.2). */
+        GitSettings: {
+            author: components["schemas"]["GitAuthor"];
+            author_email?: string | null;
+            /** @description With `author = fixed`. */
+            author_name?: string | null;
+            branch_prefix: string;
+            committer: components["schemas"]["GitCommitter"];
+            signing: components["schemas"]["CommitSigning"];
+            /**
+             * @description Templates appended to commit messages: `{user.name}`,
+             *     `{user.github_email}`, `{thread.id}`, `{machine.name}`.
+             */
+            trailers: string[];
+        };
+        /** @description The cluster's GitHub App (§19.1). */
+        GithubApp: {
+            /** Format: int64 */
+            app_id: number;
+            /** @description `<slug>[bot]`, the default committer. */
+            bot: string;
+            bot_email?: string | null;
+            /** Format: date-time */
+            created_at: string;
+            html_url: string;
+            name: string;
+            owner?: string | null;
+            slug: string;
+            /** @description Users can link their GitHub accounts (the app has a client secret). */
+            user_authorization: boolean;
+            /** @description GitHub sends webhooks (the app has a webhook secret). */
+            webhooks: boolean;
+        };
+        GithubInstallation: {
+            account: string;
+            /** @description `Organization` or `User`. */
+            account_type: string;
+            /** Format: int64 */
+            id: number;
+            /**
+             * Format: uuid
+             * @description The Anastro org it belongs to; none until an org admin links it.
+             */
+            org?: string | null;
+            removed: boolean;
+            /** @description `all` or `selected`. */
+            repository_selection: string;
+            suspended: boolean;
+        };
+        /** @description A user's linked GitHub account. */
+        GithubUserLink: {
+            /** @description The account's no-reply address, used as the commit email. */
+            email: string;
+            /** Format: int64 */
+            github_id: number;
+            /** Format: date-time */
+            linked_at: string;
+            login: string;
+        };
         Health: {
             database: components["schemas"]["ComponentStatus"];
             status: components["schemas"]["HealthStatus"];
@@ -1720,6 +2344,16 @@ export interface components {
         };
         /** @enum {string} */
         HostState: "ready" | "unreachable" | "lost";
+        /** @description An app registered by hand. */
+        ImportApp: {
+            /** Format: int64 */
+            app_id: number;
+            client_id?: string | null;
+            client_secret?: string | null;
+            /** @description PEM. */
+            private_key: string;
+            webhook_secret?: string | null;
+        };
         /** @description An inference account linked to an org (§17.1). Never carries credentials. */
         InferenceAccount: {
             /** @description The provider's account ID (ChatGPT account for `codex-oauth`). */
@@ -1777,6 +2411,14 @@ export interface components {
             user_code: string;
             verification_uri: string;
         };
+        InstallUrl: {
+            state: string;
+            /**
+             * @description Install the app here; GitHub returns to the app's setup URL with the
+             *     installation and `state`.
+             */
+            url: string;
+        };
         IssuedToken: {
             /** Format: date-time */
             expires_at: string;
@@ -1804,6 +2446,15 @@ export interface components {
             /** @description Org ID or name; default: your personal org, or your only one. */
             org?: string | null;
         };
+        /**
+         * @description Link an installation to an org: with the `state` its install started
+         *     with, or as a cluster admin.
+         */
+        LinkInstallation: {
+            /** Format: int64 */
+            installation_id: number;
+            state?: string | null;
+        };
         /** @description What linking or re-authenticating did. */
         LinkOutcome: {
             account: components["schemas"]["InferenceAccount"];
@@ -1813,6 +2464,10 @@ export interface components {
             login: components["schemas"]["InferenceLogin"];
             /** @enum {string} */
             state: "pending";
+        };
+        LinkUser: {
+            code: string;
+            state: string;
         };
         /** @enum {string} */
         LoginStatus: "pending" | "linked" | "expired" | "failed";
@@ -1948,6 +2603,49 @@ export interface components {
             /** Format: date-time */
             registered_at: string;
         };
+        /** @description A 1Password connection (§19.4), without its token. */
+        OpConnection: {
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            id: string;
+            label: string;
+            /** Format: uuid */
+            org: string;
+            status: components["schemas"]["ConnectionStatus"];
+            status_detail?: string | null;
+            /**
+             * Format: uuid
+             * @description The user a personal connection belongs to.
+             */
+            user?: string | null;
+            vaults: components["schemas"]["OpVault"][];
+            write_vault?: string | null;
+        };
+        OpField: {
+            id: string;
+            label: string;
+            /** @description `op://…` for this field. */
+            reference: string;
+            section?: string | null;
+        };
+        /** @description An item, by name; the binding picker never shows values (§19.5). */
+        OpItem: {
+            category: string;
+            id: string;
+            title: string;
+        };
+        OpItemFields: {
+            category: string;
+            fields: components["schemas"]["OpField"][];
+            id: string;
+            title: string;
+        };
+        OpVault: {
+            enabled: boolean;
+            id: string;
+            name: string;
+        };
         Org: {
             /** Format: date-time */
             created_at: string;
@@ -1984,11 +2682,28 @@ export interface components {
             /** Format: uuid */
             org_id: string;
         };
+        /** @description A repository a project uses (§19.1). */
+        ProjectRepo: {
+            /** Format: date-time */
+            added_at: string;
+            /** Format: int64 */
+            installation_id: number;
+            /** @description `owner/name`. */
+            repo: string;
+            /** @description Read-write; otherwise tokens are read-only. */
+            write: boolean;
+        };
         /**
          * @description A role in a project (§18.5).
          * @enum {string}
          */
         ProjectRole: "owner" | "editor" | "viewer";
+        /** @description `anastroctl secrets list`: names, sources, last resolved; never values. */
+        ProjectSecrets: {
+            bindings: components["schemas"]["SecretBinding"][];
+            needed: components["schemas"]["SecretNeed"][];
+            settings: components["schemas"]["SecretSettings"];
+        };
         /**
          * @description `POST /v1/inference/accounts/{id}/reauth`: a new API key, a Codex login to
          *     import, or neither for a new device code.
@@ -2031,6 +2746,79 @@ export interface components {
              */
             previous_conversation_id: number;
             thread: components["schemas"]["ThreadDetail"];
+        };
+        /** @enum {string} */
+        SaveApproval: "always" | "none";
+        /** @enum {string} */
+        SaveStatus: "pending_approval" | "queued" | "saved" | "failed" | "rejected";
+        /** @description A machine waiting for a binding's approval. */
+        SecretApproval: {
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            machine: string;
+            name: string;
+            status: components["schemas"]["ApprovalStatus"];
+        };
+        /** @description Where a declared secret comes from (§19.5). */
+        SecretBinding: {
+            approval: components["schemas"]["Approval"];
+            /** Format: uuid */
+            connection: string;
+            /** @description Bound to an item Anastro created when an agent saved it. */
+            created_item: boolean;
+            /** Format: date-time */
+            last_resolved_at?: string | null;
+            name: string;
+            reference: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        /** @description A name a machine declared that the project hasn't bound. */
+        SecretNeed: {
+            /** Format: date-time */
+            last_seen: string;
+            name: string;
+        };
+        /**
+         * @description A secret an agent saved (§19.7). The approval card shows this, never the
+         *     value.
+         */
+        SecretSave: {
+            /** Format: uuid */
+            acting_as: string;
+            bind: boolean;
+            /** @description The command that produced it, as the machine reported it. */
+            command?: string | null;
+            /** Format: uuid */
+            connection: string;
+            /** Format: date-time */
+            created_at: string;
+            error?: string | null;
+            host?: string | null;
+            /** Format: uuid */
+            id: string;
+            kind: string;
+            /** Format: uuid */
+            machine?: string | null;
+            name: string;
+            reference?: string | null;
+            replace: boolean;
+            /** Format: date-time */
+            saved_at?: string | null;
+            status: components["schemas"]["SaveStatus"];
+            /** Format: uuid */
+            thread?: string | null;
+            title: string;
+            vault: string;
+        };
+        /** @description `[secrets]` of a project (§19.7). */
+        SecretSettings: {
+            /** @description Agents may save secrets. */
+            allow_save: boolean;
+            save_approval: components["schemas"]["SaveApproval"];
         };
         SendMessage: {
             message: string;
@@ -2176,6 +2964,13 @@ export interface components {
              */
             daily_token_budget?: number | null;
             label?: string | null;
+        };
+        UpdateConnection: {
+            label?: string | null;
+            /** @description The enabled vaults, by name or ID. */
+            vaults?: string[] | null;
+            /** @description Name or ID; empty to have none. */
+            write_vault?: string | null;
         };
         UsageEntry: {
             /** Format: uuid */
@@ -3417,6 +4212,352 @@ export interface operations {
             };
         };
     };
+    get_github_app: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubApp"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    import_github_app: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportApp"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubApp"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    convert_github_app_manifest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AppConversion"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubApp"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    start_github_app_manifest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AppManifestRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppManifest"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_github_installations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubInstallation"][];
+                };
+            };
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    github_setup: {
+        parameters: {
+            query?: {
+                installation_id?: number;
+                setup_action?: string;
+                state?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Linked */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_github_user: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubUserLink"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    link_github_user: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LinkUser"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubUserLink"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    unlink_github_user: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    start_github_user_link: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AuthorizeRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthorizeUrl"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    github_webhook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": string;
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     list_machines: {
         parameters: {
             query?: {
@@ -4263,6 +5404,186 @@ export interface operations {
             };
         };
     };
+    get_git_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID or name */
+                org: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitSettings"];
+                };
+            };
+        };
+    };
+    put_git_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID or name */
+                org: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GitSettings"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitSettings"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    install_github_app: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID or name */
+                org: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InstallUrl"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_org_github_installations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID or name */
+                org: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubInstallation"][];
+                };
+            };
+        };
+    };
+    link_github_installation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID or name */
+                org: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LinkInstallation"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubInstallation"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Another org has it */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    unlink_github_installation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID or name */
+                org: string;
+                installation: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     leave_org: {
         parameters: {
             query?: never;
@@ -4398,6 +5719,216 @@ export interface operations {
             };
             /** @description They're the last owner */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_op_connections: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID or name */
+                org: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpConnection"][];
+                };
+            };
+        };
+    };
+    connect_onepassword: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID or name */
+                org: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectOnePassword"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpConnection"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description 1Password refused the token */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    disconnect_onepassword: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID or name */
+                org: string;
+                connection: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_op_connection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID or name */
+                org: string;
+                connection: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateConnection"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpConnection"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_op_items: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID or name */
+                org: string;
+                connection: string;
+                vault: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpItem"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_op_item: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID or name */
+                org: string;
+                connection: string;
+                vault: string;
+                item: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpItemFields"];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4705,6 +6236,331 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_project_repos: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectRepo"][];
+                };
+            };
+        };
+    };
+    add_project_repo: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddRepo"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectRepo"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    remove_project_repo: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                owner: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_secret_approvals: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecretApproval"][];
+                };
+            };
+        };
+    };
+    decide_secret_approval: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                approval: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Decide"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecretApproval"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_secret_saves: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecretSave"][];
+                };
+            };
+        };
+    };
+    decide_secret_save: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                save: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DecideSave"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecretSave"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    put_secret_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SecretSettings"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecretSettings"];
+                };
+            };
+        };
+    };
+    list_project_secrets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectSecrets"];
+                };
+            };
+        };
+    };
+    bind_secret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BindSecret"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecretBinding"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    unbind_secret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
             204: {
                 headers: {
                     [name: string]: unknown;

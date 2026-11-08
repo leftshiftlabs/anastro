@@ -3,8 +3,11 @@
 //! vsock. Its init mode ([`init`]) is PID 1 itself: it mounts the root as an
 //! overlay, the workspace from virtiofs, and keeps the agent running.
 //!
-//! [`testvm`] boots the guest image under Cloud Hypervisor for tests.
+//! [`host`] is what programs in the machine ask its host agent for: git
+//! credentials and saving secrets (§19). [`testvm`] boots the guest image
+//! under Cloud Hypervisor for tests.
 
+pub mod host;
 pub mod term;
 pub mod testvm;
 pub mod text;
