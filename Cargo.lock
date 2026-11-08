@@ -196,6 +196,7 @@ dependencies = [
  "hex",
  "hkdf 0.12.4",
  "libc",
+ "lru",
  "object_store",
  "parking_lot",
  "postcard",

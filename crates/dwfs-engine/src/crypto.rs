@@ -182,7 +182,10 @@ impl MetaKeys {
         }
         let (nonce, ct) = sealed.split_at(NONCE_LEN);
         Aes256Gcm::new(self.enc.expose().into())
-            .decrypt(&Nonce::from(<[u8; NONCE_LEN]>::try_from(nonce).unwrap()), Payload { msg: ct, aad })
+            .decrypt(
+                &Nonce::from(<[u8; NONCE_LEN]>::try_from(nonce).unwrap()),
+                Payload { msg: ct, aad },
+            )
             .map_err(|_| Error::corrupt("metadata failed authentication (wrong lineage key?)"))
     }
 }
@@ -403,8 +406,16 @@ mod tests {
             wrapped: &w,
         };
         assert_eq!(p.unwrap(req(KeyKind::Lmk, org, lin)).await.unwrap(), lmk);
-        assert!(p.unwrap(req(KeyKind::Lmk, org, Uuid::new_v4())).await.is_err());
+        assert!(
+            p.unwrap(req(KeyKind::Lmk, org, Uuid::new_v4()))
+                .await
+                .is_err()
+        );
         assert!(p.unwrap(req(KeyKind::Ock, org, lin)).await.is_err());
-        assert!(p.unwrap(req(KeyKind::Lmk, Uuid::new_v4(), lin)).await.is_err());
+        assert!(
+            p.unwrap(req(KeyKind::Lmk, Uuid::new_v4(), lin))
+                .await
+                .is_err()
+        );
     }
 }

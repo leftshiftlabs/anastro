@@ -782,9 +782,18 @@ mod tests {
 
     const SALT: [u8; 32] = [9; 32];
 
-    fn build(m: &mut MemNodes, root: &ChildRef, changes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> Applied {
-        let c = changes.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        let src = MemNodes { nodes: m.nodes.clone() };
+    fn build(
+        m: &mut MemNodes,
+        root: &ChildRef,
+        changes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    ) -> Applied {
+        let c = changes
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let src = MemNodes {
+            nodes: m.nodes.clone(),
+        };
         apply(&src, &SALT, root, c, m).unwrap()
     }
 
@@ -814,7 +823,13 @@ mod tests {
 
     fn batches() -> impl Strategy<Value = Vec<Vec<(Vec<u8>, Option<Vec<u8>>)>>> {
         prop::collection::vec(
-            prop::collection::vec((key(), prop::option::weighted(0.7, prop::collection::vec(any::<u8>(), 0..40))), 0..200),
+            prop::collection::vec(
+                (
+                    key(),
+                    prop::option::weighted(0.7, prop::collection::vec(any::<u8>(), 0..40)),
+                ),
+                0..200,
+            ),
             1..6,
         )
     }
@@ -935,10 +950,18 @@ mod tests {
             .collect();
         let a = build(&mut m, &empty, &all);
         let n = m.load(&a.root).unwrap();
-        assert!(n.level >= 2, "50k entries make a tree of height {}", n.level);
+        assert!(
+            n.level >= 2,
+            "50k entries make a tree of height {}",
+            n.level
+        );
         let one: BTreeMap<_, _> = [(25_000u32.to_be_bytes().to_vec(), Some(vec![2u8; 40]))].into();
         let b = build(&mut m, &a.root, &one);
-        assert!(b.added.len() <= 2 * (n.level as usize + 1), "added {}", b.added.len());
+        assert!(
+            b.added.len() <= 2 * (n.level as usize + 1),
+            "added {}",
+            b.added.len()
+        );
         assert_eq!(b.added.len(), b.removed.len());
     }
 
@@ -948,15 +971,43 @@ mod tests {
         let node = Node {
             level: 1,
             entries: vec![
-                (b"a".to_vec(), Val::Child(ChildRef { id: NodeId([1; 32]), loc: Some(NodeLoc { pack: PackSlot::Open(4), offset: 10, len: 20 }) })),
-                (b"b".to_vec(), Val::Child(ChildRef { id: NodeId([2; 32]), loc: Some(NodeLoc { pack: PackSlot::Id(p), offset: 1, len: 2 }) })),
-                (b"c".to_vec(), Val::Child(ChildRef { id: NodeId([5; 32]), loc: None })),
+                (
+                    b"a".to_vec(),
+                    Val::Child(ChildRef {
+                        id: NodeId([1; 32]),
+                        loc: Some(NodeLoc {
+                            pack: PackSlot::Open(4),
+                            offset: 10,
+                            len: 20,
+                        }),
+                    }),
+                ),
+                (
+                    b"b".to_vec(),
+                    Val::Child(ChildRef {
+                        id: NodeId([2; 32]),
+                        loc: Some(NodeLoc {
+                            pack: PackSlot::Id(p),
+                            offset: 1,
+                            len: 2,
+                        }),
+                    }),
+                ),
+                (
+                    b"c".to_vec(),
+                    Val::Child(ChildRef {
+                        id: NodeId([5; 32]),
+                        loc: None,
+                    }),
+                ),
             ],
         };
         let own = PackId([4; 32]);
         let bytes = node.encode(Some(4), &|_| None);
         let back = Node::decode(&bytes, Some(own)).unwrap();
-        let Val::Child(c) = &back.entries[0].1 else { panic!() };
+        let Val::Child(c) = &back.entries[0].1 else {
+            panic!()
+        };
         assert_eq!(c.loc.unwrap().pack, PackSlot::Id(own));
         assert_eq!(back.entries[1], node.entries[1]);
         assert_eq!(back.entries[2], node.entries[2]);
