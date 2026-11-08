@@ -330,3 +330,72 @@ fn upgrade_durations() {
         .collect();
     assert_eq!(paths, ["postgres.upgrade.rollback_window"]);
 }
+
+#[test]
+fn auth_rules() {
+    let base = "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"a\"]\n";
+    let parse = |auth: &str| -> Config { toml::from_str(&format!("{base}{auth}")).unwrap() };
+    let issues = |auth: &str| -> Vec<String> {
+        validate(&parse(auth)).into_iter().map(|i| i.path).collect()
+    };
+    let defaults = parse("[auth]\n");
+    assert!(defaults.auth.passkeys);
+    assert_eq!(defaults.auth.session_idle().as_secs(), 7200);
+    assert_eq!(defaults.auth.session_max().as_secs(), 7 * 86400);
+    assert_eq!(defaults.auth.step_up().as_secs(), 300);
+
+    let good = r#"
+        [auth]
+        session_idle = "30m"
+        session_max = "1d"
+        step_up = "2m"
+        [[auth.oidc]]
+        name = "okta"
+        issuer = "https://acme.okta.com/oauth2/default"
+        client_id = "x"
+        client_secret = "secret:auth/oidc/okta"
+        allowed_domains = ["acme.com"]
+        org = "acme"
+        auto_provision = { role = "member" }
+        role_mappings = [{ group = "admins", role = "org:admin" }, { group = "ops", role = "cluster:operator" }]
+    "#;
+    assert!(issues(good).is_empty(), "{:?}", issues(good));
+    assert!(anastro_config::required_secrets(&parse(good)).contains("auth/oidc/okta"));
+    let dev = "[[auth.oidc]]\nname = \"dev\"\nissuer = \"http://127.0.0.1:5556\"\nclient_id = \"x\"\nclient_secret = \"secret:auth/oidc/dev\"\n";
+    assert!(issues(dev).is_empty());
+
+    let bad = r#"
+        [auth]
+        session_idle = "8d"
+        step_up = "2h"
+        [[auth.oidc]]
+        name = "Google"
+        issuer = "http://accounts.google.com"
+        client_id = ""
+        client_secret = "secret:auth/oidc/google"
+        allowed_domains = ["@example.com"]
+        [[auth.oidc]]
+        name = "github"
+        issuer = "https://github.example.com"
+        client_id = "x"
+        client_secret = "secret:auth/oidc/github"
+        auto_provision = { role = "owner" }
+        role_mappings = [{ group = "a", role = "org:admin" }, { group = "", role = "root" }]
+    "#;
+    assert_eq!(
+        issues(bad),
+        [
+            "auth.session_idle",
+            "auth.step_up",
+            "auth.oidc[0].name",
+            "auth.oidc[0].issuer",
+            "auth.oidc[0].client_id",
+            "auth.oidc[0].allowed_domains",
+            "auth.oidc[1].auto_provision",
+            "auth.oidc[1].auto_provision.role",
+            "auth.oidc[1].role_mappings[0].role",
+            "auth.oidc[1].role_mappings[1].group",
+            "auth.oidc[1].role_mappings[1].role",
+        ]
+    );
+}

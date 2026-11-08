@@ -361,6 +361,8 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
         }
     }
 
+    auth(&cfg.auth, &mut err);
+
     let op = &cfg.integrations.onepassword;
     if op.cache.as_deref().is_some_and(|c| c != "machine") {
         err(
@@ -547,6 +549,140 @@ fn overlap(a: &crate::Store, b: &crate::Store) -> bool {
                 && nested(a.prefix(), b.prefix())
         }
     }
+}
+
+/// `[auth]` (§18.9): its durations, and each OIDC provider's issuer, domains
+/// and roles.
+fn auth(auth: &crate::Auth, err: &mut impl FnMut(&str, String)) {
+    let idle = duration("auth.session_idle", &auth.session_idle, &mut *err);
+    let max = duration("auth.session_max", &auth.session_max, &mut *err);
+    let step_up = duration("auth.step_up", &auth.step_up, &mut *err);
+    if let (Some(idle), Some(max)) = (idle, max)
+        && idle > max
+    {
+        err(
+            "auth.session_idle",
+            "longer than auth.session_max, so it never applies".into(),
+        );
+    }
+    for (path, d) in [
+        ("auth.session_idle", idle),
+        ("auth.session_max", max),
+        ("auth.step_up", step_up),
+    ] {
+        if d.is_some_and(|d| d < Duration::from_secs(30)) {
+            err(path, "at least 30s".into());
+        }
+    }
+    if step_up.is_some_and(|d| d > Duration::from_secs(3600)) {
+        err(
+            "auth.step_up",
+            "at most 1h: it is how fresh a sign-in must be".into(),
+        );
+    }
+
+    let mut names = std::collections::BTreeSet::new();
+    for (i, p) in auth.oidc.iter().enumerate() {
+        let at = |field: &str| format!("auth.oidc[{i}].{field}");
+        let slug = !p.name.is_empty()
+            && p.name.len() <= 40
+            && p.name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !p.name.starts_with('-')
+            && !p.name.ends_with('-');
+        if !slug {
+            err(
+                &at("name"),
+                format!(
+                    "{:?}: 1-40 lowercase letters, digits and inner dashes",
+                    p.name
+                ),
+            );
+        } else if !names.insert(p.name.as_str()) {
+            err(&at("name"), format!("{:?} names two providers", p.name));
+        }
+        if !oidc_issuer(&p.issuer) {
+            err(
+                &at("issuer"),
+                format!(
+                    "{:?}: an https:// URL without a query or fragment",
+                    p.issuer
+                ),
+            );
+        }
+        if p.client_id.trim().is_empty() {
+            err(&at("client_id"), "required".into());
+        }
+        for d in &p.allowed_domains {
+            let ok = d.contains('.')
+                && d.split('.').all(|label| {
+                    !label.is_empty()
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                });
+            if !ok {
+                err(
+                    &at("allowed_domains"),
+                    format!("{d:?} is not a lowercase domain like \"example.com\""),
+                );
+            }
+        }
+        if let Some(ap) = &p.auto_provision {
+            if p.allowed_domains.is_empty() {
+                err(
+                    &at("auto_provision"),
+                    "needs allowed_domains: only verified emails in them are provisioned".into(),
+                );
+            }
+            if !["admin", "member", "viewer"].contains(&ap.role.as_str()) {
+                err(
+                    &at("auto_provision.role"),
+                    format!("{:?}: one of admin, member, viewer", ap.role),
+                );
+            }
+        }
+        if p.group_claim.as_deref().is_some_and(str::is_empty) {
+            err(&at("group_claim"), "empty".into());
+        }
+        for (j, m) in p.role_mappings.iter().enumerate() {
+            let at = |field: &str| format!("auth.oidc[{i}].role_mappings[{j}].{field}");
+            if m.group.is_empty() {
+                err(&at("group"), "empty".into());
+            }
+            match m.role.split_once(':') {
+                Some(("org", r)) if ["owner", "admin", "member", "viewer"].contains(&r) => {
+                    if p.org.is_none() {
+                        err(&at("role"), "an org role needs the provider's org".into());
+                    }
+                }
+                Some(("cluster", r)) if ["admin", "operator", "viewer"].contains(&r) => {}
+                _ => err(
+                    &at("role"),
+                    format!("{:?}: org:<owner|admin|member|viewer> or cluster:<admin|operator|viewer>", m.role),
+                ),
+            }
+        }
+    }
+}
+
+/// `https://host[:port][/path]`, or plain `http://` to loopback for a local
+/// issuer in development.
+fn oidc_issuer(issuer: &str) -> bool {
+    let rest = if let Some(r) = issuer.strip_prefix("https://") {
+        r
+    } else if let Some(r) = issuer.strip_prefix("http://") {
+        let host = r.split(['/', ':']).next().unwrap_or_default();
+        if !matches!(host, "localhost" | "127.0.0.1") {
+            return false;
+        }
+        r
+    } else {
+        return false;
+    };
+    let host = rest.split(['/', ':']).next().unwrap_or_default();
+    !host.is_empty() && !rest.contains(['?', '#', ' ', '@'])
 }
 
 fn duration(path: &str, value: &str, err: &mut impl FnMut(&str, String)) -> Option<Duration> {

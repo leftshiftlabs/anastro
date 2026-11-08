@@ -754,33 +754,112 @@ impl Default for Ui {
     }
 }
 
+/// Web sign-in (§18.2, §18.9).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Auth {
     #[serde(default = "yes")]
     pub passkeys: bool,
+    /// A web session ends after this long unused.
+    #[serde(default = "default_session_idle")]
+    pub session_idle: String,
+    /// And this long after it started, however busy.
+    #[serde(default = "default_session_max")]
+    pub session_max: String,
+    /// How recent a passkey or OIDC sign-in must be for sensitive actions.
+    #[serde(default = "default_step_up")]
+    pub step_up: String,
     #[serde(default)]
     pub oidc: Vec<OidcProvider>,
+}
+
+fn default_session_idle() -> String {
+    "2h".into()
+}
+
+fn default_session_max() -> String {
+    "7d".into()
+}
+
+fn default_step_up() -> String {
+    "5m".into()
 }
 
 impl Default for Auth {
     fn default() -> Self {
         Self {
             passkeys: true,
+            session_idle: default_session_idle(),
+            session_max: default_session_max(),
+            step_up: default_step_up(),
             oidc: Vec::new(),
         }
     }
 }
 
+impl Auth {
+    pub fn session_idle(&self) -> std::time::Duration {
+        humantime::parse_duration(&self.session_idle)
+            .unwrap_or(std::time::Duration::from_secs(2 * 3600))
+    }
+
+    pub fn session_max(&self) -> std::time::Duration {
+        humantime::parse_duration(&self.session_max)
+            .unwrap_or(std::time::Duration::from_secs(7 * 86400))
+    }
+
+    pub fn step_up(&self) -> std::time::Duration {
+        humantime::parse_duration(&self.step_up).unwrap_or(std::time::Duration::from_secs(300))
+    }
+}
+
+/// An OpenID Connect provider users sign in with (§18.2).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OidcProvider {
+    /// 1–40 lowercase letters, digits and inner dashes.
     pub name: String,
     pub issuer: String,
     pub client_id: String,
     pub client_secret: SecretRef,
+    /// Email domains whose verified addresses sign in as the user with that
+    /// email, or provision one. Empty: an identity signs in only once its
+    /// user has linked it.
     #[serde(default)]
     pub allowed_domains: Vec<String>,
+    /// The org this provider's users join with `auto_provision.role`, and
+    /// where `org:*` role mappings apply.
+    #[serde(default)]
+    pub org: Option<String>,
+    /// Create users for verified emails in `allowed_domains` that have none.
+    #[serde(default)]
+    pub auto_provision: Option<AutoProvision>,
+    /// The ID token claim listing the user's groups. Default `groups`.
+    #[serde(default)]
+    pub group_claim: Option<String>,
+    #[serde(default)]
+    pub role_mappings: Vec<RoleMapping>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AutoProvision {
+    /// Their role in the provider's `org`. Default `member`.
+    #[serde(default = "default_provision_role")]
+    pub role: String,
+}
+
+fn default_provision_role() -> String {
+    "member".into()
+}
+
+/// Members of `group` get `role` (`org:<role>` in the provider's org, or
+/// `cluster:<role>`) when they sign in.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoleMapping {
+    pub group: String,
+    pub role: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
