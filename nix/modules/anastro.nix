@@ -676,8 +676,8 @@ in
         # Its key; machined reads the endpoint ID next to it.
         StateDirectory = "anastro-hostagent";
         StateDirectoryMode = "0755";
-        ProtectHome = true;
-        PrivateTmp = true;
+        # No mount namespace of its own (PrivateTmp, ProtectHome): the
+        # machines' units must see what it mounts at /var/lib/anastro-vms.
       };
     };
 
