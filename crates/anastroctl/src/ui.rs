@@ -8,9 +8,14 @@
 //! also name this listener as its `Host` (no DNS rebinding), and come from
 //! this origin: an `Origin` that isn't it, or a `Sec-Fetch-Site` other than
 //! `same-origin` or `none` (the address bar), is refused.
+//!
+//! The link names `localhost`, since passkeys and OIDC take no IP address as
+//! the relying party. Browsers resolve it to `::1` or `127.0.0.1`, so the
+//! proxy holds the port on both: whatever else held the other one would get
+//! the link and the cookie.
 
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -74,22 +79,47 @@ pub async fn ui(
         bail!("this device isn't signed in as a user; run `anastroctl login`");
     };
 
-    let listener = TcpListener::bind(listen)
-        .await
-        .with_context(|| format!("binding {listen}"))?;
-    let addr = listener.local_addr()?;
+    let mut listeners = bind(listen).await?;
+    let first = listeners.remove(0);
+    let addr = first.local_addr()?;
     let proxy = Arc::new(Proxy::new(addr, connect, Some(client))?);
     let link = proxy.link();
-    println!("the web UI as {name}, on http://{addr}/; Ctrl-C to stop");
+    println!(
+        "the web UI as {name}, on http://localhost:{}/; Ctrl-C to stop",
+        addr.port()
+    );
     println!("sign in (once) with {link}");
     if open {
         open_browser(&link);
     }
-    serve(proxy, listener, async {
+    for listener in listeners {
+        tokio::spawn(serve(proxy.clone(), listener, std::future::pending()));
+    }
+    serve(proxy, first, async {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await;
     Ok(())
+}
+
+/// `listen`, and the same port on the other loopback address, if this host
+/// has it.
+async fn bind(listen: SocketAddr) -> anyhow::Result<Vec<TcpListener>> {
+    let first = TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("binding {listen}"))?;
+    let port = first.local_addr()?.port();
+    let other: IpAddr = if listen.is_ipv4() {
+        Ipv6Addr::LOCALHOST.into()
+    } else {
+        Ipv4Addr::LOCALHOST.into()
+    };
+    let other = SocketAddr::new(other, port);
+    match TcpListener::bind(other).await {
+        Ok(l) => Ok(vec![first, l]),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => Ok(vec![first]),
+        Err(e) => Err(e).with_context(|| format!("binding {other}, which localhost also names")),
+    }
 }
 
 fn open_browser(url: &str) {
@@ -110,8 +140,8 @@ fn open_browser(url: &str) {
 }
 
 pub struct Proxy {
-    /// `Host` values that name this listener.
-    hosts: [String; 2],
+    /// `Host` values that name this listener; the first is the link's.
+    hosts: [String; 3],
     cookie: String,
     code: Mutex<Option<String>>,
     token: Mutex<Option<String>>,
@@ -136,7 +166,11 @@ fn same(a: &str, b: &str) -> bool {
 impl Proxy {
     pub fn new(addr: SocketAddr, connect: Connect, client: Option<Client>) -> anyhow::Result<Self> {
         Ok(Self {
-            hosts: [addr.to_string(), format!("localhost:{}", addr.port())],
+            hosts: [
+                format!("localhost:{}", addr.port()),
+                format!("127.0.0.1:{}", addr.port()),
+                format!("[::1]:{}", addr.port()),
+            ],
             cookie: format!("anastroctl_ui_{}", addr.port()),
             code: Mutex::new(Some(random()?)),
             token: Mutex::new(None),
@@ -492,8 +526,12 @@ mod tests {
         /// Follow the printed link; the cookie it sets.
         async fn sign_in(&self) -> String {
             let link = self.proxy.link();
-            let path = link.strip_prefix(&format!("http://{}", self.addr)).unwrap();
-            let (status, headers, _) = self.get(path, &[("sec-fetch-site", "none")]).await;
+            let base = format!("http://localhost:{}", self.addr.port());
+            let path = link.strip_prefix(&base).unwrap();
+            let host = base.strip_prefix("http://").unwrap();
+            let (status, headers, _) = self
+                .get(path, &[("sec-fetch-site", "none"), ("host", host)])
+                .await;
             assert_eq!(status, StatusCode::SEE_OTHER);
             assert_eq!(headers["location"], "/");
             let set = headers["set-cookie"].to_str().unwrap();
@@ -518,7 +556,9 @@ mod tests {
         let link = s.proxy.link();
         let cookie = s.sign_in().await;
         // The link works once.
-        let path = link.strip_prefix(&format!("http://{}", s.addr)).unwrap();
+        let path = link
+            .strip_prefix(&format!("http://localhost:{}", s.addr.port()))
+            .unwrap();
         assert_eq!(s.get(path, &[]).await.0, StatusCode::FORBIDDEN);
 
         let origin = format!("http://{}", s.addr);
@@ -538,12 +578,14 @@ mod tests {
         assert_eq!(seen["authorization"], false);
         assert_eq!(seen["origin"], false);
 
-        // localhost names this listener too.
-        let host = format!("localhost:{}", s.addr.port());
-        let (status, ..) = s
-            .get("/v1/auth/whoami", &[("cookie", &cookie), ("host", &host)])
-            .await;
-        assert_eq!(status, StatusCode::OK);
+        // localhost and both loopback addresses name this listener.
+        for host in ["localhost", "[::1]"] {
+            let host = format!("{host}:{}", s.addr.port());
+            let (status, ..) = s
+                .get("/v1/auth/whoami", &[("cookie", &cookie), ("host", &host)])
+                .await;
+            assert_eq!(status, StatusCode::OK, "{host}");
+        }
 
         // The node's cookies stay out of localhost.
         let (status, headers, _) = s.get("/cookie", &[("cookie", &cookie)]).await;
@@ -572,6 +614,23 @@ mod tests {
         }
         let (status, ..) = s.get("/v1/auth/whoami", &[("cookie", &cookie)]).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn holds_the_port_on_both_loopbacks() {
+        let listeners = super::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let port = listeners[0].local_addr().unwrap().port();
+        if let Some(v6) = listeners.get(1) {
+            assert_eq!(
+                v6.local_addr().unwrap(),
+                format!("[::1]:{port}").parse().unwrap()
+            );
+            // Someone else on the other one: refuse rather than share localhost.
+            let squatter = TcpListener::bind("[::1]:0").await.unwrap();
+            let port = squatter.local_addr().unwrap().port();
+            let taken = super::bind(format!("127.0.0.1:{port}").parse().unwrap()).await;
+            assert!(taken.is_err());
+        }
     }
 
     #[tokio::test]
