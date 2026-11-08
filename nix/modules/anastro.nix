@@ -533,8 +533,6 @@ in
         ProtectProc = "invisible";
         ProcSubset = "pid";
         UMask = "0077";
-        # The op CLI is a Go binary: no W^X, but nothing else.
-        MemoryDenyWriteExecute = false;
         RestrictAddressFamilies = [
           "AF_UNIX"
           "AF_INET"
