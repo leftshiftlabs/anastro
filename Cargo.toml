@@ -16,6 +16,7 @@ anastro-api-types = { path = "crates/api-types" }
 anastro-config = { path = "crates/config" }
 anastro-db = { path = "crates/db" }
 anastro-inference = { path = "crates/inference" }
+anastro-integrations = { path = "crates/integrations" }
 anastro-dwfs-control = { path = "crates/dwfs-control" }
 anastro-fakehost = { path = "crates/fakehost" }
 anastro-guest = { path = "crates/guest" }

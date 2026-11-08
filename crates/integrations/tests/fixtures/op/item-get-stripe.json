@@ -1,0 +1,16 @@
+{
+  "id": "u3i5vgv6xugmyvv4ufw2ccqv2e",
+  "title": "Stripe test",
+  "version": 2,
+  "vault": { "id": "q2kfmnwnbqbjmqb3ss7fw4rkpu", "name": "Anastro – acme" },
+  "category": "API_CREDENTIAL",
+  "created_at": "2026-03-02T10:20:00Z",
+  "updated_at": "2026-04-01T09:00:00Z",
+  "sections": [{ "id": "add more" }, { "id": "live", "label": "Live" }],
+  "fields": [
+    { "id": "notesPlain", "type": "STRING", "purpose": "NOTES", "label": "notesPlain", "reference": "op://Anastro – acme/Stripe test/notesPlain" },
+    { "id": "username", "type": "STRING", "label": "username", "value": "acme", "reference": "op://Anastro – acme/Stripe test/username" },
+    { "id": "credential", "type": "CONCEALED", "label": "credential", "value": "sk_test_51Hx0123456789abcdef", "reference": "op://Anastro – acme/Stripe test/credential" },
+    { "id": "rcq3lt4sxbhq2l7bpa3hrfkzde", "section": { "id": "live", "label": "Live" }, "type": "CONCEALED", "label": "secret key", "value": "sk_live_51Hx9876543210fedcba", "reference": "op://Anastro – acme/Stripe test/Live/secret key" }
+  ]
+}

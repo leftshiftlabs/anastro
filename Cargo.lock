@@ -347,6 +347,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "anastro-integrations"
+version = "0.1.0"
+dependencies = [
+ "anastro-integrations",
+ "anyhow",
+ "axum",
+ "chacha20poly1305",
+ "clap",
+ "data-encoding",
+ "getrandom 0.4.3",
+ "hkdf 0.12.4",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tower",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "anastro-iroh-transport"
 version = "0.1.0"
 dependencies = [
