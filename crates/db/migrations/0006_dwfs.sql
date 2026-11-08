@@ -9,7 +9,9 @@ create table dwfs.orgs (
     org_id       uuid        primary key references auth.orgs (id),
     key_provider text        not null default 'builtin',
     wrapped_ock  bytea,
-    created_at   timestamptz not null default now()
+    created_at   timestamptz not null default now(),
+    -- When GC last read the org's retention roots (see snapshots.live_at).
+    marked_at    timestamptz
 );
 
 -- A workspace and all its forks share a lineage and its metadata key.
@@ -52,7 +54,11 @@ create table dwfs.snapshots (
     -- GC has read its ref manifest into dwfs.manifest_entries.
     manifest_ingested_at timestamptz,
     -- GC found no live snapshot that needs it; deleted after delete_after.
-    unreferenced_at      timestamptz
+    unreferenced_at      timestamptz,
+    -- The org's marked_at when GC last found it live. Only a snapshot live
+    -- then, or newer, may become a retention root: an older one's packs may
+    -- be gone.
+    live_at              timestamptz
 );
 
 create index snapshots_org_idx on dwfs.snapshots (org_id);

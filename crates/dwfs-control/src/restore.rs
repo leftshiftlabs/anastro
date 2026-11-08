@@ -490,8 +490,12 @@ pub async fn adopt_orphan(
         return Err(Error::Fenced);
     }
     let ids: Vec<&str> = chain.iter().map(|s| s.id.as_str()).collect();
+    sqlx::query("update dwfs.snapshots set unreferenced_at = null where id = any($1)")
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
-        "update dwfs.snapshots set orphaned_at = null, unreferenced_at = null, \
+        "update dwfs.snapshots set orphaned_at = null, \
                 portable_at = coalesce(portable_at, now()), state = 'portable', \
                 committed_at = coalesce(committed_at, now()), branch_id = coalesce(branch_id, $2) \
           where id = any($1) and (state = 'orphaned' or id = $3)",

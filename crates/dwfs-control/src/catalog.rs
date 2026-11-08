@@ -295,7 +295,7 @@ async fn insert_workspace(
     .execute(&mut *conn)
     .await?;
     if let Some(head) = head {
-        revive(conn, std::slice::from_ref(head)).await?;
+        retained(conn, head).await?;
     }
     Ok(NewWorkspace {
         workspace,
@@ -338,7 +338,7 @@ pub async fn create_branch(
     .bind(from.as_str())
     .execute(&mut *tx)
     .await?;
-    revive(&mut tx, std::slice::from_ref(from)).await?;
+    retained(&mut tx, from).await?;
     tx.commit().await?;
     Ok(Branch {
         id,
@@ -352,18 +352,28 @@ pub async fn create_branch(
     })
 }
 
-/// A snapshot that just became a root again stops counting towards
-/// `delete_after` now, not at the next GC pass: a restore to any moment from
-/// now on finds its object (§13.14).
-async fn revive(conn: &mut PgConnection, ids: &[SnapshotId]) -> Result<()> {
-    let ids: Vec<&str> = ids.iter().map(SnapshotId::as_str).collect();
-    sqlx::query(
-        "update dwfs.snapshots set unreferenced_at = null \
-          where id = any($1) and unreferenced_at is not null",
-    )
-    .bind(&ids)
-    .execute(conn)
-    .await?;
+/// Which snapshots may become retention roots (pins, branches, RO leases):
+/// those GC found live at the org's last mark, or newer than it. Any other
+/// may reach packs GC has already collected (a history entry that aged out,
+/// an ancestor kept only for its manifest), so it stays out. Only
+/// `AdoptOrphan` brings one back, after checking every pack under the packs'
+/// row locks.
+pub(crate) const RETAINED: &str = "s.unreferenced_at is null and (o.marked_at is null \
+     or coalesce(s.live_at >= o.marked_at, false) or coalesce(s.committed_at, s.created_at) > o.marked_at)";
+
+async fn retained(conn: &mut PgConnection, id: &SnapshotId) -> Result<()> {
+    let (retained,): (bool,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {RETAINED} from dwfs.snapshots s join dwfs.orgs o on o.org_id = s.org_id where s.id = $1"
+    )))
+    .bind(id.as_str())
+    .fetch_optional(conn)
+    .await?
+    .ok_or(Error::NotFound("snapshot"))?;
+    if !retained {
+        return Err(Error::Conflict(format!(
+            "snapshot {id} is no longer retained; GC is collecting it"
+        )));
+    }
     Ok(())
 }
 
@@ -703,7 +713,7 @@ async fn acquire_ro(
         ));
     }
     check_grant(&mut tx, snap.workspace, runner, LeaseMode::Ro).await?;
-    revive(&mut tx, std::slice::from_ref(snapshot)).await?;
+    retained(&mut tx, snapshot).await?;
     let row: LeaseRow = sqlx::query_as(concat!(
         "insert into dwfs.leases (id, org_id, workspace_id, lineage_id, snapshot_id, mode, epoch, runner, expires_at) \
          values ($1, $2, $3, $4, $5, 'ro', $6, $7, now() + make_interval(secs => $8)) returning",
@@ -1289,7 +1299,6 @@ pub async fn put_retain_set(
     seq: i64,
     snapshots: &[SnapshotId],
 ) -> Result<()> {
-    revive(conn, snapshots).await?;
     let ids: Vec<&str> = snapshots.iter().map(SnapshotId::as_str).collect();
     let done = sqlx::query(
         "insert into dwfs.retain_sets (workspace_id, publisher, seq, snapshot_ids) values ($1, $2, $3, $4) \
@@ -1326,7 +1335,7 @@ pub async fn pin(
     note: Option<&str>,
 ) -> Result<()> {
     get_snapshot(conn, snapshot).await?;
-    revive(conn, std::slice::from_ref(snapshot)).await?;
+    retained(conn, snapshot).await?;
     sqlx::query(
         "insert into dwfs.pins (snapshot_id, owner, note) values ($1, $2, $3) \
          on conflict (snapshot_id, owner) do update set note = excluded.note",

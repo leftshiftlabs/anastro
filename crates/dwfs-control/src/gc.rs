@@ -179,8 +179,8 @@ fn ago(d: Duration) -> OffsetDateTime {
     OffsetDateTime::now_utc() - d
 }
 
-/// Snapshot IDs that are retention roots in the org (§13.11), less what
-/// [`GcOptions::extra_roots`] adds.
+/// Snapshot IDs in the catalog that are retention roots in the org
+/// (§13.11), with what [`GcOptions::extra_roots`] adds.
 pub async fn roots(
     conn: &mut PgConnection,
     org: Uuid,
@@ -215,7 +215,7 @@ pub async fn roots(
     .bind(secs(opts.orphan_retention))
     .fetch_all(&mut *conn)
     .await?;
-    let mut out: HashSet<String> = rows.into_iter().filter_map(|(id,)| id).collect();
+    let mut out: Vec<String> = rows.into_iter().filter_map(|(id,)| id).collect();
     for sql in &opts.extra_roots {
         let rows: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(org)
@@ -224,7 +224,18 @@ pub async fn roots(
             .with_context(|| format!("retention roots: {sql}"))?;
         out.extend(rows.into_iter().map(|(id,)| id));
     }
-    Ok(out)
+    // A snapshot that wasn't live at the last mark, and isn't newer, may
+    // reach collected packs: it doesn't become a root again.
+    let kept: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select s.id from dwfs.snapshots s join dwfs.orgs o on o.org_id = s.org_id \
+          where s.org_id = $1 and s.id = any($2) and {}",
+        crate::catalog::RETAINED
+    )))
+    .bind(org)
+    .bind(&out)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(kept.into_iter().map(|(id,)| id).collect())
 }
 
 type SnapRow = (
@@ -262,7 +273,12 @@ async fn collect_org(
 
     // 1. The snapshot forest and what's live in it.
     let (snaps, parents, live) = {
-        let mut conn = db.read().await?;
+        let mut conn = db.write().await?;
+        // Taken first: whatever commits from now on counts as newer than
+        // this mark (see `catalog::RETAINED`).
+        let (marked_at,): (OffsetDateTime,) = sqlx::query_as("select clock_timestamp()")
+            .fetch_one(&mut *conn)
+            .await?;
         let rows: Vec<SnapRow> = sqlx::query_as(
             "select id, parent, workspace_id, manifest_key, manifest_ingested_at is not null, \
                         coalesce(committed_at, created_at), unreferenced_at is not null, seq \
@@ -272,6 +288,20 @@ async fn collect_org(
         .fetch_all(&mut *conn)
         .await?;
         let live = roots(&mut conn, org, opts).await?;
+        let ids: Vec<&str> = live.iter().map(String::as_str).collect();
+        let mut tx = conn.begin().await?;
+        sqlx::query("update dwfs.snapshots set live_at = $2 where org_id = $1 and id = any($3)")
+            .bind(org)
+            .bind(marked_at)
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("update dwfs.orgs set marked_at = $2 where org_id = $1")
+            .bind(org)
+            .bind(marked_at)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         let mut snaps = Vec::with_capacity(rows.len());
         let mut parents = Vec::with_capacity(rows.len());
         for (id, parent, workspace, manifest_key, ingested, at, unreferenced, seq) in rows {
