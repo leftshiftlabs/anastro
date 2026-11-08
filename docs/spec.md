@@ -1275,7 +1275,7 @@ Metadata lives in a **prolly tree**: a content-defined, persistent B-tree. Snaps
 - Tree nodes are encrypted with the **Lineage Metadata Key** (§13.13) and addressed by the hash of their ciphertext.
 - Block keys stored in the tree let a reader decrypt file data **without the Org Chunk Key**, so a read-only runner only needs the lineage key.
 - Inode numbers are 64-bit, allocated monotonically per branch. Branches never merge in v1, so separate branches may reuse numbers safely.
-- **Hardlinks** are second `D/` entries pointing at the same `ino`, with `nlink` incremented. Copy-on-write is per inode, so every link sees the same contents. An inode is captured in a snapshot if at least one of its links lies on a path in the shared layer (§13.5).
+- **Hardlinks** are second `D/` entries pointing at the same `ino`, with `nlink` incremented. Copy-on-write is per inode, so every link sees the same contents. Links never cross layers (§13.5), so an inode's links are all in a snapshot or none are.
 
 **Snapshot objects and ref manifests**
 
@@ -1283,6 +1283,8 @@ Metadata lives in a **prolly tree**: a content-defined, persistent B-tree. Snaps
 - The **ref manifest** lists the IDs of nodes and blocks added or removed relative to the parent snapshot. These IDs are keyed hashes and reveal nothing about content; they let the control plane run GC and usage accounting without keys (§13.12).
 
 **Format versioning.** Every snapshot carries `format_version`. Readers refuse unknown major versions; minor versions add only optional fields. The layer tag reserves `platform:<key>` values (§13.16).
+
+What's built so far (`crates/dwfs-engine`): the whole data model. Every ID is 32 bytes, written as 64 lowercase hex digits wherever it's text (object names, manifests, the catalog): block IDs as above (`K_id` and `K_enc` are HKDF-SHA256 of the OCK), node IDs `BLAKE3(ciphertext)`, pack IDs `BLAKE3(pack)`, and snapshot IDs a BLAKE3 derive-key hash over the parent, epoch, format version, manifest bytes and encrypted body. Tree nodes are encrypted with AES-256-GCM under an LMK-derived key with a synthetic nonce (a keyed hash of the plaintext), so equal nodes keep equal IDs. Node boundaries come from a keyed hash of each key (average fan-out 32; a node also ends at 64 KiB). Keys are a tag byte (`I`, `D`, `N`, `X`, `B`) and big-endian inode numbers and block indexes; records are postcard with a leading version byte, and decoders ignore appended fields. Directory entries hold `{ino, kind}`; directory inodes also hold their parent and name, for `..` and for exclusions by path. Files of up to 4 blocks keep their block list in the inode record; bigger ones use `B/` entries. An interior node's child reference carries a location hint like `pack_hint`, written as "same pack" when the child is in its parent's pack. `snap/<snapshot_id>` is `DWFSSNAP` and three length-prefixed parts: a JSON header (`format_version` `"1.0"`, `snapshot_id`, `parent`, `epoch`, and `state`, always `sealed` in the object), the JSON ref manifest (`nodes_added` as `[{id, len}]`, `nodes_removed`, `blocks` as `[{id, len, refs}]` with the net change in references to each block, and `packs`: every pack holding an entry the snapshot adds), and the encrypted body (root, next inode number, org, lineage, branch, prefetch hints). `SnapshotObject::parse` reads and checks one without keys. Property tests check the tree against a map model, that its root depends only on its contents, and that the manifests along a chain add up to exactly the nodes and block references reachable from its last root; a volume is checked against a model filesystem across checkpoints, restarts and fresh mounts of each snapshot. Not yet: `platform:<key>` layers (§13.16).
 
 ### 13.4 Namespace semantics
 
@@ -1308,6 +1310,8 @@ Metadata lives in a **prolly tree**: a content-defined, persistent B-tree. Snaps
 | `._X` without X | Treated as junk in the local layer. |
 
 Linux mounts never see `._*` files.
+
+What's built so far: byte-exact names and the normalization index (a non-ASCII name whose NFC form is ASCII, such as the Kelvin sign, is also checked against that ASCII name), ownership (`chown` to anyone but the mounting user is `EPERM`), mode bits, nanosecond timestamps, xattrs with the 64 KiB cap and the Linux `user.` mapping (`names::xattr_from_linux`), quarantine and provenance xattrs kept in the ephemeral layer, symlinks, FIFOs and sockets, hardlinks, and unlinked-but-open files, which move to the ephemeral layer until their last release. A directory's stored link count counts only subdirectories in its own layer, and the live mount adds its local ones, so a snapshot never counts a local directory. Not yet: AppleDouble translation and the `fs export` case-collision check. Locks stay with the frontends (in the client kernel).
 
 ### 13.5 Layers, exclusions and `.dwfs.toml`
 
@@ -1362,12 +1366,16 @@ ready = { tcp = 3000 }
 
 **Secret injection.** `[[secret]]` entries only declare names and how they're delivered; the project binds each name to a 1Password item. On every start and resume, the host agent receives the machine's resolved values from the control plane and delivers them before handing control to the machine: env secrets to the processes started on the machine, file secrets into the local layer with their mode (§19.6). On an operator's Mac, `anastroctl fs mount` can resolve the same bindings through the local 1Password app instead.
 
+What's built so far: parsing `.dwfs.toml` (`workspace::WorkspaceConfig`, the whole format above) and the layer rules, evaluated at create, link and rename. Renaming a directory across layers moves its subtree, re-evaluating the rules below it. Patterns are gitignore-like: a trailing `/` matches only directories, a `/` elsewhere anchors to the root, and `*` doesn't cross `/`. A `.dwfs.toml` that doesn't parse is logged and the defaults apply. Hardlinks never cross layers: `link` between layers, or renaming a file with several links into another layer, fails with `EXDEV`, and tools fall back to copying. Not yet: the rebuild cache, running `[[rebuild]]` hooks and `[[service]]`s, and secret delivery (§19.6).
+
 ### 13.6 Local I/O
 
 - **`fsync` means locally durable.** NFS `COMMIT` and FUSE `fsync` call `fsync` (`F_FULLFSYNC` on macOS) on the journal before acknowledging. NFS `UNSTABLE` writes are acknowledged once in the journal buffer; `FILE_SYNC` waits for durability.
 - **Reads** come from the dirty tree, then the block cache, then a remote fetch of the needed block plus up to 1 MiB of read-ahead for sequential access, verified against the BLAKE3 ID after decryption. Linux uses FUSE passthrough for clean, fully cached files where the kernel supports it.
 - **Cache:** LRU by block, capped at 20% of free disk (at least 10 GiB) by default. Dirty, not-yet-uploaded and working-set blocks are pinned. Cache blocks are encrypted at rest with a key from the OS keychain (macOS) or the host's TPM-sealed `STATE` partition (Anastro hosts).
 - **Runner state** lives outside any mount: `/var/lib/anastro/dwfs/` on Anastro hosts (on the worker's VM disk), `~/Library/Application Support/anastro/dwfs/` on macOS, excluded from Time Machine and Spotlight.
+
+What's built so far: a mount's state is `<state>/volumes/<branch>/`, a journal and per-inode data files holding dirty blocks and local-layer contents, and `<state>/orgs/<org>/`, holding packs sealed or fetched here, snapshot objects, and the ciphertext cache (LRU by size). The journal records every metadata change and which blocks of the data files hold data; `fsync` syncs the file's data file and then the journal, a restart replays it (local layer included), and a seal's `Sealed` record is its local commit point. Reads come from dirty data, then decrypted blocks in memory, local packs, the disk cache, the hinted remote pack and the location index, with up to 16 blocks of read-ahead for sequential reads, fetched as one range read per pack. A block is verified by its AEAD tag under the block key from the tree, and against its ID when the runner holds the OCK. The filesystem API is synchronous (FUSE threads, or `spawn_blocking` from the NFS server) and blocks on remote fetches. Not yet: at-rest encryption of the data files (dirty data and local-layer files are plaintext on the runner's disk; the cache holds only ciphertext), the 20%-of-free-disk default (the caller sets the cap), pinning the working set, and FUSE passthrough.
 
 ### 13.7 Snapshots, checkpoints, leases and moves
 
@@ -1425,6 +1433,8 @@ A move is `Machine.Move(m_id, selector)`; the scheduler picks the target host an
 - **Forced move** (old host `Lost`, §17): the new runner waits for the lease to expire and acquires at the last Portable snapshot. Pi Durable resumes from the latest checkpoint whose snapshot is Portable.
 - **Portability lag:** after large writes from a slow uplink (a Mac at home), Portable can lag by minutes. Runners report `portability_lag_seconds`, and the UI shows how far back a forced move would resume ("if this host dies, auth-repro resumes 6 min back"). Planned moves never lose work: they always use the graceful handoff above, pulling unuploaded packs straight from the old host.
 
+What's built so far: the engine's side of a checkpoint. `Volume::checkpoint` syncs the journal and seals under the volume's write lock, so a snapshot is the tree between two whole operations: dirty blocks become blocks in packs (in the order files were first written; a block the runner already holds in a local pack is reused), the shared overlay is applied to the tree, and the snapshot object is written. A tree with no changes returns its head. `Store::upload` does replication steps 1 and 3 (each pack the manifest lists that the store lacks, then the snapshot object, through an `ObjectSink`: the store directly, or presigned PUTs) and returns the locations to register. After a restart, `Volume::local_head` tells `dwfsd` which head a runner's local state is at; mounting another head, or a new branch, starts from that snapshot with fresh local state. `set_paused` makes a mount read-only. Sealing a small change on a 20,000-file tree takes 32 ms p50 and 99 ms p99 in a debug build on an M4 Max, fsyncs included. Not yet: `dwfsd` itself (leases, the head CAS, `MarkPortable`, moves, the guest flush), and sealing large dirty trees without holding the write lock throughout.
+
 ### 13.8 Packfiles, repacking and peer transport
 
 **Packfiles**
@@ -1445,6 +1455,8 @@ A move is `Machine.Move(m_id, selector)`; the scheduler picks the target host an
 - When hole-punching fails, the cluster's relays (§11.3) carry the traffic; they see only QUIC-encrypted ciphertext.
 - **Portable still means durable in R2.** Peers are a cache and never count toward durability.
 - **Connectivity:** leases need the control plane and key unwrap needs the key provider, so every runner needs a path to the control plane (direct or relayed), even for a LAN move. Only data transfer goes direct.
+
+What's built so far: the pack format: `DWFSPAK1`, the entry ciphertexts, then an index of 45-byte entries (`kind` (1 block, 2 node), `id`, `offset` u64, `len` u32, little-endian) and a 24-byte footer (index offset, count, version, `DWFSIDX1`), so the index takes two range reads from the end. A seal closes its block packs before writing nodes, so leaves carry the block packs' IDs; a small seal writes two small packs. `pack::repack` copies the live entries of packs into new ones without keys and returns their new locations; readers whose hints went stale fall back to `LookupLocations`. Range verification against the pack ID isn't built: each entry is verified by its node ID or AEAD tag instead. Not yet: peer transport and hedged source selection.
 
 ### 13.9 Catalog in Postgres
 
@@ -1565,6 +1577,8 @@ GC uses the workspaces store's root credentials, never touches the backups store
 
 **Shredding.** Org shred revokes or deletes the KEK, making every OCK and LMK unrecoverable. `anastroctl fs org shred <id>` destroys the org's wrapped KEK; copies in Postgres backups remain until those backups expire, so the shred completes after the backup retention period. Workspace deletion is a GC guarantee (§13.12), not a cryptographic one, because blocks are deduplicated org-wide.
 
+What's built so far: the hierarchy below the KEK: `K_id`, `K_enc` and block keys from the OCK, and the node, snapshot, chunk-boundary and file-handle keys from the LMK (all HKDF-SHA256); RO mounts get no OCK. `crypto::KeyProvider` (`unwrap` of a wrapped OCK or LMK, given the lease token, org and lineage) is the seam `keyd` plugs into, and `wrap_key`/`unwrap_key` define the built-in wrapped format: `0x01 || nonce || AES-256-GCM(KEK, key)`, with the kind, org and (for an LMK) lineage as associated data. Unwrapped keys are zeroized when dropped. Not yet: `keyd`.
+
 ### 13.14 Restores and GC safety
 
 Restoring Postgres to time *T* rewinds the catalog, Pi Durable's log and the checkpoint links to *T* together, while the workspaces bucket keeps everything written since. Two rules keep that safe:
@@ -1598,6 +1612,8 @@ A Pi Durable log stored outside the restored database may still reference post-*
 - **Live moves** (§13.7): `virtiofsd` runs with `--migration-mode=file-handles`, so its state (the guest's inodes and open files) moves as file handles, which the new host's `virtiofsd` opens on the same tree mounted at the same path. The FUSE mount exports handles of `{ino, generation}` (`name_to_handle_at` works on it, as the NFS handles above), which stay valid on any runner holding the tree, unlinked-but-open files included. Cloud Hypervisor doesn't yet move a vhost-user device's state (QEMU does, through vhost-user's device state transfer, which `virtiofsd` implements); Anastro adds it to the Cloud Hypervisor it ships, to be upstreamed. **Open risk:** until then, a machine with a mounted workspace can't live-move, and a drain falls back to a graceful move.
 
 **FSKit (future).** A third macOS frontend once FSKit supports byte-range locks, flock, xattrs and change notifications with competitive per-operation overhead. The engine API needs no changes.
+
+What's built so far: the engine API the frontends sit on (`dwfs_engine::Volume`): lookup, getattr, setattr, readdir with name cursors, read, write, create (files, directories, FIFOs, sockets), symlink, readlink, link, unlink, rmdir, rename (`RENAME_NOREPLACE`; `RENAME_EXCHANGE` is `ENOTSUP`), xattrs, open and release, fsync, sync and statfs, by inode number, with errors that carry their errno, and file handles of `{lineage_hash, ino, generation}`. Not yet: the FUSE and NFS frontends and `dwfsd`.
 
 ### 13.16 Future: per-platform layers
 
