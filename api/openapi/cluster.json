@@ -632,6 +632,38 @@
         ]
       }
     },
+    "/v1/fs/gc": {
+      "post": {
+        "tags": [
+          "fs"
+        ],
+        "summary": "Run a GC pass now rather than on `[filesystem.gc] schedule` (§13.12): the\n`schedd` leader starts one within seconds, unless a failed pass holds it\noff. `gc_requested_at` is this request's time; the first pass whose\n`last_gc.started_at` is later serves it.",
+        "operationId": "fs_gc",
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FsStatus"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:operator"
+        ]
+      }
+    },
     "/v1/fs/reindex": {
       "post": {
         "tags": [
@@ -7908,6 +7940,14 @@
         "type": "object",
         "description": "DWFS GC and restore state (§13.12, §13.14), on the cluster API.",
         "properties": {
+          "gc_requested_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "A pass asked for (`anastroctl fs gc --now`) that hasn't started yet:\nthe latest request, cleared by a pass that starts after it."
+          },
           "last_gc": {
             "type": [
               "object",

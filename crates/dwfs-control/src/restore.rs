@@ -30,19 +30,24 @@ pub struct RestoreState {
     /// GC is paused until a reindex since then succeeds.
     pub reindex_since: Option<OffsetDateTime>,
     pub last_gc_at: Option<OffsetDateTime>,
+    /// `anastroctl fs gc --now`: the latest request no pass has served yet.
+    pub gc_requested_at: Option<OffsetDateTime>,
 }
 
 pub async fn state(conn: &mut PgConnection) -> Result<RestoreState> {
-    let (restore_target, restore_started_at, reindex_since, last_gc_at) = sqlx::query_as(
-        "select restore_target, restore_started_at, reindex_since, last_gc_at from dwfs.state",
-    )
-    .fetch_one(conn)
-    .await?;
+    let (restore_target, restore_started_at, reindex_since, last_gc_at, gc_requested_at) =
+        sqlx::query_as(
+            "select restore_target, restore_started_at, reindex_since, last_gc_at, \
+                    gc_requested_at from dwfs.state",
+        )
+        .fetch_one(conn)
+        .await?;
     Ok(RestoreState {
         restore_target,
         restore_started_at,
         reindex_since,
         last_gc_at,
+        gc_requested_at,
     })
 }
 
@@ -62,6 +67,17 @@ pub async fn begin_restore(conn: &mut PgConnection, target: Option<OffsetDateTim
         .execute(conn)
         .await?;
     Ok(())
+}
+
+/// `anastroctl fs gc --now`: the `schedd` leader runs a pass soon, and a pass
+/// that starts after the returned time serves it.
+pub async fn request_gc(conn: &mut PgConnection) -> Result<OffsetDateTime> {
+    let (at,) = sqlx::query_as(
+        "update dwfs.state set gc_requested_at = clock_timestamp() returning gc_requested_at",
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(at)
 }
 
 /// `anastroctl fs reindex --since <T>`: GC pauses and reindexes first.

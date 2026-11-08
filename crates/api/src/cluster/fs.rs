@@ -15,6 +15,7 @@ pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(fs_status))
         .routes(routes!(fs_reindex))
+        .routes(routes!(fs_gc))
 }
 
 async fn status(state: &AppState) -> Result<FsStatus, ApiError> {
@@ -24,6 +25,7 @@ async fn status(state: &AppState) -> Result<FsStatus, ApiError> {
         restore_target: st.restore_target,
         reindex_since: st.reindex_since,
         last_gc_at: st.last_gc_at,
+        gc_requested_at: st.gc_requested_at,
         last_gc: restore::last_gc(&mut conn).await?,
     })
 }
@@ -62,4 +64,26 @@ async fn fs_reindex(
         restore::request_reindex(&mut conn, req.since).await?;
     }
     Ok((StatusCode::ACCEPTED, Json(status(&state).await?)))
+}
+
+/// Run a GC pass now rather than on `[filesystem.gc] schedule` (§13.12): the
+/// `schedd` leader starts one within seconds, unless a failed pass holds it
+/// off. `gc_requested_at` is this request's time; the first pass whose
+/// `last_gc.started_at` is later serves it.
+#[utoipa::path(
+    post,
+    path = "/v1/fs/gc",
+    tag = "fs",
+    operation_id = "fs_gc",
+    extensions(("x-roles" = json!(["cluster:operator"]))),
+    responses((status = 202, body = FsStatus), (status = 503, body = Problem))
+)]
+async fn fs_gc(State(state): State<AppState>) -> Result<(StatusCode, Json<FsStatus>), ApiError> {
+    let at = {
+        let mut conn = db(&state)?.write().await?;
+        restore::request_gc(&mut conn).await?
+    };
+    let mut st = status(&state).await?;
+    st.gc_requested_at = Some(at);
+    Ok((StatusCode::ACCEPTED, Json(st)))
 }
