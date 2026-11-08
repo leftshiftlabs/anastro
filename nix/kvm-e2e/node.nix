@@ -1,9 +1,10 @@
-# The KVM end-to-end lane's node (§16.3): the node image's services
+# The KVM end-to-end lane's nodes (§16.3): the node image's services
 # (nix/modules/anastro.nix) as a NixOS container, booted by systemd in Docker
-# with /dev/kvm (Colima's nested virtualization). It takes its first config
-# from /anastro-e2e/seed.json, which e2e.sh signs and shares; with `dev`, it
-# runs the anastrod and anastroctl e2e.sh puts there too, rather than the Nix
-# package, so a change needs no image rebuild.
+# with /dev/kvm (Colima's nested virtualization). Every node of the lane boots
+# this one system, named by its container's hostname: it takes its first
+# config from /anastro-e2e/seeds/<hostname>.json, which e2e.sh signs and
+# shares; with `dev`, it runs the anastrod and anastroctl e2e.sh puts there
+# too, rather than the Nix package, so a change needs no image rebuild.
 {
   config,
   lib,
@@ -35,11 +36,12 @@ in
 
   boot.isContainer = true;
   system.stateVersion = "25.11";
-  networking.hostName = "node1";
+  # Docker names each container (--hostname): node1, node2.
+  networking.hostName = "";
 
   services.anastro.enable = true;
   services.anastro.package = lib.mkIf dev devPackage;
-  systemd.services.anastro-machined.environment.ANASTRO_CONFIG_SEED = "${shared}/seed.json";
+  systemd.services.anastro-machined.environment.ANASTRO_CONFIG_SEED = "/run/anastro-e2e/seed.json";
 
   # The operator works from the node.
   environment.systemPackages = [
@@ -59,7 +61,8 @@ in
   documentation.enable = false;
 
   # udev isn't in containers: /dev/kvm comes with the host's group, and
-  # Cloud Hypervisor runs as anastro-vm, in group kvm (§2.3).
+  # Cloud Hypervisor runs as anastro-vm, in group kvm (§2.3). And the node's
+  # seed, by its hostname.
   systemd.services.anastro-e2e-devices = {
     wantedBy = [ "multi-user.target" ];
     before = [ "anastro-machined.service" ];
@@ -67,6 +70,8 @@ in
     script = ''
       chgrp kvm /dev/kvm
       chmod 0660 /dev/kvm
+      mkdir -p /run/anastro-e2e
+      cp ${shared}/seeds/"$(cat /proc/sys/kernel/hostname)".json /run/anastro-e2e/seed.json
     '';
   };
 }

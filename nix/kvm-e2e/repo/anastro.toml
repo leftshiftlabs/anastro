@@ -1,7 +1,9 @@
-# The KVM end-to-end lane's cluster (§16.3, nix/kvm-e2e): one converged node
-# in a container with /dev/kvm. `just kvm-e2e` signs its config with the dev
-# operator key, and machined adopts it from /anastro-e2e/seed.json; then it
-# unseals the node with the DWFS keys in secrets.age (nix/dev/age.key).
+# The KVM end-to-end lane's cluster (§16.3, nix/kvm-e2e): a converged node
+# (node1) and a worker-only node (node2), each a container with /dev/kvm.
+# `just kvm-e2e` signs their first configs with the dev operator key, and
+# machined adopts them from /anastro-e2e/seeds; then it unseals node1 with
+# the DWFS keys in secrets.age (nix/dev/age.key). node2 needs no secrets: it
+# joins once the operator applies configs pinned to both nodes' endpoints.
 [cluster]
 name          = "kvm-e2e"
 id            = "c_local_kvm_e2e"
@@ -26,6 +28,9 @@ enabled = false
 provider = "local"
 path     = "/var/lib/anastro-objects/backups"
 
+# One control-plane node may keep its workspaces in a directory; e2e.sh
+# mounts the same volume at /var/lib/anastro-objects on every node, as a
+# shared filesystem would be, so node2's dwfsd reads and writes it too.
 [storage.workspaces]
 provider = "local"
 path     = "/var/lib/anastro-objects/workspaces"

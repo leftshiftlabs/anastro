@@ -1,26 +1,30 @@
 #!/usr/bin/env bash
-# The KVM end-to-end lane (§16.3): one converged node (nix/kvm-e2e/repo,
-# controlplane + worker) running the node image's real services, as a NixOS
-# container under systemd in Docker with /dev/kvm (Colima: vmType vz with
-# nested virtualization). machined adopts the signed config, and once the
-# operator has unsealed it (the DWFS keys, from repo/secrets.age) starts
-# Postgres, apid, keyd, schedd, dwfsd and the host agent, which boots real
-# machines under Cloud Hypervisor with their workspaces mounted by dwfsd;
-# test.sh drives them with anastroctl from inside.
+# The KVM end-to-end lane (§16.3): two nodes of nix/kvm-e2e/repo running the
+# node image's real services, each a NixOS container under systemd in Docker
+# with /dev/kvm (Colima: vmType vz with nested virtualization). node1 is
+# converged (controlplane + worker): machined adopts its signed config, and
+# once the operator has unsealed it (the DWFS keys, from repo/secrets.age)
+# starts Postgres, apid, keyd, schedd, dwfsd and the host agent, which boots
+# real machines under Cloud Hypervisor with their workspaces mounted by dwfsd.
+# node2 is worker-only (§2.3): just the host agent and dwfsd, which join
+# node1's control plane once test.sh applies configs pinned to both nodes.
+# test.sh drives them with anastroctl from inside node1.
 #
-#   e2e.sh [--dev] [--keep]  boot the node, run test.sh, remove the node
-#   e2e.sh up [--dev]        boot the node and leave it running
-#   e2e.sh test              run test.sh against the running node
-#   e2e.sh shell [cmd...]    a root shell (or a command) in it
-#   e2e.sh down              remove the node
-#   e2e.sh clean             remove the node, its store volume, image and network
+#   e2e.sh [--dev] [--keep]      boot the nodes, run test.sh, remove the nodes
+#   e2e.sh up [--dev]            boot the nodes and leave them running
+#   e2e.sh test                  run test.sh against the running nodes (once per up)
+#   e2e.sh shell [-n node] [cmd...]  a root shell (or a command) in node1 (or node)
+#   e2e.sh down                  remove the nodes
+#   e2e.sh clean                 remove the nodes, their volumes, image and network
 #
 # The system is .#legacyPackages.<arch>-linux.kvmE2e.node, with anastrod from
 # the Nix package; --dev boots kvmE2e.devNode instead, which runs the
 # anastrod and anastroctl `cargo zigbuild` makes (static, musl) from
 # /anastro-e2e/bin, so a change needs no image or Nix package rebuild. The
-# container can't see /nix/store: the system's closure is copied into a
-# volume, only the paths it doesn't have yet.
+# containers can't see /nix/store: the system's closure is copied into a
+# volume, only the paths it doesn't have yet, which both nodes boot from.
+# Another volume is both nodes' /var/lib/anastro-objects: the cluster's
+# `local` workspaces store, shared as a network filesystem would be.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -29,10 +33,25 @@ state=$root/.data/kvm-e2e
 share=$state/share
 name=anastro-e2e
 volume=anastro-e2e-nix
+objects=anastro-e2e-objects
 image=anastro-e2e:root
 net=anastro-e2e
 subnet=172.31.213.0/24
-ip=172.31.213.10
+# Each node's container and address (repo/nodes/*.toml).
+nodes=(node1 node2)
+container() {
+  case "$1" in
+  node1) echo "$name" ;;
+  node2) echo "$name-node2" ;;
+  *) return 1 ;;
+  esac
+}
+node_ip() {
+  case "$1" in
+  node1) echo 172.31.213.10 ;;
+  node2) echo 172.31.213.11 ;;
+  esac
+}
 # The dev operator key, trusted by repo/anastro.toml: publicly known.
 operator_key=12120cf9a51739ba3610e8db086f453293ea695bcf8a4c50119d6e7a4ac1e8a6
 
@@ -51,7 +70,7 @@ esac
 
 cargo_target=${CARGO_TARGET_DIR:-$root/target}
 
-# The Mac's anastroctl, to sign the node's config.
+# The Mac's anastroctl, to sign the nodes' configs.
 host_ctl() {
   (cd "$root" && cargo build -q -p anastroctl)
   "$cargo_target/debug/anastroctl" "$@"
@@ -106,32 +125,38 @@ root_image() {
   rmdir "$empty"
 }
 
-# The node's first config, and what the operator inside needs to unseal it:
-# the repo (with secrets.age), the dev age identity and the operator key.
+# Each node's first config, and what the operator inside node1 needs to
+# unseal it: the repo (with secrets.age), the dev age identity and the
+# operator key. The seeds aren't pinned to endpoints, which don't exist yet:
+# test.sh applies pinned ones once node2 is to join.
 seed() {
-  mkdir -p "$share"
+  mkdir -p "$share/seeds"
   printf '%s' "$operator_key" | xxd -r -p >"$state/operator.key"
   chmod 600 "$state/operator.key"
-  host_ctl -C "$here/repo" --operator-key "$state/operator.key" \
-    config sign -n node1 -o "$share/seed.json" >/dev/null
+  local node
+  for node in "${nodes[@]}"; do
+    host_ctl -C "$here/repo" --operator-key "$state/operator.key" \
+      config sign -n "$node" -o "$share/seeds/$node.json" >/dev/null
+  done
   rm -rf "${share:?}/repo"
   cp -R "$here/repo" "$share/repo"
   cp "$state/operator.key" "$share/operator.key"
   cp "$root/nix/dev/age.key" "$share/age.key"
 }
 
-# With the filesystem on, the node needs dwfs/lease_signing_key (and keyd the
+# With the filesystem on, node1 needs dwfs/lease_signing_key (and keyd the
 # root key), so it starts sealed until the operator sends them (§8.7), from
 # the lane's secrets.age. The client file and keys are the operator's, which
 # test.sh goes on using.
 unseal() {
-  local _ id=""
+  local _ id="" c
+  c=$(container node1)
   for _ in $(seq 1 60); do
-    id=$(docker exec "$name" cat /var/lib/anastro-node/iroh.id 2>/dev/null) && [ -n "$id" ] && break
+    id=$(docker exec "$c" cat /var/lib/anastro-node/iroh.id 2>/dev/null) && [ -n "$id" ] && break
     sleep 1
   done
   [ -n "$id" ] || die "machined wrote no endpoint ID"
-  docker exec -i "$name" sh -c '
+  docker exec -i "$c" sh -c '
     set -e
     mkdir -p /var/lib/operator
     install -m 600 /anastro-e2e/operator.key /var/lib/operator/operator.key
@@ -142,56 +167,79 @@ unseal() {
   # Until machined has adopted its seed, the node API has no config (404).
   local out
   for _ in $(seq 1 30); do
-    out=$(docker exec "$name" anastroctl --anastroconfig /var/lib/operator/client.toml \
+    out=$(docker exec "$c" anastroctl --anastroconfig /var/lib/operator/client.toml \
       -C /anastro-e2e/repo unseal 2>&1) && {
       log "$out"
       return
     }
     sleep 2
   done
-  die "couldn't unseal $name: $out"
+  die "couldn't unseal $c: $out"
+}
+
+# Boot a node's container and wait for its machined.
+boot() {
+  local node=$1 c _
+  c=$(container "$node")
+  docker rm -f "$c" >/dev/null 2>&1 || true
+  # Privileged: the host agent makes bridges, taps and nftables tables, mounts
+  # the machines' capped filesystem on a loop device, and runs transient
+  # units; Cloud Hypervisor needs /dev/kvm and /dev/net/tun. systemd wants
+  # its own cgroup tree and a /run it didn't have to mount over.
+  docker run -d --name "$c" --hostname "$node" \
+    --privileged --cgroupns=private \
+    --network "$net" --ip "$(node_ip "$node")" \
+    --tmpfs /run:rw,exec,suid,mode=0755 --tmpfs /tmp:rw,exec,mode=1777 \
+    -v "$volume:/nix" -v "$objects:/var/lib/anastro-objects" -v "$share:/anastro-e2e:ro" \
+    --stop-signal SIGRTMIN+3 -e container=docker \
+    "$image" "$(cat "$state/system")/init" >/dev/null
+  log "booting $c"
+  for _ in $(seq 1 120); do
+    if docker exec "$c" systemctl is-active --quiet anastro-machined.service >/dev/null 2>&1; then
+      log "$node's machined is up"
+      return
+    fi
+    docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null | grep -q true ||
+      { docker logs "$c" 2>&1 | tail -50; die "$c exited"; }
+    sleep 1
+  done
+  docker logs "$c" 2>&1 | tail -50
+  die "$node's machined didn't start"
 }
 
 up() {
-  local dev=0
+  local dev=0 node
   [ "${1:-}" = --dev ] && dev=1
   mkdir -p "$state"
-  docker rm -f "$name" >/dev/null 2>&1 || true
+  down
   build "$dev"
   sync_store
   root_image
   seed
   docker network inspect "$net" >/dev/null 2>&1 ||
     docker network create --subnet "$subnet" "$net" >/dev/null
-  # Privileged: the host agent makes bridges, taps and nftables tables, mounts
-  # the machines' capped filesystem on a loop device, and runs transient
-  # units; Cloud Hypervisor needs /dev/kvm and /dev/net/tun. systemd wants
-  # its own cgroup tree and a /run it didn't have to mount over.
-  docker run -d --name "$name" --hostname node1 \
-    --privileged --cgroupns=private \
-    --network "$net" --ip "$ip" \
-    --tmpfs /run:rw,exec,suid,mode=0755 --tmpfs /tmp:rw,exec,mode=1777 \
-    -v "$volume:/nix" -v "$share:/anastro-e2e:ro" \
-    --stop-signal SIGRTMIN+3 -e container=docker \
-    "$image" "$(cat "$state/system")/init" >/dev/null
-  log "booting $name"
-  local _
-  for _ in $(seq 1 120); do
-    if docker exec "$name" systemctl is-active --quiet anastro-machined.service >/dev/null 2>&1; then
-      log "machined is up"
-      unseal
-      return
-    fi
-    docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null | grep -q true ||
-      { docker logs "$name" 2>&1 | tail -50; die "$name exited"; }
-    sleep 1
+  # A fresh store each time, like the nodes' own state.
+  docker volume rm "$objects" >/dev/null 2>&1 || true
+  docker volume create "$objects" >/dev/null
+  for node in "${nodes[@]}"; do
+    boot "$node"
   done
-  docker logs "$name" 2>&1 | tail -50
-  die "machined didn't start"
+  unseal
 }
 
 down() {
-  docker rm -f "$name" >/dev/null 2>&1 || true
+  local node
+  for node in "${nodes[@]}"; do
+    docker rm -f "$(container "$node")" >/dev/null 2>&1 || true
+  done
+}
+
+journals() {
+  local node
+  for node in "${nodes[@]}"; do
+    log "$node's journal:"
+    docker exec "$(container "$node")" journalctl --no-pager -n 200 -o short-precise || true
+  done
 }
 
 case "${1:-}" in
@@ -199,18 +247,23 @@ up)
   shift
   up "$@"
   ;;
-test) "$here/test.sh" "$name" ;;
+test) "$here/test.sh" "$(container node1)" "$(container node2)" ;;
 shell)
   shift
-  if [ $# -eq 0 ]; then
-    exec docker exec -it "$name" bash -l
+  c=$(container node1)
+  if [ "${1:-}" = -n ]; then
+    c=$(container "${2:?shell -n <node>}") || die "no node $2 (${nodes[*]})"
+    shift 2
   fi
-  exec docker exec -i "$name" "$@"
+  if [ $# -eq 0 ]; then
+    exec docker exec -it "$c" bash -l
+  fi
+  exec docker exec -i "$c" "$@"
   ;;
 down) down ;;
 clean)
   down
-  docker volume rm "$volume" >/dev/null 2>&1 || true
+  docker volume rm "$volume" "$objects" >/dev/null 2>&1 || true
   docker image rm "$image" >/dev/null 2>&1 || true
   docker network rm "$net" >/dev/null 2>&1 || true
   rm -rf "$state"
@@ -226,13 +279,13 @@ clean)
   done
   up $dev
   status=0
-  "$here/test.sh" "$name" || status=$?
+  "$here/test.sh" "$(container node1)" "$(container node2)" || status=$?
   if [ "$status" -ne 0 ]; then
-    log "failed; the node's journal:"
-    docker exec "$name" journalctl --no-pager -n 200 -o short-precise || true
+    log "failed"
+    journals
   fi
   if [ "$keep" = 1 ]; then
-    log "left $name running (e2e.sh shell, e2e.sh down)"
+    log "left $(container node1) and $(container node2) running (e2e.sh shell, e2e.sh down)"
   else
     down
   fi

@@ -1,0 +1,15 @@
+[node]
+name         = "node2"
+roles        = ["worker"]
+install_disk = "/dev/vda"
+
+# Docker's address for the container (e2e.sh runs it with --ip).
+[[node.network.interfaces]]
+match     = { name = "eth0" }
+dhcp      = false
+addresses = ["172.31.213.11/24"]
+gateway   = "172.31.213.1"
+
+[node.worker]
+max_cpu    = "75%"
+max_memory = "6G"
