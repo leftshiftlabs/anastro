@@ -895,6 +895,16 @@ pub async fn commit_snapshot(
             ));
         }
         Some((_, Some(b), true)) if b == branch => {
+            // A retry, or a checkpoint that changed nothing: a thread's link
+            // still names the head (§14.5), if the caller still holds it.
+            if let Some((writer, link)) = link
+                && head.as_deref() == Some(c.snapshot.as_str())
+                && !l.released
+                && l.epoch == epoch
+            {
+                writer.write(&mut tx, &c.snapshot, link).await?;
+                tx.commit().await?;
+            }
             return Ok(CommitResult {
                 outcome: CommitOutcome::Ok,
                 head: head.map(snapshot_id),
