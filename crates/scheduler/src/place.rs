@@ -1,0 +1,268 @@
+//! Where a machine goes (§2.3, §9.6): the hosts it fits on, then the best.
+//!
+//! A host is a candidate when it's ready, every taint it carries is one the
+//! machine tolerates (`draining:NoSchedule` never is), and it has room: CPUs
+//! and memory free among machines that run, disk among all it holds. Of
+//! those, dedicated workers come before converged nodes, hosts that already
+//! have the machine's environment before ones that would build it, and then
+//! the one with the most memory left, so load spreads.
+
+use std::cmp::Reverse;
+
+use anastro_agent_proto::Environment;
+use anastro_db::machines::{DRAINING, Host, Machine};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub id: Uuid,
+    pub node: String,
+    pub ready: bool,
+    pub taints: Vec<String>,
+    pub controlplane: bool,
+    pub environments: Vec<String>,
+    pub free_cpus: i64,
+    pub free_memory: i64,
+    pub free_disk: i64,
+}
+
+impl Candidate {
+    pub fn from_host(h: &Host, single_node: bool) -> Self {
+        let inv = h.inventory();
+        let (cpus, memory, disk) = inv.as_ref().map_or((0, 0, 0), |i| {
+            (i.cpus as i64, i.memory_bytes as i64, i.disk_bytes as i64)
+        });
+        Self {
+            id: h.id,
+            node: h.node.clone(),
+            ready: h.state == "ready",
+            taints: h.effective_taints(single_node),
+            controlplane: h.controlplane,
+            environments: inv.map(|i| i.environments).unwrap_or_default(),
+            free_cpus: cpus - h.used_cpus,
+            free_memory: memory - h.used_memory_bytes,
+            free_disk: disk - h.used_disk_bytes,
+        }
+    }
+}
+
+/// What a machine needs of a host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Need {
+    pub cpus: i64,
+    pub memory: i64,
+    pub disk: i64,
+    pub tolerations: Vec<String>,
+    pub environment: String,
+    /// It must go here: its disk is on this host (no snapshot to move with
+    /// yet, §13.7).
+    pub pinned: Option<Uuid>,
+}
+
+impl Need {
+    pub fn of(m: &Machine) -> Self {
+        let environment = match serde_json::from_value::<Environment>(m.environment.clone()) {
+            Ok(Environment::Nix { flake }) => flake,
+            _ => "base".into(),
+        };
+        Self {
+            cpus: m.cpus.into(),
+            memory: m.memory_bytes,
+            // A machine back on its own host already has its disk there.
+            disk: if m.host_id.is_some() { 0 } else { m.disk_bytes },
+            tolerations: m.tolerations.clone(),
+            environment,
+            pinned: m.host_id,
+        }
+    }
+}
+
+/// The host for `need`, or why there's none.
+pub fn place(need: &Need, hosts: &[Candidate]) -> Result<Uuid, String> {
+    let hosts: Vec<&Candidate> = match need.pinned {
+        Some(id) => hosts.iter().filter(|h| h.id == id).collect(),
+        None => hosts.iter().collect(),
+    };
+    if hosts.is_empty() {
+        return Err(match need.pinned {
+            Some(_) => "its host is gone".into(),
+            None => "no host is registered".into(),
+        });
+    }
+    let ready: Vec<_> = hosts.iter().filter(|h| h.ready).collect();
+    if ready.is_empty() {
+        return Err("no host is ready".into());
+    }
+    let tolerated: Vec<_> = ready
+        .iter()
+        .filter(|h| {
+            h.taints
+                .iter()
+                .all(|t| t != DRAINING && need.tolerations.contains(t))
+        })
+        .collect();
+    if tolerated.is_empty() {
+        let mut taints: Vec<&str> = ready
+            .iter()
+            .flat_map(|h| h.taints.iter().map(String::as_str))
+            .collect();
+        taints.sort_unstable();
+        taints.dedup();
+        return Err(format!(
+            "every ready host has a taint it doesn't tolerate ({})",
+            taints.join(", ")
+        ));
+    }
+    tolerated
+        .iter()
+        .filter(|h| {
+            h.free_cpus >= need.cpus && h.free_memory >= need.memory && h.free_disk >= need.disk
+        })
+        .min_by_key(|h| {
+            (
+                h.controlplane,
+                !h.environments.contains(&need.environment),
+                Reverse(h.free_memory - need.memory),
+                h.node.clone(),
+            )
+        })
+        .map(|h| h.id)
+        .ok_or_else(|| {
+            format!(
+                "no host has room for {} CPUs, {} MiB of memory and {} GiB of disk",
+                need.cpus,
+                need.memory >> 20,
+                need.disk >> 30
+            )
+        })
+}
+
+/// Take what a placed machine uses off its host, for the rest of the pass.
+pub fn reserve(hosts: &mut [Candidate], host: Uuid, need: &Need) {
+    if let Some(h) = hosts.iter_mut().find(|h| h.id == host) {
+        h.free_cpus -= need.cpus;
+        h.free_memory -= need.memory;
+        h.free_disk -= need.disk;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: i64 = 1 << 30;
+
+    fn host(node: &str) -> Candidate {
+        Candidate {
+            id: Uuid::new_v4(),
+            node: node.into(),
+            ready: true,
+            taints: Vec::new(),
+            controlplane: false,
+            environments: vec!["base".into()],
+            free_cpus: 8,
+            free_memory: 32 * GIB,
+            free_disk: 500 * GIB,
+        }
+    }
+
+    fn need() -> Need {
+        Need {
+            cpus: 2,
+            memory: 4 * GIB,
+            disk: 20 * GIB,
+            tolerations: Vec::new(),
+            environment: "base".into(),
+            pinned: None,
+        }
+    }
+
+    #[test]
+    fn prefers_dedicated_workers_then_room() {
+        let mut cp = host("cp1");
+        cp.controlplane = true;
+        cp.free_memory = 64 * GIB;
+        let small = Candidate {
+            free_memory: 8 * GIB,
+            ..host("w1")
+        };
+        let big = host("w2");
+        let hosts = [cp.clone(), small, big.clone()];
+        assert_eq!(place(&need(), &hosts), Ok(big.id));
+        // Only the converged node left: it takes machines when nothing else can.
+        assert_eq!(place(&need(), &[cp.clone()]), Ok(cp.id));
+    }
+
+    #[test]
+    fn taints_need_tolerations_and_draining_takes_nothing() {
+        let mut cp = host("cp1");
+        cp.taints = vec!["controlplane:trusted-only".into()];
+        assert!(place(&need(), &[cp.clone()]).unwrap_err().contains("taint"));
+        let trusted = Need {
+            tolerations: vec!["controlplane:trusted-only".into()],
+            ..need()
+        };
+        assert_eq!(place(&trusted, &[cp.clone()]), Ok(cp.id));
+
+        let mut cordoned = host("w1");
+        cordoned.taints = vec![DRAINING.into()];
+        let anything = Need {
+            tolerations: vec![DRAINING.into()],
+            ..need()
+        };
+        assert!(place(&anything, &[cordoned]).is_err());
+    }
+
+    #[test]
+    fn capacity_and_readiness() {
+        let mut full = host("w1");
+        full.free_cpus = 1;
+        let mut down = host("w2");
+        down.ready = false;
+        assert!(
+            place(&need(), &[full.clone()])
+                .unwrap_err()
+                .contains("room")
+        );
+        assert_eq!(
+            place(&need(), &[down.clone()]).unwrap_err(),
+            "no host is ready"
+        );
+        assert_eq!(place(&need(), &[]).unwrap_err(), "no host is registered");
+
+        let mut hosts = vec![host("w3")];
+        let id = hosts[0].id;
+        for _ in 0..4 {
+            assert_eq!(place(&need(), &hosts), Ok(id));
+            reserve(&mut hosts, id, &need());
+        }
+        assert!(
+            place(&need(), &hosts).is_err(),
+            "8 CPUs hold four 2-CPU machines"
+        );
+    }
+
+    #[test]
+    fn pinned_machines_wait_for_their_host() {
+        let a = host("w1");
+        let b = host("w2");
+        let pinned = Need {
+            pinned: Some(a.id),
+            disk: 0,
+            ..need()
+        };
+        assert_eq!(place(&pinned, &[a.clone(), b.clone()]), Ok(a.id));
+        let mut full = a.clone();
+        full.free_memory = 0;
+        assert!(place(&pinned, &[full, b]).is_err());
+    }
+
+    #[test]
+    fn prefers_hosts_with_the_environment() {
+        let mut builds = host("w1");
+        builds.environments.clear();
+        builds.free_memory = 64 * GIB;
+        let has = host("w2");
+        assert_eq!(place(&need(), &[builds, has.clone()]), Ok(has.id));
+    }
+}

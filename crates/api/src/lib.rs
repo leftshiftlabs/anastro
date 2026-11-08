@@ -1,5 +1,6 @@
 //! axum routers and the OpenAPI documents generated from them (§5.3).
 
+pub mod agent;
 pub mod auth;
 pub mod cluster;
 pub mod node;
@@ -16,9 +17,14 @@ use utoipa_scalar::{Scalar, Servable};
 
 pub use problem::ApiError;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct AppState {
     pub db: Option<Db>,
+    /// How `apid` reaches host agents' `anastro/host/1` (§5.2).
+    pub hosts: Option<Arc<dyn agent::HostLink>>,
+    /// `machined`'s signed config, whose endpoints vouch for worker nodes'
+    /// host agents (§4.4).
+    pub node_config: Option<PathBuf>,
 }
 
 pub struct ServeOptions {

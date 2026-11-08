@@ -1,0 +1,19 @@
+[package]
+name = "anastro-scheduler"
+description = "schedd: placing machines on hosts, and the reconcilers behind them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anastro-agent-proto.workspace = true
+anastro-db.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

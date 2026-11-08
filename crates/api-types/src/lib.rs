@@ -1,5 +1,7 @@
 //! Request and response types shared by the server and generated clients.
 
+pub mod machines;
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};

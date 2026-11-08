@@ -141,6 +141,231 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/hosts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Every registered host agent, with what its machines take. */
+        get: operations["list_hosts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/hosts/{host}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_host"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/hosts/{host}/cordon": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cordon a host: it carries `draining:NoSchedule`, so no new machine lands
+         *     on it and no stopped one resumes on it (§9.6). Its running machines stay.
+         */
+        post: operations["cordon_host"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/hosts/{host}/uncordon": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["uncordon_host"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/machines": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Machines in the projects you can see (§14.4), oldest first. */
+        get: operations["list_machines"];
+        put?: never;
+        /**
+         * Create a machine in a project, running, and optionally attached to a
+         *     thread. It starts once `schedd` places it on a host.
+         */
+        post: operations["create_machine"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/machines/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_machine"];
+        put?: never;
+        post?: never;
+        /**
+         * Destroy a machine and its disk. Its host tears it down at its next
+         *     heartbeat. TODO(§14.2): take a final checkpoint first.
+         */
+        delete: operations["destroy_machine"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/machines/{id}/attach": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Hand a machine to a thread (§14.3). One held by another thread moves only
+         *     with `force`, by a project owner.
+         */
+        post: operations["attach_machine"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/machines/{id}/bash": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run a command in a machine: `bash -lc <cmd>`. A stopped machine is resumed
+         *     first. With `Accept: text/event-stream` the output streams as it comes
+         *     (`output` events, then a `result`); otherwise the call returns the result
+         *     once the command ends. The command keeps running, and its result is
+         *     recorded, if the caller goes away.
+         */
+        post: operations["bash"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/machines/{id}/detach": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Let go of a machine; it keeps running until it's spun down (§14.2). */
+        post: operations["detach_machine"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/machines/{id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start a stopped or failed machine again. */
+        post: operations["resume_machine"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/machines/{id}/signal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Send a signal to every process a running bash call in the machine started. */
+        post: operations["signal_machine"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/machines/{id}/spin-down": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stop a machine and release its compute; it stays attached and resumes on
+         *     next use (§14.2). Until checkpoints exist its disk stays on its host, so
+         *     it resumes there.
+         */
+        post: operations["spin_down_machine"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/version": {
         parameters: {
             query?: never;
@@ -169,8 +394,115 @@ export interface components {
              */
             expires_in_days?: number | null;
         };
+        AttachMachine: {
+            /** @description Take it from the thread that holds it. Project owners only. */
+            force?: boolean;
+            /** Format: uuid */
+            thread: string;
+        };
+        /**
+         * @description `text/event-stream` events of a bash call: `output` events, then one
+         *     `result`.
+         */
+        BashEvent: {
+            data: string;
+            stream: components["schemas"]["OutputStream"];
+            /** @enum {string} */
+            type: "output";
+        } | (components["schemas"]["BashResult"] & {
+            /** @enum {string} */
+            type: "result";
+        });
+        /** @description `POST /v1/machines/{id}/bash`. */
+        BashRequest: {
+            /** @description Run as `bash -lc <cmd>`. */
+            cmd: string;
+            /**
+             * @description Checkpoint the machine after the command (§14.5). Accepted; the
+             *     checkpoint itself isn't taken yet, so `fs_before` and `fs_after` are
+             *     null.
+             */
+            commit?: boolean;
+            cwd?: string | null;
+            env?: {
+                [key: string]: string;
+            };
+            /**
+             * @description A retry with the same key returns the recorded result and never runs
+             *     the command again (§14.9). Default: a new key, so every call runs.
+             */
+            idempotency_key?: string | null;
+            /** Format: int64 */
+            timeout_secs?: number | null;
+        };
+        /** @description How a bash call ended. */
+        BashResult: {
+            error?: string | null;
+            /**
+             * Format: int32
+             * @description Null when killed by a signal, or interrupted.
+             */
+            exit_code?: number | null;
+            fs_after?: string | null;
+            fs_before?: string | null;
+            /**
+             * @description The host or its connection went away before the command ended. It is
+             *     never run again (§14.10).
+             */
+            interrupted: boolean;
+            /** @description Stdout and stderr as they arrived (the record keeps the first MiB). */
+            output: string;
+            /** @description This is the recorded result of an earlier call with the same key. */
+            replayed: boolean;
+            /** Format: uuid */
+            run: string;
+            /** Format: int32 */
+            signal?: number | null;
+        };
         /** @enum {string} */
         ComponentStatus: "ok" | "down" | "disabled";
+        CreateMachine: {
+            /**
+             * Format: int32
+             * @description Default: 2.
+             */
+            cpus?: number | null;
+            /**
+             * Format: int64
+             * @description Default: 20 GiB.
+             */
+            disk_bytes?: number | null;
+            /** @description Added to the environment of every process started in it. */
+            env?: {
+                [key: string]: string;
+            };
+            environment?: components["schemas"]["Environment"] | null;
+            /**
+             * Format: int64
+             * @description Default: 4 GiB.
+             */
+            memory_bytes?: number | null;
+            /** @description Unique in the project among machines that exist. Default: generated. */
+            name?: string | null;
+            /** Format: uuid */
+            project: string;
+            /**
+             * Format: uuid
+             * @description Attach it to this thread.
+             */
+            thread?: string | null;
+            /** @description Host taints it may land on, e.g. `controlplane:trusted-only` (§2.3). */
+            tolerations?: string[];
+        };
+        Creator: {
+            /** Format: uuid */
+            id: string;
+            kind: components["schemas"]["CreatorKind"];
+        };
+        /** @enum {string} */
+        CreatorKind: "user" | "thread" | "service_account";
+        /** @enum {string} */
+        DesiredMachineState: "running" | "stopped" | "destroyed";
         Device: {
             /** Format: date-time */
             approved_at: string;
@@ -199,18 +531,128 @@ export interface components {
         };
         /** @enum {string} */
         DeviceLoginStatus: "pending" | "approved" | "expired";
+        /** @description What a machine boots. */
+        Environment: {
+            /** @enum {string} */
+            kind: "base";
+        } | {
+            flake: string;
+            /** @enum {string} */
+            kind: "nix";
+        };
         Health: {
             database: components["schemas"]["ComponentStatus"];
             status: components["schemas"]["HealthStatus"];
         };
         /** @enum {string} */
         HealthStatus: "ok" | "degraded";
+        Host: {
+            /** @description What its machines take. */
+            allocated: components["schemas"]["MachineResources"];
+            /** @description The node also runs the control plane. */
+            converged: boolean;
+            /** @description `anastroctl hosts cordon`: no new machine lands on it. */
+            cordoned: boolean;
+            endpoint_id: string;
+            free?: components["schemas"]["MachineResources"] | null;
+            /** Format: uuid */
+            id: string;
+            inventory?: components["schemas"]["HostInventory"] | null;
+            /** Format: date-time */
+            last_heartbeat: string;
+            /** Format: int32 */
+            machines: number;
+            node: string;
+            /** Format: date-time */
+            registered_at: string;
+            state: components["schemas"]["HostState"];
+            /**
+             * @description What the scheduler sees: the node's, plus `draining:NoSchedule` while
+             *     cordoned and `controlplane:trusted-only` on a converged node (§2.3).
+             */
+            taints: string[];
+        };
+        HostInventory: {
+            arch: string;
+            /** Format: int32 */
+            cpus: number;
+            /** Format: int64 */
+            disk_bytes: number;
+            environments: string[];
+            hypervisor: string;
+            /** Format: int64 */
+            memory_bytes: number;
+            migration_group: string;
+        };
+        /** @enum {string} */
+        HostState: "ready" | "unreachable" | "lost";
+        Machine: {
+            /** Format: date-time */
+            created_at: string;
+            created_by: components["schemas"]["Creator"];
+            desired_state: components["schemas"]["DesiredMachineState"];
+            environment: components["schemas"]["Environment"];
+            /** @description Why it failed, or why it waits for a host. */
+            error?: string | null;
+            /**
+             * Format: int64
+             * @description Bumped on every change to what the machine should be.
+             */
+            generation: number;
+            /**
+             * Format: uuid
+             * @description The host it runs on, or keeps its disk on while stopped.
+             */
+            host?: string | null;
+            /** Format: uuid */
+            id: string;
+            /** @description Its address on its host's machine network. */
+            ip?: string | null;
+            /** Format: date-time */
+            last_activity?: string | null;
+            name: string;
+            /** @description That host's node. */
+            node?: string | null;
+            /**
+             * Format: uuid
+             * @description Whose access it acts with when unattached (§18.6).
+             */
+            owner: string;
+            /** Format: uuid */
+            project: string;
+            resources: components["schemas"]["MachineResources"];
+            /** Format: date-time */
+            running_since?: string | null;
+            state: components["schemas"]["MachineState"];
+            /**
+             * Format: uuid
+             * @description The thread it's attached to.
+             */
+            thread?: string | null;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        MachineResources: {
+            /** Format: int32 */
+            cpus: number;
+            /** Format: int64 */
+            disk_bytes: number;
+            /** Format: int64 */
+            memory_bytes: number;
+        };
+        /**
+         * @description Where a machine is in its lifecycle (§14.2).
+         * @enum {string}
+         */
+        MachineState: "pending" | "starting" | "running" | "stopping" | "stopped" | "failed" | "destroying" | "destroyed";
         NodeInfo: {
             endpoint_id: string;
             name: string;
             /** Format: date-time */
             registered_at: string;
         };
+        /** @enum {string} */
+        OutputStream: "stdout" | "stderr";
         /** @description RFC 9457 problem details. */
         Problem: {
             detail?: string | null;
@@ -219,6 +661,13 @@ export interface components {
             status: number;
             title: string;
             type?: string;
+        };
+        SignalMachine: {
+            /**
+             * Format: int32
+             * @description e.g. 2 (SIGINT), 15 (SIGTERM), 9 (SIGKILL).
+             */
+            signal: number;
         };
         StartDeviceLogin: {
             /** @description The new device's iroh endpoint ID. */
@@ -478,6 +927,502 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["NodeInfo"][];
+                };
+            };
+        };
+    };
+    list_hosts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Host"][];
+                };
+            };
+        };
+    };
+    get_host: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Host ID or node name */
+                host: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Host"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    cordon_host: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Host ID or node name */
+                host: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Host"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    uncordon_host: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Host ID or node name */
+                host: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Host"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_machines: {
+        parameters: {
+            query?: {
+                /** @description Only this project's machines. Default: every project you can see. */
+                project?: string;
+                /** @description Only attached (`true`) or unattached (`false`) machines. */
+                attached?: boolean;
+                state?: components["schemas"]["MachineState"];
+                /** @description Only machines attached to this thread. */
+                thread?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Machine"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_machine: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateMachine"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Machine"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such project, or not yours */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The name is taken in the project */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_machine: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Machine"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    destroy_machine: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Machine"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    attach_machine: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AttachMachine"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Machine"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    bash: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BashRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BashResult"];
+                    "text/event-stream": components["schemas"]["BashEvent"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The machine is destroyed or failed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The machine didn't start, or its host can't be reached */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    detach_machine: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Machine"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    resume_machine: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Machine"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    signal_machine: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SignalMachine"];
+            };
+        };
+        responses: {
+            /** @description Sent */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The machine isn't running */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    spin_down_machine: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Machine"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };
