@@ -25,8 +25,9 @@ export function Sidebar() {
             aria-label="Org"
             value={org?.id ?? ""}
             onChange={(e) => {
-              setOrg(e.target.value);
-              void navigate({ to: "/" });
+              // Leave the old org's project first, or the URL would pick its org again.
+              const id = e.target.value;
+              void navigate({ to: "/" }).then(() => setOrg(id));
             }}
             className="min-w-0 flex-1 rounded-md border bg-background px-2 py-1"
           >
@@ -106,7 +107,12 @@ function Threads({ project }: { project: Project }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [list, threadId, navigate, project.id]);
 
-  if (threads.isPending) return <div className="py-1 pl-4"><Rows n={2} /></div>;
+  if (threads.isPending)
+    return (
+      <div className="py-1 pl-4">
+        <Rows n={2} />
+      </div>
+    );
   if (threads.isError) return <p className="pl-4 text-xs text-muted">{threads.error.message}</p>;
   return (
     <ul className="mt-0.5 space-y-0.5 pl-3">

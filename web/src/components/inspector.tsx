@@ -71,7 +71,12 @@ function MachinePane({ id, tab }: { id: string; tab: InspectorTab }) {
   const org = projects.data?.find((p) => p.id === machine.data?.project)?.org_id;
   const members = useQuery({ ...membersQuery(org ?? ""), enabled: !!org });
   const act = useMachineAction();
-  if (machine.isPending) return <div className="p-3"><Rows /></div>;
+  if (machine.isPending)
+    return (
+      <div className="p-3">
+        <Rows />
+      </div>
+    );
   if (machine.isError) return <Empty>{machine.error.message}</Empty>;
   const m = machine.data;
   if (tab === "machine") {

@@ -32,7 +32,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   const conversation = detail.data?.conversation_id;
   const [after, setAfter] = useState<{ conversation?: number | null; entry?: number }>();
   useEffect(() => {
-    if (!entries.isSuccess || after?.conversation === conversation) return;
+    if (!entries.isSuccess || (after !== undefined && after.conversation === conversation)) return;
     setAfter({ conversation, entry: entries.data.entries[0] ? entryId(entries.data.entries[0]) : 0 });
   }, [entries.isSuccess, entries.data, conversation, after]);
   const live = useThreadEvents(threadId, after?.entry, after !== undefined && detail.data?.thread.status !== "archived");

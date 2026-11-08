@@ -22,7 +22,15 @@ type Context = { queryClient: QueryClient };
 
 const rootRoute = createRootRouteWithContext<Context>()({ component: Outlet });
 
-const signInRoute = createRoute({ getParentRoute: () => rootRoute, path: "/sign-in", component: SignIn });
+const signInRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/sign-in",
+  component: SignIn,
+  beforeLoad: async ({ context }) => {
+    const me = await context.queryClient.ensureQueryData(whoamiQuery).catch(() => undefined);
+    if (me?.kind === "user") throw redirect({ to: "/" });
+  },
+});
 
 // Everything else needs a signed-in user (§18.2).
 const appRoute = createRoute({

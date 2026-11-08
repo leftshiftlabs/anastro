@@ -15,11 +15,16 @@ test("switches orgs, and shows the current org's projects", async () => {
   expect(router.state.location.pathname).toBe("/");
 });
 
-test("follows the org of the project you open", async () => {
+test("follows the org of the project you open, and leaves it when you switch", async () => {
   fakeApi(signedIn);
-  renderApp("/projects/p2");
+  const { router } = renderApp("/projects/p2");
   const nav = await screen.findByRole("complementary", { name: "Navigation" });
-  expect(await within(nav).findByRole("combobox", { name: "Org" })).toHaveValue("o2");
+  const org = await within(nav).findByRole("combobox", { name: "Org" });
+  await waitFor(() => expect(org).toHaveValue("o2"));
+  fireEvent.change(org, { target: { value: "o1" } });
+  await waitFor(() => expect(router.state.location.pathname).toBe("/"));
+  await waitFor(() => expect(org).toHaveValue("o1"));
+  expect(await within(nav).findByRole("link", { name: /api-server/ })).toBeInTheDocument();
 });
 
 test("lists the project's threads and moves through them with j and k", async () => {
