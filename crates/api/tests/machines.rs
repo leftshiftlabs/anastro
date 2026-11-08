@@ -1186,6 +1186,144 @@ async fn a_machine_moved_off_a_lost_host_resumes_from_its_last_snapshot(pool: Pg
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn diffs_and_reads_run_on_a_host_holding_the_key(pool: PgPool) {
+    let c = Cluster::with_workspaces(pool).await;
+    let (h1, h2) = two_hosts(&c).await;
+    let m = c
+        .create(json!({ "name": "d", "tolerations": [TRUSTED] }))
+        .await;
+    let id = m["id"].clone();
+    let path = format!("/v1/machines/{}", id.as_str().unwrap());
+    let (status, _) = c
+        .call(
+            Method::GET,
+            &format!("{path}/diff?from={}", "0".repeat(64)),
+            Some(c.alice),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "no head to diff to yet");
+    let zero = "0".repeat(64);
+    let (status, _) = c
+        .call(
+            Method::GET,
+            &format!("{path}/diff?from={zero}&to={zero}"),
+            Some(c.alice),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "no such snapshot");
+    c.pass().await;
+    h1.heartbeat().await.unwrap();
+    h1.heartbeat().await.unwrap();
+    let x = c.bash_with(&id, json!({ "cmd": "touch a" }), &[]).await["fs_after"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let y = c.bash_with(&id, json!({ "cmd": "touch b" }), &[]).await["fs_after"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Running: on its own host, with its mount; `to` is the head.
+    let d = c.get(&format!("{path}/diff?from={x}")).await;
+    assert_eq!(
+        (d["from"].as_str(), d["to"].as_str()),
+        (Some(x.as_str()), Some(y.as_str())),
+        "{d}"
+    );
+    assert_eq!(d["diff"], format!("fake diff {x}..{y}\n"));
+    let asked = h1.diffs();
+    assert_eq!(asked.len(), 1);
+    assert_eq!((asked[0].machine, asked[0].patch), (Some(id_of(&id)), true));
+    let d = c
+        .get(&format!("{path}/diff?from={y}&to={x}&patch=false"))
+        .await;
+    assert_eq!(d["to"], x.as_str());
+    assert!(!h1.diffs()[1].patch);
+    let f = c.get(&format!("{path}/files?fs_id={x}")).await;
+    assert_eq!(
+        (f["kind"].as_str(), f["fs_id"].as_str()),
+        (Some("dir"), Some(x.as_str())),
+        "{f}"
+    );
+    let (status, _) = c
+        .call(
+            Method::GET,
+            &format!("{path}/files?path=nope"),
+            Some(c.alice),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = c
+        .call(
+            Method::GET,
+            &format!("{path}/diff?from=bogus"),
+            Some(c.alice),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(h2.diffs().is_empty());
+
+    // A fork reads its source's snapshots too: one lineage.
+    let fork = c
+        .create(json!({ "name": "f", "from": x, "tolerations": [TRUSTED] }))
+        .await;
+    let fork_path = format!("/v1/machines/{}", fork["id"].as_str().unwrap());
+    let d = c.get(&format!("{fork_path}/diff?from={y}&to={x}")).await;
+    assert_eq!(d["from"], y.as_str(), "{d}");
+    let other = c
+        .create(json!({ "name": "o", "tolerations": [TRUSTED] }))
+        .await;
+    let (status, _) = c
+        .call(
+            Method::GET,
+            &format!(
+                "/v1/machines/{}/diff?from={x}&to={y}",
+                other["id"].as_str().unwrap()
+            ),
+            Some(c.alice),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "another lineage's snapshots");
+
+    // Its host lost, the stopped machine has no host: another one reads,
+    // under an RO grant that lasts until it expires.
+    c.post(&format!("{path}/spin-down"), json!({})).await;
+    h1.heartbeat().await.unwrap();
+    h1.heartbeat().await.unwrap();
+    assert_eq!(c.machine(&id).await["state"], "stopped");
+    h1.kill();
+    sqlx::query(
+        "update machines.hosts set last_heartbeat = now() - interval '2 minutes' where node = 'cp1'",
+    )
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    c.pass().await;
+    h2.heartbeat().await.unwrap();
+    let d = c.get(&format!("{path}/diff?from={x}")).await;
+    assert_eq!(d["to"], y.as_str(), "{d}");
+    assert_eq!(h2.diffs().len(), 1);
+    let (mode,): (String,) =
+        sqlx::query_as("select mode from dwfs.grants where workspace_id = $1 and runner = $2")
+            .bind(id_of(&m["workspace"]))
+            .bind(h2.endpoint_id().to_string())
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+    assert_eq!(mode, "ro");
+    c.pass().await;
+    assert!(
+        c.get(&format!("{path}/diff?from={y}")).await["to"].is_string(),
+        "the grant outlives a scheduling pass"
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn a_caller_going_away_interrupts_and_checkpoints(pool: PgPool) {
     let c = Cluster::with_workspaces(pool).await;
     let (h1, _h2) = two_hosts(&c).await;

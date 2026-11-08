@@ -16,12 +16,13 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anastro_agent_proto::dwfsd::{DiffRequest, ReadRequest};
 use anastro_agent_proto::{
     CheckpointLink, CheckpointRequest, Checkpointed, ExecEvent, ExecRequest, SignalRequest,
 };
 use anastro_api_types::Problem;
 use anastro_api_types::machines::{
-    BashEvent, BashRequest, BashResult, MachineState, OutputStream, SignalMachine,
+    BashEvent, BashRequest, BashResult, FsDiff, FsEntry, MachineState, OutputStream, SignalMachine,
 };
 use anastro_db::Db;
 use anastro_db::machines::{self as db, BashRun, Request, RunResult, StartRun};
@@ -281,6 +282,11 @@ impl Host {
         let host = db::get_host(db, id)
             .await?
             .ok_or_else(|| unavailable("the machine's host is gone"))?;
+        Self::from_row(app, host)
+    }
+
+    pub fn from_row(app: &AppState, host: db::Host) -> Result<Self, ApiError> {
+        let id = host.id;
         let link = app
             .hosts
             .clone()
@@ -362,6 +368,54 @@ impl Host {
         }
         serde_json::from_slice(&bytes)
             .map_err(|e| unavailable(&format!("checkpointing: the host's answer: {e}")))
+    }
+
+    /// `Fs.Diff` on the host's `dwfsd` (§13.11).
+    pub async fn diff(&self, req: &DiffRequest) -> Result<FsDiff, ApiError> {
+        self.post("/v1/fs/diff", req, "diffing").await
+    }
+
+    /// A file or directory at a snapshot, read by the host's `dwfsd`.
+    pub async fn read(&self, req: &ReadRequest) -> Result<FsEntry, ApiError> {
+        self.post("/v1/fs/read", req, "reading the snapshot").await
+    }
+
+    /// A JSON request on `anastro/host/1`; the host's refusals (400, 403,
+    /// 404, 409) pass on as they are.
+    async fn post<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        req: &impl serde::Serialize,
+        what: &str,
+    ) -> Result<T, ApiError> {
+        let body = serde_json::to_vec(req).expect("serializes");
+        let resp = self
+            .call(Method::POST, path, Some(body))
+            .await
+            .map_err(|e| unavailable(&format!("{what}: reaching the host: {e:#}")))?;
+        let status = resp.status();
+        let bytes: Bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .map(|b| b.to_bytes())
+            .map_err(|e| unavailable(&format!("{what}: the host's answer broke: {e}")))?;
+        if !status.is_success() {
+            let detail = serde_json::from_slice::<Problem>(&bytes)
+                .ok()
+                .and_then(|p| p.detail)
+                .unwrap_or_else(|| String::from_utf8_lossy(&bytes).trim().to_owned());
+            let status = match status {
+                StatusCode::BAD_REQUEST
+                | StatusCode::FORBIDDEN
+                | StatusCode::NOT_FOUND
+                | StatusCode::CONFLICT => status,
+                _ => StatusCode::SERVICE_UNAVAILABLE,
+            };
+            return Err(ApiError::new(status, format!("{what}: {detail}")));
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|e| unavailable(&format!("{what}: the host's answer: {e}")))
     }
 }
 

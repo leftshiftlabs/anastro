@@ -1384,7 +1384,8 @@ pub async fn missing_grants(db: &Db) -> Result<Vec<(Uuid, String)>, sqlx::Error>
 }
 
 /// Grants held by runners that aren't the host of the workspace's machine
-/// any more: `(workspace, runner)`, for `schedd` to revoke.
+/// any more: `(workspace, runner)`, for `schedd` to revoke. An RO grant for
+/// reading snapshots (§13.11) stays until it expires.
 pub async fn stale_grants(db: &Db) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
     let mut conn = db.read().await?;
     sqlx::query_as(
@@ -1392,6 +1393,7 @@ pub async fn stale_grants(db: &Db) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
          join machines.machines m on m.workspace_id = g.workspace_id \
          left join machines.hosts h on h.id = m.host_id \
          where h.endpoint_id is distinct from g.runner \
+           and not (g.mode = 'ro' and g.expires_at > now()) \
            and not exists (select from dwfs.leases l where l.workspace_id = g.workspace_id \
                            and l.runner = g.runner and l.released_at is null and l.expires_at > now())",
     )

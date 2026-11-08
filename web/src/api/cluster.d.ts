@@ -961,6 +961,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/machines/{id}/diff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What changed between two snapshots of the machine's workspace (or its
+         *     lineage), computed on a worker host (§13.11): by path, and as a unified
+         *     diff of the text files. `to` defaults to the head. A snapshot just
+         *     committed reads at once on the machine's host while it runs; elsewhere it
+         *     has to be Portable (409 until it is).
+         */
+        get: operations["machine_diff"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/machines/{id}/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * A file (its contents, base64, up to `limit`) or a directory (its
+         *     entries) at a snapshot of the machine's workspace, read on a worker host
+         *     as `diff` is. `fs_id` defaults to the head.
+         */
+        get: operations["machine_files"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/machines/{id}/history": {
         parameters: {
             query?: never;
@@ -2327,6 +2371,68 @@ export interface components {
             machines: components["schemas"]["MachineAtEntry"][];
             thread: components["schemas"]["ThreadDetail"];
         };
+        FsChange: {
+            change: components["schemas"]["FsChangeKind"];
+            /** @description Its contents (a file's data, a symlink's target) differ. */
+            content: boolean;
+            /** @description Renamed: where it was. */
+            from?: string | null;
+            kind: components["schemas"]["FsKind"];
+            /** Format: int32 */
+            mode_after?: number | null;
+            /** Format: int32 */
+            mode_before?: number | null;
+            /** @description Relative to the workspace root; non-UTF-8 bytes are replaced. */
+            path: string;
+            /** Format: int64 */
+            size_after?: number | null;
+            /** Format: int64 */
+            size_before?: number | null;
+        };
+        /** @enum {string} */
+        FsChangeKind: "added" | "deleted" | "modified" | "renamed";
+        /**
+         * @description What changed between two snapshots, computed on a worker host holding
+         *     the lineage's key (§13.11).
+         */
+        FsDiff: {
+            /** @description By path; a deleted or new directory lists what was or is in it. */
+            changes: components["schemas"]["FsChange"][];
+            /**
+             * @description A unified diff of the text files that changed, and a line for every
+             *     other change (binary, too large, renamed, mode, directories).
+             */
+            diff?: string;
+            from: string;
+            to: string;
+            /** @description `diff` stopped at its size cap. */
+            truncated?: boolean;
+        };
+        FsDirEntry: {
+            kind: components["schemas"]["FsKind"];
+            name: string;
+            /** Format: int64 */
+            size: number;
+        };
+        FsEntry: {
+            /** @description A file's contents, or a symlink's target, base64. */
+            content?: string | null;
+            /** @description A directory's entries, by name. */
+            entries?: components["schemas"]["FsDirEntry"][] | null;
+            fs_id: string;
+            kind: components["schemas"]["FsKind"];
+            /** Format: int32 */
+            mode: number;
+            /** Format: date-time */
+            mtime: string;
+            path: string;
+            /** Format: int64 */
+            size: number;
+            /** @description `content` is the first `limit` bytes. */
+            truncated?: boolean;
+        };
+        /** @enum {string} */
+        FsKind: "file" | "dir" | "symlink" | "fifo" | "socket";
         /** @description DWFS GC and restore state (§13.12, §13.14), on the cluster API. */
         FsStatus: {
             /** @description The last GC pass's report. */
@@ -5256,6 +5362,135 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    machine_diff: {
+        parameters: {
+            query: {
+                /**
+                 * @description A snapshot of the machine's workspace, or of another in its lineage
+                 *     (the one it was made from) that you can see.
+                 */
+                from: string;
+                /** @description Default: the machine's head. */
+                to?: string;
+                /** @description Include `diff`, the unified diff of the text files (default true). */
+                patch?: boolean;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FsDiff"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such machine, or a snapshot you can't see */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No workspace, or a snapshot that isn't Portable yet */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No host could read the snapshots */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    machine_files: {
+        parameters: {
+            query?: {
+                /** @description Default: the machine's head. */
+                fs_id?: string;
+                /** @description Relative to the workspace root; default the root. */
+                path?: string;
+                /** @description Bytes of a file to return: default 1 MiB, at most 16 MiB. */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FsEntry"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such machine, snapshot or file */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No workspace, or a snapshot that isn't Portable yet */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No host could read the snapshot */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -364,6 +364,22 @@ when { principal is User || principal is ServiceAccount };
 permit (principal, action == Action::"list_threads", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
+@id("machine_diff:project:viewer")
+permit (principal, action == Action::"machine_diff", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
+@id("machine_diff:thread:project:viewer")
+permit (principal is Thread, action == Action::"machine_diff", resource)
+when { resource has project_viewer && principal in resource.project_viewer };
+
+@id("machine_files:project:viewer")
+permit (principal, action == Action::"machine_files", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
+@id("machine_files:thread:project:viewer")
+permit (principal is Thread, action == Action::"machine_files", resource)
+when { resource has project_viewer && principal in resource.project_viewer };
+
 @id("machine_history:project:viewer")
 permit (principal, action == Action::"machine_history", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };

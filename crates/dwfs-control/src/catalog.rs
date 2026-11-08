@@ -471,6 +471,30 @@ pub async fn grant(
     Ok(())
 }
 
+/// Let `runner` take RO leases on the workspace's snapshots until
+/// `expires_at`, for reading them (`Fs.Diff`, §13.11). An RW grant it holds
+/// already allows that and stays as it is; an RO one lasts the longer of
+/// the two.
+pub async fn grant_ro(
+    conn: &mut PgConnection,
+    workspace: Uuid,
+    runner: &str,
+    expires_at: OffsetDateTime,
+) -> Result<()> {
+    sqlx::query(
+        "insert into dwfs.grants (workspace_id, runner, mode, expires_at) values ($1, $2, 'ro', $3) \
+         on conflict (workspace_id, runner) do update \
+         set expires_at = greatest(dwfs.grants.expires_at, excluded.expires_at) \
+         where dwfs.grants.mode = 'ro' and dwfs.grants.expires_at is not null",
+    )
+    .bind(workspace)
+    .bind(runner)
+    .bind(expires_at)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 pub async fn revoke_grant(conn: &mut PgConnection, workspace: Uuid, runner: &str) -> Result<bool> {
     Ok(
         sqlx::query("delete from dwfs.grants where workspace_id = $1 and runner = $2")
