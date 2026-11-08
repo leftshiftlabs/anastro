@@ -253,8 +253,8 @@ with subtest("backups: on by config; a base backup plus archived WAL restore to 
     out = node1.fail(f"{ctl} -C /var/lib/operator/repo apply 2>&1")
     assert "needs secrets this node doesn't have: backup/encryption_key" in out, out
     out = node1.succeed(f"{ctl} -C /var/lib/operator/repo unseal")
-    # With the DWFS keys, which the bundle has (§13.13).
-    assert "node1: sent 4 secrets; unsealed" in out, out
+    # The filesystem is off in this cluster, so the DWFS keys stay behind.
+    assert "node1: sent 2 secrets; unsealed" in out, out
     out = node1.succeed(f"{ctl} -C /var/lib/operator/repo apply")
     assert "WAL-G: backups on, to store backups, base backups daily 03:15 UTC" in out, out
     out = node1.succeed(f"{ctl} backup now")
