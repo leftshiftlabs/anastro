@@ -107,6 +107,34 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect(JSON.stringify(results[1])).toContain("ran pnpm test");
   });
 
+  it("asks again for a bash result apid lost, with the same key, and runs it once", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const box = { id: crypto.randomUUID(), name: "box", project: PROJECT, state: "running", thread };
+    fake.machines.set(box.id, box);
+    fake.dropBashResponses = 1;
+    const h = host(
+      fake,
+      new Map([
+        [
+          thread,
+          [
+            fauxAssistantMessage(fauxToolCall("bash", { machine: "box", command: "make" }), { stopReason: "toolUse" }),
+            fauxAssistantMessage("built"),
+          ],
+        ],
+      ]),
+    );
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "build" });
+    await settled(h, thread);
+    expect(fake.executions).toBe(1);
+    const calls = fake.calls.filter((c) => c.path.endsWith("/bash"));
+    expect(calls).toHaveLength(2);
+    expect(new Set(calls.map((c) => c.headers["idempotency-key"])).size).toBe(1);
+    const result = (await log(h, thread)).find((e) => e.kind === "pi.tool-result")!;
+    expect(JSON.stringify(result)).toContain("ran make");
+  });
+
   it("waits for approval in supervised mode", async () => {
     const thread = crypto.randomUUID();
     const fake = new FakeAnastrod();
