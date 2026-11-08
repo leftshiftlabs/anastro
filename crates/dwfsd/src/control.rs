@@ -85,6 +85,8 @@ pub fn status(e: &anyhow::Error) -> Option<StatusCode> {
 #[async_trait::async_trait]
 pub trait ControlPlane: Send + Sync {
     async fn acquire(&self, branch: Uuid) -> anyhow::Result<Lease>;
+    /// A read-only lease on a Portable snapshot, for reading it (§13.11).
+    async fn acquire_ro(&self, snapshot: &str) -> anyhow::Result<Lease>;
     async fn renew(&self, lease: Uuid) -> anyhow::Result<Lease>;
     async fn release(&self, lease: Uuid) -> anyhow::Result<()>;
     async fn presign(&self, lease: Uuid, req: &PresignPuts) -> anyhow::Result<Vec<Put>>;
@@ -174,6 +176,16 @@ impl ControlPlane for Upstream {
             mode: LeaseMode::Rw,
             branch: Some(branch),
             snapshot: None,
+        };
+        self.json(Method::POST, Self::dwfs("/v1/leases"), body(&req))
+            .await
+    }
+
+    async fn acquire_ro(&self, snapshot: &str) -> anyhow::Result<Lease> {
+        let req = AcquireLease {
+            mode: LeaseMode::Ro,
+            branch: None,
+            snapshot: Some(snapshot.to_owned()),
         };
         self.json(Method::POST, Self::dwfs("/v1/leases"), body(&req))
             .await

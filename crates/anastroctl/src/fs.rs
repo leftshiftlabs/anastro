@@ -1,9 +1,10 @@
 //! `anastroctl fs`: the workspace filesystem's GC and restore state (§13.12,
-//! §13.14).
+//! §13.14), and snapshots compared and read (§13.11).
 
 use std::time::Duration;
 
 use anastro_api_types::dwfs::{FsStatus, Reindex};
+use anastro_api_types::machines::{FsChangeKind, FsDiff, FsEntry, FsKind, Machine};
 use anastro_iroh_transport::Method;
 use anyhow::bail;
 use clap::Subcommand;
@@ -38,6 +39,168 @@ pub enum FsCmd {
         #[arg(long, value_parser = humantime::parse_duration, default_value = "10m")]
         timeout: Duration,
     },
+    /// What changed between two snapshots (§13.11), computed on a worker
+    /// host: a unified diff of the text files and a line for every other
+    /// change.
+    Diff {
+        from: String,
+        /// Default: the machine's head.
+        to: Option<String>,
+        /// The machine whose snapshots they are (ID or name). Default: the
+        /// one whose workspace holds <FROM>.
+        #[arg(long)]
+        machine: Option<String>,
+        /// Only the paths, a letter each: A, D, M or R (renamed).
+        #[arg(long)]
+        name_status: bool,
+    },
+    /// A file's contents at a snapshot, to stdout.
+    Cat {
+        fs_id: String,
+        path: String,
+        #[arg(long)]
+        machine: Option<String>,
+    },
+    /// A directory's entries at a snapshot.
+    Ls {
+        fs_id: String,
+        #[arg(default_value = "")]
+        path: String,
+        #[arg(long)]
+        machine: Option<String>,
+    },
+}
+
+/// The machine named, or the one whose workspace holds `fs_id`.
+async fn machine_of(
+    session: &Session,
+    machine: Option<&str>,
+    fs_id: &str,
+) -> anyhow::Result<uuid::Uuid> {
+    if let Some(m) = machine {
+        return crate::machines::resolve(session, m).await;
+    }
+    let found: Vec<Machine> = session
+        .call(
+            None,
+            Method::GET,
+            &format!("/v1/machines?fs_id={}", crate::orgs::seg(fs_id)),
+            None,
+        )
+        .await?;
+    match found.first() {
+        Some(m) => Ok(m.id),
+        None => {
+            anyhow::bail!("no machine you can see has snapshot {fs_id}: name one with --machine")
+        }
+    }
+}
+
+async fn entry(
+    session: &Session,
+    machine: Option<&str>,
+    fs_id: &str,
+    path: &str,
+) -> anyhow::Result<FsEntry> {
+    let id = machine_of(session, machine, fs_id).await?;
+    session
+        .call(
+            None,
+            Method::GET,
+            &format!(
+                "/v1/machines/{id}/files?fs_id={}&path={}&limit={}",
+                crate::orgs::seg(fs_id),
+                crate::orgs::seg(path),
+                16 << 20
+            ),
+            None,
+        )
+        .await
+}
+
+async fn browse(session: &Session, cmd: FsCmd) -> anyhow::Result<()> {
+    match cmd {
+        FsCmd::Diff {
+            from,
+            to,
+            machine,
+            name_status,
+        } => {
+            let id = machine_of(session, machine.as_deref(), &from).await?;
+            let mut path = format!(
+                "/v1/machines/{id}/diff?from={}&patch={}",
+                crate::orgs::seg(&from),
+                !name_status
+            );
+            if let Some(to) = &to {
+                path += &format!("&to={}", crate::orgs::seg(to));
+            }
+            let d: FsDiff = session.call(None, Method::GET, &path, None).await?;
+            if name_status {
+                for c in &d.changes {
+                    let letter = match c.change {
+                        FsChangeKind::Added => "A",
+                        FsChangeKind::Deleted => "D",
+                        FsChangeKind::Modified => "M",
+                        FsChangeKind::Renamed => "R",
+                    };
+                    match &c.from {
+                        Some(f) => println!("{letter}\t{f}\t{}", c.path),
+                        None => println!("{letter}\t{}", c.path),
+                    }
+                }
+            } else {
+                print!("{}", d.diff);
+                if d.truncated {
+                    eprintln!("(the diff stops here: it reached its size cap)");
+                }
+            }
+            eprintln!("{} -> {}: {} changes", d.from, d.to, d.changes.len());
+        }
+        FsCmd::Cat {
+            fs_id,
+            path,
+            machine,
+        } => {
+            let e = entry(session, machine.as_deref(), &fs_id, &path).await?;
+            let Some(content) = e.content else {
+                anyhow::bail!("{path} is a {:?}, not a file", e.kind);
+            };
+            let bytes = data_encoding::BASE64
+                .decode(content.as_bytes())
+                .map_err(|_| anyhow::anyhow!("the answer's content isn't base64"))?;
+            std::io::Write::write_all(&mut std::io::stdout(), &bytes)?;
+            if e.truncated {
+                eprintln!(
+                    "({path} is {} bytes; this is the first {})",
+                    e.size,
+                    bytes.len()
+                );
+            }
+        }
+        FsCmd::Ls {
+            fs_id,
+            path,
+            machine,
+        } => {
+            let e = entry(session, machine.as_deref(), &fs_id, &path).await?;
+            let Some(entries) = e.entries else {
+                println!("{:?} {:o} {:>10} {}", e.kind, e.mode, e.size, e.path);
+                return Ok(());
+            };
+            for x in entries {
+                let suffix = if x.kind == FsKind::Dir { "/" } else { "" };
+                println!("{:>10} {}{suffix}", x.size, x.name);
+            }
+            if e.truncated {
+                eprintln!("(more entries than listed)");
+            }
+        }
+        FsCmd::Status | FsCmd::Reindex { .. } | FsCmd::Gc { .. } => {
+            unreachable!("not a browse command")
+        },
+    }
+    Ok(())
 }
 
 fn time(t: Option<OffsetDateTime>) -> String {
@@ -134,6 +297,7 @@ pub async fn run(session: &Session, cmd: FsCmd) -> anyhow::Result<()> {
             no_wait,
             timeout,
         } => return gc(session, now, no_wait, timeout).await,
+        cmd => return browse(session, cmd).await,
     };
     print(&st);
     Ok(())

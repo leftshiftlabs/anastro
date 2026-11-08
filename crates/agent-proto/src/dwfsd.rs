@@ -67,3 +67,33 @@ pub type Unmounted = Option<Checkpointed>;
 /// `GET /v1/mounts`: every mount, for the host agent to adopt after a
 /// restart; `GET /v1/mounts/{machine}` is one [`Mount`], or 404.
 pub type Mounts = Vec<Mount>;
+
+/// `POST /v1/diff` (`Fs.Diff`, §13.11), passed on from `anastro/host/1`'s
+/// `POST /v1/fs/diff`: the changes between two snapshots of a lineage,
+/// read with the machine's mounted volume when it's mounted here and holds
+/// both, else under read-only leases on them (which need a grant). Answered
+/// by `anastro_api_types::machines::FsDiff`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffRequest {
+    pub from: String,
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<Uuid>,
+    /// With the unified diff of the text files.
+    #[serde(default)]
+    pub patch: bool,
+}
+
+/// `POST /v1/read`, from `anastro/host/1`'s `POST /v1/fs/read`: a file or
+/// directory at a snapshot, the same way. Answered by
+/// `anastro_api_types::machines::FsEntry`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadRequest {
+    pub fs_id: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<Uuid>,
+    /// Bytes of a file to return.
+    pub limit: u64,
+}

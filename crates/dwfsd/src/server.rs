@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use anastro_agent_proto::Checkpointed;
-use anastro_agent_proto::dwfsd::{CheckpointMount, Mount, MountRequest};
+use anastro_agent_proto::dwfsd::{CheckpointMount, DiffRequest, Mount, MountRequest, ReadRequest};
+use anastro_api_types::machines::{FsDiff, FsEntry};
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -20,6 +21,8 @@ pub fn router(runner: Arc<Runner>) -> Router {
         .route("/v1/mounts", get(list))
         .route("/v1/mounts/{machine}", get(one).put(mount).delete(unmount))
         .route("/v1/mounts/{machine}/checkpoint", post(checkpoint))
+        .route("/v1/diff", post(diff))
+        .route("/v1/read", post(read))
         .with_state(runner)
 }
 
@@ -64,6 +67,20 @@ async fn mount(
     Json(req): Json<MountRequest>,
 ) -> Result<Json<Mount>, RunError> {
     r.mount(machine, req).await.map(Json)
+}
+
+async fn diff(
+    State(r): State<Arc<Runner>>,
+    Json(req): Json<DiffRequest>,
+) -> Result<Json<FsDiff>, RunError> {
+    r.diff(req).await.map(Json)
+}
+
+async fn read(
+    State(r): State<Arc<Runner>>,
+    Json(req): Json<ReadRequest>,
+) -> Result<Json<FsEntry>, RunError> {
+    r.read(req).await.map(Json)
 }
 
 async fn checkpoint(

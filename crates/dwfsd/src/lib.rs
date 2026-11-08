@@ -15,8 +15,10 @@
 //! - [`store`]: the engine's seams (store, uploads, locations, keys) over a
 //!   lease.
 //! - [`runner`]: the mounts, checkpoints, renewals and uploads.
+//! - [`browse`]: diffs and reads of snapshots, for `Fs.Diff` (§13.11).
 //! - [`server`]: the host agent's API.
 
+pub mod browse;
 pub mod control;
 #[cfg(target_os = "linux")]
 pub mod fuse;

@@ -147,6 +147,31 @@ impl Dwfsd {
         }))
     }
 
+    /// What `Fs.Diff` and reads need without a mount (§13.11): an RO lease
+    /// on the snapshot, under a grant, released at once. The refusal's
+    /// status, as `dwfs/1` would answer it.
+    pub async fn read_only(&self, snapshot: &str) -> anyhow::Result<Result<(), (u16, String)>> {
+        let id: SnapshotId = snapshot.parse().map_err(anyhow::Error::msg)?;
+        let mut conn = self.db.write().await?;
+        let lease = match catalog::acquire_lease(
+            &mut conn,
+            &self.runner,
+            &Target::Snapshot(id),
+            LeaseMode::Ro,
+            LeaseTiming::default(),
+        )
+        .await
+        {
+            Ok(l) => l,
+            Err(e @ catalog::Error::Forbidden(_)) => return Ok(Err((403, e.to_string()))),
+            Err(e @ catalog::Error::Conflict(_)) => return Ok(Err((409, e.to_string()))),
+            Err(e @ catalog::Error::NotFound(_)) => return Ok(Err((404, e.to_string()))),
+            Err(e) => return Err(e.into()),
+        };
+        catalog::release_lease(&mut conn, &self.runner, lease.id).await?;
+        Ok(Ok(()))
+    }
+
     /// `DELETE /v1/mounts/{machine}?checkpoint=true`.
     pub async fn unmount(&self, mut mount: FakeMount, seq: u64) -> anyhow::Result<()> {
         if mount.dirty {

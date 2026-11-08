@@ -11,7 +11,8 @@
 //! 5. Everything else: shared.
 //!
 //! Everything under a local directory is local. `.dwfs.toml` in the root is
-//! always shared. Patterns are gitignore-like: a trailing `/` matches only
+//! always shared, and `.dwfs/` in the root (the runner's notes on the local
+//! layer) always local. Patterns are gitignore-like: a trailing `/` matches only
 //! directories, a pattern without `/` matches a name at any depth, one with a
 //! `/` is relative to the workspace root, and `*` doesn't cross `/`.
 
@@ -25,6 +26,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 
 pub const FILE_NAME: &[u8] = b".dwfs.toml";
+/// `.dwfs/` in the root: what the runner keeps beside the local layer it
+/// describes (which `[[rebuild]]` hooks ran for which lockfiles), so local
+/// always, and gone with it.
+pub const RUNNER_DIR: &[u8] = b".dwfs";
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -201,6 +206,9 @@ impl Rules {
         if path == FILE_NAME {
             return false;
         }
+        if path == RUNNER_DIR {
+            return true;
+        }
         let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
         if JUNK_NAMES.iter().any(|j| name == j.as_bytes())
             || JUNK_PREFIXES.iter().any(|p| name.starts_with(p.as_bytes()))
@@ -269,6 +277,8 @@ ready = { tcp = 3000 }
         assert!(r.is_local(b"target", true));
         assert!(!r.is_local(b"src/main.rs", false));
         assert!(!r.is_local(FILE_NAME, false));
+        assert!(r.is_local(RUNNER_DIR, true));
+        assert!(!r.is_local(b"src/.dwfs", true));
     }
 
     #[test]

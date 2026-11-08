@@ -80,19 +80,19 @@ pub struct RunError {
 }
 
 impl RunError {
-    fn new(status: StatusCode, detail: impl Into<String>) -> Self {
+    pub(crate) fn new(status: StatusCode, detail: impl Into<String>) -> Self {
         Self {
             status,
             detail: detail.into(),
         }
     }
 
-    fn internal(e: impl std::fmt::Display) -> Self {
+    pub(crate) fn internal(e: impl std::fmt::Display) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
     }
 
     /// The control plane's refusal, or 502 if it didn't answer.
-    fn upstream(what: &str, e: anyhow::Error) -> Self {
+    pub(crate) fn upstream(what: &str, e: anyhow::Error) -> Self {
         let status = match status(&e) {
             Some(s @ (StatusCode::CONFLICT | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)) => s,
             Some(StatusCode::SERVICE_UNAVAILABLE) => StatusCode::SERVICE_UNAVAILABLE,
@@ -148,6 +148,10 @@ impl Mounted {
         &self.vol
     }
 
+    pub(crate) fn lineage(&self) -> Uuid {
+        self.lease.read().expect("lease").lineage
+    }
+
     fn view(&self) -> Mount {
         Mount {
             machine: *self.machine.lock().expect("machine"),
@@ -193,10 +197,10 @@ impl Mounted {
 }
 
 pub struct Runner {
-    cp: Arc<dyn ControlPlane>,
+    pub(crate) cp: Arc<dyn ControlPlane>,
     frontend: Arc<dyn Frontend>,
-    settings: Settings,
-    handle: tokio::runtime::Handle,
+    pub(crate) settings: Settings,
+    pub(crate) handle: tokio::runtime::Handle,
     http: reqwest::Client,
     mounts: Mutex<HashMap<Uuid, Arc<Mounted>>>,
     /// Unmounted, keeping their leases until their uploads are done; by
@@ -235,7 +239,7 @@ impl Runner {
         m.lock_owned().await
     }
 
-    fn mounted(&self, machine: Uuid) -> Option<Arc<Mounted>> {
+    pub(crate) fn mounted(&self, machine: Uuid) -> Option<Arc<Mounted>> {
         self.mounts.lock().expect("mounts").get(&machine).cloned()
     }
 

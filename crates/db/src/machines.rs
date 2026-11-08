@@ -268,6 +268,8 @@ pub struct Filter {
     pub thread: Option<Uuid>,
     /// Include destroyed machines.
     pub destroyed: bool,
+    /// Only the machines working in this workspace.
+    pub workspace: Option<Uuid>,
 }
 
 pub async fn list(db: &Db, filter: &Filter) -> Result<Vec<Machine>, sqlx::Error> {
@@ -279,6 +281,7 @@ pub async fn list(db: &Db, filter: &Filter) -> Result<Vec<Machine>, sqlx::Error>
            and ($3::boolean is null or (m.thread_id is not null) = $3) \
            and ($4::uuid is null or m.thread_id = $4) \
            and ($5 or m.state <> 'destroyed') \
+           and ($6::uuid is null or m.workspace_id = $6) \
          order by m.created_at"
     ))
     .bind(&filter.projects)
@@ -286,6 +289,7 @@ pub async fn list(db: &Db, filter: &Filter) -> Result<Vec<Machine>, sqlx::Error>
     .bind(filter.attached)
     .bind(filter.thread)
     .bind(filter.destroyed)
+    .bind(filter.workspace)
     .fetch_all(&mut *conn)
     .await
 }
@@ -1650,7 +1654,8 @@ pub async fn missing_grants(db: &Db) -> Result<Vec<(Uuid, String)>, sqlx::Error>
 }
 
 /// Grants held by runners that aren't the host of the workspace's machine
-/// any more: `(workspace, runner)`, for `schedd` to revoke.
+/// any more: `(workspace, runner)`, for `schedd` to revoke. An RO grant for
+/// reading snapshots (§13.11) stays until it expires.
 pub async fn stale_grants(db: &Db) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
     let mut conn = db.read().await?;
     sqlx::query_as(
@@ -1658,6 +1663,7 @@ pub async fn stale_grants(db: &Db) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
          join machines.machines m on m.workspace_id = g.workspace_id \
          left join machines.hosts h on h.id = m.host_id \
          where h.endpoint_id is distinct from g.runner \
+           and not (g.mode = 'ro' and g.expires_at > now()) \
            and not exists (select from dwfs.leases l where l.workspace_id = g.workspace_id \
                            and l.runner = g.runner and l.released_at is null and l.expires_at > now())",
     )
