@@ -21,6 +21,8 @@ anastro-fakehost = { path = "crates/fakehost" }
 anastro-guest = { path = "crates/guest" }
 anastro-hostagent = { path = "crates/hostagent" }
 anastro-dwfs-engine = { path = "crates/dwfs-engine" }
+anastro-dwfs-frontends = { path = "crates/dwfs-frontends" }
+anastro-dwfsd = { path = "crates/dwfsd" }
 anastro-iroh-transport = { path = "crates/iroh-transport" }
 anastro-keyd = { path = "crates/keyd" }
 anastro-objstore = { path = "crates/objstore" }

@@ -269,6 +269,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "anastro-dwfs-frontends"
+version = "0.1.0"
+dependencies = [
+ "anastro-dwfs-engine",
+ "fuser",
+ "libc",
+ "parking_lot",
+ "rustix",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "anastro-dwfsd"
+version = "0.1.0"
+dependencies = [
+ "anastro-agent-proto",
+ "anastro-api-types",
+ "anastro-dwfs-engine",
+ "anastro-dwfs-frontends",
+ "anyhow",
+ "async-trait",
+ "axum",
+ "bytes",
+ "clap",
+ "data-encoding",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "object_store",
+ "reqwest",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "anastro-fakehost"
 version = "0.1.0"
 dependencies = [
@@ -478,6 +524,7 @@ dependencies = [
  "anastro-config",
  "anastro-db",
  "anastro-dwfs-control",
+ "anastro-dwfsd",
  "anastro-hostagent",
  "anastro-inference",
  "anastro-iroh-transport",
@@ -1943,6 +1990,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "fuser"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b82b6597d216503555ead6b358f341ef748869bf5c6fbae6a0cb9dd231baecfd"
+dependencies = [
+ "bitflags 2.13.2",
+ "libc",
+ "log",
+ "memchr",
+ "nix",
+ "num_enum",
+ "page_size",
+ "parking_lot",
+ "pkg-config",
+ "ref-cast",
+ "smallvec",
+ "zerocopy",
 ]
 
 [[package]]
@@ -4003,6 +4070,16 @@ checksum = "c9863ad85fa8f4460f9c48cb909d38a0d689dba1f6f6988a5e3e0d31071bcd4b"
 dependencies = [
  "elliptic-curve",
  "primeorder",
+]
+
+[[package]]
+name = "page_size"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "30d5b2194ed13191c1999ae0704b7839fb18384fa22e49b57eeaa97d79ce40da"
+dependencies = [
+ "libc",
+ "winapi",
 ]
 
 [[package]]
