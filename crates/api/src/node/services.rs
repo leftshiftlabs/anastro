@@ -28,6 +28,9 @@ pub const AGENTS_LISTEN: &str = "127.0.0.1:7445";
 pub const AGENTS_API_SOCKET: &str = "/run/anastro-agents-api/apid.sock";
 pub const RELAY: &str = "anastro-relay.service";
 pub const KEYD: &str = "anastro-keyd.service";
+/// The 1Password resolver (§19.4), and the socket only apid's group reaches.
+pub const OPD: &str = "anastro-opd.service";
+pub const OPD_SOCKET: &str = "/run/anastro-opd/opd.sock";
 pub const PATRONI: &str = "patroni.service";
 /// The Patroni cluster of the other major, while a major upgrade runs (§6.5).
 pub const PATRONI_OTHER: &str = "patroni-other.service";
@@ -435,6 +438,38 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
             apid_env.push(("ANASTRO_DWFS_LOCAL_STORE", path.clone()));
         }
     }
+    // §19: integration credentials sealed with integrations/kek, a wanted
+    // secret: without it GitHub and 1Password stay off.
+    let integrations = &cfg.integrations;
+    let has = |p: &str| layout.secrets_dir.join(p).exists();
+    let integrations_on = (integrations.github.enabled || integrations.onepassword.enabled)
+        && has(anastro_config::INTEGRATIONS_KEK);
+    let opd =
+        integrations_on && integrations.onepassword.enabled && has(anastro_config::ONEPASSWORD_KEK);
+    if integrations_on {
+        files.push(File {
+            path: run("apid/integrations-kek"),
+            content: secret(anastro_config::INTEGRATIONS_KEK)?,
+            mode: 0o640,
+            group: Some("anastro"),
+            unit: Some(APID),
+        });
+        apid_env.push((
+            "ANASTRO_INTEGRATIONS_KEK_FILE",
+            run("apid/integrations-kek").to_string_lossy().into_owned(),
+        ));
+        apid_env.push(("ANASTRO_GITHUB", integrations.github.enabled.to_string()));
+        apid_env.push((
+            "ANASTRO_GITHUB_REQUIRE_USER_ACCESS",
+            integrations.github.require_user_access.to_string(),
+        ));
+        if let Some(host) = &cfg.api.public_hostname {
+            apid_env.push(("ANASTRO_PUBLIC_URL", format!("https://{host}")));
+        }
+        if opd {
+            apid_env.push(("ANASTRO_OPD_SOCKET", OPD_SOCKET.into()));
+        }
+    }
     // §14.9: threads run in the agents sidecar beside apid. It shares apid's
     // database role for now.
     let agents = cfg.pidurable.enabled && cfg.pidurable.database == PiDatabase::Builtin;
@@ -517,6 +552,31 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
             unit: Some(KEYD),
         });
         services.push(("keyd".into(), KEYD.into()));
+    }
+    // §19.4: opd gets its key as a credential only it can read, and no
+    // network but 1Password's (or the Connect server's).
+    if opd {
+        let mut conf = format!(
+            "[Service]\nLoadCredential=key:{}\nEnvironment=ANASTRO_OPD_KEY_FILE=%d/key\n",
+            layout
+                .secrets_dir
+                .join(anastro_config::ONEPASSWORD_KEK)
+                .display()
+        );
+        if !integrations.onepassword.connect_url.is_empty() {
+            conf.push_str(&format!(
+                "Environment=\"ANASTRO_OPD_CONNECT_URL={}\"\n",
+                integrations.onepassword.connect_url
+            ));
+        }
+        files.push(File {
+            path: layout.unit_dir.join(format!("{OPD}.d/50-anastro.conf")),
+            content: conf,
+            mode: 0o644,
+            group: None,
+            unit: Some(OPD),
+        });
+        services.push(("opd".into(), OPD.into()));
     }
     // schedd reaches the database as apid does.
     let mut schedd_env: Vec<(&str, String)> = apid_env
@@ -1362,6 +1422,43 @@ mod tests {
                 .files
                 .iter()
                 .all(|f| !f.path.ends_with("apid/inference-kek"))
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn integration_keys_go_to_apid_and_opd() {
+        let dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
+        let extra = "[api]\npublic_hostname = \"a.example.com\"\n[integrations.github]\nenabled = true\n[integrations.onepassword]\nenabled = true\nconnect_url = \"https://op.example.com\"";
+        // Wanted, not required: without the keys, the node runs without them.
+        let without = plan(&cfg(r#""cp1""#, "cp1", extra), &layout(&dir)).unwrap();
+        assert!(!file(&without, "apid.env").content.contains("INTEGRATIONS"));
+        assert!(!without.services.iter().any(|(n, _)| n == "opd"));
+
+        for p in ["integrations", "onepassword"] {
+            std::fs::create_dir_all(dir.join(p)).unwrap();
+            std::fs::write(dir.join(p).join("kek"), format!("{p}-kek\n")).unwrap();
+        }
+        let with = plan(&cfg(r#""cp1""#, "cp1", extra), &layout(&dir)).unwrap();
+        let kek = file(&with, "apid/integrations-kek");
+        assert_eq!(kek.content, "integrations-kek");
+        let env = &file(&with, "apid.env").content;
+        for want in [
+            "ANASTRO_GITHUB=\"true\"",
+            "ANASTRO_PUBLIC_URL=\"https://a.example.com\"",
+            "ANASTRO_OPD_SOCKET=\"/run/anastro-opd/opd.sock\"",
+        ] {
+            assert!(env.contains(want), "{want}: {env}");
+        }
+        let conf = &file(&with, "anastro-opd.service.d/50-anastro.conf").content;
+        assert!(
+            conf.contains("onepassword/kek") && conf.contains("op.example.com"),
+            "{conf}"
+        );
+        assert!(with.services.iter().any(|(n, _)| n == "opd"));
+        assert!(
+            with.files.iter().all(|f| f.content != "onepassword-kek"),
+            "opd's key reaches only opd"
         );
         std::fs::remove_dir_all(dir).ok();
     }

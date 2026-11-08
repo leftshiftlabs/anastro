@@ -107,6 +107,8 @@ pub struct Config {
     #[serde(default)]
     pub integrations: Integrations,
     #[serde(default)]
+    pub git: Git,
+    #[serde(default)]
     pub secrets: Secrets,
     #[serde(default)]
     pub observability: Observability,
@@ -776,6 +778,19 @@ pub struct OnePasswordIntegration {
     pub enabled: bool,
     #[serde(default)]
     pub connect_url: String,
+    /// How long resolved values live: `machine`, for the machine's current
+    /// start only (§19.8), the only choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<String>,
+}
+
+/// `[git]` (§19.8).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Git {
+    /// A git proxy on each host rejects pushes outside the branch prefix.
+    #[serde(default)]
+    pub enforce_branch_prefix: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

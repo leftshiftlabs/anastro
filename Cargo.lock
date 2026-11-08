@@ -511,6 +511,7 @@ dependencies = [
  "anastro-dwfs-control",
  "anastro-hostagent",
  "anastro-inference",
+ "anastro-integrations",
  "anastro-iroh-transport",
  "anastro-keyd",
  "anastro-scheduler",

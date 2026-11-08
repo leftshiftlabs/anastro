@@ -13,6 +13,7 @@ anastro-api-types.workspace = true
 anastro-config.workspace = true
 anastro-db.workspace = true
 anastro-inference.workspace = true
+anastro-integrations.workspace = true
 anastro-dwfs-control.workspace = true
 anastro-hostagent.workspace = true
 anastro-iroh-transport.workspace = true

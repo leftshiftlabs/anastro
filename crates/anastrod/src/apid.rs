@@ -138,6 +138,34 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_AGENTS_SOCKET")]
     agents_socket: Option<PathBuf>,
 
+    /// The key sealing integration credentials (`integrations/kek`, §19):
+    /// with it, the GitHub App and 1Password APIs are on.
+    #[arg(long, env = "ANASTRO_INTEGRATIONS_KEK_FILE")]
+    integrations_kek_file: Option<PathBuf>,
+
+    /// `[integrations.github] enabled`.
+    #[arg(long, env = "ANASTRO_GITHUB", default_value_t = false, action = clap::ArgAction::Set)]
+    github: bool,
+
+    /// `[integrations.github] require_user_access`.
+    #[arg(long, env = "ANASTRO_GITHUB_REQUIRE_USER_ACCESS", default_value_t = false, action = clap::ArgAction::Set)]
+    github_require_user_access: bool,
+
+    /// GitHub's API and web URLs (a fake GitHub in development).
+    #[arg(long, env = "ANASTRO_GITHUB_API_URL", default_value = anastro_integrations::github::API_URL)]
+    github_api_url: String,
+    #[arg(long, env = "ANASTRO_GITHUB_WEB_URL", default_value = anastro_integrations::github::WEB_URL)]
+    github_web_url: String,
+
+    /// `opd`'s socket (§19.4); with it, secrets come from 1Password.
+    #[arg(long, env = "ANASTRO_OPD_SOCKET")]
+    opd_socket: Option<PathBuf>,
+
+    /// `https://<api.public_hostname>`, where GitHub sends webhooks and
+    /// redirects (§19.1).
+    #[arg(long, env = "ANASTRO_PUBLIC_URL")]
+    public_url: Option<String>,
+
     /// `[threads] default_access` for new threads.
     #[arg(
         long,
@@ -172,6 +200,34 @@ fn inference(args: &Args) -> anyhow::Result<Option<std::sync::Arc<anastro_api::I
     }
     tracing::info!("inference gateway enabled");
     Ok(Some(std::sync::Arc::new(inf)))
+}
+
+fn integrations(
+    args: &Args,
+) -> anyhow::Result<Option<Arc<anastro_api::cluster::integrations::Integrations>>> {
+    use anastro_api::cluster::integrations::{Integrations, PURPOSE};
+    let Some(path) = &args.integrations_kek_file else {
+        return Ok(None);
+    };
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let kek = anastro_integrations::seal::Kek::parse(&text, PURPOSE).context("integrations/kek")?;
+    let mut i = Integrations::new(kek).with_public_url(args.public_url.clone());
+    if args.github {
+        i = i.with_github(
+            anastro_integrations::github::Github::new(&args.github_api_url, &args.github_web_url),
+            args.github_require_user_access,
+        );
+    }
+    if let Some(socket) = &args.opd_socket {
+        i = i.with_opd(anastro_integrations::opd::OpdClient::Socket(socket.clone()));
+    }
+    tracing::info!(
+        github = args.github,
+        onepassword = args.opd_socket.is_some(),
+        "integrations enabled"
+    );
+    Ok(Some(Arc::new(i)))
 }
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
@@ -226,7 +282,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 as std::sync::Arc<dyn anastro_api::agent::HostLink>
         }),
         node_config: args.node_config.clone(),
+        integrations: integrations(&args)?,
     };
+    anastro_api::cluster::integrations::spawn(state.clone());
     let app = anastro_api::app(
         state.clone(),
         ServeOptions {
