@@ -11,6 +11,7 @@ mod orgs;
 mod remote;
 mod secrets;
 mod storage;
+mod terminal;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -309,6 +310,12 @@ enum Cmd {
         /// never runs the command again.
         #[arg(long)]
         idempotency_key: Option<String>,
+    },
+    /// A login shell in a running machine (§15.3). Piped input is sent as
+    /// it is, and the output printed until the shell exits.
+    Terminal {
+        /// The machine's ID or name.
+        machine: String,
     },
     /// Worker hosts (§9.6).
     Hosts {
@@ -934,7 +941,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             fs::run(&session, cmd).await?;
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Machine { .. } | Cmd::Hosts { .. } | Cmd::Bash { .. } => {
+        Cmd::Machine { .. } | Cmd::Hosts { .. } | Cmd::Bash { .. } | Cmd::Terminal { .. } => {
             let session = open(cli.as_operator).await?;
             let result = match cli.cmd {
                 Cmd::Machine { cmd } => machines::machine(&session, cmd)
@@ -949,6 +956,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     no_commit,
                     idempotency_key,
                 } => machines::bash(&session, &machine, &cmd, !no_commit, idempotency_key).await,
+                Cmd::Terminal { machine } => terminal::terminal(&session, &machine).await,
                 _ => unreachable!(),
             };
             session.close().await;

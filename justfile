@@ -125,3 +125,12 @@ kvm-test:
 # Run a static Linux binary from <dir> in the KVM container (crates/guest/src/testvm.rs boots guests there).
 kvm-run dir *cmd:
     nix/guest/kvm.sh run {{dir}} {{cmd}}
+
+# One converged node's real services in a container with /dev/kvm (Colima), driven with anastroctl
+# through real machines: `just kvm-e2e`, `just kvm-e2e --dev` (zigbuild anastrod), `just kvm-e2e up|test|shell|down|clean`.
+kvm-e2e *args:
+    nix/kvm-e2e/e2e.sh {{args}}
+
+# The Linux-only unit tests in a Linux container (default: -p anastro-hostagent -p anastro-guest).
+linux-test *args:
+    nix/kvm-e2e/linux-test.sh {{args}}

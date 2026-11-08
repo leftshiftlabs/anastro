@@ -1,0 +1,37 @@
+# The KVM end-to-end lane's cluster (§16.3, nix/kvm-e2e): one converged node
+# in a container with /dev/kvm. `just kvm-e2e` signs its config with the dev
+# operator key, and machined adopts it from /anastro-e2e/seed.json.
+[cluster]
+name          = "kvm-e2e"
+id            = "c_local_kvm_e2e"
+control_plane = ["node1"]
+# The dev operator key: publicly known, VMs and containers only (nix/dev/cluster.sh).
+operator_keys = ["f99e63e0e652e379aa0a3f117db9bf052340efaa532e9a93ff3046f75b23aa77"]
+
+[network.private]
+cidr = "172.31.213.0/24"   # the container's Docker network (nix/kvm-e2e/e2e.sh)
+
+[postgres]
+mode = "single"
+
+[backup]
+enabled = false
+store   = "backups"
+
+[cloudflare]
+enabled = false
+
+[storage.backups]
+provider = "local"
+path     = "/var/lib/anastro-objects/backups"
+
+[storage.workspaces]
+provider = "local"
+path     = "/var/lib/anastro-objects/workspaces"
+
+[filesystem]
+enabled = false
+store   = "workspaces"
+
+[filesystem.keys]
+provider = "builtin"
