@@ -318,7 +318,22 @@ pub async fn request(
 ) -> Result<Transition, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
-    let Some(m) = lock(&mut tx, id).await? else {
+    let t = request_in(&mut tx, id, req, actor).await?;
+    if matches!(t, Transition::Changed(_)) {
+        tx.commit().await?;
+    }
+    Ok(t)
+}
+
+/// [`request`] in the caller's transaction, which commits it on
+/// [`Transition::Changed`].
+pub async fn request_in(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    req: Request,
+    actor: &str,
+) -> Result<Transition, sqlx::Error> {
+    let Some(m) = lock(tx, id).await? else {
         return Ok(Transition::NotFound);
     };
     if m.desired_state == "destroyed" {
@@ -367,20 +382,19 @@ pub async fn request(
     .bind(id)
     .bind(desired)
     .bind(&state)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     event(
-        &mut tx,
+        tx,
         type_,
         &m,
         json!({ "actor": actor, "from": m.state, "state": state }),
     )
     .await?;
     if state == "destroyed" {
-        event(&mut tx, "machine.destroyed", &m, json!({ "actor": actor })).await?;
+        event(tx, "machine.destroyed", &m, json!({ "actor": actor })).await?;
     }
-    let m = fetch(&mut tx, id).await?.expect("locked");
-    tx.commit().await?;
+    let m = fetch(tx, id).await?.expect("locked");
     Ok(Transition::Changed(Box::new(m)))
 }
 
@@ -1376,12 +1390,13 @@ pub async fn start_run(
     command: &str,
     commit: bool,
     host: Option<Uuid>,
+    apid: Option<&str>,
 ) -> Result<StartRun, sqlx::Error> {
     let mut conn = db.write().await?;
     let id = Uuid::now_v7();
     let inserted = sqlx::query(
-        "insert into machines.bash_runs (id, machine_id, idempotency_key, command, commit, host_id) \
-         values ($1, $2, $3, $4, $5, $6) on conflict (machine_id, idempotency_key) do nothing",
+        "insert into machines.bash_runs (id, machine_id, idempotency_key, command, commit, host_id, apid_node) \
+         values ($1, $2, $3, $4, $5, $6, $7) on conflict (machine_id, idempotency_key) do nothing",
     )
     .bind(id)
     .bind(machine)
@@ -1389,6 +1404,7 @@ pub async fn start_run(
     .bind(command)
     .bind(commit)
     .bind(host)
+    .bind(apid)
     .execute(&mut *conn)
     .await?
     .rows_affected();
@@ -1407,6 +1423,24 @@ pub async fn start_run(
     .fetch_one(&mut *conn)
     .await?;
     Ok(StartRun::Existing(Box::new(run)))
+}
+
+/// The bash calls `apid` on `node` was running when it stopped, marked
+/// interrupted as it starts again (§14.10): nothing else finishes their
+/// records, and they're never run again. The commands themselves may have
+/// run on to their end in the machine. Returns how many.
+pub async fn interrupt_orphaned_runs(db: &Db, node: &str) -> Result<u64, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let done = sqlx::query(
+        "update machines.bash_runs set status = 'interrupted', finished_at = now(), \
+         error = 'apid restarted while the command ran; it may have run on in the machine' \
+         where apid_node = $1 and status = 'running'",
+    )
+    .bind(node)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(done)
 }
 
 pub async fn find_run(

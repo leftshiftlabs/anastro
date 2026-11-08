@@ -602,7 +602,7 @@ async fn rollback_and_fork_report_each_machines_snapshot(pool: PgPool) {
     assert_eq!(rolled["thread"]["branches"][0]["left_at_entry"], 20);
     assert_eq!(
         rolled["machines"],
-        json!([{ "machine": machine, "snapshot": s12, "entry": 12 }])
+        json!([{ "machine": machine, "snapshot": s12, "entry": 12, "action": "failed", "current": null, "error": "the machine is gone" }])
     );
     assert_eq!(api.calls("rollback")[0], json!({ "to_entry": 20 }));
 
@@ -619,7 +619,7 @@ async fn rollback_and_fork_report_each_machines_snapshot(pool: PgPool) {
     assert_eq!(forked["thread"]["thread"]["forked_at_entry"], 30);
     assert_eq!(
         forked["machines"],
-        json!([{ "machine": machine, "snapshot": s25, "entry": 25 }])
+        json!([{ "machine": machine, "snapshot": s25, "entry": 25, "action": "failed", "current": null, "error": "the machine is gone" }])
     );
     assert_eq!(
         api.calls("fork")[0]["thread_id"],

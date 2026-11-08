@@ -11,21 +11,23 @@ use anastro_agents_client as agents;
 use anastro_api_types::Problem;
 use anastro_api_types::threads::{
     Approval, ApprovalStatus, Branch, CreateThread, DecideApproval, Decision, Fork, Forked,
-    MachineAtEntry, Rollback, RolledBack, SendMessage, Steer, SteerMode, Submitted, Thread,
-    ThreadAccess, ThreadDetail, ThreadEntries, ThreadEntry, ThreadStatus, ThreadToken,
+    MachineAction, MachineAtEntry, Rollback, RolledBack, SendMessage, Steer, SteerMode, Submitted,
+    Thread, ThreadAccess, ThreadDetail, ThreadEntries, ThreadEntry, ThreadStatus, ThreadToken,
 };
+use anastro_db::machines as db_machines;
 use anastro_db::threads::{self as db_threads, NewThread};
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::Response;
 use axum::{Extension, Json};
+use dwfs_control::SnapshotId;
 use serde::Deserialize;
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
-use super::db;
+use super::{db, machines};
 use crate::auth::{Access, Principal};
 use crate::{ApiError, AppState};
 
@@ -200,14 +202,102 @@ fn detail(t: &db_threads::Thread, s: Option<agents::ThreadState>) -> ThreadDetai
     }
 }
 
-fn machines(m: Vec<db_threads::MachineAt>) -> Vec<MachineAtEntry> {
-    m.into_iter()
-        .map(|m| MachineAtEntry {
-            machine: m.machine_id,
-            snapshot: m.snapshot_id,
-            entry: m.entry_id,
-        })
-        .collect()
+fn outcome(
+    at: &db_threads::MachineAt,
+    done: Result<(MachineAction, Uuid), ApiError>,
+) -> MachineAtEntry {
+    let (action, current, error) = match done {
+        Ok((action, current)) => (action, Some(current), None),
+        Err(e) => {
+            let why = e
+                .detail
+                .unwrap_or_else(|| e.status.canonical_reason().unwrap_or("failed").into());
+            tracing::warn!(machine = %at.machine_id, error = %why, "bringing a machine back");
+            (MachineAction::Failed, None, Some(why))
+        }
+    };
+    MachineAtEntry {
+        machine: at.machine_id,
+        snapshot: at.snapshot_id.clone(),
+        entry: at.entry_id,
+        action,
+        current,
+        error,
+    }
+}
+
+fn snapshot_id(at: &db_threads::MachineAt) -> Result<SnapshotId, ApiError> {
+    at.snapshot_id
+        .parse()
+        .map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("linked snapshot: {e}")))
+}
+
+/// Bring the thread's machines back to `at`, their snapshots as of the entry
+/// it rolled back to (§14.7). Machines attached with nothing linked there
+/// are detached and spun down first; each linked one is remounted from its
+/// snapshot if it's still attached, attached again and remounted if it's
+/// free, and otherwise replaced by a new machine from the snapshot.
+async fn restore_machines(
+    state: &AppState,
+    t: &db_threads::Thread,
+    at: &[db_threads::MachineAt],
+    actor: &str,
+) -> Result<(Vec<MachineAtEntry>, Vec<Uuid>), ApiError> {
+    let db = db(state)?;
+    let attached = db_machines::list(
+        db,
+        &db_machines::Filter {
+            projects: vec![t.project_id],
+            thread: Some(t.id),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let mut stopped = Vec::new();
+    for m in attached
+        .iter()
+        .filter(|m| !at.iter().any(|a| a.machine_id == m.id))
+    {
+        if m.desired_state == "running" {
+            machines::final_checkpoint(state, m, None).await;
+        }
+        db_machines::request(db, m.id, db_machines::Request::SpinDown, actor).await?;
+        db_machines::detach(db, m.id, actor).await?;
+        stopped.push(m.id);
+    }
+    let mut out = Vec::new();
+    for a in at {
+        let done = async {
+            let snapshot = snapshot_id(a)?;
+            let m = db_machines::get(db, a.machine_id)
+                .await?
+                .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "the machine is gone"))?;
+            let live = m.desired_state != "destroyed";
+            if live && m.thread_id == Some(t.id) {
+                if m.head.as_deref() == Some(a.snapshot_id.as_str()) {
+                    return Ok((MachineAction::Unchanged, m.id));
+                }
+                machines::restore_onto(state, &m, &snapshot, None, actor).await?;
+                return Ok((MachineAction::Restored, m.id));
+            }
+            if live && m.thread_id.is_none() {
+                if let db_machines::Transition::Conflict(why) =
+                    db_machines::attach(db, m.id, t.id, false, actor).await?
+                {
+                    return Err(ApiError::new(StatusCode::CONFLICT, why));
+                }
+                if m.head.as_deref() != Some(a.snapshot_id.as_str()) {
+                    machines::restore_onto(state, &m, &snapshot, None, actor).await?;
+                }
+                return Ok((MachineAction::Reattached, m.id));
+            }
+            let copy = machines::copy_machine(state, &m, &snapshot, t.id, t.acting_as, true, actor)
+                .await?;
+            Ok((MachineAction::Recreated, copy.id))
+        };
+        out.push(outcome(a, done.await));
+    }
+    Ok((out, stopped))
 }
 
 /// Start a thread in a project. It has no machines until it (or you) makes or attaches one (§14.1).
@@ -523,9 +613,12 @@ async fn decide_approval(
     Ok(Json(approval(a)))
 }
 
-/// Roll the conversation back to an entry (§14.7). The entries after it stay
-/// a side branch, which `branch` rolls forward onto. Returns each machine's
-/// snapshot as of the entry, for restoring the machines.
+/// Roll the conversation back to an entry (§14.7), and its machines with it.
+/// The entries after it stay a side branch, which `branch` rolls forward
+/// onto. Each machine linked at the entry gets its files back from the
+/// snapshot linked there: remounted on a new branch if it's still attached,
+/// attached again if it's free, made anew if it went to another thread or
+/// was destroyed. Machines attached since are detached and spun down.
 #[utoipa::path(
     post,
     path = "/v1/threads/{id}/rollback",
@@ -557,8 +650,15 @@ async fn rollback_thread(
         )
         .await
         .map_err(from_agents)?;
-    let at =
-        db_threads::machines_at(db(&state)?, r.session_id, r.conversation_id, req.to_entry).await?;
+    let at = db_threads::machines_at(
+        db(&state)?,
+        id,
+        r.session_id,
+        r.conversation_id,
+        req.to_entry,
+    )
+    .await?;
+    let (machines, stopped) = restore_machines(&state, &t, &at, &principal.subject()).await?;
     let state = agents::ThreadState {
         thread_id: r.thread_id,
         session_id: r.session_id,
@@ -577,13 +677,15 @@ async fn rollback_thread(
     Ok(Json(RolledBack {
         thread: detail(&t, Some(state)),
         previous_conversation_id: r.previous_conversation_id,
-        machines: machines(at),
+        machines,
+        stopped,
     }))
 }
 
 /// A new thread from this one's log up to an entry (§14.7), acting as you.
-/// Returns the machines attached at that entry and their snapshots, for
-/// recreating them for the new thread.
+/// Each machine linked at the entry is copied for it from the snapshot
+/// linked there, as a new, stopped machine attached to it, which starts
+/// when the new thread uses it. This thread and its machines are untouched.
 #[utoipa::path(
     post,
     path = "/v1/threads/{id}/fork",
@@ -638,15 +740,47 @@ async fn fork_thread(
     };
     let at = match source.conversation_id {
         Some(conversation) => {
-            db_threads::machines_at(db, s.session_id, conversation, req.at_entry).await?
+            db_threads::machines_at(db, id, s.session_id, conversation, req.at_entry).await?
         }
         None => Vec::new(),
     };
+    let actor = principal.subject();
+    let mut machines = Vec::new();
+    let mut copies = Vec::new();
+    for a in &at {
+        let done = async {
+            let snapshot = snapshot_id(a)?;
+            let m = db_machines::get(db, a.machine_id)
+                .await?
+                .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "the machine is gone"))?;
+            let copy =
+                machines::copy_machine(&state, &m, &snapshot, t.id, user, false, &actor).await?;
+            Ok((MachineAction::Copied, copy.id))
+        };
+        let o = outcome(a, done.await);
+        if let Some(copy) = o.current {
+            copies.push((a.machine_id, copy));
+        }
+        machines.push(o);
+    }
+    if let (Some(conversation), false) = (source.conversation_id, copies.is_empty()) {
+        db_threads::copy_links(
+            db,
+            id,
+            s.session_id,
+            conversation,
+            req.at_entry,
+            t.id,
+            s.conversation_id,
+            &copies,
+        )
+        .await?;
+    }
     Ok((
         StatusCode::CREATED,
         Json(Forked {
             thread: detail(&t, Some(s)),
-            machines: machines(at),
+            machines,
         }),
     ))
 }

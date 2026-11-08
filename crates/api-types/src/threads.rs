@@ -156,12 +156,38 @@ pub struct Rollback {
     pub branch: Option<i64>,
 }
 
-/// A machine's files as of an entry: its latest checkpoint link at or before it (§14.5).
+/// A machine's files as of an entry: its latest checkpoint link at or before
+/// it (§14.5), and what the rollback or fork did to bring them back (§14.7).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct MachineAtEntry {
     pub machine: Uuid,
     pub snapshot: String,
     pub entry: i64,
+    pub action: MachineAction,
+    /// The machine with these files for the thread now: this one, or the
+    /// one made from the snapshot. None when it failed.
+    pub current: Option<Uuid>,
+    /// Why it failed.
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineAction {
+    /// Still attached: remounted on a new branch from the snapshot.
+    Restored,
+    /// Still attached, and its head is the snapshot.
+    Unchanged,
+    /// Detached since: attached again and remounted.
+    Reattached,
+    /// Attached to another thread, or destroyed: a new machine was made from
+    /// the snapshot and attached.
+    Recreated,
+    /// For a fork: a new, stopped machine from the snapshot, attached to the
+    /// new thread. It starts when the thread uses it.
+    Copied,
+    /// It couldn't be brought back (`error`).
+    Failed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -169,8 +195,12 @@ pub struct RolledBack {
     pub thread: ThreadDetail,
     /// The branch the thread left, now a side branch.
     pub previous_conversation_id: i64,
-    /// Each machine's snapshot as of `to_entry`, to restore (§14.7).
+    /// Each machine's snapshot as of `to_entry`, and how it was restored (§14.7).
     pub machines: Vec<MachineAtEntry>,
+    /// Machines attached with nothing linked at `to_entry` (made after it):
+    /// detached and spun down, not destroyed, so rolling forward can bring
+    /// them back.
+    pub stopped: Vec<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -182,7 +212,8 @@ pub struct Fork {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Forked {
     pub thread: ThreadDetail,
-    /// The machines attached at `at_entry` and their snapshots, to recreate for the new thread (§14.7).
+    /// The machines at `at_entry` and their snapshots, each copied for the
+    /// new thread as a stopped machine (§14.7).
     pub machines: Vec<MachineAtEntry>,
 }
 

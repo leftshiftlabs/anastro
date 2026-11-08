@@ -13,6 +13,7 @@ mod remote;
 mod secrets;
 mod storage;
 mod terminal;
+mod threads;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -345,6 +346,12 @@ enum Cmd {
     Hosts {
         #[command(subcommand)]
         cmd: machines::HostsCmd,
+    },
+    /// Threads: conversations with an agent that works on machines (§14).
+    #[command(visible_alias = "threads")]
+    Thread {
+        #[command(subcommand)]
+        cmd: threads::ThreadCmd,
     },
 }
 
@@ -1018,6 +1025,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 Cmd::Terminal { machine } => terminal::terminal(&session, &machine).await,
                 _ => unreachable!(),
             };
+            session.close().await;
+            result
+        }
+        Cmd::Thread { cmd } => {
+            let session = open(cli.as_operator).await?;
+            let result = threads::run(&session, cmd).await;
             session.close().await;
             result
         }

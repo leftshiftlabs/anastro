@@ -17,11 +17,13 @@ export function anastrod(options: {
   const base = options.fetch ?? globalThis.fetch;
   const authed = async (input: string | URL | Request, init?: RequestInit) => {
     const request = new Request(input as Request, init);
-    if (options.token === undefined) return base(request as never);
+    // A bash call is quiet until its command ends, which may be long after Bun's 5-minute idle timeout.
+    const idle = { timeout: false } as RequestInit;
+    if (options.token === undefined) return base(request as never, idle);
     const attempt = async (fresh: boolean) => {
       const r = request.clone();
       r.headers.set("authorization", `Bearer ${await options.token!(fresh)}`);
-      return base(r as never);
+      return base(r as never, idle);
     };
     const res = await attempt(false);
     return res.status === 401 ? attempt(true) : res;

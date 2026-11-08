@@ -149,7 +149,8 @@ async fn bash(
     }
     let m = running(db, id, &principal).await?;
     let host = Host::of(&app, &m).await?;
-    let run = match db::start_run(db, id, &key, &req.cmd, req.commit, Some(host.id)).await? {
+    let apid = app.node_name.as_deref();
+    let run = match db::start_run(db, id, &key, &req.cmd, req.commit, Some(host.id), apid).await? {
         StartRun::Started(run) => run,
         StartRun::Existing(run) => return replay(db, *run, stream).await,
     };

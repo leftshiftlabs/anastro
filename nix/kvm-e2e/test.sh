@@ -5,10 +5,11 @@
 # create, bash (output, exit codes, env, failures, idempotency), terminal,
 # signal, the disk and the workspace across spin-down and resume,
 # checkpoints, history, restore, a machine from a snapshot, destroy, and the
-# host listing; then GC over the workspaces store (test-gc.sh); all on node1
-# while it's the cluster's only host. Then the worker-only node2 joins, and
-# machines run there with their workspaces, and move between the two. Each
-# step says what it checks; the first that fails stops it.
+# host listing; then GC over the workspaces store (test-gc.sh), and
+# test-threads.sh has threads drive machines; all on node1 while it's the
+# cluster's only host. Then the worker-only node2 joins, and machines run
+# there with their workspaces, and move between the two. Each step says
+# what it checks; the first that fails stops it.
 #
 #   test.sh <node1 container> <node2 container>
 set -euo pipefail
@@ -322,8 +323,10 @@ run ctl bash "$m1" 'true'
 [ "$code" -ne 0 ] || fail "bash ran on a destroyed machine"
 expect 0 "$(ctl hosts list | awk '$1 == "node1" { print $3 }')" "node1's machines after destroy"
 
-# Before node2 joins: GC's checks want node1's runner, and only it.
+# Before node2 joins: GC's checks want node1's runner, and only it, and the
+# threads' machines land on node1, beside apid and the sidecar they restart.
 . "$(dirname "$0")/test-gc.sh"
+"$(dirname "$0")/test-threads.sh" "$c" "$project"
 
 step "the worker-only node2 runs only the host agent and dwfsd (§2.3)"
 for unit in anastro-hostagent anastro-dwfsd; do

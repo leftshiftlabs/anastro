@@ -41,6 +41,15 @@ impl Cluster {
     }
 
     async fn with(pool: PgPool, node_config: Option<std::path::PathBuf>, workspaces: bool) -> Self {
+        Self::with_agents(pool, node_config, workspaces, None).await
+    }
+
+    async fn with_agents(
+        pool: PgPool,
+        node_config: Option<std::path::PathBuf>,
+        workspaces: bool,
+        agents: Option<String>,
+    ) -> Self {
         let db = Db::from(pool.clone());
         let alice = SecretKey::generate().public();
         anastro_db::auth::bootstrap_admin(&db, "alice", &alice.to_string())
@@ -58,6 +67,10 @@ impl Cluster {
             node_config,
             workspaces,
             steer_grace: Some(Duration::from_millis(200)),
+            agents: agents.map(|url| anastro_api::cluster::threads::Agents {
+                client: anastro_agents_client::Client::new(url),
+                default_access: anastro_api_types::threads::ThreadAccess::Full,
+            }),
             ..Default::default()
         };
         Self {
@@ -1404,6 +1417,55 @@ async fn a_caller_going_away_interrupts_and_checkpoints(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_restarted_apid_marks_the_calls_it_left_running_interrupted(pool: PgPool) {
+    let c = Cluster::new(pool, None).await;
+    let m = c.create(json!({})).await;
+    let id = id_of(&m["id"]);
+    // apid on cp1 started one and stopped before it ended; cp2's runs on.
+    for (key, node) in [("t/1", "cp1"), ("t/2", "cp2")] {
+        let started =
+            anastro_db::machines::start_run(&c.db, id, key, "sleep 600", true, None, Some(node))
+                .await
+                .unwrap();
+        assert!(matches!(
+            started,
+            anastro_db::machines::StartRun::Started(_)
+        ));
+    }
+    assert_eq!(
+        anastro_db::machines::interrupt_orphaned_runs(&c.db, "cp1")
+            .await
+            .unwrap(),
+        1
+    );
+    let run = |key| {
+        let db = c.db.clone();
+        async move {
+            anastro_db::machines::find_run(&db, id, key)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    assert_eq!(run("t/1").await.status, "interrupted");
+    assert_eq!(run("t/2").await.status, "running");
+    // The sidecar's retry gets the record rather than waiting on it.
+    let r = c
+        .bash_with(
+            &m["id"],
+            json!({ "cmd": "sleep 600" }),
+            &[("idempotency-key", "t/1")],
+        )
+        .await;
+    assert_eq!(
+        (&r["interrupted"], &r["replayed"]),
+        (&json!(true), &json!(true)),
+        "{r}"
+    );
+    assert!(r["error"].as_str().unwrap().contains("apid restarted"));
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn threads_work_on_their_own_machines_as_their_user(pool: PgPool) {
     let c = Cluster::with_workspaces(pool.clone()).await;
     let (h1, _h2) = two_hosts(&c).await;
@@ -1604,4 +1666,210 @@ async fn threads_work_on_their_own_machines_as_their_user(pool: PgPool) {
     .unwrap();
     let (status, _) = as_thread(Method::GET, "/v1/machines", None, &[]).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+const SESSION: &str = "00000000-0000-7000-8000-00000000000a";
+
+/// An agents sidecar for rollbacks and forks: a rollback makes conversation
+/// 30, a fork conversation 40, both in `SESSION`.
+async fn rollback_sidecar() -> String {
+    use axum::extract::Path;
+    use axum::routing::post;
+    fn state(thread: &str, conversation: i64) -> Value {
+        json!({
+            "thread_id": thread, "session_id": SESSION, "conversation_id": conversation,
+            "status": "idle", "pending_approvals": [], "branches": [],
+        })
+    }
+    let app = Router::new()
+        .route(
+            "/threads/{id}/rollback",
+            post(|Path(id): Path<String>| async move {
+                let mut s = state(&id, 30);
+                s["previous_conversation_id"] = json!(1);
+                axum::Json(s)
+            }),
+        )
+        .route(
+            "/threads/{id}/fork",
+            post(|axum::Json(b): axum::Json<Value>| async move {
+                axum::Json(state(b["thread_id"].as_str().unwrap(), 40))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    format!("http://{addr}")
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn rollback_and_fork_bring_back_the_threads_machines(pool: PgPool) {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let c = Cluster::with_agents(pool.clone(), None, true, Some(rollback_sidecar().await)).await;
+    let (h1, h2) = two_hosts(&c).await;
+    let driver = drive(c.db.clone(), vec![h1, h2]);
+    let t = c.thread().await;
+    let other = c.thread().await;
+    // The session as the sidecar keeps it: conversation 1, 30 (the rollback,
+    // forked from it at entry 20) and 40 (the fork, at entry 30).
+    let session: Uuid = SESSION.parse().unwrap();
+    sqlx::query("insert into pi.sessions (id) values ($1)")
+        .bind(session)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (conv, record) in [
+        (1i64, r#"{"id":1}"#),
+        (30, r#"{"id":30,"parent":{"conversationId":1,"at":20}}"#),
+        (40, r#"{"id":40,"parent":{"conversationId":1,"at":30}}"#),
+    ] {
+        sqlx::query("insert into pi.conversations (session_id, id, record) values ($1, $2, $3)")
+            .bind(session)
+            .bind(conv)
+            .bind(record)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "insert into pi.threads (thread_id, session_id, conversation_id, project_id, access) \
+         values ($1, $2, 1, $3, 'full')",
+    )
+    .bind(t)
+    .bind(session)
+    .bind(c.project)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (token, _) = anastro_db::threads::mint_token(&c.db, t)
+        .await
+        .unwrap()
+        .unwrap();
+    let auth = format!("Bearer {token}");
+    let as_thread = async |method: Method, path: &str, body: Value, entry: &str| {
+        let headers = [
+            ("authorization", auth.as_str()),
+            ("content-type", "application/json"),
+            ("x-anastro-thread-entry", entry),
+        ];
+        let (status, _, bytes) = c.send(method, path, None, Some(body), &headers).await;
+        let v = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
+        assert!(status.is_success(), "{path}: {status} {v}");
+        v
+    };
+    let new_machine = async |name: &str| {
+        let body =
+            json!({ "project": c.project, "thread": t, "name": name, "tolerations": [TRUSTED] });
+        as_thread(Method::POST, "/v1/machines", body, "").await
+    };
+    let path = |m: &Value| format!("/v1/machines/{}", m["id"].as_str().unwrap());
+    let bash = |m: &Value| format!("{}/bash", path(m));
+    let fs_after = |r: Value| r["fs_after"].as_str().unwrap().to_owned();
+
+    // m changes at entries 10 and 25; o at 15, then goes to another thread;
+    // n is made after entry 20.
+    let m = new_machine("m").await;
+    let o = new_machine("o").await;
+    let a = fs_after(as_thread(Method::POST, &bash(&m), json!({ "cmd": "echo a" }), "1/10").await);
+    let os = fs_after(as_thread(Method::POST, &bash(&o), json!({ "cmd": "echo o" }), "1/15").await);
+    let b = fs_after(as_thread(Method::POST, &bash(&m), json!({ "cmd": "echo b" }), "1/25").await);
+    let n = new_machine("n").await;
+    assert_eq!(
+        c.post(&format!("{}/detach", path(&o)), json!({})).await.0,
+        StatusCode::OK
+    );
+    let (status, _) = c
+        .post(&format!("{}/attach", path(&o)), json!({ "thread": other }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let m_branch = c.machine(&m["id"]).await["branch"].clone();
+
+    let (status, rolled) = c
+        .post(
+            &format!("/v1/threads/{t}/rollback"),
+            json!({ "to_entry": 20 }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rolled}");
+    let outcome = |list: &Value, machine: &Value| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["machine"] == *machine)
+            .unwrap_or_else(|| panic!("no {machine} in {list}"))
+            .clone()
+    };
+    let rm = outcome(&rolled["machines"], &m["id"]);
+    assert_eq!(
+        (&rm["action"], &rm["snapshot"], &rm["current"]),
+        (&json!("restored"), &json!(a), &m["id"]),
+        "{rolled}"
+    );
+    let now = c.machine(&m["id"]).await;
+    assert_ne!(now["branch"], m_branch, "a new branch");
+    assert_eq!(now["head"], json!(a));
+    let ro = outcome(&rolled["machines"], &o["id"]);
+    assert_eq!(ro["action"], "recreated", "{rolled}");
+    let copy = c.machine(&ro["current"]).await;
+    assert_eq!((&copy["thread"], &copy["head"]), (&json!(t), &json!(os)));
+    assert_eq!(copy["created_by"], json!({ "kind": "thread", "id": t }));
+    assert_eq!(copy["desired_state"], "running");
+    assert_eq!(
+        c.machine(&o["id"]).await["thread"],
+        json!(other),
+        "untouched"
+    );
+    assert_eq!(rolled["stopped"], json!([n["id"]]));
+    let n_now = c.machine(&n["id"]).await;
+    assert_eq!(
+        (&n_now["thread"], &n_now["desired_state"]),
+        (&Value::Null, &json!("stopped"))
+    );
+
+    // A fork at entry 30 gets stopped copies of m (as of 25) and o (as of 15).
+    let (status, forked) = c
+        .post(&format!("/v1/threads/{t}/fork"), json!({ "at_entry": 30 }))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{forked}");
+    let f: Uuid = forked["thread"]["thread"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let fm = outcome(&forked["machines"], &m["id"]);
+    assert_eq!(
+        (&fm["action"], &fm["snapshot"]),
+        (&json!("copied"), &json!(b))
+    );
+    let fm = c.machine(&fm["current"]).await;
+    assert_eq!(
+        (&fm["thread"], &fm["state"], &fm["head"], &fm["owner"]),
+        (&json!(f), &json!("stopped"), &json!(b), &json!(c.alice_id))
+    );
+    assert_ne!(fm["workspace"], m["workspace"]);
+    let fo = outcome(&forked["machines"], &o["id"]);
+    assert_eq!(fo["action"], "copied");
+    // The fork's own links reach its copies, as of any entry up to 30.
+    let at = async |entry| {
+        let mut v: Vec<(Uuid, String)> =
+            anastro_db::threads::machines_at(&c.db, f, session, 40, entry)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|l| (l.machine_id, l.snapshot_id))
+                .collect();
+        v.sort();
+        v
+    };
+    let fm_id = id_of(&fm["id"]);
+    let mut want = vec![(fm_id, b.clone()), (id_of(&fo["current"]), os.clone())];
+    want.sort();
+    assert_eq!(at(40).await, want);
+    assert_eq!(at(12).await, [(fm_id, a.clone())]);
+    // It starts when it's used.
+    let (status, _) = c.post(&format!("{}/resume", path(&fm)), json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(c.machine(&fm["id"]).await["desired_state"], "running");
+    driver.abort();
 }

@@ -1889,8 +1889,9 @@ export interface paths {
         put?: never;
         /**
          * A new thread from this one's log up to an entry (§14.7), acting as you.
-         *     Returns the machines attached at that entry and their snapshots, for
-         *     recreating them for the new thread.
+         *     Each machine linked at the entry is copied for it from the snapshot
+         *     linked there, as a new, stopped machine attached to it, which starts
+         *     when the new thread uses it. This thread and its machines are untouched.
          */
         post: operations["fork_thread"];
         delete?: never;
@@ -1943,9 +1944,12 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Roll the conversation back to an entry (§14.7). The entries after it stay
-         *     a side branch, which `branch` rolls forward onto. Returns each machine's
-         *     snapshot as of the entry, for restoring the machines.
+         * Roll the conversation back to an entry (§14.7), and its machines with it.
+         *     The entries after it stay a side branch, which `branch` rolls forward
+         *     onto. Each machine linked at the entry gets its files back from the
+         *     snapshot linked there: remounted on a new branch if it's still attached,
+         *     attached again if it's free, made anew if it went to another thread or
+         *     was destroyed. Machines attached since are detached and spun down.
          */
         post: operations["rollback_thread"];
         delete?: never;
@@ -2394,7 +2398,10 @@ export interface components {
             title?: string | null;
         };
         Forked: {
-            /** @description The machines attached at `at_entry` and their snapshots, to recreate for the new thread (§14.7). */
+            /**
+             * @description The machines at `at_entry` and their snapshots, each copied for the
+             *     new thread as a stopped machine (§14.7).
+             */
             machines: components["schemas"]["MachineAtEntry"][];
             thread: components["schemas"]["ThreadDetail"];
         };
@@ -2740,10 +2747,24 @@ export interface components {
              */
             workspace?: string | null;
         };
-        /** @description A machine's files as of an entry: its latest checkpoint link at or before it (§14.5). */
+        /** @enum {string} */
+        MachineAction: "restored" | "unchanged" | "reattached" | "recreated" | "copied" | "failed";
+        /**
+         * @description A machine's files as of an entry: its latest checkpoint link at or before
+         *     it (§14.5), and what the rollback or fork did to bring them back (§14.7).
+         */
         MachineAtEntry: {
+            action: components["schemas"]["MachineAction"];
+            /**
+             * Format: uuid
+             * @description The machine with these files for the thread now: this one, or the
+             *     one made from the snapshot. None when it failed.
+             */
+            current?: string | null;
             /** Format: int64 */
             entry: number;
+            /** @description Why it failed. */
+            error?: string | null;
             /** Format: uuid */
             machine: string;
             snapshot: string;
@@ -2972,13 +2993,19 @@ export interface components {
             to_entry: number;
         };
         RolledBack: {
-            /** @description Each machine's snapshot as of `to_entry`, to restore (§14.7). */
+            /** @description Each machine's snapshot as of `to_entry`, and how it was restored (§14.7). */
             machines: components["schemas"]["MachineAtEntry"][];
             /**
              * Format: int64
              * @description The branch the thread left, now a side branch.
              */
             previous_conversation_id: number;
+            /**
+             * @description Machines attached with nothing linked at `to_entry` (made after it):
+             *     detached and spun down, not destroyed, so rolling forward can bring
+             *     them back.
+             */
+            stopped: string[];
             thread: components["schemas"]["ThreadDetail"];
         };
         /** @enum {string} */
