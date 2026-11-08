@@ -67,7 +67,7 @@ build() {
     cp "$cargo_target/$arch-unknown-linux-musl/debug/anastrod" \
       "$cargo_target/$arch-unknown-linux-musl/debug/anastroctl" "$share/bin/"
   else
-    rm -rf "$share/bin"
+    rm -rf "${share:?}/bin"
   fi
   log "building the node (kvmE2e.$attr)"
   system=$(nix build --no-link --print-out-paths "$root#legacyPackages.$arch-linux.kvmE2e.$attr")
@@ -135,8 +135,8 @@ up() {
     --stop-signal SIGRTMIN+3 -e container=docker \
     "$image" "$(cat "$state/system")/init" >/dev/null
   log "booting $name"
-  local i
-  for i in $(seq 1 120); do
+  local _
+  for _ in $(seq 1 120); do
     if docker exec "$name" systemctl is-active --quiet anastro-machined.service >/dev/null 2>&1; then
       log "machined is up"
       return
