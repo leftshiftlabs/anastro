@@ -936,7 +936,9 @@ pub async fn commit_snapshot(
 
     if moved.is_some() {
         sqlx::query(
-            "update dwfs.snapshots s set committed_at = now(), branch_id = $2, orphaned_at = null, \
+            "update dwfs.snapshots s set orphaned_at = null, \
+                    branch_id = case when s.committed_at is null then $2 else s.branch_id end, \
+                    committed_at = coalesce(s.committed_at, now()), \
                     state = case when s.portable_at is not null then 'portable' else 'sealed' end \
               where s.id = $1",
         )
