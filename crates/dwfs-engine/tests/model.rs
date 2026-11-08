@@ -166,13 +166,14 @@ impl Model {
                     return false;
                 }
                 let dst = self.paths.get(b).cloned();
-                match (&src, &dst) {
-                    (M::Dir, Some(M::Dir)) if self.paths.keys().any(|k| under(k, b)) => {
-                        return false;
-                    }
-                    (M::Dir, Some(_)) | (_, Some(M::Dir)) => return false,
+                let replaceable = match (&src, &dst) {
+                    (M::Dir, Some(M::Dir)) => !self.paths.keys().any(|k| under(k, b)),
+                    (M::Dir, Some(_)) | (_, Some(M::Dir)) => false,
                     (M::File(x), Some(M::File(y))) if x == y => return true,
-                    _ => {}
+                    _ => true,
+                };
+                if !replaceable {
+                    return false;
                 }
                 if let M::File(id) = src
                     && is_local(a, false) != is_local(b, false)
@@ -296,6 +297,8 @@ proptest! {
         let mut v = env.rw("rw", branch, 1, None);
         let mut model = Model::default();
         let mut mounts = 0;
+        let mut nodes: BTreeMap<_, i64> = BTreeMap::new();
+        let mut blocks: BTreeMap<_, i64> = BTreeMap::new();
         for (n, op) in ops.iter().enumerate() {
             match op {
                 Op::Checkpoint => {
@@ -305,6 +308,22 @@ proptest! {
                         mounts += 1;
                         let r = env.ro(&format!("ro{mounts}"), s.snapshot_id);
                         prop_assert_eq!(dump(&r), model.view(false), "snapshot after op {}", n);
+                        // GC marks from manifests alone (§13.12).
+                        for x in &s.manifest.nodes_added {
+                            *nodes.entry(x.id).or_default() += 1;
+                        }
+                        for x in &s.manifest.nodes_removed {
+                            *nodes.entry(*x).or_default() -= 1;
+                        }
+                        for b in &s.manifest.blocks {
+                            *blocks.entry(b.id).or_default() += b.refs;
+                        }
+                        nodes.retain(|_, c| *c != 0);
+                        blocks.retain(|_, c| *c != 0);
+                        let (rn, rb) = r.snapshot_refs(&s.snapshot_id).unwrap();
+                        prop_assert!(nodes.values().all(|c| *c == 1));
+                        prop_assert_eq!(nodes.keys().copied().collect::<std::collections::BTreeSet<_>>(), rn);
+                        prop_assert_eq!(&blocks, &rb);
                     }
                 }
                 Op::Restart => {

@@ -2032,6 +2032,46 @@ impl Volume {
     }
 }
 
+impl Volume {
+    /// Every node and every block reference reachable from a snapshot's
+    /// root: what the ref manifests from the lineage's first snapshot add up
+    /// to (§13.12). Needs the LMK; for checking GC marking and for tools.
+    pub fn snapshot_refs(
+        &self,
+        id: &SnapshotId,
+    ) -> Result<(BTreeSet<NodeId>, BTreeMap<BlockId, i64>)> {
+        let root = self
+            .c
+            .store
+            .read_snapshot(id)?
+            .open(&self.c.keys.meta)?
+            .root
+            .to_child();
+        let mut nodes = BTreeSet::new();
+        let mut blocks = BTreeMap::new();
+        tree::walk(&self.c, &root, &mut |r, n| {
+            nodes.insert(r.id);
+            if n.level == 0 {
+                for (k, v) in &n.entries {
+                    let refs = match Entry::decode(k, v.bytes()?)? {
+                        Entry::Block(b) => vec![b],
+                        Entry::Inode(i) => match i.data {
+                            Data::Blocks(l) => l.into_iter().flatten().collect(),
+                            _ => Vec::new(),
+                        },
+                        _ => Vec::new(),
+                    };
+                    for b in refs {
+                        *blocks.entry(b.id).or_insert(0) += 1;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok((nodes, blocks))
+    }
+}
+
 /// A clean unmount makes everything durable; a crash keeps what was synced.
 impl Drop for Volume {
     fn drop(&mut self) {

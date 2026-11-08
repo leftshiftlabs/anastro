@@ -10,7 +10,6 @@ use anastro_dwfs_engine::remote::{LocationIndex, ObjectKey, ObjectSink};
 
 use anastro_dwfs_engine::model::{BLOCK_SIZE, Kind, Layer, ROOT_INO};
 use anastro_dwfs_engine::snapshot::SnapshotObject;
-use anastro_dwfs_engine::tree::NodeSource;
 use anastro_dwfs_engine::{Errno, Error, RenameFlags, SetAttr, XattrSet};
 use common::{Env, dump, read_all, resolve};
 use uuid::Uuid;
@@ -524,70 +523,17 @@ fn manifests_compose_to_the_reachable_set() {
     assert!(nodes.values().all(|c| *c == 1));
     assert!(blocks.values().all(|c| *c > 0));
 
-    // What's actually reachable.
-    env.upload(&v, &last.unwrap());
+    // What's actually reachable, read by a fresh runner.
     let r = env.ro("r", last.unwrap());
-    let obj = r.store().read_snapshot(&last.unwrap()).unwrap();
-    let body = obj
-        .open(&anastro_dwfs_engine::crypto::MetaKeys::new(&env.lmk))
-        .unwrap();
-    let mut seen_nodes = BTreeMap::new();
-    let mut seen_blocks: BTreeMap<_, i64> = BTreeMap::new();
-    let src = RoNodes { env: &env, v: &r };
-    anastro_dwfs_engine::tree::walk(&src, &body.root.to_child(), &mut |c, n| {
-        seen_nodes.insert(c.id, 1i64);
-        if n.level == 0 {
-            for (k, val) in &n.entries {
-                let e = anastro_dwfs_engine::model::Entry::decode(k, val.bytes()?)?;
-                match e {
-                    anastro_dwfs_engine::model::Entry::Block(b) => {
-                        *seen_blocks.entry(b.id).or_default() += 1
-                    }
-                    anastro_dwfs_engine::model::Entry::Inode(i) => {
-                        if let anastro_dwfs_engine::model::Data::Blocks(l) = &i.data {
-                            for b in l.iter().flatten() {
-                                *seen_blocks.entry(b.id).or_default() += 1;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(nodes, seen_nodes);
+    let (seen_nodes, seen_blocks) = r.snapshot_refs(&last.unwrap()).unwrap();
+    assert_eq!(
+        nodes
+            .keys()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>(),
+        seen_nodes
+    );
     assert_eq!(blocks, seen_blocks);
-}
-
-/// Reads tree nodes straight from the store, as a tool holding the LMK would.
-struct RoNodes<'a> {
-    env: &'a Env,
-    v: &'a anastro_dwfs_engine::Volume,
-}
-
-impl NodeSource for RoNodes<'_> {
-    fn load(
-        &self,
-        r: &anastro_dwfs_engine::tree::ChildRef,
-    ) -> anastro_dwfs_engine::Result<std::sync::Arc<anastro_dwfs_engine::tree::Node>> {
-        let meta = anastro_dwfs_engine::crypto::MetaKeys::new(&self.env.lmk);
-        let hint = r.loc.and_then(|l| match l.pack {
-            anastro_dwfs_engine::tree::PackSlot::Id(p) => Some((p, l.offset, l.len)),
-            _ => None,
-        });
-        self.v.store().fetch(
-            anastro_dwfs_engine::ids::EntryId::node(r.id),
-            hint,
-            |ct, p| {
-                let pt = meta.open(b"anastro dwfs v1 node", ct)?;
-                Ok(std::sync::Arc::new(
-                    anastro_dwfs_engine::tree::Node::decode(&pt, p)?,
-                ))
-            },
-        )
-    }
 }
 
 #[test]
