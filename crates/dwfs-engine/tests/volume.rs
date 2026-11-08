@@ -1,6 +1,12 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use anastro_dwfs_engine::Mode;
+use anastro_dwfs_engine::ids::{EntryId, Location};
+use anastro_dwfs_engine::pack::{PackSize, repack};
+use anastro_dwfs_engine::remote::{LocationIndex, ObjectKey, ObjectSink};
 
 use anastro_dwfs_engine::model::{BLOCK_SIZE, Kind, Layer, ROOT_INO};
 use anastro_dwfs_engine::snapshot::SnapshotObject;
@@ -239,7 +245,7 @@ fn layers_follow_the_rules_and_never_reach_snapshots() {
     assert_eq!(v.getattr(inner.ino).unwrap().layer, Layer::Local);
     let s = v.checkpoint().unwrap();
     let live = dump(&v);
-    assert!(live.contains_key(&b"node_modules/dep.js".to_vec()));
+    assert!(live.contains_key(b"node_modules/dep.js".as_slice()));
 
     env.upload(&v, &s.snapshot_id);
     let r = env.ro("r", s.snapshot_id);
@@ -259,9 +265,9 @@ fn layers_follow_the_rules_and_never_reach_snapshots() {
     drop(v);
     let v = env.rw("a", branch, 1, Some(s.snapshot_id));
     let after = dump(&v);
-    assert!(after.contains_key(&b"node_modules/dep.js".to_vec()));
-    assert!(after.contains_key(&b"build/a.txt".to_vec()));
-    assert!(!after.contains_key(&b"sock".to_vec()));
+    assert!(after.contains_key(b"node_modules/dep.js".as_slice()));
+    assert!(after.contains_key(b"build/a.txt".as_slice()));
+    assert!(!after.contains_key(b"sock".as_slice()));
     assert_eq!(read_all(&v, resolve(&v, b"build/a.txt").unwrap()), b"moved");
 
     // And renaming it back out makes it shared again.
@@ -608,4 +614,70 @@ fn identical_blocks_are_stored_once() {
     env.upload(&v, &s2.snapshot_id);
     let r = env.ro("r", s2.snapshot_id);
     assert_eq!(read_all(&r, resolve(&r, b"b").unwrap()), data);
+}
+
+struct Index(BTreeMap<EntryId, Location>);
+
+impl LocationIndex for Index {
+    fn lookup(&self, ids: &[EntryId]) -> anastro_dwfs_engine::Result<Vec<Option<Location>>> {
+        Ok(ids.iter().map(|i| self.0.get(i).copied()).collect())
+    }
+}
+
+/// After a keyless repack deletes the original packs, every hint in the
+/// tree is stale; readers fall back to the location index (§13.8).
+#[test]
+fn reads_survive_a_repack_through_the_location_index() {
+    let env = Env::new();
+    let v = env.rw("a", Uuid::new_v4(), 1, None);
+    for i in 0..20u32 {
+        let f = v
+            .create(ROOT_INO, format!("f{i}").as_bytes(), Kind::File, 0o644)
+            .unwrap()
+            .ino;
+        v.write(f, 0, &vec![i as u8; 100_000 + i as usize]).unwrap();
+    }
+    let s = v.checkpoint().unwrap();
+    env.upload(&v, &s.snapshot_id);
+    let want = dump(&v);
+
+    let remote = env.remote();
+    let originals: Vec<_> = s
+        .manifest
+        .packs
+        .iter()
+        .map(|p| (*p, v.store().read_pack(p).unwrap()))
+        .collect();
+    let inputs: Vec<_> = originals.iter().map(|(p, b)| (*p, &b[..])).collect();
+    let out = repack(&inputs, |_| true, PackSize::default()).unwrap();
+    assert_eq!(out.len(), 1);
+    let mut index = BTreeMap::new();
+    env.rt.block_on(async {
+        for r in &out {
+            remote
+                .put(&ObjectKey::Pack(r.pack.id), r.pack.bytes.clone().into())
+                .await
+                .unwrap();
+        }
+    });
+    for l in out.iter().flat_map(|r| &r.moved) {
+        index.insert(l.entry(), *l);
+    }
+    for (p, _) in &originals {
+        std::fs::remove_file(
+            env.dir
+                .path()
+                .join("bucket")
+                .join(ObjectKey::Pack(*p).path(env.org)),
+        )
+        .unwrap();
+    }
+
+    let mut o = env.opts(&env.state("fresh"), Mode::ReadOnly, Some(s.snapshot_id));
+    o.locations = Some(Arc::new(Index(index)));
+    let r = anastro_dwfs_engine::Volume::mount(o).unwrap();
+    assert_eq!(dump(&r), want);
+
+    let lost = env.ro("no-index", s.snapshot_id);
+    assert!(lost.readdir(ROOT_INO, None, 100).is_err());
 }

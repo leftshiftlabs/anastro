@@ -389,8 +389,11 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// An old node a region replaced: its key in the parent, reference, contents.
+type OldNode = (Vec<u8>, ChildRef, Arc<Node>);
+
 struct Region {
-    removed: Vec<(Vec<u8>, ChildRef, Arc<Node>)>,
+    removed: Vec<OldNode>,
     added: Vec<Node>,
 }
 
@@ -517,8 +520,7 @@ pub fn apply(
         let regions = apply_level(src, salt, *root, &root_node, level, &changes)?;
         let mut next = BTreeMap::new();
         for region in regions {
-            let mut old: Vec<Option<(Vec<u8>, ChildRef, Arc<Node>)>> =
-                region.removed.into_iter().map(Some).collect();
+            let mut old: Vec<Option<OldNode>> = region.removed.into_iter().map(Some).collect();
             for o in old.iter().flatten() {
                 next.insert(o.0.clone(), None);
             }
@@ -607,12 +609,12 @@ pub fn get(src: &dyn NodeSource, root: &ChildRef, key: &[u8]) -> Result<Option<V
     let mut n = src.load(root)?;
     loop {
         if n.level == 0 {
-            return Ok(n
+            return n
                 .entries
                 .binary_search_by(|e| e.0.as_slice().cmp(key))
                 .ok()
                 .map(|i| n.entries[i].1.bytes().map(<[u8]>::to_vec))
-                .transpose()?);
+                .transpose();
         }
         if n.entries.is_empty() {
             return Err(Error::corrupt("empty interior node"));
@@ -821,7 +823,9 @@ mod tests {
         prop::collection::vec(0u8..8, 1..6)
     }
 
-    fn batches() -> impl Strategy<Value = Vec<Vec<(Vec<u8>, Option<Vec<u8>>)>>> {
+    type Batch = Vec<(Vec<u8>, Option<Vec<u8>>)>;
+
+    fn batches() -> impl Strategy<Value = Vec<Batch>> {
         prop::collection::vec(
             prop::collection::vec(
                 (

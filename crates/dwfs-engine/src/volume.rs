@@ -674,7 +674,7 @@ impl State {
         let old = i.size;
         if new < old {
             let nb = blocks_for(new);
-            if new % BLOCK_SIZE != 0 {
+            if !new.is_multiple_of(BLOCK_SIZE) {
                 let idx = new / BLOCK_SIZE;
                 if matches!(self.src(c, ino, i, idx)?, Src::Ref(_)) {
                     self.make_dirty(c, ino, i, idx, (0, 0))?;
@@ -2029,5 +2029,21 @@ impl Volume {
                 n.map(|v| Entry::decode(k, v)).transpose()?,
             )
         })
+    }
+}
+
+/// A clean unmount makes everything durable; a crash keeps what was synced.
+impl Drop for Volume {
+    fn drop(&mut self) {
+        if let Some(d) = &self.c.data
+            && let Err(e) = d.sync_all()
+        {
+            tracing::error!(%e, "syncing data files at unmount");
+        }
+        if let Some(j) = &mut self.state.get_mut().journal
+            && let Err(e) = j.sync()
+        {
+            tracing::error!(%e, "syncing the journal at unmount");
+        }
     }
 }
