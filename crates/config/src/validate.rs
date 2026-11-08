@@ -161,7 +161,11 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
             }
         }
         if let Some(t) = &store.temp_credentials {
-            duration(&format!("{path}.temp_credentials.max_ttl"), &t.max_ttl, &mut err);
+            duration(
+                &format!("{path}.temp_credentials.max_ttl"),
+                &t.max_ttl,
+                &mut err,
+            );
             if t.api_token.is_none() && store.provider == StoreProvider::R2 {
                 err(
                     &format!("{path}.temp_credentials.api_token"),
@@ -184,7 +188,9 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
             if overlap(a, b) {
                 err(
                     &format!("storage.{b_name}"),
-                    format!("its objects would overlap storage.{a_name}'s: give it another bucket, prefix or path"),
+                    format!(
+                        "its objects would overlap storage.{a_name}'s: give it another bucket, prefix or path"
+                    ),
                 );
             }
         }
@@ -211,7 +217,10 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
             && enabled
             && store.read_only
         {
-            err(path, "the store is read_only (left by `anastroctl storage migrate`)".into());
+            err(
+                path,
+                "the store is read_only (left by `anastroctl storage migrate`)".into(),
+            );
         }
     }
 

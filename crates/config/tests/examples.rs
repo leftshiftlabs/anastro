@@ -78,9 +78,8 @@ fn cross_field_rules() {
 #[test]
 fn storage_rules() {
     let issues = |storage: &str| -> Vec<String> {
-        let toml = format!(
-            "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"a\"]\n{storage}"
-        );
+        let toml =
+            format!("[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"a\"]\n{storage}");
         let cfg: Config = toml::from_str(&toml).unwrap();
         validate(&cfg).into_iter().map(|i| i.path).collect()
     };
