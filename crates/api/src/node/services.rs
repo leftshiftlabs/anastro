@@ -675,6 +675,7 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         }
         .into(),
     ));
+    schedd_env.push(("ANASTRO_DRAIN_REBALANCE", drain.rebalance.to_string()));
     if cfg.filesystem.enabled {
         dwfs_store(
             cfg,

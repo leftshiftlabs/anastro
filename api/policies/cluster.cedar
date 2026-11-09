@@ -263,6 +263,9 @@ permit (principal in Role::"cluster:admin", action == Action::"get_org", resourc
 permit (principal, action == Action::"get_project", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
+@id("get_rebalance:cluster:viewer")
+permit (principal in Role::"cluster:viewer", action == Action::"get_rebalance", resource);
+
 @id("get_service_account:org:admin")
 permit (principal, action == Action::"get_service_account", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
@@ -500,6 +503,9 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("reauth_inference_account:authenticated")
 permit (principal, action == Action::"reauth_inference_account", resource)
 when { principal is User || principal is ServiceAccount };
+
+@id("rebalance_hosts:cluster:operator")
+permit (principal in Role::"cluster:operator", action == Action::"rebalance_hosts", resource);
 
 @id("remove_inference_account:authenticated")
 permit (principal, action == Action::"remove_inference_account", resource)
@@ -799,7 +805,8 @@ forbid (
 );
 
 // An operator key (§4.4) reaches the cluster API only to drain a node before
-// a rollout reboots it, and to take it back after (§9.6).
+// a rollout reboots it, to take it back after, and to rebalance the hosts
+// after the last node (§9.6).
 @id("operator-keys-only-drain-nodes")
 forbid (principal is Operator, action, resource)
 unless {
@@ -809,6 +816,8 @@ unless {
     Action::"get_host",
     Action::"cordon_host",
     Action::"uncordon_host",
-    Action::"drain_host"
+    Action::"drain_host",
+    Action::"rebalance_hosts",
+    Action::"get_rebalance"
   ]
 };

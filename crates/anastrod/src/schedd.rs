@@ -43,6 +43,11 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_DRAIN_ON_NO_CAPACITY", default_value = "wait")]
     drain_on_no_capacity: String,
 
+    /// `[machines.drain] rebalance`: a rebalance a rollout asks for after
+    /// its last node moves machines (§9.6).
+    #[arg(long, env = "ANASTRO_DRAIN_REBALANCE", default_value_t = true, action = clap::ArgAction::Set)]
+    drain_rebalance: bool,
+
     /// The workspaces store and `[filesystem]`, as `machined` renders them:
     /// with it, the leader runs DWFS GC on `[filesystem.gc] schedule`.
     #[arg(long, env = "ANASTRO_DWFS_CONFIG", requires = "dwfs_secrets")]
@@ -91,6 +96,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         parallel: args.drain_parallel,
         max_pause: args.drain_max_pause,
         stop_on_no_capacity: args.drain_on_no_capacity == "stop",
+        rebalance: args.drain_rebalance,
         ..Default::default()
     };
     tracing::info!(idle_spin_down = ?opts.idle_spin_down, "schedd waiting to lead");

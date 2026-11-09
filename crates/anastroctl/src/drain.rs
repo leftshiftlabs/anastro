@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use anastro_api_types::machines::{Host, HostDrain, HostState};
+use anastro_api_types::machines::{Host, HostDrain, HostRebalance, HostState};
 use anastro_api_types::{ActiveConfig, NodeInfo};
 use anastro_config::{Config, OnNoCapacity, Role};
 use anastro_iroh_transport::Method;
@@ -140,6 +140,8 @@ pub struct Settings {
     /// `[machines.drain] on_no_capacity = "stop"`: `schedd` stops what the
     /// drain has no room for.
     pub stop: bool,
+    /// `[machines.drain] rebalance`: even the hosts out after the last node.
+    pub rebalance: bool,
 }
 
 impl Settings {
@@ -153,6 +155,7 @@ impl Settings {
             timeout: humantime::parse_duration(&drain.timeout)
                 .with_context(|| format!("machines.drain.timeout {:?}", drain.timeout))?,
             stop: drain.on_no_capacity == OnNoCapacity::Stop,
+            rebalance: drain.rebalance,
         })
     }
 
@@ -181,6 +184,8 @@ pub struct Rollout {
     pub only_node: bool,
     /// The nodes drained so far, in order.
     pub drained: Vec<String>,
+    /// The last drained node's settings, for the rebalance after the last.
+    pub settings: Option<Settings>,
 }
 
 /// Whether a node was drained, and so is to be uncordoned.
@@ -200,6 +205,7 @@ impl Rollout {
             host_back: Duration::from_secs(300),
             only_node: session.context().nodes.len() <= 1,
             drained: Vec::new(),
+            settings: None,
         }
     }
 
@@ -264,6 +270,7 @@ impl Rollout {
         })?;
         println!("{node}: drained");
         self.drained.push(node.to_owned());
+        self.settings = Some(settings.clone());
         Ok(Drained::Yes)
     }
 
@@ -348,10 +355,92 @@ impl Rollout {
         Ok(out)
     }
 
-    /// After the last node. Step 6 of §9.6, rebalancing what the drains
-    /// moved (`[machines.drain] rebalance`), goes here: it isn't built.
-    pub async fn finish(&self, _api: &impl Api) -> anyhow::Result<()> {
+    /// After the last node, step 6 of §9.6: with `[machines.drain]
+    /// rebalance`, even out the hosts the drains moved machines onto, waiting
+    /// up to the drain's `timeout`. The nodes are done by then, so a
+    /// rebalance that fails or runs out of time is only warned about.
+    pub async fn finish(&self, api: &impl Api) -> anyhow::Result<()> {
+        let Some(settings) = self.settings.as_ref().filter(|s| s.rebalance) else {
+            return Ok(());
+        };
+        println!("rebalancing the hosts");
+        if let Err(e) = rebalance(api, true, Some(settings.timeout), self.poll).await {
+            eprintln!(
+                "warning: {e:#}; the rollout is done, and the rebalance carries on \
+                 (`anastroctl hosts rebalance` follows it)"
+            );
+        }
         Ok(())
+    }
+}
+
+/// Rebalance the hosts (§9.6 step 6, `POST /v1/hosts/rebalance`), printing
+/// each move as it goes, and with `wait`, wait up to that long for it to
+/// finish (an error after), asking every `poll`. A rollout asks with
+/// `after_rollout`: then `schedd` moves nothing if `[machines.drain]
+/// rebalance = false`. Asking while a rebalance is under way follows that one.
+pub async fn rebalance(
+    api: &impl Api,
+    after_rollout: bool,
+    wait: Option<Duration>,
+    poll: Duration,
+) -> anyhow::Result<HostRebalance> {
+    let body = json!({ "after_rollout": after_rollout });
+    let mut r: HostRebalance = call(api, Method::POST, "/v1/hosts/rebalance", Some(&body)).await?;
+    let deadline = wait.map(|w| Instant::now() + w);
+    let mut said = BTreeMap::new();
+    loop {
+        let lines = r
+            .moving
+            .iter()
+            .map(|m| (m, format!("live-moving from {} to {}", m.from, m.to)))
+            .chain(
+                r.moved
+                    .iter()
+                    .map(|m| (m, format!("moved from {} to {}", m.from, m.to))),
+            )
+            .chain(r.skipped.iter().map(|m| {
+                let why = m.reason.as_deref().unwrap_or("");
+                (m, format!("stays on {}: {why}", m.from))
+            }));
+        for (m, line) in lines {
+            if said.get(&m.machine) != Some(&line) {
+                println!("{}: {line}", m.name);
+                said.insert(m.machine, line);
+            }
+        }
+        if r.finished_at.is_some() {
+            match (&r.note, r.moved.len()) {
+                (Some(note), _) => println!("rebalance: nothing moved ({note})"),
+                (None, 0) => println!("rebalance: the hosts are balanced; nothing moved"),
+                (None, n) => println!("rebalance: done, {n} machines moved"),
+            }
+            return Ok(r);
+        }
+        let Some(deadline) = deadline else {
+            println!(
+                "rebalance: {} machines moving, {} more planned",
+                r.moving.len(),
+                r.planned.len()
+            );
+            return Ok(r);
+        };
+        if Instant::now() >= deadline {
+            bail!(
+                "the rebalance didn't finish within {}: {} machines moving, {} more planned",
+                humantime::format_duration(wait.unwrap_or_default()),
+                r.moving.len(),
+                r.planned.len()
+            );
+        }
+        tokio::time::sleep(poll).await;
+        r = call(
+            api,
+            Method::GET,
+            &format!("/v1/hosts/rebalance/{}", r.id),
+            None,
+        )
+        .await?;
     }
 }
 
@@ -578,6 +667,7 @@ mod tests {
             host_back: Duration::from_secs(10),
             only_node: false,
             drained: Vec::new(),
+            settings: None,
         }
     }
 
@@ -586,6 +676,7 @@ mod tests {
             worker: true,
             timeout,
             stop: false,
+            rebalance: true,
         }
     }
 
@@ -762,6 +853,71 @@ mod tests {
         }
         assert!(r.drained.is_empty());
         assert_eq!(c.machine(m).await["node"], "cp1");
+        driving.abort();
+    }
+
+    /// §9.6 step 6: after the last node, the rollout evens out the hosts
+    /// its drains piled machines onto, with `[machines.drain] rebalance`.
+    #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+    async fn a_rollout_rebalances_after_its_last_node(pool: PgPool) {
+        let c = Cluster::new(pool).await;
+        let h1 = c.host("cp1", 8).await;
+        let h2 = c.host("cp2", 8).await;
+        call::<Host>(&c.operator, Method::POST, "/v1/hosts/cp2/cordon", None)
+            .await
+            .unwrap();
+        let driving = drive(c.db.clone(), vec![h1.clone(), h2.clone()]);
+        let machines = [
+            c.create("a").await,
+            c.create("b").await,
+            c.create("c").await,
+        ];
+        for m in machines {
+            c.runs_on(m, "cp1").await;
+        }
+        call::<Host>(&c.operator, Method::POST, "/v1/hosts/cp2/uncordon", None)
+            .await
+            .unwrap();
+        let rebalances = async || -> i64 {
+            sqlx::query_scalar("select count(*) from machines.rebalances")
+                .fetch_one(c.db.pool())
+                .await
+                .unwrap()
+        };
+
+        // Nothing drained: nothing to even out.
+        let mut r = rollout(false);
+        r.finish(&c.operator).await.unwrap();
+        assert_eq!(rebalances().await, 0);
+
+        // cp1's drain puts all three on cp2; one goes back after.
+        r.reboot(
+            &c.operator,
+            "cp1",
+            &worker(Duration::from_secs(10)),
+            async || Ok(((), true)),
+            async |_| Ok(()),
+        )
+        .await
+        .unwrap();
+        for m in machines {
+            c.runs_on(m, "cp2").await;
+        }
+        r.finish(&c.operator).await.unwrap();
+        let mut on = BTreeMap::new();
+        for m in machines {
+            let m = c.machine(m).await;
+            assert_eq!(m["state"], "running", "{m}");
+            *on.entry(m["node"].as_str().unwrap().to_owned())
+                .or_insert(0) += 1;
+        }
+        assert_eq!(on, [("cp1".to_owned(), 1), ("cp2".to_owned(), 2)].into());
+        assert_eq!(rebalances().await, 1);
+
+        // With `rebalance = false` it isn't asked for.
+        r.settings.as_mut().unwrap().rebalance = false;
+        r.finish(&c.operator).await.unwrap();
+        assert_eq!(rebalances().await, 1);
         driving.abort();
     }
 }

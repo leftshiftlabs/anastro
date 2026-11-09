@@ -12,6 +12,7 @@ anastro-config.workspace = true
 anastro-db.workspace = true
 anastro-dwfs-control.workspace = true
 anyhow.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 time.workspace = true

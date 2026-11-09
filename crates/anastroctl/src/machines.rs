@@ -149,6 +149,17 @@ pub enum HostsCmd {
         #[arg(long, default_value_t = 1800)]
         timeout: u64,
     },
+    /// Even out the hosts (§9.6): live-move machines, `[machines.drain]
+    /// parallel` at a time per host, until no host's load is more than one
+    /// machine's share above the mean.
+    Rebalance {
+        /// Return once it's asked for, rather than once it's done.
+        #[arg(long)]
+        no_wait: bool,
+        /// How long to wait for it to finish, in seconds.
+        #[arg(long, default_value_t = 1800)]
+        timeout: u64,
+    },
 }
 
 fn size(s: &str) -> Result<u64, String> {
@@ -766,6 +777,11 @@ pub async fn hosts(session: &Session, cmd: HostsCmd) -> anyhow::Result<()> {
                     d.moving.len()
                 );
             }
+        }
+        HostsCmd::Rebalance { no_wait, timeout } => {
+            let wait = (!no_wait).then(|| std::time::Duration::from_secs(timeout));
+            crate::drain::rebalance(session, false, wait, std::time::Duration::from_secs(2))
+                .await?;
         }
     }
     Ok(())

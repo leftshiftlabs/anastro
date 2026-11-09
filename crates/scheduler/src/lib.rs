@@ -6,8 +6,10 @@
 //!    host's machines go back to pending and its bash runs are interrupted
 //!    (§6.7, §14.10).
 //! 2. Machines a host was given but didn't start in time fail.
-//! 3. Live moves (§9.6) that another host in the machine's migration group
-//!    has room for begin an attempt, `parallel` at a time per host: the
+//! 3. A rebalance under way (§9.6, [`rebalance`]) asks for the live moves
+//!    that even hosts out, as `Machine.Move` would. Live moves (§9.6) that
+//!    another host in the machine's migration group has room for begin an
+//!    attempt, `parallel` at a time per host: the
 //!    machine runs on while both hosts' agents move it, and the heartbeat
 //!    that reports the attempt done puts it on the target; one that failed
 //!    is tried once more, then gives up and waits (or, allowed to stop the
@@ -32,6 +34,7 @@
 //! rather than in them: a GC pass reads every org's manifests and packs.
 
 pub mod place;
+pub mod rebalance;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -131,6 +134,9 @@ pub struct Options {
     pub stop_on_no_capacity: bool,
     /// A live attempt the hosts haven't reported on by then failed.
     pub live_move_timeout: Duration,
+    /// `[machines.drain] rebalance`: a rebalance a rollout asks for moves
+    /// machines (§9.6). One an operator asks for always does.
+    pub rebalance: bool,
 }
 
 impl Default for Options {
@@ -146,6 +152,7 @@ impl Default for Options {
             max_pause: Duration::from_secs(1),
             stop_on_no_capacity: false,
             live_move_timeout: Duration::from_secs(15 * 60),
+            rebalance: true,
         }
     }
 }
@@ -159,6 +166,8 @@ pub struct Pass {
     pub placed: Vec<(Uuid, Uuid)>,
     /// Machine and the host it began moving to.
     pub moving: Vec<(Uuid, Uuid)>,
+    /// Machine and the host a rebalance asked it to live-move to.
+    pub rebalancing: Vec<(Uuid, Uuid)>,
     /// Machine and why it waits.
     pub waiting: Vec<(Uuid, String)>,
     /// Workspace and the runner granted it.
@@ -197,6 +206,8 @@ pub async fn pass(db: &Db, opts: &Options) -> Result<Pass, Error> {
     for id in db::expire_live_moves(db, opts.live_move_timeout).await? {
         tracing::warn!(machine = %id, "a live move's attempt never finished");
     }
+
+    rebalance::step(db, opts, &mut out).await?;
 
     let (live, under_way) = db::live_moves(db).await?;
     let moves = db::moves(db).await?;

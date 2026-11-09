@@ -1936,6 +1936,90 @@
         ]
       }
     },
+    "/v1/hosts/rebalance": {
+      "post": {
+        "tags": [
+          "hosts"
+        ],
+        "summary": "Rebalance the hosts (§9.6): `schedd` live-moves machines, `parallel` at\na time per host, until no host's load (the memory of the machines it\nruns, as a share of its own) is more than one machine's share above its\nmigration group's mean. Only machines with a workspace and no bash call\nunder way move, each at most once, within the rules of any live move.\nOne rebalance at a time: asking while one is under way reports on it.",
+        "operationId": "rebalance_hosts",
+        "requestBody": {
+          "description": "Default: an operator's, which always runs",
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/RebalanceHosts"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostRebalance"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:operator"
+        ]
+      }
+    },
+    "/v1/hosts/rebalance/{id}": {
+      "get": {
+        "tags": [
+          "hosts"
+        ],
+        "summary": "How far a rebalance got.",
+        "operationId": "get_rebalance",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The rebalance's ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostRebalance"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:viewer"
+        ]
+      }
+    },
     "/v1/hosts/{host}": {
       "get": {
         "tags": [
@@ -10767,6 +10851,73 @@
           }
         }
       },
+      "HostRebalance": {
+        "type": "object",
+        "description": "A rebalance (§9.6): `schedd` live-moves machines, `parallel` at a time\nper host, until no host's load is more than one machine's share above\nits migration group's mean. It's done once `finished_at` is set.",
+        "required": [
+          "id",
+          "after_rollout",
+          "requested_at",
+          "planned",
+          "moving",
+          "moved",
+          "skipped"
+        ],
+        "properties": {
+          "after_rollout": {
+            "type": "boolean"
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "moved": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RebalanceMove"
+            }
+          },
+          "moving": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RebalanceMove"
+            },
+            "description": "Asked for, and on their way."
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it ended without moving anything, if it did."
+          },
+          "planned": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RebalanceMove"
+            },
+            "description": "Moves `schedd` will ask for once their hosts have fewer than\n`parallel` under way, as it last planned them."
+          },
+          "requested_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RebalanceMove"
+            },
+            "description": "Moves that didn't happen, each with why; the machine runs on where\nit was."
+          }
+        }
+      },
       "HostState": {
         "type": "string",
         "enum": [
@@ -12226,6 +12377,53 @@
             ]
           },
           "codex_auth": {}
+        }
+      },
+      "RebalanceHosts": {
+        "type": "object",
+        "description": "`POST /v1/hosts/rebalance`.",
+        "properties": {
+          "after_rollout": {
+            "type": "boolean",
+            "description": "A rollout asks, after its last node: with `[machines.drain]\nrebalance = false` nothing moves."
+          }
+        }
+      },
+      "RebalanceMove": {
+        "type": "object",
+        "required": [
+          "machine",
+          "name",
+          "from",
+          "to",
+          "memory_bytes"
+        ],
+        "properties": {
+          "from": {
+            "type": "string",
+            "description": "Nodes."
+          },
+          "machine": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "memory_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "type": "string"
+          }
         }
       },
       "RecoveryLink": {
