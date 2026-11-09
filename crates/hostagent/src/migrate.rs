@@ -141,6 +141,11 @@ enum Ctl {
     Error {
         message: String,
     },
+    /// Source to target, once the VM runs there: how long it was paused, for
+    /// whichever reports the move first.
+    Done {
+        pause_ms: u64,
+    },
 }
 
 const CH: u8 = 1;
@@ -757,6 +762,10 @@ impl<W: AsyncWrite + Unpin> Source<'_, W> {
                     }
                     anyhow::ensure!(status == cmd::OK, "the target couldn't resume it");
                     let pause_ms = paused.map_or(0, |p| p.elapsed().as_millis() as u64);
+                    let done = Frame::Ctl(Ctl::Done { pause_ms });
+                    if write_frame(&mut self.wr, &done).await.is_ok() {
+                        let _ = self.wr.shutdown().await;
+                    }
                     return Ok(Sent { pause_ms });
                 }
                 _ => {
@@ -1018,7 +1027,7 @@ impl Incoming {
     /// Take it in over `io`, and say how it went.
     pub async fn run(mut self, io: impl Io) {
         match self.take(io).await {
-            Ok(()) => {
+            Ok(pause_ms) => {
                 let m = &self.m;
                 if let Err(e) = self.mgr.guest_answers(m, Duration::from_secs(30)).await {
                     tracing::warn!(machine = %m.id, error = format!("{e:#}"), "the moved machine's guest agent doesn't answer yet");
@@ -1030,7 +1039,7 @@ impl Incoming {
                     tracing::error!(machine = %m.id, error = format!("{e:#}"), "saving the machine's record");
                 }
                 m.set_running(m.record().generation);
-                m.report(self.attempt, MigrationOutcome::Done { pause_ms: None });
+                m.report(self.attempt, MigrationOutcome::Done { pause_ms });
                 tracing::info!(machine = %m.id, attempt = %self.attempt, "live-moved here");
             }
             Err(e) => self.fail(e).await,
@@ -1051,7 +1060,7 @@ impl Incoming {
         );
     }
 
-    async fn take(&mut self, io: impl Io) -> anyhow::Result<()> {
+    async fn take(&mut self, io: impl Io) -> anyhow::Result<Option<u64>> {
         let m = self.m.clone();
         let (mut rd, wr) = tokio::io::split(io);
         let wr = Arc::new(tokio::sync::Mutex::new(wr));
@@ -1103,10 +1112,25 @@ impl Incoming {
                 }
             }
         };
-        // Its last answers reach the source before the stream ends.
+        // Its last answers reach the source before the stream ends, and the
+        // source says how long the pause was.
         let _ = tokio::time::timeout(Duration::from_secs(5), up).await;
+        let mut pause_ms = None;
+        if result.is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Ok(Some(f)) = read_frame(&mut rd).await {
+                    if let Frame::Ctl(Ctl::Done { pause_ms: p }) = f {
+                        pause_ms = Some(p);
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
         let _ = wr.lock().await.shutdown().await;
-        result.context("cloud-hypervisor didn't take it")
+        result
+            .map(|()| pause_ms)
+            .context("cloud-hypervisor didn't take it")
     }
 
     /// The workspace, mounted at the same path, and `virtiofsd` on it.
@@ -1273,7 +1297,12 @@ mod tests {
             s[0].state == ObservedState::Running
         })
         .await;
-        assert_eq!(report(&seen).unwrap().attempt, attempt);
+        let r = report(&seen).unwrap();
+        assert_eq!(r.attempt, attempt);
+        assert!(
+            matches!(r.outcome, MigrationOutcome::Done { pause_ms: Some(_) }),
+            "the target knows the pause too: {r:?}"
+        );
         assert_eq!(b.vmm.creates(&vm), 0);
         let target_vm = b.vmm.vms.lock().unwrap()[&vm].clone();
         assert_eq!(target_vm.lock().unwrap().memory, b"guest memory");

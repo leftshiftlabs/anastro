@@ -433,11 +433,11 @@ expect 0 "$(vm_units2 | wc -l | tr -d ' ')" "Cloud Hypervisor units on node2 aft
 [ -z "$(fstype2 "/var/lib/anastro-vms/workspaces/$m4")" ] || fail "m4's workspace is still mounted on node2"
 expect 1 "$(vm_units | wc -l | tr -d ' ')" "Cloud Hypervisor units on node1 after the move"
 
-# What would notice a reboot: a process in a session of its own (not the
+# What would notice a reboot: a process in a group of its own (not the
 # call's) counts into a file on the machine's own disk, and appends to a file
 # it holds open on the workspace, five times a second.
 step "live move: m4 runs on from node1 to node2, its processes, open files, own disk and address with it (§9.6)"
-run ctl bash m4 --no-commit 'echo own-disk > /root/disk-live; setsid sh -c '\''echo $$ > /root/counter.pid; exec 3>>/workspace/src/log; i=0; while :; do i=$((i+1)); echo $i > /root/counter; echo $i >&3; sleep 0.2; done'\'' </dev/null >/dev/null 2>&1 &'
+run ctl bash m4 --no-commit 'echo own-disk > /root/disk-live; set -m; bash -c '\''echo $$ > /root/counter.pid; exec 3>>/workspace/src/log; i=0; while :; do i=$((i+1)); echo $i > /root/counter; echo $i >&3; sleep 0.2; done'\'' </dev/null >/dev/null 2>&1 &'
 expect 0 "$code" "starting the counter: $err"
 wait_for 20 "the counter" ctl bash m4 --no-commit 'test -s /root/counter && test -s /root/counter.pid'
 # `probe <machine>`: its boot ID, whether the counter's process lives, its
@@ -454,7 +454,7 @@ probe() {
 probe m4
 boot0=$boot count0=$count uptime0=$uptime
 expect alive "$alive" "the counter before the live move"
-addr=$(machine_field m4 address)
+addr=$(machine_field m4 ip)
 mac=$(ctl bash m4 --no-commit 'cat /sys/class/net/eth0/address')
 epoch=$(sql "select max(epoch) from dwfs.leases where workspace_id = '$ws4'")
 # `live_move <machine> <node>`: move it live, and check the pause.
@@ -471,7 +471,7 @@ live_move() {
 }
 live_move m4 node2
 expect node2 "$(machine_field m4 host)" "m4's host after the live move"
-expect "$addr" "$(machine_field m4 address)" "m4's address after the live move"
+expect "$addr" "$(machine_field m4 ip)" "m4's address after the live move"
 expect true "$(sql "select last_move->>'live' from machines.machines where id = '$m4'")" "m4's last move"
 probe m4
 expect "$boot0" "$boot" "m4's boot ID after the live move (no reboot)"

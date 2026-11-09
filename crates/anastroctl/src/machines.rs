@@ -214,7 +214,6 @@ fn print_machine(m: &Machine) -> anyhow::Result<()> {
             .unwrap_or("")
     );
     println!("host         {}", m.node.as_deref().unwrap_or("-"));
-    println!("address      {}", m.ip.as_deref().unwrap_or("-"));
     if let Some(mv) = &m.moving {
         println!(
             "moving       {} -> {}{}{}",
