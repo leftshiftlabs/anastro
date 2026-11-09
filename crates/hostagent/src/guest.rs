@@ -76,12 +76,50 @@ pub async fn recv<R: AsyncRead + Unpin, T: DeserializeOwned>(
 
 /// The guest agent's version, once it answers.
 pub async fn ping(socket: &Path) -> anyhow::Result<String> {
+    Ok(ready(socket).await?.0)
+}
+
+/// Its version, and whether it keeps sessions (§9.6).
+async fn ready(socket: &Path) -> anyhow::Result<(String, bool)> {
     let mut stream = tokio::time::timeout(Duration::from_secs(5), connect(socket)).await??;
     send(&mut stream, &GuestRequest::Ping).await?;
     match tokio::time::timeout(Duration::from_secs(5), recv(&mut stream)).await?? {
-        Some(GuestEvent::Ready { version }) => Ok(version),
+        Some(GuestEvent::Ready { version, sessions }) => Ok((version, sessions)),
         other => bail!("the guest agent answered a ping with {other:?}"),
     }
+}
+
+/// Whether the guest agent keeps commands and terminals across connections:
+/// one booted before it did doesn't.
+pub async fn sessions(socket: &Path) -> bool {
+    ready(socket).await.is_ok_and(|(_, s)| s)
+}
+
+/// One request answered by `Done`.
+async fn done(socket: &Path, req: &GuestRequest) -> anyhow::Result<()> {
+    let mut stream = tokio::time::timeout(Duration::from_secs(5), connect(socket)).await??;
+    send(&mut stream, req).await?;
+    match tokio::time::timeout(Duration::from_secs(5), recv(&mut stream)).await?? {
+        Some(GuestEvent::Done) => Ok(()),
+        Some(GuestEvent::Error { message }) => bail!("{message}"),
+        other => bail!("the guest agent answered {other:?}"),
+    }
+}
+
+/// End a session: a terminal is hung up, a command killed.
+pub async fn close(socket: &Path, session: &str) -> anyhow::Result<()> {
+    done(
+        socket,
+        &GuestRequest::Close {
+            session: session.to_owned(),
+        },
+    )
+    .await
+}
+
+/// Signal every command the guest runs.
+pub async fn signal(socket: &Path, signal: i32) -> anyhow::Result<()> {
+    done(socket, &GuestRequest::Signal { signal }).await
 }
 
 /// Flush the guest's filesystems (`syncfs()` on the workspace and the root),
@@ -110,148 +148,269 @@ pub async fn shutdown(socket: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A stand-in guest agent behind a hybrid vsock socket, for tests.
+/// A stand-in guest agent behind a hybrid vsock socket, for tests, keeping
+/// sessions as the real one does ([`anastro_guest::session`]).
 #[cfg(test)]
 pub mod fake {
+    use std::collections::HashMap;
     use std::path::Path;
+    use std::sync::{Arc, LazyLock, Mutex};
+    use std::time::Duration;
 
-    use anastro_agent_proto::ExecEvent;
     use anastro_agent_proto::guest::{GuestEvent, GuestRequest};
+    use anastro_agent_proto::{ExecEvent, ExecRequest};
+    use anastro_guest::session::{self, BoxFuture, Control, End, Kind, STDOUT, Session, Sessions};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::UnixListener;
+    use tokio::net::{UnixListener, UnixStream};
+    use tokio::sync::mpsc;
 
     use super::{recv, send};
+
+    /// Each machine's sessions, by the directory its socket is in (the
+    /// machine's ID): the guest's memory, which a live move carries to the
+    /// target host's socket.
+    static GUESTS: LazyLock<Mutex<HashMap<String, Sessions>>> = LazyLock::new(Default::default);
+
+    fn sessions(socket: &Path) -> Sessions {
+        let key = socket
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        GUESTS.lock().unwrap().entry(key).or_default().clone()
+    }
+
+    /// A stand-in process: where its signals and keystrokes go.
+    struct Proc {
+        signals: mpsc::UnboundedSender<i32>,
+        keys: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    }
+
+    impl Control for Proc {
+        fn signal(&self, signal: i32) -> Result<(), String> {
+            let _ = self.signals.send(signal);
+            Ok(())
+        }
+
+        fn close(&self) {
+            let _ = self.signals.send(9);
+        }
+
+        fn write<'a>(&'a self, bytes: &'a [u8]) -> BoxFuture<'a, std::io::Result<()>> {
+            if let Some(k) = &self.keys {
+                let _ = k.send(bytes.to_vec());
+            }
+            Box::pin(async { Ok(()) })
+        }
+    }
 
     /// Requests it answers:
     /// - `Exec` of `echo <words>`: `<words>\n` on stdout, exit 0; of `env`:
     ///   the request's environment, `K=V` lines; of `sleep`: waits for a
-    ///   signal and exits with it; anything else: exit 127.
+    ///   signal and exits with it; of `count <n> <ms>`: `1\n` to `<n>\n`,
+    ///   one every `<ms>`, exit 0; anything else: exit 127.
     /// - `Terminal`: its environment as `K=V` lines, then echoes bytes back,
     ///   upper-cased.
-    /// - `Sync`, `Signal`: done.
+    /// - Attaching, `Close`, `Sync`, `Signal`: as the real one.
+    ///
+    /// The task's connections go with it, as a VM's do when it stops.
     pub fn serve(
         socket: &Path,
         on_shutdown: impl Fn() + Send + Sync + 'static,
     ) -> tokio::task::JoinHandle<()> {
         let _ = std::fs::remove_file(socket);
         let listener = UnixListener::bind(socket).expect("bind fake vsock");
-        let on_shutdown = std::sync::Arc::new(on_shutdown);
+        let on_shutdown: Arc<dyn Fn() + Send + Sync> = Arc::new(on_shutdown);
+        let sessions = sessions(socket);
         tokio::spawn(async move {
+            let mut conns = tokio::task::JoinSet::new();
             loop {
-                let Ok((mut s, _)) = listener.accept().await else {
+                let Ok((s, _)) = listener.accept().await else {
                     return;
                 };
-                let on_shutdown = on_shutdown.clone();
-                tokio::spawn(async move {
-                    let mut line = Vec::new();
-                    loop {
-                        let b = s.read_u8().await.unwrap();
-                        if b == b'\n' {
-                            break;
-                        }
-                        line.push(b);
-                    }
-                    assert_eq!(line, b"CONNECT 1024");
-                    s.write_all(b"OK 1073741824\n").await.unwrap();
-                    let event = |e| GuestEvent::Exec(e);
-                    match recv(&mut s).await.unwrap().unwrap_or(GuestRequest::Ping) {
-                        GuestRequest::Ping => {
-                            send(
-                                &mut s,
-                                &GuestEvent::Ready {
-                                    version: "fake".into(),
-                                },
-                            )
-                            .await
-                            .ok();
-                        }
-                        GuestRequest::Exec(req) => {
-                            let words = req.command.split_whitespace().collect::<Vec<_>>();
-                            match words.first().copied() {
-                                Some("echo") => {
-                                    let data = format!("{}\n", words[1..].join(" "));
-                                    send(&mut s, &event(ExecEvent::Stdout { data })).await.ok();
-                                    send(
-                                        &mut s,
-                                        &event(ExecEvent::Exit {
-                                            code: Some(0),
-                                            signal: None,
-                                        }),
-                                    )
-                                    .await
-                                    .ok();
-                                }
-                                Some("env") => {
-                                    let data: String =
-                                        req.env.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
-                                    send(&mut s, &event(ExecEvent::Stdout { data })).await.ok();
-                                    send(
-                                        &mut s,
-                                        &event(ExecEvent::Exit {
-                                            code: Some(0),
-                                            signal: None,
-                                        }),
-                                    )
-                                    .await
-                                    .ok();
-                                }
-                                Some("sleep") => {
-                                    let signal = match recv(&mut s).await {
-                                        Ok(Some(GuestRequest::Signal { signal })) => signal,
-                                        _ => return,
-                                    };
-                                    send(
-                                        &mut s,
-                                        &event(ExecEvent::Exit {
-                                            code: None,
-                                            signal: Some(signal),
-                                        }),
-                                    )
-                                    .await
-                                    .ok();
-                                }
-                                _ => {
-                                    send(
-                                        &mut s,
-                                        &event(ExecEvent::Exit {
-                                            code: Some(127),
-                                            signal: None,
-                                        }),
-                                    )
-                                    .await
-                                    .ok();
-                                }
-                            }
-                            send(&mut s, &GuestEvent::Done).await.ok();
-                        }
-                        GuestRequest::Terminal { env, .. } => {
-                            let vars: String =
-                                env.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
-                            if s.write_all(vars.as_bytes()).await.is_err() {
-                                return;
-                            }
-                            let mut buf = [0u8; 1024];
-                            loop {
-                                let n = match s.read(&mut buf).await {
-                                    Ok(0) | Err(_) => return,
-                                    Ok(n) => n,
-                                };
-                                if s.write_all(&buf[..n].to_ascii_uppercase()).await.is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                        GuestRequest::Shutdown => {
-                            on_shutdown();
-                            send(&mut s, &GuestEvent::Done).await.ok();
-                        }
-                        GuestRequest::Sync | GuestRequest::Signal { .. } => {
-                            send(&mut s, &GuestEvent::Done).await.ok();
-                        }
-                    }
-                });
+                while conns.try_join_next().is_some() {}
+                conns.spawn(handle(s, sessions.clone(), on_shutdown.clone()));
             }
         })
+    }
+
+    async fn handle(
+        mut s: UnixStream,
+        sessions: Sessions,
+        on_shutdown: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        let mut line = Vec::new();
+        loop {
+            let Ok(b) = s.read_u8().await else { return };
+            if b == b'\n' {
+                break;
+            }
+            line.push(b);
+        }
+        assert_eq!(line, b"CONNECT 1024");
+        if s.write_all(b"OK 1073741824\n").await.is_err() {
+            return;
+        }
+        let req = recv(&mut s)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(GuestRequest::Ping);
+        let (r, mut w) = s.into_split();
+        let error = |message: String| GuestEvent::Error { message };
+        match req {
+            GuestRequest::Ping => {
+                let ready = GuestEvent::Ready {
+                    version: "fake".into(),
+                    sessions: true,
+                };
+                send(&mut w, &ready).await.ok();
+            }
+            GuestRequest::Exec(req) => {
+                let legacy = req.session.is_none();
+                let id = req.session.clone().unwrap_or_else(|| sessions.new_id());
+                let (tx, rx) = mpsc::unbounded_channel();
+                let proc = Arc::new(Proc {
+                    signals: tx,
+                    keys: None,
+                });
+                match sessions.start(&id, Kind::Exec, || Ok((proc as Arc<dyn Control>, ()))) {
+                    Ok((session, ())) => {
+                        let att = session.attach([0, 0]);
+                        tokio::spawn(run(session, req, rx));
+                        session::serve_exec(att, r, w, legacy).await.ok();
+                    }
+                    Err(message) => {
+                        send(&mut w, &error(message)).await.ok();
+                    }
+                }
+            }
+            GuestRequest::AttachExec {
+                session,
+                stdout,
+                stderr,
+            } => match sessions.get(&session) {
+                Some(s) => {
+                    session::serve_exec(s.attach([stdout, stderr]), r, w, false)
+                        .await
+                        .ok();
+                }
+                None => {
+                    send(&mut w, &error(format!("no session {session}")))
+                        .await
+                        .ok();
+                }
+            },
+            GuestRequest::Terminal { env, session, .. } => {
+                let legacy = session.is_none();
+                let id = session.unwrap_or_else(|| sessions.new_id());
+                let (tx, mut signals) = mpsc::unbounded_channel();
+                let (ktx, mut keys) = mpsc::unbounded_channel::<Vec<u8>>();
+                let proc = Arc::new(Proc {
+                    signals: tx,
+                    keys: Some(ktx),
+                });
+                let Ok((session, ())) =
+                    sessions.start(&id, Kind::Terminal, || Ok((proc as Arc<dyn Control>, ())))
+                else {
+                    send(&mut w, &error(format!("session {id} exists")))
+                        .await
+                        .ok();
+                    return;
+                };
+                let att = session.attach([0, 0]);
+                tokio::spawn({
+                    let session = session.clone();
+                    async move {
+                        let vars: String = env.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+                        session.push(STDOUT, vars.into_bytes()).await;
+                        loop {
+                            tokio::select! {
+                                Some(k) = keys.recv() => session.push(STDOUT, k.to_ascii_uppercase()).await,
+                                _ = signals.recv() => break,
+                            }
+                        }
+                        session.end(End::Terminal);
+                    }
+                });
+                session::serve_terminal(att, r, w, legacy).await.ok();
+            }
+            GuestRequest::AttachTerminal { session, offset } => match sessions.get(&session) {
+                Some(s) => {
+                    session::serve_terminal(s.attach([offset, 0]), r, w, false)
+                        .await
+                        .ok();
+                }
+                None => {
+                    send(&mut w, &error(format!("no session {session}")))
+                        .await
+                        .ok();
+                }
+            },
+            GuestRequest::Close { session } => {
+                let answer = if sessions.close(&session) {
+                    GuestEvent::Done
+                } else {
+                    error(format!("no session {session}"))
+                };
+                send(&mut w, &answer).await.ok();
+            }
+            GuestRequest::Signal { signal } => {
+                let _ = sessions.signal_execs(signal);
+                send(&mut w, &GuestEvent::Done).await.ok();
+            }
+            GuestRequest::Shutdown => {
+                on_shutdown();
+                send(&mut w, &GuestEvent::Done).await.ok();
+            }
+            GuestRequest::Sync => {
+                send(&mut w, &GuestEvent::Done).await.ok();
+            }
+        }
+    }
+
+    async fn run(
+        session: Arc<Session>,
+        req: ExecRequest,
+        mut signals: mpsc::UnboundedReceiver<i32>,
+    ) {
+        let words = req.command.split_whitespace().collect::<Vec<_>>();
+        let exit = |code: Option<i32>, signal: Option<i32>| {
+            End::Exec(vec![ExecEvent::Exit { code, signal }])
+        };
+        let end = match words.first().copied() {
+            Some("echo") => {
+                let data = format!("{}\n", words[1..].join(" "));
+                session.push(STDOUT, data.into_bytes()).await;
+                exit(Some(0), None)
+            }
+            Some("env") => {
+                let data: String = req.env.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+                session.push(STDOUT, data.into_bytes()).await;
+                exit(Some(0), None)
+            }
+            Some("sleep") => match signals.recv().await {
+                Some(signal) => exit(None, Some(signal)),
+                None => return,
+            },
+            Some("count") => {
+                let n: u32 = words[1].parse().expect("count <n> <ms>");
+                let every = Duration::from_millis(words[2].parse().expect("count <n> <ms>"));
+                for i in 1..=n {
+                    tokio::select! {
+                        () = tokio::time::sleep(every) => {}
+                        Some(signal) = signals.recv() => {
+                            session.end(exit(None, Some(signal)));
+                            return;
+                        }
+                    }
+                    session.push(STDOUT, format!("{i}\n").into_bytes()).await;
+                }
+                exit(Some(0), None)
+            }
+            _ => exit(Some(127), None),
+        };
+        session.end(end);
     }
 }
 

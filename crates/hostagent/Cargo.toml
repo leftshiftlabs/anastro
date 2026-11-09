@@ -29,6 +29,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+anastro-guest.workspace = true
 tempfile = "3"
 tower.workspace = true
 

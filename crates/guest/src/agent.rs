@@ -5,8 +5,13 @@
 //! (§14.6), both sent by the host. The environment a process gets is a fixed
 //! base plus what the request carries: secrets reach the guest per process
 //! this way, never in a file (§19.6).
+//!
+//! Commands and terminals are [`session`]s: kept by ID apart from the
+//! connection that started them, so they run on across a live move, when
+//! every connection resets, and the host agent on the new host attaches
+//! again (§9.6).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -19,10 +24,9 @@ use agent_proto::{ExecEvent, ExecRequest};
 use anastro_agent_proto as agent_proto;
 use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
 
-use crate::term::{Input, InputFilter};
+use crate::session::{self, BoxFuture, Control, End, Kind, STDERR, STDOUT, Session, Sessions};
 use crate::text::Utf8Stream;
 
 /// Where the host's `virtiofsd` share with the tag `workspace` is mounted.
@@ -32,6 +36,9 @@ pub const WORKSPACE: &str = "/workspace";
 /// last. A background job holding the pipes open past it loses the rest.
 const DRAIN: Duration = Duration::from_millis(500);
 
+/// How often sessions without a host are looked at.
+const SWEEP: Duration = Duration::from_secs(5);
+
 pub enum Listen {
     Vsock(u32),
     /// For tests outside a VM.
@@ -39,7 +46,16 @@ pub enum Listen {
 }
 
 pub async fn serve(listen: Listen) -> anyhow::Result<()> {
-    let execs = Execs::default();
+    let sessions = Sessions::default();
+    tokio::spawn({
+        let sessions = sessions.clone();
+        async move {
+            loop {
+                tokio::time::sleep(SWEEP).await;
+                sessions.sweep(std::time::Instant::now());
+            }
+        }
+    });
     let in_vm = matches!(listen, Listen::Vsock(_));
     match listen {
         Listen::Vsock(port) => {
@@ -52,7 +68,7 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
                 if peer.cid() != VMADDR_CID_HOST {
                     continue;
                 }
-                tokio::spawn(handle(stream, execs.clone(), in_vm));
+                tokio::spawn(handle(stream, sessions.clone(), in_vm));
             }
         }
         Listen::Unix(path) => {
@@ -60,7 +76,7 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
             let listener = tokio::net::UnixListener::bind(&path)?;
             loop {
                 let (stream, _) = listener.accept().await?;
-                tokio::spawn(handle(stream, execs.clone(), in_vm));
+                tokio::spawn(handle(stream, sessions.clone(), in_vm));
             }
         }
     }
@@ -70,7 +86,11 @@ pub fn log(msg: impl std::fmt::Display) {
     eprintln!("anastro-guest: {msg}");
 }
 
-async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, execs: Execs, in_vm: bool) {
+async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
+    stream: S,
+    sessions: Sessions,
+    in_vm: bool,
+) {
     let (mut r, mut w) = tokio::io::split(stream);
     let req = match read_frame::<GuestRequest>(&mut r).await {
         Ok(Some(req)) => req,
@@ -87,16 +107,45 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, execs: Ex
                     &mut w,
                     &GuestEvent::Ready {
                         version: env!("CARGO_PKG_VERSION").into(),
+                        sessions: true,
                     },
                 )
                 .await
             }
-            GuestRequest::Exec(req) => exec(req, r, w, execs).await,
-            GuestRequest::Signal { signal } => match execs.signal_all(signal) {
+            GuestRequest::Exec(req) => exec(req, r, w, &sessions).await,
+            GuestRequest::AttachExec {
+                session,
+                stdout,
+                stderr,
+            } => match sessions.get(&session).filter(|s| s.kind == Kind::Exec) {
+                Some(s) => session::serve_exec(s.attach([stdout, stderr]), r, w, false).await,
+                None => reply_error(&mut w, format!("no command with session {session}")).await,
+            },
+            GuestRequest::Signal { signal } => match sessions.signal_execs(signal) {
                 Ok(()) => write_frame(&mut w, &GuestEvent::Done).await,
                 Err(e) => reply_error(&mut w, e).await,
             },
-            GuestRequest::Terminal { rows, cols, env } => terminal(rows, cols, &env, r, w).await,
+            GuestRequest::Terminal {
+                rows,
+                cols,
+                env,
+                session,
+            } => terminal(rows, cols, &env, session, r, w, &sessions).await,
+            GuestRequest::AttachTerminal { session, offset } => {
+                match sessions.get(&session).filter(|s| s.kind == Kind::Terminal) {
+                    Some(s) => session::serve_terminal(s.attach([offset, 0]), r, w, false).await,
+                    None => {
+                        reply_error(&mut w, format!("no terminal with session {session}")).await
+                    }
+                }
+            }
+            GuestRequest::Close { session } => {
+                if sessions.close(&session) {
+                    write_frame(&mut w, &GuestEvent::Done).await
+                } else {
+                    reply_error(&mut w, format!("no session {session}")).await
+                }
+            }
             GuestRequest::Sync => match tokio::task::spawn_blocking(sync_all).await? {
                 Ok(()) => write_frame(&mut w, &GuestEvent::Done).await,
                 Err(e) => reply_error(&mut w, format!("syncfs: {e}")).await,
@@ -130,40 +179,22 @@ async fn reply_error(w: &mut (impl AsyncWrite + Unpin), message: impl ToString) 
     .await
 }
 
-/// The process groups of running commands, for [`GuestRequest::Signal`] on a
-/// connection of its own.
-#[derive(Clone, Default)]
-struct Execs(Arc<Mutex<HashSet<i32>>>);
-
-impl Execs {
-    fn register(&self, pgid: Pid) -> ExecGuard {
-        self.0.lock().unwrap().insert(pgid.as_raw_nonzero().get());
-        ExecGuard(self.clone(), pgid)
-    }
-
-    fn signal_all(&self, signal: i32) -> Result<(), String> {
-        let sig = parse_signal(signal)?;
-        for &pgid in self.0.lock().unwrap().iter() {
-            let _ = kill_process_group(Pid::from_raw(pgid).expect("nonzero"), sig);
-        }
-        Ok(())
-    }
-}
-
-struct ExecGuard(Execs, Pid);
-
-impl Drop for ExecGuard {
-    fn drop(&mut self) {
-        self.0
-            .0
-            .lock()
-            .unwrap()
-            .remove(&self.1.as_raw_nonzero().get());
-    }
-}
-
 fn parse_signal(signal: i32) -> Result<Signal, String> {
     Signal::from_named_raw(signal).ok_or_else(|| format!("unknown signal {signal}"))
+}
+
+/// A command's process group.
+struct Group(Pid);
+
+impl Control for Group {
+    fn signal(&self, signal: i32) -> Result<(), String> {
+        let sig = parse_signal(signal)?;
+        kill_process_group(self.0, sig).map_err(|e| e.to_string())
+    }
+
+    fn close(&self) {
+        let _ = kill_process_group(self.0, Signal::KILL);
+    }
 }
 
 /// What every process the agent starts gets, under the request's own.
@@ -191,123 +222,115 @@ fn resolve_cwd(cwd: Option<&str>) -> PathBuf {
 
 async fn exec(
     req: ExecRequest,
-    mut r: impl AsyncRead + Unpin + Send + 'static,
+    r: impl AsyncRead + Unpin + Send + 'static,
     mut w: impl AsyncWrite + Unpin,
-    execs: Execs,
+    sessions: &Sessions,
 ) -> io::Result<()> {
-    let spawned = tokio::process::Command::new("bash")
-        .arg("-lc")
-        .arg(&req.command)
-        .env_clear()
-        .envs(base_env())
-        .envs(&req.env)
-        .current_dir(resolve_cwd(req.cwd.as_deref()))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn();
-    let mut child = match spawned {
-        Ok(child) => child,
-        Err(e) => {
-            let message = format!("starting bash: {e}");
+    let legacy = req.session.is_none();
+    let id = req.session.clone().unwrap_or_else(|| sessions.new_id());
+    if sessions.get(&id).is_some() {
+        return reply_error(
+            &mut w,
+            format!("session {id} exists: a command is never run twice"),
+        )
+        .await;
+    }
+    let started = sessions.start(&id, Kind::Exec, || {
+        let mut child = tokio::process::Command::new("bash")
+            .arg("-lc")
+            .arg(&req.command)
+            .env_clear()
+            .envs(base_env())
+            .envs(&req.env)
+            .current_dir(resolve_cwd(req.cwd.as_deref()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .map_err(|e| format!("starting bash: {e}"))?;
+        let pgid = child
+            .id()
+            .and_then(|id| Pid::from_raw(id as i32))
+            .expect("a running child has a pid");
+        let out = (
+            child.stdout.take().expect("piped"),
+            child.stderr.take().expect("piped"),
+        );
+        Ok((
+            Arc::new(Group(pgid)) as Arc<dyn Control>,
+            (child, pgid, out),
+        ))
+    });
+    let (session, (child, pgid, (stdout, stderr))) = match started {
+        Ok(started) => started,
+        Err(message) => {
             return write_frame(&mut w, &GuestEvent::Exec(ExecEvent::Error { message })).await;
         }
     };
-    let pgid = child
-        .id()
-        .and_then(|id| Pid::from_raw(id as i32))
-        .expect("a running child has a pid");
-    let _registered = execs.register(pgid);
+    let att = session.attach([0, 0]);
+    tokio::spawn(run_exec(
+        session,
+        child,
+        pgid,
+        stdout,
+        stderr,
+        req.timeout_secs,
+    ));
+    session::serve_exec(att, r, w, legacy).await
+}
 
-    let (tx, mut events) = mpsc::channel(64);
-    let pumps = [
-        tokio::spawn(pump(child.stdout.take().expect("piped"), false, tx.clone())),
-        tokio::spawn(pump(child.stderr.take().expect("piped"), true, tx)),
+/// A command from its start to its end, whoever is attached.
+async fn run_exec(
+    session: Arc<Session>,
+    mut child: tokio::process::Child,
+    pgid: Pid,
+    stdout: impl AsyncRead + Unpin + Send + 'static,
+    stderr: impl AsyncRead + Unpin + Send + 'static,
+    timeout_secs: Option<u64>,
+) {
+    let mut pumps = [
+        tokio::spawn(pump(stdout, STDOUT, session.clone())),
+        tokio::spawn(pump(stderr, STDERR, session.clone())),
     ];
-
-    // Frames from the host while it runs, read apart from the select below:
-    // a frame read can't be cancelled halfway.
-    let (ftx, mut frames) = mpsc::channel(8);
-    let reader = tokio::spawn(async move {
-        loop {
-            let frame = read_frame::<GuestRequest>(&mut r).await;
-            let end = !matches!(frame, Ok(Some(_)));
-            if ftx.send(frame).await.is_err() || end {
-                break;
-            }
-        }
-    });
-
-    let deadline = req
-        .timeout_secs
-        .map(|s| Instant::now() + Duration::from_secs(s));
+    let deadline = timeout_secs.map(|s| Instant::now() + Duration::from_secs(s));
     let mut timed_out = false;
-    let mut host = true;
     let status = loop {
         tokio::select! {
-            status = child.wait() => break status?,
-            Some(ev) = events.recv() => {
-                if host && write_frame(&mut w, &GuestEvent::Exec(ev)).await.is_err() {
-                    host = false;
-                    let _ = kill_process_group(pgid, Signal::KILL);
-                }
-            }
-            Some(frame) = frames.recv(), if host => match frame {
-                Ok(Some(GuestRequest::Signal { signal })) => {
-                    let sent = parse_signal(signal)
-                        .and_then(|s| kill_process_group(pgid, s).map_err(|e| e.to_string()));
-                    if let Err(message) = sent {
-                        let _ = write_frame(&mut w, &GuestEvent::Exec(ExecEvent::Error { message })).await;
-                    }
-                }
-                Ok(Some(_)) => {}
-                // Nobody is waiting for the result.
-                Ok(None) | Err(_) => {
-                    host = false;
-                    let _ = kill_process_group(pgid, Signal::KILL);
-                }
-            },
+            status = child.wait() => break status,
             _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() && !timed_out => {
                 timed_out = true;
                 let _ = kill_process_group(pgid, Signal::KILL);
             }
         }
     };
-    reader.abort();
-
-    let drained = Instant::now() + DRAIN;
-    loop {
-        tokio::select! {
-            ev = events.recv() => match ev {
-                Some(ev) if host => write_frame(&mut w, &GuestEvent::Exec(ev)).await?,
-                Some(_) => {}
-                None => break,
-            },
-            _ = sleep_until(drained) => break,
+    let _ = tokio::time::timeout(DRAIN, async {
+        for p in &mut pumps {
+            let _ = p.await;
         }
-    }
+    })
+    .await;
     for p in pumps {
         p.abort();
     }
-    if !host {
-        return Ok(());
-    }
+    let mut events = Vec::new();
     if timed_out {
-        let message = format!(
-            "timed out after {}s",
-            req.timeout_secs.expect("had a deadline")
-        );
-        write_frame(&mut w, &GuestEvent::Exec(ExecEvent::Error { message })).await?;
+        let message = format!("timed out after {}s", timeout_secs.expect("had a deadline"));
+        events.push(ExecEvent::Error { message });
     }
-    let exit = ExecEvent::Exit {
-        code: status.code(),
-        signal: status.signal(),
-    };
-    write_frame(&mut w, &GuestEvent::Exec(exit)).await
+    match status {
+        Ok(status) => events.push(ExecEvent::Exit {
+            code: status.code(),
+            signal: status.signal(),
+        }),
+        Err(e) => events.push(ExecEvent::Error {
+            message: format!("waiting for the command: {e}"),
+        }),
+    }
+    session.end(End::Exec(events));
 }
 
-async fn pump(mut out: impl AsyncRead + Unpin, stderr: bool, tx: mpsc::Sender<ExecEvent>) {
+async fn pump(mut out: impl AsyncRead + Unpin, stream: usize, session: Arc<Session>) {
     let mut text = Utf8Stream::default();
     let mut buf = vec![0; 64 << 10];
     loop {
@@ -315,101 +338,144 @@ async fn pump(mut out: impl AsyncRead + Unpin, stderr: bool, tx: mpsc::Sender<Ex
             Ok(0) | Err(_) => (text.finish(), true),
             Ok(n) => (text.push(&buf[..n]), false),
         };
-        let ev = if stderr {
-            ExecEvent::Stderr { data }
-        } else {
-            ExecEvent::Stdout { data }
-        };
-        let empty = matches!(&ev, ExecEvent::Stdout { data } | ExecEvent::Stderr { data } if data.is_empty());
-        if (!empty && tx.send(ev).await.is_err()) || eof {
+        session.push(stream, data.into_bytes()).await;
+        if eof {
             return;
         }
     }
 }
 
-/// A login shell on a PTY, its own session. It ends when the shell exits or
-/// the host hangs up; closing the PTY then hangs up the shell's jobs.
+/// A terminal's PTY and shell. Closing it drops the PTY, which hangs up the
+/// shell's session.
+struct Pty {
+    leader: Pid,
+    writer: Arc<tokio::sync::Mutex<Option<pty_process::OwnedWritePty>>>,
+    output: Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+impl Control for Pty {
+    fn signal(&self, signal: i32) -> Result<(), String> {
+        let sig = parse_signal(signal)?;
+        kill_process_group(self.leader, sig).map_err(|e| e.to_string())
+    }
+
+    fn close(&self) {
+        if let Some(output) = self.output.lock().expect("output").take() {
+            output.abort();
+        }
+        let writer = self.writer.clone();
+        tokio::spawn(async move { writer.lock().await.take() });
+    }
+
+    fn write<'a>(&'a self, bytes: &'a [u8]) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            match self.writer.lock().await.as_mut() {
+                Some(w) => w.write_all(bytes).await,
+                None => Err(io::ErrorKind::BrokenPipe.into()),
+            }
+        })
+    }
+
+    fn resize(&self, rows: u16, cols: u16) {
+        if let Ok(w) = self.writer.try_lock()
+            && let Some(w) = w.as_ref()
+        {
+            let _ = w.resize(pty_process::Size::new(rows, cols));
+        }
+    }
+}
+
+/// A login shell on a PTY, its own session. It ends when the shell exits,
+/// when it's closed, or (without a session) when the host hangs up; closing
+/// the PTY then hangs up the shell's jobs.
 async fn terminal(
     rows: u16,
     cols: u16,
     env: &BTreeMap<String, String>,
-    mut r: impl AsyncRead + Unpin,
+    session: Option<String>,
+    r: impl AsyncRead + Unpin,
     mut w: impl AsyncWrite + Unpin,
+    sessions: &Sessions,
 ) -> io::Result<()> {
-    let started = (|| {
-        let (pty, pts) = pty_process::open()?;
-        pty.resize(pty_process::Size::new(rows, cols))?;
-        let child = pty_process::Command::new("bash")
-            .arg("-l")
-            .env_clear()
-            .envs(base_env())
-            .env("TERM", "xterm-256color")
-            .envs(env)
-            .current_dir(resolve_cwd(None))
-            .spawn(pts)?;
-        Ok::<_, pty_process::Error>((pty, child))
-    })();
-    let (pty, mut child) = match started {
+    let legacy = session.is_none();
+    let id = session.unwrap_or_else(|| sessions.new_id());
+    let started = sessions.start(&id, Kind::Terminal, || {
+        let spawned = (|| {
+            let (pty, pts) = pty_process::open()?;
+            pty.resize(pty_process::Size::new(rows, cols))?;
+            let child = pty_process::Command::new("bash")
+                .arg("-l")
+                .env_clear()
+                .envs(base_env())
+                .env("TERM", "xterm-256color")
+                .envs(env)
+                .current_dir(resolve_cwd(None))
+                .spawn(pts)?;
+            Ok::<_, pty_process::Error>((pty, child))
+        })();
+        let (pty, child) = spawned.map_err(|e| format!("starting a terminal: {e}"))?;
+        let leader = child
+            .id()
+            .and_then(|id| Pid::from_raw(id as i32))
+            .expect("a running child has a pid");
+        let (pr, pw) = pty.into_split();
+        let pty = Arc::new(Pty {
+            leader,
+            writer: Arc::new(tokio::sync::Mutex::new(Some(pw))),
+            output: Mutex::new(None),
+        });
+        Ok((pty.clone() as Arc<dyn Control>, (pty, pr, child)))
+    });
+    let (session, (pty, pr, child)) = match started {
         Ok(started) => started,
-        Err(e) => {
-            let msg = format!("anastro-guest: starting a terminal: {e}\r\n");
+        Err(e) if legacy => {
+            let msg = format!("anastro-guest: {e}\r\n");
             return w.write_all(msg.as_bytes()).await;
         }
+        Err(e) => return reply_error(&mut w, e).await,
     };
-    let session = child
-        .id()
-        .and_then(|id| Pid::from_raw(id as i32))
-        .expect("a running child has a pid");
-    let (mut pr, mut pw) = pty.into_split();
+    let att = session.attach([0, 0]);
+    tokio::spawn(run_terminal(session, pty, pr, child));
+    session::serve_terminal(att, r, w, legacy).await
+}
 
-    let mut input = Box::pin(async move {
-        let mut filter = InputFilter::default();
-        let mut buf = vec![0; 16 << 10];
-        loop {
-            let n = r.read(&mut buf).await?;
-            if n == 0 {
-                return io::Result::Ok(());
-            }
-            for item in filter.push(&buf[..n]) {
-                match item {
-                    Input::Bytes(b) => pw.write_all(&b).await?,
-                    Input::Resize(s) => {
-                        let _ = pw.resize(pty_process::Size::new(s.rows, s.cols));
-                    }
+/// A terminal from its start to its end, whoever is attached.
+async fn run_terminal(
+    session: Arc<Session>,
+    pty: Arc<Pty>,
+    mut pr: pty_process::OwnedReadPty,
+    mut child: tokio::process::Child,
+) {
+    let mut output = tokio::spawn({
+        let session = session.clone();
+        async move {
+            let mut buf = vec![0; 64 << 10];
+            loop {
+                match pr.read(&mut buf).await {
+                    // EIO once no process has the terminal open.
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => session.push(STDOUT, buf[..n].to_vec()).await,
                 }
             }
         }
     });
-    let mut output = Box::pin(async move {
-        let mut buf = vec![0; 64 << 10];
-        loop {
-            match pr.read(&mut buf).await {
-                // EIO once no process has the terminal open.
-                Ok(0) | Err(_) => return io::Result::Ok(()),
-                Ok(n) => {
-                    w.write_all(&buf[..n]).await?;
-                    w.flush().await?;
-                }
-            }
-        }
-    });
+    *pty.output.lock().expect("output") = Some(output.abort_handle());
     tokio::select! {
-        _ = &mut input => {}
         _ = &mut output => {}
         _ = child.wait() => {
             let _ = tokio::time::timeout(DRAIN, &mut output).await;
         }
     }
-    drop(input);
-    drop(output);
+    output.abort();
+    pty.writer.lock().await.take();
     if tokio::time::timeout(Duration::from_secs(2), child.wait())
         .await
         .is_err()
     {
-        let _ = kill_process_group(session, Signal::KILL);
+        let _ = kill_process_group(pty.leader, Signal::KILL);
         let _ = child.wait().await;
     }
-    Ok(())
+    session.end(End::Terminal);
 }
 
 /// The checkpoint barrier's guest half (§13.7, §13.15): dirty pages in the

@@ -41,6 +41,7 @@ fn main() {
             &out,
             &GuestEvent::Ready {
                 version: "stub".into(),
+                sessions: false,
             },
         ),
         GuestRequest::Exec(req) => {
@@ -147,5 +148,14 @@ fn main() {
             write(&out, &GuestEvent::Done);
         }
         GuestRequest::Signal { .. } => write(&out, &GuestEvent::Done),
+        // Like a guest agent from before sessions (§9.6).
+        GuestRequest::AttachExec { .. }
+        | GuestRequest::AttachTerminal { .. }
+        | GuestRequest::Close { .. } => write(
+            &out,
+            &GuestEvent::Error {
+                message: "bad request".into(),
+            },
+        ),
     }
 }

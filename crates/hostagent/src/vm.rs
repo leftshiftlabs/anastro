@@ -48,6 +48,9 @@ const GUEST_READY: Duration = Duration::from_secs(120);
 /// How long a guest has to power off when asked, before it's stopped.
 const GRACE: Duration = Duration::from_secs(20);
 const RECORD: &str = "machine.json";
+/// Longest a guest connection that ended waits to learn whether the live
+/// move under way went through.
+const MOVE_SETTLES: Duration = Duration::from_secs(120);
 
 /// What a machine boots: the guest image (a Nix package with a kernel and a
 /// root filesystem; §14). A directory holding `kernel`, `rootfs` (a raw
@@ -279,6 +282,17 @@ impl Machine {
     pub fn signal(&self, signal: i32) -> usize {
         let execs = self.execs.lock().expect("execs");
         execs.values().filter(|tx| tx.send(signal).is_ok()).count()
+    }
+
+    /// Whether it live-moved off this host: once a move under way has ended
+    /// (its guest's connections here end as it goes), whether it went. A
+    /// connection that ends for that resumes on the new host (§9.6).
+    pub async fn moved_away(&self) -> bool {
+        let deadline = Instant::now() + MOVE_SETTLES;
+        while self.migrating.lock().expect("migrating").is_some() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.record.lock().expect("record").moved_out.is_some()
     }
 
     fn set(&self, f: impl FnOnce(&mut Status)) {

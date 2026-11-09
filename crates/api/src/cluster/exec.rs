@@ -18,7 +18,8 @@ use std::time::Duration;
 
 use anastro_agent_proto::dwfsd::{DiffRequest, ReadRequest};
 use anastro_agent_proto::{
-    CheckpointLink, CheckpointRequest, Checkpointed, ExecEvent, ExecRequest, SignalRequest,
+    CheckpointLink, CheckpointRequest, Checkpointed, ExecAttach, ExecEvent, ExecRequest,
+    SignalRequest,
 };
 use anastro_api_types::Problem;
 use anastro_api_types::machines::{
@@ -161,6 +162,8 @@ async fn bash(
         env: req.env,
         cwd: req.cwd,
         timeout_secs: req.timeout_secs,
+        // The guest refuses a session it has: the command runs once.
+        session: Some(run.to_string()),
     };
     let commit = req.commit && m.workspace_id.is_some();
     let grace = app.steer_grace.unwrap_or(STEER_GRACE);
@@ -168,8 +171,9 @@ async fn bash(
     let (mut done, result) = oneshot::channel();
     tokio::spawn({
         let db = db.clone();
+        let app = app.clone();
         async move {
-            let proxied = proxy(&host, id, &exec, &events);
+            let proxied = proxy(&app, &host, id, run, &exec, &events);
             tokio::pin!(proxied);
             let gone = async {
                 if stream {
@@ -184,9 +188,13 @@ async fn bash(
             };
             let mut ended = match first {
                 Some(ended) => ended,
-                None => interrupt(&host, id, grace, proxied.as_mut()).await,
+                None => interrupt(&app, &host, id, grace, proxied.as_mut()).await,
             };
             if commit {
+                // Where it runs now: it may have moved meanwhile.
+                let host = Host::current(&app, id)
+                    .await
+                    .unwrap_or_else(|_| host.clone());
                 match host.checkpoint(id, link).await {
                     Ok(c) => {
                         ended.fs_before = c.parent;
@@ -231,19 +239,26 @@ async fn bash(
 /// The caller went away: SIGINT, SIGKILL after `grace`, and the run is
 /// recorded as interrupted however it ends (§14.6).
 async fn interrupt(
+    app: &AppState,
     host: &Host,
     machine: Uuid,
     grace: Duration,
     mut proxied: std::pin::Pin<&mut impl Future<Output = RunResult>>,
 ) -> RunResult {
     tracing::info!(%machine, "caller went away: interrupting its command");
-    if let Err(e) = host.signal(machine, SIGINT).await {
+    // To wherever it runs now (§9.6).
+    let current = || async {
+        Host::current(app, machine)
+            .await
+            .unwrap_or_else(|_| host.clone())
+    };
+    if let Err(e) = current().await.signal(machine, SIGINT).await {
         tracing::warn!(%machine, error = %e, "sending SIGINT");
     }
     let mut ended = match tokio::time::timeout(grace, &mut proxied).await {
         Ok(ended) => ended,
         Err(_) => {
-            if let Err(e) = host.signal(machine, SIGKILL).await {
+            if let Err(e) = current().await.signal(machine, SIGKILL).await {
                 tracing::warn!(%machine, error = %e, "sending SIGKILL");
             }
             tokio::time::timeout(KILL_WAIT, &mut proxied)
@@ -266,6 +281,7 @@ fn unavailable(detail: &str) -> ApiError {
 }
 
 /// A machine's host agent, and the way to it.
+#[derive(Clone)]
 pub(super) struct Host {
     pub id: Uuid,
     endpoint: String,
@@ -274,6 +290,41 @@ pub(super) struct Host {
 }
 
 impl Host {
+    /// The host the machine is on now.
+    pub async fn current(app: &AppState, machine: Uuid) -> Result<Self, ApiError> {
+        let m = db::get(database(app)?, machine)
+            .await?
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such machine"))?;
+        Self::of(app, &m).await
+    }
+
+    /// A terminal on `anastro/host/1`: the stream, and whether its output
+    /// is framed; or the host's refusal.
+    pub async fn terminal(
+        &self,
+        path: &str,
+    ) -> anyhow::Result<Result<(anastro_iroh_transport::Upgraded, bool), StatusCode>> {
+        use anastro_iroh_transport::header;
+        let io = self.link.open(&self.endpoint, &self.addrs).await?;
+        let mut req = anastro_iroh_transport::build(Method::GET, path, None)?;
+        req.headers_mut().insert(
+            header::CONNECTION,
+            header::HeaderValue::from_static("upgrade"),
+        );
+        req.headers_mut().insert(
+            header::UPGRADE,
+            header::HeaderValue::from_static(anastro_agent_proto::TERMINAL_UPGRADE),
+        );
+        let resp = send_over(io, req).await?;
+        if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+            return Ok(Err(resp.status()));
+        }
+        let framed = resp
+            .headers()
+            .contains_key(anastro_agent_proto::terminal::FRAMES);
+        Ok(Ok((anastro_iroh_transport::upgraded(resp).await?, framed)))
+    }
+
     /// The host `m` is on.
     pub async fn of(app: &AppState, m: &db::Machine) -> Result<Self, ApiError> {
         let db = database(app)?;
@@ -471,11 +522,23 @@ pub(super) async fn running(
     }
 }
 
+/// How an exec's stream from one host ended.
+enum Streamed {
+    Ended,
+    Broken(String),
+    /// The machine live-moved: its session goes on from these offsets.
+    Moved(ExecAttach),
+}
+
 /// Run `exec` on the host and pass its output on, collecting it for the
-/// record. Never retried: a broken connection is an interrupted run.
+/// record. Never run again: a broken connection is an interrupted run,
+/// unless the machine live-moved (§9.6), when the guest's session for it goes
+/// on from where the stream got to, through the machine's new host.
 async fn proxy(
+    app: &AppState,
     host: &Host,
     machine: Uuid,
+    run: Uuid,
     exec: &ExecRequest,
     events: &mpsc::Sender<BashEvent>,
 ) -> RunResult {
@@ -484,6 +547,8 @@ async fn proxy(
         result.error = Some(why);
         result
     };
+    let session = exec.session.clone().expect("apid names the session");
+    let mut host = host.clone();
     let body = serde_json::to_vec(exec).expect("exec serializes");
     let resp = match host
         .call(
@@ -496,29 +561,133 @@ async fn proxy(
         Ok(r) => r,
         Err(e) => return interrupted(result, format!("reaching the host: {e:#}")),
     };
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp
-            .into_body()
-            .collect()
-            .await
-            .map(|b| b.to_bytes())
-            .unwrap_or_default();
-        return interrupted(
-            result,
-            format!(
-                "the host refused it: {status}: {}",
-                String::from_utf8_lossy(&body).trim()
-            ),
-        );
+    let mut resp = match refused(resp).await {
+        Ok(resp) => resp,
+        Err((_, why)) => return interrupted(result, why),
+    };
+    loop {
+        let from = match stream_events(resp, &mut result, events).await {
+            Streamed::Ended => return result,
+            Streamed::Broken(why) => return interrupted(result, why),
+            Streamed::Moved(from) => from,
+        };
+        tracing::info!(%machine, %run, from = %host.id, stdout = from.stdout, stderr = from.stderr, "the machine moved mid-command: resuming its output");
+        match resume(app, machine, host.id, &session, from).await {
+            Ok((to, r)) => {
+                if let Ok(db) = database(app)
+                    && let Err(e) = db::move_run(db, run, to.id).await
+                {
+                    tracing::warn!(%run, error = %e, "recording a run's new host");
+                }
+                host = to;
+                resp = r;
+            }
+            Err(why) => return interrupted(result, why),
+        }
     }
+}
+
+/// How long a stream broken by a live move waits for the machine on its new
+/// host.
+const MOVE_WAIT: Duration = Duration::from_secs(120);
+
+/// The host a machine live-moved to from `from`, once it runs there.
+pub(super) async fn moved_to(app: &AppState, machine: Uuid, from: Uuid) -> Result<Host, String> {
+    let db = database(app).map_err(|e| e.to_string())?;
+    let deadline = tokio::time::Instant::now() + MOVE_WAIT;
+    loop {
+        let m = db::get(db, machine)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("the machine is gone")?;
+        match state(&m.state) {
+            MachineState::Running if m.host_id.is_some_and(|h| h != from) => {
+                return Host::of(app, &m).await.map_err(|e| e.to_string());
+            }
+            MachineState::Destroying
+            | MachineState::Destroyed
+            | MachineState::Failed
+            | MachineState::Stopped => {
+                return Err(format!("the machine moved, and is {} now", m.state));
+            }
+            _ => {}
+        }
+        if tokio::time::Instant::now() > deadline {
+            return Err(format!(
+                "the machine moved, and didn't come up on its new host within {}s",
+                MOVE_WAIT.as_secs()
+            ));
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// The session's output again from `from`, on the host the machine moved
+/// to. 410: the guest no longer has it (it was restarted); anything else is
+/// tried again until the move's time is up.
+async fn resume(
+    app: &AppState,
+    machine: Uuid,
+    from_host: Uuid,
+    session: &str,
+    from: ExecAttach,
+) -> Result<(Host, axum::http::Response<anastro_iroh_transport::Incoming>), String> {
+    let deadline = tokio::time::Instant::now() + MOVE_WAIT;
+    let path = format!("/v1/machines/{machine}/exec/{session}/attach");
+    let body = serde_json::to_vec(&from).expect("serializes");
+    loop {
+        let host = moved_to(app, machine, from_host).await?;
+        let why = match host.call(Method::POST, &path, Some(body.clone())).await {
+            Ok(resp) => match refused(resp).await {
+                Ok(resp) => return Ok((host, resp)),
+                Err((StatusCode::GONE, why)) => return Err(why),
+                Err((_, why)) => why,
+            },
+            Err(e) => format!("reaching the machine's new host: {e:#}"),
+        };
+        if tokio::time::Instant::now() > deadline {
+            return Err(why);
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// The response if it's a success, else its status and why.
+async fn refused(
+    resp: axum::http::Response<anastro_iroh_transport::Incoming>,
+) -> Result<axum::http::Response<anastro_iroh_transport::Incoming>, (StatusCode, String)> {
+    if resp.status().is_success() {
+        return Ok(resp);
+    }
+    let status = resp.status();
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .map(|b| b.to_bytes())
+        .unwrap_or_default();
+    Err((
+        status,
+        format!(
+            "the host refused it: {status}: {}",
+            String::from_utf8_lossy(&body).trim()
+        ),
+    ))
+}
+
+/// One host's exec events, passed on and collected.
+async fn stream_events(
+    resp: axum::http::Response<anastro_iroh_transport::Incoming>,
+    result: &mut RunResult,
+    events: &mpsc::Sender<BashEvent>,
+) -> Streamed {
     let mut body = resp.into_body();
     let mut buf = Vec::new();
     loop {
         let frame = match body.frame().await {
             Some(Ok(frame)) => frame,
-            Some(Err(e)) => return interrupted(result, format!("the host's stream broke: {e}")),
-            None => return interrupted(result, "the host's stream ended early".into()),
+            Some(Err(e)) => return Streamed::Broken(format!("the host's stream broke: {e}")),
+            None => return Streamed::Broken("the host's stream ended early".into()),
         };
         let Ok(data) = frame.into_data() else {
             continue;
@@ -540,13 +709,23 @@ async fn proxy(
             let (stream, data) = match event {
                 ExecEvent::Stdout { data } => (OutputStream::Stdout, data),
                 ExecEvent::Stderr { data } => (OutputStream::Stderr, data),
+                ExecEvent::Lost { stdout, stderr } => (
+                    OutputStream::Stderr,
+                    format!(
+                        "\n[anastro: {} bytes of output were lost while the machine moved]\n",
+                        stdout + stderr
+                    ),
+                ),
                 ExecEvent::Exit { code, signal } => {
                     result.exited = true;
                     result.exit_code = code;
                     result.signal = signal;
-                    return result;
+                    return Streamed::Ended;
                 }
-                ExecEvent::Error { message } => return interrupted(result, message),
+                ExecEvent::Error { message } => return Streamed::Broken(message),
+                ExecEvent::Moved { stdout, stderr } => {
+                    return Streamed::Moved(ExecAttach { stdout, stderr });
+                }
             };
             if result.output.len() < db::MAX_OUTPUT {
                 result.output.push_str(&data);

@@ -8,12 +8,22 @@
 //!   newline-delimited [`ExecEvent`]s, ending with `exit` (or `error`, if the
 //!   guest went away first). The machine's `MachineSpec.env`, then its git
 //!   identity and env secrets (§19.6), are merged under the request's, and
-//!   its output is scrubbed of its secrets' values.
+//!   its output is scrubbed of its secrets' values. The command is a session
+//!   in the guest (§9.6): if the machine live-moves off this host meanwhile,
+//!   the stream ends with `moved` and the offsets sent so far.
+//! - `POST /v1/machines/{id}/exec/{session}/attach`: an [`ExecAttach`]; that
+//!   session's output from those offsets, then as for `exec` (`lost` first if
+//!   some was dropped). 410 if the guest has no such session.
 //! - `POST /v1/machines/{id}/signal`: a [`SignalRequest`] for every exec
-//!   running in the machine; `204`.
+//!   running in the machine; `204`. With none streaming through this host
+//!   (one between hosts in a move), the guest signals every command it runs.
 //! - `GET /v1/machines/{id}/terminal?rows=&cols=` with `Upgrade: <any>`:
 //!   `101`, then the terminal's raw bytes both ways (window sizes in band,
-//!   as [`anastro_agent_proto::guest::GuestRequest::Terminal`] says).
+//!   as [`anastro_agent_proto::guest::GuestRequest::Terminal`] says). With
+//!   `&session=` it's a session the guest keeps, and its output comes in
+//!   [`anastro_agent_proto::terminal`] frames, the last `moved` if the machine
+//!   live-moved; `&offset=` too attaches to it again. `apid` hanging up ends
+//!   the terminal.
 //! - `POST /v1/machines/{id}/checkpoint`: a [`CheckpointRequest`]; the
 //!   guest flushes, then `dwfsd` seals and commits the workspace (§13.7),
 //!   answering [`Checkpointed`]. 409 for a machine without a workspace or
@@ -33,7 +43,8 @@ use std::sync::Arc;
 use anastro_agent_proto::dwfsd::{CheckpointMount, DiffRequest, ReadRequest};
 use anastro_agent_proto::guest::{GuestEvent, GuestRequest};
 use anastro_agent_proto::{
-    CheckpointRequest, Checkpointed, ExecEvent, ExecRequest, ObservedState, SignalRequest,
+    CheckpointRequest, Checkpointed, ExecAttach, ExecEvent, ExecRequest, ObservedState,
+    SignalRequest, terminal as frames,
 };
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
@@ -54,6 +65,7 @@ use crate::{guest, scrub};
 pub fn router(manager: Arc<Manager>) -> Router {
     Router::new()
         .route("/v1/machines/{id}/exec", post(exec))
+        .route("/v1/machines/{id}/exec/{session}/attach", post(attach))
         .route("/v1/machines/{id}/signal", post(signal))
         .route("/v1/machines/{id}/terminal", get(terminal))
         .route("/v1/machines/{id}/checkpoint", post(checkpoint))
@@ -106,6 +118,27 @@ fn unreachable(e: anyhow::Error) -> Problem {
     Problem(StatusCode::BAD_GATEWAY, format!("guest agent: {e:#}"))
 }
 
+/// How long the guest agent has to answer an attach.
+const ATTACH_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The machine's environment for a process in it (`MachineSpec.env`, then
+/// its secrets), and the values to scrub from what it prints.
+async fn environment(
+    manager: &Manager,
+    m: &Machine,
+) -> (std::collections::BTreeMap<String, String>, scrub::Shared) {
+    let mut env = m.env();
+    let patterns = match manager.secrets() {
+        Some(d) => {
+            let s = d.session(m).await;
+            env.extend(s.env);
+            s.scrub
+        }
+        None => scrub::Shared::default(),
+    };
+    (env, patterns)
+}
+
 async fn exec(
     State(manager): State<Arc<Manager>>,
     Path(id): Path<Uuid>,
@@ -114,36 +147,96 @@ async fn exec(
     let m = running(&manager, id)?;
     // After its workspace's [[rebuild]] hooks (§13.5).
     drop(m.hooks.read().await);
-    let session = match manager.secrets() {
-        Some(d) => Some(d.session(&m).await),
-        None => None,
-    };
-    let mut env = m.env();
-    let patterns = match session {
-        Some(s) => {
-            env.extend(s.env);
-            s.scrub
-        }
-        None => scrub::Shared::default(),
-    };
+    let (mut env, patterns) = environment(&manager, &m).await;
     env.append(&mut req.env);
     req.env = env;
-    let (mut stdout, mut stderr) = (
-        scrub::Stream::new(patterns.clone()),
-        scrub::Stream::new(patterns),
-    );
+    let session = req
+        .session
+        .get_or_insert_with(|| Uuid::new_v4().to_string())
+        .clone();
     let stream = guest::connect(&m.vsock()).await.map_err(unreachable)?;
-    let (mut rd, mut wr) = stream.into_split();
+    let (rd, mut wr) = stream.into_split();
     guest::send(&mut wr, &GuestRequest::Exec(req))
         .await
         .map_err(unreachable)?;
     m.touch();
+    tracing::debug!(machine = %id, session, "exec");
+    Ok(stream_exec(m, rd, wr, patterns, None, Vec::new()))
+}
+
+/// An exec's session again, on the host it moved to (§9.6).
+async fn attach(
+    State(manager): State<Arc<Manager>>,
+    Path((id, session)): Path<(Uuid, String)>,
+    Json(from): Json<ExecAttach>,
+) -> Result<Response, Problem> {
+    let m = running(&manager, id)?;
+    let (_, patterns) = environment(&manager, &m).await;
+    let stream = guest::connect(&m.vsock()).await.map_err(unreachable)?;
+    let (mut rd, mut wr) = stream.into_split();
+    let req = GuestRequest::AttachExec {
+        session: session.clone(),
+        stdout: from.stdout,
+        stderr: from.stderr,
+    };
+    guest::send(&mut wr, &req).await.map_err(unreachable)?;
+    let first = tokio::time::timeout(ATTACH_WAIT, guest::recv::<_, GuestEvent>(&mut rd))
+        .await
+        .map_err(|_| unreachable(anyhow::anyhow!("no answer to an attach")))?
+        .map_err(unreachable)?;
+    let start = match first {
+        Some(GuestEvent::Attached { stdout, stderr, .. }) => ExecAttach { stdout, stderr },
+        Some(GuestEvent::Error { message }) => {
+            return Err(Problem(StatusCode::GONE, message));
+        }
+        other => {
+            return Err(unreachable(anyhow::anyhow!(
+                "the guest agent answered an attach with {other:?}"
+            )));
+        }
+    };
+    m.touch();
+    let mut events = Vec::new();
+    let lost = ExecEvent::Lost {
+        stdout: start.stdout.saturating_sub(from.stdout),
+        stderr: start.stderr.saturating_sub(from.stderr),
+    };
+    if lost
+        != (ExecEvent::Lost {
+            stdout: 0,
+            stderr: 0,
+        })
+    {
+        events.push(lost);
+    }
+    tracing::info!(machine = %id, session, stdout = start.stdout, stderr = start.stderr, "exec attached again");
+    Ok(stream_exec(m, rd, wr, patterns, Some(start), events))
+}
+
+/// What the guest sends of an exec, as newline-delimited [`ExecEvent`]s.
+/// `start`: an attachment's offsets; for a new exec, the guest's first frame
+/// says (one that doesn't keeps no sessions, and isn't resumed).
+fn stream_exec(
+    m: Arc<Machine>,
+    mut rd: tokio::net::unix::OwnedReadHalf,
+    mut wr: tokio::net::unix::OwnedWriteHalf,
+    patterns: scrub::Shared,
+    start: Option<ExecAttach>,
+    first: Vec<ExecEvent>,
+) -> Response {
+    let (mut stdout, mut stderr) = (
+        scrub::Stream::new(patterns.clone()),
+        scrub::Stream::new(patterns),
+    );
     let (guard, mut signals) = m.exec_started();
     let (tx, rx) = mpsc::channel::<Bytes>(64);
     tokio::spawn(async move {
         let _guard = guard;
+        let mut resumable = start.is_some();
+        // Bytes of each stream the guest has sent.
+        let mut got = start.map_or([0, 0], |s| [s.stdout, s.stderr]);
         // Whoever asked may go away; the command runs to its end regardless.
-        let mut listening = true;
+        let mut listening = send_lines(&tx, first).await;
         loop {
             let event = tokio::select! {
                 Some(signal) = signals.recv() => {
@@ -155,72 +248,127 @@ async fn exec(
                 event = guest::recv::<_, GuestEvent>(&mut rd) => event,
             };
             m.touch();
-            let (event, last) = match event {
-                Ok(Some(GuestEvent::Exec(e))) => {
-                    let exit = matches!(e, ExecEvent::Exit { .. });
-                    (e, exit)
+            let broken = match event {
+                Ok(Some(GuestEvent::Attached { stdout, stderr, .. })) => {
+                    resumable = true;
+                    got = [stdout, stderr];
+                    continue;
                 }
-                Ok(Some(GuestEvent::Error { message })) => (ExecEvent::Error { message }, false),
-                Ok(Some(GuestEvent::Done) | None) => (
-                    ExecEvent::Error {
-                        message: "the guest agent ended the command without an exit status".into(),
-                    },
-                    true,
-                ),
-                Ok(Some(other)) => (
-                    ExecEvent::Error {
-                        message: format!("unexpected from the guest agent: {other:?}"),
-                    },
-                    false,
-                ),
-                Err(e) => (
-                    ExecEvent::Error {
-                        message: format!("guest agent: {e:#}"),
-                    },
-                    true,
-                ),
-            };
-            let mut events = Vec::new();
-            match event {
-                ExecEvent::Stdout { data } => events.push(ExecEvent::Stdout {
-                    data: stdout.push(&data),
-                }),
-                ExecEvent::Stderr { data } => events.push(ExecEvent::Stderr {
-                    data: stderr.push(&data),
-                }),
-                other => {
-                    if last || matches!(other, ExecEvent::Exit { .. }) {
-                        events.push(ExecEvent::Stdout {
-                            data: stdout.finish(),
-                        });
-                        events.push(ExecEvent::Stderr {
-                            data: stderr.finish(),
-                        });
+                Ok(Some(GuestEvent::Done) | None) => {
+                    "the guest agent ended the command without an exit status".to_owned()
+                }
+                Err(e) => format!("guest agent: {e:#}"),
+                Ok(Some(event)) => {
+                    let (event, last) = match event {
+                        GuestEvent::Exec(e) => {
+                            let exit = matches!(e, ExecEvent::Exit { .. });
+                            (e, exit)
+                        }
+                        GuestEvent::Error { message } => (ExecEvent::Error { message }, false),
+                        other => (
+                            ExecEvent::Error {
+                                message: format!("unexpected from the guest agent: {other:?}"),
+                            },
+                            false,
+                        ),
+                    };
+                    let mut events = Vec::new();
+                    match event {
+                        ExecEvent::Stdout { data } => {
+                            got[0] += data.len() as u64;
+                            events.push(ExecEvent::Stdout {
+                                data: stdout.push(&data),
+                            });
+                        }
+                        ExecEvent::Stderr { data } => {
+                            got[1] += data.len() as u64;
+                            events.push(ExecEvent::Stderr {
+                                data: stderr.push(&data),
+                            });
+                        }
+                        ExecEvent::Lost {
+                            stdout: a,
+                            stderr: b,
+                        } => {
+                            got[0] += a;
+                            got[1] += b;
+                            events.push(ExecEvent::Lost {
+                                stdout: a,
+                                stderr: b,
+                            });
+                        }
+                        other => {
+                            if last {
+                                events.push(ExecEvent::Stdout {
+                                    data: stdout.finish(),
+                                });
+                                events.push(ExecEvent::Stderr {
+                                    data: stderr.finish(),
+                                });
+                            }
+                            events.push(other);
+                        }
                     }
-                    events.push(other);
+                    if listening {
+                        listening = send_lines(&tx, events).await;
+                    }
+                    if last {
+                        break;
+                    }
+                    continue;
                 }
+            };
+            // The connection ended without an exit. If the machine went to
+            // another host, it goes on there from what was sent: what the
+            // scrubbers hold back wasn't (§9.6).
+            let ended = if resumable && m.moved_away().await {
+                let moved = ExecEvent::Moved {
+                    stdout: got[0] - stdout.held() as u64,
+                    stderr: got[1] - stderr.held() as u64,
+                };
+                tracing::info!(machine = %m.id, ?moved, "the machine moved: its exec goes on elsewhere");
+                vec![moved]
+            } else {
+                vec![
+                    ExecEvent::Stdout {
+                        data: stdout.finish(),
+                    },
+                    ExecEvent::Stderr {
+                        data: stderr.finish(),
+                    },
+                    ExecEvent::Error { message: broken },
+                ]
+            };
+            if listening {
+                send_lines(&tx, ended).await;
             }
-            for event in events {
-                let empty = matches!(&event, ExecEvent::Stdout { data } | ExecEvent::Stderr { data } if data.is_empty());
-                if listening && !empty {
-                    let mut line = serde_json::to_vec(&event).expect("serializes");
-                    line.push(b'\n');
-                    listening = tx.send(line.into()).await.is_ok();
-                }
-            }
-            if last {
-                break;
-            }
+            break;
         }
     });
     let body = futures::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|b| (Ok::<_, Infallible>(b), rx))
     });
-    Ok((
+    (
         [(header::CONTENT_TYPE, "application/x-ndjson")],
         Body::from_stream(body),
     )
-        .into_response())
+        .into_response()
+}
+
+/// Events as lines, leaving out empty output; false once nobody listens.
+async fn send_lines(tx: &mpsc::Sender<Bytes>, events: Vec<ExecEvent>) -> bool {
+    for event in events {
+        let empty = matches!(&event, ExecEvent::Stdout { data } | ExecEvent::Stderr { data } if data.is_empty());
+        if empty {
+            continue;
+        }
+        let mut line = serde_json::to_vec(&event).expect("serializes");
+        line.push(b'\n');
+        if tx.send(line.into()).await.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 async fn signal(
@@ -230,6 +378,12 @@ async fn signal(
 ) -> Result<StatusCode, Problem> {
     let m = machine(&manager, id)?;
     let n = m.signal(req.signal);
+    if n == 0 && m.state() == ObservedState::Running {
+        // A command whose host is changing (§9.6) has no stream here yet.
+        if let Err(e) = guest::signal(&m.vsock(), req.signal).await {
+            tracing::warn!(machine = %id, error = format!("{e:#}"), "signalling the guest's commands");
+        }
+    }
     tracing::info!(machine = %id, signal = req.signal, execs = n, "signal");
     m.touch();
     Ok(StatusCode::NO_CONTENT)
@@ -309,15 +463,19 @@ async fn fs_read(
 }
 
 #[derive(Debug, Deserialize)]
-struct Size {
+struct TerminalQuery {
     rows: Option<u16>,
     cols: Option<u16>,
+    /// A terminal the guest keeps, framed (§9.6).
+    session: Option<String>,
+    /// That session again, from here.
+    offset: Option<u64>,
 }
 
 async fn terminal(
     State(manager): State<Arc<Manager>>,
     Path(id): Path<Uuid>,
-    Query(size): Query<Size>,
+    Query(q): Query<TerminalQuery>,
     req: Request,
 ) -> Result<Response, Problem> {
     let protocol = req
@@ -326,63 +484,200 @@ async fn terminal(
         .cloned()
         .ok_or_else(|| Problem(StatusCode::BAD_REQUEST, "a terminal needs Upgrade".into()))?;
     let m = running(&manager, id)?;
-    let patterns = match manager.secrets() {
-        Some(d) => d.session(&m).await.scrub,
-        None => scrub::Shared::default(),
-    };
+    let (env, patterns) = environment(&manager, &m).await;
+    let (rows, cols) = (q.rows.unwrap_or(24), q.cols.unwrap_or(80));
+    let framed = q.session.is_some();
+    // A guest from before sessions takes no session, and answers raw.
+    let kept = framed && guest::sessions(&m.vsock()).await;
     let mut stream = guest::connect(&m.vsock()).await.map_err(unreachable)?;
-    let open = GuestRequest::Terminal {
-        rows: size.rows.unwrap_or(24),
-        cols: size.cols.unwrap_or(80),
-        env: m.env(),
-    };
-    guest::send(&mut stream, &open).await.map_err(unreachable)?;
+    let mut start = 0;
+    let mut notice = None;
+    match (&q.session, q.offset) {
+        (Some(session), Some(offset)) => {
+            if !kept {
+                return Err(Problem(
+                    StatusCode::GONE,
+                    "the guest agent keeps no terminals".into(),
+                ));
+            }
+            let req = GuestRequest::AttachTerminal {
+                session: session.clone(),
+                offset,
+            };
+            guest::send(&mut stream, &req).await.map_err(unreachable)?;
+            start = attached(&mut stream).await?;
+            if start > offset {
+                notice = Some(format!(
+                    "\r\n[anastro: {} bytes of terminal output were lost while the machine moved]\r\n",
+                    start - offset
+                ));
+            }
+            // The window may have changed meanwhile.
+            stream
+                .write_all(format!("\x1b[8;{rows};{cols}t").as_bytes())
+                .await
+                .map_err(|e| unreachable(e.into()))?;
+            tracing::info!(machine = %id, session, offset = start, "terminal attached again");
+        }
+        (session, _) => {
+            let open = GuestRequest::Terminal {
+                rows,
+                cols,
+                env,
+                session: session.clone().filter(|_| kept),
+            };
+            guest::send(&mut stream, &open).await.map_err(unreachable)?;
+            if kept {
+                start = attached(&mut stream).await?;
+            }
+        }
+    }
     m.touch();
+    let session = q.session.filter(|_| kept);
     let upgrade = hyper::upgrade::on(req);
     tokio::spawn(async move {
-        match upgrade.await {
-            Ok(conn) => {
-                let (client_rd, client_wr) = tokio::io::split(TokioIo::new(conn));
-                let (guest_rd, guest_wr) = stream.into_split();
-                tokio::select! {
-                    _ = pump(client_rd, guest_wr, &m, None) => {}
-                    _ = pump(guest_rd, client_wr, &m, Some(patterns)) => {}
+        let conn = match upgrade.await {
+            Ok(conn) => conn,
+            Err(e) => {
+                tracing::warn!(machine = %m.id, error = %e, "terminal upgrade");
+                if let Some(s) = &session {
+                    close_terminal(&m, s).await;
+                }
+                return;
+            }
+        };
+        let (client_rd, mut client_wr) = tokio::io::split(TokioIo::new(conn));
+        if let Some(notice) = notice {
+            let _ = client_wr
+                .write_all(&frames::encode(frames::DATA, notice.as_bytes()))
+                .await;
+        }
+        let (guest_rd, guest_wr) = stream.into_split();
+        let input = keystrokes(client_rd, guest_wr, &m);
+        let output = terminal_output(guest_rd, client_wr, &m, patterns, framed, start);
+        tokio::pin!(input, output);
+        let (gone, offset, mut client_wr) = tokio::select! {
+            gone = &mut input => match gone {
+                Gone::Client => {
+                    if let Some(s) = &session {
+                        close_terminal(&m, s).await;
+                    }
+                    return;
+                }
+                // What the guest has said comes before its end.
+                Gone::Guest => output.await,
+            },
+            ended = &mut output => ended,
+        };
+        match gone {
+            Gone::Client => {
+                if let Some(s) = &session {
+                    close_terminal(&m, s).await;
                 }
             }
-            Err(e) => tracing::warn!(machine = %m.id, error = %e, "terminal upgrade"),
+            Gone::Guest => {
+                if session.is_some() && m.moved_away().await {
+                    tracing::info!(machine = %m.id, offset, "the machine moved: its terminal goes on elsewhere");
+                    let _ = client_wr.write_all(&frames::moved(offset)).await;
+                    let _ = client_wr.flush().await;
+                }
+                let _ = client_wr.shutdown().await;
+            }
         }
     });
-    Ok(Response::builder()
+    let mut resp = Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
         .header(header::CONNECTION, "upgrade")
-        .header(header::UPGRADE, protocol)
-        .body(Body::empty())
-        .expect("response"))
+        .header(header::UPGRADE, protocol);
+    if framed {
+        resp = resp.header(frames::FRAMES, "1");
+    }
+    Ok(resp.body(Body::empty()).expect("response"))
 }
 
-/// Copy until either side closes, counting every chunk as activity. What the
-/// machine prints is scrubbed chunk by chunk (§19.6): with no holding back,
-/// so typing stays live, a value split across two reads gets through.
-async fn pump(
+/// The guest's answer to opening or attaching a terminal session: where its
+/// output starts.
+async fn attached(stream: &mut tokio::net::UnixStream) -> Result<u64, Problem> {
+    let first = tokio::time::timeout(ATTACH_WAIT, guest::recv::<_, GuestEvent>(stream))
+        .await
+        .map_err(|_| unreachable(anyhow::anyhow!("no answer for the terminal")))?
+        .map_err(unreachable)?;
+    match first {
+        Some(GuestEvent::Attached { stdout, .. }) => Ok(stdout),
+        Some(GuestEvent::Error { message }) => Err(Problem(StatusCode::GONE, message)),
+        other => Err(unreachable(anyhow::anyhow!(
+            "the guest agent answered a terminal with {other:?}"
+        ))),
+    }
+}
+
+/// `apid` hung up: the shell goes.
+async fn close_terminal(m: &Machine, session: &str) {
+    let closed = tokio::time::timeout(ATTACH_WAIT, guest::close(&m.vsock(), session)).await;
+    if let Ok(Err(e)) = closed {
+        tracing::warn!(machine = %m.id, session, error = format!("{e:#}"), "closing a terminal");
+    }
+}
+
+/// Which side of a terminal's relay went.
+enum Gone {
+    Client,
+    Guest,
+}
+
+/// Keystrokes from `apid` to the guest, counting as activity.
+async fn keystrokes(
     mut from: impl AsyncRead + Unpin,
     mut to: impl AsyncWrite + Unpin,
     m: &Machine,
-    scrub: Option<scrub::Shared>,
-) {
+) -> Gone {
     let mut buf = vec![0u8; 16 << 10];
     loop {
         let n = match from.read(&mut buf).await {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => return Gone::Client,
             Ok(n) => n,
         };
         m.touch();
-        let scrubbed = scrub.as_ref().and_then(|p| {
-            let p = p.read().expect("patterns");
+        if to.write_all(&buf[..n]).await.is_err() || to.flush().await.is_err() {
+            return Gone::Guest;
+        }
+    }
+}
+
+/// What the terminal prints, to `apid`, until either side goes: raw or
+/// framed, and the offset in what the guest printed it got to. Scrubbed
+/// chunk by chunk (§19.6): with no holding back, so typing stays live, a
+/// value split across two reads gets through.
+async fn terminal_output<W: AsyncWrite + Unpin>(
+    mut from: impl AsyncRead + Unpin,
+    mut to: W,
+    m: &Machine,
+    scrub: scrub::Shared,
+    framed: bool,
+    mut offset: u64,
+) -> (Gone, u64, W) {
+    let mut buf = vec![0u8; 16 << 10];
+    loop {
+        let n = match from.read(&mut buf).await {
+            Ok(0) | Err(_) => return (Gone::Guest, offset, to),
+            Ok(n) => n,
+        };
+        m.touch();
+        offset += n as u64;
+        let scrubbed = {
+            let p = scrub.read().expect("patterns");
             (!p.is_empty()).then(|| p.scrub(&buf[..n]))
-        });
+        };
         let out = scrubbed.as_deref().unwrap_or(&buf[..n]);
+        let framed_out;
+        let out = if framed {
+            framed_out = frames::encode(frames::DATA, out);
+            &framed_out[..]
+        } else {
+            out
+        };
         if to.write_all(out).await.is_err() || to.flush().await.is_err() {
-            return;
+            return (Gone::Client, offset, to);
         }
     }
 }
@@ -431,6 +726,7 @@ mod tests {
             env: [("FROM_REQUEST".into(), "2".into())].into(),
             cwd: None,
             timeout_secs: None,
+            session: None,
         };
         let resp = client
             .request(

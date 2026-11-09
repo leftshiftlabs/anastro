@@ -259,7 +259,10 @@ pub enum ObservedState {
 }
 
 /// `POST /v1/machines/{id}/exec` on `anastro/host/1`. The response body is
-/// newline-delimited [`ExecEvent`]s, ending with [`ExecEvent::Exit`].
+/// newline-delimited [`ExecEvent`]s, ending with [`ExecEvent::Exit`], or with
+/// [`ExecEvent::Moved`] if the machine live-moved off the host meanwhile:
+/// then `POST /v1/machines/{id}/exec/{session}/attach` with an
+/// [`ExecAttach`] on its new host goes on from there (§9.6).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecRequest {
     /// Run as `bash -lc <command>`.
@@ -268,6 +271,24 @@ pub struct ExecRequest {
     pub env: BTreeMap<String, String>,
     pub cwd: Option<String>,
     pub timeout_secs: Option<u64>,
+    /// The guest agent's session for it, by which it's resumed; unique in
+    /// the machine (a second exec with the same one is refused, so it never
+    /// runs twice). `apid` sends the bash run's ID; the host agent makes one
+    /// up without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+/// `POST /v1/machines/{id}/exec/{session}/attach` on `anastro/host/1`: the
+/// session's output from these offsets (bytes of each stream the guest
+/// printed), then as [`ExecRequest`]'s response goes on. 410 if the guest
+/// has no such session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecAttach {
+    #[serde(default)]
+    pub stdout: u64,
+    #[serde(default)]
+    pub stderr: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,12 +308,29 @@ pub enum ExecEvent {
     Error {
         message: String,
     },
+    /// This many bytes of each stream were dropped before they were sent:
+    /// more than the guest keeps came while no host read them (§9.6).
+    Lost {
+        stdout: u64,
+        stderr: u64,
+    },
+    /// The last event from a host the machine live-moved off: the command
+    /// runs on, and its output goes on from these offsets on the new host
+    /// ([`ExecAttach`]). Everything before them was sent.
+    Moved {
+        stdout: u64,
+        stderr: u64,
+    },
 }
 
 /// `GET /v1/machines/{id}/terminal?rows=&cols=` on `anastro/host/1` upgrades
 /// the connection to the terminal's raw bytes (`Upgrade:` [`TERMINAL_UPGRADE`],
-/// answered with 101). `POST /v1/machines/{id}/signal`
-/// sends a signal to every process a running exec started.
+/// answered with 101). With `&session=<id>` the terminal is a session the
+/// guest keeps across a live move, and what it prints comes back in
+/// [`terminal`] frames (the answer says so with [`terminal::FRAMES`]); with
+/// `&offset=` too, it's that session again, from that offset.
+/// `POST /v1/machines/{id}/signal` sends a signal to every process a running
+/// exec started.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignalRequest {
     pub signal: i32,
@@ -323,4 +361,104 @@ pub struct Checkpointed {
     pub parent: Option<String>,
     /// The new head (`fs_after`). Equal to `parent` when nothing changed.
     pub snapshot: String,
+}
+
+/// What a terminal opened with a session prints, from the host agent to
+/// `apid` (§9.6): frames of a kind byte, a big-endian `u32` length and the
+/// payload. [`DATA`](terminal::DATA) is the terminal's output;
+/// [`MOVED`](terminal::MOVED) (an 8-byte big-endian offset) is the last frame
+/// from a host the machine live-moved off: the offset in what the guest
+/// printed to go on from on the new host. Keystrokes the other way stay raw.
+pub mod terminal {
+    /// The answer's header that says the output is framed.
+    pub const FRAMES: &str = "anastro-terminal-frames";
+    pub const DATA: u8 = 0;
+    pub const MOVED: u8 = 1;
+    /// Larger payloads are refused.
+    pub const MAX: usize = 1 << 20;
+
+    pub fn encode(kind: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + payload.len());
+        out.push(kind);
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    pub fn moved(offset: u64) -> Vec<u8> {
+        encode(MOVED, &offset.to_be_bytes())
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Frame {
+        Data(Vec<u8>),
+        Moved(u64),
+    }
+
+    /// Frames out of a byte stream, however it's split.
+    #[derive(Default)]
+    pub struct Decoder {
+        buf: Vec<u8>,
+    }
+
+    impl Decoder {
+        pub fn push(&mut self, bytes: &[u8]) {
+            self.buf.extend_from_slice(bytes);
+        }
+
+        /// The next whole frame; an error for one that can't be.
+        pub fn next_frame(&mut self) -> Result<Option<Frame>, String> {
+            if self.buf.len() < 5 {
+                return Ok(None);
+            }
+            let len = u32::from_be_bytes(self.buf[1..5].try_into().expect("4 bytes")) as usize;
+            if len > MAX {
+                return Err(format!("a terminal frame of {len} bytes"));
+            }
+            if self.buf.len() < 5 + len {
+                return Ok(None);
+            }
+            let kind = self.buf[0];
+            let payload: Vec<u8> = self.buf.drain(..5 + len).skip(5).collect();
+            match kind {
+                DATA => Ok(Some(Frame::Data(payload))),
+                MOVED => {
+                    let offset: [u8; 8] = payload
+                        .try_into()
+                        .map_err(|_| "a moved frame without its offset".to_owned())?;
+                    Ok(Some(Frame::Moved(u64::from_be_bytes(offset))))
+                }
+                other => Err(format!("a terminal frame of kind {other}")),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn frames_split_anywhere() {
+            let mut bytes = encode(DATA, b"hello");
+            bytes.extend(moved(1 << 40));
+            for split in 0..bytes.len() {
+                let mut d = Decoder::default();
+                let mut got = Vec::new();
+                for part in [&bytes[..split], &bytes[split..]] {
+                    d.push(part);
+                    while let Some(f) = d.next_frame().unwrap() {
+                        got.push(f);
+                    }
+                }
+                assert_eq!(
+                    got,
+                    [Frame::Data(b"hello".to_vec()), Frame::Moved(1 << 40)],
+                    "split at {split}"
+                );
+            }
+            let mut d = Decoder::default();
+            d.push(&[7, 0, 0, 0, 0]);
+            assert!(d.next_frame().is_err());
+        }
+    }
 }

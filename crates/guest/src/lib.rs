@@ -4,10 +4,12 @@
 //! overlay, the workspace from virtiofs, and keeps the agent running.
 //!
 //! [`host`] is what programs in the machine ask its host agent for: git
-//! credentials and saving secrets (§19). [`testvm`] boots the guest image
-//! under Cloud Hypervisor for tests.
+//! credentials and saving secrets (§19). [`session`] keeps commands and
+//! terminals across the host's connections (§9.6). [`testvm`] boots the guest
+//! image under Cloud Hypervisor for tests.
 
 pub mod host;
+pub mod session;
 pub mod term;
 pub mod testvm;
 pub mod text;

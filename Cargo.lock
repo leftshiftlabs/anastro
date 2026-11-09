@@ -432,6 +432,7 @@ name = "anastro-hostagent"
 version = "0.1.0"
 dependencies = [
  "anastro-agent-proto",
+ "anastro-guest",
  "anastro-iroh-transport",
  "anyhow",
  "axum",

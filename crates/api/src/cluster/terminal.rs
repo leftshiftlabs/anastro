@@ -5,11 +5,14 @@
 //! Binary (or text) messages from the client are keystrokes; a text message
 //! `{"type":"resize","rows":R,"cols":C}` resizes the PTY. Everything the
 //! terminal prints comes back as binary messages.
+//!
+//! The shell is a session the guest keeps (§9.6): when the machine live-moves,
+//! the old host's stream ends saying how far it got, and the bridge attaches
+//! to the session on the new host from there, the WebSocket staying open.
+//! Keystrokes meanwhile wait for it.
 
-use anastro_agent_proto::TERMINAL_UPGRADE;
+use anastro_agent_proto::terminal::{Decoder, Frame};
 use anastro_api_types::Problem;
-use anastro_db::machines as db;
-use anastro_iroh_transport::{Method, build, header, send_over, upgraded};
 use axum::Extension;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
@@ -23,11 +26,15 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use super::db as database;
+use super::exec::{Host, moved_to};
 use super::machines::machine_for;
 use crate::auth::Principal;
 use crate::{ApiError, AppState};
 
 const PATH: &str = "/v1/machines/{id}/terminal";
+
+/// Keystrokes held while the terminal moves; past this, the oldest go.
+const HELD: usize = 64 << 10;
 
 pub fn router() -> OpenApiRouter<AppState> {
     let mut router = OpenApiRouter::new().routes(routes!(terminal));
@@ -90,79 +97,180 @@ async fn terminal(
 ) -> Result<Response, ApiError> {
     let db = database(&app)?;
     let m = machine_for(db, &principal, id).await?;
-    let (Some(host), "running") = (m.host_id, m.state.as_str()) else {
+    if m.host_id.is_none() || m.state != "running" {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "the machine isn't running",
         ));
-    };
-    let host = db::get_host(db, host)
-        .await?
-        .ok_or_else(|| unavailable("the machine's host is gone"))?;
-    let link = app
-        .hosts
-        .clone()
-        .ok_or_else(|| unavailable("this apid can't reach host agents"))?;
-    let addrs = host.inventory().map(|i| i.addrs).unwrap_or_default();
+    }
+    let host = Host::of(&app, &m).await?;
+    let size = (q.rows.unwrap_or(24), q.cols.unwrap_or(80));
+    let session = Uuid::new_v4().to_string();
     let path = format!(
-        "/v1/machines/{id}/terminal?rows={}&cols={}",
-        q.rows.unwrap_or(24),
-        q.cols.unwrap_or(80)
+        "/v1/machines/{id}/terminal?rows={}&cols={}&session={session}",
+        size.0, size.1
     );
-    let remote = async {
-        let io = link.open(&host.endpoint_id, &addrs).await?;
-        let mut req = build(Method::GET, &path, None)?;
-        req.headers_mut().insert(
-            header::CONNECTION,
-            header::HeaderValue::from_static("upgrade"),
-        );
-        req.headers_mut().insert(
-            header::UPGRADE,
-            header::HeaderValue::from_static(TERMINAL_UPGRADE),
-        );
-        upgraded(send_over(io, req).await?).await
+    let (remote, framed) = match host.terminal(&path).await {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(status)) => {
+            return Err(unavailable(&format!(
+                "opening the terminal: the host answered {status}"
+            )));
+        }
+        Err(e) => return Err(unavailable(&format!("opening the terminal: {e:#}"))),
     };
-    let remote = remote
-        .await
-        .map_err(|e| unavailable(&format!("opening the terminal: {e:#}")))?;
-    db::touch(db, id).await?;
-    Ok(ws.on_upgrade(move |socket| bridge(socket, remote)))
+    anastro_db::machines::touch(db, id).await?;
+    let bridge = Bridge {
+        app,
+        machine: id,
+        host,
+        session,
+        size,
+        framed,
+    };
+    Ok(ws.on_upgrade(move |socket| bridge.run(socket, remote)))
 }
 
 fn unavailable(detail: &str) -> ApiError {
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, detail)
 }
 
-async fn bridge(mut socket: WebSocket, remote: anastro_iroh_transport::Upgraded) {
-    let (mut from_host, mut to_host) = tokio::io::split(remote);
-    let mut buf = vec![0u8; 16 << 10];
-    loop {
-        tokio::select! {
-            msg = socket.recv() => {
-                let bytes = match msg {
-                    Some(Ok(Message::Binary(b))) => b.to_vec(),
-                    Some(Ok(Message::Text(t))) => match serde_json::from_str::<Control>(&t) {
-                        // The guest agent takes window sizes in its byte stream.
-                        Ok(Control::Resize { rows, cols }) => format!("\x1b[8;{rows};{cols}t").into_bytes(),
-                        Err(_) => t.as_bytes().to_vec(),
-                    },
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                };
-                if to_host.write_all(&bytes).await.is_err() {
+struct Bridge {
+    app: AppState,
+    machine: Uuid,
+    host: Host,
+    session: String,
+    size: (u16, u16),
+    /// The host's output comes in frames (a host agent from before
+    /// sessions sends it raw, and can't resume it).
+    framed: bool,
+}
+
+/// How a host's stream ended.
+enum Ended {
+    /// The client went, or the shell did.
+    Done,
+    /// The machine moved: go on from this offset on its new host.
+    Moved(u64),
+}
+
+impl Bridge {
+    async fn run(mut self, mut socket: WebSocket, mut remote: anastro_iroh_transport::Upgraded) {
+        let mut held = Vec::new();
+        loop {
+            let ended = self.relay(&mut socket, &mut remote, &mut held).await;
+            remote.shutdown().await.ok();
+            let Ended::Moved(offset) = ended else { break };
+            match self.resume(offset).await {
+                Ok(r) => remote = r,
+                Err(why) => {
+                    tracing::warn!(machine = %self.machine, error = why, "a terminal lost in a move");
+                    let notice = format!(
+                        "\r\n[anastro: the terminal was lost as the machine moved: {why}]\r\n"
+                    );
+                    socket
+                        .send(Message::Binary(notice.into_bytes().into()))
+                        .await
+                        .ok();
                     break;
                 }
             }
-            n = from_host.read(&mut buf) => match n {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if socket.send(Message::Binary(buf[..n].to_vec().into())).await.is_err() {
-                        break;
+        }
+        socket.send(Message::Close(None)).await.ok();
+    }
+
+    /// Both ways until either side ends.
+    async fn relay(
+        &mut self,
+        socket: &mut WebSocket,
+        remote: &mut anastro_iroh_transport::Upgraded,
+        held: &mut Vec<u8>,
+    ) -> Ended {
+        let (mut from_host, mut to_host) = tokio::io::split(remote);
+        if !held.is_empty() && to_host.write_all(held).await.is_ok() {
+            held.clear();
+        }
+        let mut frames = Decoder::default();
+        let mut buf = vec![0u8; 16 << 10];
+        loop {
+            tokio::select! {
+                msg = socket.recv() => {
+                    let bytes = match msg {
+                        Some(Ok(Message::Binary(b))) => b.to_vec(),
+                        Some(Ok(Message::Text(t))) => match serde_json::from_str::<Control>(&t) {
+                            // The guest agent takes window sizes in its byte stream.
+                            Ok(Control::Resize { rows, cols }) => {
+                                self.size = (rows, cols);
+                                format!("\x1b[8;{rows};{cols}t").into_bytes()
+                            }
+                            Err(_) => t.as_bytes().to_vec(),
+                        },
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                        Some(Ok(Message::Close(_)) | Err(_)) | None => return Ended::Done,
+                    };
+                    if to_host.write_all(&bytes).await.is_err() {
+                        // Kept for the next host, if the machine is moving.
+                        held.extend_from_slice(&bytes);
+                        let over = held.len().saturating_sub(HELD);
+                        held.drain(..over);
                     }
                 }
-            },
+                n = from_host.read(&mut buf) => {
+                    let n = match n {
+                        Ok(0) | Err(_) => return Ended::Done,
+                        Ok(n) => n,
+                    };
+                    if !self.framed {
+                        if socket.send(Message::Binary(buf[..n].to_vec().into())).await.is_err() {
+                            return Ended::Done;
+                        }
+                        continue;
+                    }
+                    frames.push(&buf[..n]);
+                    loop {
+                        match frames.next_frame() {
+                            Ok(Some(Frame::Data(data))) => {
+                                if socket.send(Message::Binary(data.into())).await.is_err() {
+                                    return Ended::Done;
+                                }
+                            }
+                            Ok(Some(Frame::Moved(offset))) => return Ended::Moved(offset),
+                            Ok(None) => break,
+                            Err(e) => {
+                                tracing::warn!(machine = %self.machine, error = e, "a host's terminal stream");
+                                return Ended::Done;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
-    to_host.shutdown().await.ok();
-    socket.send(Message::Close(None)).await.ok();
+
+    /// The session again on the machine's new host, from `offset`.
+    async fn resume(&mut self, offset: u64) -> Result<anastro_iroh_transport::Upgraded, String> {
+        tracing::info!(machine = %self.machine, from = %self.host.id, offset, "the machine moved: resuming its terminal");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        let path = format!(
+            "/v1/machines/{}/terminal?rows={}&cols={}&session={}&offset={offset}",
+            self.machine, self.size.0, self.size.1, self.session
+        );
+        loop {
+            let host = moved_to(&self.app, self.machine, self.host.id).await?;
+            let why = match host.terminal(&path).await {
+                Ok(Ok((remote, framed))) => {
+                    self.host = host;
+                    self.framed = framed;
+                    return Ok(remote);
+                }
+                Ok(Err(StatusCode::GONE)) => return Err("the guest no longer has it".into()),
+                Ok(Err(status)) => format!("the new host answered {status}"),
+                Err(e) => format!("reaching the new host: {e:#}"),
+            };
+            if tokio::time::Instant::now() > deadline {
+                return Err(why);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
 }

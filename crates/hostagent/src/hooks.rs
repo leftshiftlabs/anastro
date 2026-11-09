@@ -179,6 +179,7 @@ impl Shell for GuestShell {
                     env: self.env.clone(),
                     cwd: None,
                     timeout_secs: Some(timeout.as_secs().max(1)),
+                    session: None,
                 };
                 guest::send(&mut stream, &GuestRequest::Exec(req)).await?;
                 let mut out = Ran::default();

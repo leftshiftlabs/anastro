@@ -148,6 +148,11 @@ impl Stream {
         String::from_utf8_lossy(&out).into_owned()
     }
 
+    /// Bytes pushed but held back, not yet passed on.
+    pub fn held(&self) -> usize {
+        self.pending.len()
+    }
+
     /// The rest, at the end of the stream.
     pub fn finish(&mut self) -> String {
         let p = self.patterns.read().expect("patterns");

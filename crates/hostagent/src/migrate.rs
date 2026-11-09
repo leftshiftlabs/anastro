@@ -1397,6 +1397,212 @@ mod tests {
         assert_eq!(b.vmm.creates(&vm), 0, "never restarted");
     }
 
+    /// A request to a host's `anastro/host/1`, as `apid` makes it.
+    async fn ask(
+        manager: &Arc<Manager>,
+        req: hyper::Request<http_body_util::Full<bytes::Bytes>>,
+    ) -> hyper::Response<anastro_iroh_transport::Incoming> {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        tokio::spawn(anastro_iroh_transport::serve_http(
+            server,
+            Peer(anastro_iroh_transport::SecretKey::generate().public()),
+            crate::host_api::router(manager.clone()),
+        ));
+        anastro_iroh_transport::send_over(client, req)
+            .await
+            .unwrap()
+    }
+
+    /// An exec's events until its stream ends.
+    async fn events(
+        resp: hyper::Response<anastro_iroh_transport::Incoming>,
+    ) -> Vec<anastro_agent_proto::ExecEvent> {
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(body.to_vec())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn terminal_req(path: &str) -> hyper::Request<http_body_util::Full<bytes::Bytes>> {
+        let mut req = build(Method::GET, path, None).unwrap();
+        req.headers_mut()
+            .insert(header::CONNECTION, "upgrade".parse().unwrap());
+        req.headers_mut()
+            .insert(header::UPGRADE, "anastro-terminal".parse().unwrap());
+        req
+    }
+
+    /// Terminal frames until `want` is in their data, or a `moved` frame.
+    async fn frames_until(
+        io: &mut anastro_iroh_transport::Upgraded,
+        want: &str,
+    ) -> (String, Option<u64>) {
+        use anastro_agent_proto::terminal::{Decoder, Frame};
+        let mut d = Decoder::default();
+        let mut text = String::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            while let Some(f) = d.next_frame().unwrap() {
+                match f {
+                    Frame::Data(b) => text.push_str(&String::from_utf8_lossy(&b)),
+                    Frame::Moved(offset) => return (text, Some(offset)),
+                }
+            }
+            if !want.is_empty() && text.contains(want) {
+                return (text, None);
+            }
+            let n = tokio::time::timeout(Duration::from_secs(10), io.read(&mut buf))
+                .await
+                .expect("terminal output in time")
+                .unwrap();
+            assert!(n > 0, "the terminal closed: {text:?}");
+            d.push(&buf[..n]);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_and_a_terminal_go_on_across_a_live_move() {
+        use anastro_agent_proto::{ExecAttach, ExecEvent, ExecRequest};
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let image = dir.path().join("image");
+        let a = host(&dir.path().join("a"), &image).await;
+        let b = host(&dir.path().join("b"), &image).await;
+        a.manager.set_dialer(Arc::new(Local {
+            target: b.manager.clone(),
+            from: "host-a".into(),
+        }));
+        let id = Uuid::new_v4();
+        let mut with_ws = spec("box");
+        with_ws.workspace = Some(WorkspaceSpec {
+            org: Uuid::new_v4(),
+            workspace: Uuid::new_v4(),
+            branch: Uuid::new_v4(),
+        });
+        let run = desired(id, 1, DesiredState::Running, with_ws);
+        until(&a.manager, std::slice::from_ref(&run), |s| {
+            s[0].state == ObservedState::Running
+        })
+        .await;
+
+        // A command counting on, and a terminal, both through host A.
+        let exec = ExecRequest {
+            command: "count 150 20".into(),
+            env: Default::default(),
+            cwd: None,
+            timeout_secs: None,
+            session: Some("run-1".into()),
+        };
+        let path = format!("/v1/machines/{id}/exec");
+        let req = build(
+            Method::POST,
+            &path,
+            Some(serde_json::to_vec(&exec).unwrap()),
+        )
+        .unwrap();
+        let first = tokio::spawn(events(ask(&a.manager, req).await));
+        let resp = ask(
+            &a.manager,
+            terminal_req(&format!("/v1/machines/{id}/terminal?session=term-1")),
+        )
+        .await;
+        assert_eq!(
+            resp.headers()[anastro_agent_proto::terminal::FRAMES],
+            "1",
+            "framed, as asked"
+        );
+        let mut term = upgraded(resp).await.unwrap();
+        term.write_all(b"echo hi\r").await.unwrap();
+        let (seen, _) = frames_until(&mut term, "ECHO HI\r").await;
+        assert!(seen.starts_with("FROM_SPEC=1\n"), "{seen:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Live-moved to B.
+        let attempt = Uuid::now_v7();
+        let incoming = anastro_agent_proto::DesiredMachine {
+            incoming: Some(MigrateIn {
+                attempt,
+                from: "host-a".into(),
+            }),
+            ..run.clone()
+        };
+        b.manager.converge(vec![incoming.clone()]);
+        let out = anastro_agent_proto::DesiredMachine {
+            migrate: Some(MigrateOut {
+                attempt,
+                to: "host-b".into(),
+                addrs: vec![],
+                max_pause_ms: 5000,
+            }),
+            ..run.clone()
+        };
+        until(&a.manager, std::slice::from_ref(&out), |s| {
+            report(s).is_some()
+        })
+        .await;
+
+        // A's streams end saying so, with how far they got.
+        let before = first.await.unwrap();
+        let Some(ExecEvent::Moved { stdout, stderr }) = before.last().cloned() else {
+            panic!("the exec's stream ends with moved: {before:?}");
+        };
+        let mut text: String = before
+            .iter()
+            .filter_map(|e| match e {
+                ExecEvent::Stdout { data } => Some(data.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text.len() as u64, stdout);
+        assert_eq!(stderr, 0);
+        let (_, moved) = frames_until(&mut term, "").await;
+        let offset = moved.expect("the terminal's stream ends with moved");
+        assert_eq!(offset, seen.len() as u64);
+
+        // B goes on from there: the command wasn't run again.
+        until(&b.manager, std::slice::from_ref(&incoming), |s| {
+            s[0].state == ObservedState::Running
+        })
+        .await;
+        let path = format!("/v1/machines/{id}/exec/run-1/attach");
+        let from = serde_json::to_vec(&ExecAttach { stdout, stderr }).unwrap();
+        let after =
+            events(ask(&b.manager, build(Method::POST, &path, Some(from)).unwrap()).await).await;
+        for e in &after {
+            match e {
+                ExecEvent::Stdout { data } => text.push_str(data),
+                ExecEvent::Exit { code, .. } => assert_eq!(*code, Some(0)),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(matches!(after.last(), Some(ExecEvent::Exit { .. })));
+        let want: String = (1..=150).map(|i| format!("{i}\n")).collect();
+        assert_eq!(text, want, "nothing lost, nothing twice");
+
+        let resp = ask(
+            &b.manager,
+            terminal_req(&format!(
+                "/v1/machines/{id}/terminal?session=term-1&offset={offset}"
+            )),
+        )
+        .await;
+        let mut term = upgraded(resp).await.unwrap();
+        term.write_all(b"there\r").await.unwrap();
+        let (after, moved) = frames_until(&mut term, "THERE\r").await;
+        assert_eq!((after.as_str(), moved), ("THERE\r", None), "the same shell");
+
+        // Gone sessions aren't there to attach to.
+        let path = format!("/v1/machines/{id}/exec/nope/attach");
+        let resp = ask(
+            &b.manager,
+            build(Method::POST, &path, Some(b"{}".to_vec())).unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::GONE);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_move_the_target_refuses_leaves_it_running() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
