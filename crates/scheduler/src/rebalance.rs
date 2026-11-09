@@ -1,6 +1,5 @@
 //! Rebalancing (§9.6 step 6): after a rollout, live-move machines,
-//! `parallel` at a time per host, until no host's load is more than one
-//! machine's share above the mean.
+//! `parallel` at a time per host, while a move leaves the hosts more even.
 //!
 //! A host's load is what placement counts against its memory ([`place`]
 //! spreads machines by the memory they leave): the memory of the machines
@@ -8,20 +7,22 @@
 //! are weighed within their migration group (a machine live-moves only
 //! inside it), among the group's ready, uncordoned dedicated workers, or its
 //! converged nodes if it has no workers (placement prefers workers, so
-//! machines aren't moved onto converged nodes beside them). The group's mean
-//! is its machines' memory over its hosts'; a machine's share is its memory
-//! over its host's.
+//! machines aren't moved onto converged nodes beside them).
 //!
-//! A machine moves off a host while that leaves the host above the mean, to
-//! the host in its group the move leaves least loaded, if that ends up below
-//! where the source was and takes it as any live move's target must (its
+//! How even a group is: the sum over its hosts of each one's memory times
+//! its load squared, which only a perfectly even group minimises. A machine
+//! moves when that drops, to the host in its group it drops most for; with
+//! hosts the same size, when the target with the machine ends below where
+//! the source was. Every move lowers the sum, so a rebalance can't move
+//! machines back and forth, and six equal machines on three equal hosts end
+//! two apiece. The target must take it as any live move's target must (its
 //! tolerations, the caps, the migration group and Cloud Hypervisor
 //! versions). Moved are only machines that run, have a workspace (one
 //! without can't move), aren't moving already, have no bash call under way
-//! and haven't moved in this rebalance; the biggest that qualifies first.
-//! Each pass plans afresh from where machines are, counting those under way
-//! as arrived, and asks the moves it may: none to or from a host with
-//! `parallel` live moves under way.
+//! and haven't moved in this rebalance; from the most loaded host first, the
+//! biggest that qualifies first. Each pass plans afresh from where machines
+//! are, counting those under way as arrived, and asks the moves it may: none
+//! to or from a host with `parallel` live moves under way.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -164,9 +165,6 @@ fn next(hosts: &[Host], movable: &[&Machine]) -> Option<Planned> {
         if members.iter().any(|h| !h.room.controlplane) {
             members.retain(|h| !h.room.controlplane);
         }
-        let (load, memory): (i128, i128) = members.iter().fold((0, 0), |(l, m), h| {
-            (l + i128::from(h.load), m + i128::from(h.memory))
-        });
         members.sort_by(|a, b| heavier(b, a).then_with(|| a.room.node.cmp(&b.room.node)));
         'sources: for h in &members {
             let mut on: Vec<&&Machine> = movable
@@ -180,24 +178,21 @@ fn next(hosts: &[Host], movable: &[&Machine]) -> Option<Planned> {
             });
             for m in on {
                 let mem = i128::from(m.memory_bytes);
-                // Still above the mean without it: (load − m) / memory > mean.
-                if (i128::from(h.load) - mem) * memory <= load * i128::from(h.memory) {
-                    continue;
-                }
+                // Moving m from h to t changes Σ load² / memory by
+                // m · ((2t + m) / t's − (2h − m) / h's): it evens the group
+                // out if that's negative, the more the lower the first term.
+                let gain = |t: &Host| (2 * i128::from(t.load) + mem, i128::from(t.memory));
                 let mut targets: Vec<&&Host> =
                     members.iter().filter(|t| t.room.id != h.room.id).collect();
                 targets.sort_by(|a, b| {
-                    let after = |t: &Host| Host {
-                        load: t.load + m.memory_bytes,
-                        ..t.clone()
-                    };
-                    heavier(&after(a), &after(b)).then_with(|| a.room.node.cmp(&b.room.node))
+                    let ((an, ad), (bn, bd)) = (gain(a), gain(b));
+                    (an * bd)
+                        .cmp(&(bn * ad))
+                        .then_with(|| a.room.node.cmp(&b.room.node))
                 });
                 for t in targets {
-                    // Below where the source was: (t + m) / t's < h / h's.
-                    if (i128::from(t.load) + mem) * i128::from(h.memory)
-                        >= i128::from(h.load) * i128::from(t.memory)
-                    {
+                    let (tn, td) = gain(t);
+                    if tn * i128::from(h.memory) >= (2 * i128::from(h.load) - mem) * td {
                         break;
                     }
                     if place::place(&need(m, hosts, h.room.id, t.room.id), &rooms).is_ok() {
@@ -446,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn evens_out_to_within_one_machine() {
+    fn evens_out_fully() {
         let (mut a, b, c) = (
             host("a", "g", "v1"),
             host("b", "g", "v1"),
@@ -455,9 +450,9 @@ mod tests {
         let ms: Vec<Machine> = (0..6)
             .map(|i| machine(&format!("m{i}"), &mut a, 4 * GIB))
             .collect();
-        // 24 GiB over three hosts: a keeps 12, one machine above the mean.
+        // 24 GiB over three hosts: two machines each.
         let p = plan(&[a, b, c], &ms);
-        assert_eq!(moves(&p), [("a", "b"), ("a", "c"), ("a", "b")]);
+        assert_eq!(moves(&p), [("a", "b"), ("a", "c"), ("a", "b"), ("a", "c")]);
     }
 
     #[test]
@@ -469,7 +464,7 @@ mod tests {
             machine("m3", &mut b, 4 * GIB),
         ];
         assert!(plan(&[a.clone(), b.clone()], &ms).is_empty());
-        // One machine's share above the mean is balanced.
+        // One machine on two hosts is as even as they get.
         let (mut a, b) = (host("a", "g", "v1"), host("b", "g", "v1"));
         let ms = vec![machine("m1", &mut a, 4 * GIB)];
         assert!(plan(&[a, b], &ms).is_empty());
@@ -480,12 +475,16 @@ mod tests {
         let (mut big, mut small) = (host("big", "g", "v1"), host("small", "g", "v1"));
         small.memory = 16 * GIB;
         small.room.free_memory = 16 * GIB;
-        // 16 of 64 GiB and 8 of 16: the small one is the loaded one.
+        // 16 of 64 GiB and 8 of 16: the small one is the loaded one, and
+        // after two moves 20 of 64 and 4 of 16 are as even as they get.
         let mut ms: Vec<Machine> = (0..4)
             .map(|i| machine(&format!("b{i}"), &mut big, 4 * GIB))
             .collect();
         ms.extend((0..4).map(|i| machine(&format!("s{i}"), &mut small, 2 * GIB)));
-        assert_eq!(moves(&plan(&[big, small], &ms)), [("small", "big")]);
+        assert_eq!(
+            moves(&plan(&[big, small], &ms)),
+            [("small", "big"), ("small", "big")]
+        );
     }
 
     #[test]
@@ -507,7 +506,7 @@ mod tests {
             "never back a version"
         );
         let newer = host("new", "g1", "cloud-hypervisor v55.0");
-        assert_eq!(moves(&plan(&[a, newer], &ms)), [("a", "new")]);
+        assert_eq!(moves(&plan(&[a, newer], &ms)), [("a", "new"), ("a", "new")]);
     }
 
     #[test]
@@ -534,6 +533,9 @@ mod tests {
         let ms: Vec<Machine> = (0..4)
             .map(|i| machine(&format!("m{i}"), &mut w1, 4 * GIB))
             .collect();
-        assert_eq!(moves(&plan(&[w1, w2, cp], &ms)), [("w1", "w2")]);
+        assert_eq!(
+            moves(&plan(&[w1, w2, cp], &ms)),
+            [("w1", "w2"), ("w1", "w2")]
+        );
     }
 }

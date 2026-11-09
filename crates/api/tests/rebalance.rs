@@ -246,8 +246,7 @@ async fn rebalancing_evens_out_hosts_parallel_at_a_time(pool: PgPool) {
         h.heartbeat().await.unwrap();
     }
 
-    // 24 GiB over three 32 GiB hosts: cp1 keeps 12, one machine's share
-    // above the mean. Two at a time off cp1.
+    // 24 GiB over three 32 GiB hosts: 8 each. Two at a time off cp1.
     let r = c.rebalance(json!({})).await;
     assert!(r["finished_at"].is_null(), "{r}");
     let pass = c.pass().await;
@@ -261,7 +260,7 @@ async fn rebalancing_evens_out_hosts_parallel_at_a_time(pool: PgPool) {
     let again = c.rebalance(json!({})).await;
     assert_eq!(again["id"], r["id"], "one at a time");
     assert_eq!(again["moving"].as_array().unwrap().len(), 2, "{again}");
-    assert_eq!(again["planned"].as_array().unwrap().len(), 1, "{again}");
+    assert_eq!(again["planned"].as_array().unwrap().len(), 2, "{again}");
     assert_eq!(again["planned"][0]["from"], "cp1");
     assert!(c.pass().await.rebalancing.is_empty(), "parallel = 2");
 
@@ -270,17 +269,17 @@ async fn rebalancing_evens_out_hosts_parallel_at_a_time(pool: PgPool) {
         h.heartbeat().await.unwrap();
     }
     let pass = c.pass().await;
-    assert_eq!(pass.rebalancing.len(), 1, "{pass:?}");
-    assert_eq!(land(&hosts[0]).await.len(), 1);
+    assert_eq!(pass.rebalancing.len(), 2, "{pass:?}");
+    assert_eq!(land(&hosts[0]).await.len(), 2);
     c.pass().await;
     let done = c.rebalance_now(&r).await;
     assert!(!done["finished_at"].is_null(), "{done}");
-    assert_eq!(done["moved"].as_array().unwrap().len(), 3, "{done}");
+    assert_eq!(done["moved"].as_array().unwrap().len(), 4, "{done}");
     assert!(done["moving"].as_array().unwrap().is_empty());
     assert!(done["planned"].as_array().unwrap().is_empty());
     assert_eq!(
         c.on_hosts().await,
-        [("cp1".into(), 3), ("cp2".into(), 2), ("cp3".into(), 1)]
+        [("cp1".into(), 2), ("cp2".into(), 2), ("cp3".into(), 2)]
     );
     for id in ids {
         let m = c.machine(&json!(id.to_string())).await;
@@ -341,9 +340,9 @@ async fn rebalancing_keeps_to_migration_groups_versions_and_busy_machines(pool: 
     let r = c.rebalance_now(&r).await;
     assert_eq!(r["note"], "[machines.drain] rebalance is off", "{r}");
 
-    // A newer one in its group takes two: 16 GiB over three hosts (cp3
-    // counts, though it can take nothing). Not `a`, whose bash call is
-    // under way, nor `b` once its moves fail: `d` instead.
+    // A newer one in its group takes two, 8 GiB each (cp3 can take
+    // nothing). Not `a`, whose bash call is under way, nor `b` once its
+    // moves fail: `d` instead.
     sqlx::query(
         "insert into machines.bash_runs (id, machine_id, idempotency_key, command, commit, status) \
          values ($1, $2, 'k', 'sleep 600', false, 'running')",
