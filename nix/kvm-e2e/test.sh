@@ -10,8 +10,8 @@
 # cluster's only host. Then the worker-only node2 joins, and machines run
 # there with their workspaces, and move between the two: gracefully, then
 # live (a process in the machine counting on through each move, which a
-# drain does too). Each step says what it checks; the first that fails
-# stops it.
+# drain does too, and a bash call streaming through the first). Each step
+# says what it checks; the first that fails stops it.
 #
 #   test.sh <node1 container> <node2 container>
 set -euo pipefail
@@ -469,7 +469,19 @@ live_move() {
   [ -n "$pause" ] && [ "$pause" -le "$max_pause" ] ||
     fail "$1 was paused ${pause:-?} ms moving to $2, more than max_pause (${max_pause} ms)"
 }
+# A bash call streaming through the move: the guest agent keeps its command,
+# and apid takes its output up again from node2, none lost or sent twice,
+# the command run once.
+on sh -c "anastroctl --anastroconfig $client bash m4 --no-commit 'echo ran >> /root/moving-runs; for i in \$(seq 1 150); do echo line\$i; sleep 0.2; done' >/tmp/moving.out 2>/tmp/moving.err; echo \$? >/tmp/moving.code" &
+moving=$!
+wait_for 30 "the streaming call's output" on grep -qx line3 /tmp/moving.out
 live_move m4 node2
+on grep -qx line150 /tmp/moving.out && fail "the streaming call ended before the move did: nothing to resume"
+wait "$moving"
+expect 0 "$(on cat /tmp/moving.code)" "the call streaming through the live move ($(on cat /tmp/moving.err))"
+expect "$(seq 1 150 | sed 's/^/line/')" "$(on cat /tmp/moving.out)" "its output, from both hosts"
+expect node2 "$(sql "select h.node from machines.bash_runs r join machines.hosts h on h.id = r.host_id where r.command like 'echo ran >> /root/moving-runs%'")" "where it ended"
+expect ran "$(ctl bash m4 --no-commit 'cat /root/moving-runs')" "how many times it ran"
 expect node2 "$(machine_field m4 host)" "m4's host after the live move"
 expect "$addr" "$(machine_field m4 ip)" "m4's address after the live move"
 expect true "$(sql "select last_move->>'live' from machines.machines where id = '$m4'")" "m4's last move"
