@@ -12,6 +12,7 @@ anastro-api.workspace = true
 anastro-api-types.workspace = true
 anastro-db.workspace = true
 anastro-dwfs-control.workspace = true
+anastro-guest.workspace = true
 anastro-iroh-transport.workspace = true
 anyhow.workspace = true
 blake3.workspace = true

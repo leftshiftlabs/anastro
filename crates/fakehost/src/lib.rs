@@ -10,6 +10,11 @@
 //! they stop or go, and checkpoints are answered (`anastro/host/1`, §13.7):
 //! in memory, or with [`FakeHost::with_dwfs`] against the real catalog (see
 //! [`dwfsd`]).
+//!
+//! Commands and terminals are the guest agent's sessions
+//! ([`anastro_guest::session`]), in [`FakeGuests`] that hosts can share: a
+//! live move ([`FakeHost::finish_live_move`]) ends the source's streams with
+//! `moved`, and the target attaches to the same sessions (§9.6).
 
 pub mod dwfsd;
 
@@ -19,13 +24,17 @@ use std::sync::{Arc, Mutex};
 
 use anastro_agent_proto::dwfsd::{DiffRequest, ReadRequest};
 use anastro_agent_proto::{
-    CheckpointLink, CheckpointRequest, DesiredState, Environment, ExecEvent, ExecRequest,
-    Heartbeat, HeartbeatResponse, Inventory, MachineSpec, MigrateOut, MigrationOutcome,
-    MigrationReport, ObservedMachine, ObservedState, RegisterRequest, RegisterResponse, Resources,
-    SignalRequest, node_proof_message,
+    CheckpointLink, CheckpointRequest, DesiredState, Environment, ExecAttach, ExecEvent,
+    ExecRequest, Heartbeat, HeartbeatResponse, Inventory, MachineSpec, MigrateOut,
+    MigrationOutcome, MigrationReport, ObservedMachine, ObservedState, RegisterRequest,
+    RegisterResponse, Resources, SignalRequest, node_proof_message, terminal as frames,
 };
 use anastro_api::agent::{HostLink, Io};
 use anastro_api_types::machines::{FsDiff, FsEntry, FsKind};
+use anastro_guest::session::{
+    Attachment, BoxFuture as GuestFuture, Control, End, Item, Kind, STDERR, STDOUT, Session,
+    Sessions,
+};
 use anastro_iroh_transport::{EndpointId, Peer, SecretKey, serve_http};
 use anyhow::Context as _;
 use axum::Router;
@@ -38,9 +47,107 @@ use futures::StreamExt as _;
 use futures::future::BoxFuture;
 use http_body_util::BodyExt;
 use time::OffsetDateTime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tower::ServiceExt;
 use uuid::Uuid;
+
+/// What a fake process is told.
+enum Msg {
+    Signal(i32),
+    /// Print this and exit with the code ([`FakeGuests::finish`]).
+    Finish {
+        stdout: String,
+        code: i32,
+    },
+}
+
+struct Proc {
+    tx: mpsc::UnboundedSender<Msg>,
+    /// A terminal's keystrokes.
+    keys: Option<mpsc::UnboundedSender<Vec<u8>>>,
+}
+
+impl Control for Proc {
+    fn signal(&self, signal: i32) -> Result<(), String> {
+        let _ = self.tx.send(Msg::Signal(signal));
+        Ok(())
+    }
+
+    fn close(&self) {
+        let _ = self.tx.send(Msg::Signal(9));
+    }
+
+    fn write<'a>(&'a self, bytes: &'a [u8]) -> GuestFuture<'a, std::io::Result<()>> {
+        if let Some(k) = &self.keys {
+            let _ = k.send(bytes.to_vec());
+        }
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The guests of fake machines: each one's sessions, which go with it when
+/// it live-moves between hosts that share these.
+#[derive(Clone, Default)]
+pub struct FakeGuests {
+    guests: Arc<Mutex<HashMap<Uuid, Guest>>>,
+    /// Output each exec keeps, if not the guest agent's.
+    buffer: Option<usize>,
+}
+
+struct Guest {
+    sessions: Sessions,
+    /// Running commands, to finish them.
+    execs: Vec<mpsc::UnboundedSender<Msg>>,
+}
+
+impl FakeGuests {
+    /// Guests whose commands keep only `exec` bytes of their output.
+    pub fn with_buffer(exec: usize) -> Self {
+        Self {
+            guests: Arc::default(),
+            buffer: Some(exec),
+        }
+    }
+
+    fn sessions(&self, machine: Uuid) -> Sessions {
+        self.guests
+            .lock()
+            .unwrap()
+            .entry(machine)
+            .or_insert_with(|| Guest {
+                sessions: match self.buffer {
+                    Some(n) => Sessions::with_buffers(n, anastro_guest::session::TERMINAL_BUFFER),
+                    None => Sessions::default(),
+                },
+                execs: Vec::new(),
+            })
+            .sessions
+            .clone()
+    }
+
+    /// Every command still running in the machine prints `stdout` and exits
+    /// with `code`.
+    pub fn finish(&self, machine: Uuid, stdout: &str, code: i32) {
+        if let Some(g) = self.guests.lock().unwrap().get_mut(&machine) {
+            g.execs.retain(|tx| {
+                tx.send(Msg::Finish {
+                    stdout: stdout.into(),
+                    code,
+                })
+                .is_ok()
+            });
+        }
+    }
+
+    /// How many sessions the machine's guest holds.
+    pub fn sessions_in(&self, machine: Uuid) -> usize {
+        self.guests
+            .lock()
+            .unwrap()
+            .get(&machine)
+            .map_or(0, |g| g.sessions.len())
+    }
+}
 
 /// What a command does in a fake machine.
 #[derive(Debug, Clone)]
@@ -74,9 +181,9 @@ struct Inner {
     /// Commands run, by machine, in order.
     ran: Vec<(Uuid, String)>,
     signals: Vec<(Uuid, i32)>,
-    /// Output streams of commands still running, to break when killed, and
-    /// whether they ignore SIGINT.
-    running: HashMap<Uuid, Vec<(mpsc::Sender<ExecEvent>, bool)>>,
+    /// The streams of commands and terminals through this host, by machine:
+    /// a send says the machine moved, dropping breaks them (the host died).
+    streams: HashMap<Uuid, Vec<oneshot::Sender<()>>>,
     /// Machines to report as failed instead of starting.
     fail: Vec<Uuid>,
     down: bool,
@@ -108,6 +215,7 @@ pub struct FakeHost {
     inner: Arc<Mutex<Inner>>,
     scripts: Scripts,
     dwfsd: Option<dwfsd::Dwfsd>,
+    guests: FakeGuests,
 }
 
 impl FakeHost {
@@ -137,6 +245,7 @@ impl FakeHost {
                 code: 0,
             }),
             dwfsd: None,
+            guests: FakeGuests::default(),
         }
     }
 
@@ -148,6 +257,31 @@ impl FakeHost {
             runner: self.endpoint_id().to_string(),
         });
         self
+    }
+
+    /// Machines' guests shared with other hosts, so live moves keep their
+    /// commands and terminals.
+    pub fn with_guests(mut self, guests: FakeGuests) -> Self {
+        self.guests = guests;
+        self
+    }
+
+    pub fn guests(&self) -> &FakeGuests {
+        &self.guests
+    }
+
+    /// Register a stream through this host: resolves `Ok` if the machine
+    /// moves off it, `Err` if the host dies.
+    fn stream_for(&self, machine: Uuid) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .lock()
+            .unwrap()
+            .streams
+            .entry(machine)
+            .or_default()
+            .push(tx);
+        rx
     }
 
     pub fn with_capacity(mut self, cpus: u32, memory_bytes: u64) -> Self {
@@ -416,6 +550,10 @@ impl FakeHost {
         if let Some(m) = inner.machines.get_mut(&machine) {
             m.state = ObservedState::Stopped;
         }
+        // Its guest's connections here end: the streams say it moved.
+        for tx in inner.streams.remove(&machine).unwrap_or_default() {
+            let _ = tx.send(());
+        }
         Ok(())
     }
 
@@ -481,7 +619,7 @@ impl FakeHost {
     pub fn kill(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.down = true;
-        inner.running.clear();
+        inner.streams.clear();
     }
 
     pub fn revive(&self) {
@@ -496,6 +634,7 @@ impl FakeHost {
     pub fn router(&self) -> Router {
         Router::new()
             .route("/v1/machines/{id}/exec", post(exec))
+            .route("/v1/machines/{id}/exec/{session}/attach", post(attach))
             .route("/v1/machines/{id}/signal", post(signal))
             .route("/v1/machines/{id}/checkpoint", post(checkpoint))
             .route("/v1/machines/{id}/terminal", axum::routing::get(terminal))
@@ -580,49 +719,138 @@ async fn fs_read(
     .into_response()
 }
 
+fn running_here(host: &FakeHost, id: Uuid) -> bool {
+    let mut inner = host.inner.lock().unwrap();
+    match inner.machines.get_mut(&id) {
+        Some(m) if m.state == ObservedState::Running => {
+            m.last_activity = Some(OffsetDateTime::now_utc());
+            true
+        }
+        _ => false,
+    }
+}
+
 async fn exec(
     State(host): State<FakeHost>,
     Path(id): Path<Uuid>,
     axum::Json(req): axum::Json<ExecRequest>,
 ) -> Response {
+    if !running_here(&host, id) {
+        return (StatusCode::NOT_FOUND, "no such running machine").into_response();
+    }
+    let sessions = host.guests.sessions(id);
+    let session = req
+        .session
+        .clone()
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let (tx, rx) = mpsc::unbounded_channel();
+    let proc = Arc::new(Proc {
+        tx: tx.clone(),
+        keys: None,
+    });
+    let started = sessions.start(&session, Kind::Exec, || Ok((proc as Arc<dyn Control>, ())));
+    let Ok((s, ())) = started else {
+        return (StatusCode::CONFLICT, "that session exists").into_response();
+    };
     let script = {
         let mut inner = host.inner.lock().unwrap();
-        match inner.machines.get_mut(&id) {
-            Some(m) if m.state == ObservedState::Running => {
-                m.last_activity = Some(OffsetDateTime::now_utc());
-            }
-            _ => return (StatusCode::NOT_FOUND, "no such running machine").into_response(),
-        }
         inner.ran.push((id, req.command.clone()));
         if let Some(m) = inner.mounts.get_mut(&id) {
             m.dirty = true;
         }
         (host.scripts)(&req.command)
     };
-    let (tx, mut rx) = mpsc::channel::<ExecEvent>(16);
-    match script {
+    if let Some(g) = host.guests.guests.lock().unwrap().get_mut(&id) {
+        g.execs.push(tx);
+    }
+    let att = s.attach([0, 0]);
+    tokio::spawn(run_script(s, script, rx));
+    stream(&host, id, att, Vec::new())
+}
+
+/// A command in the fake guest, from its start to its end.
+async fn run_script(session: Arc<Session>, script: Script, mut rx: mpsc::UnboundedReceiver<Msg>) {
+    let exit =
+        |code: Option<i32>, signal: Option<i32>| End::Exec(vec![ExecEvent::Exit { code, signal }]);
+    let (stdout, stubborn) = match script {
         Script::Exit {
             stdout,
             stderr,
             code,
         } => {
-            for event in [
-                (!stdout.is_empty()).then_some(ExecEvent::Stdout { data: stdout }),
-                (!stderr.is_empty()).then_some(ExecEvent::Stderr { data: stderr }),
-                Some(ExecEvent::Exit {
-                    code: Some(code),
-                    signal: None,
-                }),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                tx.try_send(event).expect("room for a script");
+            session.push(STDOUT, stdout.into_bytes()).await;
+            session.push(STDERR, stderr.into_bytes()).await;
+            session.end(exit(Some(code), None));
+            return;
+        }
+        Script::Hang { stdout } => (stdout, false),
+        Script::IgnoreSigint { stdout } => (stdout, true),
+    };
+    session.push(STDOUT, stdout.into_bytes()).await;
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            Msg::Signal(signal) if !stubborn || signal == 9 => {
+                session.end(exit(None, Some(signal)));
+                return;
+            }
+            Msg::Signal(_) => {}
+            Msg::Finish { stdout, code } => {
+                for line in stdout.split_inclusive('\n') {
+                    session.push(STDOUT, line.as_bytes().to_vec()).await;
+                }
+                session.end(exit(Some(code), None));
+                return;
             }
         }
-        Script::Hang { stdout } => hang(&host, id, tx, stdout, false),
-        Script::IgnoreSigint { stdout } => hang(&host, id, tx, stdout, true),
     }
+}
+
+/// A session's output through this host as exec events, until it ends, the
+/// machine moves (`moved`, with how far it got) or the host dies.
+fn stream(host: &FakeHost, machine: Uuid, mut att: Attachment, first: Vec<ExecEvent>) -> Response {
+    let mut gone = host.stream_for(machine);
+    let (tx, mut rx) = mpsc::channel::<ExecEvent>(16);
+    tokio::spawn(async move {
+        for e in first {
+            if tx.send(e).await.is_err() {
+                return;
+            }
+        }
+        loop {
+            let events = tokio::select! {
+                item = att.next() => match item {
+                    Some(Item::Output { stream, data }) => {
+                        let data = String::from_utf8_lossy(&data).into_owned();
+                        vec![if stream == STDERR {
+                            ExecEvent::Stderr { data }
+                        } else {
+                            ExecEvent::Stdout { data }
+                        }]
+                    }
+                    Some(Item::Lost([stdout, stderr])) => vec![ExecEvent::Lost { stdout, stderr }],
+                    Some(Item::End(End::Exec(events))) => {
+                        for e in events {
+                            let _ = tx.send(e).await;
+                        }
+                        return;
+                    }
+                    Some(Item::End(End::Terminal)) | None => return,
+                },
+                moved = &mut gone => {
+                    if moved.is_ok() {
+                        let [stdout, stderr] = att.position();
+                        let _ = tx.send(ExecEvent::Moved { stdout, stderr }).await;
+                    }
+                    return;
+                }
+            };
+            for e in events {
+                if tx.send(e).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
     let lines = futures::stream::poll_fn(move |cx| rx.poll_recv(cx)).map(|e| {
         let mut line = serde_json::to_vec(&e).expect("exec events serialize");
         line.push(b'\n');
@@ -634,15 +862,30 @@ async fn exec(
         .expect("valid response")
 }
 
-fn hang(host: &FakeHost, id: Uuid, tx: mpsc::Sender<ExecEvent>, stdout: String, stubborn: bool) {
-    tx.try_send(ExecEvent::Stdout { data: stdout }).ok();
-    host.inner
-        .lock()
-        .unwrap()
-        .running
-        .entry(id)
-        .or_default()
-        .push((tx, stubborn));
+/// An exec's session again, after a live move.
+async fn attach(
+    State(host): State<FakeHost>,
+    Path((id, session)): Path<(Uuid, String)>,
+    axum::Json(from): axum::Json<ExecAttach>,
+) -> Response {
+    if !running_here(&host, id) {
+        return (StatusCode::NOT_FOUND, "no such running machine").into_response();
+    }
+    let Some(s) = host.guests.sessions(id).get(&session) else {
+        return (StatusCode::GONE, "no such session").into_response();
+    };
+    let att = s.attach([from.stdout, from.stderr]);
+    let [stdout, stderr] = att.start();
+    let lost = ExecEvent::Lost {
+        stdout: stdout - from.stdout,
+        stderr: stderr - from.stderr,
+    };
+    let first = if stdout > from.stdout || stderr > from.stderr {
+        vec![lost]
+    } else {
+        Vec::new()
+    };
+    stream(&host, id, att, first)
 }
 
 async fn signal(
@@ -650,22 +893,8 @@ async fn signal(
     Path(id): Path<Uuid>,
     axum::Json(req): axum::Json<SignalRequest>,
 ) -> StatusCode {
-    let mut inner = host.inner.lock().unwrap();
-    inner.signals.push((id, req.signal));
-    let running = inner.running.remove(&id).unwrap_or_default();
-    let (ended, left): (Vec<_>, Vec<_>) = running
-        .into_iter()
-        .partition(|(_, stubborn)| !stubborn || req.signal == 9);
-    for (tx, _) in ended {
-        tx.try_send(ExecEvent::Exit {
-            code: None,
-            signal: Some(req.signal),
-        })
-        .ok();
-    }
-    if !left.is_empty() {
-        inner.running.insert(id, left);
-    }
+    host.inner.lock().unwrap().signals.push((id, req.signal));
+    let _ = host.guests.sessions(id).signal_execs(req.signal);
     StatusCode::NO_CONTENT
 }
 
@@ -718,44 +947,132 @@ async fn checkpoint(
     axum::Json(answer).into_response()
 }
 
+#[derive(serde::Deserialize)]
+struct TerminalQuery {
+    session: Option<String>,
+    offset: Option<u64>,
+}
+
 /// A terminal that echoes what it's sent, upper-cased so it's told apart.
+/// With a session it's the guest's, framed, and goes on across a live move.
 async fn terminal(
     State(host): State<FakeHost>,
     Path(id): Path<Uuid>,
+    axum::extract::Query(q): axum::extract::Query<TerminalQuery>,
     mut req: Request<Body>,
 ) -> Response {
-    let running = host
-        .inner
-        .lock()
-        .unwrap()
-        .machines
-        .get(&id)
-        .is_some_and(|m| m.state == ObservedState::Running);
     let wants = req
         .headers()
         .get("upgrade")
         .is_some_and(|v| v == anastro_agent_proto::TERMINAL_UPGRADE);
-    if !running || !wants {
+    if !running_here(&host, id) || !wants {
         return (StatusCode::BAD_REQUEST, "no terminal").into_response();
     }
     let on = hyper::upgrade::on(&mut req);
+    let ok = |framed: bool| {
+        let mut resp = Response::builder()
+            .status(StatusCode::SWITCHING_PROTOCOLS)
+            .header("connection", "upgrade")
+            .header("upgrade", anastro_agent_proto::TERMINAL_UPGRADE);
+        if framed {
+            resp = resp.header(frames::FRAMES, "1");
+        }
+        resp.body(Body::empty()).expect("valid response")
+    };
+    let Some(session) = q.session else {
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let Ok(upgraded) = on.await else { return };
+            let mut io = hyper_util::rt::TokioIo::new(upgraded);
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = io.read(&mut buf).await {
+                if n == 0 || io.write_all(&buf[..n].to_ascii_uppercase()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        return ok(false);
+    };
+    let sessions = host.guests.sessions(id);
+    let s = match q.offset {
+        Some(_) => match sessions.get(&session) {
+            Some(s) => s,
+            None => return (StatusCode::GONE, "no such session").into_response(),
+        },
+        None => {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (ktx, mut keys) = mpsc::unbounded_channel::<Vec<u8>>();
+            let proc = Arc::new(Proc {
+                tx,
+                keys: Some(ktx),
+            });
+            let Ok((s, ())) = sessions.start(&session, Kind::Terminal, || {
+                Ok((proc as Arc<dyn Control>, ()))
+            }) else {
+                return (StatusCode::CONFLICT, "that session exists").into_response();
+            };
+            tokio::spawn({
+                let s = s.clone();
+                async move {
+                    loop {
+                        tokio::select! {
+                            Some(k) = keys.recv() => s.push(STDOUT, k.to_ascii_uppercase()).await,
+                            _ = rx.recv() => break,
+                        }
+                    }
+                    s.end(End::Terminal);
+                }
+            });
+            s
+        }
+    };
+    let mut att = s.attach([q.offset.unwrap_or(0), 0]);
+    let mut gone = host.stream_for(id);
     tokio::spawn(async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let Ok(upgraded) = on.await else { return };
-        let mut io = hyper_util::rt::TokioIo::new(upgraded);
-        let mut buf = [0u8; 1024];
-        while let Ok(n) = io.read(&mut buf).await {
-            if n == 0 || io.write_all(&buf[..n].to_ascii_uppercase()).await.is_err() {
-                break;
+        let (mut rd, mut wr) = tokio::io::split(hyper_util::rt::TokioIo::new(upgraded));
+        let control = s.control().clone();
+        let input = async move {
+            let mut buf = [0u8; 1024];
+            loop {
+                match rd.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        let _ = control.write(&buf[..n]).await;
+                    }
+                }
             }
+        };
+        let output = async {
+            loop {
+                tokio::select! {
+                    item = att.next() => match item {
+                        Some(Item::Output { data, .. }) => {
+                            if wr.write_all(&frames::encode(frames::DATA, &data)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Some(Item::Lost(_)) => {}
+                        Some(Item::End(_)) | None => return,
+                    },
+                    moved = &mut gone => {
+                        if moved.is_ok() {
+                            let _ = wr.write_all(&frames::moved(att.position()[STDOUT])).await;
+                        }
+                        return;
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            // `apid` hung up: the shell goes.
+            () = input => s.control().close(),
+            () = output => {}
         }
+        let _ = wr.shutdown().await;
     });
-    Response::builder()
-        .status(StatusCode::SWITCHING_PROTOCOLS)
-        .header("connection", "upgrade")
-        .header("upgrade", anastro_agent_proto::TERMINAL_UPGRADE)
-        .body(Body::empty())
-        .expect("valid response")
+    ok(true)
 }
 
 /// `apid`'s way to the fake hosts: each stream is served in process.

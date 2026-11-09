@@ -395,6 +395,7 @@ dependencies = [
  "anastro-api-types",
  "anastro-db",
  "anastro-dwfs-control",
+ "anastro-guest",
  "anastro-iroh-transport",
  "anyhow",
  "axum",

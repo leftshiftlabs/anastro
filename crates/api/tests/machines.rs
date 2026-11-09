@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anastro_api::{AppState, ServeOptions, agent, app};
 use anastro_db::{Db, PgPool};
-use anastro_fakehost::{FakeHost, FakeLink, Script};
+use anastro_fakehost::{FakeGuests, FakeHost, FakeLink, Script};
 use anastro_iroh_transport::{EndpointId, Peer, SecretKey};
 use anastro_scheduler::Options;
 use axum::Router;
@@ -890,6 +890,12 @@ async fn terminals_reach_the_machine_through_its_host(pool: PgPool) {
 /// Two control-plane nodes, each a host with a fake `dwfsd` on the catalog.
 /// Machines tolerate `controlplane:trusted-only` to land on either.
 async fn two_hosts(c: &Cluster) -> (FakeHost, FakeHost) {
+    two_hosts_with(c, FakeGuests::default()).await
+}
+
+/// Sharing `guests`: a machine's commands and terminals go with it from
+/// one to the other.
+async fn two_hosts_with(c: &Cluster, guests: FakeGuests) -> (FakeHost, FakeHost) {
     let mut hosts = Vec::new();
     for node in ["cp1", "cp2"] {
         let key = cp_node(&c.db, node).await;
@@ -897,6 +903,7 @@ async fn two_hosts(c: &Cluster) -> (FakeHost, FakeHost) {
             .host_with(
                 FakeHost::new(node, key, c.agent.clone())
                     .with_dwfs(c.db.clone())
+                    .with_guests(guests.clone())
                     .with_scripts(|cmd| match cmd {
                         "sleep 600" => Script::Hang {
                             stdout: "sleeping\n".into(),
@@ -1553,6 +1560,218 @@ async fn machines_live_move_and_fall_back_only_when_allowed(pool: PgPool) {
         [h1.endpoint_id().to_string()]
     );
     assert_eq!(c.events("machine.live_moving").await, 3);
+}
+
+impl Cluster {
+    /// A machine running on cp1 of `two_hosts`.
+    async fn running_on_cp1(&self, h1: &FakeHost, name: &str) -> Value {
+        let m = self
+            .create(json!({ "name": name, "tolerations": [TRUSTED] }))
+            .await;
+        self.pass().await;
+        h1.heartbeat().await.unwrap();
+        h1.heartbeat().await.unwrap();
+        let m = self.machine(&m["id"]).await;
+        assert_eq!(
+            (&m["node"], &m["state"]),
+            (&json!("cp1"), &json!("running"))
+        );
+        m
+    }
+
+    /// A streaming bash call's response body.
+    async fn bash_stream(&self, id: &Value, cmd: &str) -> axum::body::Body {
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/v1/machines/{}/bash", id.as_str().unwrap()))
+            .header("content-type", "application/json")
+            .header("accept", "text/event-stream")
+            .body(Body::from(json!({ "cmd": cmd }).to_string()))
+            .unwrap();
+        req.extensions_mut().insert(Peer(self.alice));
+        let resp = self.api.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.into_body()
+    }
+
+    /// Live-move the machine from cp1 to cp2, both hosts heartbeating as
+    /// they would; `between` runs while it's on neither.
+    async fn live_move(&self, h1: &FakeHost, h2: &FakeHost, id: &Value, between: impl FnOnce()) {
+        let mid = id_of(id);
+        let (status, r) = self
+            .post(
+                &format!("/v1/machines/{}/move", id.as_str().unwrap()),
+                json!({}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{r}");
+        self.pass().await;
+        h1.heartbeat().await.unwrap();
+        h2.heartbeat().await.unwrap();
+        h1.finish_live_move(mid, 40).await.unwrap();
+        between();
+        h1.heartbeat().await.unwrap();
+        h2.heartbeat().await.unwrap();
+        h2.heartbeat().await.unwrap();
+        let moved = self.machine(id).await;
+        assert_eq!(
+            (&moved["node"], &moved["state"]),
+            (&json!("cp2"), &json!("running"))
+        );
+    }
+}
+
+/// SSE `data:` payloads, once `body` ends.
+async fn sse_events(mut body: axum::body::Body, until: Option<&str>) -> (Vec<Value>, String) {
+    let mut text = String::new();
+    loop {
+        if until.is_some_and(|u| text.contains(u)) {
+            break;
+        }
+        match tokio::time::timeout(Duration::from_secs(20), body.frame()).await {
+            Ok(Some(Ok(f))) => {
+                if let Ok(d) = f.into_data() {
+                    text.push_str(&String::from_utf8_lossy(&d));
+                }
+            }
+            Ok(_) => break,
+            Err(_) => panic!("no more events: {text}"),
+        }
+    }
+    let events = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data:"))
+        .map(|d| serde_json::from_str(d.trim()).unwrap())
+        .collect();
+    (events, text)
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_bash_call_and_a_terminal_go_on_across_a_live_move(pool: PgPool) {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let c = Cluster::with_workspaces(pool).await;
+    let (h1, h2) = two_hosts(&c).await;
+    let m = c.running_on_cp1(&h1, "busy").await;
+    let id = m["id"].clone();
+    let mid = id_of(&id);
+
+    // A command printing and still running, streamed through cp1.
+    let body = c.bash_stream(&id, "sleep 600").await;
+    let (output, rest) = tokio::sync::oneshot::channel();
+    let streaming = tokio::spawn(async move {
+        let mut body = body;
+        let mut seen = String::new();
+        while !seen.contains("sleeping") {
+            let f = body.frame().await.unwrap().unwrap();
+            seen.push_str(&String::from_utf8_lossy(&f.into_data().unwrap()));
+        }
+        output.send(()).unwrap();
+        let (events, text) = sse_events(body, None).await;
+        (seen, events, text)
+    });
+    rest.await.unwrap();
+
+    // And a terminal.
+    let (client, server) = tokio::io::duplex(64 << 10);
+    tokio::spawn(anastro_iroh_transport::serve_http(
+        server,
+        Peer(c.alice),
+        c.api.clone(),
+    ));
+    let url = format!("ws://anastro/v1/machines/{}/terminal", id.as_str().unwrap());
+    let (mut ws, _) = tokio_tungstenite::client_async(url, client).await.unwrap();
+    let read = async |ws: &mut tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+                      n: usize| {
+        let mut got = Vec::new();
+        while got.len() < n {
+            match tokio::time::timeout(Duration::from_secs(20), ws.next())
+                .await
+                .expect("terminal output")
+                .unwrap()
+                .unwrap()
+            {
+                Message::Binary(b) => got.extend_from_slice(&b),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        got
+    };
+    ws.send(Message::Binary(b"before\n".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(read(&mut ws, 7).await, b"BEFORE\n");
+
+    // Live-moved to cp2, the command and the shell running on.
+    c.live_move(&h1, &h2, &id, || {}).await;
+    ws.send(Message::Binary(b"after\n".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        read(&mut ws, 6).await,
+        b"AFTER\n",
+        "the same terminal, through cp2"
+    );
+    h2.guests().finish(mid, "woke\n", 0);
+    let (seen, events, text) = streaming.await.unwrap();
+    assert!(seen.contains("sleeping"), "{seen}");
+    let result = events.last().unwrap();
+    assert_eq!(result["exit_code"], 0, "{text}");
+    assert_eq!(result["interrupted"], false, "{text}");
+    assert_eq!(
+        result["output"], "sleeping\nwoke\n",
+        "nothing lost, nothing twice"
+    );
+    assert_eq!(
+        h1.ran(),
+        [(mid, "sleep 600".to_owned())],
+        "it ran once, on cp1"
+    );
+    assert!(h2.ran().is_empty(), "and wasn't run again on cp2");
+    let (status, host): (String, Uuid) =
+        sqlx::query_as("select status, host_id from machines.bash_runs where machine_id = $1")
+            .bind(mid)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (status.as_str(), Some(host)),
+        ("exited", h2.host_id()),
+        "recorded where it ended"
+    );
+    ws.close(None).await.ok();
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn output_dropped_while_a_machine_moves_is_said_to_be(pool: PgPool) {
+    let c = Cluster::with_workspaces(pool).await;
+    // Each command keeps its last 16 bytes of output.
+    let (h1, h2) = two_hosts_with(&c, FakeGuests::with_buffer(16)).await;
+    let m = c.running_on_cp1(&h1, "loud").await;
+    let id = m["id"].clone();
+    let mid = id_of(&id);
+    let mut body = c.bash_stream(&id, "sleep 600").await;
+    let mut seen = String::new();
+    while !seen.contains("sleeping") {
+        let f = body.frame().await.unwrap().unwrap();
+        seen.push_str(&String::from_utf8_lossy(&f.into_data().unwrap()));
+    }
+    let guests = h1.guests().clone();
+    c.live_move(&h1, &h2, &id, move || {
+        // With no host to send it to, more than it keeps.
+        std::thread::sleep(Duration::from_millis(200));
+        guests.finish(mid, "aaaa\nbbbb\ncccc\ndddd\n", 0);
+        std::thread::sleep(Duration::from_millis(200));
+    })
+    .await;
+    let (events, text) = sse_events(body, None).await;
+    let result = events.last().unwrap();
+    assert_eq!(result["exit_code"], 0, "{text}");
+    assert_eq!(
+        result["output"],
+        "sleeping\n\n[anastro: 5 bytes of output were lost while the machine moved]\nbbbb\ncccc\ndddd\n"
+    );
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
