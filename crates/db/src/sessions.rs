@@ -46,6 +46,8 @@ pub enum AuthMethod {
     DeviceCode,
     Passkey,
     Oidc,
+    /// A Cloudflare Access assertion (§18.2): not strong enough for step-up.
+    CloudflareAccess,
 }
 
 impl AuthMethod {
@@ -54,6 +56,7 @@ impl AuthMethod {
             Self::DeviceCode => "device_code",
             Self::Passkey => "passkey",
             Self::Oidc => "oidc",
+            Self::CloudflareAccess => "cloudflare_access",
         }
     }
 
@@ -61,6 +64,7 @@ impl AuthMethod {
         match s {
             "passkey" => Self::Passkey,
             "oidc" => Self::Oidc,
+            "cloudflare_access" => Self::CloudflareAccess,
             _ => Self::DeviceCode,
         }
     }
@@ -155,6 +159,19 @@ pub async fn reauthenticate(
         .await?;
     }
     Ok(done)
+}
+
+/// The enabled user with `email` (verified: users have no other kind).
+pub async fn user_by_email(
+    tx: &mut Transaction<'_, Postgres>,
+    email: &str,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select id from auth.users where lower(email) = lower($1) and disabled_at is null",
+    )
+    .bind(email)
+    .fetch_optional(&mut **tx)
+    .await
 }
 
 /// Whether `user` exists and isn't disabled.

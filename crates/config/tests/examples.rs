@@ -398,4 +398,57 @@ fn auth_rules() {
             "auth.oidc[1].role_mappings[1].role",
         ]
     );
+
+    // API tokens, Cloudflare Access, and providers trusted with emails.
+    assert_eq!(defaults.auth.api_token_max_ttl().as_secs(), 90 * 86400);
+    assert!(!defaults.auth.cloudflare_access.enabled);
+    let more = r#"
+        [auth]
+        api_token_max_ttl = "30d"
+        [auth.cloudflare_access]
+        enabled = true
+        team_domain = "acme.cloudflareaccess.com"
+        audience = "secret:auth/cf_access_aud"
+        [[auth.oidc]]
+        name = "corp"
+        issuer = "https://sso.acme.com"
+        client_id = "x"
+        client_secret = "secret:auth/oidc/corp"
+        allowed_domains = ["acme.com"]
+        trust_email = true
+    "#;
+    assert!(issues(more).is_empty(), "{:?}", issues(more));
+    let cfg = parse(more);
+    assert_eq!(cfg.auth.api_token_max_ttl().as_secs(), 30 * 86400);
+    assert!(anastro_config::required_secrets(&cfg).contains("auth/cf_access_aud"));
+    // The spec's example, Access off: its audience isn't needed.
+    let off = "[auth.cloudflare_access]\nenabled = false\nteam_domain = \"example.cloudflareaccess.com\"\naudience = \"secret:auth/cf_access_aud\"\n";
+    assert!(issues(off).is_empty());
+    assert!(!anastro_config::required_secrets(&parse(off)).contains("auth/cf_access_aud"));
+    // Every control-plane node wants the recovery key's public half (§18.3).
+    assert!(
+        anastro_config::wanted_secrets(&parse(off)).contains(anastro_config::RECOVERY_PUBLIC_KEY)
+    );
+    let bad = r#"
+        [auth]
+        api_token_max_ttl = "10s"
+        [auth.cloudflare_access]
+        enabled = true
+        team_domain = "https://acme.cloudflareaccess.com"
+        [[auth.oidc]]
+        name = "corp"
+        issuer = "https://sso.acme.com"
+        client_id = "x"
+        client_secret = "secret:auth/oidc/corp"
+        trust_email = true
+    "#;
+    assert_eq!(
+        issues(bad),
+        [
+            "auth.cloudflare_access.team_domain",
+            "auth.cloudflare_access.audience",
+            "auth.api_token_max_ttl",
+            "auth.oidc[0].trust_email",
+        ]
+    );
 }

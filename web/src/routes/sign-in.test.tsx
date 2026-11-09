@@ -1,6 +1,6 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
-import { fakeApi, me, renderApp, signedIn } from "@/test/fake-api";
+import { fakeApi, me, problem, renderApp, signedIn } from "@/test/fake-api";
 import { browserName } from "./sign-in";
 
 afterEach(() => vi.useRealTimers());
@@ -57,6 +57,99 @@ test("a session that ends sends you back to sign in", async () => {
   });
   const { router } = renderApp("/");
   await waitFor(() => expect(router.state.location.pathname).toBe("/sign-in"));
+});
+
+test("an OIDC sign-in is finished from the UI, then goes where it was headed", async () => {
+  let finished = false;
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/auth/whoami": () => (finished ? me : { kind: "anonymous" }),
+    "POST /v1/auth/oidc/finish": () => {
+      finished = true;
+      return { user: "u1", name: "frank", return_to: "/settings?tab=1" };
+    },
+    "GET /v1/auth/methods": { passkeys: true, oidc: [] },
+    "GET /v1/auth/passkeys": [],
+    "GET /v1/auth/sessions": [],
+    "GET /v1/auth/tokens": [],
+  });
+  const { router } = renderApp("/sign-in/finish");
+  await waitFor(() => expect(router.state.location.pathname).toBe("/settings"));
+  expect(router.state.location.search).toEqual({ tab: 1 });
+  expect(api.find("POST", "/v1/auth/oidc/finish")).toHaveLength(1);
+});
+
+test("a finish that fails says so", async () => {
+  fakeApi({ ...signedIn, "POST /v1/auth/oidc/finish": () => problem(404, "that sign-in expired; try again") });
+  renderApp("/sign-in/finish");
+  expect(await screen.findByRole("alert")).toHaveTextContent("that sign-in expired");
+  expect(screen.getByRole("link", { name: "Back to sign in" })).toHaveAttribute("href", "/sign-in");
+});
+
+test("behind Cloudflare Access, the sign-in page signs in by itself", async () => {
+  let signed = false;
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/auth/whoami": () => (signed ? me : { kind: "anonymous" }),
+    "GET /v1/auth/methods": { passkeys: false, oidc: [], cloudflare_access: true },
+    "POST /v1/auth/web-logins": { secret: "s", code: "KQ7-4MZ", expires_at: "2030-01-01T00:00:00Z" },
+    "POST /v1/auth/cloudflare-access/sign-in": () => {
+      signed = true;
+      return { user: "u1", name: "frank" };
+    },
+  });
+  const { router } = renderApp("/sign-in");
+  await waitFor(() => expect(router.state.location.pathname).toBe("/"));
+  expect(api.find("POST", "/v1/auth/cloudflare-access/sign-in")[0].body).toMatchObject({ name: expect.any(String) });
+});
+
+test("without Access's assertion, it offers the button and stays quiet", async () => {
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/auth/whoami": { kind: "anonymous" },
+    "GET /v1/auth/methods": { passkeys: false, oidc: [], cloudflare_access: true },
+    "POST /v1/auth/web-logins": { secret: "s", code: "KQ7-4MZ", expires_at: "2030-01-01T00:00:00Z" },
+    "POST /v1/auth/cloudflare-access/sign-in": () => problem(401, "no Cloudflare Access assertion"),
+  });
+  renderApp("/sign-in");
+  expect(await screen.findByRole("button", { name: "Continue with Cloudflare Access" })).toBeInTheDocument();
+  await waitFor(() => expect(api.find("POST", "/v1/auth/cloudflare-access/sign-in")).toHaveLength(1));
+  expect(screen.queryByText(/no Cloudflare Access assertion/)).toBeNull();
+});
+
+test("an invite is accepted by signing in with a provider", async () => {
+  const assign = vi.fn();
+  vi.stubGlobal("location", { ...window.location, assign, hash: "#anastro_en_abc", origin: window.location.origin });
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/auth/whoami": { kind: "anonymous" },
+    "GET /v1/auth/methods": { passkeys: true, oidc: [{ name: "google" }] },
+    "POST /v1/auth/enrollments/lookup": {
+      kind: "invite",
+      email: "dana@example.com",
+      org: "acme",
+      role: "member",
+      expires_at: "2030-01-01T00:00:00Z",
+    },
+    "POST /v1/auth/enrollments/oidc": { url: "https://accounts.example/authorize?state=y" },
+  });
+  renderApp("/enroll");
+  fireEvent.change(await screen.findByRole("textbox", { name: "Your name" }), { target: { value: "Dana" } });
+  fireEvent.click(screen.getByRole("button", { name: "Continue with Google" }));
+  await waitFor(() => expect(assign).toHaveBeenCalledWith("https://accounts.example/authorize?state=y"));
+  expect(api.find("POST", "/v1/auth/enrollments/oidc")[0].body).toMatchObject({
+    token: "anastro_en_abc",
+    provider: "google",
+    user_name: "Dana",
+  });
+  expect(window.sessionStorage.getItem("anastro_enroll_token")).toBe("anastro_en_abc");
+  vi.unstubAllGlobals();
+
+  // The provider sends it back with an error and no fragment: the invite is still there.
+  renderApp("/enroll?auth_error=that%20name%20is%20taken");
+  expect(await screen.findByRole("alert")).toHaveTextContent("that name is taken");
+  await waitFor(() => expect(api.find("POST", "/v1/auth/enrollments/lookup").at(-1)?.body).toEqual({ token: "anastro_en_abc" }));
+  window.sessionStorage.clear();
 });
 
 test("names the browser for the approver", () => {

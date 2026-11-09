@@ -40,6 +40,54 @@ pub async fn service_account(
     anastro_db::orgs::service_account_for_token(db, &hash(token)).await
 }
 
+/// The API-token scope for every `GET` operation.
+pub const READ_SCOPE: &str = "read";
+
+/// The principal a live API token is, narrowed by it, and its issue time.
+/// A project-scoped token holds no cluster role.
+pub(crate) async fn api_token(
+    db: &Db,
+    token: &str,
+) -> Result<
+    Option<(
+        super::Principal,
+        Option<(&'static str, time::OffsetDateTime)>,
+    )>,
+    anastro_db::Error,
+> {
+    use anastro_db::api_tokens::{self, Bearer};
+    let Some(t) = api_tokens::identify(db, token).await? else {
+        return Ok(None);
+    };
+    let grant = Some(std::sync::Arc::new(super::TokenGrant {
+        id: t.id,
+        projects: t.projects.clone(),
+        scopes: t.scopes,
+    }));
+    let principal = match t.bearer {
+        Bearer::User {
+            id,
+            name,
+            cluster_role,
+        } => super::Principal::User {
+            id,
+            name,
+            cluster_role: cluster_role.filter(|_| t.projects.is_none()),
+            device: format!("token:{}", t.id),
+            token: grant,
+        },
+        Bearer::ServiceAccount(sa) => super::Principal::ServiceAccount {
+            id: sa.id,
+            name: sa.name,
+            org: sa.org_id,
+            project: sa.project_id,
+            role: sa.role,
+            token: grant,
+        },
+    };
+    Ok(Some((principal, Some(("api_token", t.created_at)))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

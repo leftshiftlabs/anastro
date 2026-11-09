@@ -21,3 +21,4 @@ export type WebSession = S["WebSession"];
 export type AuthMethods = S["AuthMethods"];
 export type Passkey = S["Passkey"];
 export type OidcIdentity = S["OidcIdentity"];
+export type ApiToken = S["ApiToken"];

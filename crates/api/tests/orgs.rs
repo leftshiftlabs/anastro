@@ -668,6 +668,7 @@ async fn machines_resolve_to_their_project(pool: PgPool) {
         name: "u".into(),
         cluster_role: None,
         device: "d".into(),
+        token: None,
     };
     let key = machine.to_string();
     let (_, access) =
