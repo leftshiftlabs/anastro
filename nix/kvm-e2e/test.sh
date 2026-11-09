@@ -8,8 +8,10 @@
 # host listing; then GC over the workspaces store (test-gc.sh), and
 # test-threads.sh has threads drive machines; all on node1 while it's the
 # cluster's only host. Then the worker-only node2 joins, and machines run
-# there with their workspaces, and move between the two. Each step says
-# what it checks; the first that fails stops it.
+# there with their workspaces, and move between the two: gracefully, then
+# live (a process in the machine counting on through each move, which a
+# drain does too). Each step says what it checks; the first that fails
+# stops it.
 #
 #   test.sh <node1 container> <node2 container>
 set -euo pipefail
@@ -399,7 +401,7 @@ expect node2 "$(machine_field m3 host)" "m3's host while its move waits"
 ctl machine destroy m3
 wait_for 120 "m3 gone" sh -c "docker exec $c anastroctl --anastroconfig $client machine get m3 2>&1 | grep -q 'no machine named'"
 
-step "move: m4 checkpoints on node2, hands its workspace over, and boots on node1 with what it wrote (§13.7)"
+step "graceful move: m4 checkpoints on node2, hands its workspace over, and boots on node1 with what it wrote (§13.7)"
 ctl --org e2e machine create --project "$project" --name m4 --cpus 1 --memory 512MiB --disk 2GiB --toleration controlplane:trusted-only
 wait_for 180 "m4 running" sh -c "docker exec $c anastroctl --anastroconfig $client machine get m4 | grep -q '^state  *running'"
 expect node2 "$(machine_field m4 host)" "m4's host: dedicated workers first"
@@ -410,9 +412,9 @@ expect 0 "$code" "a committed write on node2"
 run ctl bash m4 --no-commit 'echo uncommitted-on-node2 > /workspace/src/b && echo on-the-disk > /root/disk'
 expect 0 "$code" "an uncommitted write on node2"
 epoch=$(sql "select max(epoch) from dwfs.leases where workspace_id = '$ws4'")
-run ctl machine move m4 node1
+run ctl machine move m4 node1 --graceful
 echo "$out"
-expect 0 "$code" "machine move m4 node1: $err"
+expect 0 "$code" "machine move m4 node1 --graceful: $err"
 contains "running on node1" "$out" "machine move's report"
 expect node1 "$(machine_field m4 host)" "m4's host after the move"
 run ctl bash m4 'cat /workspace/src/a /workspace/src/b; cat /proc/sys/kernel/hostname'
@@ -431,7 +433,79 @@ expect 0 "$(vm_units2 | wc -l | tr -d ' ')" "Cloud Hypervisor units on node2 aft
 [ -z "$(fstype2 "/var/lib/anastro-vms/workspaces/$m4")" ] || fail "m4's workspace is still mounted on node2"
 expect 1 "$(vm_units | wc -l | tr -d ' ')" "Cloud Hypervisor units on node1 after the move"
 
-step "drain: node1's machines move to node2, and it takes none until it's uncordoned (§9.6)"
+# What would notice a reboot: a process in a session of its own (not the
+# call's) counts into a file on the machine's own disk, and appends to a file
+# it holds open on the workspace, five times a second.
+step "live move: m4 runs on from node1 to node2, its processes, open files, own disk and address with it (§9.6)"
+run ctl bash m4 --no-commit 'echo own-disk > /root/disk-live; setsid sh -c '\''echo $$ > /root/counter.pid; exec 3>>/workspace/src/log; i=0; while :; do i=$((i+1)); echo $i > /root/counter; echo $i >&3; sleep 0.2; done'\'' </dev/null >/dev/null 2>&1 &'
+expect 0 "$code" "starting the counter: $err"
+wait_for 20 "the counter" ctl bash m4 --no-commit 'test -s /root/counter && test -s /root/counter.pid'
+# `probe <machine>`: its boot ID, whether the counter's process lives, its
+# count, what it last appended on the workspace, and its uptime.
+probe() {
+  run ctl bash "$1" --no-commit 'cat /proc/sys/kernel/random/boot_id; kill -0 "$(cat /root/counter.pid)" && echo alive; cat /root/counter; tail -n1 /workspace/src/log; cut -d" " -f1 /proc/uptime'
+  expect 0 "$code" "probing $1: $err"
+  boot=$(sed -n 1p <<<"$out") alive=$(sed -n 2p <<<"$out") count=$(sed -n 3p <<<"$out")
+  appended=$(sed -n 4p <<<"$out") uptime=$(sed -n 5p <<<"$out")
+  # The count, then the line: the loop may have gone round once between.
+  [ "$appended" -ge "$count" ] && [ "$appended" -le $((count + 1)) ] ||
+    fail "$1's counter wrote $count, but its open file on the workspace has $appended"
+}
+probe m4
+boot0=$boot count0=$count uptime0=$uptime
+expect alive "$alive" "the counter before the live move"
+addr=$(machine_field m4 address)
+mac=$(ctl bash m4 --no-commit 'cat /sys/class/net/eth0/address')
+epoch=$(sql "select max(epoch) from dwfs.leases where workspace_id = '$ws4'")
+# `live_move <machine> <node>`: move it live, and check the pause.
+max_pause=1000
+live_move() {
+  run ctl machine move "$1" "$2"
+  echo "$out"
+  expect 0 "$code" "machine move $1 $2 (live): $err"
+  contains "running on $2 (live, paused" "$out" "the live move's report"
+  pause=$(sed -n 's/.*(live, paused \([0-9]*\) ms.*/\1/p' <<<"$out")
+  echo "kvm-e2e: $1 paused ${pause} ms moving to $2" >&2
+  [ -n "$pause" ] && [ "$pause" -le "$max_pause" ] ||
+    fail "$1 was paused ${pause:-?} ms moving to $2, more than max_pause (${max_pause} ms)"
+}
+live_move m4 node2
+expect node2 "$(machine_field m4 host)" "m4's host after the live move"
+expect "$addr" "$(machine_field m4 address)" "m4's address after the live move"
+expect true "$(sql "select last_move->>'live' from machines.machines where id = '$m4'")" "m4's last move"
+probe m4
+expect "$boot0" "$boot" "m4's boot ID after the live move (no reboot)"
+expect alive "$alive" "the counter's process after the live move"
+[ "$count" -gt "$count0" ] || fail "the counter didn't go on: $count0, then $count"
+awk -v a="$uptime" -v b="$uptime0" 'BEGIN { exit !(a > b) }' || fail "m4's uptime went back: $uptime0, then $uptime"
+count1=$count
+sleep 1
+probe m4
+[ "$count" -gt "$count1" ] || fail "the counter stopped after the live move: $count1, then $count"
+expect "$mac" "$(ctl bash m4 --no-commit 'cat /sys/class/net/eth0/address')" "m4's MAC after the live move"
+run ctl bash m4 --no-commit 'cat /root/disk-live /workspace/src/a /workspace/src/b'
+expect "$(printf 'own-disk\ncommitted-on-node2\nuncommitted-on-node2')" "$out" "m4's own disk and workspace after the live move"
+if [ "${ANASTRO_E2E_OFFLINE:-0}" != 1 ]; then
+  run ctl bash m4 --no-commit 'timeout 10 bash -c "</dev/tcp/1.1.1.1/53"'
+  expect 0 "$code" "egress from node2 after the live move"
+fi
+contains fuse "$(fstype2 "/var/lib/anastro-vms/workspaces/$m4")" "m4's workspace on node2"
+expect "$host2" "$(sql "select runner from dwfs.leases where workspace_id = '$ws4' and released_at is null")" "the lease, node2's now"
+[ "$(sql "select max(epoch) from dwfs.leases where workspace_id = '$ws4'")" -gt "$epoch" ] || fail "the lease's epoch didn't move on in the live move"
+expect "$host2" "$(sql "select runner from dwfs.grants where workspace_id = '$ws4' and mode = 'rw'")" "the grant, node2's now"
+wait_for 60 "node1 dropping m4" sh -c "! docker exec $c test -e /var/lib/anastro-vms/machines/$m4"
+expect 0 "$(vm_units | wc -l | tr -d ' ')" "Cloud Hypervisor units on node1 after the live move"
+expect 1 "$(vm_units2 | wc -l | tr -d ' ')" "Cloud Hypervisor units on node2 after the live move"
+[ -z "$(fstype "/var/lib/anastro-vms/workspaces/$m4")" ] || fail "m4's workspace is still mounted on node1"
+
+step "live move back: m4 runs on from node2 to node1"
+live_move m4 node1
+probe m4
+expect "$boot0" "$boot" "m4's boot ID after the second live move"
+expect alive "$alive" "the counter's process after the second live move"
+wait_for 60 "node2 dropping m4" sh -c "! docker exec $c2 test -e /var/lib/anastro-vms/machines/$m4"
+
+step "drain: node1's machines live-move to node2, and it takes none until it's uncordoned (§9.6)"
 run ctl bash m4 --no-commit 'echo before-drain > /workspace/src/c'
 expect 0 "$code" "writing before the drain"
 run ctl hosts drain node1
@@ -442,6 +516,11 @@ expect node2 "$(machine_field m4 host)" "m4's host after the drain"
 wait_for 180 "m4 running on node2" sh -c "docker exec $c anastroctl --anastroconfig $client machine get m4 | grep -q '^state  *running'"
 run ctl bash m4 'cat /workspace/src/a /workspace/src/b /workspace/src/c'
 expect "$(printf 'committed-on-node2\nuncommitted-on-node2\nbefore-drain')" "$out" "m4's workspace after the drain"
+expect true "$(sql "select last_move->>'live' from machines.machines where id = '$m4'")" "the drain's move"
+echo "kvm-e2e: m4 paused $(sql "select last_move->>'pause_ms' from machines.machines where id = '$m4'") ms in the drain" >&2
+probe m4
+expect "$boot0" "$boot" "m4's boot ID after the drain (no reboot)"
+expect alive "$alive" "the counter's process after the drain"
 wait_for 60 "no Cloud Hypervisor units on node1" sh -c "[ -z \"\$(docker exec $c systemctl list-units --plain --no-legend 'anastro-vm-*')\" ]"
 contains cordoned "$(host_field node1 2)" "node1 after the drain"
 ctl --org e2e machine create --project "$project" --name m5 --cpus 1 --memory 512MiB --disk 2GiB --toleration controlplane:trusted-only

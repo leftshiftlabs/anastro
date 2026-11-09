@@ -594,6 +594,11 @@ impl Manager {
                     || r.spec != d.spec
                     || incoming.is_some()
                 {
+                    // Moved away, and placed here again since.
+                    if r.moved_out.is_some() && r.generation != d.generation {
+                        r.moved_out = None;
+                        r.booted = None;
+                    }
                     r.generation = d.generation;
                     r.state = d.state;
                     r.spec = d.spec.clone();

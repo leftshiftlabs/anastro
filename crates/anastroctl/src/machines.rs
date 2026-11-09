@@ -214,15 +214,29 @@ fn print_machine(m: &Machine) -> anyhow::Result<()> {
             .unwrap_or("")
     );
     println!("host         {}", m.node.as_deref().unwrap_or("-"));
+    println!("address      {}", m.ip.as_deref().unwrap_or("-"));
     if let Some(mv) = &m.moving {
         println!(
-            "moving       {} -> {}{}",
+            "moving       {} -> {}{}{}",
             mv.from,
             mv.to.as_deref().unwrap_or("?"),
+            if mv.live { " live" } else { "" },
             mv.waiting
                 .as_deref()
                 .map(|w| format!(" ({w})"))
                 .unwrap_or_default()
+        );
+    }
+    if let Some(l) = &m.last_move {
+        println!(
+            "last move    {} -> {} {}",
+            l.from.as_deref().unwrap_or("?"),
+            l.to.as_deref().unwrap_or("?"),
+            match (l.live, l.pause_ms) {
+                (true, Some(p)) => format!("live, paused {p} ms"),
+                (true, None) => "live".into(),
+                (false, _) => "graceful".into(),
+            }
         );
     }
     println!(
