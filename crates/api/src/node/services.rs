@@ -1717,7 +1717,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(dir.join("auth/oidc")).unwrap();
         std::fs::write(dir.join("auth/oidc/okta"), "s3cret\n").unwrap();
-        let extra = "[api]\nui_hostname = \"ui.example.com\"\n[auth]\nsession_idle = \"30m\"\n[[auth.oidc]]\nname = \"okta\"\nissuer = \"https://acme.okta.com\"\nclient_id = \"id\"\nclient_secret = \"secret:auth/oidc/okta\"";
+        std::fs::write(dir.join("auth/cf_access_aud"), "aud-tag\n").unwrap();
+        std::fs::write(dir.join("auth/recovery_public_key"), "ab".repeat(32)).unwrap();
+        let extra = "[api]\nui_hostname = \"ui.example.com\"\n[auth]\nsession_idle = \"30m\"\napi_token_max_ttl = \"7d\"\n[auth.cloudflare_access]\nenabled = true\nteam_domain = \"acme.cloudflareaccess.com\"\naudience = \"secret:auth/cf_access_aud\"\n[[auth.oidc]]\nname = \"okta\"\nissuer = \"https://acme.okta.com\"\nclient_id = \"id\"\nclient_secret = \"secret:auth/oidc/okta\"";
         let plan = plan(&cfg(r#""cp1""#, "cp1", extra), &layout(&dir)).unwrap();
         let f = file(&plan, "apid/auth.json");
         assert_eq!((f.mode, f.group), (0o640, Some("anastro")));
@@ -1727,6 +1729,13 @@ mod tests {
         assert_eq!(auth.ui_hostname.as_deref(), Some("ui.example.com"));
         assert_eq!(auth.oidc[0].client_secret, "s3cret");
         assert_eq!(auth.oidc[0].group_claim, "groups");
+        assert_eq!(auth.api_token_max_secs, 7 * 86400);
+        let cf = auth.cloudflare_access.as_ref().unwrap();
+        assert_eq!(
+            (cf.issuer.as_str(), cf.audience.as_str()),
+            ("https://acme.cloudflareaccess.com", "aud-tag")
+        );
+        assert_eq!(auth.recovery_key, Some("ab".repeat(32)));
         assert!(
             file(&plan, "apid.env")
                 .content

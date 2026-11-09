@@ -74,10 +74,10 @@ fn body(t: api_tokens::ApiToken, token: Option<String>) -> ApiToken {
 /// Check a request for a token whose bearer will be `owner`: a name, an
 /// expiry within `[auth] api_token_max_ttl`, known operations, and only
 /// projects `owner` reaches.
-async fn new_token<'a>(
+async fn new_token(
     state: &AppState,
     owner: &Principal,
-    req: &'a CreateApiToken,
+    req: &CreateApiToken,
 ) -> Result<(String, time::OffsetDateTime, Vec<String>), ApiError> {
     let name = req.name.as_deref().map(str::trim).unwrap_or("token");
     if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {

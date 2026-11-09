@@ -65,8 +65,12 @@ fn bundle_path(repo: &Repo) -> PathBuf {
 
 /// The bundle's contents; empty when there is no bundle yet.
 pub fn load(repo: &Repo, id: &age::x25519::Identity) -> anyhow::Result<Bundle> {
-    let path = bundle_path(repo);
-    let ciphertext = match std::fs::read(&path) {
+    load_file(&bundle_path(repo), id)
+}
+
+/// A bundle at `path`; empty when there is none.
+pub fn load_file(path: &Path, id: &age::x25519::Identity) -> anyhow::Result<Bundle> {
+    let ciphertext = match std::fs::read(path) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Bundle::new()),
         Err(e) => return Err(e).context(format!("reading {}", path.display())),
@@ -137,7 +141,7 @@ pub fn check_path(path: &str) -> anyhow::Result<()> {
 
 /// Generate the cluster's own Postgres passwords, the DWFS keys (§13.10,
 /// §13.13), the inference keys (32 bytes, §17) and the integration keys
-/// (§19) that the bundle lacks. The
+/// (§19) and the recovery key (§18.3) that the bundle lacks. The
 /// DWFS root key is bootstrap-class: without it every workspace is lost, so
 /// keep the bundle.
 pub fn init(bundle: &mut Bundle) -> anyhow::Result<Vec<&'static str>> {
@@ -253,4 +257,20 @@ pub async fn unseal(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_makes_a_recovery_key_that_signs() {
+        let mut bundle = Bundle::new();
+        assert!(init(&mut bundle).unwrap().contains(&RECOVERY_KEY));
+        let key = recovery_key(&bundle[RECOVERY_KEY]).unwrap();
+        let sig = key.sign(b"m");
+        assert!(key.public().verify(b"m", &sig).is_ok());
+        assert!(init(&mut bundle).unwrap().is_empty(), "kept");
+        assert!(recovery_key("abcd").is_err());
+    }
 }
