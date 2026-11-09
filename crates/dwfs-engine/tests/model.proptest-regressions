@@ -7,3 +7,4 @@
 cc 70c3af3fa9fe07fddd593e3997f97c1ac08753a2cad6e6147c304b6037acf2a3 # shrinks to ops = [Symlink([97], [97]), Restart]
 cc 8523c2e0b5240613dfc405f01db0b54de1017a70237766ead5e7e1c783d6b1b3 # shrinks to ops = [Symlink([103], [97]), Link([103], [97])]
 cc f34f5dd14a3b58d6ca3bef82a3dc11c8f25cb7aee18efdff33154a33a394d3a8 # shrinks to ops = [Mkdir([97]), Mkdir([97]), Mkdir([97]), Mkdir([98]), Mkdir([97]), Rename([98], [97])]
+cc 705d531fa04d95e6c908230596cba065ed7083c4ab3d0219e7896782363dc4da # shrinks to ops = [Mkdir([103]), Write([103, 47, 97], 100, 0, 0)]

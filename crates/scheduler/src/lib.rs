@@ -6,9 +6,15 @@
 //!    host's machines go back to pending and its bash runs are interrupted
 //!    (§6.7, §14.10).
 //! 2. Machines a host was given but didn't start in time fail.
-//! 3. Machines asked to move (§13.7) that another host has room for begin
-//!    the handover: they go pending, so their host checkpoints, stops and
-//!    unmounts them and releases the lease. Then pending machines are placed
+//! 3. Live moves (§9.6) that another host in the machine's migration group
+//!    has room for begin an attempt, `parallel` at a time per host: the
+//!    machine runs on while both hosts' agents move it, and the heartbeat
+//!    that reports the attempt done puts it on the target; one that failed
+//!    is tried once more, then gives up and waits (or, allowed to stop the
+//!    machine, moves gracefully; with no room anywhere, it's stopped).
+//!    Machines asked to move gracefully (§13.7) that another host has room
+//!    for begin the handover: they go pending, so their host checkpoints,
+//!    stops and unmounts them and releases the lease. Then pending machines are placed
 //!    ([`place`]), oldest first; a moving one only once its old host no
 //!    longer holds its branch, and never back on that host.
 //! 4. Workspaces follow their machines (§13.10, §13.11): each machine's host
@@ -115,6 +121,16 @@ pub struct Options {
     pub interval: Duration,
     /// With the filesystem on.
     pub gc: Option<Arc<Gc>>,
+    /// `[machines.drain] parallel`: live moves at a time off one host.
+    pub parallel: u32,
+    /// `[machines.drain] max_pause`, which each live move's source holds
+    /// itself to.
+    pub max_pause: Duration,
+    /// `[machines.drain] on_no_capacity = "stop"`: a cordoned host's machines
+    /// may be stopped, as `--allow-stop` allows.
+    pub stop_on_no_capacity: bool,
+    /// A live attempt the hosts haven't reported on by then failed.
+    pub live_move_timeout: Duration,
 }
 
 impl Default for Options {
@@ -126,6 +142,10 @@ impl Default for Options {
             start_timeout: Duration::from_secs(600),
             interval: Duration::from_secs(2),
             gc: None,
+            parallel: 2,
+            max_pause: Duration::from_secs(1),
+            stop_on_no_capacity: false,
+            live_move_timeout: Duration::from_secs(15 * 60),
         }
     }
 }
@@ -174,25 +194,33 @@ pub async fn pass(db: &Db, opts: &Options) -> Result<Pass, Error> {
         }
     }
 
+    for id in db::expire_live_moves(db, opts.live_move_timeout).await? {
+        tracing::warn!(machine = %id, "a live move's attempt never finished");
+    }
+
+    let (live, under_way) = db::live_moves(db).await?;
     let moves = db::moves(db).await?;
     let pending = db::pending(db, 256).await?;
-    if !moves.is_empty() || !pending.is_empty() {
-        place_all(db, moves, pending, &mut out).await?;
+    if !live.is_empty() || !moves.is_empty() || !pending.is_empty() {
+        place_all(db, opts, (live, under_way), moves, pending, &mut out).await?;
     }
 
     workspaces(db, &mut out).await?;
 
-    out.spun_down = db::spin_down_idle(db, opts.idle_spin_down).await?;
-    for id in &out.spun_down {
+    for id in db::spin_down_idle(db, opts.idle_spin_down).await? {
         tracing::info!(machine = %id, "spun down idle machine");
+        out.spun_down.push(id);
     }
     Ok(out)
 }
 
-/// Steps 3 and 4: start the moves that have somewhere to go, then place
-/// pending machines (a move begun now is placed on a later pass).
+/// Steps 3 and 4: start the moves that have somewhere to go, live ones
+/// first, then place pending machines (a graceful move begun now is placed
+/// on a later pass).
 async fn place_all(
     db: &Db,
+    opts: &Options,
+    (live, under_way): (Vec<db::Machine>, Vec<db::Machine>),
     moves: Vec<db::Machine>,
     pending: Vec<db::Machine>,
     out: &mut Pass,
@@ -203,6 +231,72 @@ async fn place_all(
         .iter()
         .map(|h| Candidate::from_host(h, single))
         .collect();
+
+    // Live moves (§9.6), `parallel` at a time off each host. Their targets'
+    // room is held already: the hosts' usage counts the attempts under way.
+    let mut busy: std::collections::HashMap<Uuid, u32> = std::collections::HashMap::new();
+    for m in &under_way {
+        if let Some(from) = m.host_id {
+            *busy.entry(from).or_default() += 1;
+        }
+    }
+    for m in live {
+        let Some(from) = m.move_from else { continue };
+        let Some(source) = hosts.iter().find(|h| h.id == from).cloned() else {
+            continue;
+        };
+        let may_stop = m.move_allow_stop
+            || (opts.stop_on_no_capacity && listed.iter().any(|h| h.id == from && h.cordoned));
+        if m.move_failures >= db::LIVE_ATTEMPTS {
+            // Given up: it waits, unless it may be stopped.
+            if may_stop
+                && db::move_gracefully(db, m.id, "live moves failed: moving it gracefully").await?
+            {
+                tracing::info!(machine = %m.id, name = m.name, "live moves failed; moving it gracefully");
+            }
+            continue;
+        }
+        if busy.get(&from).copied().unwrap_or(0) >= opts.parallel.max(1) {
+            let why = format!(
+                "waiting for its host's other live moves (parallel = {})",
+                opts.parallel.max(1)
+            );
+            db::move_waits(db, m.id, &why).await?;
+            out.waiting.push((m.id, why));
+            continue;
+        }
+        let need = Need::live(&m, &source);
+        match choose(&need, &hosts) {
+            Ok(host) => {
+                let node = hosts
+                    .iter()
+                    .find(|h| h.id == host)
+                    .map(|h| h.node.clone())
+                    .unwrap_or_default();
+                if let Some(attempt) =
+                    db::begin_live_move(db, m.id, m.generation, host, &node, opts.max_pause).await?
+                {
+                    tracing::info!(machine = %m.id, name = m.name, from = m.host_node, to = node, %attempt, "live-moving");
+                    place::reserve(&mut hosts, host, &need);
+                    *busy.entry(from).or_default() += 1;
+                    out.moving.push((m.id, host));
+                }
+            }
+            Err(why) => {
+                // Anywhere at all, gracefully?
+                let fits = choose(&Need::moving(&m, from, need.pinned), &hosts).is_ok();
+                if may_stop && !fits && db::stop_unplaceable(db, m.id, &why).await? {
+                    tracing::info!(machine = %m.id, name = m.name, why, "no room for it: stopped");
+                    out.spun_down.push(m.id);
+                } else if may_stop && fits {
+                    db::move_gracefully(db, m.id, &format!("{why}: moving it gracefully")).await?;
+                } else {
+                    db::move_waits(db, m.id, &why).await?;
+                    out.waiting.push((m.id, why));
+                }
+            }
+        }
+    }
 
     // Moves asked for (§13.7): a machine leaves its host only once another
     // has room for it, so it keeps running while it waits.
@@ -223,8 +317,16 @@ async fn place_all(
                 }
             }
             Err(why) => {
-                db::move_waits(db, m.id, &why).await?;
-                out.waiting.push((m.id, why));
+                let may_stop = m.move_allow_stop
+                    || (opts.stop_on_no_capacity
+                        && listed.iter().any(|h| h.id == from && h.cordoned));
+                if may_stop && db::stop_unplaceable(db, m.id, &why).await? {
+                    tracing::info!(machine = %m.id, name = m.name, why, "no room for it: stopped");
+                    out.spun_down.push(m.id);
+                } else {
+                    db::move_waits(db, m.id, &why).await?;
+                    out.waiting.push((m.id, why));
+                }
             }
         }
     }

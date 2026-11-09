@@ -91,12 +91,20 @@ pub enum MachineCmd {
     },
     /// Remount an earlier snapshot, on a new branch (the current one is kept).
     Restore { machine: String, fs_id: String },
-    /// Move it to another host (§13.7): it checkpoints, hands its workspace
-    /// over and boots there. Its own disk stays behind.
+    /// Move it to another host (§9.6, §13.7): live, so it keeps running, its
+    /// memory, disk and workspace carried over in one short pause. A move
+    /// that fails leaves it running here and is tried once more.
     Move {
         machine: String,
         /// The host, by node name (default: any other with room).
         host: Option<String>,
+        /// Checkpoint it, hand its workspace over and boot it there instead:
+        /// its processes restart and its own disk stays behind.
+        #[arg(long)]
+        graceful: bool,
+        /// If live moves fail, move it gracefully.
+        #[arg(long)]
+        allow_stop: bool,
         /// Return once it's asked for, rather than once it runs there.
         #[arg(long)]
         no_wait: bool,
@@ -121,10 +129,19 @@ pub enum HostsCmd {
     Cordon { host: String },
     /// Let machines land on it again.
     Uncordon { host: String },
-    /// Cordon it and move its machines to other hosts, gracefully (§9.6):
-    /// each keeps running until another host has room for it.
+    /// Cordon it and move its machines to other hosts (§9.6): each keeps
+    /// running until another host has room for it, then live-moves there,
+    /// `[machines.drain] parallel` at a time. One that can't live-move holds
+    /// the drain; nothing is stopped without --allow-stop.
     Drain {
         host: String,
+        /// Move them gracefully (checkpointed, booted there) instead.
+        #[arg(long)]
+        graceful: bool,
+        /// A machine that can't live-move moves gracefully, and one with no
+        /// room anywhere is stopped (it resumes on next use).
+        #[arg(long)]
+        allow_stop: bool,
         /// Return once the moves are asked for, rather than once they're done.
         #[arg(long)]
         no_wait: bool,
@@ -199,13 +216,26 @@ fn print_machine(m: &Machine) -> anyhow::Result<()> {
     println!("host         {}", m.node.as_deref().unwrap_or("-"));
     if let Some(mv) = &m.moving {
         println!(
-            "moving       {} -> {}{}",
+            "moving       {} -> {}{}{}",
             mv.from,
             mv.to.as_deref().unwrap_or("?"),
+            if mv.live { " live" } else { "" },
             mv.waiting
                 .as_deref()
                 .map(|w| format!(" ({w})"))
                 .unwrap_or_default()
+        );
+    }
+    if let Some(l) = &m.last_move {
+        println!(
+            "last move    {} -> {} {}",
+            l.from.as_deref().unwrap_or("?"),
+            l.to.as_deref().unwrap_or("?"),
+            match (l.live, l.pause_ms) {
+                (true, Some(p)) => format!("live, paused {p} ms"),
+                (true, None) => "live".into(),
+                (false, _) => "graceful".into(),
+            }
         );
     }
     println!(
@@ -435,6 +465,8 @@ pub async fn machine(session: &Session, cmd: MachineCmd) -> anyhow::Result<()> {
         MachineCmd::Move {
             machine,
             host,
+            graceful,
+            allow_stop,
             no_wait,
             timeout,
         } => {
@@ -444,13 +476,14 @@ pub async fn machine(session: &Session, cmd: MachineCmd) -> anyhow::Result<()> {
                     None,
                     Method::POST,
                     &format!("/v1/machines/{id}/move"),
-                    Some(&json!({ "selector": host })),
+                    Some(&json!({ "selector": host, "graceful": graceful, "allow_stop": allow_stop })),
                 )
                 .await?;
             let from = m.node.clone().unwrap_or_default();
             println!(
-                "{}: moving from {from} to {}",
+                "{}: {} from {from} to {}",
                 m.name,
+                if graceful { "moving" } else { "live-moving" },
                 host.as_deref().unwrap_or("another host")
             );
             if no_wait {
@@ -466,12 +499,34 @@ pub async fn machine(session: &Session, cmd: MachineCmd) -> anyhow::Result<()> {
                     if m.node.as_deref() == Some(from.as_str()) {
                         bail!("{}: still on {from}: its move was called off", m.name);
                     }
+                    let how = match &m.last_move {
+                        Some(l) if l.live => match (l.pause_ms, l.max_pause_ms) {
+                            (Some(p), Some(max)) if p > max => {
+                                format!(" (live, paused {p} ms: more than max_pause, {max} ms)")
+                            }
+                            (Some(p), _) => format!(" (live, paused {p} ms)"),
+                            _ => " (live)".into(),
+                        },
+                        _ => String::new(),
+                    };
                     println!(
-                        "{}: running on {}",
+                        "{}: running on {}{how}",
                         m.name,
                         m.node.as_deref().unwrap_or("-")
                     );
                     return Ok(());
+                }
+                if let Some(mv) = &m.moving
+                    && mv.live
+                    && mv.failures >= 2
+                    && !mv.allow_stop
+                    && !mv.attempting
+                {
+                    bail!(
+                        "{}: still on {from}: {}",
+                        m.name,
+                        mv.waiting.as_deref().unwrap_or("live moves failed")
+                    );
                 }
                 if m.moving.is_none() && m.state != MachineState::Starting {
                     bail!(
@@ -686,23 +741,33 @@ pub async fn hosts(session: &Session, cmd: HostsCmd) -> anyhow::Result<()> {
         }
         HostsCmd::Drain {
             host,
+            graceful,
+            allow_stop,
             no_wait,
             timeout,
         } => {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
             let mut said = std::collections::BTreeMap::new();
+            let body = json!({ "graceful": graceful, "allow_stop": allow_stop });
             loop {
                 // Idempotent: each call reports what's left.
                 let d: HostDrain = session
-                    .call(None, Method::POST, &format!("/v1/hosts/{host}/drain"), None)
+                    .call(
+                        None,
+                        Method::POST,
+                        &format!("/v1/hosts/{host}/drain"),
+                        Some(&body),
+                    )
                     .await?;
                 for m in &d.moving {
                     let mv = m.moving.as_ref();
+                    let live = mv.is_some_and(|v| v.live);
                     let line = match (
                         mv.and_then(|v| v.to.as_deref()),
                         mv.and_then(|v| v.waiting.as_deref()),
                     ) {
                         (_, Some(w)) => format!("waiting: {w}"),
+                        (Some(to), None) if live => format!("live-moving to {to}"),
                         (Some(to), None) => format!("moving to {to}"),
                         (None, None) => "moving".into(),
                     };

@@ -19,6 +19,7 @@ pub mod guest;
 pub mod hooks;
 pub mod host_api;
 pub mod inventory;
+pub mod migrate;
 pub mod net;
 pub mod proof;
 pub mod scrub;
@@ -358,13 +359,20 @@ mod linux {
         .context("binding iroh endpoint")?;
         let router = iroh::serve(
             endpoint.clone(),
-            vec![(
-                HOST_ALPN,
-                Handler::Router(host_api::router(manager.clone())),
-            )],
+            vec![
+                (
+                    HOST_ALPN,
+                    Handler::Router(host_api::router(manager.clone())),
+                ),
+                (
+                    anastro_agent_proto::MIGRATE_ALPN,
+                    Handler::Router(migrate::router(manager.clone())),
+                ),
+            ],
             Some(enrolled),
         );
-        tracing::info!(addr = %args.iroh_listen, "host agent serving anastro/host/1");
+        manager.set_dialer(Arc::new(migrate::Iroh(endpoint.clone())));
+        tracing::info!(addr = %args.iroh_listen, "host agent serving anastro/host/1 and anastro/migrate/1");
         serve_upstream(
             &args.upstream_socket,
             upstream::Upstream::new(endpoint.clone(), args.proof.clone()),

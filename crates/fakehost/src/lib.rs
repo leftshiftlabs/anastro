@@ -20,8 +20,9 @@ use std::sync::{Arc, Mutex};
 use anastro_agent_proto::dwfsd::{DiffRequest, ReadRequest};
 use anastro_agent_proto::{
     CheckpointLink, CheckpointRequest, DesiredState, Environment, ExecEvent, ExecRequest,
-    Heartbeat, HeartbeatResponse, Inventory, MachineSpec, ObservedMachine, ObservedState,
-    RegisterRequest, RegisterResponse, Resources, SignalRequest, node_proof_message,
+    Heartbeat, HeartbeatResponse, Inventory, MachineSpec, MigrateOut, MigrationOutcome,
+    MigrationReport, ObservedMachine, ObservedState, RegisterRequest, RegisterResponse, Resources,
+    SignalRequest, node_proof_message,
 };
 use anastro_api::agent::{HostLink, Io};
 use anastro_api_types::machines::{FsDiff, FsEntry, FsKind};
@@ -89,6 +90,10 @@ struct Inner {
     /// Answer checkpoints with this error instead.
     refuse_checkpoints: Option<String>,
     diffs: Vec<DiffRequest>,
+    /// Live moves out the last heartbeat asked for (§9.6), by machine.
+    live_moves: BTreeMap<Uuid, MigrateOut>,
+    /// And how they ended, reported from then on.
+    migrations: BTreeMap<Uuid, MigrationReport>,
 }
 
 /// One fake host agent on one node.
@@ -242,6 +247,7 @@ impl FakeHost {
                         ip: (m.state == ObservedState::Running).then(|| "10.200.0.2".into()),
                         last_activity: m.last_activity,
                         error: (m.state == ObservedState::Failed).then(|| "fake failure".into()),
+                        migration: inner.migrations.get(id).cloned(),
                     })
                     .collect(),
                 free: Resources {
@@ -269,7 +275,16 @@ impl FakeHost {
         let mut inner = self.inner.lock().unwrap();
         inner.trusted = resp.trusted.clone();
         let mut machines = BTreeMap::new();
+        inner.live_moves = resp
+            .desired
+            .iter()
+            .filter_map(|d| Some((d.machine_id, d.migrate.clone()?)))
+            .collect();
         for d in &resp.desired {
+            if d.incoming.is_some() {
+                // Taken in only once the source says it's done.
+                continue;
+            }
             let fail = inner.fail.contains(&d.machine_id);
             let state = match d.state {
                 DesiredState::Running if fail => ObservedState::Failed,
@@ -366,6 +381,65 @@ impl FakeHost {
     }
 
     /// The workspace mounted for a machine.
+    /// The live moves out of here the last heartbeat asked for.
+    pub fn live_moves(&self) -> BTreeMap<Uuid, MigrateOut> {
+        self.inner.lock().unwrap().live_moves.clone()
+    }
+
+    /// Finish the live move asked for `machine`: its workspace handed over
+    /// (checkpointed and released, as in the pause) and the move reported
+    /// done at the next heartbeat.
+    pub async fn finish_live_move(&self, machine: Uuid, pause_ms: u64) -> anyhow::Result<()> {
+        let (out, mount) = {
+            let mut inner = self.inner.lock().unwrap();
+            let out = inner
+                .live_moves
+                .get(&machine)
+                .cloned()
+                .context("no live move asked for")?;
+            (out, inner.mounts.remove(&machine))
+        };
+        if let (Some(d), Some(m)) = (&self.dwfsd, mount) {
+            let seq = self.next_seq();
+            d.unmount(m, seq).await?;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.migrations.insert(
+            machine,
+            MigrationReport {
+                attempt: out.attempt,
+                outcome: MigrationOutcome::Done {
+                    pause_ms: Some(pause_ms),
+                },
+            },
+        );
+        if let Some(m) = inner.machines.get_mut(&machine) {
+            m.state = ObservedState::Stopped;
+        }
+        Ok(())
+    }
+
+    /// Fail the live move asked for `machine`: it runs on here.
+    pub fn fail_live_move(&self, machine: Uuid, error: &str) -> anyhow::Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        let out = inner
+            .live_moves
+            .get(&machine)
+            .cloned()
+            .context("no live move asked for")?;
+        inner.migrations.insert(
+            machine,
+            MigrationReport {
+                attempt: out.attempt,
+                outcome: MigrationOutcome::Failed {
+                    error: error.into(),
+                    restarted: false,
+                },
+            },
+        );
+        Ok(())
+    }
+
     pub fn mount(&self, machine: Uuid) -> Option<dwfsd::FakeMount> {
         self.inner.lock().unwrap().mounts.get(&machine).cloned()
     }
@@ -736,5 +810,6 @@ pub fn spec(name: &str) -> MachineSpec {
         environment: Environment::Base,
         env: BTreeMap::new(),
         workspace: None,
+        slot: None,
     }
 }

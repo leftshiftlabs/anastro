@@ -12,7 +12,7 @@ use anastro_agent_proto as proto;
 use anastro_api_types::Problem;
 use anastro_api_types::machines::{
     AttachMachine, Checkpoint, CreateMachine, Creator, CreatorKind, DesiredMachineState,
-    Environment, HistoryQuery, Machine, MachineMove, MachineQuery, MachineResources,
+    Environment, HistoryQuery, LastMove, Machine, MachineMove, MachineQuery, MachineResources,
     MachineSnapshot, MachineState, MoveMachine, RestoreMachine,
 };
 use anastro_db::Db;
@@ -55,6 +55,7 @@ pub fn router() -> OpenApiRouter<AppState> {
 }
 
 pub(super) fn machine(m: db::Machine) -> Machine {
+    let live = m.live_move();
     let environment = match serde_json::from_value(m.environment) {
         Ok(proto::Environment::Nix { flake }) => Environment::Nix { flake },
         _ => Environment::Base,
@@ -101,8 +102,24 @@ pub(super) fn machine(m: db::Machine) -> Machine {
             from,
             to: m.move_to_node,
             waiting: m.move_waiting,
+            live,
+            attempting: m.move_attempt.is_some(),
+            failures: m.move_failures.max(0) as u32,
+            allow_stop: m.move_allow_stop,
         }),
+        last_move: m.last_move.as_ref().and_then(last_move),
     }
+}
+
+fn last_move(v: &serde_json::Value) -> Option<LastMove> {
+    Some(LastMove {
+        live: v.get("live")?.as_bool()?,
+        from: v.get("from").and_then(|f| f.as_str()).map(str::to_owned),
+        to: v.get("to").and_then(|f| f.as_str()).map(str::to_owned),
+        pause_ms: v.get("pause_ms").and_then(|p| p.as_u64()),
+        max_pause_ms: v.get("max_pause_ms").and_then(|p| p.as_u64()),
+        at: time::OffsetDateTime::from_unix_timestamp(v.get("at")?.as_i64()?).ok()?,
+    })
 }
 
 pub(super) fn state(s: &str) -> MachineState {
@@ -811,12 +828,17 @@ pub(super) async fn restore_onto(
 
 /// Move a running machine to another host (`Machine.Move`, §13.7): to the
 /// host `selector` names, or wherever the scheduler finds room. It keeps
-/// running where it is until a host has room for it; then its host
-/// checkpoints it, stops it and hands its workspace over (the lease is
-/// released, and the new host takes it under a new epoch), and it boots on
-/// the new host from its head. What's outside its workspace (its own disk)
-/// stays behind and goes with the old host's copy. `moving` says how far it
-/// got. Asking again while it waits names another host.
+/// running where it is until a host has room for it. A live move (the
+/// default, §9.6) then copies its memory and its own disk to the new host
+/// while it runs, and in one pause hands over the rest and its workspace
+/// (the lease is released, and the new host takes it under a new epoch):
+/// its processes, open files and address carry on there. A move that fails
+/// leaves it running where it was and is tried once more; then it waits,
+/// unless `allow_stop` lets it move gracefully. A graceful move checkpoints
+/// it, stops it and hands its workspace over, and it boots on the new host
+/// from its head; its own disk stays behind and goes with the old host's
+/// copy. `moving` says how far it got, `last_move` how it went. Asking again
+/// while it waits names another host, or tries a live move that gave up.
 #[utoipa::path(
     post,
     path = "/v1/machines/{id}/move",
@@ -853,7 +875,12 @@ async fn move_machine(
                 .id,
         ),
     };
-    transition(db::request_move(db, id, to, &principal.subject()).await?)
+    let opts = db::MoveOptions {
+        to,
+        graceful: req.graceful,
+        allow_stop: req.allow_stop,
+    };
+    transition(db::request_move(db, id, opts, &principal.subject()).await?)
 }
 /// A new machine for `thread` with `from`'s settings and `snapshot`'s files
 /// (§14.7: a fork's copies, and a rollback's machines that went elsewhere):

@@ -142,6 +142,67 @@ async fn checkpoints_upload_in_order_and_mount_elsewhere() {
     assert_eq!(read(vol, "big").await, big);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_move_hands_the_workspace_over_in_its_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(&dir.path().join("bucket"));
+    let host_a = Runner::new(
+        fake.clone(),
+        Arc::new(Direct),
+        settings(&dir.path().join("a")),
+    );
+    let machine = Uuid::new_v4();
+    host_a.mount(machine, req(&fake, dir.path())).await.unwrap();
+    let vol = host_a.volume(machine).unwrap();
+    write(vol.clone(), "a.txt", b"before").await;
+
+    // While it runs: everything so far Portable, the lease kept.
+    let first = host_a.handover(machine, false).await.unwrap();
+    let head = first.head.clone().unwrap();
+    assert!(fake.portable(&head));
+    assert!(!fake.released());
+    write(vol.clone(), "b.txt", b"in the last round").await;
+
+    // In the pause: the rest sealed, committed and uploaded, then the lease
+    // goes, and the mount turns read-only.
+    let last = host_a.handover(machine, true).await.unwrap();
+    let head = last.head.clone().unwrap();
+    assert_ne!(Some(&head), first.head.as_ref());
+    assert!(fake.portable(&head), "Portable before the lease goes");
+    assert!(fake.released());
+    let m = host_a.get(machine).unwrap();
+    assert!(m.handed_over && m.paused);
+    assert!(vol.is_read_only());
+    assert_eq!(
+        host_a.checkpoint(machine, None).await.unwrap_err().status,
+        StatusCode::CONFLICT
+    );
+    // Again: nothing more to do.
+    assert_eq!(
+        host_a.handover(machine, true).await.unwrap().head,
+        Some(head.clone())
+    );
+
+    // The target mounts what the pause sealed, under a new epoch.
+    let host_b = Runner::new(
+        fake.clone(),
+        Arc::new(Direct),
+        settings(&dir.path().join("b")),
+    );
+    let mb = host_b
+        .mount(machine, req(&fake, &dir.path().join("b")))
+        .await
+        .unwrap();
+    assert_eq!((mb.epoch, mb.head.as_deref()), (2, Some(head.as_str())));
+    let vb = host_b.volume(machine).unwrap();
+    assert_eq!(read(vb.clone(), "b.txt").await, b"in the last round");
+
+    // The old host's mount goes without a checkpoint or a second release.
+    assert!(host_a.unmount(machine, true).await.unwrap().is_none());
+    assert!(host_a.list().is_empty());
+    assert_eq!(fake.head().as_deref(), Some(head.as_str()));
+}
+
 fn files(dir: &std::path::Path) -> usize {
     std::fs::read_dir(dir).map_or(0, |d| {
         d.flatten()

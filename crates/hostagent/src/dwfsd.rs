@@ -5,7 +5,9 @@
 use std::path::PathBuf;
 
 use anastro_agent_proto::Checkpointed;
-use anastro_agent_proto::dwfsd::{CheckpointMount, DiffRequest, Mount, MountRequest, ReadRequest};
+use anastro_agent_proto::dwfsd::{
+    CheckpointMount, DiffRequest, HandedOver, Handover, Mount, MountRequest, ReadRequest,
+};
 use anyhow::Context;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -159,6 +161,21 @@ impl Dwfsd {
         Ok(self.call(Method::POST, "/v1/read", Some(body)).await?.1)
     }
 
+    /// Hand the workspace over for a live move (§9.6): without `release`,
+    /// everything Portable while the machine runs; with it, in the pause,
+    /// the rest too and the lease released.
+    pub async fn handover(&self, machine: Uuid, release: bool) -> Result<HandedOver, Refused> {
+        let body = serde_json::to_vec(&Handover { release }).expect("serializes");
+        let (_, b) = self
+            .call(
+                Method::POST,
+                &format!("/v1/mounts/{machine}/handover"),
+                Some(body),
+            )
+            .await?;
+        Self::parse(&b)
+    }
+
     /// Unmount (checkpointing first, with `checkpoint`); `dwfsd` lets the
     /// lease go once its uploads are done.
     pub async fn unmount(
@@ -230,6 +247,7 @@ pub mod fake {
             .route("/v1/mounts", get(list))
             .route("/v1/mounts/{m}", get(one).put(mount).delete(unmount))
             .route("/v1/mounts/{m}/checkpoint", post(checkpoint))
+            .route("/v1/mounts/{m}/handover", post(handover))
             .route("/v1/diff", post(diff))
             .with_state(fake.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -274,12 +292,37 @@ pub mod fake {
                     session: Uuid::new_v4(),
                     paused: false,
                     fenced: false,
+                    handed_over: false,
                 },
                 req.path.clone(),
             )
         });
         std::fs::create_dir_all(&req.path).unwrap();
         Json(entry.0.clone())
+    }
+
+    async fn handover(
+        State(f): State<Arc<Fake>>,
+        UrlPath(m): UrlPath<Uuid>,
+        Json(req): Json<anastro_agent_proto::dwfsd::Handover>,
+    ) -> Response {
+        f.calls
+            .lock()
+            .unwrap()
+            .push(format!("handover release={}", req.release));
+        let mut mounts = f.mounts.lock().unwrap();
+        let Some(mount) = mounts.get_mut(&m) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if req.release {
+            mount.0.handed_over = true;
+            mount.0.paused = true;
+        }
+        Json(anastro_agent_proto::dwfsd::HandedOver {
+            head: Some("s-moved".into()),
+            ms: 1,
+        })
+        .into_response()
     }
 
     async fn checkpoint(
