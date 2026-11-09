@@ -4,8 +4,8 @@
 use std::process::ExitCode;
 
 use anastro_api_types::machines::{
-    BashEvent, BashResult, Checkpoint, CreateMachine, Environment, Host, HostDrain, Machine,
-    MachineSnapshot, MachineState, OutputStream,
+    BashEvent, BashResult, Checkpoint, CreateMachine, Environment, Host, HostDrain, HostRebalance,
+    Machine, MachineSnapshot, MachineState, OutputStream,
 };
 use anastro_iroh_transport::{API_ALPN, Method, build, header};
 use anyhow::{Context as _, bail};
@@ -149,6 +149,88 @@ pub enum HostsCmd {
         #[arg(long, default_value_t = 1800)]
         timeout: u64,
     },
+    /// Even out the hosts (§9.6): live-move machines, `[machines.drain]
+    /// parallel` at a time per host, until no host's load is more than one
+    /// machine's share above the mean.
+    Rebalance {
+        /// Return once it's asked for, rather than once it's done.
+        #[arg(long)]
+        no_wait: bool,
+        /// How long to wait for it to finish, in seconds.
+        #[arg(long, default_value_t = 1800)]
+        timeout: u64,
+    },
+}
+
+/// Rebalance the hosts (§9.6, `POST /v1/hosts/rebalance`), printing each
+/// move as it goes, and with `wait`, wait up to that long for it to finish
+/// (an error after). A rollout calls it after its last node with
+/// `after_rollout`: then nothing moves with `[machines.drain] rebalance =
+/// false`. Asking while a rebalance is under way follows that one.
+pub async fn rebalance(
+    session: &Session,
+    after_rollout: bool,
+    wait: Option<std::time::Duration>,
+) -> anyhow::Result<HostRebalance> {
+    let body = json!({ "after_rollout": after_rollout });
+    let mut r: HostRebalance = session
+        .call(None, Method::POST, "/v1/hosts/rebalance", Some(&body))
+        .await?;
+    let deadline = wait.map(|w| std::time::Instant::now() + w);
+    let mut said = std::collections::BTreeMap::new();
+    loop {
+        let lines = r
+            .moving
+            .iter()
+            .map(|m| (m, format!("live-moving from {} to {}", m.from, m.to)))
+            .chain(
+                r.moved
+                    .iter()
+                    .map(|m| (m, format!("moved from {} to {}", m.from, m.to))),
+            )
+            .chain(r.skipped.iter().map(|m| {
+                let why = m.reason.as_deref().unwrap_or("");
+                (m, format!("stays on {}: {why}", m.from))
+            }));
+        for (m, line) in lines {
+            if said.get(&m.machine) != Some(&line) {
+                println!("{}: {line}", m.name);
+                said.insert(m.machine, line);
+            }
+        }
+        if r.finished_at.is_some() {
+            match (&r.note, r.moved.len()) {
+                (Some(note), _) => println!("rebalance: nothing moved ({note})"),
+                (None, 0) => println!("rebalance: the hosts are balanced; nothing moved"),
+                (None, n) => println!("rebalance: done, {n} machines moved"),
+            }
+            return Ok(r);
+        }
+        let Some(deadline) = deadline else {
+            println!(
+                "rebalance: {} machines moving, {} more planned",
+                r.moving.len(),
+                r.planned.len()
+            );
+            return Ok(r);
+        };
+        if std::time::Instant::now() > deadline {
+            bail!(
+                "rebalance: not done in time; {} machines moving, {} more planned",
+                r.moving.len(),
+                r.planned.len()
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        r = session
+            .call(
+                None,
+                Method::GET,
+                &format!("/v1/hosts/rebalance/{}", r.id),
+                None,
+            )
+            .await?;
+    }
 }
 
 fn size(s: &str) -> Result<u64, String> {
@@ -807,6 +889,10 @@ pub async fn hosts(session: &Session, cmd: HostsCmd) -> anyhow::Result<()> {
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             }
+        }
+        HostsCmd::Rebalance { no_wait, timeout } => {
+            let wait = (!no_wait).then(|| std::time::Duration::from_secs(timeout));
+            rebalance(session, false, wait).await?;
         }
     }
     Ok(())

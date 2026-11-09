@@ -492,6 +492,50 @@ pub struct Unmovable {
     pub reason: String,
 }
 
+/// `POST /v1/hosts/rebalance`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct RebalanceHosts {
+    /// A rollout asks, after its last node: with `[machines.drain]
+    /// rebalance = false` nothing moves.
+    #[serde(default)]
+    pub after_rollout: bool,
+}
+
+/// A rebalance (§9.6): `schedd` live-moves machines, `parallel` at a time
+/// per host, until no host's load is more than one machine's share above
+/// its migration group's mean. It's done once `finished_at` is set.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct HostRebalance {
+    pub id: Uuid,
+    pub after_rollout: bool,
+    #[serde(with = "time::serde::rfc3339")]
+    pub requested_at: OffsetDateTime,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub finished_at: Option<OffsetDateTime>,
+    /// Why it ended without moving anything, if it did.
+    pub note: Option<String>,
+    /// Moves `schedd` will ask for once their hosts have fewer than
+    /// `parallel` under way, as it last planned them.
+    pub planned: Vec<RebalanceMove>,
+    /// Asked for, and on their way.
+    pub moving: Vec<RebalanceMove>,
+    pub moved: Vec<RebalanceMove>,
+    /// Moves that didn't happen, each with why; the machine runs on where
+    /// it was.
+    pub skipped: Vec<RebalanceMove>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RebalanceMove {
+    pub machine: Uuid,
+    pub name: String,
+    /// Nodes.
+    pub from: String,
+    pub to: String,
+    pub memory_bytes: u64,
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Host {
     pub id: Uuid,

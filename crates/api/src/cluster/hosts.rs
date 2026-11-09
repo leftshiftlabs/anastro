@@ -2,7 +2,8 @@
 
 use anastro_api_types::Problem;
 use anastro_api_types::machines::{
-    DrainHost, Host, HostDrain, HostInventory, HostState, MachineResources, Unmovable,
+    DrainHost, Host, HostDrain, HostInventory, HostRebalance, HostState, MachineResources,
+    RebalanceHosts, RebalanceMove, Unmovable,
 };
 use anastro_db::Db;
 use anastro_db::machines as db;
@@ -23,6 +24,8 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(cordon_host))
         .routes(routes!(uncordon_host))
         .routes(routes!(drain_host))
+        .routes(routes!(rebalance_hosts))
+        .routes(routes!(get_rebalance))
 }
 
 pub(super) fn host(h: db::Host, single_node: bool) -> Host {
@@ -199,6 +202,103 @@ async fn drain_host(
             })
             .collect(),
     }))
+}
+
+/// Rebalance the hosts (§9.6): `schedd` live-moves machines, `parallel` at
+/// a time per host, until no host's load (the memory of the machines it
+/// runs, as a share of its own) is more than one machine's share above its
+/// migration group's mean. Only machines with a workspace and no bash call
+/// under way move, each at most once, within the rules of any live move.
+/// One rebalance at a time: asking while one is under way reports on it.
+#[utoipa::path(
+    post,
+    path = "/v1/hosts/rebalance",
+    tag = "hosts",
+    operation_id = "rebalance_hosts",
+    extensions(("x-roles" = json!(["cluster:operator"]))),
+    request_body(content = Option<RebalanceHosts>, description = "Default: an operator's, which always runs"),
+    responses((status = 200, body = HostRebalance))
+)]
+async fn rebalance_hosts(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    body: Option<Json<RebalanceHosts>>,
+) -> Result<Json<HostRebalance>, ApiError> {
+    let db = database(&state)?;
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let r = db::request_rebalance(db, req.after_rollout, &principal.subject()).await?;
+    Ok(Json(rebalance(db, r).await?))
+}
+
+/// How far a rebalance got.
+#[utoipa::path(
+    get,
+    path = "/v1/hosts/rebalance/{id}",
+    tag = "hosts",
+    operation_id = "get_rebalance",
+    extensions(("x-roles" = json!(["cluster:viewer"]))),
+    params(("id" = Uuid, Path, description = "The rebalance's ID")),
+    responses((status = 200, body = HostRebalance), (status = 404, body = Problem))
+)]
+async fn get_rebalance(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<HostRebalance>, ApiError> {
+    let db = database(&state)?;
+    let r = db::get_rebalance(db, id)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("no rebalance {id}")))?;
+    Ok(Json(rebalance(db, r).await?))
+}
+
+async fn rebalance(db: &Db, r: db::Rebalance) -> Result<HostRebalance, ApiError> {
+    #[derive(serde::Deserialize)]
+    struct Planned {
+        machine: Uuid,
+        name: String,
+        from_node: String,
+        to_node: String,
+        memory_bytes: i64,
+    }
+    let planned = serde_json::from_value::<Vec<Planned>>(r.planned)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| RebalanceMove {
+            machine: p.machine,
+            name: p.name,
+            from: p.from_node,
+            to: p.to_node,
+            memory_bytes: p.memory_bytes.max(0) as u64,
+            reason: None,
+        })
+        .collect();
+    let (mut moving, mut moved, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
+    for m in db::rebalance_moves(db, r.id).await? {
+        let out = match m.state.as_str() {
+            "moving" => &mut moving,
+            "moved" => &mut moved,
+            _ => &mut skipped,
+        };
+        out.push(RebalanceMove {
+            machine: m.machine_id,
+            name: m.name,
+            from: m.from_node,
+            to: m.to_node,
+            memory_bytes: m.memory_bytes.max(0) as u64,
+            reason: m.why,
+        });
+    }
+    Ok(HostRebalance {
+        id: r.id,
+        after_rollout: r.after_rollout,
+        requested_at: r.requested_at,
+        finished_at: r.finished_at,
+        note: r.note,
+        planned,
+        moving,
+        moved,
+        skipped,
+    })
 }
 
 async fn set_cordon(
