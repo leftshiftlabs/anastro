@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# netwatch 0.19.3 with a failed rebind retried (crates/netwatch/src/udp.rs,
+# `UdpSocket::rebind`), not ours to lint or test.
+exclude = ["crates/netwatch"]
 
 [workspace.package]
 version = "0.1.0"
@@ -63,3 +66,6 @@ all = { level = "warn", priority = -1 }
 [profile.release]
 lto = true
 codegen-units = 1
+
+[patch.crates-io]
+netwatch = { path = "crates/netwatch" }

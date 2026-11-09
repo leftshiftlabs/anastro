@@ -76,6 +76,13 @@ const FRAME: usize = 1 << 20;
 const MAX_FRAME: usize = 16 << 20;
 /// How long the target has to take the workspace, in the pause.
 const HANDOVER: Duration = Duration::from_secs(60);
+/// How long the target waits to hear of a move the source asks for: a
+/// heartbeat or two.
+const EXPECT: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(30)
+};
 
 /// Cloud Hypervisor's migration commands (`vm-migration`'s protocol: a
 /// 16-byte request, `u16` command and `u64` payload length, little-endian;
@@ -911,22 +918,37 @@ pub async fn prepare(
     id: Uuid,
     hello: Hello,
 ) -> Result<Incoming, (StatusCode, String)> {
-    let m = mgr.get(id).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            format!("no move of {id} to this host"),
-        )
-    })?;
-    let op = m.op().lock_owned().await;
-    let r = m.record();
-    match &r.incoming {
-        Some(i) if i.attempt == hello.attempt && i.from == from => {}
-        _ => {
-            return Err((
-                StatusCode::FORBIDDEN,
-                format!("this host expects no such move of {id} from {from}"),
-            ));
+    // The source may hear of the move a heartbeat before this host does.
+    let expected = |m: &Machine| {
+        m.record()
+            .incoming
+            .is_some_and(|i| i.attempt == hello.attempt && i.from == from)
+    };
+    let deadline = Instant::now() + EXPECT;
+    let m = loop {
+        match mgr.get(id) {
+            Some(m) if expected(&m) => break m,
+            found if Instant::now() > deadline => {
+                return Err(match found {
+                    None => (
+                        StatusCode::NOT_FOUND,
+                        format!("no move of {id} to this host"),
+                    ),
+                    Some(_) => (
+                        StatusCode::FORBIDDEN,
+                        format!("this host expects no such move of {id} from {from}"),
+                    ),
+                });
+            }
+            _ => tokio::time::sleep(Duration::from_millis(250)).await,
         }
+    };
+    let op = m.op().lock_owned().await;
+    if !expected(&m) {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("the move of {id} here was called off"),
+        ));
     }
     let conflict = |d: String| (StatusCode::CONFLICT, d);
     if hello.dir.as_path() != m.dir() {
@@ -1085,11 +1107,34 @@ impl Incoming {
             })
         };
         let disk = Arc::new(File::options().write(true).open(m.disk())?);
+        // Frames come off the stream in a task of their own: a read cut
+        // short when Cloud Hypervisor finishes would lose the frame it was
+        // halfway through (the source's last word, the pause).
+        let (frames_tx, mut frames) = mpsc::channel::<io::Result<Frame>>(16);
+        let reader = tokio::spawn(async move {
+            loop {
+                let f = read_frame(&mut rd).await.transpose();
+                let end = !matches!(f, Some(Ok(_)));
+                if let Some(f) = f
+                    && frames_tx.send(f).await.is_err()
+                {
+                    return;
+                }
+                if end {
+                    return;
+                }
+            }
+        });
+        let mut pause_ms = None;
         let result = loop {
             tokio::select! {
                 r = &mut self.receive => break r.context("receiving")?,
-                f = read_frame(&mut rd) => match f.context("reading from the source")? {
+                f = frames.recv() => match f.transpose().context("reading from the source")? {
+                    // Done: its Cloud Hypervisor has the answer to `Complete`,
+                    // and this one is about to answer the API.
+                    None if pause_ms.is_some() => break (&mut self.receive).await.context("receiving")?,
                     None => bail!("the source went away"),
+                    Some(Frame::Ctl(Ctl::Done { pause_ms: p })) => pause_ms = Some(p),
                     Some(Frame::Ch(b)) => ch_wr.write_all(&b).await?,
                     Some(Frame::Disk { offset, data }) => {
                         let disk = disk.clone();
@@ -1115,10 +1160,9 @@ impl Incoming {
         // Its last answers reach the source before the stream ends, and the
         // source says how long the pause was.
         let _ = tokio::time::timeout(Duration::from_secs(5), up).await;
-        let mut pause_ms = None;
-        if result.is_ok() {
+        if result.is_ok() && pause_ms.is_none() {
             let _ = tokio::time::timeout(Duration::from_secs(5), async {
-                while let Ok(Some(f)) = read_frame(&mut rd).await {
+                while let Some(Ok(f)) = frames.recv().await {
                     if let Frame::Ctl(Ctl::Done { pause_ms: p }) = f {
                         pause_ms = Some(p);
                         break;
@@ -1127,6 +1171,7 @@ impl Incoming {
             })
             .await;
         }
+        reader.abort();
         let _ = wr.lock().await.shutdown().await;
         result
             .map(|()| pause_ms)
@@ -1177,10 +1222,10 @@ mod tests {
                 let mut hello = hello.clone();
                 hello.dir = self
                     .target
-                    .get(machine)
-                    .context("no record")?
-                    .dir()
-                    .to_owned();
+                    .settings()
+                    .vm_dir
+                    .join("machines")
+                    .join(machine.to_string());
                 let incoming = prepare(&self.target, &self.from, machine, hello)
                     .await
                     .map_err(|(s, d)| anyhow::anyhow!("{s}: {d}"))?;
@@ -1254,7 +1299,14 @@ mod tests {
             }),
             ..run.clone()
         };
-        b.manager.converge(vec![incoming.clone()]);
+        // The target hears of it a little after the source.
+        tokio::spawn({
+            let (b, incoming) = (b.manager.clone(), incoming.clone());
+            async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                b.converge(vec![incoming]);
+            }
+        });
         let out = anastro_agent_proto::DesiredMachine {
             migrate: Some(MigrateOut {
                 attempt,

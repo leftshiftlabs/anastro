@@ -218,6 +218,7 @@ mod linux {
             }
             command(Command::new("ip").args(["link", "set", br, "address", super::BRIDGE_MAC]))
                 .await?;
+            no_link_local(br).await?;
             command(Command::new("ip").args(["link", "set", br, "up"])).await?;
             std::fs::write("/proc/sys/net/ipv4/ip_forward", "1\n")?;
             Ok(())
@@ -234,6 +235,7 @@ mod linux {
                 }
                 command(&mut cmd).await?;
             }
+            no_link_local(tap).await?;
             command(Command::new("ip").args(["link", "set", tap, "master", &self.bridge])).await?;
             command(Command::new("bridge").args(["link", "set", "dev", tap, "isolated", "on"]))
                 .await?;
@@ -274,6 +276,22 @@ mod linux {
                 .await
                 .is_ok_and(|o| o.status.success())
         }
+    }
+
+    /// No IPv6 link-local address on `link` (machines are IPv4 only). One
+    /// would be a new address on the host each time a machine starts or
+    /// moves, which every iroh endpoint on the host takes for a major
+    /// network change and rebinds its UDP socket for.
+    async fn no_link_local(link: &str) -> anyhow::Result<()> {
+        let set = Command::new("ip")
+            .args(["link", "set", "dev", link, "addrgenmode", "none"])
+            .output()
+            .await?;
+        // Without IPv6 there's no address to keep off.
+        if !set.status.success() {
+            tracing::debug!(link, error = %String::from_utf8_lossy(&set.stderr).trim(), "addrgenmode none");
+        }
+        Ok(())
     }
 
     async fn link_exists(name: &str) -> bool {
