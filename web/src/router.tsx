@@ -18,7 +18,7 @@ import { Machines, type MachinesSearch } from "./routes/machines";
 import { Enroll } from "./routes/enroll";
 import { Fleet } from "./routes/ops";
 import { Settings } from "./routes/settings";
-import { SignIn } from "./routes/sign-in";
+import { SignIn, SignInFinish } from "./routes/sign-in";
 import { ThreadView } from "./routes/thread";
 
 type Context = { queryClient: QueryClient };
@@ -40,8 +40,20 @@ const signInRoute = createRoute({
   },
 });
 
+// Where the OIDC callback hands a sign-in to, signed in (as anyone) or not.
+const signInFinishRoute = createRoute({ getParentRoute: () => rootRoute, path: "/sign-in/finish", component: SignInFinish });
+
 // Invite and recovery links (§18.3), signed in or not.
-const enrollRoute = createRoute({ getParentRoute: () => rootRoute, path: "/enroll", component: Enroll });
+const enrollRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/enroll",
+  validateSearch: (s: Record<string, unknown>): { auth_error?: string } => ({
+    auth_error: typeof s.auth_error === "string" ? s.auth_error : undefined,
+  }),
+  component: function EnrollPage() {
+    return <Enroll error={enrollRoute.useSearch().auth_error} />;
+  },
+});
 
 // Everything else needs a signed-in user (§18.2).
 const appRoute = createRoute({
@@ -121,6 +133,7 @@ function Failed({ error, reset }: { error: unknown; reset(): void }) {
 
 const routeTree = rootRoute.addChildren([
   signInRoute,
+  signInFinishRoute,
   enrollRoute,
   appRoute.addChildren([homeRoute, projectRoute, threadRoute, machinesRoute, fleetRoute, settingsRoute]),
 ]);

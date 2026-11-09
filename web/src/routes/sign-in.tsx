@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import { KeyRound } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
@@ -32,7 +32,21 @@ export function SignIn({ error }: { error?: string }) {
     onSuccess: signedIn,
   });
   const oidc = useMutation({ mutationFn: (provider: string) => startOidc(provider, "sign-in", browserName()) });
-  const failed = passkey.error && !cancelled(passkey.error) ? passkey.error : oidc.error;
+  const viaAccess = () => call(api.POST("/v1/auth/cloudflare-access/sign-in", { body: { name: browserName() } }));
+  const access = useMutation({ mutationFn: viaAccess, onSuccess: signedIn });
+  // Behind Cloudflare Access, try it once by itself, quietly.
+  const done = useRef(signedIn);
+  done.current = signedIn;
+  const triedAccess = useRef(false);
+  useEffect(() => {
+    if (!m?.cloudflare_access || triedAccess.current) return;
+    triedAccess.current = true;
+    viaAccess().then(
+      () => done.current(),
+      () => {},
+    );
+  }, [m?.cloudflare_access]);
+  const failed = passkey.error && !cancelled(passkey.error) ? passkey.error : (oidc.error ?? access.error);
 
   return (
     <div className="flex h-dvh items-center justify-center">
@@ -43,7 +57,7 @@ export function SignIn({ error }: { error?: string }) {
             {error}
           </p>
         )}
-        {m && (m.passkeys || m.oidc.length > 0) && (
+        {m && (m.passkeys || m.oidc.length > 0 || m.cloudflare_access) && (
           <div className="space-y-2">
             {m.passkeys && passkeysSupported() && (
               <Button
@@ -65,10 +79,65 @@ export function SignIn({ error }: { error?: string }) {
                 Continue with {providerLabel(p.name)}
               </Button>
             ))}
+            {m.cloudflare_access && (
+              <Button className="w-full justify-center" disabled={access.isPending} onClick={() => access.mutate()}>
+                Continue with Cloudflare Access
+              </Button>
+            )}
             {failed && <p className="text-xs text-red-400">{errorMessage(failed)}</p>}
           </div>
         )}
         <DeviceCode onSignedIn={signedIn} />
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Where the OIDC callback sends the browser: the provider's redirect can't
+ * carry this origin's session cookie, so this same-origin request finishes
+ * the sign-in, replacing any session the browser had (§18.2).
+ */
+export function SignInFinish() {
+  const qc = useQueryClient();
+  const router = useRouter();
+  const finish = useMutation({
+    mutationFn: () => call(api.POST("/v1/auth/oidc/finish")),
+    onSuccess: ({ return_to }) => {
+      // Everything cached so far was read as someone else, or nobody.
+      qc.removeQueries();
+      // An invite accepted with OIDC is used up.
+      try {
+        window.sessionStorage.removeItem("anastro_enroll_token");
+      } catch {
+        // Nothing kept.
+      }
+      router.history.replace(return_to.startsWith("/") && !return_to.startsWith("//") ? return_to : "/");
+    },
+  });
+  const { mutate } = finish;
+  const started = useRef(false);
+  useEffect(() => {
+    if (started.current) return;
+    started.current = true;
+    mutate();
+  }, [mutate]);
+  return (
+    <div className="flex h-dvh items-center justify-center">
+      <div className="w-full max-w-md space-y-4 rounded-xl border bg-panel p-8">
+        {finish.isError ? (
+          <>
+            <h1 className="text-lg font-medium">Couldn't sign you in</h1>
+            <p role="alert" className="text-red-400">
+              {errorMessage(finish.error)}
+            </p>
+            <a href="/sign-in" className="text-accent">
+              Back to sign in
+            </a>
+          </>
+        ) : (
+          <p className="text-muted">Signing you in…</p>
+        )}
       </div>
     </div>
   );
