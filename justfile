@@ -17,8 +17,9 @@ db-up:
       mkdir -p "{{pgdata}}"
       initdb -D "{{pgdata}}" -U anastro --auth=trust >/dev/null
     fi
+    # Room for a test binary's parallel #[sqlx::test]s beside the local stack's pools.
     pg_ctl -D "{{pgdata}}" -l "{{pgdata}}/log" -o "-k {{pgdata}} -c listen_addresses=''" -w status >/dev/null 2>&1 \
-      || pg_ctl -D "{{pgdata}}" -l "{{pgdata}}/log" -o "-k {{pgdata}} -c listen_addresses=''" -w start
+      || pg_ctl -D "{{pgdata}}" -l "{{pgdata}}/log" -o "-k {{pgdata}} -c listen_addresses='' -c max_connections=300" -w start
     psql "postgres:///postgres?host={{pgdata}}&user=anastro" -tAc "select 1 from pg_database where datname='anastro'" | grep -q 1 \
       || createdb -h "{{pgdata}}" -U anastro anastro
 
