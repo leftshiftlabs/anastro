@@ -10,6 +10,10 @@ pub const COOKIE: &str = "anastro_session";
 /// it comes back with the provider's redirect, and only to the callback.
 pub const OIDC_COOKIE: &str = "anastro_oidc";
 pub const OIDC_CALLBACK: &str = "/v1/auth/oidc/callback";
+/// Hands a verified OIDC sign-in from the callback to the UI's same-origin
+/// finish, which can see the session cookie it replaces.
+pub const OIDC_FINISH_COOKIE: &str = "anastro_oidc_finish";
+pub const OIDC_FINISH: &str = "/v1/auth/oidc/finish";
 
 /// The session token in the request's cookies.
 pub fn token(headers: &HeaderMap) -> Option<String> {
@@ -35,6 +39,15 @@ pub fn oidc_binding(headers: &HeaderMap, binding: &str, max_age: i64) -> HeaderV
         "{OIDC_COOKIE}={binding}; Path={OIDC_CALLBACK}; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
     ))
     .expect("binding is a valid header value")
+}
+
+/// `Set-Cookie` for a verified OIDC sign-in's handoff secret; empty drops it.
+pub fn oidc_finish(headers: &HeaderMap, secret: &str, max_age: i64) -> HeaderValue {
+    let secure = if loopback(headers) { "" } else { "; Secure" };
+    HeaderValue::from_str(&format!(
+        "{OIDC_FINISH_COOKIE}={secret}; Path={OIDC_FINISH}; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
+    ))
+    .expect("secret is a valid header value")
 }
 
 /// Whether the request's `Origin`, if it has one, is the host it was sent to.

@@ -7,9 +7,11 @@ use std::sync::Arc;
 
 use anastro_api_types::Problem;
 use anastro_api_types::sessions::{
-    AuthMethods, OidcIdentity, OidcProviderInfo, OidcRedirect, StartOidc,
+    AuthMethods, OidcFinished, OidcIdentity, OidcProviderInfo, OidcRedirect, StartOidc,
+    StartOidcEnrollment,
 };
-use anastro_db::oidc::{self, Identity, Link, Login, Purpose, SignIn, Unlinked};
+use anastro_db::enrollments::{self, Use};
+use anastro_db::oidc::{self, Handoff, Identity, Link, Login, Purpose, SignIn, Unlinked};
 use anastro_db::sessions::{self, AuthMethod};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -21,7 +23,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use super::db;
-use super::sessions::{browser_name, session_cookie};
+use super::sessions::{browser_name, leave_session, session_cookie};
 use crate::auth::oidc::Provider;
 use crate::auth::{Principal, session};
 use crate::{ApiError, AppState};
@@ -33,6 +35,8 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(start_oidc_reauth))
         .routes(routes!(start_oidc_link))
         .routes(routes!(oidc_callback))
+        .routes(routes!(finish_oidc_sign_in))
+        .routes(routes!(start_oidc_enrollment))
         .routes(routes!(list_oidc_identities))
         .routes(routes!(unlink_oidc_identity))
 }
@@ -58,6 +62,7 @@ async fn auth_methods(State(state): State<AppState>) -> Json<AuthMethods> {
                 name: p.config.name.clone(),
             })
             .collect(),
+        cloudflare_access: state.auth.cloudflare_access.is_some(),
     })
 }
 
@@ -78,13 +83,32 @@ fn return_path(to: Option<&str>) -> Result<String, ApiError> {
     Ok(to.to_owned())
 }
 
+/// Who started a sign-in, and what it's for.
+struct Starter {
+    purpose: Purpose,
+    user: Option<Uuid>,
+    session: Option<Uuid>,
+    enrollment: Option<Uuid>,
+    user_name: Option<String>,
+}
+
+impl Starter {
+    fn new(purpose: Purpose, user: Option<Uuid>, session: Option<Uuid>) -> Self {
+        Self {
+            purpose,
+            user,
+            session,
+            enrollment: None,
+            user_name: None,
+        }
+    }
+}
+
 async fn start(
     state: &AppState,
     headers: &HeaderMap,
     provider: &str,
-    purpose: Purpose,
-    user: Option<Uuid>,
-    session: Option<Uuid>,
+    who: Starter,
     req: StartOidc,
 ) -> Result<Response, ApiError> {
     let p = state
@@ -104,9 +128,11 @@ async fn start(
         db(state)?,
         &Login {
             provider: p.config.name.clone(),
-            purpose,
-            user_id: user,
-            session_id: session,
+            purpose: who.purpose,
+            user_id: who.user,
+            session_id: who.session,
+            enrollment_id: who.enrollment,
+            user_name: who.user_name,
             nonce: nonce.clone(),
             pkce_verifier: pkce_verifier.clone(),
             redirect_uri: redirect_uri.clone(),
@@ -169,9 +195,7 @@ async fn start_oidc_sign_in(
         &state,
         &headers,
         &provider,
-        Purpose::SignIn,
-        None,
-        None,
+        Starter::new(Purpose::SignIn, None, None),
         req,
     )
     .await
@@ -209,9 +233,7 @@ async fn start_oidc_reauth(
         &state,
         &headers,
         &provider,
-        Purpose::Reauth,
-        Some(user),
-        Some(session),
+        Starter::new(Purpose::Reauth, Some(user), Some(session)),
         req,
     )
     .await
@@ -243,10 +265,70 @@ async fn start_oidc_link(
         &state,
         &headers,
         &provider,
-        Purpose::Link,
-        Some(user),
-        principal.web_session(),
+        Starter::new(Purpose::Link, Some(user), principal.web_session()),
         req,
+    )
+    .await
+}
+
+/// Accept an invite by signing in with an OIDC provider: its identity
+/// becomes the new user's (§18.3).
+#[utoipa::path(
+    post,
+    path = "/v1/auth/enrollments/oidc",
+    tag = "auth",
+    operation_id = "start_oidc_enrollment",
+    extensions(("x-roles" = json!(["public"]))),
+    request_body = StartOidcEnrollment,
+    responses(
+        (status = 200, body = OidcRedirect),
+        (status = 400, description = "Not an invite", body = Problem),
+        (status = 404, body = Problem),
+    )
+)]
+async fn start_oidc_enrollment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<StartOidcEnrollment>,
+) -> Result<Response, ApiError> {
+    let e = enrollments::find(db(&state)?, &req.token)
+        .await?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "that link was used, has expired, or was withdrawn",
+            )
+        })?;
+    if e.kind != "invite" {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "a recovery link registers a passkey",
+        ));
+    }
+    let user_name = super::enrollments::user_name(req.user_name.as_deref())?;
+    if let Some(n) = &user_name
+        && anastro_db::orgs::find_user(db(&state)?, n).await?.is_some()
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "that name is someone's; choose another",
+        ));
+    }
+    start(
+        &state,
+        &headers,
+        &req.provider,
+        Starter {
+            purpose: Purpose::Enroll,
+            user: None,
+            session: None,
+            enrollment: Some(e.id),
+            user_name,
+        },
+        StartOidc {
+            name: req.name,
+            return_to: Some("/enroll".into()),
+        },
     )
     .await
 }
@@ -319,9 +401,13 @@ async fn oidc_callback(
                 failed(&format!("the provider said: {e}"))
             } else {
                 match finish(&state, &login, q.code.as_deref().unwrap_or_default()).await {
-                    Ok(Some((token, expires_at))) => {
-                        cookies.push(session_cookie(&headers, &token, expires_at));
-                        login.return_to.clone()
+                    Ok(Some(handoff)) => {
+                        cookies.push(session::oidc_finish(
+                            &headers,
+                            &handoff,
+                            oidc::HANDOFF_TTL.whole_seconds(),
+                        ));
+                        "/sign-in/finish".to_owned()
                     }
                     Ok(None) => login.return_to.clone(),
                     Err(e) => failed(e.detail.as_deref().unwrap_or("sign-in failed")),
@@ -344,13 +430,10 @@ async fn oidc_callback(
     res
 }
 
-/// Verify the provider's answer and act on it: a new session's token for a
-/// sign-in, nothing for a re-authentication or a link.
-async fn finish(
-    state: &AppState,
-    login: &Login,
-    code: &str,
-) -> Result<Option<(String, time::OffsetDateTime)>, ApiError> {
+/// Verify the provider's answer and act on it: for a sign-in (or an invite
+/// accepted), the secret the browser finishes it with; nothing for a
+/// re-authentication or a link.
+async fn finish(state: &AppState, login: &Login, code: &str) -> Result<Option<String>, ApiError> {
     let fail = |m: &str| ApiError::new(StatusCode::UNAUTHORIZED, m);
     let p: Arc<Provider> = state
         .auth
@@ -403,21 +486,48 @@ async fn finish(
             oidc::apply_roles(
                 &mut tx,
                 user,
+                &p.config.name,
                 p.config.org.as_deref(),
                 &p.roles(&v.groups),
                 &by,
             )
             .await?;
-            let s = sessions::create(
+            Some(handoff(&mut tx, user, &p.config.name, login).await?)
+        }
+        Purpose::Enroll => {
+            let enrollment = login
+                .enrollment_id
+                .ok_or_else(|| fail("no invite to accept"))?;
+            if oidc::linked_user(&mut tx, &v.issuer, &v.subject)
+                .await?
+                .is_some()
+            {
+                return Err(fail(&format!(
+                    "that {} account signs in to Anastro already: sign in with it",
+                    p.config.name
+                )));
+            }
+            let user = match enrollments::use_link(&mut tx, enrollment, login.user_name.as_deref())
+                .await?
+            {
+                Use::User(u) => u,
+                Use::NameTaken => return Err(fail("that name is someone's; choose another")),
+                Use::EmailTaken => return Err(fail("a user has that email already")),
+                Use::Gone => {
+                    return Err(fail("that invite was used, has expired, or was withdrawn"));
+                }
+            };
+            oidc::link(&mut tx, user, &identity).await?;
+            oidc::apply_roles(
                 &mut tx,
                 user,
-                &login.name,
+                &p.config.name,
+                p.config.org.as_deref(),
+                &p.roles(&v.groups),
                 &by,
-                AuthMethod::Oidc,
-                state.auth.lifetimes,
             )
             .await?;
-            Some((s.token, s.expires_at))
+            Some(handoff(&mut tx, user, &p.config.name, login).await?)
         }
         Purpose::Reauth => {
             let (Some(user), Some(session)) = (login.user_id, login.session_id) else {
@@ -450,6 +560,96 @@ async fn finish(
     };
     tx.commit().await?;
     Ok(out)
+}
+
+async fn handoff(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user: Uuid,
+    provider: &str,
+    login: &Login,
+) -> Result<String, ApiError> {
+    let return_to = if login.purpose == Purpose::Enroll {
+        "/".to_owned()
+    } else {
+        login.return_to.clone()
+    };
+    Ok(oidc::hand_off(
+        tx,
+        &Handoff {
+            user_id: user,
+            provider: provider.to_owned(),
+            name: login.name.clone(),
+            return_to,
+        },
+    )
+    .await?)
+}
+
+/// Finish an OIDC sign-in from the UI, in the browser that started it: the
+/// callback's redirect, from the provider's site, can't carry this
+/// origin's `SameSite=Strict` session cookie, so it hands the sign-in to
+/// this same-origin request, which can, and replaces that session.
+#[utoipa::path(
+    post,
+    path = "/v1/auth/oidc/finish",
+    tag = "auth",
+    operation_id = "finish_oidc_sign_in",
+    extensions(("x-roles" = json!(["public"]))),
+    responses(
+        (status = 200, body = OidcFinished),
+        (status = 404, description = "Nothing to finish", body = Problem),
+    )
+)]
+async fn finish_oidc_sign_in(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let gone = || ApiError::new(StatusCode::NOT_FOUND, "that sign-in expired; try again");
+    if !session::same_origin(&headers) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "finish a sign-in from the UI's own origin",
+        ));
+    }
+    let secret = session::cookie(&headers, session::OIDC_FINISH_COOKIE)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(gone)?;
+    let db = db(&state)?;
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let h = oidc::take_handoff(&mut tx, &secret)
+        .await?
+        .ok_or_else(gone)?;
+    let s = sessions::create(
+        &mut tx,
+        h.user_id,
+        &h.name,
+        &format!("oidc:{}", h.provider),
+        AuthMethod::Oidc,
+        state.auth.lifetimes,
+    )
+    .await?;
+    tx.commit().await?;
+    drop(conn);
+    leave_session(&state, &principal).await?;
+    let name = anastro_db::orgs::find_user(db, &h.user_id.to_string())
+        .await?
+        .map(|(_, n)| n)
+        .unwrap_or_default();
+    let mut res = Json(OidcFinished {
+        user: h.user_id,
+        name,
+        return_to: h.return_to,
+    })
+    .into_response();
+    let cookies = res.headers_mut();
+    cookies.append(
+        header::SET_COOKIE,
+        session_cookie(&headers, &s.token, s.expires_at),
+    );
+    cookies.append(header::SET_COOKIE, session::oidc_finish(&headers, "", 0));
+    Ok(res)
 }
 
 /// The OIDC identities that sign you in.

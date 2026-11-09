@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use webauthn_rs::{Webauthn, WebauthnBuilder};
 
-use super::oidc;
+use super::{access, oidc};
 use crate::ApiError;
 
 /// What `machined` renders for `apid` from `[auth]`, `[api] ui_hostname`
@@ -25,6 +25,14 @@ pub struct AuthFile {
     pub ui_hostname: Option<String>,
     #[serde(default)]
     pub oidc: Vec<oidc::ProviderConfig>,
+    /// `[auth] api_token_max_ttl`; 0: the default, 90 days.
+    #[serde(default)]
+    pub api_token_max_secs: u64,
+    #[serde(default)]
+    pub cloudflare_access: Option<access::AccessConfig>,
+    /// `auth/recovery_public_key`: what `anastroctl recover` signs with (§18.3).
+    #[serde(default)]
+    pub recovery_key: Option<String>,
 }
 
 impl AuthFile {
@@ -39,6 +47,18 @@ impl AuthFile {
             session_max_secs: auth.session_max().as_secs(),
             step_up_secs: auth.step_up().as_secs(),
             ui_hostname: cfg.api.ui_hostname.clone(),
+            api_token_max_secs: auth.api_token_max_ttl().as_secs(),
+            cloudflare_access: match &auth.cloudflare_access {
+                cf if cf.enabled => Some(access::AccessConfig {
+                    issuer: format!("https://{}", cf.team_domain),
+                    audience: match &cf.audience {
+                        Some(a) => secret(a.path())?.trim().to_owned(),
+                        None => anyhow::bail!("[auth.cloudflare_access] needs an audience"),
+                    },
+                }),
+                _ => None,
+            },
+            recovery_key: None,
             oidc: auth
                 .oidc
                 .iter()
@@ -57,6 +77,7 @@ impl AuthFile {
                             .iter()
                             .map(|m| (m.group.clone(), m.role.clone()))
                             .collect(),
+                        trust_email: p.trust_email,
                     })
                 })
                 .collect::<anyhow::Result<_>>()?,
@@ -73,7 +94,16 @@ pub struct WebAuth {
     /// back to it. `localhost` (for `anastroctl ui`) works besides.
     pub ui_hostname: Option<String>,
     pub oidc: Vec<Arc<oidc::Provider>>,
+    /// The longest API token (§18.4).
+    pub api_token_max: Duration,
+    /// Cloudflare Access, when the UI is behind it (§18.2).
+    pub cloudflare_access: Option<Arc<access::Access>>,
+    /// The public half of `auth/recovery_key` (§18.3).
+    pub recovery_key: Option<anastro_iroh_transport::EndpointId>,
 }
+
+/// `[auth] api_token_max_ttl`'s default.
+pub const API_TOKEN_MAX: Duration = Duration::from_secs(90 * 86400);
 
 impl Default for WebAuth {
     fn default() -> Self {
@@ -83,6 +113,9 @@ impl Default for WebAuth {
             passkeys: true,
             ui_hostname: None,
             oidc: Vec::new(),
+            api_token_max: API_TOKEN_MAX,
+            cloudflare_access: None,
+            recovery_key: None,
         }
     }
 }
@@ -103,6 +136,21 @@ impl WebAuth {
                 .into_iter()
                 .map(|c| Arc::new(oidc::Provider::new(c)))
                 .collect(),
+            api_token_max: match file.api_token_max_secs {
+                0 => API_TOKEN_MAX,
+                s => Duration::from_secs(s),
+            },
+            cloudflare_access: file
+                .cloudflare_access
+                .map(|c| Arc::new(access::Access::new(c))),
+            recovery_key: file.recovery_key.as_deref().and_then(|k| {
+                let bytes: [u8; 32] = data_encoding::HEXLOWER_PERMISSIVE
+                    .decode(k.trim().as_bytes())
+                    .ok()?
+                    .try_into()
+                    .ok()?;
+                anastro_iroh_transport::EndpointId::from_bytes(&bytes).ok()
+            }),
         }
     }
 

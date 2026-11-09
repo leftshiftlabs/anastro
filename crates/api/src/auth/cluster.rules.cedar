@@ -42,3 +42,32 @@ forbid (
   resource
 )
 unless { context.auth_age_seconds < context.step_up_seconds };
+
+// An API token makes no credentials, more tokens included: each is narrower
+// than what it came from (§18.4), and one that renewed itself would never
+// expire. Nor is it a fresh sign-in for the sensitive actions above.
+@id("api-tokens-make-no-credentials")
+forbid (
+  principal,
+  action in [
+    Action::"create_api_token",
+    Action::"create_service_account_api_token",
+    Action::"create_service_account_token",
+    Action::"start_passkey_registration",
+    Action::"finish_passkey_registration",
+    Action::"start_passkey_reauth",
+    Action::"finish_passkey_reauth",
+    Action::"start_oidc_link",
+    Action::"start_oidc_reauth"
+  ],
+  resource
+)
+when { context.auth_method == "api_token" };
+
+// Nor does a service account mint itself API tokens.
+@id("service-accounts-mint-no-api-tokens")
+forbid (
+  principal is ServiceAccount,
+  action == Action::"create_service_account_api_token",
+  resource
+);

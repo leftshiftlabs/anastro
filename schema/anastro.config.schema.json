@@ -180,7 +180,13 @@
         "session_idle": "2h",
         "session_max": "7d",
         "step_up": "5m",
-        "oidc": []
+        "api_token_max_ttl": "90d",
+        "oidc": [],
+        "cloudflare_access": {
+          "enabled": false,
+          "team_domain": "",
+          "audience": null
+        }
       }
     },
     "integrations": {
@@ -1223,12 +1229,25 @@
           "type": "string",
           "default": "5m"
         },
+        "api_token_max_ttl": {
+          "description": "The longest an API token may last (§18.4).",
+          "type": "string",
+          "default": "90d"
+        },
         "oidc": {
           "type": "array",
           "items": {
             "$ref": "#/$defs/OidcProvider"
           },
           "default": []
+        },
+        "cloudflare_access": {
+          "$ref": "#/$defs/CloudflareAccess",
+          "default": {
+            "enabled": false,
+            "team_domain": "",
+            "audience": null
+          }
         }
       },
       "additionalProperties": false
@@ -1292,6 +1311,11 @@
             "$ref": "#/$defs/RoleMapping"
           },
           "default": []
+        },
+        "trust_email": {
+          "description": "Count the provider's emails as verified when its ID tokens don't say\n(`email_verified` absent; `false` still isn't). Only for providers\nthat verify every address they hand out.",
+          "type": "boolean",
+          "default": false
         }
       },
       "additionalProperties": false,
@@ -1329,6 +1353,34 @@
         "group",
         "role"
       ]
+    },
+    "CloudflareAccess": {
+      "description": "Browsers behind Cloudflare Access sign in with its assertion (§18.2).",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "team_domain": {
+          "description": "The Access team's domain, `<team>.cloudflareaccess.com`: its keys are\nat `https://<team_domain>/cdn-cgi/access/certs`.",
+          "type": "string",
+          "default": ""
+        },
+        "audience": {
+          "description": "The Access application's audience (AUD) tag.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
     },
     "Integrations": {
       "type": "object",

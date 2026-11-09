@@ -638,7 +638,10 @@ async fn passkeys_off(pool: PgPool) {
     let (_, _, methods) = api
         .call(Method::GET, "/v1/auth/methods", Call::default())
         .await;
-    assert_eq!(methods, json!({ "passkeys": false, "oidc": [] }));
+    assert_eq!(
+        methods,
+        json!({ "passkeys": false, "oidc": [], "cloudflare_access": false })
+    );
 }
 
 // ---- A fake OIDC issuer. ----
@@ -722,6 +725,7 @@ impl Issuer {
             provision_role: Some("member".into()),
             group_claim: "groups".into(),
             role_mappings: vec![("admins".into(), "org:admin".into())],
+            trust_email: false,
         };
         config(&mut c);
         Arc::new(Provider::new(c))
@@ -867,10 +871,79 @@ async fn callback(
 }
 
 async fn oidc_sign_in(api: &Api, issuer: &Issuer, claims: Value) -> (String, Option<String>) {
-    let flow = start_oidc(api, "/v1/auth/oidc/fake/sign-in", None, "/").await;
+    oidc_sign_in_from(api, issuer, claims, None).await
+}
+
+/// An OIDC sign-in from a browser with `session`: the callback hands it to
+/// the UI's finish, which sees (and replaces) that session.
+async fn oidc_sign_in_from(
+    api: &Api,
+    issuer: &Issuer,
+    claims: Value,
+    session: Option<&str>,
+) -> (String, Option<String>) {
+    let flow = start_oidc(api, "/v1/auth/oidc/fake/sign-in", session, "/").await;
     let (_, code) = issuer.authorize(&flow.url, claims);
     let (to, headers) = callback(api, &flow.state, &code, Some(&flow.binding)).await;
-    (to, session_cookie(&headers))
+    if to != "/sign-in/finish" {
+        assert!(session_cookie(&headers).is_none());
+        return (to, None);
+    }
+    oidc_finish(api, &headers, session).await
+}
+
+/// The UI's same-origin finish of a sign-in the callback handed off.
+async fn oidc_finish(
+    api: &Api,
+    callback: &HeaderMap,
+    session: Option<&str>,
+) -> (String, Option<String>) {
+    let set = callback
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .find(|v| v.starts_with("anastro_oidc_finish="))
+        .expect("a finish cookie");
+    assert!(
+        set.contains("Path=/v1/auth/oidc/finish") && set.contains("HttpOnly"),
+        "{set}"
+    );
+    assert!(
+        session_cookie(callback).is_none(),
+        "no session from the callback"
+    );
+    let finish = set.split(';').next().unwrap();
+    let cookies = match session {
+        Some(s) => format!("{s}; {finish}"),
+        None => finish.to_owned(),
+    };
+    let (status, headers, body) = api
+        .call(
+            Method::POST,
+            "/v1/auth/oidc/finish",
+            Call {
+                cookie: Some(&cookies),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Once.
+    let (again, ..) = api
+        .call(
+            Method::POST,
+            "/v1/auth/oidc/finish",
+            Call {
+                cookie: Some(finish),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(again, StatusCode::NOT_FOUND);
+    (
+        body["return_to"].as_str().unwrap().to_owned(),
+        session_cookie(&headers),
+    )
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
@@ -1249,7 +1322,7 @@ async fn invites_and_recovery_links(pool: PgPool) {
         (status, &problem["type"]),
         (StatusCode::FORBIDDEN, &json!(STEP_UP))
     );
-    // Personal orgs, owners, and existing users aren't invited.
+    // Personal orgs and existing users aren't invited.
     for (path, body) in [
         (
             "/v1/orgs/admin/invites",
@@ -1257,7 +1330,7 @@ async fn invites_and_recovery_links(pool: PgPool) {
         ),
         (
             "/v1/orgs/acme/invites",
-            json!({ "email": "y@example.com", "role": "owner" }),
+            json!({ "email": "y@example.com", "role": "root" }),
         ),
         ("/v1/orgs/acme/invites", json!({ "email": "not an email" })),
     ] {
@@ -1308,6 +1381,56 @@ async fn invites_and_recovery_links(pool: PgPool) {
     // Her passkey signs her in from then on.
     let (status, _, body) = passkey_sign_in(&api, &mut dana_key, ORIGIN).await;
     assert_eq!((status, &body["name"]), (StatusCode::OK, &json!("Dana")));
+    // Owners invite owners; admins don't.
+    let (status, _, owner) = as_device(
+        Method::POST,
+        "/v1/orgs/acme/invites",
+        Some(json!({ "email": "olga@example.com", "role": "owner" })),
+    )
+    .await;
+    assert_eq!(
+        (status, &owner["role"]),
+        (StatusCode::CREATED, &json!("owner"))
+    );
+    sqlx::query("update auth.org_members set role = 'admin' where user_id = (select id from auth.users where name = 'Dana')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, _, body) = api
+        .post(
+            "/v1/orgs/acme/invites",
+            &dana,
+            json!({ "email": "pat@example.com", "role": "owner" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let owner_token = owner["link"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("/enroll#")
+        .unwrap();
+    let (status, headers, _) =
+        enroll(&api, owner_token, Some("Olga"), &mut Authenticator::new()).await;
+    assert_eq!(status, StatusCode::OK);
+    let olga = session_cookie(&headers).unwrap();
+    let (_, _, members) = api
+        .call(
+            Method::GET,
+            "/v1/orgs/acme/members",
+            Call {
+                cookie: Some(&olga),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        members
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == "Olga" && m["role"] == "owner"),
+        "{members}"
+    );
     // An email that's someone's isn't invited again.
     let (status, ..) = as_device(
         Method::POST,

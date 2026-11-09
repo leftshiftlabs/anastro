@@ -769,8 +769,28 @@ pub struct Auth {
     /// How recent a passkey or OIDC sign-in must be for sensitive actions.
     #[serde(default = "default_step_up")]
     pub step_up: String,
+    /// The longest an API token may last (§18.4).
+    #[serde(default = "default_api_token_max_ttl")]
+    pub api_token_max_ttl: String,
     #[serde(default)]
     pub oidc: Vec<OidcProvider>,
+    #[serde(default)]
+    pub cloudflare_access: CloudflareAccess,
+}
+
+/// Browsers behind Cloudflare Access sign in with its assertion (§18.2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CloudflareAccess {
+    #[serde(default)]
+    pub enabled: bool,
+    /// The Access team's domain, `<team>.cloudflareaccess.com`: its keys are
+    /// at `https://<team_domain>/cdn-cgi/access/certs`.
+    #[serde(default)]
+    pub team_domain: String,
+    /// The Access application's audience (AUD) tag.
+    #[serde(default)]
+    pub audience: Option<SecretRef>,
 }
 
 fn default_session_idle() -> String {
@@ -785,6 +805,10 @@ fn default_step_up() -> String {
     "5m".into()
 }
 
+fn default_api_token_max_ttl() -> String {
+    "90d".into()
+}
+
 impl Default for Auth {
     fn default() -> Self {
         Self {
@@ -792,7 +816,9 @@ impl Default for Auth {
             session_idle: default_session_idle(),
             session_max: default_session_max(),
             step_up: default_step_up(),
+            api_token_max_ttl: default_api_token_max_ttl(),
             oidc: Vec::new(),
+            cloudflare_access: CloudflareAccess::default(),
         }
     }
 }
@@ -810,6 +836,11 @@ impl Auth {
 
     pub fn step_up(&self) -> std::time::Duration {
         humantime::parse_duration(&self.step_up).unwrap_or(std::time::Duration::from_secs(300))
+    }
+
+    pub fn api_token_max_ttl(&self) -> std::time::Duration {
+        humantime::parse_duration(&self.api_token_max_ttl)
+            .unwrap_or(std::time::Duration::from_secs(90 * 86400))
     }
 }
 
@@ -839,6 +870,11 @@ pub struct OidcProvider {
     pub group_claim: Option<String>,
     #[serde(default)]
     pub role_mappings: Vec<RoleMapping>,
+    /// Count the provider's emails as verified when its ID tokens don't say
+    /// (`email_verified` absent; `false` still isn't). Only for providers
+    /// that verify every address they hand out.
+    #[serde(default)]
+    pub trust_email: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

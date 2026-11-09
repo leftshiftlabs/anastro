@@ -575,8 +575,10 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         });
     }
 
-    // §18.9: [auth], the UI's hostname and the OIDC client secrets.
-    let auth = crate::auth::web::AuthFile::from_config(cfg, |p| secret(p))?;
+    // §18.9: [auth], the UI's hostname, the OIDC client secrets, Access's
+    // audience, and the recovery key's public half when the node has it.
+    let mut auth = crate::auth::web::AuthFile::from_config(cfg, |p| secret(p))?;
+    auth.recovery_key = secret(anastro_config::RECOVERY_PUBLIC_KEY).ok();
     files.push(File {
         path: run("apid/auth.json"),
         content: serde_json::to_string_pretty(&auth)? + "\n",

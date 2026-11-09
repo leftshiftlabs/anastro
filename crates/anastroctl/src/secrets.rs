@@ -12,7 +12,8 @@ use age::secrecy::ExposeSecret;
 use anastro_api_types::{SecretValues, SecretsStatus};
 use anastro_config::{
     DWFS_LEASE_SIGNING_KEY, DWFS_ROOT_KEY, INFERENCE, INTEGRATIONS_KEK, ONEPASSWORD_KEK,
-    POSTGRES_HA, Repo, required_secrets, valid_secret_path, wanted_secrets,
+    POSTGRES_HA, RECOVERY_KEY, RECOVERY_PUBLIC_KEY, Repo, required_secrets, valid_secret_path,
+    wanted_secrets,
 };
 use anastro_iroh_transport::Method;
 use anyhow::{Context as _, bail};
@@ -155,7 +156,7 @@ pub fn init(bundle: &mut Bundle) -> anyhow::Result<Vec<&'static str>> {
         bundle.insert(path.into(), data_encoding::BASE64URL_NOPAD.encode(&bytes));
         added.push(path);
     }
-    for path in [DWFS_ROOT_KEY, DWFS_LEASE_SIGNING_KEY] {
+    for path in [DWFS_ROOT_KEY, DWFS_LEASE_SIGNING_KEY, RECOVERY_KEY] {
         if bundle.contains_key(path) {
             continue;
         }
@@ -165,6 +166,16 @@ pub fn init(bundle: &mut Bundle) -> anyhow::Result<Vec<&'static str>> {
         added.push(path);
     }
     Ok(added)
+}
+
+/// The bundle's `auth/recovery_key` (§18.3).
+pub fn recovery_key(seed: &str) -> anyhow::Result<anastro_iroh_transport::SecretKey> {
+    let bytes: [u8; 32] = data_encoding::HEXLOWER_PERMISSIVE
+        .decode(seed.trim().as_bytes())
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .with_context(|| format!("{RECOVERY_KEY} isn't 32 bytes of hex"))?;
+    Ok(anastro_iroh_transport::SecretKey::from_bytes(&bytes))
 }
 
 /// The secrets `node`'s config (from the repo) needs, from the bundle.
@@ -190,6 +201,13 @@ pub fn values(repo: &Repo, bundle: &Bundle, node: &str) -> anyhow::Result<Secret
         );
     }
     let wanted = wanted_secrets(&repo.node_config(node)?);
+    let recovery = match bundle.get(RECOVERY_KEY) {
+        Some(seed) if wanted.contains(RECOVERY_PUBLIC_KEY) => Some((
+            RECOVERY_PUBLIC_KEY.to_owned(),
+            data_encoding::HEXLOWER.encode(recovery_key(seed)?.public().as_bytes()),
+        )),
+        _ => None,
+    };
     let values = required
         .into_iter()
         .chain(wanted.into_iter().filter(|p| bundle.contains_key(p)))
@@ -197,6 +215,7 @@ pub fn values(repo: &Repo, bundle: &Bundle, node: &str) -> anyhow::Result<Secret
             let v = bundle[&p].clone();
             (p, v)
         })
+        .chain(recovery)
         .collect();
     Ok(SecretValues { values })
 }

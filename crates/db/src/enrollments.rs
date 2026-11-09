@@ -60,12 +60,13 @@ pub async fn invite(
     let mut tx = conn.begin().await?;
     let issued = insert(
         &mut tx,
+        Uuid::now_v7(),
         "invite",
         Uuid::now_v7(),
         Some(email),
         Some((org, org_role)),
         project,
-        by,
+        Some(by),
         INVITE_TTL,
     )
     .await?;
@@ -83,16 +84,40 @@ pub async fn invite(
 
 /// A recovery link for `user`.
 pub async fn recovery(db: &Db, user: Uuid, by: Uuid) -> Result<Issued, sqlx::Error> {
+    Ok(recovery_link(db, Uuid::now_v7(), user, Some(by), None)
+        .await?
+        .expect("a new ID"))
+}
+
+/// A recovery link `id` for `user`, issued by a user, or `via` something
+/// else (`operator_bundle` for `anastroctl recover`). None if `id` was
+/// issued before: one request, one link.
+pub async fn recovery_link(
+    db: &Db,
+    id: Uuid,
+    user: Uuid,
+    issuer: Option<Uuid>,
+    via: Option<&str>,
+) -> Result<Option<Issued>, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
+    let (taken,): (bool,) =
+        sqlx::query_as("select exists (select 1 from auth.enrollments where id = $1)")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if taken {
+        return Ok(None);
+    }
     let issued = insert(
         &mut tx,
+        id,
         "recovery",
         user,
         None,
         None,
         None,
-        by,
+        issuer,
         RECOVERY_TTL,
     )
     .await?;
@@ -100,26 +125,50 @@ pub async fn recovery(db: &Db, user: Uuid, by: Uuid) -> Result<Issued, sqlx::Err
         &mut *tx,
         "user.recovery_link_created",
         &format!("user:{user}"),
-        json!({ "link": issued.id, "by": by }),
+        json!({ "link": issued.id, "by": issuer, "via": via }),
     )
     .await?;
     tx.commit().await?;
-    Ok(issued)
+    Ok(Some(issued))
+}
+
+/// An enabled user's cluster role.
+pub async fn cluster_role(db: &Db, user: Uuid) -> Result<Option<String>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    let role: Option<Option<String>> = sqlx::query_scalar(
+        "select cluster_role from auth.users where id = $1 and disabled_at is null",
+    )
+    .bind(user)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(role.flatten())
+}
+
+/// The cluster's first admin: the earliest enabled user with `cluster:admin`.
+pub async fn first_admin(db: &Db) -> Result<Option<(Uuid, String)>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(
+        "select id, name from auth.users where cluster_role = 'cluster:admin' and disabled_at is null \
+         order by created_at, id limit 1",
+    )
+    .fetch_optional(&mut *conn)
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn insert(
     tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
     kind: &str,
     user: Uuid,
     email: Option<&str>,
     org: Option<(Uuid, &str)>,
     project: Option<(Uuid, &str)>,
-    by: Uuid,
+    by: Option<Uuid>,
     ttl: Duration,
 ) -> Result<Issued, sqlx::Error> {
     let issued = Issued {
-        id: Uuid::now_v7(),
+        id,
         token: random(TOKEN_PREFIX),
         expires_at: OffsetDateTime::now_utc() + ttl,
     };
