@@ -2155,3 +2155,305 @@ pub async fn foreign_writers(db: &Db) -> Result<Vec<(Uuid, String)>, sqlx::Error
     .fetch_all(&mut *conn)
     .await
 }
+
+// ---- Rebalancing (§9.6) ----
+
+/// A rebalance: `schedd` live-moves machines until no host's load is more
+/// than one machine's share above the mean.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Rebalance {
+    pub id: Uuid,
+    pub requested_by: String,
+    /// A rollout asked for it: nothing moves with `[machines.drain]
+    /// rebalance = false`.
+    pub after_rollout: bool,
+    pub requested_at: OffsetDateTime,
+    pub finished_at: Option<OffsetDateTime>,
+    /// The moves still to ask for, as `schedd` last planned them.
+    pub planned: Value,
+    /// Why it ended without moving anything, if it did.
+    pub note: Option<String>,
+}
+
+/// A move a rebalance asked for.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct RebalanceMove {
+    pub machine_id: Uuid,
+    pub name: String,
+    pub from_host: Option<Uuid>,
+    pub to_host: Option<Uuid>,
+    pub from_node: String,
+    pub to_node: String,
+    pub memory_bytes: i64,
+    /// `moving`, `moved` or `skipped`.
+    pub state: String,
+    pub why: Option<String>,
+}
+
+macro_rules! rebalance {
+    () => {
+        "select id, requested_by, after_rollout, requested_at, finished_at, planned, note \
+         from machines.rebalances"
+    };
+}
+
+/// Ask for a rebalance, or get the one under way: there's one at a time. One
+/// a rollout asked for that an operator asks for again runs whatever the
+/// config says.
+pub async fn request_rebalance(
+    db: &Db,
+    after_rollout: bool,
+    actor: &str,
+) -> Result<Rebalance, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let id = Uuid::now_v7();
+    let inserted = sqlx::query(
+        "insert into machines.rebalances (id, requested_by, after_rollout) values ($1, $2, $3) \
+         on conflict ((true)) where finished_at is null do nothing",
+    )
+    .bind(id)
+    .bind(actor)
+    .bind(after_rollout)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if inserted == 1 {
+        emit_event(
+            &mut *tx,
+            "hosts.rebalance",
+            &format!("rebalance:{id}"),
+            json!({ "actor": actor, "after_rollout": after_rollout }),
+        )
+        .await?;
+    } else if !after_rollout {
+        sqlx::query(
+            "update machines.rebalances set after_rollout = false where finished_at is null",
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    let r = sqlx::query_as(concat!(rebalance!(), " where finished_at is null"))
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(r)
+}
+
+pub async fn get_rebalance(db: &Db, id: Uuid) -> Result<Option<Rebalance>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(concat!(rebalance!(), " where id = $1"))
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+}
+
+/// The rebalance under way, if any.
+pub async fn current_rebalance(db: &Db) -> Result<Option<Rebalance>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(concat!(rebalance!(), " where finished_at is null"))
+        .fetch_optional(&mut *conn)
+        .await
+}
+
+/// The moves a rebalance asked for, in the order it asked.
+pub async fn rebalance_moves(db: &Db, id: Uuid) -> Result<Vec<RebalanceMove>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(
+        "select r.machine_id, m.name, r.from_host, r.to_host, r.from_node, r.to_node, \
+         r.memory_bytes, r.state, r.why from machines.rebalance_moves r \
+         join machines.machines m on m.id = r.machine_id \
+         where r.rebalance_id = $1 order by r.asked_at, m.name",
+    )
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// What's left to ask for, as `schedd` planned it this pass.
+pub async fn plan_rebalance(db: &Db, id: Uuid, planned: &Value) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query(
+        "update machines.rebalances set planned = $2 \
+         where id = $1 and finished_at is null and planned is distinct from $2",
+    )
+    .bind(id)
+    .bind(planned)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Nothing is left to move, or nothing may (`note` says why).
+pub async fn finish_rebalance(db: &Db, id: Uuid, note: Option<&str>) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let done = sqlx::query(
+        "update machines.rebalances set finished_at = now(), planned = '[]', note = $2 \
+         where id = $1 and finished_at is null",
+    )
+    .bind(id)
+    .bind(note)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if done {
+        let (moved, skipped): (i64, i64) = sqlx::query_as(
+            "select count(*) filter (where state = 'moved'), count(*) filter (where state = 'skipped') \
+             from machines.rebalance_moves where rebalance_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        emit_event(
+            &mut *tx,
+            "hosts.rebalanced",
+            &format!("rebalance:{id}"),
+            json!({ "moved": moved, "skipped": skipped, "note": note }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(done)
+}
+
+/// Machines that run, or are on their way to a host, for `schedd` to weigh
+/// hosts' loads by.
+pub async fn running(db: &Db) -> Result<Vec<Machine>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(concat!(
+        machine!(),
+        " where m.desired_state = 'running' and m.state <> 'destroyed' \
+           and (m.host_id is not null or m.move_to is not null) order by m.created_at"
+    ))
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// Machines with a bash call under way (§14.9).
+pub async fn running_bash(db: &Db) -> Result<Vec<Uuid>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_scalar(
+        "select distinct machine_id from machines.bash_runs where status = 'running'",
+    )
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// Ask a rebalance's move of a machine running on `from`: live, to `to`, as
+/// `Machine.Move` does (§13.7). Not of one that's moving already, has moved
+/// in this rebalance, or has a bash call under way.
+pub async fn rebalance_move(
+    db: &Db,
+    rebalance: Uuid,
+    id: Uuid,
+    from: Uuid,
+    to: Uuid,
+    to_node: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let Some(m) = lock(&mut tx, id).await? else {
+        return Ok(false);
+    };
+    let (open, asked, bash): (bool, bool, bool) = sqlx::query_as(
+        "select exists (select from machines.rebalances where id = $1 and finished_at is null), \
+                exists (select from machines.rebalance_moves where rebalance_id = $1 and machine_id = $2), \
+                exists (select from machines.bash_runs where machine_id = $2 and status = 'running')",
+    )
+    .bind(rebalance)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !open
+        || asked
+        || bash
+        || m.host_id != Some(from)
+        || m.move_from.is_some()
+        || m.state != "running"
+    {
+        return Ok(false);
+    }
+    let opts = MoveOptions {
+        to: Some(to),
+        graceful: false,
+        allow_stop: false,
+    };
+    let from_node = m.host_node.clone().unwrap_or_default();
+    let memory = m.memory_bytes;
+    if !matches!(
+        start_move(&mut tx, m, opts, true, "schedd", "machine.rebalance").await?,
+        Transition::Changed(_)
+    ) {
+        return Ok(false);
+    }
+    sqlx::query(
+        "insert into machines.rebalance_moves \
+         (rebalance_id, machine_id, from_host, to_host, from_node, to_node, memory_bytes, state) \
+         values ($1, $2, $3, $4, $5, $6, $7, 'moving')",
+    )
+    .bind(rebalance)
+    .bind(id)
+    .bind(from)
+    .bind(to)
+    .bind(from_node)
+    .bind(to_node)
+    .bind(memory)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// A rebalance's move ended: `moved`, or `skipped` and why. With `cancel`,
+/// the machine's move is called off too, unless an attempt is under way:
+/// it keeps running where it is.
+pub async fn end_rebalance_move(
+    db: &Db,
+    rebalance: Uuid,
+    id: Uuid,
+    moved: bool,
+    why: Option<&str>,
+    cancel: bool,
+) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let m = lock(&mut tx, id).await?;
+    if let Some(m) = m.filter(|_| cancel && !moved) {
+        if m.move_attempt.is_some() {
+            return Ok(false);
+        }
+        if m.move_from.is_some() && m.move_from == m.host_id && m.state != "pending" {
+            sqlx::query(concat!(
+                "update machines.machines set updated_at = now(), ",
+                clear_move!(),
+                " where id = $1"
+            ))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            event(
+                &mut tx,
+                "machine.move_cancelled",
+                &m,
+                json!({ "actor": "schedd", "reason": "rebalance", "detail": why }),
+            )
+            .await?;
+        }
+    }
+    let ended = sqlx::query(
+        "update machines.rebalance_moves set state = $3, why = $4, ended_at = now() \
+         where rebalance_id = $1 and machine_id = $2 and state = 'moving'",
+    )
+    .bind(rebalance)
+    .bind(id)
+    .bind(if moved { "moved" } else { "skipped" })
+    .bind(why)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    tx.commit().await?;
+    Ok(ended)
+}

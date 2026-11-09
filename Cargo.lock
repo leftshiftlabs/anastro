@@ -587,6 +587,7 @@ dependencies = [
  "anastro-db",
  "anastro-dwfs-control",
  "anyhow",
+ "serde",
  "serde_json",
  "sqlx",
  "thiserror 2.0.21",
