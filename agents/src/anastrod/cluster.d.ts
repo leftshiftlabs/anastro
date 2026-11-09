@@ -735,10 +735,14 @@ export interface paths {
         put?: never;
         /**
          * Drain a host (§9.6): cordon it, and move each machine it runs to another
-         *     host, gracefully (§13.7): each keeps running until a host has room for
-         *     it, then checkpoints and boots there from its head. A machine without a
-         *     workspace can't move, and holds the drain. Idempotent: ask again to see
-         *     how far it got; the host is drained when nothing is left in either list.
+         *     host: live (each keeps running until a host in its migration group has
+         *     room for it, `parallel` at a time, and carries on there), or with
+         *     `graceful`, checkpointed and booted there from its head (§13.7). A live
+         *     move that fails twice holds the drain, as does a machine without a
+         *     workspace; nothing is stopped unless `allow_stop` (or `on_no_capacity =
+         *     "stop"`) says so: then it moves gracefully, or is stopped if no host has
+         *     room for it. Idempotent: ask again to see how far it got; the host is
+         *     drained when nothing is left in either list.
          */
         post: operations["drain_host"];
         delete?: never;
@@ -1404,12 +1408,17 @@ export interface paths {
         /**
          * Move a running machine to another host (`Machine.Move`, §13.7): to the
          *     host `selector` names, or wherever the scheduler finds room. It keeps
-         *     running where it is until a host has room for it; then its host
-         *     checkpoints it, stops it and hands its workspace over (the lease is
-         *     released, and the new host takes it under a new epoch), and it boots on
-         *     the new host from its head. What's outside its workspace (its own disk)
-         *     stays behind and goes with the old host's copy. `moving` says how far it
-         *     got. Asking again while it waits names another host.
+         *     running where it is until a host has room for it. A live move (the
+         *     default, §9.6) then copies its memory and its own disk to the new host
+         *     while it runs, and in one pause hands over the rest and its workspace
+         *     (the lease is released, and the new host takes it under a new epoch):
+         *     its processes, open files and address carry on there. A move that fails
+         *     leaves it running where it was and is tried once more; then it waits,
+         *     unless `allow_stop` lets it move gracefully. A graceful move checkpoints
+         *     it, stops it and hands its workspace over, and it boots on the new host
+         *     from its head; its own disk stays behind and goes with the old host's
+         *     copy. `moving` says how far it got, `last_move` how it went. Asking again
+         *     while it waits names another host, or tries a live move that gave up.
          */
         post: operations["move_machine"];
         delete?: never;
@@ -2821,6 +2830,16 @@ export interface components {
         };
         /** @enum {string} */
         DeviceLoginStatus: "pending" | "approved" | "expired";
+        /** @description `POST /v1/hosts/{host}/drain`. */
+        DrainHost: {
+            /**
+             * @description A machine that can't live-move moves gracefully, and one with no room
+             *     anywhere is stopped (§9.6). Without it the drain stops nothing.
+             */
+            allow_stop?: boolean;
+            /** @description Move its machines gracefully rather than live. */
+            graceful?: boolean;
+        };
         /** @description What an invite or recovery link is for. */
         EnrollmentInfo: {
             email?: string | null;
@@ -3071,7 +3090,10 @@ export interface components {
             host: components["schemas"]["Host"];
             /** @description Machines still on it, each moving off it. */
             moving: components["schemas"]["Machine"][];
-            /** @description Machines that can't move gracefully, which hold the drain. */
+            /**
+             * @description Machines that can't move (a live move that gave up among them), which
+             *     hold the drain.
+             */
             unmovable: components["schemas"]["Unmovable"][];
         };
         HostInventory: {
@@ -3194,6 +3216,25 @@ export interface components {
             /** @description Shown once. Send it as `Authorization: Bearer` or `x-api-key`. */
             token: string;
         };
+        /** @description A machine's last move, once it's on the new host. */
+        LastMove: {
+            /** Format: date-time */
+            at: string;
+            /** @description The nodes it left and went to. */
+            from?: string | null;
+            live: boolean;
+            /**
+             * Format: int64
+             * @description `[machines.drain] max_pause` then.
+             */
+            max_pause_ms?: number | null;
+            /**
+             * Format: int64
+             * @description How long a live move paused it, as its old host measured.
+             */
+            pause_ms?: number | null;
+            to?: string | null;
+        };
         /**
          * @description `POST /v1/inference/accounts`. API-key kinds need `api_key`; `codex-oauth`
          *     starts a device-code login unless `codex_auth` imports one.
@@ -3263,10 +3304,14 @@ export interface components {
             host?: string | null;
             /** Format: uuid */
             id: string;
-            /** @description Its address on its host's machine network. */
+            /**
+             * @description Its address on the machines' network: its own, the same on any host
+             *     (§9.6).
+             */
             ip?: string | null;
             /** Format: date-time */
             last_activity?: string | null;
+            last_move?: components["schemas"]["LastMove"] | null;
             moving?: components["schemas"]["MachineMove"] | null;
             name: string;
             /** @description That host's node. */
@@ -3319,13 +3364,29 @@ export interface components {
             snapshot: string;
         };
         /**
-         * @description A graceful move (§13.7): the machine runs on `from` until a host has room
-         *     for it, then checkpoints there, hands its workspace over and boots on
-         *     `to`.
+         * @description A move (§9.6, §13.7). A live one: the machine runs on `from` until a
+         *     host in its migration group has room for it, then keeps running while
+         *     its memory, disk and workspace move, paused only for the last of it. A
+         *     graceful one: it runs on `from` until a host has room for it, then
+         *     checkpoints there, hands its workspace over and boots on `to`.
          */
         MachineMove: {
+            /**
+             * @description It may be stopped: a live move that fails falls back to a graceful
+             *     one, and a drain with no room for it stops it.
+             */
+            allow_stop?: boolean;
+            /** @description A live attempt is under way. */
+            attempting?: boolean;
+            /**
+             * Format: int32
+             * @description Live attempts that failed.
+             */
+            failures?: number;
             /** @description The node it leaves. */
             from: string;
+            /** @description Live, rather than graceful. */
+            live?: boolean;
             /**
              * @description The node it goes to: the one asked for, or the one the scheduler
              *     found room on; null until then.
@@ -3395,6 +3456,13 @@ export interface components {
         };
         /** @description `POST /v1/machines/{id}/move` (`Machine.Move`, §13.11). */
         MoveMachine: {
+            /** @description If live moves fail, fall back to a graceful one. */
+            allow_stop?: boolean;
+            /**
+             * @description Stop it and boot it on the new host from its workspace's head,
+             *     rather than live-move it (§9.6): its processes restart.
+             */
+            graceful?: boolean;
             /**
              * @description The host to move to, by node name or host ID. Default: whichever
              *     other host the scheduler finds room on.
@@ -5240,7 +5308,12 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        /** @description Default: live, stopping nothing */
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["DrainHost"] | null;
+            };
+        };
         responses: {
             200: {
                 headers: {

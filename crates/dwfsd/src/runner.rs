@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use anastro_agent_proto::dwfsd::{Mount, MountRequest};
+use anastro_agent_proto::dwfsd::{HandedOver, Mount, MountRequest};
 use anastro_agent_proto::{CheckpointLink, Checkpointed, WorkspaceSpec};
 use anastro_api_types::dwfs::{self as api, CommitOutcome, CommitSnapshot, RegisterLocations};
 use anastro_dwfs_engine::crypto::{KeyKind, KeyProvider, UnwrapRequest, VolumeKeys};
@@ -138,6 +138,8 @@ pub struct Mounted {
     queue: Mutex<VecDeque<SnapshotId>>,
     paused: AtomicBool,
     fenced: AtomicBool,
+    /// Handed to another host in a live move: read-only, the lease released.
+    handed_over: AtomicBool,
     releasing: Mutex<Option<Instant>>,
     wake: Notify,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -161,6 +163,7 @@ impl Mounted {
             session: *self.session.lock().expect("session"),
             paused: self.paused.load(Ordering::SeqCst),
             fenced: self.fenced.load(Ordering::SeqCst),
+            handed_over: self.handed_over.load(Ordering::SeqCst),
         }
     }
 
@@ -484,6 +487,7 @@ impl Runner {
             queue: Mutex::default(),
             paused: AtomicBool::new(false),
             fenced: AtomicBool::new(false),
+            handed_over: AtomicBool::new(false),
             releasing: Mutex::new(None),
             wake: Notify::new(),
             tasks: Mutex::default(),
@@ -493,12 +497,90 @@ impl Runner {
             tracing::info!(%machine, %branch, "committing seals from before a restart");
             self.commit_owed(&m, None).await?;
         }
+        self.start_tasks(&m);
+        Ok(m)
+    }
+
+    /// The lease's renewals and the uploads, in the background.
+    fn start_tasks(self: &Arc<Self>, m: &Arc<Mounted>) {
         let tasks = vec![
             tokio::spawn(self.clone().renew_loop(m.clone())),
             tokio::spawn(self.clone().replicate_loop(m.clone())),
         ];
         *m.tasks.lock().expect("tasks") = tasks;
-        Ok(m)
+    }
+
+    /// Hand the workspace over for a live move (§9.6, §13.7), as
+    /// [`anastro_agent_proto::dwfsd::Handover`] says: first, while the
+    /// machine runs, everything committed so far made Portable; then, in the
+    /// pause, the rest sealed, committed and uploaded here, in order, and
+    /// the lease released for the target to take.
+    pub async fn handover(
+        self: &Arc<Self>,
+        machine: Uuid,
+        release: bool,
+    ) -> Result<HandedOver, RunError> {
+        let _op = self.lock(machine).await;
+        let m = self.mounted(machine).ok_or_else(|| {
+            RunError::new(StatusCode::NOT_FOUND, format!("no mount for {machine}"))
+        })?;
+        let t0 = Instant::now();
+        let done = |m: &Mounted| HandedOver {
+            head: m.head().map(|h| h.to_string()),
+            ms: t0.elapsed().as_millis() as u64,
+        };
+        if m.handed_over.load(Ordering::SeqCst) {
+            return Ok(done(&m));
+        }
+        if !release {
+            self.checkpoint_locked(&m, None).await?;
+            let deadline = Instant::now() + DRAIN;
+            while !m.done_uploading() {
+                if m.fenced.load(Ordering::SeqCst) {
+                    return Err(RunError::new(StatusCode::CONFLICT, "the lease was fenced"));
+                }
+                if Instant::now() > deadline {
+                    return Err(RunError::new(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "its snapshots didn't become Portable in time",
+                    ));
+                }
+                m.wake.notify_one();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            tracing::info!(%machine, branch = %m.spec.branch, head = ?m.head(), ms = t0.elapsed().as_millis() as u64, "portable, for a live move");
+            return Ok(done(&m));
+        }
+        // This task uploads now, so nothing else may: the background loop
+        // could be halfway through the same snapshot.
+        let tasks = std::mem::take(&mut *m.tasks.lock().expect("tasks"));
+        for t in tasks {
+            t.abort();
+            let _ = t.await;
+        }
+        let handed = async {
+            self.checkpoint_locked(&m, None).await?;
+            let queue: Vec<SnapshotId> = m.queue.lock().expect("queue").iter().copied().collect();
+            for s in queue {
+                self.replicate(&m, s)
+                    .await
+                    .map_err(|e| RunError::upstream("making it Portable", e))?;
+                m.queue.lock().expect("queue").retain(|q| *q != s);
+            }
+            Ok::<_, RunError>(())
+        }
+        .await;
+        if let Err(e) = handed {
+            // The move is off: back to how it was.
+            self.start_tasks(&m);
+            return Err(e);
+        }
+        m.handed_over.store(true, Ordering::SeqCst);
+        m.paused.store(true, Ordering::SeqCst);
+        m.vol.set_paused(true);
+        self.release(&m).await;
+        tracing::info!(%machine, branch = %m.spec.branch, head = ?m.head(), ms = t0.elapsed().as_millis() as u64, "handed over");
+        Ok(done(&m))
     }
 
     pub async fn checkpoint(
@@ -522,6 +604,12 @@ impl Runner {
             return Err(RunError::new(
                 StatusCode::CONFLICT,
                 "the lease was fenced: a newer writer holds the branch",
+            ));
+        }
+        if m.handed_over.load(Ordering::SeqCst) {
+            return Err(RunError::new(
+                StatusCode::CONFLICT,
+                "the workspace was handed over to another host",
             ));
         }
         let t0 = Instant::now();
@@ -660,7 +748,8 @@ impl Runner {
         m: &Arc<Mounted>,
         checkpoint: bool,
     ) -> Result<Option<Checkpointed>, RunError> {
-        let out = if checkpoint && !m.fenced.load(Ordering::SeqCst) {
+        let handed_over = m.handed_over.load(Ordering::SeqCst);
+        let out = if checkpoint && !handed_over && !m.fenced.load(Ordering::SeqCst) {
             match self.checkpoint_locked(m, None).await {
                 Ok(c) => Some(c),
                 Err(_) if m.fenced.load(Ordering::SeqCst) => None,
@@ -682,7 +771,12 @@ impl Runner {
         let machine = *m.machine.lock().expect("machine");
         self.mounts.lock().expect("mounts").remove(&machine);
         tracing::info!(%machine, branch = %m.spec.branch, "unmounted");
-        self.drain(m.clone());
+        if handed_over {
+            // Its lease is gone, and its uploads are done.
+            m.stop_tasks();
+        } else {
+            self.drain(m.clone());
+        }
         Ok(out)
     }
 

@@ -29,6 +29,20 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_HOST_LOST_AFTER", value_parser = humantime::parse_duration, default_value = "60s")]
     lost_after: Duration,
 
+    /// `[machines.drain] parallel`: live moves at a time off one host (§9.6).
+    #[arg(long, env = "ANASTRO_DRAIN_PARALLEL", default_value_t = 2)]
+    drain_parallel: u32,
+
+    /// `[machines.drain] max_pause`: longest a machine may be paused in a
+    /// live move.
+    #[arg(long, env = "ANASTRO_DRAIN_MAX_PAUSE", value_parser = humantime::parse_duration, default_value = "1s")]
+    drain_max_pause: Duration,
+
+    /// `[machines.drain] on_no_capacity`: `wait`, or `stop` what a drain
+    /// can't move.
+    #[arg(long, env = "ANASTRO_DRAIN_ON_NO_CAPACITY", default_value = "wait")]
+    drain_on_no_capacity: String,
+
     /// The workspaces store and `[filesystem]`, as `machined` renders them:
     /// with it, the leader runs DWFS GC on `[filesystem.gc] schedule`.
     #[arg(long, env = "ANASTRO_DWFS_CONFIG", requires = "dwfs_secrets")]
@@ -74,6 +88,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         unreachable_after: args.unreachable_after,
         lost_after: args.lost_after,
         gc,
+        parallel: args.drain_parallel,
+        max_pause: args.drain_max_pause,
+        stop_on_no_capacity: args.drain_on_no_capacity == "stop",
         ..Default::default()
     };
     tracing::info!(idle_spin_down = ?opts.idle_spin_down, "schedd waiting to lead");

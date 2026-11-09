@@ -2,7 +2,7 @@
 
 use anastro_api_types::Problem;
 use anastro_api_types::machines::{
-    Host, HostDrain, HostInventory, HostState, MachineResources, Unmovable,
+    DrainHost, Host, HostDrain, HostInventory, HostState, MachineResources, Unmovable,
 };
 use anastro_db::Db;
 use anastro_db::machines as db;
@@ -151,10 +151,14 @@ async fn uncordon_host(
 }
 
 /// Drain a host (§9.6): cordon it, and move each machine it runs to another
-/// host, gracefully (§13.7): each keeps running until a host has room for
-/// it, then checkpoints and boots there from its head. A machine without a
-/// workspace can't move, and holds the drain. Idempotent: ask again to see
-/// how far it got; the host is drained when nothing is left in either list.
+/// host: live (each keeps running until a host in its migration group has
+/// room for it, `parallel` at a time, and carries on there), or with
+/// `graceful`, checkpointed and booted there from its head (§13.7). A live
+/// move that fails twice holds the drain, as does a machine without a
+/// workspace; nothing is stopped unless `allow_stop` (or `on_no_capacity =
+/// "stop"`) says so: then it moves gracefully, or is stopped if no host has
+/// room for it. Idempotent: ask again to see how far it got; the host is
+/// drained when nothing is left in either list.
 #[utoipa::path(
     post,
     path = "/v1/hosts/{host}/drain",
@@ -162,16 +166,24 @@ async fn uncordon_host(
     operation_id = "drain_host",
     extensions(("x-roles" = json!(["cluster:operator"]))),
     params(("host" = String, Path, description = "Host ID or node name")),
+    request_body(content = Option<DrainHost>, description = "Default: live, stopping nothing"),
     responses((status = 200, body = HostDrain), (status = 404, body = Problem))
 )]
 async fn drain_host(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
+    body: Option<Json<DrainHost>>,
 ) -> Result<Json<HostDrain>, ApiError> {
     let db = database(&state)?;
     let h = find(db, &id).await?;
-    let (moving, stuck) = db::drain(db, h.id, &principal.subject()).await?;
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let opts = db::MoveOptions {
+        to: None,
+        graceful: req.graceful,
+        allow_stop: req.allow_stop,
+    };
+    let (moving, stuck) = db::drain(db, h.id, opts, &principal.subject()).await?;
     Ok(Json(HostDrain {
         host: host(
             find(db, &h.id.to_string()).await?,
