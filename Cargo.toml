@@ -68,4 +68,6 @@ lto = true
 codegen-units = 1
 
 [patch.crates-io]
+# netwatch 0.19.3 with one change (src/udp.rs): a failed rebind marks the socket
+# broken, so the next send or receive binds it again instead of it staying closed.
 netwatch = { path = "crates/netwatch" }
