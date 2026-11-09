@@ -812,6 +812,47 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/hosts/rebalance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rebalance the hosts (§9.6): `schedd` live-moves machines, `parallel` at
+         *     a time per host, until no host's load (the memory of the machines it
+         *     runs, as a share of its own) is more than one machine's share above its
+         *     migration group's mean. Only machines with a workspace and no bash call
+         *     under way move, each at most once, within the rules of any live move.
+         *     One rebalance at a time: asking while one is under way reports on it.
+         */
+        post: operations["rebalance_hosts"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/hosts/rebalance/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** How far a rebalance got. */
+        get: operations["get_rebalance"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/hosts/{host}": {
         parameters: {
             query?: never;
@@ -3313,6 +3354,35 @@ export interface components {
             memory_bytes: number;
             migration_group: string;
         };
+        /**
+         * @description A rebalance (§9.6): `schedd` live-moves machines, `parallel` at a time
+         *     per host, until no host's load is more than one machine's share above
+         *     its migration group's mean. It's done once `finished_at` is set.
+         */
+        HostRebalance: {
+            after_rollout: boolean;
+            /** Format: date-time */
+            finished_at?: string | null;
+            /** Format: uuid */
+            id: string;
+            moved: components["schemas"]["RebalanceMove"][];
+            /** @description Asked for, and on their way. */
+            moving: components["schemas"]["RebalanceMove"][];
+            /** @description Why it ended without moving anything, if it did. */
+            note?: string | null;
+            /**
+             * @description Moves `schedd` will ask for once their hosts have fewer than
+             *     `parallel` under way, as it last planned them.
+             */
+            planned: components["schemas"]["RebalanceMove"][];
+            /** Format: date-time */
+            requested_at: string;
+            /**
+             * @description Moves that didn't happen, each with why; the machine runs on where
+             *     it was.
+             */
+            skipped: components["schemas"]["RebalanceMove"][];
+        };
         /** @enum {string} */
         HostState: "ready" | "unreachable" | "lost";
         /** @description An app registered by hand. */
@@ -3861,6 +3931,25 @@ export interface components {
         Reauth: {
             api_key?: string | null;
             codex_auth?: unknown;
+        };
+        /** @description `POST /v1/hosts/rebalance`. */
+        RebalanceHosts: {
+            /**
+             * @description A rollout asks, after its last node: with `[machines.drain]
+             *     rebalance = false` nothing moves.
+             */
+            after_rollout?: boolean;
+        };
+        RebalanceMove: {
+            /** @description Nodes. */
+            from: string;
+            /** Format: uuid */
+            machine: string;
+            /** Format: int64 */
+            memory_bytes: number;
+            name: string;
+            reason?: string | null;
+            to: string;
         };
         /** @description A recovery link (§18.3): shown once. */
         RecoveryLink: {
@@ -5742,6 +5831,60 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Host"][];
+                };
+            };
+        };
+    };
+    rebalance_hosts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Default: an operator's, which always runs */
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["RebalanceHosts"] | null;
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostRebalance"];
+                };
+            };
+        };
+    };
+    get_rebalance: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The rebalance's ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostRebalance"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };
