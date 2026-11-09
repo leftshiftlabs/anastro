@@ -277,3 +277,48 @@ async fn users_cannot_revoke_each_others_devices(pool: PgPool) {
         StatusCode::FORBIDDEN
     );
 }
+
+/// The operator keys in the node's config drain hosts for a rollout, and do
+/// nothing else on the cluster API (§9.6).
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn operator_keys_only_drain_nodes(pool: PgPool) {
+    let operator = key();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let signed = anastro_api_types::SignedConfig {
+        config: format!("[cluster]\nname = \"c\"\noperator_keys = [\"{operator}\"]\n"),
+        issued_at: 0,
+        signer: operator.to_string(),
+        signature: String::new(),
+        endpoints: Default::default(),
+    };
+    std::fs::write(&path, serde_json::to_vec(&signed).unwrap()).unwrap();
+    let api = Api(app(
+        AppState {
+            db: Some(pool.into()),
+            operators: Some(anastro_api::follow_operator_keys(path)),
+            ..Default::default()
+        },
+        ServeOptions { ui_dir: None },
+    ));
+    assert_eq!(api.get("/v1/hosts", Some(operator)).await.0, StatusCode::OK);
+    assert_eq!(
+        api.get("/v1/cluster/nodes", Some(operator)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        api.call(Method::POST, "/v1/hosts/cp1/drain", Some(operator), None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND,
+        "allowed, to a host that isn't there"
+    );
+    assert_eq!(
+        api.get("/v1/orgs", Some(operator)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        api.get("/v1/hosts", Some(key())).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}

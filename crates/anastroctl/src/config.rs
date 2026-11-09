@@ -4,15 +4,16 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anastro_api_types::{
-    ActiveConfig, ConfigApplied, ConfigChange, ConfigPlan, MaintenanceApplied, MaintenanceInfo,
-    NodeHealth, NodeVersion, PostgresMode, PostgresStatus, ReleaseSignature, SignedConfig,
-    UpgradeRequest, UpgradeResult,
+    ActiveConfig, ChangeMode, ConfigApplied, ConfigChange, ConfigPlan, MaintenanceApplied,
+    MaintenanceInfo, NodeHealth, NodeVersion, PostgresMode, PostgresStatus, ReleaseSignature,
+    SignedConfig, UpgradeRequest, UpgradeResult,
 };
 use anastro_config::Repo;
 use anastro_config::apply::{release_message, signed_message};
 use anastro_iroh_transport::{Method, NODE_ALPN, SecretKey, parse_ticket};
 use anyhow::{Context as _, bail};
 
+use crate::drain;
 use crate::remote::{NodeRef, Session, problem};
 
 /// The operator key. Unlike the device key it isn't created on use: a new key
@@ -115,6 +116,7 @@ pub async fn apply(
     names: &[String],
     dry_run: bool,
     reboot: bool,
+    allow_stop: bool,
 ) -> anyhow::Result<bool> {
     let query = if reboot { "?reboot=true" } else { "" };
     let nodes = leader_last(session, session.nodes(names)?).await;
@@ -130,6 +132,7 @@ pub async fn apply(
         .collect::<anyhow::Result<Vec<_>>>()?;
 
     let mut ok = true;
+    let mut plans = Vec::new();
     for (node, s) in nodes.iter().zip(&signed) {
         let plan: ConfigPlan = session
             .call_node(
@@ -144,90 +147,128 @@ pub async fn apply(
             ok = false;
             println!("  refused: {why}");
         }
+        plans.push(plan);
     }
     if dry_run || !ok {
         return Ok(ok);
     }
 
-    for (i, (node, s)) in nodes.iter().zip(&signed).enumerate() {
-        let boot = if reboot {
-            session
-                .call_node::<NodeVersion>(Some(&node.name), Method::GET, "/v1/version", None)
-                .await?
-                .boot_id
-        } else {
-            None
+    let mut rollout = drain::Rollout::new(session, allow_stop);
+    for (i, ((node, s), plan)) in nodes.iter().zip(&signed).zip(&plans).enumerate() {
+        let not_applied = || {
+            let rest: Vec<&str> = nodes[i + 1..].iter().map(|n| n.name.as_str()).collect();
+            if rest.is_empty() {
+                format!("applying to {}", node.name)
+            } else {
+                format!(
+                    "applying to {}; not applied to {}",
+                    node.name,
+                    rest.join(", ")
+                )
+            }
         };
-        let applied: ConfigApplied = session
-            .call_node(
-                Some(&node.name),
-                Method::PUT,
-                &format!("/v1/config{query}"),
-                Some(&serde_json::to_value(s)?),
-            )
-            .await
-            .with_context(|| {
-                let rest: Vec<&str> = nodes[i + 1..].iter().map(|n| n.name.as_str()).collect();
-                if rest.is_empty() {
-                    format!("applying to {}", node.name)
-                } else {
-                    format!(
-                        "applying to {}; not applied to {}",
-                        node.name,
-                        rest.join(", ")
-                    )
+        let request = async || {
+            let boot = if reboot {
+                session
+                    .call_node::<NodeVersion>(Some(&node.name), Method::GET, "/v1/version", None)
+                    .await?
+                    .boot_id
+            } else {
+                None
+            };
+            let applied: ConfigApplied = session
+                .call_node(
+                    Some(&node.name),
+                    Method::PUT,
+                    &format!("/v1/config{query}"),
+                    Some(&serde_json::to_value(s)?),
+                )
+                .await?;
+            if !applied.changes.is_empty() {
+                println!("{}: applied", applied.node);
+                for action in &applied.actions {
+                    println!("  {action}");
                 }
-            })?;
-        if applied.changes.is_empty() {
-            continue;
-        }
-        println!("{}: applied", applied.node);
-        for action in &applied.actions {
-            println!("  {action}");
-        }
-        if applied.rebooting {
+            }
+            let rebooting = applied.rebooting;
+            Ok((boot, rebooting))
+        };
+        let back = async |boot: &Option<String>| {
             wait_back(session, node, boot.as_deref()).await?;
             println!("  back up");
+            Ok(())
+        };
+        let reboots = reboot && plan.changes.iter().any(|c| c.mode == ChangeMode::Reboot);
+        if reboots {
+            // Drained first, and uncordoned once it's back (§9.6).
+            let settings = drain::Settings::of_node(session, &node.name)
+                .await
+                .with_context(not_applied)?;
+            rollout
+                .reboot(session, &node.name, &settings, request, back)
+                .await
+                .with_context(not_applied)?;
+        } else {
+            let (boot, rebooting) = request().await.with_context(not_applied)?;
+            if rebooting {
+                back(&boot).await?;
+            }
         }
     }
+    rollout.finish(session).await?;
     Ok(true)
 }
 
 /// Upgrade each node to `version` from `url`, one at a time, the Postgres
-/// leader last; each must come back healthy on the new version before the next.
+/// leader last; each is drained first (§9.6) and must come back healthy on
+/// the new version before the next.
 pub async fn upgrade(
     session: &Session,
     names: &[String],
     url: &str,
     version: &str,
+    allow_stop: bool,
 ) -> anyhow::Result<()> {
     let nodes = leader_last(session, session.nodes(names)?).await;
     let body = serde_json::to_value(UpgradeRequest {
         url: url.into(),
         version: version.into(),
     })?;
+    let mut rollout = drain::Rollout::new(session, allow_stop);
     for node in &nodes {
         let name = Some(node.name.as_str());
-        let boot = session
+        let running = session
             .call_node::<NodeVersion>(name, Method::GET, "/v1/version", None)
-            .await?
-            .boot_id;
-        let result: UpgradeResult = session
-            .call_node(name, Method::POST, "/v1/upgrade", Some(&body))
             .await?;
-        println!(
-            "{}: {} -> {}",
-            node.name,
-            result.from.as_deref().unwrap_or("?"),
-            result.to
-        );
-        for action in &result.actions {
-            println!("  {action}");
-        }
-        if !result.rebooting {
+        if running.image_version.as_deref() == Some(version) {
+            println!("{}: already runs version {version}", node.name);
             continue;
         }
-        wait_back(session, node, boot.as_deref()).await?;
+        let boot = running.boot_id;
+        let settings = drain::Settings::of_node(session, &node.name).await?;
+        let request = async || {
+            let result: UpgradeResult = session
+                .call_node(name, Method::POST, "/v1/upgrade", Some(&body))
+                .await?;
+            println!(
+                "{}: {} -> {}",
+                node.name,
+                result.from.as_deref().unwrap_or("?"),
+                result.to
+            );
+            for action in &result.actions {
+                println!("  {action}");
+            }
+            let rebooting = result.rebooting;
+            Ok((rebooting, rebooting))
+        };
+        let back = async |_: &bool| wait_back(session, node, boot.as_deref()).await;
+        let rebooted = rollout
+            .reboot(session, &node.name, &settings, request, back)
+            .await?;
+        if !rebooted {
+            continue;
+        }
         let now = session
             .call_node::<NodeVersion>(name, Method::GET, "/v1/version", None)
             .await?
@@ -241,7 +282,7 @@ pub async fn upgrade(
         }
         println!("  back up on version {version}");
     }
-    Ok(())
+    rollout.finish(session).await
 }
 
 /// Wait for a rebooting node to come back: a new boot that completed (so a

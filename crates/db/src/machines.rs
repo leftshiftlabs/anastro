@@ -616,9 +616,16 @@ pub async fn drain(
     cordon(db, host, true, actor).await?;
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
+    // The host, then its machines by ID, as a heartbeat locks them: the
+    // moves' references to the host would otherwise wait on a heartbeat
+    // that waits on these machines.
+    sqlx::query("select from machines.hosts where id = $1 for update")
+        .bind(host)
+        .execute(&mut *tx)
+        .await?;
     let on: Vec<Machine> = sqlx::query_as(concat!(
         machine!(),
-        " where m.host_id = $1 and m.desired_state = 'running' order by m.created_at for update of m"
+        " where m.host_id = $1 and m.desired_state = 'running' order by m.id for update of m"
     ))
     .bind(host)
     .fetch_all(&mut *tx)

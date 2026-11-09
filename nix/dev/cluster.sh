@@ -71,11 +71,14 @@ start_node() {
   local n=$1
   alive "$n" && return
   mkdir -p "$state/$n/xchg"
+  # A GC root for the build this VM boots: its /nix/store is the host's, so if
+  # `up` re-points vms/ later, the running VM's system must not be collected.
+  nix-store --add-root "$state/$n/booted" --realise "$(readlink "$state/vms/$n")" >/dev/null
   (
     cd "$state/$n"
     TMPDIR=$state/$n USE_TMPDIR=1 SHARED_DIR=$state/$n/xchg \
       QEMU_VDE_SOCKET_1=$state/vde ANASTRO_DEV_DIR=$dev QEMU_OPTS="-nographic" \
-      nohup "$state/vms/$n/bin/run-$n-vm" >"$state/$n/console.log" 2>&1 </dev/null &
+      nohup "$state/$n/booted/bin/run-$n-vm" >"$state/$n/console.log" 2>&1 </dev/null &
     echo $! >"$state/$n/pid"
   )
   echo "started $n (ssh 127.0.0.1:$((2220 + $(index "$n"))), apid 127.0.0.1:$((8440 + $(index "$n"))))"
@@ -166,7 +169,12 @@ cmd_up() {
   nix build "$root#devClusters.$name" -o "$state/vms"
   echo "$name" >"$state/name"
   start_vde
-  for n in $(nodes); do start_node "$n"; done
+  for n in $(nodes); do
+    if alive "$n" && [ "$(readlink "$state/$n/booted" 2>/dev/null)" != "$(readlink "$state/vms/$n")" ]; then
+      echo "cluster: $n is still running an older build; 'just cluster down && just cluster up' boots the new one" >&2
+    fi
+    start_node "$n"
+  done
   unseal "$cfg"
   echo "waiting for apid on every node (consoles: just cluster console <node>)..."
   for n in $(nodes); do

@@ -33,7 +33,13 @@ toml_edit = "0.25"
 uuid.workspace = true
 
 [dev-dependencies]
+anastro-api.workspace = true
+anastro-db.workspace = true
+anastro-fakehost.workspace = true
+anastro-scheduler.workspace = true
 axum.workspace = true
+sqlx.workspace = true
+tower.workspace = true
 
 [lints]
 workspace = true

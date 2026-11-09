@@ -69,7 +69,7 @@ pub async fn run(
     if !unsealed.is_empty() {
         secrets::unseal(session, repo, bundle, &unsealed).await?;
     }
-    if !config::apply(session, repo, key, &[], false, false).await? {
+    if !config::apply(session, repo, key, &[], false, false, false).await? {
         bail!("a node refused its config, so none was applied");
     }
     for name in &sealed {

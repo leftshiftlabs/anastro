@@ -3,6 +3,7 @@
 mod auth;
 mod bootstrap;
 mod config;
+mod drain;
 mod fs;
 mod inference;
 mod integrations;
@@ -86,9 +87,16 @@ enum Cmd {
         #[arg(long, conflicts_with = "maintenance")]
         dry_run: bool,
         /// Take changes that need a reboot: each node reboots into its config,
-        /// one at a time, and the rollout waits for it to come back.
+        /// one at a time, and the rollout waits for it to come back. A node
+        /// with a host agent is drained first, its machines live-moved to
+        /// other hosts, and uncordoned once it's back (§9.6).
         #[arg(long, conflicts_with = "maintenance")]
         reboot: bool,
+        /// With --reboot: a machine that can't live-move off a node moves
+        /// gracefully, and one with no room anywhere is stopped (it resumes
+        /// on next use), rather than hold the rollout.
+        #[arg(long, requires = "reboot")]
+        allow_stop: bool,
         /// Give one node in maintenance mode its first config, reaching it by
         /// the ticket it prints on its console (§3.4).
         #[arg(long, value_name = "TICKET")]
@@ -301,8 +309,9 @@ enum Cmd {
         lines: u32,
     },
     /// Move nodes to another OS image version, one at a time, the Postgres
-    /// leader last (§9.3). A node that doesn't get healthy on it falls back to
-    /// the version before, and the rollout stops.
+    /// leader last (§9.3). Each is drained of its machines first and
+    /// uncordoned once it's back (§9.6). A node that doesn't get healthy on it
+    /// falls back to the version before, and the rollout stops.
     Upgrade {
         /// Where the release is: a directory with anastro_<version>.efi,
         /// anastro_<version>.store.raw, SHA256SUMS and SHA256SUMS.sig
@@ -314,6 +323,11 @@ enum Cmd {
         /// Only these nodes (default: all in the context).
         #[arg(short = 'n', long = "node")]
         nodes: Vec<String>,
+        /// A machine that can't live-move off a node moves gracefully, and one
+        /// with no room anywhere is stopped (it resumes on next use), rather
+        /// than hold the rollout.
+        #[arg(long)]
+        allow_stop: bool,
     },
     /// Make a node forget its cluster (its config, secrets, etcd and Postgres
     /// data) and reboot into maintenance mode, keeping its key, for
@@ -330,6 +344,10 @@ enum Cmd {
         /// without it, or its Postgres primary can't be handed off.
         #[arg(long)]
         force: bool,
+        /// Its machines are live-moved off it first (§9.6); one that can't
+        /// moves gracefully, and one with no room anywhere is stopped.
+        #[arg(long)]
+        allow_stop: bool,
         /// Yes, erase it.
         #[arg(long)]
         yes: bool,
@@ -837,10 +855,11 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             url,
             version,
             nodes,
+            allow_stop,
         } => {
             // Upgrading takes an admin; the operator key is one on every node.
             let session = open(true).await?;
-            let result = config::upgrade(&session, &nodes, &url, &version).await;
+            let result = config::upgrade(&session, &nodes, &url, &version, allow_stop).await;
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
         }
@@ -848,6 +867,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             node,
             full,
             force,
+            allow_stop,
             yes,
         } => {
             if !yes {
@@ -858,7 +878,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             // Like applying a first config after it, it takes the operator key.
             let session = open(true).await?;
-            let result = node::reset(&session, &node, full, force).await;
+            let result = node::reset(&session, &node, full, force, allow_stop).await;
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
         }
@@ -924,6 +944,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             nodes,
             dry_run,
             reboot,
+            allow_stop,
             ..
         } => {
             let repo = Repo::load(&cli.dir)?;
@@ -931,7 +952,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             // Applying takes the operator key anyway, and nodes admit it as an
             // admin: a cluster can be configured before anyone has logged in.
             let session = open(true).await?;
-            let result = config::apply(&session, &repo, &key, &nodes, dry_run, reboot).await;
+            let result =
+                config::apply(&session, &repo, &key, &nodes, dry_run, reboot, allow_stop).await;
             session.close().await;
             Ok(if result? {
                 ExitCode::SUCCESS
