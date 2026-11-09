@@ -216,9 +216,9 @@ with subtest("web UI: built into anastrod, client routes get index.html; anastro
         f"systemd-run --unit=anastroctl-ui -p Environment=PATH=/run/current-system/sw/bin {ctl} ui --no-open"
     )
     node1.wait_until_succeeds("journalctl -u anastroctl-ui | grep -q 'sign in (once) with'", timeout=60)
-    log = node1.succeed("journalctl -u anastroctl-ui")
-    m = re.search(r"sign in \(once\) with (\S+)", log)
-    assert m, log
+    journal = node1.succeed("journalctl -u anastroctl-ui")
+    m = re.search(r"sign in \(once\) with (\S+)", journal)
+    assert m, journal
     link = m.group(1)
     ui = "http://localhost:7480"
     node1.fail(f"curl -sf {ui}/v1/auth/whoami")
