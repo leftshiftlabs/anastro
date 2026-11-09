@@ -612,6 +612,7 @@ dependencies = [
  "anastro-config",
  "anastro-iroh-transport",
  "anyhow",
+ "axum",
  "clap",
  "data-encoding",
  "futures",

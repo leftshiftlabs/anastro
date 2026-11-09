@@ -106,7 +106,8 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_BOOTSTRAP_ADMIN_FILE")]
     bootstrap_admin_file: Option<PathBuf>,
 
-    /// Serve the web UI from this directory.
+    /// Serve the web UI from this directory (`web/dist`) instead of the one
+    /// built into this binary: for development.
     #[arg(long, env = "ANASTRO_UI_DIR")]
     ui_dir: Option<PathBuf>,
 

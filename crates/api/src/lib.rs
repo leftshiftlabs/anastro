@@ -6,6 +6,7 @@ pub mod cluster;
 pub mod dwfs;
 pub mod node;
 mod problem;
+mod ui;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use std::sync::Arc;
 use anastro_db::Db;
 use auth::Policies;
 use axum::Router;
-use tower_http::{services::ServeDir, trace::TraceLayer};
+use tower_http::trace::TraceLayer;
 use utoipa::openapi::OpenApi;
 use utoipa_scalar::{Scalar, Servable};
 
@@ -51,7 +52,8 @@ pub struct AppState {
 }
 
 pub struct ServeOptions {
-    /// Directory containing the built web UI (`web/dist`). Embedded in release builds later.
+    /// Serve the web UI from this directory (`web/dist`) instead of the build
+    /// embedded at compile time (`ANASTRO_UI_DIST`), read on each request.
     pub ui_dir: Option<PathBuf>,
 }
 
@@ -121,7 +123,7 @@ pub fn app(state: AppState, opts: ServeOptions) -> Router {
     let router = router.route_layer(axum::middleware::from_fn_with_state(gate, auth::gate));
     let spec_json = serde_json::to_string_pretty(&spec).expect("spec serializes");
 
-    let mut app = router
+    let app = router
         .with_state(state)
         .route(
             "/api/openapi/cluster.json",
@@ -134,14 +136,9 @@ pub fn app(state: AppState, opts: ServeOptions) -> Router {
         )
         .merge(Scalar::with_url("/api/docs", spec));
 
-    if let Some(dir) = opts.ui_dir {
-        let index = dir.join("index.html");
-        app = app.fallback_service(
-            ServeDir::new(dir).fallback(tower_http::services::ServeFile::new(index)),
-        );
-    }
-
-    app.layer(TraceLayer::new_for_http())
+    let ui = ui::Ui::new(opts.ui_dir);
+    app.fallback(move |req| ui::serve(ui.clone(), req))
+        .layer(TraceLayer::new_for_http())
 }
 
 /// The cluster OpenAPI document (`api/openapi/cluster.json`).
