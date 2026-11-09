@@ -73,7 +73,8 @@ forbid (
 );
 
 // An operator key (§4.4) reaches the cluster API only to drain a node before
-// a rollout reboots it, and to take it back after (§9.6).
+// a rollout reboots it, to take it back after, and to rebalance the hosts
+// after the last node (§9.6).
 @id("operator-keys-only-drain-nodes")
 forbid (principal is Operator, action, resource)
 unless {
@@ -83,6 +84,8 @@ unless {
     Action::"get_host",
     Action::"cordon_host",
     Action::"uncordon_host",
-    Action::"drain_host"
+    Action::"drain_host",
+    Action::"rebalance_hosts",
+    Action::"get_rebalance"
   ]
 };
