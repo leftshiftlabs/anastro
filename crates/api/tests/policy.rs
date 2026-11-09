@@ -115,7 +115,7 @@ fn scoped(role: &str) -> bool {
 }
 
 /// What an operator key may do on the cluster API: drain nodes for a rollout
-/// (§9.6).
+/// and rebalance the hosts after it (§9.6).
 const OPERATOR_KEY_OPERATIONS: &[&str] = &[
     "list_nodes",
     "list_hosts",
@@ -123,6 +123,8 @@ const OPERATOR_KEY_OPERATIONS: &[&str] = &[
     "cordon_host",
     "uncordon_host",
     "drain_host",
+    "rebalance_hosts",
+    "get_rebalance",
 ];
 
 fn expected(
