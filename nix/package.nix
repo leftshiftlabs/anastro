@@ -1,7 +1,9 @@
 {
   lib,
+  callPackage,
   rustPlatform,
   gitRev ? null,
+  web ? callPackage ./web.nix { },
 }:
 
 let
@@ -42,7 +44,13 @@ rustPlatform.buildRustPackage {
   # `just check` / CI run the test suite; the package build only compiles.
   doCheck = false;
 
-  env = lib.optionalAttrs (gitRev != null) { ANASTRO_GIT_SHA = gitRev; };
+  # crates/api/build.rs embeds the UI, which apid serves at `/` (§15.1).
+  env = {
+    ANASTRO_UI_DIST = "${web}";
+  }
+  // lib.optionalAttrs (gitRev != null) { ANASTRO_GIT_SHA = gitRev; };
+
+  passthru = { inherit web; };
 
   meta = {
     description = "Anastro control plane (anastrod, anastroctl)";

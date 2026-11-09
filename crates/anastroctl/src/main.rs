@@ -14,6 +14,7 @@ mod secrets;
 mod storage;
 mod terminal;
 mod threads;
+mod ui;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -181,6 +182,16 @@ enum Cmd {
     Sessions {
         #[command(subcommand)]
         cmd: SessionsCmd,
+    },
+    /// The web UI in your browser, signed in as you: the cluster API on
+    /// loopback, forwarded over iroh as this device (§15.1). Serves only the
+    /// browser that opens the link it prints.
+    Ui {
+        #[arg(long, default_value = "127.0.0.1:7480")]
+        listen: std::net::SocketAddr,
+        /// Print the link instead of opening a browser.
+        #[arg(long)]
+        no_open: bool,
     },
     /// Your passkeys: list, rename, remove. Add them in the web UI (§18.2).
     #[command(visible_alias = "passkey")]
@@ -1166,6 +1177,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             };
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
+        }
+        Cmd::Ui { listen, no_open } => {
+            ui::ui(&client_file, cli.context.as_deref(), listen, !no_open).await?;
+            Ok(ExitCode::SUCCESS)
         }
         Cmd::Inference {
             cmd: inference::Cmd::Proxy { listen, org },

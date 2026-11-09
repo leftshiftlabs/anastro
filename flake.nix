@@ -87,6 +87,8 @@
           default = pkgs.callPackage ./nix/package.nix {
             gitRev = self.shortRev or self.dirtyShortRev or null;
           };
+          # The web UI that `default` embeds (§15.1).
+          web = pkgs.callPackage ./nix/web.nix { };
         }
         # Linux only: efitools.
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {

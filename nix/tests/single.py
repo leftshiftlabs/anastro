@@ -1,5 +1,6 @@
 import base64
 import json
+import re
 import shlex
 import time
 
@@ -196,6 +197,42 @@ with subtest("config: a signed change restarts Postgres with it"):
     print(out)
     assert "restarted postgresql.service" in out, out
     assert max_connections() == "250"
+
+with subtest("web UI: built into anastrod, client routes get index.html; anastroctl ui signs a browser in as the device"):
+    index = node1.succeed("curl -sf -D /tmp/ui-headers http://127.0.0.1:7443/")
+    assert '<div id="root"></div>' in index, index
+    headers = node1.succeed("cat /tmp/ui-headers").lower()
+    assert "content-type: text/html; charset=utf-8" in headers, headers
+    assert "cache-control: no-cache" in headers, headers
+    assert node1.succeed("curl -sf http://127.0.0.1:7443/projects/p/threads/t") == index
+    m = re.search(r'src="(/assets/[^"]+\.js)"', index)
+    assert m, index
+    asset = m.group(1)
+    headers = node1.succeed(f"curl -sf -o /dev/null -D - http://127.0.0.1:7443{asset}").lower()
+    assert "content-type: text/javascript" in headers and "immutable" in headers, headers
+    node1.succeed("[ \"$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7443/assets/missing.js)\" = 404 ]")
+
+    node1.succeed(
+        f"systemd-run --unit=anastroctl-ui -p Environment=PATH=/run/current-system/sw/bin {ctl} ui --no-open"
+    )
+    node1.wait_until_succeeds("journalctl -u anastroctl-ui | grep -q 'sign in (once) with'", timeout=60)
+    journal = node1.succeed("journalctl -u anastroctl-ui")
+    m = re.search(r"sign in \(once\) with (\S+)", journal)
+    assert m, journal
+    link = m.group(1)
+    ui = "http://localhost:7480"
+    node1.fail(f"curl -sf {ui}/v1/auth/whoami")
+    node1.succeed(f"curl -sf -c /tmp/ui-jar -o /dev/null '{link}'")
+    me = json.loads(node1.succeed(f"curl -sf -b /tmp/ui-jar {ui}/v1/auth/whoami"))
+    assert me["kind"] == "user" and me["device"] == device and me["cluster_role"] == "cluster:admin", me
+    assert node1.succeed(f"curl -sf -b /tmp/ui-jar {ui}/machines") == index
+    # Passkeys take localhost, which the proxy passes on, as the relying party.
+    reg = json.loads(node1.succeed(f"curl -sf -b /tmp/ui-jar -X POST {ui}/v1/auth/passkeys/registrations"))
+    assert reg["options"]["publicKey"]["rp"]["id"] == "localhost", reg
+    node1.fail(f"curl -sf '{link}'")
+    node1.fail(f"curl -sf -b /tmp/ui-jar -H 'Origin: http://localhost:3000' {ui}/v1/auth/whoami")
+    node1.fail(f"curl -sf -b /tmp/ui-jar -H 'Host: rebound.example' {ui}/v1/auth/whoami")
+    node1.succeed("systemctl stop anastroctl-ui")
 
 with subtest("alerts: a node without backups says so; turning them on clears it"):
     node1.wait_until_succeeds(f"{ctl} status | grep -q '^  alert BackupsDisabled: backups are off'", timeout=90)

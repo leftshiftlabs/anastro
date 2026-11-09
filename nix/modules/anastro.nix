@@ -300,7 +300,7 @@ in
       uiDir = mkOption {
         type = types.nullOr types.str;
         default = null;
-        description = "Directory with the built web UI.";
+        description = "Serve the web UI from this directory instead of the one built into anastrod (development).";
       };
     };
   };
