@@ -608,9 +608,13 @@ name = "anastroctl"
 version = "0.1.0"
 dependencies = [
  "age",
+ "anastro-api",
  "anastro-api-types",
  "anastro-config",
+ "anastro-db",
+ "anastro-fakehost",
  "anastro-iroh-transport",
+ "anastro-scheduler",
  "anyhow",
  "axum",
  "clap",
@@ -627,11 +631,13 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sqlx",
  "time",
  "tokio",
  "tokio-tungstenite",
  "toml 1.1.8+spec-1.1.0",
  "toml_edit",
+ "tower",
  "uuid",
 ]
 

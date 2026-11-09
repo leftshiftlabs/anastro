@@ -15,7 +15,8 @@
 //! goes only to the host its move names, if it names one. A live move
 //! (§9.6) goes only to a host in its host's migration group whose Cloud
 //! Hypervisor is no older than its own and at most two versions newer, and
-//! not to a host an attempt already failed to.
+//! not to a host an attempt already failed to; of those, to the newest
+//! Cloud Hypervisor first.
 
 use std::cmp::Reverse;
 
@@ -252,6 +253,10 @@ pub fn place(need: &Need, hosts: &[Candidate]) -> Result<Uuid, String> {
         })
         .min_by_key(|h| {
             (
+                // A live move goes to the newest Cloud Hypervisor that takes
+                // it: during a rollout, a host already upgraded, so the
+                // machine moves forward once (§9.6).
+                Reverse(need.live.as_ref().and_then(|_| version(&h.hypervisor))),
                 h.controlplane,
                 !h.environments.contains(&need.environment),
                 need.previous != Some(h.id),
@@ -366,12 +371,12 @@ mod tests {
         ];
         assert_eq!(
             place(&live(vec![]), &hosts),
-            Ok(same.id),
-            "the most room left"
+            Ok(newer.id),
+            "the newest Cloud Hypervisor, before the most room left"
         );
         assert_eq!(
-            place(&live(vec![same.id]), &hosts),
-            Ok(newer.id),
+            place(&live(vec![newer.id]), &hosts),
+            Ok(same.id),
             "another try elsewhere"
         );
         let err = place(&live(vec![same.id, newer.id]), &hosts).unwrap_err();

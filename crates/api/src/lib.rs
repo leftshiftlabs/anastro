@@ -49,6 +49,51 @@ pub struct AppState {
     pub node_name: Option<String>,
     /// `[auth]`: session lifetimes, step-up, passkeys and OIDC (§18.2).
     pub auth: Arc<auth::web::WebAuth>,
+    /// The node config's `cluster.operator_keys`, admitted to the host
+    /// operations a rollout drains nodes with (§4.4, §9.6).
+    pub operators: Option<tokio::sync::watch::Receiver<anastro_iroh_transport::EndpointSet>>,
+}
+
+/// Follow the operator keys in `machined`'s signed config at `path`, as it
+/// changes: the keys `apid` admits to drain nodes for a rollout (§9.6). A
+/// config that won't read keeps the last keys.
+pub fn follow_operator_keys(
+    path: PathBuf,
+) -> tokio::sync::watch::Receiver<anastro_iroh_transport::EndpointSet> {
+    let read = |path: &std::path::Path| -> anyhow::Result<anastro_iroh_transport::EndpointSet> {
+        let signed: anastro_api_types::SignedConfig =
+            serde_json::from_str(&std::fs::read_to_string(path)?)?;
+        let config: toml::Table = toml::from_str(&signed.config)?;
+        let keys = config
+            .get("cluster")
+            .and_then(|c| c.get("operator_keys"))
+            .and_then(|k| k.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|k| k.as_str()?.parse().ok())
+            .collect();
+        Ok(Arc::new(keys))
+    };
+    let (tx, rx) = tokio::sync::watch::channel(read(&path).unwrap_or_default());
+    tokio::spawn(async move {
+        let mut last = None;
+        while !tx.is_closed() {
+            let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            if stamp != last {
+                match read(&path) {
+                    Ok(keys) => {
+                        tx.send_replace(keys);
+                        last = stamp;
+                    }
+                    Err(e) => {
+                        tracing::warn!(path = %path.display(), error = %e, "reading the operator keys")
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    });
+    rx
 }
 
 pub struct ServeOptions {
@@ -117,7 +162,7 @@ pub fn app(state: AppState, opts: ServeOptions) -> Router {
             .map_or(auth::Identities::None, auth::Identities::Db),
         audit: state.db.clone(),
         policies,
-        operators: None,
+        operators: state.operators.clone(),
         web: state.auth.clone(),
     };
     let router = router.route_layer(axum::middleware::from_fn_with_state(gate, auth::gate));

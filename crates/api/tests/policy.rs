@@ -114,7 +114,30 @@ fn scoped(role: &str) -> bool {
     SCOPED_ROLES.iter().any(|(r, _)| *r == role)
 }
 
-fn expected(op: &Operation, principal: &Principal, held: &[&str], access: &Access) -> bool {
+/// What an operator key may do on the cluster API: drain nodes for a rollout
+/// (§9.6).
+const OPERATOR_KEY_OPERATIONS: &[&str] = &[
+    "list_nodes",
+    "list_hosts",
+    "get_host",
+    "cordon_host",
+    "uncordon_host",
+    "drain_host",
+];
+
+fn expected(
+    op: &Operation,
+    principal: &Principal,
+    held: &[&str],
+    access: &Access,
+    cluster: bool,
+) -> bool {
+    if cluster
+        && matches!(principal, Principal::Operator { .. })
+        && !OPERATOR_KEY_OPERATIONS.contains(&op.id.as_str())
+    {
+        return false;
+    }
     // The hand-written rule: a service account mints no tokens.
     if matches!(principal, Principal::ServiceAccount { .. })
         && [
@@ -170,6 +193,7 @@ fn every_role_on_every_operation() {
 
 fn check_spec(spec: &utoipa::openapi::OpenApi, rules: &str) {
     let policies = Policies::from_spec_with_rules(spec, rules).unwrap();
+    let cluster = rules == CLUSTER_RULES;
     let ops = operations(spec).unwrap();
     assert!(!ops.is_empty());
     for op in &ops {
@@ -181,7 +205,7 @@ fn check_spec(spec: &utoipa::openapi::OpenApi, rules: &str) {
             let Some(spec) = &op.resource else {
                 assert_eq!(
                     policies.allows(&principal, &op.id),
-                    expected(op, &principal, &held, &Access::default()),
+                    expected(op, &principal, &held, &Access::default(), cluster),
                     "{} as {principal:?}",
                     op.id
                 );
@@ -207,7 +231,7 @@ fn check_spec(spec: &utoipa::openapi::OpenApi, rules: &str) {
                     };
                     assert_eq!(
                         policies.decide(&principal, &op.id, Some(scope)),
-                        expected(op, &principal, &held, &access),
+                        expected(op, &principal, &held, &access, cluster),
                         "{} as {principal:?} holding {access:?} on {resource:?}",
                         op.id
                     );
