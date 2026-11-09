@@ -21,6 +21,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/auth/cloudflare-access/sign-in": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sign this browser in as the user Cloudflare Access signed in: the one
+         *     with the assertion's email.
+         */
+        post: operations["cloudflare_access_sign_in"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/auth/device-logins": {
         parameters: {
             query?: never;
@@ -123,6 +143,26 @@ export interface paths {
         put?: never;
         /** What a link is for, before using it. */
         post: operations["get_enrollment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/enrollments/oidc": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Accept an invite by signing in with an OIDC provider: its identity
+         *     becomes the new user's (§18.3).
+         */
+        post: operations["start_oidc_enrollment"];
         delete?: never;
         options?: never;
         head?: never;
@@ -234,6 +274,28 @@ export interface paths {
         get: operations["oidc_callback"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/oidc/finish": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Finish an OIDC sign-in from the UI, in the browser that started it: the
+         *     callback's redirect, from the provider's site, can't carry this
+         *     origin's `SameSite=Strict` session cookie, so it hands the sign-in to
+         *     this same-origin request, which can, and replaces that session.
+         */
+        post: operations["finish_oidc_sign_in"];
         delete?: never;
         options?: never;
         head?: never;
@@ -430,6 +492,29 @@ export interface paths {
         patch: operations["rename_passkey"];
         trace?: never;
     };
+    "/v1/auth/recovery": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * A recovery link for a cluster admin (the first, by default) who lost
+         *     every passkey and device, asked for by whoever holds the operator
+         *     bundle (`anastroctl recover --secrets secrets.age`, §18.3): the request
+         *     is signed with its `auth/recovery_key`, which no node holds, recently,
+         *     and once.
+         */
+        post: operations["operator_recovery"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/auth/sessions": {
         parameters: {
             query?: never;
@@ -476,6 +561,45 @@ export interface paths {
         /** Sign this browser out: revoke its session and drop the cookie. */
         post: operations["sign_out"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Your API tokens. */
+        get: operations["list_api_tokens"];
+        put?: never;
+        /**
+         * Make yourself an API token, for a script or CI: it acts as you, within
+         *     its projects and scopes, until it expires. Shown once. A token can't make
+         *     another.
+         */
+        post: operations["create_api_token"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/tokens/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revoke one of your API tokens. */
+        delete: operations["revoke_api_token"];
         options?: never;
         head?: never;
         patch?: never;
@@ -2126,6 +2250,45 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/service-accounts/{service_account}/api-tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A service account's API tokens. */
+        get: operations["list_service_account_api_tokens"];
+        put?: never;
+        /**
+         * Make a service account an API token: longer-lived than its short tokens
+         *     (up to `[auth] api_token_max_ttl`), narrowed to projects and scopes it
+         *     reaches. Shown once.
+         */
+        post: operations["create_service_account_api_token"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/service-accounts/{service_account}/api-tokens/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revoke one of a service account's API tokens. */
+        delete: operations["revoke_service_account_api_token"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/service-accounts/{service_account}/revoke-tokens": {
         parameters: {
             query?: never;
@@ -2473,6 +2636,26 @@ export interface components {
             repo: string;
             write?: boolean;
         };
+        ApiToken: {
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: uuid */
+            id: string;
+            /** Format: date-time */
+            last_used_at?: string | null;
+            name: string;
+            /** @description The token's first characters (`anastro_at_1a2b3c4d`), to tell it apart. */
+            prefix: string;
+            projects?: string[] | null;
+            scopes: string[];
+            /**
+             * @description The bearer token (`Authorization: Bearer …`), only when it's made:
+             *     shown once, only a hash of it kept.
+             */
+            token?: string | null;
+        };
         /** @description GitHub's one-time code from the manifest flow's redirect. */
         AppConversion: {
             code: string;
@@ -2551,6 +2734,8 @@ export interface components {
         };
         /** @description How this cluster's web UI signs people in (§18.2). */
         AuthMethods: {
+            /** @description Cloudflare Access signs in a browser behind it (§18.2). */
+            cloudflare_access?: boolean;
             oidc: components["schemas"]["OidcProviderInfo"][];
             passkeys: boolean;
         };
@@ -2681,13 +2866,33 @@ export interface components {
         };
         /** @enum {string} */
         ConnectionStatus: "active" | "broken";
+        /** @description A new API token (§18.2): personal, or a service account's. */
+        CreateApiToken: {
+            /** @description What it's for, e.g. `ci`. Default: `token`. */
+            name?: string | null;
+            /** @description Only these projects (IDs). Default: wherever its owner reaches. */
+            projects?: string[] | null;
+            /**
+             * @description Only these operations: operation IDs (`create_machine`), or `read`
+             *     for every `GET`. Default: every operation.
+             */
+            scopes?: string[] | null;
+            /**
+             * Format: int64
+             * @description How long it lasts, at most `[auth] api_token_max_ttl` (90 days by default).
+             */
+            ttl_seconds: number;
+        };
         CreateInvite: {
             email: string;
             /** @description A project of the org to add them to, by ID or name. */
             project?: string | null;
             /** @description Their role there: `owner`, `editor` (default) or `viewer`. */
             project_role?: string | null;
-            /** @description Their org role: `admin`, `member` (default) or `viewer`. */
+            /**
+             * @description Their org role: `owner` (if you are one), `admin`, `member`
+             *     (default) or `viewer`.
+             */
             role?: string | null;
         };
         CreateMachine: {
@@ -3475,6 +3680,14 @@ export interface components {
             /** Format: date-time */
             registered_at: string;
         };
+        /** @description An OIDC sign-in, finished by the browser that started it. */
+        OidcFinished: {
+            name: string;
+            /** @description The UI path to go to. */
+            return_to: string;
+            /** Format: uuid */
+            user: string;
+        };
         OidcIdentity: {
             /** Format: date-time */
             created_at: string;
@@ -3535,6 +3748,29 @@ export interface components {
             enabled: boolean;
             id: string;
             name: string;
+        };
+        /**
+         * @description A recovery link for a cluster admin, asked for with the operator
+         *     bundle's recovery key (`anastroctl recover`, §18.3).
+         */
+        OperatorRecovery: {
+            /**
+             * @description JSON, base64url: `{"user": <name or ID, or null for the first admin>,
+             *     "nonce": <UUID>, "issued_at": <unix seconds>}`.
+             */
+            claims: string;
+            /**
+             * @description Ed25519 over `anastro-recovery/1\n` and the decoded claims, by
+             *     `auth/recovery_key`, base64url.
+             */
+            signature: string;
+        };
+        OperatorRecoveryLink: {
+            /** Format: date-time */
+            expires_at: string;
+            link: string;
+            url?: string | null;
+            user: string;
         };
         Org: {
             /** Format: date-time */
@@ -3824,6 +4060,15 @@ export interface components {
             /** @description Where the UI goes afterwards: a path on it. Default `/`. */
             return_to?: string | null;
         };
+        /** @description Accept an invite by signing in with an OIDC provider. */
+        StartOidcEnrollment: {
+            /** @description How the browser appears in the session list. */
+            name?: string | null;
+            provider: string;
+            token: string;
+            /** @description The new user's name. Default: the email, else the provider's name for them. */
+            user_name?: string | null;
+        };
         StartWebLogin: {
             /**
              * @description How the browser appears to the approver and in the session list,
@@ -4094,6 +4339,47 @@ export interface operations {
             };
         };
     };
+    cloudflare_access_sign_in: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StartWebLogin"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SignedIn"];
+                };
+            };
+            /** @description No assertion, or one that didn't verify, or nobody with its email */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Cloudflare Access is off */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     start_device_login: {
         parameters: {
             query?: never;
@@ -4283,6 +4569,46 @@ export interface operations {
             };
         };
     };
+    start_oidc_enrollment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StartOidcEnrollment"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OidcRedirect"];
+                };
+            };
+            /** @description Not an invite */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     start_enrollment: {
         parameters: {
             query?: never;
@@ -4457,6 +4783,34 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    finish_oidc_sign_in: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OidcFinished"];
+                };
+            };
+            /** @description Nothing to finish */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
             };
         };
     };
@@ -4876,6 +5230,73 @@ export interface operations {
             };
         };
     };
+    operator_recovery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OperatorRecovery"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperatorRecoveryLink"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not signed by the recovery key, or stale */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not a cluster admin */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description That request was used */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No recovery key here */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     list_sessions: {
         parameters: {
             query?: never;
@@ -4939,6 +5360,93 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    list_api_tokens: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiToken"][];
+                };
+            };
+        };
+    };
+    create_api_token: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateApiToken"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiToken"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    revoke_api_token: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Revoked */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not one of yours */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
             };
         };
     };
@@ -8831,6 +9339,105 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_service_account_api_tokens: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                service_account: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiToken"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_service_account_api_token: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                service_account: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateApiToken"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiToken"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    revoke_service_account_api_token: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                service_account: string;
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Revoked */
             204: {
                 headers: {
                     [name: string]: unknown;

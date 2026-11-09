@@ -6,8 +6,9 @@
 
 use anastro_api_types::Problem;
 use anastro_api_types::sessions::{
-    CreateInvite, EnrollmentInfo, EnrollmentToken, FinishEnrollment, Invite, PasskeyChallenge,
-    RecoveryLink, SignedIn, StartEnrollment,
+    CreateInvite, EnrollmentInfo, EnrollmentToken, FinishEnrollment, Invite, OperatorRecovery,
+    OperatorRecoveryLink, PasskeyChallenge, RECOVERY_CONTEXT, RecoveryClaims, RecoveryLink,
+    SignedIn, StartEnrollment,
 };
 use anastro_db::enrollments::{self, Enrollment, Use};
 use anastro_db::passkeys::{self, Add, Ceremony};
@@ -24,7 +25,7 @@ use webauthn_rs::prelude::{Passkey, PasskeyRegistration, RegisterPublicKeyCreden
 use super::db;
 use super::passkeys::{bad, expired, internal, passkey_name, too_many, webauthn};
 use super::sessions::{browser_name, leave_session, session_cookie};
-use crate::auth::{Principal, Resource};
+use crate::auth::{Access, Principal, Resource};
 use crate::{ApiError, AppState};
 
 pub fn router() -> OpenApiRouter<AppState> {
@@ -32,6 +33,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(list_invites, create_invite))
         .routes(routes!(revoke_invite))
         .routes(routes!(create_recovery_link))
+        .routes(routes!(operator_recovery))
         .routes(routes!(get_enrollment))
         .routes(routes!(start_enrollment))
         .routes(routes!(finish_enrollment))
@@ -103,6 +105,7 @@ async fn create_invite(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Extension(org): Extension<Resource>,
+    Extension(access): Extension<Access>,
     Json(req): Json<CreateInvite>,
 ) -> Result<(StatusCode, Json<Invite>), ApiError> {
     let by = principal
@@ -110,10 +113,16 @@ async fn create_invite(
         .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "only users invite"))?;
     let email = email(&req.email)?;
     let role = req.role.as_deref().unwrap_or("member");
-    if !["admin", "member", "viewer"].contains(&role) {
+    if !anastro_db::orgs::ORG_ROLES.contains(&role) {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "role is admin, member or viewer; make owners once they've joined",
+            "role is owner, admin, member or viewer",
+        ));
+    }
+    if role == "owner" && access.org.as_deref() != Some("owner") {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "only owners invite owners",
         ));
     }
     let db = db(&state)?;
@@ -269,6 +278,90 @@ async fn create_recovery_link(
     ))
 }
 
+/// How far a recovery request's `issued_at` may be from now.
+const RECOVERY_SKEW: i64 = 300;
+
+/// A recovery link for a cluster admin (the first, by default) who lost
+/// every passkey and device, asked for by whoever holds the operator
+/// bundle (`anastroctl recover --secrets secrets.age`, §18.3): the request
+/// is signed with its `auth/recovery_key`, which no node holds, recently,
+/// and once.
+#[utoipa::path(
+    post,
+    path = "/v1/auth/recovery",
+    tag = "auth",
+    operation_id = "operator_recovery",
+    extensions(("x-roles" = json!(["public"]))),
+    request_body = OperatorRecovery,
+    responses(
+        (status = 201, body = OperatorRecoveryLink),
+        (status = 400, body = Problem),
+        (status = 401, description = "Not signed by the recovery key, or stale", body = Problem),
+        (status = 403, description = "Not a cluster admin", body = Problem),
+        (status = 409, description = "That request was used", body = Problem),
+        (status = 503, description = "No recovery key here", body = Problem),
+    )
+)]
+async fn operator_recovery(
+    State(state): State<AppState>,
+    Json(req): Json<OperatorRecovery>,
+) -> Result<(StatusCode, Json<OperatorRecoveryLink>), ApiError> {
+    let refused = |m: &str| ApiError::new(StatusCode::UNAUTHORIZED, m);
+    let key = state.auth.recovery_key.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this cluster has no auth/recovery_public_key: run `anastroctl secret init`, then `anastroctl unseal`",
+        )
+    })?;
+    let b64 = |s: &str| data_encoding::BASE64URL_NOPAD.decode(s.as_bytes()).ok();
+    let claims = b64(&req.claims)
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "claims isn't base64url"))?;
+    let signature: [u8; 64] = b64(&req.signature)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "signature isn't 64 bytes"))?;
+    let signed = [RECOVERY_CONTEXT, &claims].concat();
+    key.verify(
+        &signed,
+        &anastro_iroh_transport::Signature::from_bytes(&signature),
+    )
+    .map_err(|_| refused("that request isn't signed by this cluster's auth/recovery_key"))?;
+    let claims: RecoveryClaims = serde_json::from_slice(&claims)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("claims: {e}")))?;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    if (now - claims.issued_at).abs() > RECOVERY_SKEW {
+        return Err(refused(
+            "that request is stale or from the future: check this machine's clock",
+        ));
+    }
+    let db = db(&state)?;
+    let (user, name) = match &claims.user {
+        Some(key) => anastro_db::orgs::find_user(db, key).await?,
+        None => enrollments::first_admin(db).await?,
+    }
+    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such user"))?;
+    let admin = enrollments::cluster_role(db, user).await?;
+    if admin.as_deref() != Some("cluster:admin") {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "the operator bundle recovers cluster admins; an admin or an owner of their org recovers others",
+        ));
+    }
+    let issued = enrollments::recovery_link(db, claims.nonce, user, None, Some("operator_bundle"))
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "that request was used"))?;
+    tracing::warn!(user = %user, "operator bundle issued a recovery link");
+    let (link, url) = links(&state, &issued.token);
+    Ok((
+        StatusCode::CREATED,
+        Json(OperatorRecoveryLink {
+            user: name,
+            link,
+            url,
+            expires_at: issued.expires_at,
+        }),
+    ))
+}
+
 async fn live(state: &AppState, token: &str) -> Result<Enrollment, ApiError> {
     enrollments::find(db(state)?, token).await?.ok_or_else(|| {
         ApiError::new(
@@ -308,7 +401,7 @@ async fn get_enrollment(
     }))
 }
 
-fn user_name(name: Option<&str>) -> Result<Option<String>, ApiError> {
+pub(crate) fn user_name(name: Option<&str>) -> Result<Option<String>, ApiError> {
     let Some(name) = name.map(str::trim) else {
         return Ok(None);
     };

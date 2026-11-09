@@ -51,6 +51,9 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal is Thread, action == Action::"checkpoint_machine", resource)
 when { resource has project_editor && principal in resource.project_editor };
 
+@id("cloudflare_access_sign_in:public")
+permit (principal, action == Action::"cloudflare_access_sign_in", resource);
+
 @id("cluster_audit:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"cluster_audit", resource);
 
@@ -66,6 +69,10 @@ permit (principal in Role::"cluster:admin", action == Action::"convert_github_ap
 
 @id("cordon_host:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"cordon_host", resource);
+
+@id("create_api_token:authenticated")
+permit (principal, action == Action::"create_api_token", resource)
+when { principal is User || principal is ServiceAccount };
 
 @id("create_inference_token:authenticated")
 permit (principal, action == Action::"create_inference_token", resource)
@@ -102,6 +109,14 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("create_recovery_link:authenticated")
 permit (principal, action == Action::"create_recovery_link", resource)
 when { principal is User || principal is ServiceAccount };
+
+@id("create_service_account_api_token:org:admin")
+permit (principal, action == Action::"create_service_account_api_token", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
+
+@id("create_service_account_api_token:project:owner")
+permit (principal, action == Action::"create_service_account_api_token", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
 @id("create_service_account_token:org:admin")
 permit (principal, action == Action::"create_service_account_token", resource)
@@ -171,6 +186,9 @@ permit (principal in Role::"cluster:operator", action == Action::"drain_host", r
 
 @id("finish_enrollment:public")
 permit (principal, action == Action::"finish_enrollment", resource);
+
+@id("finish_oidc_sign_in:public")
+permit (principal, action == Action::"finish_oidc_sign_in", resource);
 
 @id("finish_passkey_reauth:authenticated")
 permit (principal, action == Action::"finish_passkey_reauth", resource)
@@ -310,6 +328,10 @@ when { principal is User || principal is ServiceAccount };
 @id("list_all_orgs:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"list_all_orgs", resource);
 
+@id("list_api_tokens:authenticated")
+permit (principal, action == Action::"list_api_tokens", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("list_devices:authenticated")
 permit (principal, action == Action::"list_devices", resource)
 when { principal is User || principal is ServiceAccount };
@@ -402,6 +424,14 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"list_secret_saves", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("list_service_account_api_tokens:org:admin")
+permit (principal, action == Action::"list_service_account_api_tokens", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
+
+@id("list_service_account_api_tokens:project:owner")
+permit (principal, action == Action::"list_service_account_api_tokens", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
+
 @id("list_sessions:authenticated")
 permit (principal, action == Action::"list_sessions", resource)
 when { principal is User || principal is ServiceAccount };
@@ -451,6 +481,9 @@ when { resource has project_editor && principal in resource.project_editor };
 
 @id("oidc_callback:public")
 permit (principal, action == Action::"oidc_callback", resource);
+
+@id("operator_recovery:public")
+permit (principal, action == Action::"operator_recovery", resource);
 
 @id("org_audit:org:admin")
 permit (principal, action == Action::"org_audit", resource)
@@ -520,6 +553,10 @@ when { resource has project_editor && principal in resource.project_editor };
 permit (principal, action == Action::"retry_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("revoke_api_token:authenticated")
+permit (principal, action == Action::"revoke_api_token", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("revoke_device:authenticated")
 permit (principal, action == Action::"revoke_device", resource)
 when { principal is User || principal is ServiceAccount };
@@ -531,6 +568,14 @@ when { principal is User || principal is ServiceAccount };
 @id("revoke_invite:org:admin")
 permit (principal, action == Action::"revoke_invite", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
+
+@id("revoke_service_account_api_token:org:admin")
+permit (principal, action == Action::"revoke_service_account_api_token", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
+
+@id("revoke_service_account_api_token:project:owner")
+permit (principal, action == Action::"revoke_service_account_api_token", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
 @id("revoke_service_account_tokens:org:admin")
 permit (principal, action == Action::"revoke_service_account_tokens", resource)
@@ -595,6 +640,9 @@ permit (principal in Role::"cluster:admin", action == Action::"start_github_app_
 @id("start_github_user_link:authenticated")
 permit (principal, action == Action::"start_github_user_link", resource)
 when { principal is User || principal is ServiceAccount };
+
+@id("start_oidc_enrollment:public")
+permit (principal, action == Action::"start_oidc_enrollment", resource);
 
 @id("start_oidc_link:authenticated")
 permit (principal, action == Action::"start_oidc_link", resource)
@@ -720,3 +768,32 @@ forbid (
   resource
 )
 unless { context.auth_age_seconds < context.step_up_seconds };
+
+// An API token makes no credentials, more tokens included: each is narrower
+// than what it came from (§18.4), and one that renewed itself would never
+// expire. Nor is it a fresh sign-in for the sensitive actions above.
+@id("api-tokens-make-no-credentials")
+forbid (
+  principal,
+  action in [
+    Action::"create_api_token",
+    Action::"create_service_account_api_token",
+    Action::"create_service_account_token",
+    Action::"start_passkey_registration",
+    Action::"finish_passkey_registration",
+    Action::"start_passkey_reauth",
+    Action::"finish_passkey_reauth",
+    Action::"start_oidc_link",
+    Action::"start_oidc_reauth"
+  ],
+  resource
+)
+when { context.auth_method == "api_token" };
+
+// Nor does a service account mint itself API tokens.
+@id("service-accounts-mint-no-api-tokens")
+forbid (
+  principal is ServiceAccount,
+  action == Action::"create_service_account_api_token",
+  resource
+);

@@ -80,6 +80,9 @@ pub struct WebSession {
 pub struct AuthMethods {
     pub passkeys: bool,
     pub oidc: Vec<OidcProviderInfo>,
+    /// Cloudflare Access signs in a browser behind it (§18.2).
+    #[serde(default)]
+    pub cloudflare_access: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -171,7 +174,8 @@ pub struct OidcIdentity {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct CreateInvite {
     pub email: String,
-    /// Their org role: `admin`, `member` (default) or `viewer`.
+    /// Their org role: `owner` (if you are one), `admin`, `member`
+    /// (default) or `viewer`.
     pub role: Option<String>,
     /// A project of the org to add them to, by ID or name.
     pub project: Option<String>,
@@ -246,4 +250,89 @@ pub struct FinishEnrollment {
     pub user_name: Option<String>,
     /// How the browser appears in the session list.
     pub browser: Option<String>,
+}
+
+/// A new API token (§18.2): personal, or a service account's.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CreateApiToken {
+    /// What it's for, e.g. `ci`. Default: `token`.
+    pub name: Option<String>,
+    /// How long it lasts, at most `[auth] api_token_max_ttl` (90 days by default).
+    pub ttl_seconds: u64,
+    /// Only these projects (IDs). Default: wherever its owner reaches.
+    pub projects: Option<Vec<Uuid>>,
+    /// Only these operations: operation IDs (`create_machine`), or `read`
+    /// for every `GET`. Default: every operation.
+    pub scopes: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ApiToken {
+    pub id: Uuid,
+    pub name: String,
+    /// The token's first characters (`anastro_at_1a2b3c4d`), to tell it apart.
+    pub prefix: String,
+    pub projects: Option<Vec<Uuid>>,
+    pub scopes: Vec<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_used_at: Option<OffsetDateTime>,
+    /// The bearer token (`Authorization: Bearer …`), only when it's made:
+    /// shown once, only a hash of it kept.
+    pub token: Option<String>,
+}
+
+/// An OIDC sign-in, finished by the browser that started it.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OidcFinished {
+    pub user: Uuid,
+    pub name: String,
+    /// The UI path to go to.
+    pub return_to: String,
+}
+
+/// Accept an invite by signing in with an OIDC provider.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StartOidcEnrollment {
+    pub token: String,
+    pub provider: String,
+    /// The new user's name. Default: the email, else the provider's name for them.
+    pub user_name: Option<String>,
+    /// How the browser appears in the session list.
+    pub name: Option<String>,
+}
+
+/// A recovery link for a cluster admin, asked for with the operator
+/// bundle's recovery key (`anastroctl recover`, §18.3).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OperatorRecovery {
+    /// JSON, base64url: `{"user": <name or ID, or null for the first admin>,
+    /// "nonce": <UUID>, "issued_at": <unix seconds>}`.
+    pub claims: String,
+    /// Ed25519 over `anastro-recovery/1\n` and the decoded claims, by
+    /// `auth/recovery_key`, base64url.
+    pub signature: String,
+}
+
+/// What [`OperatorRecovery`]'s signature covers, before the claims.
+pub const RECOVERY_CONTEXT: &[u8] = b"anastro-recovery/1\n";
+
+/// [`OperatorRecovery`]'s claims.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryClaims {
+    pub user: Option<String>,
+    pub nonce: Uuid,
+    pub issued_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OperatorRecoveryLink {
+    pub user: String,
+    pub link: String,
+    pub url: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
 }

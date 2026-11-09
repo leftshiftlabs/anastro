@@ -44,6 +44,59 @@
         ]
       }
     },
+    "/v1/auth/cloudflare-access/sign-in": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Sign this browser in as the user Cloudflare Access signed in: the one\nwith the assertion's email.",
+        "operationId": "cloudflare_access_sign_in",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartWebLogin"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignedIn"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No assertion, or one that didn't verify, or nobody with its email",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Cloudflare Access is off",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
     "/v1/auth/device-logins": {
       "post": {
         "tags": [
@@ -277,6 +330,58 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/EnrollmentInfo"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
+    "/v1/auth/enrollments/oidc": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Accept an invite by signing in with an OIDC provider: its identity\nbecomes the new user's (§18.3).",
+        "operationId": "start_oidc_enrollment",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartOidcEnrollment"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OidcRedirect"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not an invite",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -532,6 +637,39 @@
         "responses": {
           "303": {
             "description": "Back to the UI"
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
+    "/v1/auth/oidc/finish": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Finish an OIDC sign-in from the UI, in the browser that started it: the\ncallback's redirect, from the provider's site, can't carry this\norigin's `SameSite=Strict` session cookie, so it hands the sign-in to\nthis same-origin request, which can, and replaces that session.",
+        "operationId": "finish_oidc_sign_in",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OidcFinished"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Nothing to finish",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         },
         "x-roles": [
@@ -1093,6 +1231,88 @@
         ]
       }
     },
+    "/v1/auth/recovery": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "A recovery link for a cluster admin (the first, by default) who lost\nevery passkey and device, asked for by whoever holds the operator\nbundle (`anastroctl recover --secrets secrets.age`, §18.3): the request\nis signed with its `auth/recovery_key`, which no node holds, recently,\nand once.",
+        "operationId": "operator_recovery",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OperatorRecovery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperatorRecoveryLink"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed by the recovery key, or stale",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not a cluster admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "That request was used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No recovery key here",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
     "/v1/auth/sessions": {
       "get": {
         "tags": [
@@ -1171,6 +1391,119 @@
         },
         "x-roles": [
           "public"
+        ]
+      }
+    },
+    "/v1/auth/tokens": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Your API tokens.",
+        "operationId": "list_api_tokens",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ApiToken"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      },
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Make yourself an API token, for a script or CI: it acts as you, within\nits projects and scopes, until it expires. Shown once. A token can't make\nanother.",
+        "operationId": "create_api_token",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateApiToken"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiToken"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/auth/tokens/{id}": {
+      "delete": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Revoke one of your API tokens.",
+        "operationId": "revoke_api_token",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
+          "404": {
+            "description": "Not one of yours",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
         ]
       }
     },
@@ -7205,6 +7538,173 @@
         ]
       }
     },
+    "/v1/service-accounts/{service_account}/api-tokens": {
+      "get": {
+        "tags": [
+          "service-accounts"
+        ],
+        "summary": "A service account's API tokens.",
+        "operationId": "list_service_account_api_tokens",
+        "parameters": [
+          {
+            "name": "service_account",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ApiToken"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "service_account",
+          "path": "service_account"
+        },
+        "x-roles": [
+          "org:admin",
+          "project:owner"
+        ]
+      },
+      "post": {
+        "tags": [
+          "service-accounts"
+        ],
+        "summary": "Make a service account an API token: longer-lived than its short tokens\n(up to `[auth] api_token_max_ttl`), narrowed to projects and scopes it\nreaches. Shown once.",
+        "operationId": "create_service_account_api_token",
+        "parameters": [
+          {
+            "name": "service_account",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateApiToken"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiToken"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "service_account",
+          "path": "service_account"
+        },
+        "x-roles": [
+          "org:admin",
+          "project:owner"
+        ]
+      }
+    },
+    "/v1/service-accounts/{service_account}/api-tokens/{id}": {
+      "delete": {
+        "tags": [
+          "service-accounts"
+        ],
+        "summary": "Revoke one of a service account's API tokens.",
+        "operationId": "revoke_service_account_api_token",
+        "parameters": [
+          {
+            "name": "service_account",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "service_account",
+          "path": "service_account"
+        },
+        "x-roles": [
+          "org:admin",
+          "project:owner"
+        ]
+      }
+    },
     "/v1/service-accounts/{service_account}/revoke-tokens": {
       "post": {
         "tags": [
@@ -8341,6 +8841,68 @@
           }
         }
       },
+      "ApiToken": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "prefix",
+          "scopes",
+          "created_at",
+          "expires_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "last_used_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "name": {
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string",
+            "description": "The token's first characters (`anastro_at_1a2b3c4d`), to tell it apart."
+          },
+          "projects": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "token": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The bearer token (`Authorization: Bearer …`), only when it's made:\nshown once, only a hash of it kept."
+          }
+        }
+      },
       "AppConversion": {
         "type": "object",
         "description": "GitHub's one-time code from the manifest flow's redirect.",
@@ -8552,6 +9114,10 @@
           "oidc"
         ],
         "properties": {
+          "cloudflare_access": {
+            "type": "boolean",
+            "description": "Cloudflare Access signs in a browser behind it (§18.2)."
+          },
           "oidc": {
             "type": "array",
             "items": {
@@ -8886,6 +9452,49 @@
           "broken"
         ]
       },
+      "CreateApiToken": {
+        "type": "object",
+        "description": "A new API token (§18.2): personal, or a service account's.",
+        "required": [
+          "ttl_seconds"
+        ],
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What it's for, e.g. `ci`. Default: `token`."
+          },
+          "projects": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Only these projects (IDs). Default: wherever its owner reaches."
+          },
+          "scopes": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Only these operations: operation IDs (`create_machine`), or `read`\nfor every `GET`. Default: every operation."
+          },
+          "ttl_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long it lasts, at most `[auth] api_token_max_ttl` (90 days by default).",
+            "minimum": 0
+          }
+        }
+      },
       "CreateInvite": {
         "type": "object",
         "required": [
@@ -8914,7 +9523,7 @@
               "string",
               "null"
             ],
-            "description": "Their org role: `admin`, `member` (default) or `viewer`."
+            "description": "Their org role: `owner` (if you are one), `admin`, `member`\n(default) or `viewer`."
           }
         }
       },
@@ -11107,6 +11716,28 @@
           }
         }
       },
+      "OidcFinished": {
+        "type": "object",
+        "description": "An OIDC sign-in, finished by the browser that started it.",
+        "required": [
+          "user",
+          "name",
+          "return_to"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "return_to": {
+            "type": "string",
+            "description": "The UI path to go to."
+          },
+          "user": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
       "OidcIdentity": {
         "type": "object",
         "required": [
@@ -11313,6 +11944,50 @@
             "type": "string"
           },
           "name": {
+            "type": "string"
+          }
+        }
+      },
+      "OperatorRecovery": {
+        "type": "object",
+        "description": "A recovery link for a cluster admin, asked for with the operator\nbundle's recovery key (`anastroctl recover`, §18.3).",
+        "required": [
+          "claims",
+          "signature"
+        ],
+        "properties": {
+          "claims": {
+            "type": "string",
+            "description": "JSON, base64url: `{\"user\": <name or ID, or null for the first admin>,\n\"nonce\": <UUID>, \"issued_at\": <unix seconds>}`."
+          },
+          "signature": {
+            "type": "string",
+            "description": "Ed25519 over `anastro-recovery/1\\n` and the decoded claims, by\n`auth/recovery_key`, base64url."
+          }
+        }
+      },
+      "OperatorRecoveryLink": {
+        "type": "object",
+        "required": [
+          "user",
+          "link",
+          "expires_at"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "link": {
+            "type": "string"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "user": {
             "type": "string"
           }
         }
@@ -12116,6 +12791,36 @@
               "null"
             ],
             "description": "Where the UI goes afterwards: a path on it. Default `/`."
+          }
+        }
+      },
+      "StartOidcEnrollment": {
+        "type": "object",
+        "description": "Accept an invite by signing in with an OIDC provider.",
+        "required": [
+          "token",
+          "provider"
+        ],
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How the browser appears in the session list."
+          },
+          "provider": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string"
+          },
+          "user_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The new user's name. Default: the email, else the provider's name for them."
           }
         }
       },

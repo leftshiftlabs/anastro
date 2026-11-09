@@ -557,6 +557,8 @@ fn auth(auth: &crate::Auth, err: &mut impl FnMut(&str, String)) {
     let idle = duration("auth.session_idle", &auth.session_idle, &mut *err);
     let max = duration("auth.session_max", &auth.session_max, &mut *err);
     let step_up = duration("auth.step_up", &auth.step_up, &mut *err);
+    cloudflare_access(&auth.cloudflare_access, &mut *err);
+    let api_token_max = duration("auth.api_token_max_ttl", &auth.api_token_max_ttl, &mut *err);
     if let (Some(idle), Some(max)) = (idle, max)
         && idle > max
     {
@@ -569,6 +571,7 @@ fn auth(auth: &crate::Auth, err: &mut impl FnMut(&str, String)) {
         ("auth.session_idle", idle),
         ("auth.session_max", max),
         ("auth.step_up", step_up),
+        ("auth.api_token_max_ttl", api_token_max),
     ] {
         if d.is_some_and(|d| d < Duration::from_secs(30)) {
             err(path, "at least 30s".into());
@@ -643,6 +646,12 @@ fn auth(auth: &crate::Auth, err: &mut impl FnMut(&str, String)) {
                 );
             }
         }
+        if p.trust_email && p.allowed_domains.is_empty() {
+            err(
+                &at("trust_email"),
+                "needs allowed_domains: emails only link or provision there".into(),
+            );
+        }
         if p.group_claim.as_deref().is_some_and(str::is_empty) {
             err(&at("group_claim"), "empty".into());
         }
@@ -667,6 +676,33 @@ fn auth(auth: &crate::Auth, err: &mut impl FnMut(&str, String)) {
                 ),
             }
         }
+    }
+}
+
+/// `[auth.cloudflare_access]`: a team domain and an audience once enabled.
+fn cloudflare_access(cf: &crate::CloudflareAccess, err: &mut impl FnMut(&str, String)) {
+    if !cf.enabled {
+        return;
+    }
+    let d = &cf.team_domain;
+    let ok = d.contains('.')
+        && d.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        });
+    if !ok {
+        err(
+            "auth.cloudflare_access.team_domain",
+            format!("{d:?}: a hostname like \"example.cloudflareaccess.com\""),
+        );
+    }
+    if cf.audience.is_none() {
+        err(
+            "auth.cloudflare_access.audience",
+            "required: the Access application's AUD tag, as a secret".into(),
+        );
     }
 }
 

@@ -111,3 +111,8 @@ export const identitiesQuery = queryOptions({
   queryKey: ["identities"],
   queryFn: () => call(api.GET("/v1/auth/identities")),
 });
+
+export const apiTokensQuery = queryOptions({
+  queryKey: ["api-tokens"],
+  queryFn: () => call(api.GET("/v1/auth/tokens")),
+});

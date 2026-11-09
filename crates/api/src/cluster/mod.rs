@@ -1,5 +1,6 @@
 //! Cluster API (`anastro/api/1`, `api/openapi/cluster.json`).
 
+mod access;
 mod auth;
 mod browse;
 mod enrollments;
@@ -17,6 +18,7 @@ mod sessions;
 mod system;
 mod terminal;
 pub mod threads;
+mod tokens;
 
 use anastro_db::Db;
 use axum::http::StatusCode;
@@ -51,10 +53,12 @@ pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::with_openapi(ClusterDoc::openapi())
         .merge(system::router())
         .merge(auth::router())
+        .merge(access::router())
         .merge(sessions::router())
         .merge(passkeys::router())
         .merge(oidc::router())
         .merge(enrollments::router())
+        .merge(tokens::router())
         .merge(nodes::router())
         .merge(orgs::router())
         .merge(inference::router())
