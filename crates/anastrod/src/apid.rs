@@ -314,6 +314,10 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 as std::sync::Arc<dyn anastro_api::agent::HostLink>
         }),
         node_config: args.node_config.clone(),
+        operators: args
+            .node_config
+            .clone()
+            .map(anastro_api::follow_operator_keys),
         // The filesystem is on wherever machined gives apid the lease key.
         workspaces: args.dwfs_lease_key_file.is_some(),
         steer_grace: args.steer_grace,
