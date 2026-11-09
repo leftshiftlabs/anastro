@@ -129,10 +129,12 @@ impl Model {
                 };
                 let f = self.files.get_mut(&id).unwrap();
                 let (off, len) = (*off as usize, *len as usize);
-                if len > 0 && f.len() < off + len {
-                    f.resize(off + len, 0);
+                if len > 0 {
+                    if f.len() < off + len {
+                        f.resize(off + len, 0);
+                    }
+                    f[off..off + len].fill(*b);
                 }
-                f[off..off + len].fill(*b);
             }
             Op::Truncate(p, size) => match self.paths.get(p) {
                 Some(M::File(id)) if !self.links.contains(id) => {
