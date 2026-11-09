@@ -4,8 +4,8 @@
 use std::process::ExitCode;
 
 use anastro_api_types::machines::{
-    BashEvent, BashResult, Checkpoint, CreateMachine, Environment, Host, HostDrain, Machine,
-    MachineSnapshot, MachineState, OutputStream,
+    BashEvent, BashResult, Checkpoint, CreateMachine, Environment, Host, Machine, MachineSnapshot,
+    MachineState, OutputStream,
 };
 use anastro_iroh_transport::{API_ALPN, Method, build, header};
 use anyhow::{Context as _, bail};
@@ -746,66 +746,25 @@ pub async fn hosts(session: &Session, cmd: HostsCmd) -> anyhow::Result<()> {
             no_wait,
             timeout,
         } => {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
-            let mut said = std::collections::BTreeMap::new();
-            let body = json!({ "graceful": graceful, "allow_stop": allow_stop });
-            loop {
-                // Idempotent: each call reports what's left.
-                let d: HostDrain = session
-                    .call(
-                        None,
-                        Method::POST,
-                        &format!("/v1/hosts/{host}/drain"),
-                        Some(&body),
-                    )
-                    .await?;
-                for m in &d.moving {
-                    let mv = m.moving.as_ref();
-                    let live = mv.is_some_and(|v| v.live);
-                    let line = match (
-                        mv.and_then(|v| v.to.as_deref()),
-                        mv.and_then(|v| v.waiting.as_deref()),
-                    ) {
-                        (_, Some(w)) => format!("waiting: {w}"),
-                        (Some(to), None) if live => format!("live-moving to {to}"),
-                        (Some(to), None) => format!("moving to {to}"),
-                        (None, None) => "moving".into(),
-                    };
-                    if said.get(&m.id) != Some(&line) {
-                        println!("{}: {line}", m.name);
-                        said.insert(m.id, line);
-                    }
-                }
-                for u in &d.unmovable {
-                    let line = format!("can't move: {}", u.reason);
-                    if said.get(&u.machine) != Some(&line) {
-                        println!("{}: {line}", u.name);
-                        said.insert(u.machine, line);
-                    }
-                }
-                if d.moving.is_empty() && d.unmovable.is_empty() {
-                    println!(
-                        "{}: drained; uncordon it to take machines again",
-                        d.host.node
-                    );
-                    return Ok(());
-                }
-                if no_wait {
-                    println!(
-                        "{}: cordoned, {} machines moving off it",
-                        d.host.node,
-                        d.moving.len()
-                    );
-                    return Ok(());
-                }
-                if std::time::Instant::now() > deadline {
-                    bail!(
-                        "{}: {} machines still on it after {timeout}s",
-                        d.host.node,
-                        d.moving.len() + d.unmovable.len()
-                    );
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let opts = crate::drain::Options {
+                graceful,
+                allow_stop,
+                wait: !no_wait,
+                timeout: std::time::Duration::from_secs(timeout),
+                poll: std::time::Duration::from_secs(2),
+            };
+            let d = crate::drain::drain(session, &host, &opts).await?;
+            if d.moving.is_empty() && d.unmovable.is_empty() {
+                println!(
+                    "{}: drained; uncordon it to take machines again",
+                    d.host.node
+                );
+            } else {
+                println!(
+                    "{}: cordoned, {} machines moving off it",
+                    d.host.node,
+                    d.moving.len()
+                );
             }
         }
     }

@@ -12,6 +12,7 @@ use anyhow::bail;
 use http_body_util::BodyExt;
 use time::format_description::well_known::Rfc3339;
 
+use crate::drain;
 use crate::remote::Session;
 
 pub async fn version(session: &Session, nodes: &[String]) -> anyhow::Result<bool> {
@@ -689,12 +690,29 @@ async fn release_all(session: &Session, nodes: &[String], abort: bool) {
     }
 }
 
-/// Reset `node` into maintenance mode (§9.4).
-pub async fn reset(session: &Session, node: &str, full: bool, force: bool) -> anyhow::Result<()> {
+/// Reset `node` into maintenance mode (§9.4), drained first (§9.6). It comes
+/// back cordoned, once it's given a config again.
+pub async fn reset(
+    session: &Session,
+    node: &str,
+    full: bool,
+    force: bool,
+    allow_stop: bool,
+) -> anyhow::Result<()> {
     let body = serde_json::to_value(ResetRequest { full, force })?;
-    let r: ResetResult = session
+    let settings = drain::Settings::of_node(session, node).await?;
+    let mut rollout = drain::Rollout::new(session, allow_stop);
+    let drained = rollout.before_reboot(session, node, &settings).await?;
+    let r: ResetResult = match session
         .call_node(Some(node), Method::POST, "/v1/reset", Some(&body))
-        .await?;
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            rollout.cancel(session, node, drained).await;
+            return Err(e);
+        }
+    };
     println!("{}: reset", r.node);
     for action in &r.actions {
         println!("  {action}");
@@ -707,6 +725,12 @@ pub async fn reset(session: &Session, node: &str, full: bool, force: bool) -> an
         "{}: comes back in maintenance mode {id}; bring it back with `anastroctl apply -n {} --maintenance <ticket>`, the ticket on its console",
         r.node, r.node
     );
+    if drained == drain::Drained::Yes {
+        println!(
+            "{}: stays cordoned while it's away; `anastroctl hosts uncordon {}` once it's back",
+            r.node, r.node
+        );
+    }
     Ok(())
 }
 
