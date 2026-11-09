@@ -2,7 +2,14 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { KeyRound } from "lucide-react";
 import { useState } from "react";
 import { api, call, errorMessage, isStepUp } from "@/api/client";
-import { identitiesQuery, methodsQuery, passkeysQuery, sessionsQuery } from "@/api/queries";
+import {
+  apiTokensQuery,
+  identitiesQuery,
+  methodsQuery,
+  passkeysQuery,
+  projectsQuery,
+  sessionsQuery,
+} from "@/api/queries";
 import { notify } from "@/components/notices";
 import { Button } from "@/components/ui/button";
 import { Rows } from "@/components/ui/skeleton";
@@ -38,6 +45,7 @@ export function Settings() {
         <Identities />
         <Approve />
         <InviteMembers />
+        <ApiTokens />
         <Sessions />
       </div>
     </>
@@ -240,7 +248,7 @@ function InviteMembers() {
           onChange={(e) => setRole(e.target.value)}
           className="rounded-md border bg-background px-2 py-1"
         >
-          {["admin", "member", "viewer"].map((r) => (
+          {["owner", "admin", "member", "viewer"].map((r) => (
             <option key={r}>{r}</option>
           ))}
         </select>
@@ -260,6 +268,143 @@ function InviteMembers() {
   );
 }
 
+const DAY = 86_400;
+
+/**
+ * Your API tokens (§18.2): bearer tokens for scripts and CI that act as you,
+ * narrowed to a project or to reading, until they expire. Shown once.
+ */
+function ApiTokens() {
+  const qc = useQueryClient();
+  const tokens = useQuery(apiTokensQuery);
+  const projects = useQuery(projectsQuery).data ?? [];
+  const [name, setName] = useState("");
+  const [days, setDays] = useState(30);
+  const [readOnly, setReadOnly] = useState(false);
+  const [project, setProject] = useState("");
+  const refresh = () => void qc.invalidateQueries({ queryKey: ["api-tokens"] });
+  const create = useMutation({
+    mutationFn: () =>
+      call(
+        api.POST("/v1/auth/tokens", {
+          body: {
+            name: name.trim() || undefined,
+            ttl_seconds: days * DAY,
+            scopes: readOnly ? ["read"] : undefined,
+            projects: project ? [project] : undefined,
+          },
+        }),
+      ),
+    onSuccess: () => {
+      setName("");
+      refresh();
+    },
+    onError: report("Creating a token"),
+  });
+  const revoke = useMutation({
+    mutationFn: (id: string) => call(api.DELETE("/v1/auth/tokens/{id}", { params: { path: { id } } })),
+    onSuccess: (_, id) => {
+      if (create.data?.id === id) create.reset();
+      refresh();
+    },
+    onError: report("Revoking"),
+  });
+  const projectName = (id: string) => projects.find((p) => p.id === id)?.name ?? id;
+  const made = create.data?.token;
+  return (
+    <Section title="API tokens">
+      {tokens.isPending ? (
+        <div className="px-4 pb-4">
+          <Rows n={2} />
+        </div>
+      ) : tokens.isError ? (
+        <p className="px-4 pb-4 text-muted">{errorMessage(tokens.error)}</p>
+      ) : (
+        <ul className="divide-y">
+          {tokens.data.map((t) => (
+            <li key={t.id} className="flex items-center gap-4 px-4 py-2" data-testid={`token-${t.name}`}>
+              <div className="flex-1">
+                <div className="font-medium">
+                  {t.name} <code className="ml-1 text-xs text-muted">{t.prefix}…</code>
+                </div>
+                <div className="text-xs text-muted">
+                  {t.scopes.length ? t.scopes.join(", ") : "every operation"}
+                  {t.projects ? ` · ${t.projects.map(projectName).join(", ")}` : " · all your projects"} · expires{" "}
+                  {new Date(t.expires_at).toLocaleDateString()} ·{" "}
+                  {t.last_used_at ? `used ${ago(t.last_used_at)}` : "never used"}
+                </div>
+              </div>
+              <Button size="sm" variant="danger" onClick={() => revoke.mutate(t.id)}>
+                Revoke
+              </Button>
+            </li>
+          ))}
+          {tokens.data.length === 0 && <li className="px-4 py-2 text-muted">No API tokens.</li>}
+        </ul>
+      )}
+      <form
+        className="flex flex-wrap items-center gap-2 px-4 py-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          create.mutate();
+        }}
+      >
+        <input
+          aria-label="Token name"
+          placeholder="ci"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          className="w-40 rounded-md border bg-background px-2 py-1"
+        />
+        <select
+          aria-label="Expires in"
+          value={days}
+          onChange={(e) => setDays(Number(e.target.value))}
+          className="rounded-md border bg-background px-2 py-1"
+        >
+          {[7, 30, 90].map((d) => (
+            <option key={d} value={d}>
+              {d} days
+            </option>
+          ))}
+        </select>
+        <select
+          aria-label="Token project"
+          value={project}
+          onChange={(e) => setProject(e.target.value)}
+          className="rounded-md border bg-background px-2 py-1"
+        >
+          <option value="">All projects</option>
+          {projects.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name}
+            </option>
+          ))}
+        </select>
+        <label className="flex items-center gap-1 text-xs">
+          <input type="checkbox" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} /> Read-only
+        </label>
+        <Button type="submit" size="sm" disabled={create.isPending}>
+          Create token
+        </Button>
+      </form>
+      {made && (
+        <div className="space-y-1 px-4 pb-3 text-xs text-muted">
+          <p>Copy it now: it won't be shown again. Send it as an Authorization: Bearer header.</p>
+          <div className="flex items-center gap-2">
+            <code className="break-all text-foreground" data-testid="new-token">
+              {made}
+            </code>
+            <Button size="sm" variant="ghost" onClick={() => void navigator.clipboard?.writeText(made)}>
+              Copy
+            </Button>
+          </div>
+        </div>
+      )}
+    </Section>
+  );
+}
+
 /** Your signed-in browsers. */
 function Sessions() {
   const sessions = useQuery(sessionsQuery);
@@ -269,7 +414,12 @@ function Sessions() {
     onSuccess: () => void qc.invalidateQueries({ queryKey: ["sessions"] }),
     onError: (e) => notify(`Signing out: ${e.message}`),
   });
-  const by = { device_code: "a device's code", passkey: "a passkey", oidc: "OIDC" } as Record<string, string>;
+  const by = {
+    device_code: "a device's code",
+    passkey: "a passkey",
+    oidc: "OIDC",
+    cloudflare_access: "Cloudflare Access",
+  } as Record<string, string>;
   return (
     <Section title="Sessions">
       {sessions.isPending ? (

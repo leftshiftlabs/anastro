@@ -1,6 +1,7 @@
 //! Who is calling, and whether they may (§18.5). One layer in front of every
 //! operation, on both transports.
 
+pub mod access;
 pub mod oidc;
 pub mod policy;
 pub mod resource;
@@ -27,6 +28,38 @@ pub use policy::Policies;
 use policy::{ResourceSpec, Scope, Source};
 pub use resource::{Access, Kind, Resource};
 
+/// What an API token narrows its owner to (§18.2): some projects (None:
+/// wherever the owner reaches) and some operations (empty: all of them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenGrant {
+    pub id: Uuid,
+    pub projects: Option<Vec<Uuid>>,
+    pub scopes: Vec<String>,
+}
+
+impl TokenGrant {
+    /// Whether the token reaches `project` (None: something outside every
+    /// project, which a project-scoped token doesn't).
+    pub fn reaches(&self, project: Option<Uuid>) -> bool {
+        match (&self.projects, project) {
+            (None, _) => true,
+            (Some(ps), Some(p)) => ps.contains(&p),
+            (Some(_), None) => false,
+        }
+    }
+
+    /// Whether the token's scopes include `operation` (`read`: any `GET`
+    /// that isn't a WebSocket upgrade, which a terminal is).
+    pub fn allows(&self, operation: &str, method: &Method, upgrade: bool) -> bool {
+        let read = matches!(*method, Method::GET | Method::HEAD) && !upgrade;
+        self.scopes.is_empty()
+            || self
+                .scopes
+                .iter()
+                .any(|s| s == operation || (s == token::READ_SCOPE && read))
+    }
+}
+
 /// The authenticated caller, available to handlers as `Extension<Principal>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Principal {
@@ -37,18 +70,21 @@ pub enum Principal {
         id: Uuid,
         name: String,
         cluster_role: Option<String>,
-        /// The device key this request came from, or `session:<id>` for a
-        /// web session (§18.2).
+        /// The device key this request came from, `session:<id>` for a
+        /// web session, or `token:<id>` for an API token (§18.2).
         device: String,
+        /// The API token it came with, which narrows what it reaches.
+        token: Option<Arc<TokenGrant>>,
     },
-    /// A service account, by one of its short-lived tokens (§18.4). Belongs to
-    /// `org`, or to `project` in it, with `role` there.
+    /// A service account, by one of its short-lived tokens or an API token
+    /// (§18.4). Belongs to `org`, or to `project` in it, with `role` there.
     ServiceAccount {
         id: Uuid,
         name: String,
         org: Uuid,
         project: Option<Uuid>,
         role: String,
+        token: Option<Arc<TokenGrant>>,
     },
     Node {
         name: String,
@@ -88,6 +124,7 @@ impl From<Identity> for Principal {
                 name,
                 cluster_role,
                 device,
+                token: None,
             },
             Identity::Node { name } => Self::Node { name },
             // Enrolled so it gets past the handshake to `anastro/agent/1`
@@ -106,6 +143,7 @@ impl From<anastro_db::orgs::ServiceAccount> for Principal {
             org: sa.org_id,
             project: sa.project_id,
             role: sa.role,
+            token: None,
         }
     }
 }
@@ -141,8 +179,19 @@ impl Principal {
         }
     }
 
+    /// The API token this request came with.
+    pub fn api_token(&self) -> Option<&TokenGrant> {
+        match self {
+            Self::User { token, .. } | Self::ServiceAccount { token, .. } => token.as_deref(),
+            _ => None,
+        }
+    }
+
     /// What proved who it is (§18.7).
     pub(crate) fn credential(&self) -> Option<&'static str> {
+        if self.api_token().is_some() {
+            return Some("api_token");
+        }
         match self {
             Self::Anonymous => None,
             Self::User { .. } if self.web_session().is_some() => Some("web_session"),
@@ -280,6 +329,24 @@ async fn authorize(
             "sign in to use this operation",
         ));
     }
+    if let Some(t) = principal.api_token().filter(|_| !public) {
+        let upgrade = req.headers().contains_key(header::UPGRADE);
+        let refused = if !t.allows(&op.id, req.method(), upgrade) {
+            Some(format!("this token's scopes don't include {}", op.id))
+        } else if t.projects.is_some() && op.resource.is_none() {
+            Some(format!(
+                "this token is limited to projects, and {} isn't in one",
+                op.id
+            ))
+        } else {
+            None
+        };
+        if let Some(why) = refused {
+            tracing::info!(principal = %principal.subject(), operation = op.id, "denied by token scope");
+            audit(gate, &principal, &op.id, None, "deny", None, request_id).await;
+            return Err(ApiError::new(StatusCode::FORBIDDEN, why));
+        }
+    }
 
     let (mut req, scope) = match &op.resource {
         None => (req, None),
@@ -316,11 +383,13 @@ async fn authorize(
     if verdict != policy::Verdict::Allow {
         tracing::info!(principal = %principal.subject(), operation = op.id, ?verdict, "denied");
         audit(gate, &principal, &op.id, resource, "deny", None, request_id).await;
-        return Err(if verdict == policy::Verdict::StepUp {
-            ApiError::step_up(freshness.step_up)
-        } else {
-            ApiError::new(StatusCode::FORBIDDEN, "not allowed")
-        });
+        return Err(
+            if verdict == policy::Verdict::StepUp && principal.api_token().is_none() {
+                ApiError::step_up(freshness.step_up)
+            } else {
+                ApiError::new(StatusCode::FORBIDDEN, "not allowed")
+            },
+        );
     }
 
     let mutating = !matches!(
@@ -355,7 +424,7 @@ async fn authenticate(
     let principal = identify(gate, bearer, peer, cookie).await?;
     let mut freshness = match principal.1 {
         Some((method, at)) => policy::Freshness {
-            method: method.as_str().to_owned(),
+            method: method.to_owned(),
             age: (time::OffsetDateTime::now_utc() - at)
                 .try_into()
                 .unwrap_or_default(),
@@ -367,9 +436,12 @@ async fn authenticate(
     Ok((principal.0, freshness))
 }
 
-type SessionAuth = Option<(anastro_db::sessions::AuthMethod, time::OffsetDateTime)>;
+/// How and when the caller last proved who they are: a web session's
+/// sign-in, or an API token's issue.
+type SessionAuth = Option<(&'static str, time::OffsetDateTime)>;
 
-/// The principal, and for a web session how and when it last signed in.
+/// The principal, and for a web session or API token how and when it last
+/// signed in.
 async fn identify(
     gate: &Gate,
     bearer: Option<String>,
@@ -402,6 +474,24 @@ async fn identify(
                     "database unavailable",
                 ))
             }
+        };
+    }
+    if let Some(bearer) = bearer
+        .as_deref()
+        .filter(|b| b.starts_with(anastro_db::api_tokens::PREFIX))
+    {
+        let Identities::Db(db) = &gate.identities else {
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "tokens aren't accepted here",
+            ));
+        };
+        return match token::api_token(db, bearer).await? {
+            Some(identified) => Ok(identified),
+            None => Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "invalid or expired token",
+            )),
         };
     }
     if let Some(bearer) = bearer.filter(|b| b.starts_with(token::PREFIX)) {
@@ -452,12 +542,13 @@ async fn identify(
             Some(token) => {
                 match anastro_db::sessions::identify(db, &token, gate.web.lifetimes).await {
                     Ok(Some(s)) => {
-                        session = Some((s.auth_method, s.auth_at));
+                        session = Some((s.auth_method.as_str(), s.auth_at));
                         Principal::User {
                             id: s.user,
                             name: s.name,
                             cluster_role: s.cluster_role,
                             device: format!("session:{}", s.session),
+                            token: None,
                         }
                     }
                     // An expired session is no session: the UI asks to sign in again.
@@ -564,11 +655,13 @@ async fn audit(
         Principal::Thread { acting_as, .. } => Some(*acting_as),
         _ => None,
     };
+    let token = principal.api_token().map(|t| t.id);
     let payload = serde_json::json!({
         "action": operation,
         "decision": decision,
         "status": status,
         "credential": principal.credential(),
+        "token": token,
         "device": device,
         "resource": resource.map(Resource::subject),
         "org": resource.map(|r| r.org),
@@ -586,5 +679,32 @@ async fn audit(
     };
     if let Err(e) = written.await {
         tracing::warn!(error = %e, operation, "writing audit event");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_grants_narrow() {
+        let p = Uuid::now_v7();
+        let read = TokenGrant {
+            id: Uuid::now_v7(),
+            projects: Some(vec![p]),
+            scopes: vec![token::READ_SCOPE.into()],
+        };
+        assert!(read.allows("get_machine", &Method::GET, false));
+        assert!(!read.allows("machine_terminal", &Method::GET, true));
+        assert!(!read.allows("bash", &Method::POST, false));
+        assert!(
+            read.reaches(Some(p)) && !read.reaches(Some(Uuid::now_v7())) && !read.reaches(None)
+        );
+        let all = TokenGrant {
+            projects: None,
+            scopes: Vec::new(),
+            ..read
+        };
+        assert!(all.allows("bash", &Method::POST, false) && all.reaches(None));
     }
 }

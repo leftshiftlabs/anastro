@@ -211,6 +211,23 @@ enum Cmd {
         #[command(subcommand)]
         cmd: IdentitiesCmd,
     },
+    /// API tokens for scripts and CI: yours, or a service account's (§18.2).
+    #[command(visible_alias = "token")]
+    Tokens {
+        #[command(subcommand)]
+        cmd: TokensCmd,
+    },
+    /// Get a cluster admin (the first, by default) who lost every passkey
+    /// and device a recovery link, with the operator bundle's recovery key
+    /// (§18.3). Works from any machine with the bundle and an identity for it.
+    Recover {
+        /// The bundle (default: the config repo's secrets.age).
+        #[arg(long)]
+        secrets: Option<PathBuf>,
+        /// The admin, by name or ID.
+        #[arg(long)]
+        user: Option<String>,
+    },
     /// Inference accounts, gateway tokens and the local gateway proxy (§17).
     Inference {
         #[command(subcommand)]
@@ -549,7 +566,7 @@ enum UsersCmd {
     /// Invite someone by email to the current org: prints the link to send them.
     Invite {
         email: String,
-        /// Their org role: admin, member or viewer.
+        /// Their org role: owner (if you are one), admin, member or viewer.
         #[arg(long)]
         role: Option<String>,
         /// A project of the org to add them to.
@@ -565,6 +582,48 @@ enum UsersCmd {
     Uninvite { id: String },
     /// A recovery link for a user who lost every passkey and device.
     Recover { user: String },
+}
+
+#[derive(Subcommand)]
+enum TokensCmd {
+    /// Make a token; prints it, once.
+    Create {
+        /// What it's for.
+        #[arg(long)]
+        name: Option<String>,
+        /// Only this project of the current org (repeat for more).
+        #[arg(long = "project")]
+        projects: Vec<String>,
+        /// Only this operation, by ID, or `read` for every GET (repeat for more).
+        #[arg(long = "scope")]
+        scopes: Vec<String>,
+        /// How long it lasts (`30d`, `12h`), at most [auth] api_token_max_ttl.
+        #[arg(long)]
+        ttl: String,
+        #[command(flatten)]
+        owner: TokenOwnerArgs,
+    },
+    /// List live tokens.
+    List {
+        #[command(flatten)]
+        owner: TokenOwnerArgs,
+    },
+    /// Revoke one, by its ID.
+    Revoke {
+        id: String,
+        #[command(flatten)]
+        owner: TokenOwnerArgs,
+    },
+}
+
+#[derive(clap::Args)]
+struct TokenOwnerArgs {
+    /// A service account's tokens rather than yours, by name.
+    #[arg(long)]
+    service_account: Option<String>,
+    /// The service account's project, if it belongs to one.
+    #[arg(long, requires = "service_account")]
+    sa_project: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -623,8 +682,8 @@ enum SecretCmd {
     /// Print this age identity's recipient (creating the identity if needed),
     /// for [secrets] recipients.
     Identity,
-    /// Generate the cluster's own Postgres passwords, DWFS keys and inference
-    /// keys the bundle lacks.
+    /// Generate the cluster's own Postgres passwords, DWFS keys, inference
+    /// keys and recovery key the bundle lacks.
     Init,
     /// Set a secret, from stdin or a prompt.
     Set { path: String },
@@ -1029,6 +1088,63 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             };
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
+        }
+        Cmd::Tokens { cmd } => {
+            let session = open(cli.as_operator).await?;
+            let org = cli.org.as_deref();
+            fn owner<'a>(org: Option<&'a str>, o: &'a TokenOwnerArgs) -> auth::TokenOwner<'a> {
+                auth::TokenOwner {
+                    org,
+                    service_account: o.service_account.as_deref(),
+                    project: o.sa_project.as_deref(),
+                }
+            }
+            let result = match &cmd {
+                TokensCmd::Create {
+                    name,
+                    projects,
+                    scopes,
+                    ttl,
+                    owner: o,
+                } => {
+                    auth::create_token(
+                        &session,
+                        owner(org, o),
+                        name.as_deref(),
+                        projects,
+                        scopes,
+                        ttl,
+                    )
+                    .await
+                }
+                TokensCmd::List { owner: o } => auth::list_tokens(&session, owner(org, o)).await,
+                TokensCmd::Revoke { id, owner: o } => {
+                    auth::revoke_token(&session, owner(org, o), id).await
+                }
+            };
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
+        Cmd::Recover { secrets, user } => {
+            let path = match secrets {
+                Some(p) => p,
+                None => Repo::load(&cli.dir)?.root.join(secrets::BUNDLE),
+            };
+            let bundle = secrets::load_file(&path, &secrets::identity(&identity_path)?)?;
+            let seed = anyhow::Context::with_context(
+                bundle.get(anastro_config::RECOVERY_KEY),
+                || {
+                    format!(
+                        "{} has no {}: add one with `anastroctl secret init`, then `anastroctl unseal`",
+                        path.display(),
+                        anastro_config::RECOVERY_KEY
+                    )
+                },
+            )?;
+            let key = secrets::recovery_key(seed)?;
+            auth::operator_recover(&client_file, cli.context.as_deref(), &key, user.as_deref())
+                .await?;
+            Ok(ExitCode::SUCCESS)
         }
         Cmd::Identities { cmd } => {
             let session = open(cli.as_operator).await?;

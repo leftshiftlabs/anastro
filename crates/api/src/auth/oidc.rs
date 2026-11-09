@@ -41,6 +41,9 @@ pub struct ProviderConfig {
     /// `(group, role)`.
     #[serde(default)]
     pub role_mappings: Vec<(String, String)>,
+    /// Emails count as verified when ID tokens don't say.
+    #[serde(default)]
+    pub trust_email: bool,
 }
 
 impl std::fmt::Debug for ProviderConfig {
@@ -253,10 +256,11 @@ impl Provider {
                 ));
             }
         }
-        let email = match (claims.email(), claims.email_verified()) {
-            (Some(e), Some(true)) => Some(e.as_str().to_ascii_lowercase()),
-            _ => None,
-        };
+        let verified = claims.email_verified().unwrap_or(self.config.trust_email);
+        let email = claims
+            .email()
+            .filter(|_| verified)
+            .map(|e| e.as_str().to_ascii_lowercase());
         let name = claims
             .name()
             .and_then(|n| n.get(None))

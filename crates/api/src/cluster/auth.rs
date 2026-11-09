@@ -42,6 +42,7 @@ async fn whoami(Extension(principal): Extension<Principal>) -> Json<WhoAmI> {
             name,
             cluster_role,
             device,
+            ..
         } => WhoAmI::User {
             id,
             name,
@@ -54,6 +55,7 @@ async fn whoami(Extension(principal): Extension<Principal>) -> Json<WhoAmI> {
             org,
             project,
             role,
+            ..
         } => WhoAmI::ServiceAccount {
             id,
             name,

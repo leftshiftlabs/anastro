@@ -22,6 +22,8 @@ pub enum Purpose {
     Reauth,
     /// Link the identity to the user who started it.
     Link,
+    /// Accept an invite: the identity's user is made from it.
+    Enroll,
 }
 
 impl Purpose {
@@ -30,6 +32,7 @@ impl Purpose {
             Self::SignIn => "sign_in",
             Self::Reauth => "reauth",
             Self::Link => "link",
+            Self::Enroll => "enroll",
         }
     }
 
@@ -37,6 +40,7 @@ impl Purpose {
         match s {
             "reauth" => Self::Reauth,
             "link" => Self::Link,
+            "enroll" => Self::Enroll,
             _ => Self::SignIn,
         }
     }
@@ -54,6 +58,10 @@ pub struct Login {
     pub redirect_uri: String,
     pub name: String,
     pub return_to: String,
+    /// The invite being accepted.
+    pub enrollment_id: Option<Uuid>,
+    /// The name its new user asked for.
+    pub user_name: Option<String>,
 }
 
 /// A started sign-in's `state` (for the provider's redirect) and binding
@@ -83,8 +91,8 @@ pub async fn start(db: &Db, login: &Login) -> Result<Option<Started>, sqlx::Erro
     };
     sqlx::query(
         "insert into auth.oidc_logins (state_hash, binding_hash, provider, purpose, user_id, session_id, \
-           nonce, pkce_verifier, redirect_uri, name, return_to, expires_at) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+           nonce, pkce_verifier, redirect_uri, name, return_to, expires_at, enrollment_id, user_name) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
     )
     .bind(hash(&started.state))
     .bind(hash(&started.binding))
@@ -98,6 +106,8 @@ pub async fn start(db: &Db, login: &Login) -> Result<Option<Started>, sqlx::Erro
     .bind(&login.name)
     .bind(&login.return_to)
     .bind(OffsetDateTime::now_utc() + LOGIN_TTL)
+    .bind(login.enrollment_id)
+    .bind(&login.user_name)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -120,10 +130,13 @@ pub async fn take(db: &Db, state: &str, binding: &str) -> Result<Option<Login>, 
         String,
         String,
         String,
+        Option<Uuid>,
+        Option<String>,
     );
     let row: Option<Row> = sqlx::query_as(
         "delete from auth.oidc_logins where state_hash = $1 and expires_at > now() \
-         returning binding_hash, provider, purpose, user_id, session_id, nonce, pkce_verifier, redirect_uri, name, return_to",
+         returning binding_hash, provider, purpose, user_id, session_id, nonce, pkce_verifier, redirect_uri, name, return_to, \
+           enrollment_id, user_name",
     )
     .bind(hash(state))
     .fetch_optional(&mut *conn)
@@ -139,6 +152,8 @@ pub async fn take(db: &Db, state: &str, binding: &str) -> Result<Option<Login>, 
         redirect_uri,
         name,
         return_to,
+        enrollment_id,
+        user_name,
     )) = row
     else {
         return Ok(None);
@@ -162,6 +177,65 @@ pub async fn take(db: &Db, state: &str, binding: &str) -> Result<Option<Login>, 
         nonce,
         pkce_verifier,
         redirect_uri,
+        name,
+        return_to,
+        enrollment_id,
+        user_name,
+    }))
+}
+
+/// How long a verified sign-in waits for the browser's finish.
+pub const HANDOFF_TTL: Duration = Duration::minutes(2);
+
+/// A verified sign-in, waiting for the browser to finish it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Handoff {
+    pub user_id: Uuid,
+    pub provider: String,
+    pub name: String,
+    pub return_to: String,
+}
+
+/// Keep a verified sign-in for the browser's finish; its secret, for the
+/// browser's cookie.
+pub async fn hand_off(
+    tx: &mut Transaction<'_, Postgres>,
+    h: &Handoff,
+) -> Result<String, sqlx::Error> {
+    sqlx::query("delete from auth.oidc_handoffs where expires_at <= now()")
+        .execute(&mut **tx)
+        .await?;
+    let secret = random("");
+    sqlx::query(
+        "insert into auth.oidc_handoffs (secret_hash, user_id, provider, name, return_to, expires_at) \
+         values ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(hash(&secret))
+    .bind(h.user_id)
+    .bind(&h.provider)
+    .bind(&h.name)
+    .bind(&h.return_to)
+    .bind(OffsetDateTime::now_utc() + HANDOFF_TTL)
+    .execute(&mut **tx)
+    .await?;
+    Ok(secret)
+}
+
+/// Take the live sign-in `secret` hands off, once.
+pub async fn take_handoff(
+    tx: &mut Transaction<'_, Postgres>,
+    secret: &str,
+) -> Result<Option<Handoff>, sqlx::Error> {
+    let row: Option<(Uuid, String, String, String)> = sqlx::query_as(
+        "delete from auth.oidc_handoffs where secret_hash = $1 and expires_at > now() \
+         returning user_id, provider, name, return_to",
+    )
+    .bind(hash(secret))
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.map(|(user_id, provider, name, return_to)| Handoff {
+        user_id,
+        provider,
         name,
         return_to,
     }))
@@ -384,53 +458,259 @@ async fn join_org(
     Ok(())
 }
 
-/// Give `user` the roles their provider maps their groups to: `org:<role>`
-/// in the org named `org`, `cluster:<role>`. Raises, never lowers.
+/// Give `user` the roles their provider maps their groups to now
+/// (`org:<role>` in the org named `org`, `cluster:<role>`), and take back
+/// what its mappings gave at an earlier sign-in that their groups no longer
+/// do, down to what they had before. A role someone has changed since is
+/// theirs to keep, and the last owner or cluster admin keeps theirs.
 pub async fn apply_roles(
     tx: &mut Transaction<'_, Postgres>,
     user: Uuid,
+    provider: &str,
     org: Option<&str>,
     roles: &[String],
     by: &str,
 ) -> Result<(), sqlx::Error> {
-    let rank = |r: &str| {
+    let cluster_rank = |r: &str| {
         crate::auth::CLUSTER_ROLES.len()
             - crate::auth::CLUSTER_ROLES
                 .iter()
                 .position(|c| *c == r)
                 .unwrap_or(crate::auth::CLUSTER_ROLES.len())
     };
-    let cluster = roles
+    let mapped = roles
         .iter()
         .filter(|r| r.starts_with("cluster:"))
-        .max_by_key(|r| rank(r));
-    if let Some(role) = cluster {
-        let current: Option<String> =
-            sqlx::query_scalar("select cluster_role from auth.users where id = $1 for update")
-                .bind(user)
-                .fetch_one(&mut **tx)
-                .await?;
-        if current.as_deref().map_or(0, rank) < rank(role) {
+        .max_by_key(|r| cluster_rank(r))
+        .cloned();
+    let current: Option<String> =
+        sqlx::query_scalar("select cluster_role from auth.users where id = $1 for update")
+            .bind(user)
+            .fetch_one(&mut **tx)
+            .await?;
+    let given = grant(tx, user, provider, "cluster").await?;
+    let plan = Plan::new(current, given, mapped, cluster_rank);
+    if let Some(target) = plan.change() {
+        let admins: i64 = sqlx::query_scalar(
+            "select count(*) from auth.users where cluster_role = 'cluster:admin' and disabled_at is null",
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        let last_admin = plan.current.as_deref() == Some("cluster:admin") && admins <= 1;
+        if !last_admin {
             sqlx::query("update auth.users set cluster_role = $2 where id = $1")
                 .bind(user)
-                .bind(role)
+                .bind(target)
                 .execute(&mut **tx)
                 .await?;
             emit_event(
                 &mut **tx,
                 "user.cluster_role_changed",
                 &format!("user:{user}"),
-                json!({ "role": role, "from": current, "by": by }),
+                json!({ "role": target, "from": plan.current, "by": by }),
+            )
+            .await?;
+            record(tx, user, provider, "cluster", None, &plan).await?;
+        }
+    } else {
+        record(tx, user, provider, "cluster", None, &plan).await?;
+    }
+
+    let Some(org) = org else {
+        return Ok(());
+    };
+    let found: Option<(Uuid, bool)> = sqlx::query_as(
+        "select id, personal_of is not null from auth.orgs where name = $1 for update",
+    )
+    .bind(org)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((org, false)) = found else {
+        if roles.iter().any(|r| r.starts_with("org:")) {
+            tracing::warn!(org, "OIDC users' org doesn't exist or is personal");
+        }
+        return Ok(());
+    };
+    let mapped = roles
+        .iter()
+        .filter_map(|r| r.strip_prefix("org:"))
+        .max_by_key(|r| crate::orgs::org_rank(r))
+        .map(str::to_owned);
+    let current: Option<String> =
+        sqlx::query_scalar("select role from auth.org_members where org_id = $1 and user_id = $2")
+            .bind(org)
+            .bind(user)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let scope = format!("org:{org}");
+    let given = grant(tx, user, provider, &scope).await?;
+    let plan = Plan::new(current, given, mapped, crate::orgs::org_rank);
+    let Some(target) = plan.change() else {
+        return record(tx, user, provider, &scope, Some(org), &plan).await;
+    };
+    if plan.current.as_deref() == Some("owner") {
+        let owners: i64 = sqlx::query_scalar(
+            "select count(*) from auth.org_members where org_id = $1 and role = 'owner'",
+        )
+        .bind(org)
+        .fetch_one(&mut **tx)
+        .await?;
+        if owners <= 1 {
+            return Ok(());
+        }
+    }
+    match (&plan.current, target) {
+        (None, Some(role)) => {
+            crate::orgs::add_org_member(tx, org, user, role).await?;
+            emit_event(
+                &mut **tx,
+                "org.member.added",
+                &format!("org:{org}"),
+                json!({ "org": org, "user": user, "role": role, "by": by }),
             )
             .await?;
         }
+        (Some(from), Some(role)) => {
+            sqlx::query("update auth.org_members set role = $3 where org_id = $1 and user_id = $2")
+                .bind(org)
+                .bind(user)
+                .bind(role)
+                .execute(&mut **tx)
+                .await?;
+            emit_event(
+                &mut **tx,
+                "org.member.role_changed",
+                &format!("org:{org}"),
+                json!({ "org": org, "user": user, "role": role, "from": from, "by": by }),
+            )
+            .await?;
+        }
+        (Some(from), None) => {
+            sqlx::query(
+                "delete from auth.project_members where user_id = $2 \
+                 and project_id in (select id from auth.projects where org_id = $1)",
+            )
+            .bind(org)
+            .bind(user)
+            .execute(&mut **tx)
+            .await?;
+            sqlx::query("delete from auth.org_members where org_id = $1 and user_id = $2")
+                .bind(org)
+                .bind(user)
+                .execute(&mut **tx)
+                .await?;
+            emit_event(
+                &mut **tx,
+                "org.member.removed",
+                &format!("org:{org}"),
+                json!({ "org": org, "user": user, "role": from, "by": by }),
+            )
+            .await?;
+        }
+        (None, None) => {}
     }
-    let in_org = roles
-        .iter()
-        .filter_map(|r| r.strip_prefix("org:"))
-        .max_by_key(|r| crate::orgs::org_rank(r));
-    if let (Some(org), Some(role)) = (org, in_org) {
-        join_org(tx, user, org, role, by).await?;
+    record(tx, user, provider, &scope, Some(org), &plan).await
+}
+
+/// What a provider's mappings gave in one scope: the role, and what the
+/// user had before.
+type Grant = (String, Option<String>);
+
+async fn grant(
+    tx: &mut Transaction<'_, Postgres>,
+    user: Uuid,
+    provider: &str,
+    scope: &str,
+) -> Result<Option<Grant>, sqlx::Error> {
+    sqlx::query_as(
+        "select role, prior_role from auth.oidc_role_grants \
+         where user_id = $1 and provider = $2 and scope = $3",
+    )
+    .bind(user)
+    .bind(provider)
+    .bind(scope)
+    .fetch_optional(&mut **tx)
+    .await
+}
+
+/// A sign-in's roles in one scope: what the user has, what they had before
+/// the provider's mappings raised it (if the role is still the mappings'),
+/// what the mappings give now, and so what they should have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Plan {
+    current: Option<String>,
+    baseline: Option<String>,
+    mapped: Option<String>,
+    target: Option<String>,
+}
+
+impl Plan {
+    fn new(
+        current: Option<String>,
+        grant: Option<Grant>,
+        mapped: Option<String>,
+        rank: impl Fn(&str) -> usize,
+    ) -> Self {
+        let baseline = match grant {
+            Some((role, prior)) if current.as_deref() == Some(role.as_str()) => prior,
+            _ => current.clone(),
+        };
+        let r = |o: &Option<String>| o.as_deref().map_or(0, &rank);
+        let target = if r(&mapped) > r(&baseline) {
+            mapped.clone()
+        } else {
+            baseline.clone()
+        };
+        let mapped = mapped.filter(|_| r(&target) > r(&baseline));
+        Self {
+            current,
+            baseline,
+            mapped,
+            target,
+        }
+    }
+
+    /// The role to change to, if it changes.
+    fn change(&self) -> Option<Option<&str>> {
+        (self.target != self.current).then_some(self.target.as_deref())
+    }
+}
+
+/// Remember what the mappings gave, or forget it once they give nothing.
+async fn record(
+    tx: &mut Transaction<'_, Postgres>,
+    user: Uuid,
+    provider: &str,
+    scope: &str,
+    org: Option<Uuid>,
+    plan: &Plan,
+) -> Result<(), sqlx::Error> {
+    match (&plan.mapped, &plan.target) {
+        (Some(_), Some(role)) => {
+            sqlx::query(
+                "insert into auth.oidc_role_grants (user_id, provider, scope, org_id, role, prior_role) \
+                 values ($1, $2, $3, $4, $5, $6) \
+                 on conflict (user_id, provider, scope) do update set role = $5, prior_role = $6",
+            )
+            .bind(user)
+            .bind(provider)
+            .bind(scope)
+            .bind(org)
+            .bind(role)
+            .bind(&plan.baseline)
+            .execute(&mut **tx)
+            .await?;
+        }
+        _ => {
+            sqlx::query(
+                "delete from auth.oidc_role_grants where user_id = $1 and provider = $2 and scope = $3",
+            )
+            .bind(user)
+            .bind(provider)
+            .bind(scope)
+            .execute(&mut **tx)
+            .await?;
+        }
     }
     Ok(())
 }
@@ -536,4 +816,46 @@ pub async fn unlink(db: &Db, user: Uuid, id: Uuid) -> Result<bool, sqlx::Error> 
     .await?;
     tx.commit().await?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(
+        current: Option<&str>,
+        grant: Option<(&str, Option<&str>)>,
+        mapped: Option<&str>,
+    ) -> Plan {
+        Plan::new(
+            current.map(Into::into),
+            grant.map(|(r, p)| (r.into(), p.map(Into::into))),
+            mapped.map(Into::into),
+            crate::orgs::org_rank,
+        )
+    }
+
+    #[test]
+    fn mappings_raise_and_take_back_what_they_gave() {
+        let p = plan(Some("viewer"), None, Some("admin"));
+        assert_eq!(p.change(), Some(Some("admin")));
+        assert_eq!(p.mapped.as_deref(), Some("admin"));
+        // The group gone, back to what they had.
+        let p = plan(Some("admin"), Some(("admin", Some("viewer"))), None);
+        assert_eq!(p.change(), Some(Some("viewer")));
+        assert_eq!(p.mapped, None);
+        // Added by the mapping, removed with it.
+        assert_eq!(
+            plan(Some("admin"), Some(("admin", None)), None).change(),
+            Some(None)
+        );
+        // Someone made them owner since: theirs to keep.
+        assert_eq!(
+            plan(Some("owner"), Some(("admin", Some("viewer"))), None).change(),
+            None
+        );
+        // A mapping below what they have changes nothing, and records nothing.
+        let p = plan(Some("admin"), None, Some("member"));
+        assert_eq!((p.change(), p.mapped.as_deref()), (None, None));
+    }
 }

@@ -12,7 +12,8 @@ use age::secrecy::ExposeSecret;
 use anastro_api_types::{SecretValues, SecretsStatus};
 use anastro_config::{
     DWFS_LEASE_SIGNING_KEY, DWFS_ROOT_KEY, INFERENCE, INTEGRATIONS_KEK, ONEPASSWORD_KEK,
-    POSTGRES_HA, Repo, required_secrets, valid_secret_path, wanted_secrets,
+    POSTGRES_HA, RECOVERY_KEY, RECOVERY_PUBLIC_KEY, Repo, required_secrets, valid_secret_path,
+    wanted_secrets,
 };
 use anastro_iroh_transport::Method;
 use anyhow::{Context as _, bail};
@@ -64,8 +65,12 @@ fn bundle_path(repo: &Repo) -> PathBuf {
 
 /// The bundle's contents; empty when there is no bundle yet.
 pub fn load(repo: &Repo, id: &age::x25519::Identity) -> anyhow::Result<Bundle> {
-    let path = bundle_path(repo);
-    let ciphertext = match std::fs::read(&path) {
+    load_file(&bundle_path(repo), id)
+}
+
+/// A bundle at `path`; empty when there is none.
+pub fn load_file(path: &Path, id: &age::x25519::Identity) -> anyhow::Result<Bundle> {
+    let ciphertext = match std::fs::read(path) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Bundle::new()),
         Err(e) => return Err(e).context(format!("reading {}", path.display())),
@@ -136,7 +141,7 @@ pub fn check_path(path: &str) -> anyhow::Result<()> {
 
 /// Generate the cluster's own Postgres passwords, the DWFS keys (§13.10,
 /// §13.13), the inference keys (32 bytes, §17) and the integration keys
-/// (§19) that the bundle lacks. The
+/// (§19) and the recovery key (§18.3) that the bundle lacks. The
 /// DWFS root key is bootstrap-class: without it every workspace is lost, so
 /// keep the bundle.
 pub fn init(bundle: &mut Bundle) -> anyhow::Result<Vec<&'static str>> {
@@ -155,7 +160,7 @@ pub fn init(bundle: &mut Bundle) -> anyhow::Result<Vec<&'static str>> {
         bundle.insert(path.into(), data_encoding::BASE64URL_NOPAD.encode(&bytes));
         added.push(path);
     }
-    for path in [DWFS_ROOT_KEY, DWFS_LEASE_SIGNING_KEY] {
+    for path in [DWFS_ROOT_KEY, DWFS_LEASE_SIGNING_KEY, RECOVERY_KEY] {
         if bundle.contains_key(path) {
             continue;
         }
@@ -165,6 +170,16 @@ pub fn init(bundle: &mut Bundle) -> anyhow::Result<Vec<&'static str>> {
         added.push(path);
     }
     Ok(added)
+}
+
+/// The bundle's `auth/recovery_key` (§18.3).
+pub fn recovery_key(seed: &str) -> anyhow::Result<anastro_iroh_transport::SecretKey> {
+    let bytes: [u8; 32] = data_encoding::HEXLOWER_PERMISSIVE
+        .decode(seed.trim().as_bytes())
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .with_context(|| format!("{RECOVERY_KEY} isn't 32 bytes of hex"))?;
+    Ok(anastro_iroh_transport::SecretKey::from_bytes(&bytes))
 }
 
 /// The secrets `node`'s config (from the repo) needs, from the bundle.
@@ -190,6 +205,13 @@ pub fn values(repo: &Repo, bundle: &Bundle, node: &str) -> anyhow::Result<Secret
         );
     }
     let wanted = wanted_secrets(&repo.node_config(node)?);
+    let recovery = match bundle.get(RECOVERY_KEY) {
+        Some(seed) if wanted.contains(RECOVERY_PUBLIC_KEY) => Some((
+            RECOVERY_PUBLIC_KEY.to_owned(),
+            data_encoding::HEXLOWER.encode(recovery_key(seed)?.public().as_bytes()),
+        )),
+        _ => None,
+    };
     let values = required
         .into_iter()
         .chain(wanted.into_iter().filter(|p| bundle.contains_key(p)))
@@ -197,6 +219,7 @@ pub fn values(repo: &Repo, bundle: &Bundle, node: &str) -> anyhow::Result<Secret
             let v = bundle[&p].clone();
             (p, v)
         })
+        .chain(recovery)
         .collect();
     Ok(SecretValues { values })
 }
@@ -234,4 +257,20 @@ pub async fn unseal(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_makes_a_recovery_key_that_signs() {
+        let mut bundle = Bundle::new();
+        assert!(init(&mut bundle).unwrap().contains(&RECOVERY_KEY));
+        let key = recovery_key(&bundle[RECOVERY_KEY]).unwrap();
+        let sig = key.sign(b"m");
+        assert!(key.public().verify(b"m", &sig).is_ok());
+        assert!(init(&mut bundle).unwrap().is_empty(), "kept");
+        assert!(recovery_key("abcd").is_err());
+    }
 }

@@ -52,6 +52,7 @@ anastro-dwfs-engine.workspace = true
 async-trait = "0.1"
 tempfile = "3"
 p256 = { version = "0.13", features = ["ecdsa", "jwk"] }
+rsa = { version = "0.9", features = ["sha2"] }
 
 [lints]
 workspace = true

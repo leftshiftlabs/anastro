@@ -222,7 +222,7 @@ pub(crate) async fn project(session: &Session, org: &Org, name: &str) -> anyhow:
         .with_context(|| format!("no project {name:?} you can see in {}", org.name))
 }
 
-async fn service_account(
+pub(crate) async fn service_account(
     session: &Session,
     org: &Org,
     project_name: Option<&str>,

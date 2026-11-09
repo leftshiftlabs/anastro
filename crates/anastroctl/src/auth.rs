@@ -4,7 +4,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use anastro_api_types::sessions::{
-    ApprovedWebLogin, Invite, OidcIdentity, Passkey, RecoveryLink, WebSession,
+    ApiToken, ApprovedWebLogin, Invite, OidcIdentity, OperatorRecovery, OperatorRecoveryLink,
+    Passkey, RECOVERY_CONTEXT, RecoveryClaims, RecoveryLink, WebSession,
 };
 use anastro_api_types::{
     Device, DeviceLogin, DeviceLoginState, DeviceLoginStatus, NodeInfo, StartDeviceLogin, WhoAmI,
@@ -32,20 +33,8 @@ pub async fn login(
     name: Option<String>,
 ) -> anyhow::Result<()> {
     let ctx = remote::load_context(client_file, context)?;
-    let api = ctx
-        .https_api
-        .context("this context has no https_api; login goes through the cluster's HTTPS API")?;
-    let api = api.trim_end_matches('/');
-    let url = reqwest::Url::parse(api).with_context(|| format!("https_api {api:?}"))?;
-    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-    if url.scheme() != "https" && !loopback {
-        bail!("https_api must be https:// (plain http is only allowed to localhost)");
-    }
-
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()?;
+    let (api, http) = https_api(ctx.https_api.as_deref(), "login")?;
+    let api = api.as_str();
     let id = remote::device_key(client_file)?.public();
     let name = name.unwrap_or_else(hostname);
 
@@ -95,6 +84,170 @@ pub async fn login(
             DeviceLoginStatus::Expired => bail!("the login expired; run `anastroctl login` again"),
         }
     }
+}
+
+/// The context's HTTPS API, and a client for it. Plain HTTP is refused but
+/// to this machine: whoever answers chooses what we're told.
+fn https_api(api: Option<&str>, what: &str) -> anyhow::Result<(String, reqwest::Client)> {
+    let api = api.with_context(|| {
+        format!("this context has no https_api; {what} goes through the cluster's HTTPS API")
+    })?;
+    let api = api.trim_end_matches('/');
+    let url = reqwest::Url::parse(api).with_context(|| format!("https_api {api:?}"))?;
+    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if url.scheme() != "https" && !loopback {
+        bail!("https_api must be https:// (plain http is only allowed to localhost)");
+    }
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    Ok((api.to_owned(), http))
+}
+
+/// A recovery link for a cluster admin (the first, by default) who has lost
+/// every passkey and device, from the operator bundle (§18.3): a request
+/// signed with its `auth/recovery_key`, over the HTTPS API, so it works from
+/// any machine with the bundle and an identity that decrypts it.
+pub async fn operator_recover(
+    client_file: &Path,
+    context: Option<&str>,
+    key: &anastro_iroh_transport::SecretKey,
+    user: Option<&str>,
+) -> anyhow::Result<()> {
+    let ctx = remote::load_context(client_file, context)?;
+    let (api, http) = https_api(ctx.https_api.as_deref(), "recovery")?;
+    let claims = serde_json::to_vec(&RecoveryClaims {
+        user: user.map(str::to_owned),
+        nonce: uuid::Uuid::new_v4(),
+        issued_at: OffsetDateTime::now_utc().unix_timestamp(),
+    })?;
+    let signature = key.sign(&[RECOVERY_CONTEXT, &claims].concat());
+    let b64 = |b: &[u8]| data_encoding::BASE64URL_NOPAD.encode(b);
+    let resp = http
+        .post(format!("{api}/v1/auth/recovery"))
+        .json(&OperatorRecovery {
+            claims: b64(&claims),
+            signature: b64(&signature.to_bytes()),
+        })
+        .send()
+        .await
+        .with_context(|| format!("reaching {api}"))?;
+    let link: OperatorRecoveryLink = checked(resp).await?.json().await?;
+    eprintln!("a recovery link for {}:", link.user);
+    print_link(&link.link, link.url.as_deref(), link.expires_at)
+}
+
+/// Whose API tokens: yours, or a service account's in the current org.
+pub struct TokenOwner<'a> {
+    pub org: Option<&'a str>,
+    pub service_account: Option<&'a str>,
+    /// The service account's project, if it belongs to one.
+    pub project: Option<&'a str>,
+}
+
+impl TokenOwner<'_> {
+    async fn path(&self, session: &Session) -> anyhow::Result<String> {
+        Ok(match self.service_account {
+            None => "/v1/auth/tokens".into(),
+            Some(name) => {
+                let org = crate::orgs::org(session, self.org).await?;
+                let sa = crate::orgs::service_account(session, &org, self.project, name).await?;
+                format!("/v1/service-accounts/{}/api-tokens", sa.id)
+            }
+        })
+    }
+}
+
+/// Make an API token (§18.2): printed once.
+pub async fn create_token(
+    session: &Session,
+    owner: TokenOwner<'_>,
+    name: Option<&str>,
+    projects: &[String],
+    scopes: &[String],
+    ttl: &str,
+) -> anyhow::Result<()> {
+    let ttl = humantime::parse_duration(ttl).with_context(|| format!("bad ttl {ttl:?}"))?;
+    let projects = if projects.is_empty() {
+        None
+    } else {
+        let org = crate::orgs::org(session, owner.org).await?;
+        let mut ids = Vec::new();
+        for p in projects {
+            ids.push(crate::orgs::project(session, &org, p).await?.id);
+        }
+        Some(ids)
+    };
+    let path = owner.path(session).await?;
+    let token: ApiToken = session
+        .call(
+            None,
+            Method::POST,
+            &path,
+            Some(&json!({
+                "name": name,
+                "ttl_seconds": ttl.as_secs(),
+                "projects": projects,
+                "scopes": (!scopes.is_empty()).then_some(scopes),
+            })),
+        )
+        .await?;
+    println!("{}", token.token.as_deref().unwrap_or_default());
+    eprintln!(
+        "{} ({}), until {}; shown once: use it as `Authorization: Bearer <token>`",
+        token.name,
+        token.id,
+        token.expires_at.format(&Rfc3339)?
+    );
+    Ok(())
+}
+
+pub async fn list_tokens(session: &Session, owner: TokenOwner<'_>) -> anyhow::Result<()> {
+    let path = owner.path(session).await?;
+    let tokens: Vec<ApiToken> = session.call(None, Method::GET, &path, None).await?;
+    println!(
+        "{:<36} {:<20} {:<20} {:<26} {:<20} SCOPES",
+        "ID", "NAME", "PREFIX", "EXPIRES", "PROJECTS"
+    );
+    for t in tokens {
+        let projects = t.projects.map_or_else(
+            || "any".to_owned(),
+            |ps| {
+                ps.iter()
+                    .map(|p| p.to_string()[..8].to_owned())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            },
+        );
+        let scopes = if t.scopes.is_empty() {
+            "all".to_owned()
+        } else {
+            t.scopes.join(",")
+        };
+        println!(
+            "{:<36} {:<20} {:<20} {:<26} {:<20} {scopes}",
+            t.id,
+            t.name,
+            t.prefix,
+            t.expires_at.format(&Rfc3339)?,
+            projects
+        );
+    }
+    Ok(())
+}
+
+pub async fn revoke_token(
+    session: &Session,
+    owner: TokenOwner<'_>,
+    id: &str,
+) -> anyhow::Result<()> {
+    let path = owner.path(session).await?;
+    let _: () = session
+        .call(None, Method::DELETE, &format!("{path}/{id}"), None)
+        .await?;
+    println!("revoked {id}");
+    Ok(())
 }
 
 /// Wait until a node admits this device: an approval reaches each node's
