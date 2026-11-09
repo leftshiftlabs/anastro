@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anastro_agent_proto::ExecRequest;
 use anastro_agent_proto::guest::{GuestEvent, GuestRequest, write_frame};
+use anastro_agent_proto::{ExecEvent, ExecRequest};
 use anastro_guest::testvm::{Conn, ExecResult};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -63,6 +63,7 @@ impl Agent {
             env: BTreeMap::new(),
             cwd: None,
             timeout_secs: None,
+            session: None,
         };
         f(&mut req);
         let mut c = self.request(&GuestRequest::Exec(req)).await;
@@ -103,6 +104,7 @@ async fn sigint_then_sigkill() {
             env: BTreeMap::new(),
             cwd: None,
             timeout_secs: None,
+            session: None,
         }))
         .await;
     sleep(Duration::from_millis(300)).await;
@@ -133,6 +135,7 @@ async fn terminal_with_resize_and_env() {
             rows: 30,
             cols: 90,
             env: [("ANASTRO_T".to_owned(), "from-spec".to_owned())].into(),
+            session: None,
         })
         .await;
     t.w.write_all(b"stty size; echo \"$ANASTRO_T\"-seen\r")
@@ -158,4 +161,177 @@ async fn terminal_with_resize_and_env() {
     let out = String::from_utf8_lossy(&out);
     assert!(out.contains("30 90"), "{out}");
     assert!(out.contains("33 101"), "{out}");
+}
+
+fn exec_req(command: &str, session: Option<&str>) -> GuestRequest {
+    GuestRequest::Exec(ExecRequest {
+        command: command.into(),
+        env: BTreeMap::new(),
+        cwd: None,
+        timeout_secs: None,
+        session: session.map(str::to_owned),
+    })
+}
+
+/// A connection's next frame, within a few seconds.
+async fn next(c: &mut Conn) -> GuestEvent {
+    timeout(Duration::from_secs(10), c.recv())
+        .await
+        .expect("a frame in time")
+        .unwrap()
+        .expect("not closed")
+}
+
+#[tokio::test]
+async fn a_command_runs_on_without_its_host_and_resumes_where_it_left_off() {
+    let a = Agent::start("resume").await;
+    let marker = a._dir.0.join("ran");
+    let cmd = format!(
+        "echo started >> {}; for i in $(seq 1 30); do echo line$i; echo err$i >&2; sleep 0.02; done; exit 3",
+        marker.display()
+    );
+    let mut c = a.request(&exec_req(&cmd, Some("run-1"))).await;
+    assert!(matches!(
+        next(&mut c).await,
+        GuestEvent::Attached {
+            stdout: 0,
+            stderr: 0,
+            ..
+        }
+    ));
+    let (mut out, mut err) = (String::new(), String::new());
+    while !out.contains("line5\n") {
+        match next(&mut c).await {
+            GuestEvent::Exec(ExecEvent::Stdout { data }) => out += &data,
+            GuestEvent::Exec(ExecEvent::Stderr { data }) => err += &data,
+            other => panic!("{other:?}"),
+        }
+    }
+    // The host goes, as in a live move; the command doesn't notice.
+    drop(c);
+    sleep(Duration::from_millis(300)).await;
+    let mut c = a
+        .request(&GuestRequest::AttachExec {
+            session: "run-1".into(),
+            stdout: out.len() as u64,
+            stderr: err.len() as u64,
+        })
+        .await;
+    match next(&mut c).await {
+        GuestEvent::Attached { stdout, stderr, .. } => {
+            assert_eq!((stdout, stderr), (out.len() as u64, err.len() as u64))
+        }
+        other => panic!("{other:?}"),
+    }
+    let rest = timeout(Duration::from_secs(10), c.exec_result())
+        .await
+        .unwrap()
+        .unwrap();
+    out += &rest.stdout;
+    err += &rest.stderr;
+    let want = |p: &str| (1..=30).map(|i| format!("{p}{i}\n")).collect::<String>();
+    assert_eq!(out, want("line"), "nothing lost or sent twice");
+    assert_eq!(err, want("err"));
+    assert_eq!(rest.code, Some(3));
+
+    // Never again under the same session.
+    let mut c = a.request(&exec_req(&cmd, Some("run-1"))).await;
+    match next(&mut c).await {
+        GuestEvent::Error { message } => assert!(message.contains("never run twice"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "started\n");
+
+    // A session nobody has.
+    let mut c = a
+        .request(&GuestRequest::AttachExec {
+            session: "nope".into(),
+            stdout: 0,
+            stderr: 0,
+        })
+        .await;
+    assert!(matches!(next(&mut c).await, GuestEvent::Error { .. }));
+}
+
+#[tokio::test]
+async fn without_a_session_the_host_hanging_up_kills_it() {
+    let a = Agent::start("legacy").await;
+    let marker = a._dir.0.join("survived");
+    let cmd = format!("echo up; sleep 1; touch {}", marker.display());
+    let mut c = a.request(&exec_req(&cmd, None)).await;
+    assert!(matches!(
+        next(&mut c).await,
+        GuestEvent::Exec(ExecEvent::Stdout { .. })
+    ));
+    drop(c);
+    sleep(Duration::from_millis(1500)).await;
+    assert!(!marker.exists(), "killed with the connection");
+}
+
+#[tokio::test]
+async fn a_terminal_resumes_with_its_shell() {
+    let a = Agent::start("term-resume").await;
+    let open = GuestRequest::Terminal {
+        rows: 24,
+        cols: 80,
+        env: BTreeMap::new(),
+        session: Some("term-1".into()),
+    };
+    let mut t = a.request(&open).await;
+    assert!(matches!(
+        next(&mut t).await,
+        GuestEvent::Attached { stdout: 0, .. }
+    ));
+    t.w.write_all(b"KEPT=yes; echo set-$((40+2))\r")
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !String::from_utf8_lossy(&out).contains("set-42") {
+        let n = timeout(Duration::from_secs(10), t.r.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0, "closed: {}", String::from_utf8_lossy(&out));
+        out.extend_from_slice(&buf[..n]);
+    }
+    drop(t);
+    let mut t = a
+        .request(&GuestRequest::AttachTerminal {
+            session: "term-1".into(),
+            offset: out.len() as u64,
+        })
+        .await;
+    match next(&mut t).await {
+        GuestEvent::Attached { stdout, .. } => assert_eq!(stdout, out.len() as u64),
+        other => panic!("{other:?}"),
+    }
+    t.w.write_all(b"echo $KEPT-$((1+1))\r").await.unwrap();
+    let mut again = Vec::new();
+    while !String::from_utf8_lossy(&again).contains("yes-2") {
+        let n = timeout(Duration::from_secs(10), t.r.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0, "closed: {}", String::from_utf8_lossy(&again));
+        again.extend_from_slice(&buf[..n]);
+    }
+    assert!(
+        !String::from_utf8_lossy(&again).contains("set-42"),
+        "what it had sent isn't sent again: {}",
+        String::from_utf8_lossy(&again)
+    );
+
+    // Closed: the shell is hung up and the connection ends.
+    let mut c = a
+        .request(&GuestRequest::Close {
+            session: "term-1".into(),
+        })
+        .await;
+    assert!(matches!(next(&mut c).await, GuestEvent::Done));
+    let mut rest = Vec::new();
+    timeout(Duration::from_secs(10), t.r.read_to_end(&mut rest))
+        .await
+        .unwrap()
+        .unwrap();
 }

@@ -21,6 +21,7 @@ fn cmd(command: &str) -> ExecRequest {
         env: BTreeMap::new(),
         cwd: None,
         timeout_secs: None,
+        session: None,
     }
 }
 
@@ -196,6 +197,7 @@ async fn terminal(vm: &TestVm) -> anyhow::Result<()> {
             rows: 24,
             cols: 80,
             env: [("ANASTRO_T".to_owned(), "from-spec".to_owned())].into(),
+            session: None,
         })
         .await?;
     t.w.write_all(b"stty size; echo M$((40+2)) \"$ANASTRO_T\"-seen\r")

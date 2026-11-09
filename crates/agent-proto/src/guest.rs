@@ -19,21 +19,54 @@ pub enum GuestRequest {
     /// Answered by [`GuestEvent::Exec`] frames until its exit, the last one
     /// [`crate::ExecEvent::Exit`] (or `Error`, if it couldn't start). The
     /// host agent may send [`GuestRequest::Signal`] frames on the same
-    /// connection, which go to the command's process group; closing the
-    /// connection kills the group.
+    /// connection, which go to the command's process group.
+    ///
+    /// With a `session`, the first frame is [`GuestEvent::Attached`], and
+    /// the command is the guest's to keep (§9.6): a connection that ends
+    /// leaves it running, its output kept for [`GuestRequest::AttachExec`].
+    /// A session the guest already has is refused, so it never runs twice.
+    /// Without one, closing the connection kills the group.
     Exec(ExecRequest),
+    /// An exec's session again, from these offsets (bytes of each stream it
+    /// printed): [`GuestEvent::Attached`] with where its output starts (later
+    /// than asked if what was asked for was dropped), then as for `Exec`. A
+    /// session takes one connection at a time: attaching drops the last one.
+    /// [`GuestEvent::Error`] if there's no such session.
+    AttachExec {
+        session: String,
+        #[serde(default)]
+        stdout: u64,
+        #[serde(default)]
+        stderr: u64,
+    },
     /// On an exec's connection, to its process group. As a request of its
     /// own, to every running exec's, answered by [`GuestEvent::Done`].
     Signal { signal: i32 },
     /// A login shell on a PTY: then raw bytes both ways. The host agent sends
     /// window sizes as `\x1b[8;<rows>;<cols>t` in its byte stream. `env` is
     /// added to the shell's environment, as an exec's is (`MachineSpec.env`).
+    /// With a `session` (from a guest whose [`GuestEvent::Ready`] says
+    /// `sessions`), [`GuestEvent::Attached`] comes first and the shell is
+    /// kept as an exec is: it ends with the shell, or with
+    /// [`GuestRequest::Close`]. Without one, the host hanging up ends it.
     Terminal {
         rows: u16,
         cols: u16,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
     },
+    /// A terminal's session again, from `offset` in what it printed:
+    /// [`GuestEvent::Attached`], then raw bytes both ways.
+    AttachTerminal {
+        session: String,
+        #[serde(default)]
+        offset: u64,
+    },
+    /// End a session: an exec's process group is killed, a terminal hung up.
+    /// Answered by [`GuestEvent::Done`].
+    Close { session: String },
     /// Flush every filesystem (`syncfs`), for checkpoints (§13.7). Answered by
     /// [`GuestEvent::Done`] once they're flushed.
     Sync,
@@ -48,10 +81,26 @@ pub enum GuestRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "body", rename_all = "snake_case")]
 pub enum GuestEvent {
-    Ready { version: String },
+    /// `sessions`: it keeps commands and terminals across connections
+    /// (§9.6), as [`GuestRequest::Exec`] says.
+    Ready {
+        version: String,
+        #[serde(default)]
+        sessions: bool,
+    },
+    /// The session a connection is attached to, and the offsets in each of
+    /// its streams (a terminal has only `stdout`) its output starts from.
+    Attached {
+        session: String,
+        stdout: u64,
+        #[serde(default)]
+        stderr: u64,
+    },
     Exec(crate::ExecEvent),
     Done,
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 /// Frames larger than this are refused: a corrupt length shouldn't make
@@ -128,8 +177,18 @@ mod tests {
         for ev in [
             GuestEvent::Ready {
                 version: "1".into(),
+                sessions: true,
+            },
+            GuestEvent::Attached {
+                session: "s".into(),
+                stdout: 3,
+                stderr: 0,
             },
             GuestEvent::Exec(ExecEvent::Stdout { data: "x".into() }),
+            GuestEvent::Exec(ExecEvent::Moved {
+                stdout: 1,
+                stderr: 2,
+            }),
             GuestEvent::Exec(ExecEvent::Exit {
                 code: None,
                 signal: Some(9),
@@ -148,8 +207,20 @@ mod tests {
             env: Default::default(),
             cwd: None,
             timeout_secs: None,
+            session: None,
         }))
         .unwrap();
+        assert!(!json.contains("session"), "{json}");
+        // An older guest agent's ping.
+        let old: GuestEvent =
+            serde_json::from_str(r#"{"type":"ready","body":{"version":"0"}}"#).unwrap();
+        assert!(matches!(
+            old,
+            GuestEvent::Ready {
+                sessions: false,
+                ..
+            }
+        ));
         assert!(matches!(
             serde_json::from_str(&json).unwrap(),
             GuestRequest::Exec(_)

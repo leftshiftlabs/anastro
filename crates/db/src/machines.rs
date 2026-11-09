@@ -1893,6 +1893,18 @@ pub async fn interrupt_orphaned_runs(db: &Db, node: &str) -> Result<u64, sqlx::E
     Ok(done)
 }
 
+/// A running command's output goes on through another host: its machine
+/// live-moved there (§9.6).
+pub async fn move_run(db: &Db, id: Uuid, host: Uuid) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query("update machines.bash_runs set host_id = $2 where id = $1 and status = 'running'")
+        .bind(id)
+        .bind(host)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 pub async fn find_run(
     db: &Db,
     machine: Uuid,

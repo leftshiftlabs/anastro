@@ -159,6 +159,7 @@ async fn sh(client: &Client, id: Uuid, command: &str) -> (String, String, ExecEv
         env: BTreeMap::new(),
         cwd: None,
         timeout_secs: Some(60),
+        session: None,
     };
     let resp = client
         .request(

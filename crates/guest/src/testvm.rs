@@ -183,7 +183,7 @@ impl TestVm {
 
     pub async fn ping(&self) -> anyhow::Result<String> {
         match self.request(&GuestRequest::Ping).await?.recv().await? {
-            Some(GuestEvent::Ready { version }) => Ok(version),
+            Some(GuestEvent::Ready { version, .. }) => Ok(version),
             other => bail!("ping: {other:?}"),
         }
     }
@@ -234,6 +234,7 @@ impl Conn {
                 Some(GuestEvent::Exec(ExecEvent::Stdout { data })) => res.stdout += &data,
                 Some(GuestEvent::Exec(ExecEvent::Stderr { data })) => res.stderr += &data,
                 Some(GuestEvent::Exec(ExecEvent::Error { message })) => res.errors.push(message),
+                Some(GuestEvent::Attached { .. }) => {}
                 Some(GuestEvent::Exec(ExecEvent::Exit { code, signal })) => {
                     res.code = code;
                     res.signal = signal;

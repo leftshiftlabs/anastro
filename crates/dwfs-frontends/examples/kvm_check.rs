@@ -93,6 +93,7 @@ mod linux {
             env: BTreeMap::new(),
             cwd: None,
             timeout_secs: Some(60),
+            session: None,
         }
     }
 
