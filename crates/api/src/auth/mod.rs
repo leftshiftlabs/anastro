@@ -48,13 +48,15 @@ impl TokenGrant {
         }
     }
 
-    /// Whether the token's scopes include `operation` (`read`: any `GET`).
-    pub fn allows(&self, operation: &str, method: &Method) -> bool {
+    /// Whether the token's scopes include `operation` (`read`: any `GET`
+    /// that isn't a WebSocket upgrade, which a terminal is).
+    pub fn allows(&self, operation: &str, method: &Method, upgrade: bool) -> bool {
+        let read = matches!(*method, Method::GET | Method::HEAD) && !upgrade;
         self.scopes.is_empty()
-            || self.scopes.iter().any(|s| {
-                s == operation
-                    || (s == token::READ_SCOPE && matches!(*method, Method::GET | Method::HEAD))
-            })
+            || self
+                .scopes
+                .iter()
+                .any(|s| s == operation || (s == token::READ_SCOPE && read))
     }
 }
 
@@ -328,7 +330,8 @@ async fn authorize(
         ));
     }
     if let Some(t) = principal.api_token().filter(|_| !public) {
-        let refused = if !t.allows(&op.id, req.method()) {
+        let upgrade = req.headers().contains_key(header::UPGRADE);
+        let refused = if !t.allows(&op.id, req.method(), upgrade) {
             Some(format!("this token's scopes don't include {}", op.id))
         } else if t.projects.is_some() && op.resource.is_none() {
             Some(format!(
@@ -676,5 +679,32 @@ async fn audit(
     };
     if let Err(e) = written.await {
         tracing::warn!(error = %e, operation, "writing audit event");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_grants_narrow() {
+        let p = Uuid::now_v7();
+        let read = TokenGrant {
+            id: Uuid::now_v7(),
+            projects: Some(vec![p]),
+            scopes: vec![token::READ_SCOPE.into()],
+        };
+        assert!(read.allows("get_machine", &Method::GET, false));
+        assert!(!read.allows("machine_terminal", &Method::GET, true));
+        assert!(!read.allows("bash", &Method::POST, false));
+        assert!(
+            read.reaches(Some(p)) && !read.reaches(Some(Uuid::now_v7())) && !read.reaches(None)
+        );
+        let all = TokenGrant {
+            projects: None,
+            scopes: Vec::new(),
+            ..read
+        };
+        assert!(all.allows("bash", &Method::POST, false) && all.reaches(None));
     }
 }
