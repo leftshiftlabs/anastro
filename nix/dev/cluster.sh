@@ -54,7 +54,12 @@ build_bin() {
   command -v cargo-zigbuild >/dev/null || die "cargo-zigbuild not found; run inside 'nix develop'"
   (cd "$root" && cargo zigbuild -p anastrod -p anastroctl --target "$target")
   mkdir -p "$dev"
-  cp "$root/target/$target/debug/anastrod" "$root/target/$target/debug/anastroctl" "$dev/"
+  # Replaced by rename, never overwritten: the VMs map these over 9p, and an
+  # in-place write leaves them executing stale cached pages (SIGSEGV).
+  local b
+  for b in anastrod anastroctl; do
+    cp "$root/target/$target/debug/$b" "$dev/.$b.new" && mv -f "$dev/.$b.new" "$dev/$b"
+  done
   if [ -d "$root/web/dist" ]; then
     rm -rf "$dev/ui" && cp -R "$root/web/dist" "$dev/ui"
   fi
