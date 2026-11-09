@@ -65,9 +65,32 @@ pub struct Machine {
     pub move_to_node: Option<String>,
     /// Why it hasn't left yet.
     pub move_waiting: Option<String>,
+    /// Its place on the machines' network, the same on every host (§9.6).
+    pub slot: Option<i32>,
+    /// `live` or `graceful`.
+    pub move_mode: Option<String>,
+    /// The request named `move_to`.
+    pub move_named: bool,
+    /// It may fall back to a graceful move, or be stopped by a drain with no
+    /// room for it.
+    pub move_allow_stop: bool,
+    /// The live attempt under way, and when it began.
+    pub move_attempt: Option<Uuid>,
+    pub move_attempt_at: Option<OffsetDateTime>,
+    pub move_failures: i32,
+    /// Hosts a live attempt failed to.
+    pub move_avoid: Vec<Uuid>,
+    pub move_max_pause_ms: Option<i32>,
+    /// `{live, from, to, pause_ms, max_pause_ms, at}`.
+    pub last_move: Option<Value>,
 }
 
 impl Machine {
+    /// A live move is asked for, and hasn't given up.
+    pub fn live_move(&self) -> bool {
+        self.move_from.is_some() && self.move_mode.as_deref() == Some("live")
+    }
+
     pub fn workspace(&self) -> Option<proto::WorkspaceSpec> {
         Some(proto::WorkspaceSpec {
             org: self.workspace_org?,
@@ -86,6 +109,7 @@ impl Machine {
                 .unwrap_or(proto::Environment::Base),
             env: serde_json::from_value(self.env.clone()).unwrap_or_default(),
             workspace: self.workspace(),
+            slot: self.slot.map(|s| s as u32),
         }
     }
 }
@@ -97,10 +121,21 @@ macro_rules! machine {
     m.environment, m.cpus, m.memory_bytes, m.disk_bytes, m.env, m.tolerations, m.ip, m.error, \
     m.last_activity, m.running_since, m.created_at, m.updated_at, m.destroyed_at, \
     m.workspace_id, m.branch_id, w.org_id as workspace_org, b.head, \
-    m.move_from, m.move_to, hf.node as move_from_node, ht.node as move_to_node, m.move_waiting \
+    m.move_from, m.move_to, hf.node as move_from_node, ht.node as move_to_node, m.move_waiting, \
+    m.slot, m.move_mode, m.move_named, m.move_allow_stop, m.move_attempt, m.move_attempt_at, \
+    m.move_failures, m.move_avoid, m.move_max_pause_ms, m.last_move \
     from machines.machines m left join machines.hosts h on h.id = m.host_id \
     left join dwfs.workspaces w on w.id = m.workspace_id left join dwfs.branches b on b.id = m.branch_id \
     left join machines.hosts hf on hf.id = m.move_from left join machines.hosts ht on ht.id = m.move_to"
+    };
+}
+
+/// Every column of a move, cleared: it ended.
+macro_rules! clear_move {
+    () => {
+        "move_from = null, move_to = null, move_waiting = null, move_mode = null, \
+         move_named = false, move_allow_stop = false, move_attempt = null, move_attempt_at = null, \
+         move_failures = 0, move_avoid = '{}', move_max_pause_ms = null"
     };
 }
 
@@ -182,6 +217,7 @@ pub async fn create_in(
     if inserted == 0 {
         return Ok(Created::NameTaken);
     }
+    give_slot(tx, id).await?;
     let machine = fetch(tx, id).await?.expect("just inserted");
     event(
         tx,
@@ -206,6 +242,29 @@ pub async fn create_in(
         .await?;
     }
     Ok(Created::Created(Box::new(machine)))
+}
+
+/// The most machines the default network (a /16) has room for.
+const SLOTS: i32 = 65533;
+
+/// Give a machine that has none the lowest free place on the machines'
+/// network: its address on every host (§9.6).
+async fn give_slot(conn: &mut PgConnection, id: Uuid) -> Result<(), sqlx::Error> {
+    // One at a time: two would find the same slot free.
+    sqlx::query("select pg_advisory_xact_lock(hashtext('machines.slot'))")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "update machines.machines set slot = (select s from generate_series(1, $2) s \
+           where not exists (select from machines.machines o where o.slot = s and o.state <> 'destroyed') \
+           order by s limit 1) \
+         where id = $1 and slot is null",
+    )
+    .bind(id)
+    .bind(SLOTS)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 async fn fetch(conn: &mut PgConnection, id: Uuid) -> Result<Option<Machine>, sqlx::Error> {
@@ -376,13 +435,14 @@ pub async fn request_in(
         }
     };
     // Any of these ends a move under way.
-    sqlx::query(
+    sqlx::query(concat!(
         "update machines.machines set desired_state = $2, state = $3, generation = generation + 1, \
-         error = null, updated_at = now(), move_from = null, move_to = null, move_waiting = null, \
-         destroyed_at = case when $3 = 'destroyed' then now() end, \
+         error = null, updated_at = now(), ",
+        clear_move!(),
+        ", destroyed_at = case when $3 = 'destroyed' then now() end, \
          thread_id = case when $3 = 'destroyed' then null else thread_id end \
          where id = $1",
-    )
+    ))
     .bind(id)
     .bind(desired)
     .bind(&state)
@@ -402,13 +462,29 @@ pub async fn request_in(
     Ok(Transition::Changed(Box::new(m)))
 }
 
-/// Move a running machine off its host, gracefully (§13.7): to `to`, or
-/// wherever `schedd` finds room. It keeps running where it is until there
-/// is a target for it; asking again names another (or none).
+/// How a machine is to move (§9.6, §13.7).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MoveOptions {
+    /// This host, or wherever `schedd` finds room.
+    pub to: Option<Uuid>,
+    /// Stop it and boot it on the new host, rather than live-move it.
+    pub graceful: bool,
+    /// A live move that fails twice falls back to a graceful one, and a
+    /// drain with no room for it stops it (`--allow-stop`).
+    pub allow_stop: bool,
+}
+
+/// A live move that failed this often gives up, holding its drain.
+pub const LIVE_ATTEMPTS: i32 = 2;
+
+/// Move a running machine off its host (§13.7): live by default, so it keeps
+/// running (§9.6), or gracefully; to `to`, or wherever `schedd` finds room.
+/// It keeps running where it is until there is a target for it; asking again
+/// names another (or none), and tries a live move that gave up again.
 pub async fn request_move(
     db: &Db,
     id: Uuid,
-    to: Option<Uuid>,
+    opts: MoveOptions,
     actor: &str,
 ) -> Result<Transition, sqlx::Error> {
     let mut conn = db.write().await?;
@@ -416,21 +492,25 @@ pub async fn request_move(
     let Some(m) = lock(&mut tx, id).await? else {
         return Ok(Transition::NotFound);
     };
-    let t = start_move(&mut tx, m, to, actor, "machine.move").await?;
+    let t = start_move(&mut tx, m, opts, true, actor, "machine.move").await?;
     tx.commit().await?;
     Ok(t)
 }
 
+/// With `retry`, a move asked for again starts over; without (a drain
+/// asking after its machines), one under way is left as it is.
 async fn start_move(
     tx: &mut Transaction<'_, Postgres>,
     m: Machine,
-    to: Option<Uuid>,
+    opts: MoveOptions,
+    retry: bool,
     actor: &str,
     type_: &str,
 ) -> Result<Transition, sqlx::Error> {
     if let Err(why) = movable(&m) {
         return Ok(Transition::Conflict(why));
     }
+    let to = opts.to;
     // Already on its way: the handover has begun.
     if m.state == "pending" {
         return Ok(if to.is_none_or(|t| m.move_to == Some(t)) {
@@ -439,28 +519,53 @@ async fn start_move(
             Transition::Conflict("it's already leaving its host for another".into())
         });
     }
-    if to == m.host_id {
+    if to.is_some() && to == m.host_id {
         return Ok(Transition::Conflict(format!(
             "it runs on {} already",
             m.host_node.as_deref().unwrap_or("that host")
         )));
     }
-    if m.move_from == m.host_id && m.move_to == to {
+    let mode = if opts.graceful { "graceful" } else { "live" };
+    let asked = m.move_from.is_some() && m.move_from == m.host_id;
+    if m.move_attempt.is_some() && (opts.graceful || to.is_some_and(|t| m.move_to != Some(t))) {
+        return Ok(Transition::Conflict(format!(
+            "a live move to {} is under way",
+            m.move_to_node.as_deref().unwrap_or("another host")
+        )));
+    }
+    let same = m.move_mode.as_deref() == Some(mode)
+        && m.move_named == to.is_some()
+        && (to.is_none() || m.move_to == to)
+        && m.move_allow_stop == opts.allow_stop
+        && m.move_failures < LIVE_ATTEMPTS;
+    let keep = asked && (m.move_attempt.is_some() || !retry || same);
+    if keep && (!opts.allow_stop || m.move_allow_stop) {
         return Ok(Transition::Unchanged(Box::new(m)));
     }
-    sqlx::query(
-        "update machines.machines set move_from = host_id, move_to = $2, move_waiting = null, \
-         updated_at = now() where id = $1",
-    )
-    .bind(m.id)
-    .bind(to)
-    .execute(&mut **tx)
-    .await?;
+    if keep {
+        // Under way, and now it may also be stopped.
+        sqlx::query("update machines.machines set move_allow_stop = true where id = $1")
+            .bind(m.id)
+            .execute(&mut **tx)
+            .await?;
+    } else {
+        sqlx::query(
+            "update machines.machines set move_from = host_id, move_to = $2, move_named = $2 is not null, \
+             move_mode = $3, move_allow_stop = $4, move_attempt = null, move_attempt_at = null, \
+             move_failures = 0, move_avoid = '{}', move_waiting = null, updated_at = now() where id = $1",
+        )
+        .bind(m.id)
+        .bind(to)
+        .bind(mode)
+        .bind(opts.allow_stop)
+        .execute(&mut **tx)
+        .await?;
+    }
     event(
         tx,
         type_,
         &m,
-        json!({ "actor": actor, "from": m.host_id, "to": to }),
+        json!({ "actor": actor, "from": m.host_id, "to": to, "mode": mode, "allow_stop": opts.allow_stop }),
     )
     .await?;
     let m = fetch(tx, m.id).await?.expect("locked");
@@ -498,12 +603,14 @@ pub struct Unmovable {
 }
 
 /// Drain a host (§9.6): cordon it, and move each machine it runs to
-/// wherever `schedd` finds room. Returns the machines still on it or on
-/// their way off, and those that can't move. Asking again changes nothing
-/// but reports how far it got.
+/// wherever `schedd` finds room, live unless `opts.graceful`. Returns the
+/// machines still on it or on their way off, and those that can't move (a
+/// live move that gave up among them). Asking again changes nothing but
+/// reports how far it got, or allows stopping what's left.
 pub async fn drain(
     db: &Db,
     host: Uuid,
+    opts: MoveOptions,
     actor: &str,
 ) -> Result<(Vec<Machine>, Vec<Unmovable>), sqlx::Error> {
     cordon(db, host, true, actor).await?;
@@ -522,9 +629,19 @@ pub async fn drain(
             // Waiting for room on this host: it isn't running here.
             continue;
         }
-        let to = m.move_to.filter(|_| m.move_from == Some(host));
-        match start_move(&mut tx, m.clone(), to, actor, "machine.drain").await? {
-            Transition::Changed(m) | Transition::Unchanged(m) => moving.push(*m),
+        let to = m
+            .move_to
+            .filter(|_| m.move_from == Some(host) && (m.move_named || m.state == "pending"));
+        let opts = MoveOptions { to, ..opts };
+        match start_move(&mut tx, m.clone(), opts, false, actor, "machine.drain").await? {
+            Transition::Changed(m) | Transition::Unchanged(m) => {
+                if m.live_move() && m.move_failures >= LIVE_ATTEMPTS && !m.move_allow_stop {
+                    let why = m.move_waiting.clone().unwrap_or_default();
+                    stuck.push(Unmovable { machine: *m, why });
+                } else {
+                    moving.push(*m);
+                }
+            }
             Transition::Conflict(why) => stuck.push(Unmovable { machine: m, why }),
             Transition::NotFound => {}
         }
@@ -687,7 +804,8 @@ macro_rules! host {
              sum(m.memory_bytes) filter (where m.state in ('starting', 'running', 'stopping') or (m.desired_state = 'running' and m.state <> 'pending') or m.host_id <> h.id) as memory, \
              sum(m.disk_bytes) as disk, count(*) filter (where m.host_id = h.id) as machines \
       from machines.machines m where m.state <> 'destroyed' and (m.host_id = h.id \
-        or (m.move_to = h.id and m.state = 'pending' and m.desired_state = 'running'))) u on true"
+        or (m.move_to = h.id and m.state = 'pending' and m.desired_state = 'running') \
+        or (m.move_to = h.id and m.move_attempt is not null))) u on true"
     };
 }
 
@@ -871,15 +989,36 @@ pub async fn heartbeat(
         .await?;
     }
 
-    let machines: Vec<Machine> =
-        sqlx::query_as(concat!(machine!(), " where m.host_id = $1 for update of m"))
-            .bind(hb.host_id)
-            .fetch_all(&mut *tx)
-            .await?;
+    // Its machines, and those live-moving here (§9.6).
+    let machines: Vec<Machine> = sqlx::query_as(concat!(
+        machine!(),
+        " where m.host_id = $1 or (m.move_to = $1 and m.move_attempt is not null) \
+         order by m.id for update of m"
+    ))
+    .bind(hb.host_id)
+    .fetch_all(&mut *tx)
+    .await?;
     for m in &machines {
+        let here = m.host_id == Some(hb.host_id);
         if let Some(o) = hb.machines.iter().find(|o| o.machine_id == m.id) {
-            observe(&mut tx, m, o).await?;
-        } else if m.desired_state == "destroyed" {
+            let report = o
+                .migration
+                .as_ref()
+                .filter(|r| m.move_attempt == Some(r.attempt));
+            match report.map(|r| &r.outcome) {
+                Some(proto::MigrationOutcome::Done { pause_ms }) => {
+                    complete_live_move(&mut tx, m, *pause_ms).await?;
+                    continue;
+                }
+                Some(proto::MigrationOutcome::Failed { error, restarted }) => {
+                    fail_live_move(&mut tx, m, error, *restarted).await?;
+                }
+                None => {}
+            }
+            if here {
+                observe(&mut tx, m, o).await?;
+            }
+        } else if here && m.desired_state == "destroyed" {
             // Gone from the host: destroyed.
             sqlx::query(
                 "update machines.machines set state = 'destroyed', host_id = null, ip = null, \
@@ -900,14 +1039,20 @@ pub async fn heartbeat(
 
     let machines: Vec<Machine> = sqlx::query_as(concat!(
         machine!(),
-        " where m.host_id = $1 and m.desired_state <> 'destroyed' order by m.created_at"
+        " where (m.host_id = $1 or (m.move_to = $1 and m.move_attempt is not null)) \
+           and m.desired_state <> 'destroyed' order by m.created_at"
     ))
     .bind(hb.host_id)
     .fetch_all(&mut *tx)
     .await?;
-    let desired = machines
-        .iter()
-        .map(|m| proto::DesiredMachine {
+    let peers: Vec<(Uuid, String, Value)> =
+        sqlx::query_as("select id, endpoint_id, inventory from machines.hosts")
+            .fetch_all(&mut *tx)
+            .await?;
+    let peer = |id: Option<Uuid>| peers.iter().find(|p| Some(p.0) == id);
+    let mut desired = Vec::new();
+    for m in &machines {
+        let mut d = proto::DesiredMachine {
             machine_id: m.id,
             generation: m.generation as u64,
             // A machine waiting for room on its host keeps its disk there.
@@ -917,8 +1062,36 @@ pub async fn heartbeat(
                 proto::DesiredState::Stopped
             },
             spec: m.spec(),
-        })
-        .collect();
+            migrate: None,
+            incoming: None,
+        };
+        match m.move_attempt {
+            Some(attempt) if m.host_id != Some(hb.host_id) => {
+                let Some((_, from, _)) = peer(m.host_id) else {
+                    continue;
+                };
+                d.state = proto::DesiredState::Running;
+                d.incoming = Some(proto::MigrateIn {
+                    attempt,
+                    from: from.clone(),
+                });
+            }
+            Some(attempt) => {
+                if let Some((_, to, inventory)) = peer(m.move_to) {
+                    d.migrate = Some(proto::MigrateOut {
+                        attempt,
+                        to: to.clone(),
+                        addrs: serde_json::from_value::<proto::Inventory>(inventory.clone())
+                            .map(|i| i.addrs)
+                            .unwrap_or_default(),
+                        max_pause_ms: m.move_max_pause_ms.unwrap_or(1000).max(0) as u64,
+                    });
+                }
+            }
+            None => {}
+        }
+        desired.push(d);
+    }
     let trusted = trusted_endpoints(&mut tx).await?;
     tx.commit().await?;
     Ok(Beat::Ok(proto::HeartbeatResponse {
@@ -1041,11 +1214,13 @@ pub async fn assign(
     if m.generation != generation || m.state != "pending" || m.desired_state != "running" {
         return Ok(false);
     }
-    sqlx::query(
+    give_slot(&mut tx, id).await?;
+    sqlx::query(concat!(
         "update machines.machines set host_id = $2, state = 'starting', generation = generation + 1, \
-         error = null, updated_at = now(), move_from = null, move_to = null, move_waiting = null \
-         where id = $1",
-    )
+         error = null, updated_at = now(), ",
+        clear_move!(),
+        " where id = $1",
+    ))
     .bind(id)
     .bind(host)
     .execute(&mut *tx)
@@ -1058,14 +1233,277 @@ pub async fn assign(
     )
     .await?;
     if let Some(from) = m.move_from {
+        sqlx::query("update machines.machines set last_move = $2 where id = $1")
+            .bind(id)
+            .bind(json!({
+                "live": false,
+                "from": m.move_from_node,
+                "to": node,
+                "at": OffsetDateTime::now_utc().unix_timestamp(),
+            }))
+            .execute(&mut *tx)
+            .await?;
         event(
             &mut tx,
             "machine.moved",
             &m,
-            json!({ "from": from, "from_node": m.move_from_node, "host": host, "node": node, "head": m.head }),
+            json!({ "from": from, "from_node": m.move_from_node, "host": host, "node": node, "head": m.head, "live": false }),
         )
         .await?;
     }
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// The live moves (§9.6) that may begin: asked for, not under way, not given
+/// up, of machines that run where they were asked to leave; oldest first.
+/// And those under way, for `schedd` to time out.
+pub async fn live_moves(db: &Db) -> Result<(Vec<Machine>, Vec<Machine>), sqlx::Error> {
+    let mut conn = db.read().await?;
+    let all: Vec<Machine> = sqlx::query_as(concat!(
+        machine!(),
+        " where m.move_from is not null and m.move_from = m.host_id and m.move_mode = 'live' \
+           and m.desired_state = 'running' and m.state in ('starting', 'running') \
+         order by m.updated_at"
+    ))
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(all.into_iter().partition(|m| m.move_attempt.is_none()))
+}
+
+/// Begin a live move's attempt to `to`, which has room (§9.6): both hosts'
+/// next heartbeats carry it, the source's as `migrate`, the target's as
+/// `incoming`. The machine runs on its host meanwhile.
+pub async fn begin_live_move(
+    db: &Db,
+    id: Uuid,
+    generation: i64,
+    to: Uuid,
+    node: &str,
+    max_pause: std::time::Duration,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let Some(m) = lock(&mut tx, id).await? else {
+        return Ok(None);
+    };
+    if m.generation != generation
+        || !m.live_move()
+        || m.move_from != m.host_id
+        || m.move_attempt.is_some()
+    {
+        return Ok(None);
+    }
+    let attempt = Uuid::now_v7();
+    sqlx::query(
+        "update machines.machines set move_to = $2, move_attempt = $3, move_attempt_at = now(), \
+         move_max_pause_ms = $4, move_waiting = null, updated_at = now() where id = $1",
+    )
+    .bind(id)
+    .bind(to)
+    .bind(attempt)
+    .bind(max_pause.as_millis().min(i32::MAX as u128) as i32)
+    .execute(&mut *tx)
+    .await?;
+    event(
+        &mut tx,
+        "machine.live_moving",
+        &m,
+        json!({ "from": m.host_id, "from_node": m.host_node, "to": to, "to_node": node, "attempt": attempt, "try": m.move_failures + 1 }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Some(attempt))
+}
+
+/// A live move's attempt succeeded: the machine runs on its target.
+async fn complete_live_move(
+    tx: &mut Transaction<'_, Postgres>,
+    m: &Machine,
+    pause_ms: Option<u64>,
+) -> Result<(), sqlx::Error> {
+    let to = m.move_to.expect("an attempt has a target");
+    let max = m.move_max_pause_ms.map(i64::from);
+    let over = matches!((pause_ms, max), (Some(p), Some(max)) if p as i64 > max);
+    sqlx::query(concat!(
+        "update machines.machines set host_id = move_to, generation = generation + 1, \
+         error = null, updated_at = now(), last_move = $2, ",
+        clear_move!(),
+        " where id = $1",
+    ))
+    .bind(m.id)
+    .bind(json!({
+        "live": true,
+        "from": m.host_node,
+        "to": m.move_to_node,
+        "pause_ms": pause_ms,
+        "max_pause_ms": max,
+        "at": OffsetDateTime::now_utc().unix_timestamp(),
+    }))
+    .execute(&mut **tx)
+    .await?;
+    event(
+        tx,
+        "machine.moved",
+        m,
+        json!({
+            "from": m.host_id, "from_node": m.host_node, "host": to, "node": m.move_to_node,
+            "live": true, "attempt": m.move_attempt, "pause_ms": pause_ms, "max_pause_ms": max,
+            "over_max_pause": over,
+        }),
+    )
+    .await?;
+    if over {
+        tracing::warn!(machine = %m.id, pause_ms, max_pause_ms = max, "a live move paused the machine longer than max_pause");
+    }
+    Ok(())
+}
+
+/// A live move's attempt failed (§9.6): the machine runs on its host still.
+/// It's tried once more, on another host unless the move named one; after
+/// that the move gives up and waits, or falls back to a graceful one if it
+/// may stop the machine.
+async fn fail_live_move(
+    tx: &mut Transaction<'_, Postgres>,
+    m: &Machine,
+    error: &str,
+    restarted: bool,
+) -> Result<(), sqlx::Error> {
+    let failures = m.move_failures + 1;
+    let to = m.move_to_node.as_deref().unwrap_or("its target");
+    let (mode, why) = if failures < LIVE_ATTEMPTS {
+        (
+            "live",
+            format!("a live move to {to} failed ({error}): trying again"),
+        )
+    } else if m.move_allow_stop {
+        (
+            "graceful",
+            format!("live moves failed ({error}): moving it gracefully"),
+        )
+    } else {
+        (
+            "live",
+            format!(
+                "it can't live-move ({error}); it keeps running here: allow stopping it to move it gracefully"
+            ),
+        )
+    };
+    sqlx::query(
+        "update machines.machines set move_failures = $2, move_avoid = array_append(move_avoid, move_to), \
+         move_to = case when move_named then move_to end, move_attempt = null, move_attempt_at = null, \
+         move_mode = $3, move_waiting = $4, updated_at = now() where id = $1",
+    )
+    .bind(m.id)
+    .bind(failures)
+    .bind(mode)
+    .bind(&why)
+    .execute(&mut **tx)
+    .await?;
+    event(
+        tx,
+        "machine.move_failed",
+        m,
+        json!({
+            "attempt": m.move_attempt, "from": m.host_id, "to": m.move_to, "to_node": m.move_to_node,
+            "error": error, "restarted": restarted, "failures": failures, "then": mode,
+        }),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Fail live attempts that ran past `timeout`, or whose target went away:
+/// the hosts never said how they ended.
+pub async fn expire_live_moves(
+    db: &Db,
+    timeout: std::time::Duration,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let stale: Vec<(Uuid, bool)> = sqlx::query_as(
+        "select m.id, m.move_attempt_at < now() - make_interval(secs => $1) from machines.machines m \
+         left join machines.hosts t on t.id = m.move_to \
+         where m.move_attempt is not null \
+           and (m.move_attempt_at < now() - make_interval(secs => $1) or t.state is distinct from 'ready') \
+         for update of m skip locked",
+    )
+    .bind(timeout.as_secs_f64())
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut out = Vec::new();
+    for (id, timed_out) in stale {
+        let m = fetch(&mut tx, id).await?.expect("locked");
+        let why = if timed_out {
+            format!("it didn't finish within {}s", timeout.as_secs())
+        } else {
+            "its target isn't ready".to_owned()
+        };
+        fail_live_move(&mut tx, &m, &why, false).await?;
+        out.push(id);
+    }
+    tx.commit().await?;
+    Ok(out)
+}
+
+/// A live move that gave up, of a machine that may be stopped now (a drain
+/// with `on_no_capacity = "stop"`): it moves gracefully instead.
+pub async fn move_gracefully(db: &Db, id: Uuid, why: &str) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let Some(m) = lock(&mut tx, id).await? else {
+        return Ok(false);
+    };
+    if !m.live_move() || m.move_attempt.is_some() {
+        return Ok(false);
+    }
+    sqlx::query(
+        "update machines.machines set move_mode = 'graceful', move_allow_stop = true, \
+         move_to = case when move_named then move_to end, move_waiting = $2, updated_at = now() \
+         where id = $1",
+    )
+    .bind(id)
+    .bind(why)
+    .execute(&mut *tx)
+    .await?;
+    event(
+        &mut tx,
+        "machine.move_graceful",
+        &m,
+        json!({ "reason": why }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Stop a machine a drain that may stop it has no room for (§9.6): it
+/// resumes wherever there's room on next use (§14.2).
+pub async fn stop_unplaceable(db: &Db, id: Uuid, why: &str) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let Some(m) = lock(&mut tx, id).await? else {
+        return Ok(false);
+    };
+    if m.move_from.is_none() || m.move_from != m.host_id || m.move_attempt.is_some() {
+        return Ok(false);
+    }
+    sqlx::query(concat!(
+        "update machines.machines set desired_state = 'stopped', generation = generation + 1, \
+         updated_at = now(), ",
+        clear_move!(),
+        " where id = $1",
+    ))
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    event(
+        &mut tx,
+        "machine.spin_down",
+        &m,
+        json!({ "actor": "schedd", "reason": "drain", "detail": why }),
+    )
+    .await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -1095,13 +1533,14 @@ pub async fn unschedulable(db: &Db, id: Uuid, why: &str) -> Result<(), sqlx::Err
     tx.commit().await
 }
 
-/// Machines asked to move that still run where they were (§13.7), oldest
-/// first: `schedd` looks for a target for each.
+/// Machines asked to move gracefully that still run where they were (§13.7),
+/// oldest first: `schedd` looks for a target for each.
 pub async fn moves(db: &Db) -> Result<Vec<Machine>, sqlx::Error> {
     let mut conn = db.read().await?;
     sqlx::query_as(concat!(
         machine!(),
         " where m.move_from is not null and m.move_from = m.host_id \
+           and m.move_mode is distinct from 'live' \
            and m.desired_state = 'running' and m.state in ('starting', 'running') \
          order by m.updated_at"
     ))
@@ -1253,12 +1692,12 @@ async fn lose_machines(
         // A machine with a workspace resumes elsewhere from its branch's
         // last Portable snapshot once `schedd` fences the lost writer
         // (§13.7); one without starts again from its environment.
-        sqlx::query(
+        sqlx::query(concat!(
             "update machines.machines set host_id = null, state = $2, ip = null, \
-             running_since = null, generation = generation + 1, error = 'host lost', updated_at = now(), \
-             move_from = null, move_to = null, move_waiting = null, \
-             destroyed_at = case when $2 = 'destroyed' then now() end where id = $1",
-        )
+             running_since = null, generation = generation + 1, error = 'host lost', updated_at = now(), ",
+            clear_move!(),
+            ", destroyed_at = case when $2 = 'destroyed' then now() end where id = $1",
+        ))
         .bind(m.id)
         .bind(state)
         .execute(&mut **tx)
@@ -1639,12 +2078,13 @@ pub async fn snapshot_workspace(
 }
 
 /// Workspaces whose machines sit on a host that holds no grant for them:
-/// `(workspace, host endpoint)`, for `schedd` to grant RW (§13.10).
+/// `(workspace, host endpoint)`, for `schedd` to grant RW (§13.10). A live
+/// move's target needs one too: it takes the lease in the move's pause.
 pub async fn missing_grants(db: &Db) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
     let mut conn = db.read().await?;
     sqlx::query_as(
-        "select m.workspace_id, h.endpoint_id from machines.machines m \
-         join machines.hosts h on h.id = m.host_id \
+        "select distinct m.workspace_id, h.endpoint_id from machines.machines m \
+         join machines.hosts h on h.id = m.host_id or (h.id = m.move_to and m.move_attempt is not null) \
          where m.workspace_id is not null and m.state <> 'destroyed' \
            and not exists (select from dwfs.grants g where g.workspace_id = m.workspace_id \
                            and g.runner = h.endpoint_id and g.mode = 'rw')",
@@ -1654,15 +2094,17 @@ pub async fn missing_grants(db: &Db) -> Result<Vec<(Uuid, String)>, sqlx::Error>
 }
 
 /// Grants held by runners that aren't the host of the workspace's machine
-/// any more: `(workspace, runner)`, for `schedd` to revoke. An RO grant for
-/// reading snapshots (§13.11) stays until it expires.
+/// (or its live move's target) any more: `(workspace, runner)`, for `schedd`
+/// to revoke. An RO grant for reading snapshots (§13.11) stays until it
+/// expires.
 pub async fn stale_grants(db: &Db) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
     let mut conn = db.read().await?;
     sqlx::query_as(
         "select g.workspace_id, g.runner from dwfs.grants g \
          join machines.machines m on m.workspace_id = g.workspace_id \
          left join machines.hosts h on h.id = m.host_id \
-         where h.endpoint_id is distinct from g.runner \
+         left join machines.hosts t on t.id = m.move_to and m.move_attempt is not null \
+         where h.endpoint_id is distinct from g.runner and t.endpoint_id is distinct from g.runner \
            and not (g.mode = 'ro' and g.expires_at > now()) \
            and not exists (select from dwfs.leases l where l.workspace_id = g.workspace_id \
                            and l.runner = g.runner and l.released_at is null and l.expires_at > now())",
@@ -1697,15 +2139,18 @@ pub async fn branch_writer(db: &Db, branch: Uuid) -> Result<Option<String>, sqlx
 
 /// Writers a placed machine's new host must not share its branch with:
 /// unreleased, unexpired leases on the branch held by another runner
-/// (`(branch, runner)`). A lost host's lease is fenced this way (§13.7).
+/// (`(branch, runner)`). A lost host's lease is fenced this way (§13.7). A
+/// live move's target holds the lease before the move is recorded (§9.6).
 pub async fn foreign_writers(db: &Db) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
     let mut conn = db.read().await?;
     sqlx::query_as(
         "select distinct l.branch_id, l.runner from machines.machines m \
          join machines.hosts h on h.id = m.host_id \
+         left join machines.hosts t on t.id = m.move_to and m.move_attempt is not null \
          join dwfs.leases l on l.branch_id = m.branch_id \
          where m.state in ('starting', 'running') and l.mode = 'rw' \
-           and l.released_at is null and l.expires_at > now() and l.runner <> h.endpoint_id",
+           and l.released_at is null and l.expires_at > now() and l.runner <> h.endpoint_id \
+           and l.runner is distinct from t.endpoint_id",
     )
     .fetch_all(&mut *conn)
     .await

@@ -664,6 +664,17 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         "ANASTRO_IDLE_SPIN_DOWN",
         cfg.machines.idle_spin_down.clone(),
     ));
+    let drain = &cfg.machines.drain;
+    schedd_env.push(("ANASTRO_DRAIN_PARALLEL", drain.parallel.to_string()));
+    schedd_env.push(("ANASTRO_DRAIN_MAX_PAUSE", drain.max_pause.clone()));
+    schedd_env.push((
+        "ANASTRO_DRAIN_ON_NO_CAPACITY",
+        match drain.on_no_capacity {
+            anastro_config::OnNoCapacity::Wait => "wait",
+            anastro_config::OnNoCapacity::Stop => "stop",
+        }
+        .into(),
+    ));
     if cfg.filesystem.enabled {
         dwfs_store(
             cfg,

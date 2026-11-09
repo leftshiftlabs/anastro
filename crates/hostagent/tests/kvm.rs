@@ -128,6 +128,7 @@ fn spec(name: &str) -> MachineSpec {
         environment: Environment::Base,
         env: BTreeMap::from([("FOO".into(), "bar".into())]),
         workspace: None,
+        slot: None,
     }
 }
 
@@ -137,6 +138,8 @@ fn want(id: Uuid, generation: u64, state: DesiredState, name: &str) -> DesiredMa
         generation,
         state,
         spec: spec(name),
+        migrate: None,
+        incoming: None,
     }
 }
 

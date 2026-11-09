@@ -97,10 +97,12 @@ impl Network {
         self.cidr.nth(1).expect("a /30 or larger")
     }
 
-    /// Machine slots start at 1; slot `n` is the `n + 1`th address.
-    pub fn port(&self, slot: u32, id: Uuid) -> Option<Port> {
+    /// Machine slots start at 1; slot `n` is the `n + 1`th address. The
+    /// tap is named after the machine, so a live move finds it under the
+    /// same name on any host (§9.6); `tap` keeps an older name.
+    pub fn port(&self, slot: u32, id: Uuid, tap: Option<&str>) -> Option<Port> {
         Some(Port {
-            tap: format!("antap{slot}"),
+            tap: tap.map_or_else(|| tap_name(id), str::to_owned),
             mac: mac(id),
             ip: self.cidr.nth(slot + 1)?,
         })
@@ -173,6 +175,16 @@ impl Network {
     }
 }
 
+/// Every host's bridge has this MAC, so a guest that live-moves finds its
+/// gateway where its ARP cache says (§9.6). Each bridge is its own segment.
+pub const BRIDGE_MAC: &str = "02:a5:7a:00:00:01";
+
+/// `antap` and the last 40 bits of the machine's ID: the longest name a
+/// link may have.
+pub fn tap_name(id: Uuid) -> String {
+    format!("antap{}", &id.simple().to_string()[22..])
+}
+
 /// A locally administered unicast MAC from the machine's ID.
 pub fn mac(id: Uuid) -> String {
     let b = id.as_bytes();
@@ -204,6 +216,9 @@ mod linux {
             if !String::from_utf8_lossy(&have.stdout).contains(&format!(" {addr} ")) {
                 command(Command::new("ip").args(["addr", "replace", &addr, "dev", br])).await?;
             }
+            command(Command::new("ip").args(["link", "set", br, "address", super::BRIDGE_MAC]))
+                .await?;
+            no_link_local(br).await?;
             command(Command::new("ip").args(["link", "set", br, "up"])).await?;
             std::fs::write("/proc/sys/net/ipv4/ip_forward", "1\n")?;
             Ok(())
@@ -220,6 +235,7 @@ mod linux {
                 }
                 command(&mut cmd).await?;
             }
+            no_link_local(tap).await?;
             command(Command::new("ip").args(["link", "set", tap, "master", &self.bridge])).await?;
             command(Command::new("bridge").args(["link", "set", "dev", tap, "isolated", "on"]))
                 .await?;
@@ -262,6 +278,22 @@ mod linux {
         }
     }
 
+    /// No IPv6 link-local address on `link` (machines are IPv4 only). One
+    /// would be a new address on the host each time a machine starts or
+    /// moves, which every iroh endpoint on the host takes for a major
+    /// network change and rebinds its UDP socket for.
+    async fn no_link_local(link: &str) -> anyhow::Result<()> {
+        let set = Command::new("ip")
+            .args(["link", "set", "dev", link, "addrgenmode", "none"])
+            .output()
+            .await?;
+        // Without IPv6 there's no address to keep off.
+        if !set.status.success() {
+            tracing::debug!(link, error = %String::from_utf8_lossy(&set.stderr).trim(), "addrgenmode none");
+        }
+        Ok(())
+    }
+
     async fn link_exists(name: &str) -> bool {
         Command::new("ip")
             .args(["link", "show", "dev", name])
@@ -299,15 +331,17 @@ mod tests {
 
         let n = network();
         let id = Uuid::parse_str("01234567-89ab-cdef-0123-456789abcdef").unwrap();
-        let port = n.port(1, id).unwrap();
+        let port = n.port(1, id, None).unwrap();
         assert_eq!(
             port,
             Port {
-                tap: "antap1".into(),
+                tap: "antap6789abcdef".into(),
                 mac: "02:67:89:ab:cd:ef".into(),
                 ip: Ipv4Addr::new(10, 213, 0, 2),
             }
         );
+        assert_eq!(port.tap.len(), 15, "IFNAMSIZ");
+        assert_eq!(n.port(1, id, Some("antap1")).unwrap().tap, "antap1");
         assert_eq!(
             n.cmdline(&port, "box"),
             "ip=10.213.0.2::10.213.0.1:255.255.0.0:box:eth0:off:1.1.1.1:9.9.9.9 \
@@ -318,7 +352,7 @@ mod tests {
     #[test]
     fn ruleset_isolates_machines() {
         let n = network();
-        let port = n.port(1, Uuid::nil()).unwrap();
+        let port = n.port(1, Uuid::nil(), Some("antap1")).unwrap();
         let rules = n.ruleset(std::slice::from_ref(&port));
         for line in [
             "table inet anastro-machines {",

@@ -10,6 +10,7 @@ anastro-agent-proto = { workspace = true, features = ["tokio"] }
 anastro-iroh-transport.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+blake3.workspace = true
 bytes = "1"
 clap.workspace = true
 data-encoding = "2"
@@ -17,6 +18,7 @@ futures = "0.3"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "client", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+rustix = { version = "1", features = ["fs"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"

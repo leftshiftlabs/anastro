@@ -32,6 +32,33 @@ pub struct Ping {
 pub struct Info {
     /// `Created`, `Running`, `Shutdown`, `Paused`.
     pub state: String,
+    /// The config it was created with: what a live move's target checks
+    /// it has the same of (§9.6).
+    #[serde(default)]
+    pub config: Option<InfoConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct InfoConfig {
+    #[serde(default)]
+    pub disks: Option<Vec<InfoDisk>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct InfoDisk {
+    pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub readonly: bool,
+}
+
+/// `PUT /api/v1/vm.send-migration` (§9.6): precopy over `destination_url`
+/// (`unix:<path>`), pausing for the last copy once it would take no longer
+/// than `downtime_ms`, and given up (the VM running on) after `timeout_s`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SendMigration {
+    pub destination_url: String,
+    pub downtime_ms: u64,
+    pub timeout_s: u64,
 }
 
 impl Ch {
@@ -92,6 +119,29 @@ impl Ch {
     /// End the `cloud-hypervisor` process.
     pub async fn shutdown_vmm(&self) -> anyhow::Result<()> {
         self.put("vmm.shutdown").await
+    }
+
+    /// Start a live move's sending side; it runs on in the background, and
+    /// the process exits once the VM runs on the other side.
+    pub async fn send_migration(&self, req: &SendMigration) -> anyhow::Result<()> {
+        self.call(
+            Method::PUT,
+            "vm.send-migration",
+            Some(serde_json::to_vec(req)?),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Take a VM in from `receiver_url` (`unix:<path>`, which Cloud
+    /// Hypervisor listens on); answers once it runs here, or the move
+    /// failed. No timeout: the other side's pace sets it.
+    pub async fn receive_migration(&self, receiver_url: &str) -> anyhow::Result<()> {
+        let body = serde_json::to_vec(&serde_json::json!({ "receiver_url": receiver_url }))?;
+        self.send(Method::PUT, "vm.receive-migration", Some(body))
+            .await
+            .context("cloud-hypervisor vm.receive-migration")
+            .map(drop)
     }
 
     async fn put(&self, action: &str) -> anyhow::Result<()> {
@@ -248,6 +298,10 @@ pub mod mock {
         pub state: String,
         /// Every call, in order.
         pub calls: Vec<String>,
+        /// Migrated away: the process has ended.
+        pub exited: bool,
+        /// What a migration's memory carried, either way.
+        pub memory: Vec<u8>,
     }
 
     pub type Shared = Arc<Mutex<Vm>>;
@@ -261,8 +315,20 @@ pub mod mock {
         let vm: Shared = Arc::default();
         let _ = std::fs::remove_file(socket);
         let listener = UnixListener::bind(socket).expect("bind mock api socket");
-        let on_boot = Arc::new(on_boot);
+        let on_boot: Arc<dyn Fn(&VmConfig) + Send + Sync> = Arc::new(on_boot);
         let app = Router::new()
+            .route("/api/v1/vm.send-migration", put(send_migration))
+            .route(
+                "/api/v1/vm.receive-migration",
+                put({
+                    let on_boot = on_boot.clone();
+                    // Tests' two hosts have different directories.
+                    let vsock = socket.with_file_name("vsock.sock");
+                    move |State(vm): State<Shared>, body: String| {
+                        receive_migration(vm, body, on_boot.clone(), vsock.clone())
+                    }
+                }),
+            )
             .route(
                 "/api/v1/vmm.ping",
                 get(|| async { r#"{"version":"54.0.0","build_version":"v54.0"}"# }),
@@ -326,6 +392,136 @@ pub mod mock {
 
     pub fn path(dir: &Path) -> PathBuf {
         dir.join("api.sock")
+    }
+
+    fn url(body: &str, field: &str) -> Result<PathBuf, (StatusCode, String)> {
+        let v: serde_json::Value =
+            serde_json::from_str(body).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        v[field]
+            .as_str()
+            .and_then(|u| u.strip_prefix("unix:"))
+            .map(PathBuf::from)
+            .ok_or((StatusCode::BAD_REQUEST, format!("no {field}")))
+    }
+
+    fn request(command: u16, len: u64) -> [u8; 16] {
+        let mut r = [0u8; 16];
+        r[..2].copy_from_slice(&command.to_le_bytes());
+        r[8..].copy_from_slice(&len.to_le_bytes());
+        r
+    }
+
+    /// Cloud Hypervisor's protocol, in short: start, its config, one memory
+    /// range, (paused) its state, complete. The process ends once it's done.
+    async fn send_migration(
+        State(vm): State<Shared>,
+        body: String,
+    ) -> Result<StatusCode, (StatusCode, String)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let path = url(&body, "destination_url")?;
+        let config = {
+            let mut v = vm.lock().unwrap();
+            v.calls.push("vm.send-migration".into());
+            serde_json::to_vec(
+                v.config
+                    .as_ref()
+                    .ok_or((StatusCode::INTERNAL_SERVER_ERROR, "no VM".to_owned()))?,
+            )
+            .unwrap()
+        };
+        tokio::spawn(async move {
+            let sent = async {
+                let mut s = tokio::net::UnixStream::connect(&path).await?;
+                let mut ok = true;
+                let answer = async |s: &mut tokio::net::UnixStream| -> std::io::Result<bool> {
+                    let mut r = [0u8; 16];
+                    s.read_exact(&mut r).await?;
+                    Ok(u16::from_le_bytes([r[0], r[1]]) == 1)
+                };
+                s.write_all(&request(1, 0)).await?;
+                ok &= answer(&mut s).await?;
+                s.write_all(&request(2, config.len() as u64)).await?;
+                s.write_all(&config).await?;
+                ok &= answer(&mut s).await?;
+                let memory = b"guest memory";
+                s.write_all(&request(4, 16)).await?;
+                s.write_all(&0u64.to_le_bytes()).await?;
+                s.write_all(&(memory.len() as u64).to_le_bytes()).await?;
+                s.write_all(memory).await?;
+                ok &= answer(&mut s).await?;
+                vm.lock().unwrap().state = "Paused".into();
+                s.write_all(&request(3, 2)).await?;
+                s.write_all(b"{}").await?;
+                ok &= answer(&mut s).await?;
+                s.write_all(&request(5, 0)).await?;
+                ok &= answer(&mut s).await?;
+                Ok::<_, std::io::Error>(ok)
+            }
+            .await;
+            let mut v = vm.lock().unwrap();
+            if matches!(sent, Ok(true)) {
+                v.exited = true;
+                v.state = "Shutdown".into();
+            } else {
+                v.state = "Running".into();
+            }
+        });
+        Ok(StatusCode::NO_CONTENT)
+    }
+
+    /// The other side: answers each request, and the VM runs once it's
+    /// complete.
+    async fn receive_migration(
+        vm: Shared,
+        body: String,
+        on_boot: Arc<dyn Fn(&VmConfig) + Send + Sync>,
+        vsock: PathBuf,
+    ) -> Result<StatusCode, (StatusCode, String)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let path = url(&body, "receiver_url")?;
+        vm.lock().unwrap().calls.push("vm.receive-migration".into());
+        let failed = |e: std::io::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        let listener = UnixListener::bind(&path).map_err(failed)?;
+        let (mut s, _) = listener.accept().await.map_err(failed)?;
+        loop {
+            let mut r = [0u8; 16];
+            s.read_exact(&mut r).await.map_err(failed)?;
+            let command = u16::from_le_bytes([r[0], r[1]]);
+            let len = u64::from_le_bytes(r[8..].try_into().unwrap()) as usize;
+            let mut payload = vec![0; len];
+            s.read_exact(&mut payload).await.map_err(failed)?;
+            match command {
+                2 => {
+                    let mut config: VmConfig = serde_json::from_slice(&payload)
+                        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+                    config.vsock.socket = vsock.clone();
+                    vm.lock().unwrap().config = Some(config);
+                }
+                4 => {
+                    let n = u64::from_le_bytes(payload[8..16].try_into().unwrap()) as usize;
+                    let mut data = vec![0; n];
+                    s.read_exact(&mut data).await.map_err(failed)?;
+                    vm.lock().unwrap().memory = data;
+                }
+                _ => {}
+            }
+            s.write_all(&{
+                let mut ok = [0u8; 16];
+                ok[0] = 1;
+                ok
+            })
+            .await
+            .map_err(failed)?;
+            if command == 5 {
+                let config = {
+                    let mut v = vm.lock().unwrap();
+                    v.state = "Running".into();
+                    v.config.clone().unwrap()
+                };
+                on_boot(&config);
+                return Ok(StatusCode::NO_CONTENT);
+            }
+        }
     }
 }
 

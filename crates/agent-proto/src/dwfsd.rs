@@ -48,6 +48,31 @@ pub struct Mount {
     pub paused: bool,
     #[serde(default)]
     pub fenced: bool,
+    /// Handed over to another host in a live move ([`Handover`]): read-only,
+    /// its lease released.
+    #[serde(default)]
+    pub handed_over: bool,
+}
+
+/// `POST /v1/mounts/{machine}/handover`: hand the workspace to another
+/// host's `dwfsd`, for a live move (§9.6, §13.7). Without `release`, while
+/// the machine runs: checkpoint, and answer once every snapshot is
+/// Portable, keeping the lease. With it, in the move's pause: `syncfs`,
+/// seal, commit, upload and mark Portable what's left, and release the
+/// lease, so the target can take it; the mount stays, read-only, until it's
+/// unmounted (no checkpoint then). Answered by [`HandedOver`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Handover {
+    #[serde(default)]
+    pub release: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandedOver {
+    /// The branch head the target mounts.
+    pub head: Option<String>,
+    /// How long it took.
+    pub ms: u64,
 }
 
 /// `POST /v1/mounts/{machine}/checkpoint`, after the guest's `syncfs`:

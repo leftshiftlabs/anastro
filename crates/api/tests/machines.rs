@@ -1218,12 +1218,18 @@ async fn machines_move_gracefully_and_drains_move_them_all(pool: PgPool) {
     // A target that can't take it: it keeps running where it is, and says why.
     c.post("/v1/hosts/cp2/cordon", json!({})).await;
     let (status, r) = c
-        .post(&format!("{path}/move"), json!({ "selector": "cp2" }))
+        .post(
+            &format!("{path}/move"),
+            json!({ "selector": "cp2", "graceful": true }),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{r}");
     assert_eq!(
         r["moving"],
-        json!({ "from": "cp1", "to": "cp2", "waiting": null })
+        json!({
+            "from": "cp1", "to": "cp2", "waiting": null,
+            "live": false, "attempting": false, "failures": 0, "allow_stop": false,
+        })
     );
     let pass = c.pass().await;
     assert!(pass.moving.is_empty(), "{pass:?}");
@@ -1334,7 +1340,9 @@ async fn machines_move_gracefully_and_drains_move_them_all(pool: PgPool) {
         )
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{r}");
-    let (status, d) = c.post("/v1/hosts/cp2/drain", json!({})).await;
+    let (status, d) = c
+        .post("/v1/hosts/cp2/drain", json!({ "graceful": true }))
+        .await;
     assert_eq!(status, StatusCode::OK, "{d}");
     assert_eq!(d["host"]["cordoned"], true);
     assert_eq!(d["moving"].as_array().unwrap().len(), 1, "{d}");
@@ -1347,11 +1355,206 @@ async fn machines_move_gracefully_and_drains_move_them_all(pool: PgPool) {
     h1.heartbeat().await.unwrap();
     h1.heartbeat().await.unwrap();
     assert_eq!(c.machine(&id).await["state"], "running");
-    let (_, d) = c.post("/v1/hosts/cp2/drain", json!({})).await;
+    let (_, d) = c
+        .post("/v1/hosts/cp2/drain", json!({ "graceful": true }))
+        .await;
     assert_eq!(d["moving"], json!([]), "{d}");
     assert_eq!(d["unmovable"].as_array().unwrap().len(), 1);
     assert_eq!(c.events("machine.moved").await, 2);
 }
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn machines_live_move_and_fall_back_only_when_allowed(pool: PgPool) {
+    let c = Cluster::with_workspaces(pool).await;
+    let (h1, h2) = two_hosts(&c).await;
+    let m = c
+        .create(json!({ "name": "live", "tolerations": [TRUSTED] }))
+        .await;
+    let id = m["id"].clone();
+    let mid = id_of(&id);
+    let path = format!("/v1/machines/{}", id.as_str().unwrap());
+    c.pass().await;
+    h1.heartbeat().await.unwrap();
+    h1.heartbeat().await.unwrap();
+    let before = c.machine(&id).await;
+    assert_eq!(
+        (&before["node"], &before["state"]),
+        (&json!("cp1"), &json!("running"))
+    );
+    let epoch = h1.mount(mid).unwrap().epoch;
+
+    // Live by default: it keeps running on cp1 while both hosts move it.
+    let (status, r) = c.post(&format!("{path}/move"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    assert_eq!(r["moving"]["live"], true);
+    let pass = c.pass().await;
+    assert_eq!(pass.moving, [(mid, h2.host_id().unwrap())], "{pass:?}");
+    let moving = c.machine(&id).await;
+    assert_eq!(
+        (
+            &moving["node"],
+            &moving["state"],
+            &moving["moving"]["to"],
+            &moving["moving"]["attempting"]
+        ),
+        (
+            &json!("cp1"),
+            &json!("running"),
+            &json!("cp2"),
+            &json!(true)
+        )
+    );
+    let mut grants = vec![h1.endpoint_id().to_string(), h2.endpoint_id().to_string()];
+    grants.sort();
+    assert_eq!(
+        c.grants(&m["workspace"]).await,
+        grants,
+        "the target may lease it"
+    );
+    let hosts = c.get("/v1/hosts").await;
+    assert_eq!(
+        hosts[1]["allocated"]["cpus"], 2,
+        "cp2 holds its room: {hosts}"
+    );
+    let resp = h1.heartbeat().await.unwrap();
+    let out = resp
+        .desired
+        .iter()
+        .find(|d| d.machine_id == mid)
+        .and_then(|d| d.migrate.clone())
+        .expect("the source is told to send it");
+    assert_eq!(out.to, h2.endpoint_id().to_string());
+    assert_eq!(out.max_pause_ms, 1000);
+    let resp = h2.heartbeat().await.unwrap();
+    let incoming = resp
+        .desired
+        .iter()
+        .find(|d| d.machine_id == mid)
+        .and_then(|d| d.incoming.clone())
+        .expect("the target expects it");
+    assert_eq!(
+        (incoming.attempt, incoming.from.as_str()),
+        (out.attempt, h1.endpoint_id().to_string().as_str())
+    );
+
+    // It fails: cancelled, still running on cp1, and tried once more.
+    h1.fail_live_move(mid, "boom").unwrap();
+    h1.heartbeat().await.unwrap();
+    let failed = c.machine(&id).await;
+    assert_eq!(
+        (
+            &failed["node"],
+            &failed["state"],
+            &failed["moving"]["failures"],
+            &failed["moving"]["attempting"]
+        ),
+        (&json!("cp1"), &json!("running"), &json!(1), &json!(false)),
+        "{failed}"
+    );
+    assert_eq!(c.events("machine.move_failed").await, 1);
+    h1.heartbeat().await.unwrap();
+    assert_eq!(
+        c.events("machine.move_failed").await,
+        1,
+        "an attempt fails once"
+    );
+    let pass = c.pass().await;
+    assert_eq!(pass.moving.len(), 1, "again, on the only other host");
+    h1.heartbeat().await.unwrap();
+    let second = h1.live_moves()[&mid].attempt;
+    assert_ne!(second, out.attempt);
+    h1.fail_live_move(mid, "boom").unwrap();
+    h1.heartbeat().await.unwrap();
+    let given_up = c.machine(&id).await;
+    assert!(
+        given_up["moving"]["waiting"]
+            .as_str()
+            .unwrap()
+            .contains("can't live-move (boom)"),
+        "{given_up}"
+    );
+    assert!(c.pass().await.moving.is_empty(), "it gave up");
+    assert_eq!(c.machine(&id).await["state"], "running");
+
+    // A drain stops nothing, unless it may: then it moves gracefully.
+    let (_, d) = c.post("/v1/hosts/cp1/drain", json!({})).await;
+    assert_eq!(d["unmovable"][0]["name"], "live", "{d}");
+    assert!(d["moving"].as_array().unwrap().is_empty(), "{d}");
+    let (_, d) = c
+        .post("/v1/hosts/cp1/drain", json!({ "allow_stop": true }))
+        .await;
+    assert_eq!(d["moving"][0]["moving"]["allow_stop"], true, "{d}");
+    c.pass().await;
+    let graceful = c.machine(&id).await;
+    assert_eq!(graceful["moving"]["live"], false, "{graceful}");
+    c.pass().await;
+    assert_eq!(
+        c.machine(&id).await["state"],
+        "pending",
+        "now it's stopped and moved"
+    );
+    h1.heartbeat().await.unwrap();
+    c.pass().await;
+    h2.heartbeat().await.unwrap();
+    h2.heartbeat().await.unwrap();
+    let moved = c.machine(&id).await;
+    assert_eq!(
+        (&moved["node"], &moved["state"]),
+        (&json!("cp2"), &json!("running"))
+    );
+    assert_eq!(moved["last_move"]["live"], false);
+    c.post("/v1/hosts/cp1/uncordon", json!({})).await;
+
+    // A live move that works: the machine runs on cp2 without stopping,
+    // the workspace's lease taken under a new epoch.
+    let (_, r) = c
+        .post(&format!("{path}/move"), json!({ "selector": "cp1" }))
+        .await;
+    assert_eq!(r["moving"]["to"], "cp1");
+    c.pass().await;
+    h2.heartbeat().await.unwrap();
+    h1.heartbeat().await.unwrap();
+    let epoch2 = h2.mount(mid).unwrap().epoch;
+    assert!(epoch2 > epoch);
+    h2.finish_live_move(mid, 120).await.unwrap();
+    let resp = h2.heartbeat().await.unwrap();
+    assert!(
+        resp.desired.iter().all(|d| d.machine_id != mid),
+        "cp2 no longer has it"
+    );
+    let moved = c.machine(&id).await;
+    assert_eq!(
+        (&moved["node"], &moved["state"], &moved["moving"]),
+        (&json!("cp1"), &json!("running"), &Value::Null),
+        "{moved}"
+    );
+    assert_eq!(
+        (
+            &moved["last_move"]["live"],
+            &moved["last_move"]["pause_ms"],
+            &moved["last_move"]["from"]
+        ),
+        (&json!(true), &json!(120), &json!("cp2"))
+    );
+    let events: Vec<Value> = sqlx::query_scalar(
+        "select payload from core.events where type = 'machine.moved' order by id desc limit 1",
+    )
+    .fetch_all(&c.pool)
+    .await
+    .unwrap();
+    assert_eq!(events[0]["live"], true);
+    assert_eq!(events[0]["over_max_pause"], false);
+    c.pass().await;
+    h1.heartbeat().await.unwrap();
+    let mount = h1.mount(mid).expect("cp1 leases it");
+    assert!(mount.epoch > epoch2);
+    assert_eq!(c.machine(&id).await["state"], "running");
+    assert_eq!(
+        c.grants(&m["workspace"]).await,
+        [h1.endpoint_id().to_string()]
+    );
+    assert_eq!(c.events("machine.live_moving").await, 3);
+}
+
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn diffs_and_reads_run_on_a_host_holding_the_key(pool: PgPool) {
     let c = Cluster::with_workspaces(pool).await;

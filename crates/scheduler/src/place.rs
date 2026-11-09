@@ -12,7 +12,10 @@
 //! (§14.2); one without is pinned to the host its files are on, and so is
 //! one whose host still holds its branch's lease (it's still unmounting).
 //! A machine that moves (§13.7) never goes back to the host it leaves, and
-//! goes only to the host its move names, if it names one.
+//! goes only to the host its move names, if it names one. A live move
+//! (§9.6) goes only to a host in its host's migration group whose Cloud
+//! Hypervisor is no older than its own and at most two versions newer, and
+//! not to a host an attempt already failed to.
 
 use std::cmp::Reverse;
 
@@ -31,6 +34,10 @@ pub struct Candidate {
     pub free_cpus: i64,
     pub free_memory: i64,
     pub free_disk: i64,
+    /// Its CPU model and features, with its architecture (§9.6).
+    pub migration_group: String,
+    /// Its Cloud Hypervisor, as `cloud-hypervisor --version` says.
+    pub hypervisor: String,
 }
 
 impl Candidate {
@@ -39,6 +46,10 @@ impl Candidate {
         let (cpus, memory, disk) = inv.as_ref().map_or((0, 0, 0), |i| {
             (i.cpus as i64, i.memory_bytes as i64, i.disk_bytes as i64)
         });
+        let (migration_group, hypervisor) = inv
+            .as_ref()
+            .map(|i| (i.migration_group.clone(), i.hypervisor.clone()))
+            .unwrap_or_default();
         Self {
             id: h.id,
             node: h.node.clone(),
@@ -49,8 +60,40 @@ impl Candidate {
             free_cpus: cpus - h.used_cpus,
             free_memory: memory - h.used_memory_bytes,
             free_disk: disk - h.used_disk_bytes,
+            migration_group,
+            hypervisor,
         }
     }
+
+    /// It can take a live move from a host with this migration group and
+    /// Cloud Hypervisor: the same group, and a version Cloud Hypervisor
+    /// accepts migrations from (its own or one of its two previous).
+    pub fn takes_live(&self, group: &str, hypervisor: &str) -> bool {
+        if self.migration_group != group || group.is_empty() {
+            return false;
+        }
+        match (version(hypervisor), version(&self.hypervisor)) {
+            (Some(from), Some(to)) => to >= from && to.0 <= from.0 + 2,
+            _ => self.hypervisor == hypervisor,
+        }
+    }
+}
+
+/// `cloud-hypervisor v54.0` → `(54, 0)`.
+pub fn version(hypervisor: &str) -> Option<(u32, u32)> {
+    let v = hypervisor.rsplit(['v', ' ']).next()?;
+    let (major, minor) = v.split_once('.').unwrap_or((v, "0"));
+    let minor: String = minor.chars().take_while(char::is_ascii_digit).collect();
+    Some((major.parse().ok()?, minor.parse().unwrap_or(0)))
+}
+
+/// What a live move needs of its target, beyond what any placement does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Live {
+    pub migration_group: String,
+    pub hypervisor: String,
+    /// Hosts an attempt failed to.
+    pub tried: Vec<Uuid>,
 }
 
 /// What a machine needs of a host.
@@ -68,6 +111,8 @@ pub struct Need {
     pub previous: Option<Uuid>,
     /// Never this host: the one it's moving off.
     pub avoid: Option<Uuid>,
+    /// A live move's.
+    pub live: Option<Live>,
 }
 
 impl Need {
@@ -85,6 +130,7 @@ impl Need {
             pinned: m.host_id.filter(|_| m.workspace_id.is_none()),
             previous: m.host_id,
             avoid: None,
+            live: None,
         }
     }
 
@@ -96,6 +142,25 @@ impl Need {
             previous: None,
             avoid: Some(from),
             ..Self::of(m)
+        }
+    }
+
+    /// A machine live-moving off `from`, a host with this group and Cloud
+    /// Hypervisor (§9.6). A move that names its target is tried there again;
+    /// one that doesn't, elsewhere.
+    pub fn live(m: &Machine, from: &Candidate) -> Self {
+        let named = m.move_to.filter(|_| m.move_named);
+        Self {
+            live: Some(Live {
+                migration_group: from.migration_group.clone(),
+                hypervisor: from.hypervisor.clone(),
+                tried: if named.is_some() {
+                    Vec::new()
+                } else {
+                    m.move_avoid.clone()
+                },
+            }),
+            ..Self::moving(m, from.id, named)
         }
     }
 
@@ -150,6 +215,34 @@ pub fn place(need: &Need, hosts: &[Candidate]) -> Result<Uuid, String> {
             taints.join(", ")
         ));
     }
+    let tolerated: Vec<_> = match &need.live {
+        None => tolerated,
+        Some(live) => {
+            // Another host than the one that failed, if there is one.
+            let untried: Vec<_> = tolerated
+                .iter()
+                .filter(|h| !live.tried.contains(&h.id))
+                .copied()
+                .collect();
+            let untried = if untried.is_empty() {
+                tolerated
+            } else {
+                untried
+            };
+            let able: Vec<_> = untried
+                .into_iter()
+                .filter(|h| h.takes_live(&live.migration_group, &live.hypervisor))
+                .collect();
+            if able.is_empty() {
+                return Err(format!(
+                    "no other host can take it live: none has its host's CPU model and features \
+                     and a Cloud Hypervisor that accepts {}",
+                    live.hypervisor
+                ));
+            }
+            able
+        }
+    };
     tolerated
         .iter()
         .filter(|h| {
@@ -213,6 +306,8 @@ mod tests {
             free_cpus: 8,
             free_memory: 32 * GIB,
             free_disk: 500 * GIB,
+            migration_group: "g1".into(),
+            hypervisor: "cloud-hypervisor v54.0".into(),
         }
     }
 
@@ -226,7 +321,79 @@ mod tests {
             pinned: None,
             previous: None,
             avoid: None,
+            live: None,
         }
+    }
+
+    #[test]
+    fn live_moves_stay_in_their_group_and_never_go_back_in_versions() {
+        let from = host("w1");
+        let live = |tried: Vec<Uuid>| Need {
+            avoid: Some(from.id),
+            live: Some(Live {
+                migration_group: from.migration_group.clone(),
+                hypervisor: from.hypervisor.clone(),
+                tried,
+            }),
+            ..need()
+        };
+        let other_cpu = Candidate {
+            migration_group: "g2".into(),
+            free_memory: 64 * GIB,
+            ..host("w2")
+        };
+        let older = Candidate {
+            hypervisor: "cloud-hypervisor v53.0".into(),
+            ..host("w3")
+        };
+        let too_new = Candidate {
+            hypervisor: "cloud-hypervisor v57.0".into(),
+            ..host("w4")
+        };
+        let newer = Candidate {
+            hypervisor: "cloud-hypervisor v56.1".into(),
+            free_memory: 8 * GIB,
+            ..host("w5")
+        };
+        let same = host("w6");
+        let hosts = [
+            from.clone(),
+            other_cpu.clone(),
+            older.clone(),
+            too_new.clone(),
+            newer.clone(),
+            same.clone(),
+        ];
+        assert_eq!(
+            place(&live(vec![]), &hosts),
+            Ok(same.id),
+            "the most room left"
+        );
+        assert_eq!(
+            place(&live(vec![same.id]), &hosts),
+            Ok(newer.id),
+            "another try elsewhere"
+        );
+        let err = place(&live(vec![same.id, newer.id]), &hosts).unwrap_err();
+        assert!(err.contains("can take it live"), "{err}");
+        assert_eq!(
+            place(&live(vec![same.id]), &[from.clone(), same.clone()]),
+            Ok(same.id),
+            "the only other host, tried again"
+        );
+        // A graceful move goes anywhere with room.
+        let graceful = Need {
+            avoid: Some(from.id),
+            ..need()
+        };
+        assert_eq!(
+            place(&graceful, &[from, other_cpu.clone()]),
+            Ok(other_cpu.id)
+        );
+
+        assert_eq!(version("cloud-hypervisor v54.0"), Some((54, 0)));
+        assert_eq!(version("cloud-hypervisor v48.1-dirty"), Some((48, 1)));
+        assert_eq!(version("fake"), None);
     }
 
     #[test]

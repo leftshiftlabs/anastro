@@ -56,10 +56,13 @@ pub const UNSEAL_ALPN: &[u8] = b"anastro/unseal/1";
 pub const AGENT_ALPN: &[u8] = b"anastro/agent/1";
 /// Served by host agents; `apid` dials it through `machined` ([`serve_dial`]).
 pub const HOST_ALPN: &[u8] = b"anastro/host/1";
+/// Between host agents, for live moves (§9.6). Open: the target admits only
+/// the source its move names.
+pub const MIGRATE_ALPN: &[u8] = b"anastro/migrate/1";
 
 /// ALPNs unenrolled peers may reach: each checks its callers itself.
 fn open_alpn(alpn: &[u8]) -> bool {
-    alpn == UNSEAL_ALPN || alpn == AGENT_ALPN
+    alpn == UNSEAL_ALPN || alpn == AGENT_ALPN || alpn == MIGRATE_ALPN
 }
 
 /// The authenticated iroh peer of a request.

@@ -82,7 +82,8 @@ pub struct Machine {
     /// Whose access it acts with when unattached (§18.6).
     pub owner: Uuid,
     pub created_by: Creator,
-    /// Its address on its host's machine network.
+    /// Its address on the machines' network: its own, the same on any host
+    /// (§9.6).
     pub ip: Option<String>,
     /// Why it failed, or why it waits for a host.
     pub error: Option<String>,
@@ -107,11 +108,16 @@ pub struct Machine {
     /// A move under way (§13.7).
     #[serde(default)]
     pub moving: Option<MachineMove>,
+    /// How its last move went.
+    #[serde(default)]
+    pub last_move: Option<LastMove>,
 }
 
-/// A graceful move (§13.7): the machine runs on `from` until a host has room
-/// for it, then checkpoints there, hands its workspace over and boots on
-/// `to`.
+/// A move (§9.6, §13.7). A live one: the machine runs on `from` until a
+/// host in its migration group has room for it, then keeps running while
+/// its memory, disk and workspace move, paused only for the last of it. A
+/// graceful one: it runs on `from` until a host has room for it, then
+/// checkpoints there, hands its workspace over and boots on `to`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct MachineMove {
     /// The node it leaves.
@@ -121,6 +127,34 @@ pub struct MachineMove {
     pub to: Option<String>,
     /// Why it hasn't left yet.
     pub waiting: Option<String>,
+    /// Live, rather than graceful.
+    #[serde(default)]
+    pub live: bool,
+    /// A live attempt is under way.
+    #[serde(default)]
+    pub attempting: bool,
+    /// Live attempts that failed.
+    #[serde(default)]
+    pub failures: u32,
+    /// It may be stopped: a live move that fails falls back to a graceful
+    /// one, and a drain with no room for it stops it.
+    #[serde(default)]
+    pub allow_stop: bool,
+}
+
+/// A machine's last move, once it's on the new host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct LastMove {
+    pub live: bool,
+    /// The nodes it left and went to.
+    pub from: Option<String>,
+    pub to: Option<String>,
+    /// How long a live move paused it, as its old host measured.
+    pub pause_ms: Option<u64>,
+    /// `[machines.drain] max_pause` then.
+    pub max_pause_ms: Option<u64>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
 }
 
 /// `POST /v1/machines/{id}/move` (`Machine.Move`, §13.11).
@@ -130,6 +164,25 @@ pub struct MoveMachine {
     /// other host the scheduler finds room on.
     #[serde(default)]
     pub selector: Option<String>,
+    /// Stop it and boot it on the new host from its workspace's head,
+    /// rather than live-move it (§9.6): its processes restart.
+    #[serde(default)]
+    pub graceful: bool,
+    /// If live moves fail, fall back to a graceful one.
+    #[serde(default)]
+    pub allow_stop: bool,
+}
+
+/// `POST /v1/hosts/{host}/drain`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct DrainHost {
+    /// Move its machines gracefully rather than live.
+    #[serde(default)]
+    pub graceful: bool,
+    /// A machine that can't live-move moves gracefully, and one with no room
+    /// anywhere is stopped (§9.6). Without it the drain stops nothing.
+    #[serde(default)]
+    pub allow_stop: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -427,7 +480,8 @@ pub struct HostDrain {
     pub host: Host,
     /// Machines still on it, each moving off it.
     pub moving: Vec<Machine>,
-    /// Machines that can't move gracefully, which hold the drain.
+    /// Machines that can't move (a live move that gave up among them), which
+    /// hold the drain.
     pub unmovable: Vec<Unmovable>,
 }
 

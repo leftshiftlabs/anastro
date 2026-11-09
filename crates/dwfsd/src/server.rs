@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use anastro_agent_proto::Checkpointed;
-use anastro_agent_proto::dwfsd::{CheckpointMount, DiffRequest, Mount, MountRequest, ReadRequest};
+use anastro_agent_proto::dwfsd::{
+    CheckpointMount, DiffRequest, HandedOver, Handover, Mount, MountRequest, ReadRequest,
+};
 use anastro_api_types::machines::{FsDiff, FsEntry};
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
@@ -21,6 +23,7 @@ pub fn router(runner: Arc<Runner>) -> Router {
         .route("/v1/mounts", get(list))
         .route("/v1/mounts/{machine}", get(one).put(mount).delete(unmount))
         .route("/v1/mounts/{machine}/checkpoint", post(checkpoint))
+        .route("/v1/mounts/{machine}/handover", post(handover))
         .route("/v1/diff", post(diff))
         .route("/v1/read", post(read))
         .with_state(runner)
@@ -89,6 +92,14 @@ async fn checkpoint(
     Json(req): Json<CheckpointMount>,
 ) -> Result<Json<Checkpointed>, RunError> {
     r.checkpoint(machine, req.link).await.map(Json)
+}
+
+async fn handover(
+    State(r): State<Arc<Runner>>,
+    Path(machine): Path<Uuid>,
+    Json(req): Json<Handover>,
+) -> Result<Json<HandedOver>, RunError> {
+    r.handover(machine, req.release).await.map(Json)
 }
 
 #[derive(Deserialize)]

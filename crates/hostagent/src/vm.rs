@@ -28,8 +28,8 @@ use std::time::{Duration, Instant};
 
 use anastro_agent_proto::dwfsd::MountRequest;
 use anastro_agent_proto::{
-    DesiredMachine, DesiredState, Environment, MachineSpec, ObservedMachine, ObservedState,
-    Resources, WorkspaceSpec,
+    DesiredMachine, DesiredState, Environment, MachineSpec, MigrateIn, MigrateOut,
+    MigrationOutcome, MigrationReport, ObservedMachine, ObservedState, Resources, WorkspaceSpec,
 };
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -126,19 +126,44 @@ pub struct Settings {
 
 /// What the host agent keeps of a machine on disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Record {
-    machine_id: Uuid,
-    generation: u64,
-    state: DesiredState,
-    spec: MachineSpec,
-    /// Its place on the bridge; fixed for the machine's life on this host.
-    slot: u32,
+pub(crate) struct Record {
+    pub(crate) machine_id: Uuid,
+    pub(crate) generation: u64,
+    pub(crate) state: DesiredState,
+    pub(crate) spec: MachineSpec,
+    /// Its place on the bridge: the spec's (the machine's own, §9.6), or
+    /// one this host picked. Changed only while it doesn't run.
+    pub(crate) slot: u32,
+    /// Its tap. None: `antap<slot>`, as host agents before live moves named
+    /// it.
+    #[serde(default)]
+    pub(crate) tap: Option<String>,
     /// What the running VM was booted with, if it runs.
-    booted: Option<MachineSpec>,
+    pub(crate) booted: Option<MachineSpec>,
     /// The `dwfsd` mount its `virtiofsd` shares, while it's mounted: a new
     /// session means the one the VM sees is dead.
     #[serde(default)]
-    session: Option<Uuid>,
+    pub(crate) session: Option<Uuid>,
+    /// Live-moving here (§9.6): not booted, but taken from the host named.
+    #[serde(default)]
+    pub(crate) incoming: Option<MigrateIn>,
+    /// Live-moved away by this attempt: it runs elsewhere now.
+    #[serde(default)]
+    pub(crate) moved_out: Option<Uuid>,
+}
+
+impl Record {
+    pub(crate) fn tap(&self) -> String {
+        self.tap
+            .clone()
+            .unwrap_or_else(|| format!("antap{}", self.slot))
+    }
+}
+
+/// A live move out under way: its attempt, and how to call it off.
+struct Migrating {
+    attempt: Uuid,
+    cancel: tokio::sync::watch::Sender<bool>,
 }
 
 /// A running machine's workspace mount, as `dwfsd` reports it.
@@ -167,8 +192,12 @@ pub struct Machine {
     dir: PathBuf,
     record: Mutex<Record>,
     status: Mutex<Status>,
-    /// One lifecycle operation at a time.
-    op: tokio::sync::Mutex<()>,
+    /// One lifecycle operation at a time; a live move holds it throughout.
+    op: Arc<tokio::sync::Mutex<()>>,
+    /// The live move out under way.
+    migrating: Mutex<Option<Migrating>>,
+    /// How its last live move ended here, for the heartbeat (§9.6).
+    migration: Mutex<Option<MigrationReport>>,
     /// Its tap is up: the firewall lets it through.
     tapped: AtomicBool,
     /// The running execs' signal senders (`POST /signal`).
@@ -256,6 +285,53 @@ impl Machine {
         f(&mut self.status.lock().expect("status"));
     }
 
+    pub(crate) fn record(&self) -> Record {
+        self.record.lock().expect("record").clone()
+    }
+
+    /// Change its record, and save it.
+    pub(crate) fn update(&self, f: impl FnOnce(&mut Record)) -> anyhow::Result<()> {
+        f(&mut self.record.lock().expect("record"));
+        self.save()
+    }
+
+    /// Its place on the bridge.
+    pub(crate) fn port(&self, net: &Network) -> Option<Port> {
+        let r = self.record.lock().expect("record");
+        net.port(r.slot, self.id, Some(&r.tap()))
+    }
+
+    pub(crate) fn disk(&self) -> PathBuf {
+        self.dir.join("rw.img")
+    }
+
+    pub(crate) fn api_client(&self) -> Ch {
+        self.api()
+    }
+
+    pub(crate) fn op(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.op.clone()
+    }
+
+    pub(crate) fn report(&self, attempt: Uuid, outcome: MigrationOutcome) {
+        *self.migration.lock().expect("migration") = Some(MigrationReport { attempt, outcome });
+    }
+
+    pub(crate) fn set_running(&self, generation: u64) {
+        self.set(|s| {
+            s.state = ObservedState::Running;
+            s.generation = generation;
+            s.error = None;
+            s.failures = 0;
+            s.retry_at = None;
+        });
+        self.touch();
+    }
+
+    pub(crate) fn set_stopped(&self) {
+        self.set(|s| s.state = ObservedState::Stopped);
+    }
+
     fn save(&self) -> anyhow::Result<()> {
         let record = self.record.lock().expect("record").clone();
         std::fs::create_dir_all(&self.dir)?;
@@ -288,6 +364,8 @@ pub struct Manager {
     /// Git credentials and secrets for the machines (§19), once the agent
     /// has a control-plane link.
     secrets: std::sync::OnceLock<Arc<crate::secrets::Delivery>>,
+    /// How a live move reaches its target (§9.6), once there's an endpoint.
+    dialer: std::sync::OnceLock<Arc<dyn crate::migrate::Dial>>,
 }
 
 impl Manager {
@@ -302,6 +380,7 @@ impl Manager {
             machines: Mutex::default(),
             net_lock: tokio::sync::Mutex::new(()),
             secrets: std::sync::OnceLock::new(),
+            dialer: std::sync::OnceLock::new(),
         });
         #[cfg(target_os = "linux")]
         if let Some(net) = &manager.settings.net {
@@ -323,6 +402,13 @@ impl Manager {
             let alive = manager.alive(&m).await;
             if alive {
                 tracing::info!(machine = %m.id, "adopted a running VM");
+                // A live move here that finished as the last host agent went.
+                if m.record().incoming.is_some() {
+                    m.update(|r| {
+                        r.incoming = None;
+                        r.booted = Some(r.spec.clone());
+                    })?;
+                }
                 m.tapped.store(true, Ordering::Relaxed);
                 let generation = m.record.lock().expect("record").generation;
                 m.set(|s| {
@@ -369,6 +455,14 @@ impl Manager {
         self.secrets.get()
     }
 
+    pub fn set_dialer(&self, dialer: Arc<dyn crate::migrate::Dial>) {
+        let _ = self.dialer.set(dialer);
+    }
+
+    pub(crate) fn dialer(&self) -> Option<&Arc<dyn crate::migrate::Dial>> {
+        self.dialer.get()
+    }
+
     /// After a restart: the workspaces of machines that don't run any more
     /// are checkpointed and unmounted; one that should run mounts again
     /// when it starts.
@@ -408,7 +502,6 @@ impl Manager {
             .iter()
             .map(|m| {
                 let s = m.status.lock().expect("status").clone();
-                let slot = m.record.lock().expect("record").slot;
                 ObservedMachine {
                     machine_id: m.id,
                     generation: s.generation,
@@ -417,10 +510,11 @@ impl Manager {
                         .settings
                         .net
                         .as_ref()
-                        .and_then(|n| n.port(slot, m.id))
+                        .and_then(|n| m.port(n))
                         .map(|p| p.ip.to_string()),
                     last_activity: s.last_activity,
                     error: s.error,
+                    migration: m.migration.lock().expect("migration").clone(),
                 }
             })
             .collect()
@@ -433,6 +527,9 @@ impl Manager {
         let mut used = Resources::default();
         for m in self.machines.lock().expect("machines").values() {
             let r = m.record.lock().expect("record");
+            if r.moved_out.is_some() {
+                continue;
+            }
             let state = m.status.lock().expect("status").state;
             let computing = r.state == DesiredState::Running
                 || matches!(state, ObservedState::Starting | ObservedState::Running);
@@ -459,30 +556,21 @@ impl Manager {
             let m = match machines.get(&d.machine_id) {
                 Some(m) => m.clone(),
                 None => {
-                    let slot = (1..)
-                        .find(|s| {
-                            !machines
-                                .values()
-                                .any(|m| m.record.lock().expect("record").slot == *s)
-                        })
-                        .expect("a free slot");
-                    if self
-                        .settings
-                        .net
-                        .as_ref()
-                        .is_some_and(|n| slot > n.cidr.slots() - 1)
-                    {
+                    let Some(slot) = self.free_slot(&machines, d.spec.slot, d.machine_id) else {
                         tracing::error!(machine = %d.machine_id, "no address left for another machine");
                         continue;
-                    }
+                    };
                     let record = Record {
                         machine_id: d.machine_id,
                         generation: d.generation,
                         state: d.state,
                         spec: d.spec.clone(),
                         slot,
+                        tap: Some(crate::net::tap_name(d.machine_id)),
                         booted: None,
                         session: None,
+                        incoming: d.incoming.clone(),
+                        moved_out: None,
                     };
                     let dir = self
                         .settings
@@ -496,16 +584,34 @@ impl Manager {
             };
             {
                 let mut r = m.record.lock().expect("record");
-                if r.generation != d.generation || r.state != d.state || r.spec != d.spec {
+                // Another attempt at moving it here, after one that failed.
+                let incoming = match (&d.incoming, &r.incoming) {
+                    (Some(new), Some(old)) if new != old => Some(new.clone()),
+                    _ => None,
+                };
+                if r.generation != d.generation
+                    || r.state != d.state
+                    || r.spec != d.spec
+                    || incoming.is_some()
+                {
+                    // Moved away, and placed here again since.
+                    if r.moved_out.is_some() && r.generation != d.generation {
+                        r.moved_out = None;
+                        r.booted = None;
+                    }
                     r.generation = d.generation;
                     r.state = d.state;
-                    r.spec = d.spec;
+                    r.spec = d.spec.clone();
+                    if incoming.is_some() {
+                        r.incoming = incoming;
+                    }
                     drop(r);
                     if let Err(e) = m.save() {
                         tracing::error!(machine = %m.id, error = format!("{e:#}"), "saving the machine's record");
                     }
                 }
             }
+            self.live_move(&m, d.migrate.as_ref());
             let this = self.clone();
             tokio::spawn(async move {
                 let Ok(_op) = m.op.try_lock() else { return };
@@ -558,9 +664,139 @@ impl Manager {
         }
     }
 
+    /// A slot for a machine new here: its own (the spec's), if it's free
+    /// here and on the network; else the lowest free one.
+    fn free_slot(
+        &self,
+        machines: &BTreeMap<Uuid, Arc<Machine>>,
+        want: Option<u32>,
+        id: Uuid,
+    ) -> Option<u32> {
+        let taken = |s: u32| {
+            machines
+                .values()
+                .any(|m| m.id != id && m.record.lock().expect("record").slot == s)
+        };
+        let fits = |s: u32| {
+            self.settings
+                .net
+                .as_ref()
+                .is_none_or(|n| s < n.cidr.slots())
+        };
+        if let Some(s) = want.filter(|s| *s > 0 && fits(*s) && !taken(*s)) {
+            return Some(s);
+        }
+        (1..).find(|s| !taken(*s)).filter(|s| fits(*s))
+    }
+
+    /// Start, or call off, the live move the heartbeat asks for (§9.6).
+    fn live_move(self: &Arc<Self>, m: &Arc<Machine>, out: Option<&MigrateOut>) {
+        let mut migrating = m.migrating.lock().expect("migrating");
+        let Some(out) = out else {
+            if let Some(g) = migrating.as_ref() {
+                let _ = g.cancel.send(true);
+            }
+            return;
+        };
+        let ended = m
+            .migration
+            .lock()
+            .expect("migration")
+            .as_ref()
+            .is_some_and(|r| r.attempt == out.attempt);
+        if ended
+            || migrating.as_ref().is_some_and(|g| g.attempt == out.attempt)
+            || m.record.lock().expect("record").moved_out.is_some()
+        {
+            return;
+        }
+        if let Some(old) = migrating.take() {
+            let _ = old.cancel.send(true);
+        }
+        let (cancel, rx) = tokio::sync::watch::channel(false);
+        *migrating = Some(Migrating {
+            attempt: out.attempt,
+            cancel,
+        });
+        tokio::spawn(self.clone().move_out(m.clone(), out.clone(), rx));
+    }
+
+    /// Send the machine to the target `out` names, holding its operation
+    /// lock throughout, and say how it went.
+    async fn move_out(
+        self: Arc<Self>,
+        m: Arc<Machine>,
+        out: MigrateOut,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let op = m.op();
+        let _op = op.lock().await;
+        let attempt = out.attempt;
+        tracing::info!(machine = %m.id, to = out.to, %attempt, "live-moving");
+        let outcome = match crate::migrate::send(&self, &m, &out, &mut cancel).await {
+            Ok(sent) => {
+                tracing::info!(machine = %m.id, to = out.to, pause_ms = sent.pause_ms, max_pause_ms = out.max_pause_ms, "live-moved");
+                if let Err(e) = m.update(|r| {
+                    r.moved_out = Some(attempt);
+                    r.booted = None;
+                }) {
+                    tracing::error!(machine = %m.id, error = format!("{e:#}"), "saving the machine's record");
+                }
+                // Its Cloud Hypervisor is done; what's left of it here goes.
+                self.release(&m).await;
+                self.unmount(&m).await;
+                m.set_stopped();
+                MigrationOutcome::Done {
+                    pause_ms: Some(sent.pause_ms),
+                }
+            }
+            Err(f) => {
+                let error = format!("{:#}", f.error);
+                if f.handed_over {
+                    // Its workspace went: it boots again on a fresh mount.
+                    tracing::error!(machine = %m.id, error, "the live move failed after the workspace was handed over; restarting the machine");
+                    self.stop(&m).await;
+                } else {
+                    tracing::warn!(machine = %m.id, error, "the live move failed; the machine runs on here");
+                    self.resume_after_failure(&m).await;
+                }
+                MigrationOutcome::Failed {
+                    error,
+                    restarted: f.handed_over,
+                }
+            }
+        };
+        m.report(attempt, outcome);
+        let mut migrating = m.migrating.lock().expect("migrating");
+        if migrating.as_ref().is_some_and(|g| g.attempt == attempt) {
+            *migrating = None;
+        }
+    }
+
+    /// Cloud Hypervisor resumes a VM whose migration failed; make sure.
+    async fn resume_after_failure(&self, m: &Machine) {
+        let api = m.api();
+        for _ in 0..50 {
+            match api.info().await {
+                Ok(i) if i.state == "Running" => return,
+                Ok(i) if i.state == "Paused" => {
+                    if let Err(e) = api.resume().await {
+                        tracing::warn!(machine = %m.id, error = format!("{e:#}"), "resuming after a failed live move");
+                    }
+                }
+                _ => {}
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     async fn reconcile(&self, m: &Arc<Machine>) {
         let record = m.record.lock().expect("record").clone();
         let status = m.status.lock().expect("status").clone();
+        if record.moved_out.is_some() || record.incoming.is_some() {
+            // It runs elsewhere now, or isn't here yet (§9.6).
+            return;
+        }
         if status.retry_at.is_some_and(|t| Instant::now() < t)
             && status.generation == record.generation
         {
@@ -676,7 +912,7 @@ impl Manager {
 
     /// `dwfsd` mounts the machine's workspace at `path` before `virtiofsd`
     /// shares it (§13.15); the mount's session.
-    async fn mount(
+    pub(crate) async fn mount(
         &self,
         m: &Machine,
         record: &Record,
@@ -704,7 +940,7 @@ impl Manager {
 
     /// Checkpoint and unmount the workspace, once nothing in the machine
     /// uses it; whether it's unmounted.
-    async fn unmount(&self, m: &Machine) -> bool {
+    pub(crate) async fn unmount(&self, m: &Machine) -> bool {
         let had = {
             let r = m.record.lock().expect("record");
             r.spec.workspace.is_some() || r.session.is_some()
@@ -732,7 +968,7 @@ impl Manager {
 
     /// Its VM runs.
     /// Booted, and not shut down: running, or paused with its workspace.
-    async fn alive(&self, m: &Machine) -> bool {
+    pub(crate) async fn alive(&self, m: &Machine) -> bool {
         self.supervisor.running(&m.vm_unit()).await
             && m.api()
                 .info()
@@ -740,60 +976,73 @@ impl Manager {
                 .is_ok_and(|i| matches!(i.state.as_str(), "Running" | "Paused"))
     }
 
-    async fn start(&self, m: &Arc<Machine>, record: &Record) -> anyhow::Result<()> {
-        m.set(|s| s.state = ObservedState::Starting);
-        let nix;
-        let guest = match &record.spec.environment {
+    /// The guest image a machine boots (§14.2).
+    pub(crate) async fn guest_image(&self, spec: &MachineSpec) -> anyhow::Result<GuestImage> {
+        match &spec.environment {
             Environment::Base => self
                 .settings
                 .guest
-                .as_ref()
-                .context("this host has no guest image (--guest-image)")?,
+                .clone()
+                .context("this host has no guest image (--guest-image)"),
             Environment::Nix { flake } => {
                 let envs = self.settings.nix.as_ref().with_context(|| {
                     format!(
                         "environment {flake}: this host can't fetch Nix environments (no --nix)"
                     )
                 })?;
-                nix = envs.image(flake).await?;
-                &nix
+                envs.image(flake).await
             }
-        };
-        let workspace = self.settings.workspaces.join(m.id.to_string());
-        std::fs::create_dir_all(&m.dir)?;
-        // `dwfsd` makes the directory it mounts on (and clears a dead mount).
-        if record.spec.workspace.is_none() {
-            std::fs::create_dir_all(&workspace)?;
         }
-        let session = self.mount(m, record, &workspace).await?;
+    }
+
+    /// Where its workspace is mounted, and `virtiofsd` shares from.
+    pub(crate) fn workspace_path(&self, m: &Machine) -> PathBuf {
+        self.settings.workspaces.join(m.id.to_string())
+    }
+
+    /// The user the VM runs as owns its directory; sockets of a process that
+    /// ran before go.
+    pub(crate) fn prepare_dir(&self, m: &Machine) -> anyhow::Result<Option<(u32, u32)>> {
+        std::fs::create_dir_all(&m.dir)?;
         let owner = self.settings.vm_user.as_deref().map(user_ids).transpose()?;
         if let Some((uid, gid)) = owner {
             std::os::unix::fs::chown(&m.dir, Some(uid), Some(gid))?;
         }
-        let disk = m.dir.join("rw.img");
-        ensure_disk(&disk, record.spec.disk_bytes).await?;
-        if let Some((uid, gid)) = owner {
-            std::os::unix::fs::chown(&disk, Some(uid), Some(gid))?;
-        }
-        for sock in ["api.sock", "vsock.sock", "fs.sock"] {
+        for sock in [
+            "api.sock",
+            "vsock.sock",
+            "fs.sock",
+            crate::migrate::IN_SOCKET,
+            crate::migrate::OUT_SOCKET,
+        ] {
             let _ = std::fs::remove_file(m.dir.join(sock));
         }
+        Ok(owner)
+    }
 
-        let port = match &self.settings.net {
-            Some(net) => {
-                let port = net
-                    .port(record.slot, m.id)
-                    .context("no address for its slot")?;
-                #[cfg(target_os = "linux")]
-                net.add_tap(&port).await.context("adding its tap")?;
-                m.tapped.store(true, Ordering::Relaxed);
-                self.firewall().await?;
-                Some(port)
-            }
-            None => None,
+    /// Its tap, on the bridge and in the firewall.
+    pub(crate) async fn plug(&self, m: &Machine) -> anyhow::Result<Option<Port>> {
+        let Some(net) = &self.settings.net else {
+            return Ok(None);
         };
+        let port = m.port(net).context("no address for its slot")?;
+        #[cfg(target_os = "linux")]
+        net.add_tap(&port).await.context("adding its tap")?;
+        m.tapped.store(true, Ordering::Relaxed);
+        self.firewall().await?;
+        Ok(Some(port))
+    }
 
+    /// Its `virtiofsd`, sharing `workspace` (§13.15). A live move's target
+    /// takes the guest's open files from the source's as paths in it, and
+    /// any it can't open fail in the guest rather than the move (§9.6).
+    pub(crate) async fn start_virtiofsd(
+        &self,
+        m: &Machine,
+        workspace: &Path,
+    ) -> anyhow::Result<()> {
         let fs_sock = m.dir.join("fs.sock");
+        let _ = std::fs::remove_file(&fs_sock);
         let mut vfs = vec![
             self.settings.virtiofsd.clone(),
             format!("--socket-path={}", fs_sock.display()),
@@ -801,6 +1050,7 @@ impl Manager {
             "--cache=auto".into(),
             format!("--sandbox={}", self.settings.virtiofsd_sandbox),
             "--xattr".into(),
+            "--migration-on-error=guest-error".into(),
         ];
         if let Some(user) = &self.settings.vm_user {
             vfs.push(format!("--socket-group={user}"));
@@ -815,8 +1065,11 @@ impl Manager {
             })
             .await
             .context("starting virtiofsd")?;
-        self.wait_for(&fs_sock, &m.fs_unit()).await?;
+        self.wait_for(&fs_sock, &m.fs_unit()).await
+    }
 
+    /// Its `cloud-hypervisor`, with no VM yet.
+    pub(crate) async fn start_vmm(&self, m: &Machine) -> anyhow::Result<Ch> {
         let api = m.api();
         self.supervisor
             .start(&Unit {
@@ -833,7 +1086,43 @@ impl Manager {
             .await
             .context("starting cloud-hypervisor")?;
         self.wait_for(api.socket(), &m.vm_unit()).await?;
-        api.create(&self.vm_config(m, record, guest, port.as_ref()))
+        Ok(api)
+    }
+
+    async fn start(&self, m: &Arc<Machine>, record: &Record) -> anyhow::Result<()> {
+        m.set(|s| s.state = ObservedState::Starting);
+        let guest = self.guest_image(&record.spec).await?;
+        // Its own address and a tap named after it, which live moves keep
+        // (§9.6), unless another machine here has that address.
+        let slot = {
+            let machines = self.machines.lock().expect("machines");
+            self.free_slot(&machines, record.spec.slot, m.id)
+                .context("no address left for it")?
+        };
+        if record.slot != slot || record.tap.is_none() {
+            m.update(|r| {
+                r.slot = slot;
+                r.tap = Some(crate::net::tap_name(m.id));
+            })?;
+        }
+        let record = &m.record();
+        let workspace = self.workspace_path(m);
+        std::fs::create_dir_all(&m.dir)?;
+        // `dwfsd` makes the directory it mounts on (and clears a dead mount).
+        if record.spec.workspace.is_none() {
+            std::fs::create_dir_all(&workspace)?;
+        }
+        let session = self.mount(m, record, &workspace).await?;
+        let owner = self.prepare_dir(m)?;
+        let disk = m.disk();
+        ensure_disk(&disk, record.spec.disk_bytes).await?;
+        if let Some((uid, gid)) = owner {
+            std::os::unix::fs::chown(&disk, Some(uid), Some(gid))?;
+        }
+        let port = self.plug(m).await?;
+        self.start_virtiofsd(m, &workspace).await?;
+        let api = self.start_vmm(m).await?;
+        api.create(&self.vm_config(m, record, &guest, port.as_ref()))
             .await?;
         api.boot().await?;
         {
@@ -843,21 +1132,7 @@ impl Manager {
         }
         m.save()?;
 
-        let deadline = Instant::now() + GUEST_READY;
-        let version = loop {
-            match guest::ping(&m.vsock()).await {
-                Ok(v) => break v,
-                Err(e) if Instant::now() > deadline => {
-                    bail!("the guest agent didn't answer within {GUEST_READY:?}: {e:#}")
-                }
-                Err(_) => {
-                    if !self.supervisor.running(&m.vm_unit()).await {
-                        bail!("cloud-hypervisor exited while the guest booted");
-                    }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-            }
-        };
+        let version = self.guest_answers(m, GUEST_READY).await?;
         tracing::info!(machine = %m.id, guest = version, ip = ?port.map(|p| p.ip), "machine running");
         m.boots.fetch_add(1, Ordering::Relaxed);
         let hooks = m.hooks.clone().write_owned().await;
@@ -867,9 +1142,32 @@ impl Manager {
         Ok(())
     }
 
+    /// The guest agent's version, once it answers within `within`.
+    pub(crate) async fn guest_answers(
+        &self,
+        m: &Machine,
+        within: Duration,
+    ) -> anyhow::Result<String> {
+        let deadline = Instant::now() + within;
+        loop {
+            match guest::ping(&m.vsock()).await {
+                Ok(v) => return Ok(v),
+                Err(e) if Instant::now() > deadline => {
+                    bail!("the guest agent didn't answer within {within:?}: {e:#}")
+                }
+                Err(_) => {
+                    if !self.supervisor.running(&m.vm_unit()).await {
+                        bail!("cloud-hypervisor exited while the guest booted");
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        }
+    }
+
     /// The workspace's `[[rebuild]]` hooks, then its `[[service]]`s, in the
     /// background; commands wait for the hooks (§13.5).
-    fn hooks(
+    pub(crate) fn hooks(
         &self,
         m: &Arc<Machine>,
         workspace: PathBuf,
@@ -992,7 +1290,7 @@ impl Manager {
 
     /// Shut the machine down, its disk kept: the guest first, then Cloud
     /// Hypervisor, then whatever is left.
-    async fn stop(&self, m: &Machine) {
+    pub(crate) async fn stop(&self, m: &Machine) {
         m.set(|s| s.state = ObservedState::Stopping);
         if self.supervisor.running(&m.vm_unit()).await {
             let api = m.api();
@@ -1022,7 +1320,7 @@ impl Manager {
     }
 
     /// Stop its processes and take its tap away. No grace.
-    async fn release(&self, m: &Machine) {
+    pub(crate) async fn release(&self, m: &Machine) {
         if let Some(t) = m.hooks_task.lock().expect("hooks").take() {
             t.abort();
         }
@@ -1031,15 +1329,14 @@ impl Manager {
                 tracing::warn!(unit, error = format!("{e:#}"), "stopping");
             }
         }
-        if let Some(net) = &self.settings.net {
-            let slot = m.record.lock().expect("record").slot;
-            if let Some(port) = net.port(slot, m.id) {
-                #[cfg(target_os = "linux")]
-                if let Err(e) = net.del_tap(&port.tap).await {
-                    tracing::warn!(tap = port.tap, error = format!("{e:#}"), "removing tap");
-                }
-                let _ = port;
+        if let Some(net) = &self.settings.net
+            && let Some(port) = m.port(net)
+        {
+            #[cfg(target_os = "linux")]
+            if let Err(e) = net.del_tap(&port.tap).await {
+                tracing::warn!(tap = port.tap, error = format!("{e:#}"), "removing tap");
             }
+            let _ = port;
         }
         if m.tapped.swap(false, Ordering::Relaxed)
             && let Err(e) = self.firewall().await
@@ -1078,7 +1375,7 @@ impl Manager {
     }
 
     /// The machines' firewall, for the taps that are up.
-    async fn firewall(&self) -> anyhow::Result<()> {
+    pub(crate) async fn firewall(&self) -> anyhow::Result<()> {
         let Some(net) = &self.settings.net else {
             return Ok(());
         };
@@ -1088,7 +1385,7 @@ impl Manager {
             machines
                 .values()
                 .filter(|m| m.tapped.load(Ordering::Relaxed))
-                .filter_map(|m| net.port(m.record.lock().expect("record").slot, m.id))
+                .filter_map(|m| m.port(net))
                 .collect()
         };
         #[cfg(target_os = "linux")]
@@ -1114,7 +1411,9 @@ impl Machine {
                 retry_at: None,
             }),
             record: Mutex::new(record),
-            op: tokio::sync::Mutex::new(()),
+            op: Arc::default(),
+            migrating: Mutex::default(),
+            migration: Mutex::default(),
             tapped: AtomicBool::new(false),
             execs: Mutex::default(),
             boots: AtomicU64::new(0),
@@ -1293,7 +1592,13 @@ pub mod fake {
         }
 
         pub fn running(&self, name: &str) -> bool {
-            self.units.lock().unwrap().contains_key(name)
+            let migrated = self
+                .vms
+                .lock()
+                .unwrap()
+                .get(name)
+                .is_some_and(|vm| vm.lock().unwrap().exited);
+            self.units.lock().unwrap().contains_key(name) && !migrated
         }
 
         /// How many times each VM was created.
@@ -1323,6 +1628,7 @@ pub mod tests {
             environment: Environment::Base,
             env: BTreeMap::from([("FROM_SPEC".into(), "1".into())]),
             workspace: None,
+            slot: None,
         }
     }
 
@@ -1337,6 +1643,8 @@ pub mod tests {
             generation,
             state,
             spec,
+            migrate: None,
+            incoming: None,
         }
     }
 
@@ -1367,7 +1675,18 @@ pub mod tests {
         dwfsd: Option<Dwfsd>,
         nix: Option<Arc<crate::envs::NixEnvs>>,
     ) -> Arc<Manager> {
-        let image = dir.join("image");
+        open_imaged(dir, &dir.join("image"), vmm, dwfsd, nix).await
+    }
+
+    /// A host in `dir`, booting the guest image at `image`.
+    pub async fn open_imaged(
+        dir: &Path,
+        image: &Path,
+        vmm: &Arc<fake::Vmm>,
+        dwfsd: Option<Dwfsd>,
+        nix: Option<Arc<crate::envs::NixEnvs>>,
+    ) -> Arc<Manager> {
+        let image = image.to_owned();
         std::fs::create_dir_all(&image).unwrap();
         std::fs::write(image.join("kernel"), "").unwrap();
         std::fs::write(image.join("rootfs"), "").unwrap();
