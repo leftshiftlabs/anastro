@@ -18,7 +18,7 @@
 #   cluster.sh down             stop the nodes (their state is kept)
 #   cluster.sh destroy          remove the nodes and their state
 #   cluster.sh status           each node, and apid's health
-#   cluster.sh deploy           rebuild anastrod, anastroctl and the UI, restart them
+#   cluster.sh deploy           rebuild anastrod, anastroctl and the UI, restart every service running them
 #   cluster.sh shell <node> [cmd...]  a root shell (or a command) on a node
 #   cluster.sh crash <node>     kill a node's container (failover testing)
 #   cluster.sh start <node>     start a stopped node again
@@ -248,13 +248,16 @@ cmd_status() {
   done
 }
 
+# Every service that runs anastrod. The host agent adopts the machines
+# still running; a restarted dwfsd drops their mounts, so they restart too.
 cmd_deploy() {
   local node
   build_bin "$(docker_arch)"
   for node in "${nodes[@]}"; do
     running "$node" || continue
     docker exec "$(container "$node")" sh -c \
-      'systemctl restart anastro-machined.service anastro-apid.service; systemctl try-restart anastro-relay.service' &&
+      'systemctl restart anastro-machined.service anastro-apid.service
+       systemctl try-restart anastro-schedd.service anastro-keyd.service anastro-dwfsd.service anastro-hostagent.service anastro-relay.service' &&
       log "restarted anastrod on $node"
   done
 }
