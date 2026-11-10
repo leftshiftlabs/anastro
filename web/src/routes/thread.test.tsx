@@ -175,7 +175,7 @@ test("says which machine is resuming, and where", async () => {
 });
 
 test("the panel opens on the thread as it was left; a drag keeps its width when it ends", async () => {
-  useUi.setState({ threads: { t1: { tab: "files", machine: "m1", files: { m1: "src/main.rs" }, width: 600 } } });
+  useUi.setState({ threads: { t1: { tabs: [{ id: "files", kind: "files" }], tab: "files", machine: "m1", files: { m1: "src/main.rs" }, width: 600 } } });
   vi.stubGlobal("innerWidth", 1600);
   setup("idle");
   renderApp("/projects/p1/threads/t1");
@@ -203,7 +203,7 @@ describe("a run that ends with changes opens the Diff tab", () => {
     renderApp("/projects/p1/threads/t1");
     await screen.findByText("The auth test fails ~1 in 10");
     await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
-    await waitFor(() => expect(useUi.getState().inspector).toEqual({ tab: "machine", machine: "m1" }));
+    await waitFor(() => expect(useUi.getState().inspector).toEqual({ tab: null, machine: "m1" }));
     const events = FakeEventSource.instances[0];
     during?.();
     act(() => {
@@ -224,6 +224,7 @@ describe("a run that ends with changes opens the Diff tab", () => {
   test("of 3 files or more, at the machine's latest turn", async () => {
     const api = await run(3);
     await waitFor(() => expect(useUi.getState().inspector).toEqual({ tab: "diff", machine: "m1" }));
+    expect(useUi.getState().tabs).toEqual([{ id: "diff", kind: "diff" }]);
     expect(useUi.getState().panel.open).toBe(true);
     expect(useUi.getState().diff).toBeUndefined();
     expect(api.find("GET", "/v1/machines/m1/diff").map((c) => c.query.toString())).toContain("from=a91c0ffee123456&to=fs_3");
@@ -232,7 +233,7 @@ describe("a run that ends with changes opens the Diff tab", () => {
   test("not for a small change", async () => {
     const api = await run(2);
     await waitFor(() => expect(api.find("GET", "/v1/machines/m1/diff").some((c) => c.query.get("to") === "fs_3")).toBe(true));
-    expect(useUi.getState().inspector.tab).toBe("machine");
+    expect(useUi.getState().inspector.tab).toBeNull();
   });
 
   test("not when you hid the panel during the run", async () => {
@@ -240,7 +241,7 @@ describe("a run that ends with changes opens the Diff tab", () => {
     await waitFor(() => expect(api.find("GET", "/v1/machines/m1/diff").some((c) => c.query.get("to") === "fs_3")).toBe(true));
     await new Promise((r) => setTimeout(r, 20));
     expect(useUi.getState().panel.open).toBe(false);
-    expect(useUi.getState().inspector.tab).toBe("machine");
+    expect(useUi.getState().inspector.tab).toBeNull();
   });
 });
 

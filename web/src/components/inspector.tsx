@@ -1,16 +1,28 @@
 // The right panel's tab strip and empty state follow T3 Code's RightPanelTabs
 // and PanelLayoutControls (MIT; see THIRD_PARTY_NOTICES.md).
 import { useQuery } from "@tanstack/react-query";
-import { FileDiff, Files, Hexagon, PanelRightIcon, type LucideIcon, TerminalSquare } from "lucide-react";
-import { lazy, type ReactNode, Suspense, useEffect, useEffectEvent, useState } from "react";
+import { FileDiff, Files, Hexagon, PanelRightIcon, Plus, type LucideIcon, TerminalSquare, X } from "lucide-react";
+import {
+  type DragEvent as ReactDragEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  lazy,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+  Suspense,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+} from "react";
 import { useMachineAction } from "@/api/machines";
 import { machineQuery, machinesQuery, membersQuery, projectsQuery } from "@/api/queries";
 import type { Machine } from "@/api/types";
-import { type InspectorTab, useUi } from "@/lib/store";
+import { type InspectorTab, type PanelTab, useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { MachineDetails } from "./machine";
 import { Button } from "./ui/button";
 import { Kbd } from "./ui/kbd";
+import { Menu, MenuItem, MenuPopup, MenuShortcut, MenuTrigger } from "./ui/menu";
 import { ScrollArea } from "./ui/scroll-area";
 import { Rows } from "./ui/skeleton";
 import { Toggle } from "./ui/toggle";
@@ -24,6 +36,7 @@ const FilesPanel = lazy(() => import("./files-panel").then((m) => ({ default: m.
 const mac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 const MOD = mac ? "⌘" : "Ctrl+";
 const ALT = mac ? "⌥" : "Alt+";
+const SHIFT = mac ? "⇧" : "Shift+";
 
 export const INSPECTOR_TABS: { id: InspectorTab; label: string; icon: LucideIcon; key: string; shortcut?: string }[] = [
   { id: "diff", label: "Diff", icon: FileDiff, key: "D", shortcut: `${MOD}D` },
@@ -33,6 +46,10 @@ export const INSPECTOR_TABS: { id: InspectorTab; label: string; icon: LucideIcon
 ];
 
 export const PANEL_SHORTCUT = `${MOD}${ALT}B`;
+// T3 Code's mod+T, mod+W and mod+Shift+T are the browser's in a tab; these take Alt as well.
+export const NEW_TAB_SHORTCUT = `${MOD}${ALT}T`;
+export const CLOSE_TAB_SHORTCUT = `${MOD}${ALT}W`;
+export const REOPEN_TAB_SHORTCUT = `${MOD}${ALT}${SHIFT}T`;
 
 /** Typing in a field, the composer or a terminal keeps its keys. */
 export function typingIn(target: EventTarget | null): boolean {
@@ -45,18 +62,24 @@ export function typingIn(target: EventTarget | null): boolean {
 /**
  * The panel's shortcuts, on the window: mod+D toggles the diff, mod+J the
  * terminal (each hides the panel when it already shows it), mod+Alt+B shows
- * or hides the panel. Mounted by the shell, so they work with the panel closed.
+ * or hides the panel, mod+Alt+W closes the tab shown and mod+Alt+Shift+T
+ * reopens the one closed last. Mounted by the shell, so they work with the panel closed.
  */
 export function useInspectorShortcuts() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing || !(e.metaKey || e.ctrlKey) || e.shiftKey) return;
+      if (e.defaultPrevented || e.isComposing || !(e.metaKey || e.ctrlKey)) return;
       if (typingIn(e.composedPath()[0] ?? e.target)) return;
       const ui = useUi.getState();
-      if (e.altKey && e.code === "KeyB") ui.togglePanel();
-      else if (!e.altKey && e.code === "KeyD") ui.toggleTab("diff");
-      else if (!e.altKey && e.code === "KeyJ") ui.toggleTab("term");
-      else return;
+      const chord = `${e.altKey ? "Alt+" : ""}${e.shiftKey ? "Shift+" : ""}${e.code}`;
+      if (chord === "Alt+KeyB") ui.togglePanel();
+      else if (chord === "KeyD") ui.toggleTab("diff");
+      else if (chord === "KeyJ") ui.toggleTab("term");
+      else if (chord === "Alt+KeyW" && ui.panel.open && ui.inspector.tab) {
+        if (!e.repeat) ui.closeTab(ui.inspector.tab);
+      } else if (chord === "Alt+Shift+KeyT" && ui.closed.length > 0) {
+        if (!e.repeat) ui.reopenClosedTab();
+      } else return;
       e.preventDefault();
       e.stopPropagation();
     };
@@ -89,38 +112,6 @@ export function RightPanelToggle({ className }: { className?: string }) {
   );
 }
 
-function PanelTab({ tab, active, onSelect }: { tab: (typeof INSPECTOR_TABS)[number]; active: boolean; onSelect: () => void }) {
-  const Icon = tab.icon;
-  return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <button
-            type="button"
-            role="tab"
-            aria-selected={active}
-            data-active-tab={active}
-            onClick={onSelect}
-            className={cn(
-              "group/tab flex h-6 max-w-36 shrink-0 cursor-pointer items-center gap-1 rounded-md pr-2 pl-1.5 text-xs outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-              active ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
-            )}
-          />
-        }
-      >
-        <span className="flex size-4 shrink-0 items-center justify-center">
-          <Icon className="size-3 shrink-0" />
-        </span>
-        <span className="truncate">{tab.label}</span>
-      </TooltipTrigger>
-      <TooltipPopup>
-        {tab.label}
-        {tab.shortcut ? ` (${tab.shortcut})` : ""}
-      </TooltipPopup>
-    </Tooltip>
-  );
-}
-
 // Letters are the open dialog's or menu's while one is (T3 Code's launcher).
 const SHORTCUT_BLOCKING_LAYERS = [
   '[data-slot="dialog-popup"]',
@@ -141,32 +132,265 @@ const SURFACE_NEEDS: Record<InspectorTab, { fits: (m: Machine) => boolean; hint:
   machine: { fits: () => true, hint: "Available when the thread has a machine." },
 };
 
+/** The tabs you can open: each on the machine shown when it fits, else the first of the thread's that does. */
+function useSurfaceActions() {
+  const inspect = useUi((s) => s.inspect);
+  const thread = useUi((s) => s.thread);
+  const selected = useUi((s) => s.inspector.machine);
+  const machines = useQuery({ ...machinesQuery({ thread: thread ?? "" }), enabled: !!thread });
+  const shown = useQuery({ ...machineQuery(selected ?? ""), enabled: !!selected });
+  const live = [shown.data, ...(machines.data ?? [])].filter((m): m is Machine => !!m && m.state !== "destroyed");
+  return INSPECTOR_TABS.map((t) => {
+    const m = live.find(SURFACE_NEEDS[t.id].fits);
+    return { ...t, available: !!m, open: () => inspect(t.id, m?.id) };
+  });
+}
+
+type SurfaceAction = ReturnType<typeof useSurfaceActions>[number];
+
+function surfaceForKey(actions: SurfaceAction[], e: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "altKey" | "defaultPrevented" | "isComposing">) {
+  if (e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return undefined;
+  return actions.find((a) => a.available && a.key.toLowerCase() === e.key.toLowerCase());
+}
+
+const tabLabel = (tab: PanelTab) => INSPECTOR_TABS.find((t) => t.id === tab.kind)!;
+
+/** The tab's icon, turning into its close button while the tab is hovered (T3 Code's PanelTabCloseButton). */
+function TabCloseButton({ label, onClick, children }: { label: string; onClick: () => void; children: ReactNode }) {
+  return (
+    <button
+      type="button"
+      className="group/close relative flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-sm hover:bg-muted"
+      aria-label={label}
+      onClick={onClick}
+    >
+      <span className="relative flex size-3 items-center justify-center group-hover/tab:hidden group-focus-visible/close:hidden">
+        {children}
+      </span>
+      <X className="hidden size-3 group-hover/tab:block group-focus-visible/close:block" />
+    </button>
+  );
+}
+
+function PanelTabView(props: {
+  tab: PanelTab;
+  active: boolean;
+  onActivate: () => void;
+  onClose: () => void;
+  onContextMenu: (e: ReactMouseEvent) => void;
+  onDragStart: () => void;
+  onDragOver: (e: ReactDragEvent<HTMLDivElement>) => void;
+  onDragEnd: () => void;
+}) {
+  const { label: title, icon: Icon, shortcut } = tabLabel(props.tab);
+  return (
+    <div
+      data-active-tab={props.active}
+      data-tab-id={props.tab.id}
+      draggable
+      onDragStart={(e) => {
+        e.dataTransfer?.setData("text/plain", props.tab.id);
+        if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+        props.onDragStart();
+      }}
+      onDragOver={props.onDragOver}
+      onDrop={(e) => e.preventDefault()}
+      onDragEnd={props.onDragEnd}
+      // A middle click closes the tab, not autoscroll.
+      onMouseDown={(e) => e.button === 1 && e.preventDefault()}
+      onAuxClick={(e) => {
+        if (e.button !== 1) return;
+        e.preventDefault();
+        e.stopPropagation();
+        props.onClose();
+      }}
+      onContextMenu={props.onContextMenu}
+      className={cn(
+        "group/tab flex h-6 max-w-36 shrink-0 cursor-pointer items-center gap-0.5 rounded-md pr-2 pl-1.5 text-xs",
+        props.active ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+      )}
+    >
+      <TabCloseButton label={`Close ${title}`} onClick={props.onClose}>
+        <Icon className="size-3 shrink-0" />
+      </TabCloseButton>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <button
+              type="button"
+              role="tab"
+              aria-selected={props.active}
+              onClick={props.onActivate}
+              className="flex min-w-0 cursor-pointer items-center rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            />
+          }
+        >
+          <span className="truncate">{title}</span>
+        </TooltipTrigger>
+        <TooltipPopup>
+          {title}
+          {shortcut ? ` (${shortcut})` : ""}
+        </TooltipPopup>
+      </Tooltip>
+    </div>
+  );
+}
+
+function SurfaceMenuItem({ action }: { action: SurfaceAction }) {
+  const Icon = action.icon;
+  const item = (
+    <MenuItem
+      className={action.available ? undefined : "data-disabled:pointer-events-auto"}
+      onClick={action.open}
+      disabled={!action.available}
+      aria-keyshortcuts={action.key}
+    >
+      <Icon />
+      {action.label}
+      <MenuShortcut>{action.key}</MenuShortcut>
+    </MenuItem>
+  );
+  if (action.available) return item;
+  return (
+    <Tooltip>
+      <TooltipTrigger render={item} />
+      <TooltipPopup side="top">{SURFACE_NEEDS[action.id].hint}</TooltipPopup>
+    </Tooltip>
+  );
+}
+
+type TabMenu = { id: string; x: number; y: number };
+
+/** The tabs you opened, in your order, and the "+" menu that opens more (T3 Code's RightPanelTabs). */
+function PanelTabs() {
+  const tabs = useUi((s) => s.tabs);
+  const active = useUi((s) => s.inspector.tab);
+  const ui = useUi.getState();
+  const actions = useSurfaceActions();
+  const addRef = useRef<HTMLButtonElement>(null);
+  const [adding, setAdding] = useState(false);
+  const [menu, setMenu] = useState<TabMenu | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const dragging = useRef<string | null>(null);
+
+  const onNewTabKey = useEffectEvent((e: KeyboardEvent) => {
+    if (e.defaultPrevented || e.isComposing || !(e.metaKey || e.ctrlKey) || !e.altKey || e.shiftKey || e.code !== "KeyT") return;
+    if (typingIn(e.composedPath()[0] ?? e.target)) return;
+    if (!adding && document.querySelector(SHORTCUT_BLOCKING_LAYERS)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.repeat) return;
+    addRef.current?.focus();
+    setAdding(true);
+  });
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => onNewTabKey(e);
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, []);
+
+  const onAddMenuKey = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    const a = surfaceForKey(actions, e.nativeEvent);
+    if (!a) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setAdding(false);
+    a.open();
+  };
+
+  const index = menu ? tabs.findIndex((t) => t.id === menu.id) : -1;
+  const anchor = menu && {
+    getBoundingClientRect: () => ({ x: menu.x, y: menu.y, left: menu.x, top: menu.y, right: menu.x, bottom: menu.y, width: 0, height: 0, toJSON: () => ({}) }),
+  };
+  const run = (fn: () => void) => () => {
+    setMenuOpen(false);
+    fn();
+  };
+
+  return (
+    <div className="flex h-full w-max min-w-full items-center gap-1">
+      <div role="tablist" aria-label="Panel tabs" className="flex h-full items-center gap-1">
+        {tabs.map((t, i) => (
+          <PanelTabView
+            key={t.id}
+            tab={t}
+            active={t.id === active}
+            onActivate={() => ui.activateTab(t.id)}
+            onClose={() => ui.closeTab(t.id)}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setMenu({ id: t.id, x: e.clientX, y: e.clientY });
+              setMenuOpen(true);
+            }}
+            onDragStart={() => (dragging.current = t.id)}
+            onDragEnd={() => (dragging.current = null)}
+            onDragOver={(e) => {
+              const from = dragging.current === null ? -1 : tabs.findIndex((x) => x.id === dragging.current);
+              if (from < 0) return;
+              e.preventDefault();
+              if (from === i) return;
+              // Past the middle of the tab it's dragged over, in the way it's going, it takes that place.
+              const r = e.currentTarget.getBoundingClientRect();
+              const past = e.clientX > r.left + r.width / 2;
+              if (from < i ? past : !past) ui.moveTab(dragging.current!, i);
+            }}
+          />
+        ))}
+      </div>
+      <Menu open={adding} onOpenChange={setAdding}>
+        <MenuTrigger
+          ref={addRef}
+          render={<Button aria-label="Add panel surface" aria-keyshortcuts={NEW_TAB_SHORTCUT} className="shrink-0" size="icon-xs" variant="ghost-muted" />}
+        >
+          <Plus className="size-3.5" />
+        </MenuTrigger>
+        <MenuPopup align="start" side="bottom" sideOffset={6} onKeyDownCapture={onAddMenuKey}>
+          {actions.map((a) => (
+            <SurfaceMenuItem key={a.id} action={a} />
+          ))}
+        </MenuPopup>
+      </Menu>
+      <Menu open={menuOpen && !!menu} onOpenChange={setMenuOpen}>
+        <MenuPopup anchor={anchor ?? undefined} align="start" side="bottom" sideOffset={2}>
+          {menu && (
+            <>
+              <MenuItem onClick={run(() => ui.closeTab(menu.id))}>Close</MenuItem>
+              <MenuItem disabled={tabs.length <= 1} onClick={run(() => ui.closeOtherTabs(menu.id))}>
+                Close others
+              </MenuItem>
+              <MenuItem disabled={index < 0 || index >= tabs.length - 1} onClick={run(() => ui.closeTabsToRight(menu.id))}>
+                Close to the right
+              </MenuItem>
+              <MenuItem disabled={tabs.length === 0} onClick={run(() => ui.closeAllTabs())}>
+                Close all
+              </MenuItem>
+            </>
+          )}
+        </MenuPopup>
+      </Menu>
+    </div>
+  );
+}
+
 // Module-level, so React runs it on mount and unmount only; the composer keeps a caret it has.
 function focusOnMount(node: HTMLDivElement | null) {
   if (node && !typingIn(document.activeElement)) node.focus();
 }
 
 /**
- * T3 Code's "Open a surface": the tabs, by letter, while no machine is
- * selected; each opens on the first of the thread's machines it can show,
- * and is greyed out, saying why, while none.
+ * T3 Code's "Open a surface": the tabs, by letter, while none is open (or
+ * no machine is picked); each opens on the machine shown or the first of
+ * the thread's it can show, and is greyed out, saying why, while none.
  */
 function RightPanelEmptyState() {
-  const inspect = useUi((s) => s.inspect);
   const tab = useUi((s) => s.inspector.tab);
-  const thread = useUi((s) => s.thread);
-  const machines = useQuery({ ...machinesQuery({ thread: thread ?? "" }), enabled: !!thread });
-  const live = (machines.data ?? []).filter((m) => m.state !== "destroyed");
-  const actions = INSPECTOR_TABS.map((t) => {
-    const m = live.find(SURFACE_NEEDS[t.id].fits);
-    return { ...t, available: !!m, open: () => inspect(t.id, m?.id) };
-  });
+  const actions = useSurfaceActions();
   const available = actions.filter((a) => a.available);
   const [highlight, setHighlight] = useState(-1);
   const highlighted = available.length === 0 ? -1 : Math.min(highlight, available.length - 1);
   const shortcut = useEffectEvent((e: KeyboardEvent) => {
-    if (e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
-    const a = available.find((x) => x.key.toLowerCase() === e.key.toLowerCase());
+    const a = surfaceForKey(available, e);
     if (!a || document.querySelector(SHORTCUT_BLOCKING_LAYERS)) return;
     if (typingIn(e.composedPath()[0] ?? e.target)) return;
     e.preventDefault();
@@ -273,7 +497,7 @@ function Loading() {
 /** The tabbed panel on the right (§15.2), about the selected machine. */
 export function Inspector() {
   const inspector = useUi((s) => s.inspector);
-  const inspect = useUi((s) => s.inspect);
+  const shown = useUi((s) => s.tabs.find((t) => t.id === s.inspector.tab));
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div
@@ -281,16 +505,12 @@ export function Inspector() {
         data-right-panel-tabbar
       >
         <ScrollArea radius="none" hideScrollbars scrollFade className="min-w-0 flex-1">
-          <div role="tablist" aria-label="Panel tabs" className="flex h-full w-max min-w-full items-center gap-1">
-            {INSPECTOR_TABS.map((t) => (
-              <PanelTab key={t.id} tab={t} active={inspector.tab === t.id} onSelect={() => inspect(t.id)} />
-            ))}
-          </div>
+          <PanelTabs />
         </ScrollArea>
         <RightPanelToggle />
       </div>
       <div className="flex min-h-0 flex-1 flex-col" data-right-panel-surface-content>
-        {inspector.machine ? <MachinePane id={inspector.machine} tab={inspector.tab} /> : <RightPanelEmptyState />}
+        {shown && inspector.machine ? <MachinePane id={inspector.machine} tab={shown.kind} /> : <RightPanelEmptyState />}
       </div>
     </div>
   );

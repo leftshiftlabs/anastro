@@ -58,7 +58,7 @@ export function MachineChip({ machine: m }: { machine: Machine }) {
   return (
     <button
       type="button"
-      onClick={() => inspect(inspector.tab, m.id)}
+      onClick={() => inspect(undefined, m.id)}
       className={cn(
         "flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs hover:bg-accent",
         selected && "border-primary",

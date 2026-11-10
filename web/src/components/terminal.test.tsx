@@ -69,7 +69,7 @@ beforeEach(() => {
   term.options = {};
   FakeSocket.all = [];
   vi.stubGlobal("WebSocket", FakeSocket);
-  useUi.setState({ inspector: { tab: "term", machine: "m1" } });
+  useUi.setState({ tabs: [{ id: "term", kind: "term" }], inspector: { tab: "term", machine: "m1" } });
 });
 
 const opened = (ws: FakeSocket) =>
@@ -114,7 +114,7 @@ test("switching tabs or hiding the panel keeps the terminal's socket", async () 
   expect(FakeSocket.all).toHaveLength(1);
   opened(FakeSocket.last);
 
-  fireEvent.click(screen.getByRole("tab", { name: "Machine" }));
+  act(() => useUi.getState().inspect("machine"));
   expect(screen.queryByTestId("terminal-status")).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("tab", { name: "Terminal" }));
   act(() => useUi.getState().togglePanel());

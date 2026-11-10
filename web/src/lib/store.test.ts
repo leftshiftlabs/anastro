@@ -8,7 +8,7 @@ test("each thread keeps its panel, and gets it back after a reload", async () =>
   ui.setPanel({ width: 700 });
 
   ui.showThread("t2");
-  expect(useUi.getState().inspector).toEqual({ tab: "machine", machine: undefined });
+  expect(useUi.getState()).toMatchObject({ inspector: { tab: null, machine: undefined }, tabs: [] });
   expect(useUi.getState().panel.width).toBe(540);
   ui.inspectDiff("m2", { from: "s0", to: "s1", path: "auth.ts" });
 
@@ -20,7 +20,7 @@ test("each thread keeps its panel, and gets it back after a reload", async () =>
 
   // A reload: the panel outside threads as it was, each thread's when it shows.
   const stored = localStorage.getItem("anastro.ui")!;
-  useUi.setState({ thread: undefined, threads: {}, inspector: { tab: "machine" }, diff: undefined, files: {} });
+  useUi.setState({ thread: undefined, threads: {}, inspector: { tab: null }, tabs: [], diff: undefined, files: {} });
   localStorage.setItem("anastro.ui", stored);
   await useUi.persist.rehydrate();
   expect(useUi.getState().inspector).toEqual({ tab: "term", machine: "m3" });
@@ -29,4 +29,46 @@ test("each thread keeps its panel, and gets it back after a reload", async () =>
   expect(useUi.getState().diff).toEqual({ machine: "m2", from: "s0", to: "s1" });
   useUi.getState().showThread("t1");
   expect(useUi.getState()).toMatchObject({ inspector: { tab: "files", machine: "m1" }, files: { m1: "src/main.rs" }, panel: { width: 700 } });
+  expect(useUi.getState().tabs).toEqual([{ id: "files", kind: "files" }]);
+});
+
+test("the tabs you open, close and reopen, latest first; the one shown comes back first", () => {
+  const ui = useUi.getState();
+  ui.showThread("t1");
+  ui.inspect("diff", "m1");
+  ui.inspect("files");
+  ui.inspect("machine");
+  ui.inspect("term");
+  ui.activateTab("files");
+  expect(useUi.getState()).toMatchObject({ tabs: ["diff", "files", "machine", "term"].map((id) => ({ id, kind: id })), inspector: { tab: "files", machine: "m1" } });
+
+  ui.closeTabsToRight("files");
+  expect(useUi.getState().tabs.map((t) => t.id)).toEqual(["diff", "files"]);
+  expect(useUi.getState().closed.map((t) => t.id)).toEqual(["term", "machine"]);
+  ui.closeTab("files");
+  expect(useUi.getState()).toMatchObject({ inspector: { tab: "diff" }, panel: { open: true } });
+  ui.closeAllTabs();
+  expect(useUi.getState()).toMatchObject({ tabs: [], inspector: { tab: null }, panel: { open: false } });
+  expect(useUi.getState().closed.map((t) => t.id)).toEqual(["diff", "files", "term", "machine"]);
+
+  ui.reopenClosedTab();
+  ui.reopenClosedTab();
+  expect(useUi.getState()).toMatchObject({ tabs: [{ id: "diff" }, { id: "files" }], inspector: { tab: "files" }, panel: { open: true } });
+  ui.moveTab("files", 0);
+  ui.inspect("term");
+  ui.reopenClosedTab();
+  expect(useUi.getState().tabs.map((t) => t.id)).toEqual(["files", "diff", "term", "machine"]);
+  expect(useUi.getState().closed).toEqual([]);
+
+  // Each thread has its own.
+  ui.showThread("t2");
+  expect(useUi.getState()).toMatchObject({ tabs: [], closed: [] });
+  ui.showThread("t1");
+  expect(useUi.getState().tabs).toHaveLength(4);
+});
+
+test("a panel kept before tabs were yours opens with the tab it showed", async () => {
+  localStorage.setItem("anastro.ui", JSON.stringify({ state: { threads: { "": { tab: "diff", machine: "m1", files: {}, width: 540 } } }, version: 0 }));
+  await useUi.persist.rehydrate();
+  expect(useUi.getState()).toMatchObject({ tabs: [{ id: "diff", kind: "diff" }], inspector: { tab: "diff", machine: "m1" } });
 });

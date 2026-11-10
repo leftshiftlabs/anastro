@@ -66,20 +66,72 @@ beforeEach(() => {
   useUi.setState({ panel: { open: true, width: 540 }, diff: undefined, files: {}, diffPrefs: { layout: "stacked", wrap: false, tree: false } });
 });
 
-test("with no machine, the tabs and a focused empty state that opens them on the thread's machines", async () => {
+test("with no tab open, no tabs and a focused empty state that opens them on the thread's machines", async () => {
   fakeApi({ "GET /v1/machines": [machine({ state: "running", workspace: "w1" })] });
-  useUi.setState({ thread: "t1", inspector: { tab: "machine" } });
+  useUi.setState({ thread: "t1" });
   renderInspector();
-  expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["Diff", "Files", "Terminal", "Machine"]);
-  expect(screen.getByRole("tab", { name: "Machine" })).toHaveAttribute("aria-selected", "true");
+  expect(screen.queryAllByRole("tab")).toEqual([]);
   const launcher = screen.getByLabelText("Open a surface");
   expect(launcher).toHaveFocus();
   fireEvent.click(await within(launcher).findByRole("button", { name: /Files/ }));
-  expect(useUi.getState().inspector).toEqual({ tab: "files", machine: "m1" });
+  expect(useUi.getState()).toMatchObject({ inspector: { tab: "files", machine: "m1" }, tabs: [{ id: "files", kind: "files" }] });
+  expect(screen.getByRole("tab", { name: "Files" })).toHaveAttribute("aria-selected", "true");
 
-  act(() => useUi.setState({ inspector: { tab: "machine" } }));
+  act(() => useUi.setState({ tabs: [], inspector: { tab: null } }));
   fireEvent.keyDown(window, { key: "t", code: "KeyT" });
   expect(useUi.getState().inspector).toEqual({ tab: "term", machine: "m1" });
+});
+
+test("you open tabs from + (by click, letter or mod+Alt+T), close, reopen and reorder them", async () => {
+  fakeApi({ "GET /v1/machines": [machine({ state: "running", workspace: "w1" })] });
+  useUi.setState({ thread: "t1", inspector: { tab: null, machine: "m1" } });
+  renderInspector();
+  const tabs = () => screen.queryAllByRole("tab").map((t) => t.textContent);
+  await within(screen.getByLabelText("Open a surface")).findByRole("button", { name: /Files/ });
+
+  fireEvent.click(screen.getByRole("button", { name: "Add panel surface" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: /Files/ }));
+  await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+  expect(tabs()).toEqual(["Files"]);
+  for (const key of ["d", "m"]) {
+    fireEvent.keyDown(document.body, { key: "†", code: "KeyT", metaKey: true, altKey: true });
+    fireEvent.keyDown(await screen.findByRole("menu"), { key });
+    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+  }
+  expect(tabs()).toEqual(["Files", "Diff", "Machine"]);
+  expect(screen.getByRole("tab", { name: "Machine" })).toHaveAttribute("aria-selected", "true");
+
+  // Dragged past the middle of the first tab, the last one goes first.
+  const tab = (name: string) => screen.getByRole("tab", { name }).closest<HTMLElement>("[data-tab-id]")!;
+  fireEvent.dragStart(tab("Machine"));
+  fireEvent.dragOver(tab("Files"));
+  fireEvent.dragEnd(tab("Machine"));
+  expect(tabs()).toEqual(["Machine", "Files", "Diff"]);
+
+  // A middle click, the ×, mod+Alt+W: each closes one; mod+Alt+Shift+T brings them back, the latest first.
+  fireEvent(tab("Files"), new MouseEvent("auxclick", { bubbles: true, button: 1 }));
+  fireEvent.click(screen.getByRole("button", { name: "Close Diff" }));
+  expect(tabs()).toEqual(["Machine"]);
+  fireEvent.keyDown(window, { key: "ˇ", code: "KeyT", metaKey: true, altKey: true, shiftKey: true });
+  expect(tabs()).toEqual(["Machine", "Diff"]);
+  expect(useUi.getState().inspector.tab).toBe("diff");
+  fireEvent.keyDown(window, { key: "∑", code: "KeyW", ctrlKey: true, altKey: true });
+  expect(tabs()).toEqual(["Machine"]);
+  fireEvent.keyDown(window, { key: "ˇ", code: "KeyT", metaKey: true, altKey: true, shiftKey: true });
+  fireEvent.keyDown(window, { key: "ˇ", code: "KeyT", metaKey: true, altKey: true, shiftKey: true });
+  expect(tabs()).toEqual(["Machine", "Diff", "Files"]);
+
+  // Right-click: close others, to the right, all.
+  fireEvent.contextMenu(tab("Diff"));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Close to the right" }));
+  expect(tabs()).toEqual(["Machine", "Diff"]);
+  fireEvent.contextMenu(tab("Diff"));
+  expect(await screen.findByRole("menuitem", { name: "Close to the right" })).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Close others" }));
+  expect(tabs()).toEqual(["Diff"]);
+  fireEvent.contextMenu(tab("Diff"));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Close all" }));
+  expect(useUi.getState()).toMatchObject({ tabs: [], panel: { open: false } });
 });
 
 test("the empty state's letters wait while a menu is open, and greys out what no machine can show", async () => {
@@ -143,7 +195,7 @@ test("the diff of the latest turn, from the thread's calls on the machine", asyn
     "GET /v1/machines/:id/history": history,
     "GET /v1/machines/:id/diff": (c: Call) => fsDiff(c.query.get("from")!, c.query.get("to") ?? "s2"),
   });
-  useUi.setState({ inspector: { tab: "diff", machine: "m1" } });
+  useUi.setState({ tabs: [{ id: "diff", kind: "diff" }], inspector: { tab: "diff", machine: "m1" } });
   renderInspector();
   expect(await screen.findByRole("button", { name: "Diff scope: Latest turn" })).toBeInTheDocument();
   await waitFor(() => expect(screen.getAllByTestId("diff-file")).toHaveLength(2));
@@ -206,7 +258,7 @@ test("Files lists a directory as it's opened, and shows a file", async () => {
       return { fs_id: "s2", path, kind: "file", size: 3, mode: 0o644, mtime: "2026-11-10T00:00:00Z", content: btoa("\0\x01\x02") };
     },
   });
-  useUi.setState({ inspector: { tab: "files", machine: "m1" } });
+  useUi.setState({ tabs: [{ id: "files", kind: "files" }], inspector: { tab: "files", machine: "m1" } });
   renderInspector();
   const tree = await screen.findByRole("tree", { name: "auth-repro files" });
   await waitFor(() => expect(within(tree).getAllByRole("treeitem").map((t) => t.textContent)).toEqual(["README.md", "src/"]));
@@ -230,7 +282,7 @@ test("the scope menu picks all changes, or goes back to following the latest tur
     "GET /v1/machines/:id/history": history,
     "GET /v1/machines/:id/diff": (c: Call) => fsDiff(c.query.get("from")!, c.query.get("to") ?? "s2"),
   });
-  useUi.setState({ inspector: { tab: "diff", machine: "m1" } });
+  useUi.setState({ tabs: [{ id: "diff", kind: "diff" }], inspector: { tab: "diff", machine: "m1" } });
   renderInspector();
   fireEvent.click(await screen.findByRole("button", { name: "Diff scope: Latest turn" }));
   fireEvent.click(await screen.findByRole("menuitemradio", { name: "All changes" }));
@@ -245,7 +297,7 @@ test("the scope menu picks all changes, or goes back to following the latest tur
 
 test("a machine without a workspace has nothing to diff", async () => {
   fakeApi({ "GET /v1/machines/:id": machine({ workspace: null, head: null }) });
-  useUi.setState({ inspector: { tab: "diff", machine: "m1" } });
+  useUi.setState({ tabs: [{ id: "diff", kind: "diff" }], inspector: { tab: "diff", machine: "m1" } });
   renderInspector();
   expect(await screen.findByText(/keeps its files on its host/)).toBeInTheDocument();
 });

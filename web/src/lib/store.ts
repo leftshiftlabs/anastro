@@ -3,6 +3,11 @@ import { persist } from "zustand/middleware";
 
 export type InspectorTab = "diff" | "files" | "term" | "machine";
 
+/** A tab you opened in the panel (T3 Code's right panel surfaces); a kind's id is the kind. */
+export type PanelTab = { id: InspectorTab; kind: InspectorTab };
+
+const MAX_CLOSED = 20;
+
 /**
  * What the Diff tab compares on a machine: two of its snapshots (`to`
  * defaults to its head), and a file to scroll to. Set by the scope picker, or
@@ -21,8 +26,12 @@ export type DiffPrefs = { layout: "stacked" | "split"; wrap: boolean; tree: bool
 
 /** What the panel shows on a thread, kept per thread as T3 Code keeps its right panel's. */
 export type ThreadPanel = {
-  tab: InspectorTab;
+  tabs: PanelTab[];
+  /** The tab shown; none for the launcher. */
+  tab: string | null;
   machine?: string;
+  /** The tabs closed, latest first, for reopening. */
+  closed?: PanelTab[];
   diff?: DiffTarget;
   files: Record<string, string | undefined>;
   width: number;
@@ -38,7 +47,9 @@ type Ui = {
   thread?: string;
   /** Each thread's panel, by thread id; `""` is the panel outside threads. */
   threads: Record<string, ThreadPanel>;
-  inspector: { tab: InspectorTab; machine?: string };
+  inspector: { tab: string | null; machine?: string };
+  tabs: PanelTab[];
+  closed: PanelTab[];
   /** The right panel: shown, and how wide (T3 Code's: 540px, 360px at least). */
   panel: { open: boolean; width: number };
   /** The Diff tab's scope; unset (or another machine's) means the machine's latest turn or snapshot. */
@@ -53,7 +64,16 @@ type Ui = {
   setTheme(theme: "dark" | "light"): void;
   /** Show a thread's panel (none: the panel outside threads) as it was left. */
   showThread(thread?: string): void;
-  inspect(tab: InspectorTab, machine?: string): void;
+  /** Open a tab (or keep the one shown) on a machine (or the one shown). */
+  inspect(tab?: InspectorTab, machine?: string): void;
+  activateTab(id: string): void;
+  closeTab(id: string): void;
+  closeOtherTabs(id: string): void;
+  closeTabsToRight(id: string): void;
+  closeAllTabs(): void;
+  moveTab(id: string, to: number): void;
+  /** Open the tab closed last that isn't open (T3 Code's reopen closed view). */
+  reopenClosedTab(): void;
   /** Show a machine on the tab the panel is on, not as a choice of yours. */
   showMachine(machine: string): void;
   /**
@@ -78,11 +98,34 @@ type Ui = {
 
 let requests = 0;
 
-type Shown = Pick<Ui, "inspector" | "diff" | "files">;
+const kindTab = (kind: InspectorTab): PanelTab => ({ id: kind, kind });
+
+/** Show a tab, adding it after the others when it isn't open. */
+function open(s: Ui, tab: PanelTab): Partial<Ui> {
+  return {
+    tabs: s.tabs.some((t) => t.id === tab.id) ? s.tabs : [...s.tabs, tab],
+    inspector: { ...s.inspector, tab: tab.id },
+    panel: { ...s.panel, open: true },
+  };
+}
+
+/** Keep `tabs`, showing `tab`; what's closed can be reopened, the one shown first. */
+function close(s: Ui, tabs: PanelTab[], tab: string | null, shown: boolean): Partial<Ui> {
+  const gone = s.tabs.filter((t) => !tabs.some((k) => k.id === t.id));
+  const ordered = [...gone.filter((t) => t.id !== s.inspector.tab), ...gone.filter((t) => t.id === s.inspector.tab)];
+  const closed = ordered.reduce((c, t) => [t, ...c.filter((x) => x.id !== t.id)], s.closed).slice(0, MAX_CLOSED);
+  return { tabs, closed, inspector: { ...s.inspector, tab }, panel: { ...s.panel, open: shown } };
+}
+
+type Shown = Pick<Ui, "inspector" | "tabs" | "closed" | "diff" | "files">;
 
 function restore(p: ThreadPanel | undefined): Shown & { width: number } {
+  // A panel kept before its tabs were yours had just the one it showed.
+  const legacy = p && !p.tabs && p.tab ? [kindTab(p.tab as InspectorTab)] : undefined;
   return {
-    inspector: { tab: p?.tab ?? "machine", machine: p?.machine },
+    inspector: { tab: p?.tab ?? null, machine: p?.machine },
+    tabs: p?.tabs ?? legacy ?? [],
+    closed: p?.closed ?? [],
     diff: p?.diff,
     files: p?.files ?? {},
     width: p?.width ?? PANEL_WIDTH,
@@ -96,9 +139,11 @@ export const useUi = create<Ui>()(
       const update = (fn: (s: Ui) => Partial<Ui>, yours = true) =>
         set((s) => {
           const n = { ...s, ...fn(s) };
-          const kept: ThreadPanel = { ...n.inspector, diff: n.diff, files: n.files, width: n.panel.width };
+          const kept: ThreadPanel = { ...n.inspector, tabs: n.tabs, closed: n.closed, diff: n.diff, files: n.files, width: n.panel.width };
           return {
             inspector: n.inspector,
+            tabs: n.tabs,
+            closed: n.closed,
             diff: n.diff,
             files: n.files,
             panel: n.panel,
@@ -110,7 +155,9 @@ export const useUi = create<Ui>()(
         theme: "dark",
         threads: {},
         actions: 0,
-        inspector: { tab: "machine" },
+        inspector: { tab: null },
+        tabs: [],
+        closed: [],
         panel: { open: true, width: PANEL_WIDTH },
         diffPrefs: { layout: "stacked", wrap: false, tree: false },
         files: {},
@@ -124,31 +171,71 @@ export const useUi = create<Ui>()(
             return { thread, ...shown, panel: { ...s.panel, width } };
           }),
         inspect: (tab, machine) =>
-          update((s) => ({ inspector: { tab, machine: machine ?? s.inspector.machine }, panel: { ...s.panel, open: true } })),
+          update((s) => {
+            const shown = tab ? open(s, kindTab(tab)) : { panel: { ...s.panel, open: true } };
+            return { ...shown, inspector: { tab: shown.inspector?.tab ?? s.inspector.tab, machine: machine ?? s.inspector.machine } };
+          }),
+        activateTab: (id) =>
+          update((s) => {
+            const tab = s.tabs.find((t) => t.id === id);
+            return tab ? open(s, tab) : {};
+          }),
+        closeTab: (id) =>
+          update((s) => {
+            const i = s.tabs.findIndex((t) => t.id === id);
+            if (i < 0) return {};
+            const tabs = s.tabs.filter((t) => t.id !== id);
+            const tab = s.inspector.tab === id ? (tabs[Math.min(i, tabs.length - 1)]?.id ?? null) : s.inspector.tab;
+            return close(s, tabs, tab, tabs.length > 0 && s.panel.open);
+          }),
+        closeOtherTabs: (id) =>
+          update((s) => {
+            const tab = s.tabs.find((t) => t.id === id);
+            return tab && s.tabs.length > 1 ? close(s, [tab], id, true) : {};
+          }),
+        closeTabsToRight: (id) =>
+          update((s) => {
+            const i = s.tabs.findIndex((t) => t.id === id);
+            if (i < 0 || i === s.tabs.length - 1) return {};
+            const tabs = s.tabs.slice(0, i + 1);
+            return close(s, tabs, tabs.some((t) => t.id === s.inspector.tab) ? s.inspector.tab : id, s.panel.open);
+          }),
+        closeAllTabs: () => update((s) => (s.tabs.length ? close(s, [], null, false) : {})),
+        // Where a tab sits isn't a choice of what the panel shows.
+        moveTab: (id, to) =>
+          update((s) => {
+            const from = s.tabs.findIndex((t) => t.id === id);
+            if (from < 0 || from === to) return {};
+            const tabs = [...s.tabs];
+            tabs.splice(to, 0, ...tabs.splice(from, 1));
+            return { tabs };
+          }, false),
+        reopenClosedTab: () =>
+          update((s) => {
+            const closed = s.closed.filter((c) => !(s.panel.open && s.tabs.some((t) => t.id === c.id)));
+            const [tab, ...rest] = closed;
+            return tab ? { ...open(s, tab), closed: rest } : { closed };
+          }),
         showMachine: (machine) => update((s) => ({ inspector: { ...s.inspector, machine } }), false),
         proposeDiff: (machine, actions) => {
           if (get().actions !== actions) return false;
-          update((s) => ({ inspector: { tab: "diff", machine }, panel: { ...s.panel, open: true }, diff: undefined }), false);
+          update((s) => ({ ...open(s, kindTab("diff")), inspector: { tab: "diff", machine }, diff: undefined }), false);
           return true;
         },
         toggleTab: (tab) =>
-          update((s) =>
-            s.panel.open && s.inspector.tab === tab
-              ? { panel: { ...s.panel, open: false } }
-              : { inspector: { ...s.inspector, tab }, panel: { ...s.panel, open: true } },
-          ),
+          update((s) => (s.panel.open && s.inspector.tab === tab ? { panel: { ...s.panel, open: false } } : open(s, kindTab(tab)))),
         inspectDiff: (machine, range) =>
           update((s) => ({
+            ...open(s, kindTab("diff")),
             inspector: { tab: "diff", machine },
-            panel: { ...s.panel, open: true },
             diff: range
               ? { machine, from: range.from, to: range.to ?? undefined, path: range.path, request: ++requests }
               : undefined,
           })),
         inspectFile: (machine, path) =>
           update((s) => ({
+            ...open(s, kindTab("files")),
             inspector: { tab: "files", machine },
-            panel: { ...s.panel, open: true },
             files: { ...s.files, [machine]: path },
           })),
         setDiff: (diff) => update(() => ({ diff })),
