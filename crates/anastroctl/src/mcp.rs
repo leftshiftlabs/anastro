@@ -1,0 +1,232 @@
+//! `anastroctl mcp` (§19.9): the org's remote MCP servers, and your
+//! connection to each. A client secret on its way in is read from a file,
+//! and a header's value can come from stdin (`Name: -`).
+
+use anastro_api_types::mcp::{McpAuthorization, McpServer, McpTool};
+use anastro_iroh_transport::Method;
+use anyhow::{Context as _, bail};
+use clap::Subcommand;
+use serde_json::{Value, json};
+
+use crate::integrations::open_browser;
+use crate::orgs::org;
+use crate::remote::Session;
+
+#[derive(Subcommand)]
+pub enum Cmd {
+    /// The org's servers, and your status on each.
+    List,
+    /// Add a server (org owners and admins). It's checked first: it must
+    /// answer, with the header if one is given, or describe its OAuth.
+    Add {
+        /// 1–32 lowercase letters, digits and dashes; its tools are
+        /// mcp__<name>__<tool>.
+        name: String,
+        /// Its Streamable HTTP endpoint (https://…).
+        url: String,
+        /// A header everyone in the org shares, `Name: value`; `Name: -`
+        /// reads the value from stdin.
+        #[arg(long)]
+        header: Option<String>,
+        /// An OAuth client registered by hand, when the server's authorization
+        /// server doesn't register clients itself.
+        #[arg(long)]
+        client_id: Option<String>,
+        /// A file holding that client's secret.
+        #[arg(long)]
+        client_secret_file: Option<std::path::PathBuf>,
+        /// Only these projects may use it (repeat); default: all.
+        #[arg(long = "project")]
+        projects: Vec<String>,
+    },
+    /// Connect your account: prints the authorization URL to open. The
+    /// authorization server sends the browser back to the cluster's UI.
+    Connect {
+        name: String,
+        /// Don't try to open a browser.
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// The server's tools, as you see them.
+    Tools { name: String },
+    /// Delete your connection to the server.
+    Disconnect { name: String },
+    /// Remove the server, and everyone's connection to it (org owners and admins).
+    Remove { name: String },
+}
+
+async fn server(session: &Session, flag: Option<&str>, name: &str) -> anyhow::Result<McpServer> {
+    let o = org(session, flag).await?;
+    let servers: Vec<McpServer> = session
+        .call(
+            None,
+            Method::GET,
+            &format!("/v1/orgs/{}/mcp-servers", o.id),
+            None,
+        )
+        .await?;
+    servers
+        .into_iter()
+        .find(|s| s.name == name || s.id.to_string() == name)
+        .with_context(|| format!("{} has no MCP server {name:?}", o.name))
+}
+
+fn header(arg: &str) -> anyhow::Result<Value> {
+    let Some((name, value)) = arg.split_once(':') else {
+        bail!("--header is `Name: value`");
+    };
+    let value = match value.trim() {
+        "-" => {
+            let mut v = String::new();
+            std::io::stdin().read_line(&mut v)?;
+            v.trim().to_owned()
+        }
+        v => v.to_owned(),
+    };
+    Ok(json!({ "name": name.trim(), "value": value }))
+}
+
+fn status(s: &McpServer) -> &str {
+    match s.status.as_str() {
+        "needs_auth" => "needs auth",
+        "not_connected" => "not connected",
+        other => other,
+    }
+}
+
+pub async fn run(session: &Session, flag: Option<&str>, cmd: Cmd) -> anyhow::Result<()> {
+    match cmd {
+        Cmd::List => {
+            let o = org(session, flag).await?;
+            let servers: Vec<McpServer> = session
+                .call(
+                    None,
+                    Method::GET,
+                    &format!("/v1/orgs/{}/mcp-servers", o.id),
+                    None,
+                )
+                .await?;
+            if servers.is_empty() {
+                println!("{} has no MCP servers", o.name);
+                return Ok(());
+            }
+            println!("{:<20} {:<7} {:<14} URL", "NAME", "AUTH", "STATUS");
+            for s in &servers {
+                println!("{:<20} {:<7} {:<14} {}", s.name, s.auth, status(s), s.url);
+            }
+        }
+        Cmd::Add {
+            name,
+            url,
+            header: h,
+            client_id,
+            client_secret_file,
+            projects,
+        } => {
+            let o = org(session, flag).await?;
+            let client_secret = client_secret_file
+                .map(|p| {
+                    std::fs::read_to_string(&p)
+                        .with_context(|| format!("reading {}", p.display()))
+                        .map(|s| s.trim().to_owned())
+                })
+                .transpose()?;
+            let s: McpServer = session
+                .call(
+                    None,
+                    Method::POST,
+                    &format!("/v1/orgs/{}/mcp-servers", o.id),
+                    Some(&json!({
+                        "name": name,
+                        "url": url,
+                        "header": h.as_deref().map(header).transpose()?,
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                        "projects": projects,
+                    })),
+                )
+                .await?;
+            println!("added {} to {} ({})", s.name, o.name, s.auth);
+            if s.auth == "oauth" {
+                println!(
+                    "each person connects their account: anastroctl mcp connect {}",
+                    s.name
+                );
+            }
+        }
+        Cmd::Connect { name, no_open } => {
+            let s = server(session, flag, &name).await?;
+            let a: McpAuthorization = session
+                .call(
+                    None,
+                    Method::POST,
+                    &format!("/v1/mcp-servers/{}/connect", s.id),
+                    Some(&json!({})),
+                )
+                .await?;
+            println!(
+                "Open this to connect {} (it comes back to {}):\n{}",
+                s.name, a.redirect_uri, a.authorization_url
+            );
+            if !no_open {
+                open_browser(&a.authorization_url);
+            }
+        }
+        Cmd::Tools { name } => {
+            let s = server(session, flag, &name).await?;
+            let tools: Vec<McpTool> = session
+                .call(
+                    None,
+                    Method::GET,
+                    &format!("/v1/mcp-servers/{}/tools", s.id),
+                    None,
+                )
+                .await?;
+            for t in tools {
+                match t.description {
+                    Some(d) => println!("{:<40} {}", t.name, d.lines().next().unwrap_or_default()),
+                    None => println!("{}", t.name),
+                }
+            }
+        }
+        Cmd::Disconnect { name } => {
+            let s = server(session, flag, &name).await?;
+            session
+                .call::<Value>(
+                    None,
+                    Method::DELETE,
+                    &format!("/v1/mcp-servers/{}/connection", s.id),
+                    None,
+                )
+                .await?;
+            println!("disconnected from {}", s.name);
+        }
+        Cmd::Remove { name } => {
+            let s = server(session, flag, &name).await?;
+            session
+                .call::<Value>(
+                    None,
+                    Method::DELETE,
+                    &format!("/v1/mcp-servers/{}", s.id),
+                    None,
+                )
+                .await?;
+            println!("removed {}", s.name);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_headers() {
+        assert_eq!(
+            header("Authorization: Bearer k:1").unwrap(),
+            json!({ "name": "Authorization", "value": "Bearer k:1" })
+        );
+        assert!(header("Authorization").is_err());
+    }
+}
