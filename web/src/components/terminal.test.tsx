@@ -1,7 +1,11 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
 import { useUi } from "@/lib/store";
+import { fakeApi, machine } from "@/test/fake-api";
+import { Inspector } from "./inspector";
 import { Terminal, terminalUrl } from "./terminal";
+import { TooltipProvider } from "./ui/tooltip";
 
 // xterm needs a canvas; the test drives a stand-in with the same surface.
 const term = vi.hoisted(() => ({
@@ -40,6 +44,7 @@ vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
 class FakeSocket {
   static OPEN = 1;
   static last: FakeSocket;
+  static all: FakeSocket[] = [];
   readyState = 0;
   binaryType = "blob";
   sent: unknown[] = [];
@@ -48,6 +53,7 @@ class FakeSocket {
   onclose?: () => void;
   constructor(readonly url: string) {
     FakeSocket.last = this;
+    FakeSocket.all.push(this);
   }
   send(d: unknown) {
     this.sent.push(d);
@@ -61,7 +67,61 @@ class FakeSocket {
 beforeEach(() => {
   term.written = [];
   term.options = {};
+  FakeSocket.all = [];
   vi.stubGlobal("WebSocket", FakeSocket);
+  useUi.setState({ inspector: { tab: "term", machine: "m1" } });
+});
+
+const opened = (ws: FakeSocket) =>
+  act(() => {
+    ws.readyState = 1;
+    ws.onopen?.();
+  });
+
+test("the shell outlives its view, and ends when its thread is left", () => {
+  useUi.getState().showThread("t1");
+  const first = render(<Terminal machine="m1" thread="t1" />);
+  const ws = FakeSocket.last;
+  opened(ws);
+  first.unmount();
+  expect(ws.readyState).toBe(1);
+
+  render(<Terminal machine="m1" thread="t1" />);
+  expect(FakeSocket.all).toEqual([ws]);
+  expect(screen.getByTestId("terminal-status")).toHaveTextContent("connected");
+
+  act(() => useUi.getState().showThread("t2"));
+  expect(ws.readyState).toBe(3);
+});
+
+test("switching tabs or hiding the panel keeps the terminal's socket", async () => {
+  fakeApi({ "GET /v1/machines/:id": machine() });
+  useUi.setState({ panel: { open: true, width: 540 } });
+  useUi.getState().showThread("t1");
+  useUi.getState().inspect("term", "m1");
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  function Panel() {
+    return useUi((s) => s.panel.open) ? <Inspector /> : null;
+  }
+  render(
+    <QueryClientProvider client={qc}>
+      <TooltipProvider>
+        <Panel />
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
+  await screen.findByTestId("terminal-status");
+  expect(FakeSocket.all).toHaveLength(1);
+  opened(FakeSocket.last);
+
+  fireEvent.click(screen.getByRole("tab", { name: "Machine" }));
+  expect(screen.queryByTestId("terminal-status")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("tab", { name: "Terminal" }));
+  act(() => useUi.getState().togglePanel());
+  act(() => useUi.getState().togglePanel());
+  expect(await screen.findByTestId("terminal-status")).toHaveTextContent("connected");
+  expect(FakeSocket.all).toHaveLength(1);
+  expect(FakeSocket.last.readyState).toBe(1);
 });
 
 test("connects on the page's origin, resizes, types and prints", async () => {

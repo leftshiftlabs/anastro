@@ -18,6 +18,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { bashDetails, type RawEntry, items as toItems, type ToolCall } from "@/lib/entries";
 import { ago } from "@/lib/format";
 import { useUi } from "@/lib/store";
+import { closeTerminals } from "@/lib/terminals";
 import { rows as toRows } from "@/lib/turns";
 import { cn } from "@/lib/utils";
 
@@ -51,6 +52,13 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     const { tab, machine } = useUi.getState().inspector;
     if (attached.length > 0 && !attached.some((m) => m.id === machine)) inspect(tab, attached[0].id);
   }, [attached, inspector.machine, inspect]);
+  // A machine's shell lasts while it's attached and running, or in the panel.
+  useEffect(() => {
+    if (!machines.data) return;
+    const running = new Set(attached.filter((m) => m.state === "running").map((m) => m.id));
+    const shown = useUi.getState().inspector.machine;
+    closeTerminals((thread, machine) => thread !== threadId || running.has(machine) || machine === shown);
+  }, [machines.data, attached, threadId]);
 
   // When it started working, for "Working for 12s".
   const status = detail.data?.thread.status;

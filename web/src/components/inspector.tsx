@@ -269,6 +269,7 @@ function MachineTab({ machine: m }: { machine: Machine }) {
 
 function TerminalTab({ machine: m }: { machine: Machine }) {
   const act = useMachineAction();
+  const thread = useUi((s) => s.thread);
   if (m.state !== "running")
     return (
       <Empty>
@@ -284,5 +285,5 @@ function TerminalTab({ machine: m }: { machine: Machine }) {
         </div>
       </Empty>
     );
-  return <Terminal key={m.id} machine={m.id} />;
+  return <Terminal key={m.id} machine={m.id} thread={thread} />;
 }

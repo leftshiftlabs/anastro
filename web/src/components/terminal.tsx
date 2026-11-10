@@ -2,8 +2,9 @@ import { FitAddon } from "@xterm/addon-fit";
 import { type ITheme, Terminal as XTerm } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { RotateCw } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useUi } from "@/lib/store";
+import { terminalSession } from "@/lib/terminals";
 import { cn } from "@/lib/utils";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 
@@ -59,82 +60,145 @@ export function terminalTheme(el: HTMLElement | null, dark: boolean): ITheme {
 }
 
 /**
- * A login shell in a machine (§15.3), over apid's WebSocket: keystrokes go as
- * binary messages, resizes as `{"type":"resize"}` text, output comes back
- * binary. Drawn as T3 Code's terminal surface, in the `--terminal-*` colors.
+ * A login shell in a machine over apid's WebSocket: keystrokes go as binary
+ * messages, resizes as `{"type":"resize"}` text, output comes back binary.
+ * It and its xterm outlive the view that shows it (see `lib/terminals`).
  */
-export function Terminal({ machine }: { machine: string }) {
-  const el = useRef<HTMLDivElement>(null);
-  const term = useRef<XTerm>(null);
-  const [status, setStatus] = useState<Status>("connecting");
-  const [attempt, setAttempt] = useState(0);
-  const dark = useUi((s) => s.theme) === "dark";
+class Session {
+  readonly host = document.createElement("div");
+  readonly term: XTerm;
+  status: Status = "connecting";
+  private readonly fit = new FitAddon();
+  private ws?: WebSocket;
+  private readonly listeners = new Set<() => void>();
+  private readonly encoder = new TextEncoder();
 
-  useEffect(() => {
+  constructor(
+    private readonly machine: string,
+    parent: HTMLElement,
+  ) {
+    this.host.className = "h-full w-full";
+    parent.appendChild(this.host);
     const mono = getComputedStyle(document.documentElement).getPropertyValue("--font-mono").trim();
-    const t = new XTerm({
+    this.term = new XTerm({
       fontFamily: mono || "ui-monospace, monospace",
       fontSize: 12,
       lineHeight: 1.2,
       cursorBlink: true,
       scrollback: 5_000,
-      theme: terminalTheme(el.current, useUi.getState().theme === "dark"),
+      theme: terminalTheme(parent, useUi.getState().theme === "dark"),
     });
-    term.current = t;
-    const fit = new FitAddon();
-    t.loadAddon(fit);
-    t.open(el.current!);
-    try {
-      fit.fit();
-    } catch {
-      // Not laid out yet (hidden tab, tests): keep xterm's default size.
+    this.term.loadAddon(this.fit);
+    this.term.open(this.host);
+    this.refit();
+    this.term.onData((d) => {
+      if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(this.encoder.encode(d));
+    });
+    this.term.onResize(() => this.resize());
+    this.connect();
+  }
+
+  connect() {
+    if (this.ws) {
+      this.ws.onclose = null;
+      this.ws.close();
     }
-    setStatus("connecting");
-    const ws = new WebSocket(terminalUrl(machine, t.rows, t.cols));
+    this.set("connecting");
+    const ws = new WebSocket(terminalUrl(this.machine, this.term.rows, this.term.cols));
+    this.ws = ws;
     ws.binaryType = "arraybuffer";
-    const encoder = new TextEncoder();
-    const resize = () => {
-      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "resize", rows: t.rows, cols: t.cols }));
-    };
     ws.onopen = () => {
-      setStatus("open");
-      resize();
-      t.focus();
+      this.set("open");
+      this.resize();
+      if (this.host.isConnected) this.term.focus();
     };
-    ws.onmessage = (e) => t.write(typeof e.data === "string" ? e.data : new Uint8Array(e.data as ArrayBuffer));
-    ws.onclose = () => setStatus("closed");
-    const input = t.onData((d) => {
-      if (ws.readyState === WebSocket.OPEN) ws.send(encoder.encode(d));
-    });
-    const resized = t.onResize(resize);
-    const observer =
-      typeof ResizeObserver === "undefined"
-        ? undefined
-        : new ResizeObserver(() => {
-            try {
-              fit.fit();
-            } catch {
-              // Detached while resizing.
-            }
-          });
-    observer?.observe(el.current!);
+    ws.onmessage = (e) => this.term.write(typeof e.data === "string" ? e.data : new Uint8Array(e.data as ArrayBuffer));
+    ws.onclose = () => this.set("closed");
+  }
+
+  /** Show it in `parent`, sized to it. */
+  attach(parent: HTMLElement) {
+    if (this.host.parentElement !== parent) parent.appendChild(this.host);
+    this.refit();
+    if (this.status === "open") this.term.focus();
+  }
+
+  detach() {
+    this.host.remove();
+  }
+
+  refit() {
+    try {
+      this.fit.fit();
+    } catch {
+      // Not laid out yet (hidden tab, tests): keep xterm's size.
+    }
+  }
+
+  subscribe = (fn: () => void) => {
+    this.listeners.add(fn);
+    return () => void this.listeners.delete(fn);
+  };
+
+  /** Ended (its thread left, or its machine gone) while a view may still show it. */
+  disposed = false;
+
+  dispose() {
+    if (this.ws) {
+      this.ws.onclose = null;
+      this.ws.close();
+    }
+    this.term.dispose();
+    this.host.remove();
+    this.disposed = true;
+    this.set("closed");
+  }
+
+  private set(status: Status) {
+    this.status = status;
+    for (const fn of this.listeners) fn();
+  }
+
+  private resize() {
+    if (this.ws?.readyState === WebSocket.OPEN)
+      this.ws.send(JSON.stringify({ type: "resize", rows: this.term.rows, cols: this.term.cols }));
+  }
+}
+
+const idle = () => () => {};
+
+/**
+ * A machine's shell on a thread (§15.3), drawn as T3 Code's terminal surface
+ * in the `--terminal-*` colors. Unmounting it (another tab, the panel hidden)
+ * keeps the shell; showing it again picks it up where it was.
+ */
+export function Terminal({ machine, thread }: { machine: string; thread?: string }) {
+  const el = useRef<HTMLDivElement>(null);
+  const [session, setSession] = useState<Session | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const status = useSyncExternalStore(session?.subscribe ?? idle, () => session?.status ?? "connecting");
+  const dark = useUi((s) => s.theme) === "dark";
+
+  useEffect(() => {
+    const parent = el.current!;
+    const s = terminalSession(thread, machine, () => new Session(machine, parent));
+    s.attach(parent);
+    setSession(s);
+    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(() => s.refit());
+    observer?.observe(parent);
     return () => {
       observer?.disconnect();
-      input.dispose();
-      resized.dispose();
-      ws.close();
-      t.dispose();
-      term.current = null;
+      s.detach();
     };
-  }, [machine, attempt]);
+  }, [machine, thread, attempt]);
 
   // Follow the app's theme, once the page has its new colors.
   useEffect(() => {
     const frame = requestAnimationFrame(() => {
-      if (term.current) term.current.options.theme = terminalTheme(el.current, dark);
+      if (session) session.term.options.theme = terminalTheme(el.current, dark);
     });
     return () => cancelAnimationFrame(frame);
-  }, [dark]);
+  }, [dark, session]);
 
   return (
     <div
@@ -169,7 +233,7 @@ export function Terminal({ machine }: { machine: string }) {
                       type="button"
                       aria-label="Reconnect"
                       className="p-1 text-foreground/90 transition-colors hover:bg-accent"
-                      onClick={() => setAttempt((n) => n + 1)}
+                      onClick={() => (session?.disposed ? setAttempt((n) => n + 1) : session?.connect())}
                     />
                   }
                 >
