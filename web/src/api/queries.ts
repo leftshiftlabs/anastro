@@ -158,7 +158,6 @@ export const inferenceUsageQuery = (org: string, all: boolean) =>
     queryFn: () => call(api.GET("/v1/inference/usage", { params: { query: { org, all } } })),
     retry: false,
   });
-||||||| parent of 6d4c652 (Add machine diff, files and history queries, and diff scopes from a thread's calls)
 
 /** The machine's snapshots, newest first (§14.8); `head` keys it, so a new checkpoint asks again. */
 export const machineHistoryQuery = (id: string, head?: string | null) =>

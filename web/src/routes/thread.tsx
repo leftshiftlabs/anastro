@@ -15,7 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/ui/menu";
 import { Rows } from "@/components/ui/skeleton";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
-import { type RawEntry, items as toItems, type ToolCall } from "@/lib/entries";
+import { bashDetails, type RawEntry, items as toItems, type ToolCall } from "@/lib/entries";
 import { ago } from "@/lib/format";
 import { useUi } from "@/lib/store";
 import { rows as toRows } from "@/lib/turns";
@@ -42,7 +42,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   const live = useThreadEvents(threadId, after?.entry, after !== undefined && detail.data?.thread.status !== "archived");
 
   // Show an attached machine in the inspector when nothing else is.
-  const { inspector, inspect, panel, setPanel } = useUi();
+  const { inspector, inspect, inspectDiff, panel, setPanel } = useUi();
   useEffect(() => {
     if (attached.length > 0 && !attached.some((m) => m.id === inspector.machine)) inspect(inspector.tab, attached[0].id);
   }, [attached, inspector.machine, inspector.tab, inspect]);
@@ -141,7 +141,8 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   const openDiff = (c: ToolCall) => {
     const ref = String(c.args.machine ?? "");
     const m = byName.get(ref) ?? attached.find((x) => x.id === ref);
-    if (m) inspect("diff", m.id);
+    const details = bashDetails(c);
+    if (m && details?.fs_before) inspectDiff(m.id, { from: details.fs_before, to: details.fs_after ?? undefined });
   };
   const actions = archived
     ? { openDiff }
