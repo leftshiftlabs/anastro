@@ -1,5 +1,5 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { Approval } from "@/api/types";
 import { useUi } from "@/lib/store";
 import { FakeEventSource, fakeApi, machine, renderApp, signedIn, thread } from "@/test/fake-api";
@@ -67,9 +67,10 @@ beforeEach(() => {
   vi.stubGlobal("confirm", () => true);
 });
 
-function setup(status: "idle" | "running" | "waiting" = "waiting", machines = [machine()]) {
+function setup(status: "idle" | "running" | "waiting" = "waiting", machines = [machine()], more: Record<string, unknown> = {}) {
   return fakeApi({
     ...signedIn,
+    ...more,
     "GET /v1/threads/:id": thread({ status }, { pending_approvals: [approval] }),
     "GET /v1/threads/:id/entries": entries,
     "GET /v1/machines": (c: { query: URLSearchParams }) => (c.query.get("thread") ? machines : []),
@@ -191,6 +192,56 @@ test("the panel opens on the thread as it was left; a drag keeps its width when 
   fireEvent.pointerUp(handle, { clientX: 900, pointerId: 1 });
   expect(useUi.getState().threads.t1.width).toBe(700);
   expect(JSON.parse(localStorage.getItem("anastro.ui")!).state.threads.t1).toMatchObject({ tab: "files", machine: "m1", files: { m1: "src/main.rs" }, width: 700 });
+});
+
+describe("a run that ends with changes opens the Diff tab", () => {
+  const change = (path: string) => ({ path, change: "modified", kind: "file", content: true });
+  async function run(files: number, during?: () => void) {
+    const api = setup("running", [machine()], {
+      "GET /v1/machines/:id/diff": { from: "a91c0ffee123456", to: "fs_3", changes: Array.from({ length: files }, (_, i) => change(`f${i}.ts`)), diff: "" },
+    });
+    renderApp("/projects/p1/threads/t1");
+    await screen.findByText("The auth test fails ~1 in 10");
+    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+    await waitFor(() => expect(useUi.getState().inspector).toEqual({ tab: "machine", machine: "m1" }));
+    const events = FakeEventSource.instances[0];
+    during?.();
+    act(() => {
+      events.emit("entry", { conversation_id: 1, entry: { id: 5, kind: "pi.user", model: [{ role: "user", content: "now fix it" }] } });
+      events.emit("entry", {
+        conversation_id: 1,
+        entry: { id: 6, kind: "pi.assistant", model: [{ role: "assistant", content: [{ type: "toolCall", id: "c2", name: "bash", arguments: { machine: "auth-repro", command: "sed -i s/a/b/ *.ts" } }] }] },
+      });
+      events.emit("entry", {
+        conversation_id: 1,
+        entry: { id: 7, kind: "pi.tool-result", model: [{ role: "toolResult", toolCallId: "c2", toolName: "bash", content: [], details: { exit_code: 0, fs_before: "a91c0ffee123456", fs_after: "fs_3" } }] },
+      });
+    });
+    act(() => events.emit("status", { status: "idle", conversation_id: 1, pending_approvals: [], branches: [] }));
+    return api;
+  }
+
+  test("of 3 files or more, at the machine's latest turn", async () => {
+    const api = await run(3);
+    await waitFor(() => expect(useUi.getState().inspector).toEqual({ tab: "diff", machine: "m1" }));
+    expect(useUi.getState().panel.open).toBe(true);
+    expect(useUi.getState().diff).toBeUndefined();
+    expect(api.find("GET", "/v1/machines/m1/diff")[0].query.toString()).toBe("from=a91c0ffee123456&to=fs_3");
+  });
+
+  test("not for a small change", async () => {
+    const api = await run(2);
+    await waitFor(() => expect(api.find("GET", "/v1/machines/m1/diff")).toHaveLength(1));
+    expect(useUi.getState().inspector.tab).toBe("machine");
+  });
+
+  test("not when you hid the panel during the run", async () => {
+    const api = await run(3, () => act(() => useUi.getState().togglePanel()));
+    await waitFor(() => expect(api.find("GET", "/v1/machines/m1/diff")).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(useUi.getState().panel.open).toBe(false);
+    expect(useUi.getState().inspector.tab).toBe("machine");
+  });
 });
 
 test("queued messages wait under the log, and can be sent now or removed", async () => {

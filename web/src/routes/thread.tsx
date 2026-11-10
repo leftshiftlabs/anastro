@@ -17,6 +17,7 @@ import { Rows } from "@/components/ui/skeleton";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { bashDetails, type RawEntry, items as toItems, type ToolCall } from "@/lib/entries";
 import { ago } from "@/lib/format";
+import { useProactiveDiff } from "@/lib/proactive-diff";
 import { useUi } from "@/lib/store";
 import { closeTerminals } from "@/lib/terminals";
 import { rows as toRows } from "@/lib/turns";
@@ -43,15 +44,15 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   const live = useThreadEvents(threadId, after?.entry, after !== undefined && detail.data?.thread.status !== "archived");
 
   // The panel as this thread left it; then an attached machine in it when it shows none of them.
-  const { inspector, inspect, inspectDiff, panel, setPanel, showThread } = useUi();
+  const { inspector, showMachine, inspectDiff, panel, setPanel, showThread } = useUi();
   useEffect(() => {
     showThread(threadId);
     return () => showThread(undefined);
   }, [threadId, showThread]);
   useEffect(() => {
-    const { tab, machine } = useUi.getState().inspector;
-    if (attached.length > 0 && !attached.some((m) => m.id === machine)) inspect(tab, attached[0].id);
-  }, [attached, inspector.machine, inspect]);
+    const { machine } = useUi.getState().inspector;
+    if (attached.length > 0 && !attached.some((m) => m.id === machine)) showMachine(attached[0].id);
+  }, [attached, inspector.machine, showMachine]);
   // A machine's shell lasts while it's attached and running, or in the panel.
   useEffect(() => {
     if (!machines.data) return;
@@ -62,6 +63,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
 
   // When it started working, for "Working for 12s".
   const status = detail.data?.thread.status;
+  useProactiveDiff(threadId, status, entries.data?.entries, attached);
   const since = useRef<number | undefined>(undefined);
   if (status && busy(status)) since.current ??= Date.now();
   else since.current = undefined;

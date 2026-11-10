@@ -47,11 +47,20 @@ type Ui = {
   /** The file open in the Files tab, per machine. */
   files: Record<string, string | undefined>;
   drafts: Record<string, string>;
+  /** Counts your choices in the panel, so an automatic one can yield to a later one of yours (T3 Code's revisions). */
+  actions: number;
   setOrg(org: string): void;
   setTheme(theme: "dark" | "light"): void;
   /** Show a thread's panel (none: the panel outside threads) as it was left. */
   showThread(thread?: string): void;
   inspect(tab: InspectorTab, machine?: string): void;
+  /** Show a machine on the tab the panel is on, not as a choice of yours. */
+  showMachine(machine: string): void;
+  /**
+   * Open the Diff tab at a machine's latest turn, not as a choice of yours,
+   * unless you've made one since `actions` was read. Whether it did.
+   */
+  proposeDiff(machine: string, actions: number): boolean;
   /** Show a tab, or hide the panel when it shows that tab already (T3 Code's mod+D and mod+J). */
   toggleTab(tab: InspectorTab): void;
   /** Open the Diff tab on a machine at `{from, to}` (and scroll to `path`), or at its latest turn without one. */
@@ -82,17 +91,25 @@ function restore(p: ThreadPanel | undefined): Shown & { width: number } {
 
 export const useUi = create<Ui>()(
   persist(
-    (set) => {
-      // Every change to the panel is kept for the thread it's on.
-      const update = (fn: (s: Ui) => Partial<Ui>) =>
+    (set, get) => {
+      // Every change to the panel is kept for the thread it's on; yours are counted.
+      const update = (fn: (s: Ui) => Partial<Ui>, yours = true) =>
         set((s) => {
           const n = { ...s, ...fn(s) };
           const kept: ThreadPanel = { ...n.inspector, diff: n.diff, files: n.files, width: n.panel.width };
-          return { inspector: n.inspector, diff: n.diff, files: n.files, panel: n.panel, threads: { ...s.threads, [s.thread ?? ""]: kept } };
+          return {
+            inspector: n.inspector,
+            diff: n.diff,
+            files: n.files,
+            panel: n.panel,
+            threads: { ...s.threads, [s.thread ?? ""]: kept },
+            actions: s.actions + (yours ? 1 : 0),
+          };
         });
       return {
         theme: "dark",
         threads: {},
+        actions: 0,
         inspector: { tab: "machine" },
         panel: { open: true, width: PANEL_WIDTH },
         diffPrefs: { layout: "stacked", wrap: false, tree: false },
@@ -108,6 +125,12 @@ export const useUi = create<Ui>()(
           }),
         inspect: (tab, machine) =>
           update((s) => ({ inspector: { tab, machine: machine ?? s.inspector.machine }, panel: { ...s.panel, open: true } })),
+        showMachine: (machine) => update((s) => ({ inspector: { ...s.inspector, machine } }), false),
+        proposeDiff: (machine, actions) => {
+          if (get().actions !== actions) return false;
+          update((s) => ({ inspector: { tab: "diff", machine }, panel: { ...s.panel, open: true }, diff: undefined }), false);
+          return true;
+        },
         toggleTab: (tab) =>
           update((s) =>
             s.panel.open && s.inspector.tab === tab
@@ -131,8 +154,9 @@ export const useUi = create<Ui>()(
         setDiff: (diff) => update(() => ({ diff })),
         setFile: (machine, path) => update((s) => ({ files: { ...s.files, [machine]: path } })),
         setDiffPrefs: (prefs) => set((s) => ({ diffPrefs: { ...s.diffPrefs, ...prefs } })),
-        setPanel: (panel) => update((s) => ({ panel: { ...s.panel, ...panel } })),
-        togglePanel: () => set((s) => ({ panel: { ...s.panel, open: !s.panel.open } })),
+        // A width is how you like the panel, not a choice of what it shows.
+        setPanel: (panel) => update((s) => ({ panel: { ...s.panel, ...panel } }), "open" in panel),
+        togglePanel: () => update((s) => ({ panel: { ...s.panel, open: !s.panel.open } })),
         setDraft: (key, text) =>
           set((s) => {
             const drafts = { ...s.drafts };
