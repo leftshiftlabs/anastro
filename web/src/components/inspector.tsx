@@ -2,9 +2,9 @@
 // and PanelLayoutControls (MIT; see THIRD_PARTY_NOTICES.md).
 import { useQuery } from "@tanstack/react-query";
 import { FileDiff, Files, Hexagon, PanelRightIcon, type LucideIcon, TerminalSquare } from "lucide-react";
-import { lazy, type ReactNode, Suspense, useEffect, useState } from "react";
+import { lazy, type ReactNode, Suspense, useEffect, useEffectEvent, useState } from "react";
 import { useMachineAction } from "@/api/machines";
-import { machineQuery, membersQuery, projectsQuery } from "@/api/queries";
+import { machineQuery, machinesQuery, membersQuery, projectsQuery } from "@/api/queries";
 import type { Machine } from "@/api/types";
 import { type InspectorTab, useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
@@ -121,39 +121,80 @@ function PanelTab({ tab, active, onSelect }: { tab: (typeof INSPECTOR_TABS)[numb
   );
 }
 
-/** T3 Code's "Open a surface": the tabs, by letter, while no machine is selected. */
+// Letters are the open dialog's or menu's while one is (T3 Code's launcher).
+const SHORTCUT_BLOCKING_LAYERS = [
+  '[data-slot="dialog-popup"]',
+  '[data-slot="alert-dialog-popup"]',
+  '[data-slot="command-dialog-popup"]',
+  '[data-slot="menu-popup"]',
+  '[data-slot="select-popup"]',
+  '[data-slot="popover-popup"]',
+  '[data-slot="combobox-popup"]',
+  '[data-slot="autocomplete-popup"]',
+].join(",");
+
+/** Which of the thread's machines a tab can show first, and why it can't when none. */
+const SURFACE_NEEDS: Record<InspectorTab, { fits: (m: Machine) => boolean; hint: string }> = {
+  diff: { fits: (m) => !!m.workspace, hint: "Available for a machine with a workspace." },
+  files: { fits: (m) => !!m.workspace, hint: "Available for a machine with a workspace." },
+  term: { fits: (m) => m.state === "running", hint: "Available when a machine is running." },
+  machine: { fits: () => true, hint: "Available when the thread has a machine." },
+};
+
+// Module-level, so React runs it on mount and unmount only; the composer keeps a caret it has.
+function focusOnMount(node: HTMLDivElement | null) {
+  if (node && !typingIn(document.activeElement)) node.focus();
+}
+
+/**
+ * T3 Code's "Open a surface": the tabs, by letter, while no machine is
+ * selected; each opens on the first of the thread's machines it can show,
+ * and is greyed out, saying why, while none.
+ */
 function RightPanelEmptyState() {
   const inspect = useUi((s) => s.inspect);
   const tab = useUi((s) => s.inspector.tab);
+  const thread = useUi((s) => s.thread);
+  const machines = useQuery({ ...machinesQuery({ thread: thread ?? "" }), enabled: !!thread });
+  const live = (machines.data ?? []).filter((m) => m.state !== "destroyed");
+  const actions = INSPECTOR_TABS.map((t) => {
+    const m = live.find(SURFACE_NEEDS[t.id].fits);
+    return { ...t, available: !!m, open: () => inspect(t.id, m?.id) };
+  });
+  const available = actions.filter((a) => a.available);
   const [highlight, setHighlight] = useState(-1);
+  const highlighted = available.length === 0 ? -1 : Math.min(highlight, available.length - 1);
+  const shortcut = useEffectEvent((e: KeyboardEvent) => {
+    if (e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
+    const a = available.find((x) => x.key.toLowerCase() === e.key.toLowerCase());
+    if (!a || document.querySelector(SHORTCUT_BLOCKING_LAYERS)) return;
+    if (typingIn(e.composedPath()[0] ?? e.target)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    a.open();
+  });
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (typingIn(e.composedPath()[0] ?? e.target)) return;
-      const t = INSPECTOR_TABS.find((x) => x.key.toLowerCase() === e.key.toLowerCase());
-      if (!t) return;
-      e.preventDefault();
-      inspect(t.id);
-    };
+    const onKey = (e: KeyboardEvent) => shortcut(e);
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [inspect]);
-  const n = INSPECTOR_TABS.length;
+  }, []);
+  const n = available.length;
   return (
     <div
+      ref={focusOnMount}
       tabIndex={0}
       aria-label="Open a surface"
       onKeyDown={(e) => {
-        if (e.metaKey || e.ctrlKey || e.altKey) return;
+        if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || n === 0) return;
         if (e.key === "ArrowDown" || e.key === "ArrowRight") {
           e.preventDefault();
-          setHighlight((highlight + 1) % n);
+          setHighlight((highlighted + 1) % n);
         } else if (e.key === "ArrowUp" || e.key === "ArrowLeft") {
           e.preventDefault();
-          setHighlight(highlight === -1 ? n - 1 : (highlight - 1 + n) % n);
-        } else if (e.key === "Enter" && e.target === e.currentTarget && highlight !== -1) {
+          setHighlight(highlighted === -1 ? n - 1 : (highlighted - 1 + n) % n);
+        } else if (e.key === "Enter" && e.target === e.currentTarget && highlighted !== -1) {
           e.preventDefault();
-          inspect(INSPECTOR_TABS[highlight].id);
+          available[highlighted].open();
         }
       }}
       className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-6 pb-(--workspace-topbar-height) outline-none"
@@ -161,29 +202,47 @@ function RightPanelEmptyState() {
       <div className="w-full max-w-xs py-6">
         <h3 className="mb-3 text-center font-medium text-foreground text-sm">Open a surface</h3>
         <div className="flex flex-col gap-0.5">
-          {INSPECTOR_TABS.map((t, i) => {
-            const Icon = t.icon;
-            return (
+          {actions.map((a) => {
+            const Icon = a.icon;
+            const i = available.indexOf(a);
+            return a.available ? (
               <div
-                key={t.id}
+                key={a.id}
                 className="group relative"
                 onMouseEnter={() => setHighlight(i)}
                 onMouseLeave={() => setHighlight((h) => (h === i ? -1 : h))}
               >
                 <button
                   type="button"
-                  onClick={() => inspect(t.id)}
-                  aria-pressed={tab === t.id}
+                  onClick={a.open}
+                  aria-pressed={tab === a.id}
                   className={cn(
                     "flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-2.5 text-left text-sm transition-colors group-hover:bg-accent/60",
-                    highlight === i && "bg-accent/60",
+                    highlighted === i && "bg-accent/60",
                   )}
                 >
                   <Icon className="size-4 shrink-0" />
-                  <span className="min-w-0 flex-1 truncate">{t.label}</span>
-                  <Kbd>{t.key}</Kbd>
+                  <span className="min-w-0 flex-1 truncate">{a.label}</span>
+                  <Kbd>{a.key}</Kbd>
                 </button>
               </div>
+            ) : (
+              <Tooltip key={a.id}>
+                <TooltipTrigger
+                  render={
+                    <div
+                      tabIndex={0}
+                      aria-disabled="true"
+                      className="flex h-8 w-full cursor-default items-center gap-2.5 rounded-(--control-radius) px-2.5 text-left text-sm opacity-50"
+                    />
+                  }
+                >
+                  <Icon className="size-4 shrink-0" />
+                  <span className="min-w-0 flex-1 truncate">{a.label}</span>
+                  <Kbd>{a.key}</Kbd>
+                </TooltipTrigger>
+                <TooltipPopup side="top">{SURFACE_NEEDS[a.id].hint}</TooltipPopup>
+              </Tooltip>
             );
           })}
         </div>

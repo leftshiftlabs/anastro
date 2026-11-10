@@ -66,16 +66,45 @@ beforeEach(() => {
   useUi.setState({ panel: { open: true, width: 540 }, diff: undefined, files: {}, diffPrefs: { layout: "stacked", wrap: false, tree: false } });
 });
 
-test("with no machine, the tabs and an empty state that opens them", async () => {
-  useUi.setState({ inspector: { tab: "machine" } });
+test("with no machine, the tabs and a focused empty state that opens them on the thread's machines", async () => {
+  fakeApi({ "GET /v1/machines": [machine({ state: "running", workspace: "w1" })] });
+  useUi.setState({ thread: "t1", inspector: { tab: "machine" } });
   renderInspector();
   expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["Diff", "Files", "Terminal", "Machine"]);
   expect(screen.getByRole("tab", { name: "Machine" })).toHaveAttribute("aria-selected", "true");
-  expect(screen.getByText("Open a surface")).toBeInTheDocument();
-  fireEvent.click(within(screen.getByLabelText("Open a surface")).getByRole("button", { name: /Files/ }));
-  expect(useUi.getState().inspector.tab).toBe("files");
+  const launcher = screen.getByLabelText("Open a surface");
+  expect(launcher).toHaveFocus();
+  fireEvent.click(await within(launcher).findByRole("button", { name: /Files/ }));
+  expect(useUi.getState().inspector).toEqual({ tab: "files", machine: "m1" });
+
+  act(() => useUi.setState({ inspector: { tab: "machine" } }));
   fireEvent.keyDown(window, { key: "t", code: "KeyT" });
-  expect(useUi.getState().inspector.tab).toBe("term");
+  expect(useUi.getState().inspector).toEqual({ tab: "term", machine: "m1" });
+});
+
+test("the empty state's letters wait while a menu is open, and greys out what no machine can show", async () => {
+  fakeApi({ "GET /v1/machines": [machine({ state: "stopped", workspace: null })] });
+  useUi.setState({ thread: "t1", inspector: { tab: "machine" } });
+  renderInspector();
+  const launcher = screen.getByLabelText("Open a surface");
+  await within(launcher).findByRole("button", { name: /Machine/ });
+  for (const label of ["Diff", "Files", "Terminal"]) {
+    expect(within(launcher).queryByRole("button", { name: new RegExp(label) })).not.toBeInTheDocument();
+    expect(within(launcher).getByText(label).closest("[aria-disabled]")).toHaveAttribute("aria-disabled", "true");
+  }
+  fireEvent.focus(within(launcher).getByText("Terminal").closest("[aria-disabled]")!);
+  expect(await screen.findByText("Available when a machine is running.")).toBeInTheDocument();
+  fireEvent.keyDown(window, { key: "t", code: "KeyT" });
+  expect(useUi.getState().inspector).toEqual({ tab: "machine" });
+
+  const menu = document.createElement("div");
+  menu.dataset.slot = "menu-popup";
+  document.body.append(menu);
+  fireEvent.keyDown(window, { key: "m", code: "KeyM" });
+  expect(useUi.getState().inspector).toEqual({ tab: "machine" });
+  menu.remove();
+  fireEvent.keyDown(window, { key: "m", code: "KeyM" });
+  expect(useUi.getState().inspector).toEqual({ tab: "machine", machine: "m1" });
 });
 
 test("mod+D toggles the diff, mod+J the terminal, mod+Alt+B hides and shows the panel; not while typing", () => {
