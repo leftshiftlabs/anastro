@@ -144,6 +144,29 @@ impl Ch {
             .map(drop)
     }
 
+    /// Save the paused VM, its devices' state and its memory, into `dir`
+    /// (§9.6). No timeout: the memory takes what the disk takes.
+    pub async fn snapshot(&self, dir: &Path) -> anyhow::Result<()> {
+        let body = serde_json::to_vec(
+            &serde_json::json!({ "destination_url": format!("file://{}", dir.display()) }),
+        )?;
+        self.send(Method::PUT, "vm.snapshot", Some(body))
+            .await
+            .context("cloud-hypervisor vm.snapshot")
+            .map(drop)
+    }
+
+    /// The VM [`Ch::snapshot`] saved in `dir`, paused.
+    pub async fn restore(&self, dir: &Path) -> anyhow::Result<()> {
+        let body = serde_json::to_vec(
+            &serde_json::json!({ "source_url": format!("file://{}", dir.display()) }),
+        )?;
+        self.send(Method::PUT, "vm.restore", Some(body))
+            .await
+            .context("cloud-hypervisor vm.restore")
+            .map(drop)
+    }
+
     async fn put(&self, action: &str) -> anyhow::Result<()> {
         self.call(Method::PUT, action, None).await.map(drop)
     }
@@ -377,6 +400,33 @@ pub mod mock {
                                 vm.config = None;
                             }
                             "vmm.shutdown" => {}
+                            // The config stands in for the state and memory.
+                            "vm.snapshot" => {
+                                if vm.state != "Paused" {
+                                    return Err((
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        "the VM isn't paused".to_owned(),
+                                    ));
+                                }
+                                let dir = file_url(&body, "destination_url")?;
+                                let config = serde_json::to_vec(&vm.config).unwrap();
+                                std::fs::write(dir.join("config.json"), config).map_err(|e| {
+                                    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                                })?;
+                            }
+                            "vm.restore" => {
+                                let dir = file_url(&body, "source_url")?;
+                                let config: VmConfig = std::fs::read(dir.join("config.json"))
+                                    .ok()
+                                    .and_then(|b| serde_json::from_slice(&b).ok())
+                                    .ok_or((
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        "no snapshot".to_owned(),
+                                    ))?;
+                                on_boot(&config);
+                                vm.config = Some(config);
+                                vm.state = "Paused".into();
+                            }
                             other => return Err((StatusCode::NOT_FOUND, other.to_owned())),
                         }
                         Ok::<_, (StatusCode, String)>(StatusCode::NO_CONTENT)
@@ -400,6 +450,16 @@ pub mod mock {
         v[field]
             .as_str()
             .and_then(|u| u.strip_prefix("unix:"))
+            .map(PathBuf::from)
+            .ok_or((StatusCode::BAD_REQUEST, format!("no {field}")))
+    }
+
+    fn file_url(body: &str, field: &str) -> Result<PathBuf, (StatusCode, String)> {
+        let v: serde_json::Value =
+            serde_json::from_str(body).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        v[field]
+            .as_str()
+            .and_then(|u| u.strip_prefix("file://"))
             .map(PathBuf::from)
             .ok_or((StatusCode::BAD_REQUEST, format!("no {field}")))
     }

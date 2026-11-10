@@ -728,9 +728,12 @@ in
     systemd.services.anastro-hostagent = {
       description = "Anastro host agent";
       wants = [ "network-online.target" ];
+      # Stopped before dwfsd, which still checkpoints and unmounts the
+      # workspaces of machines it saves as the host goes down (§9.6).
       after = [
         "network-online.target"
         "nftables.service"
+        "anastro-dwfsd.service"
       ];
       unitConfig.StartLimitIntervalSec = 0;
       path = [
@@ -755,6 +758,8 @@ in
       };
       serviceConfig = {
         ExecStart = "${anastrod} hostagent";
+        # Saving every machine's memory to vm_disk at a reboot.
+        TimeoutStopSec = 300;
         # vm_disk and the caps: rendered by machined.
         EnvironmentFile = "${runDir}/hostagent.env";
         Slice = "workloads.slice";

@@ -225,7 +225,7 @@ impl Rollout {
         }
         let only = || {
             println!(
-                "{node}: the cluster's only node: its machines have nowhere to move, so it isn't drained"
+                "{node}: the cluster's only node: its machines have nowhere to move, so they're saved across the reboot and restored after"
             );
             Ok(Drained::No)
         };

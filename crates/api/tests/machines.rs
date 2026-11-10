@@ -755,6 +755,45 @@ async fn a_lost_host_interrupts_its_commands_and_its_machines_move(pool: PgPool)
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn the_only_host_is_waited_for_not_lost(pool: PgPool) {
+    let c = Cluster::new(pool, None).await;
+    let cp1 = cp_node(&c.db, "cp1").await;
+    let host = c.host("cp1", &cp1).await;
+    let m = c.create(json!({ "name": "m" })).await;
+    c.pass().await;
+    host.heartbeat().await.unwrap();
+    host.heartbeat().await.unwrap();
+    assert_eq!(c.machine(&m["id"]).await["state"], "running");
+
+    // Rebooting, past lost_after: nowhere else could take its machines.
+    host.kill();
+    sqlx::query("update machines.hosts set last_heartbeat = now() - interval '10 minutes'")
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let pass = c.pass().await;
+    assert_eq!(pass.hosts.len(), 1);
+    assert_eq!(pass.hosts[0].state, "unreachable");
+    assert!(pass.hosts[0].machines.is_empty());
+    c.pass().await;
+    let got = c.machine(&m["id"]).await;
+    assert_eq!(
+        (got["node"].as_str(), got["state"].as_str()),
+        (Some("cp1"), Some("running"))
+    );
+    assert_eq!(c.events("machine.host_lost").await, 0);
+
+    // Back, it's still asked to run it.
+    host.revive();
+    let hb = host.heartbeat().await.unwrap();
+    assert!(
+        hb.desired
+            .iter()
+            .any(|d| d.machine_id.to_string() == m["id"].as_str().unwrap())
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn cordons_capacity_failures_and_idle_machines(pool: PgPool) {
     let c = Cluster::new(pool, None).await;
     let cp1 = cp_node(&c.db, "cp1").await;

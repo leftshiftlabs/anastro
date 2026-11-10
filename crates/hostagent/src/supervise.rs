@@ -52,6 +52,11 @@ impl Supervisor {
                     .arg(format!("--slice={slice}"))
                     .args(["--collect", "--quiet"])
                     .args(["--property=KillMode=mixed", "--property=TimeoutStopSec=20"]);
+                // Stopped after the host agent, which saves the machines
+                // first when the host goes down (§9.6).
+                if let Some(me) = own_unit() {
+                    cmd.arg(format!("--property=Before={me}"));
+                }
                 if unit.sandboxed {
                     for p in [
                         "NoNewPrivileges=yes",
@@ -200,6 +205,18 @@ async fn alive(pid: u32) -> bool {
         .output()
         .await
         .is_ok_and(|o| o.status.success())
+}
+
+/// The systemd unit this process runs in, from its cgroup.
+fn own_unit() -> Option<String> {
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    cgroup
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))?
+        .rsplit('/')
+        .next()
+        .filter(|u| u.ends_with(".service"))
+        .map(str::to_owned)
 }
 
 #[cfg(test)]

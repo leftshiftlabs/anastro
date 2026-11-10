@@ -48,6 +48,8 @@ const GUEST_READY: Duration = Duration::from_secs(120);
 /// How long a guest has to power off when asked, before it's stopped.
 const GRACE: Duration = Duration::from_secs(20);
 const RECORD: &str = "machine.json";
+/// Where a machine saved across a reboot keeps its VM (§9.6).
+const SAVED: &str = "saved";
 /// Longest a guest connection that ended waits to learn whether the live
 /// move under way went through.
 const MOVE_SETTLES: Duration = Duration::from_secs(120);
@@ -153,6 +155,21 @@ pub(crate) struct Record {
     /// Live-moved away by this attempt: it runs elsewhere now.
     #[serde(default)]
     pub(crate) moved_out: Option<Uuid>,
+    /// Saved across a reboot (§9.6): its next start restores the VM in
+    /// `saved/` rather than booting it.
+    #[serde(default)]
+    pub(crate) saved: Option<Saved>,
+}
+
+/// What a saved VM was, to restore it only into what it left.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Saved {
+    /// What it was booted with.
+    pub(crate) spec: MachineSpec,
+    /// Its guest image's root filesystem, which the guest goes on reading.
+    pub(crate) rootfs: PathBuf,
+    /// The Cloud Hypervisor that saved it.
+    pub(crate) hypervisor: String,
 }
 
 impl Record {
@@ -380,6 +397,8 @@ pub struct Manager {
     secrets: std::sync::OnceLock<Arc<crate::secrets::Delivery>>,
     /// How a live move reaches its target (§9.6), once there's an endpoint.
     dialer: std::sync::OnceLock<Arc<dyn crate::migrate::Dial>>,
+    /// The host is going down, its machines saved: nothing starts again.
+    stopping: AtomicBool,
 }
 
 impl Manager {
@@ -395,6 +414,7 @@ impl Manager {
             net_lock: tokio::sync::Mutex::new(()),
             secrets: std::sync::OnceLock::new(),
             dialer: std::sync::OnceLock::new(),
+            stopping: AtomicBool::new(false),
         });
         #[cfg(target_os = "linux")]
         if let Some(net) = &manager.settings.net {
@@ -563,6 +583,9 @@ impl Manager {
     /// Move toward `desired`, in the background: a machine busy with an
     /// operation is looked at again on the next heartbeat.
     pub fn converge(self: &Arc<Self>, desired: Vec<DesiredMachine>) {
+        if self.stopping.load(Ordering::Relaxed) {
+            return;
+        }
         let mut machines = self.machines.lock().expect("machines");
         let wanted: std::collections::HashSet<Uuid> =
             desired.iter().map(|d| d.machine_id).collect();
@@ -585,6 +608,7 @@ impl Manager {
                         session: None,
                         incoming: d.incoming.clone(),
                         moved_out: None,
+                        saved: None,
                     };
                     let dir = self
                         .settings
@@ -648,6 +672,9 @@ impl Manager {
     /// Hold every machine to its record, as the last heartbeat left it: a VM
     /// that exits comes back while the control plane is out of reach.
     pub fn refresh(self: &Arc<Self>) {
+        if self.stopping.load(Ordering::Relaxed) {
+            return;
+        }
         // Restarting nftables.service flushes every table, ours included.
         #[cfg(target_os = "linux")]
         if self.settings.net.is_some() {
@@ -849,6 +876,7 @@ impl Manager {
                 }
             }
             DesiredState::Stopped => {
+                self.forget_saved(m);
                 if status.state != ObservedState::Stopped || self.alive(m).await {
                     self.stop(m).await;
                 } else if record.session.is_some() {
@@ -1135,18 +1163,46 @@ impl Manager {
         }
         let port = self.plug(m).await?;
         self.start_virtiofsd(m, &workspace).await?;
-        let api = self.start_vmm(m).await?;
-        api.create(&self.vm_config(m, record, &guest, port.as_ref()))
-            .await?;
-        api.boot().await?;
+        let mut api = self.start_vmm(m).await?;
+        let mut booted = record.spec.clone();
+        let restored = match &record.saved {
+            Some(saved) => match self.restore(m, record, saved, &guest, &api).await {
+                Ok(()) => {
+                    booted = saved.spec.clone();
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!(machine = %m.id, error = format!("{e:#}"), "couldn't restore the machine saved here; booting it");
+                    // A fresh VMM, rather than one a restore may have half done.
+                    let _ = api.shutdown_vmm().await;
+                    let _ = self.supervisor.stop(&m.vm_unit()).await;
+                    api = self.start_vmm(m).await?;
+                    false
+                }
+            },
+            None => false,
+        };
+        if !restored {
+            api.create(&self.vm_config(m, record, &guest, port.as_ref()))
+                .await?;
+            api.boot().await?;
+        }
         {
             let mut r = m.record.lock().expect("record");
-            r.booted = Some(record.spec.clone());
+            r.booted = Some(booted);
             r.session = session;
         }
         m.save()?;
+        self.forget_saved(m);
 
         let version = self.guest_answers(m, GUEST_READY).await?;
+        if restored {
+            // Its processes and services run on, as in a VM adopted.
+            tracing::info!(machine = %m.id, guest = version, ip = ?port.map(|p| p.ip), "machine restored where it was");
+            m.set(|s| s.state = ObservedState::Running);
+            m.touch();
+            return Ok(());
+        }
         tracing::info!(machine = %m.id, guest = version, ip = ?port.map(|p| p.ip), "machine running");
         m.boots.fetch_add(1, Ordering::Relaxed);
         let hooks = m.hooks.clone().write_owned().await;
@@ -1154,6 +1210,105 @@ impl Manager {
         m.touch();
         self.hooks(m, workspace, hooks);
         Ok(())
+    }
+
+    /// The VM saved here, into `api`'s fresh process, running again: only
+    /// as it was booted, from the guest image and Cloud Hypervisor that
+    /// saved it.
+    async fn restore(
+        &self,
+        m: &Machine,
+        record: &Record,
+        saved: &Saved,
+        guest: &GuestImage,
+        api: &Ch,
+    ) -> anyhow::Result<()> {
+        if needs_restart(&saved.spec, &record.spec) {
+            bail!("its spec changed since");
+        }
+        if saved.rootfs != guest.rootfs {
+            bail!("its guest image changed since");
+        }
+        let hypervisor = api.ping().await?.version;
+        if hypervisor != saved.hypervisor {
+            bail!(
+                "Cloud Hypervisor {} saved it, and this is {hypervisor}",
+                saved.hypervisor
+            );
+        }
+        api.restore(&m.dir.join(SAVED)).await?;
+        api.resume().await
+    }
+
+    /// At a reboot or power-off (§9.6): each running machine is paused,
+    /// saved to its directory and stopped, its workspace checkpointed and
+    /// unmounted, so that its next start here restores it where it was.
+    /// Nothing starts again after. One that can't be saved is stopped.
+    pub async fn save_all(&self) {
+        self.stopping.store(true, Ordering::Relaxed);
+        for m in self.machines() {
+            let op = m.op();
+            let _op = op.lock().await;
+            if m.state() != ObservedState::Running || !self.alive(&m).await {
+                continue;
+            }
+            match self.save(&m).await {
+                Ok(()) => tracing::info!(machine = %m.id, "machine saved across the reboot"),
+                Err(e) => {
+                    tracing::error!(machine = %m.id, error = format!("{e:#}"), "couldn't save the machine; stopping it");
+                    self.forget_saved(&m);
+                    self.stop(&m).await;
+                }
+            }
+        }
+    }
+
+    async fn save(&self, m: &Machine) -> anyhow::Result<()> {
+        let record = m.record();
+        let spec = record.booted.clone().unwrap_or(record.spec.clone());
+        let guest = self.guest_image(&spec).await?;
+        let api = m.api();
+        let hypervisor = api.ping().await?.version;
+        let dir = m.dir.join(SAVED);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        // Cloud Hypervisor writes it.
+        if let Some((uid, gid)) = self.settings.vm_user.as_deref().map(user_ids).transpose()? {
+            std::os::unix::fs::chown(&dir, Some(uid), Some(gid))?;
+        }
+        m.set(|s| s.state = ObservedState::Stopping);
+        api.pause().await?;
+        if let Err(e) = api.snapshot(&dir).await {
+            let _ = api.resume().await;
+            return Err(e);
+        }
+        m.update(|r| {
+            r.saved = Some(Saved {
+                spec,
+                rootfs: guest.rootfs.clone(),
+                hypervisor,
+            });
+        })?;
+        let _ = api.shutdown_vmm().await;
+        self.release(m).await;
+        self.unmount(m).await;
+        m.set(|s| s.state = ObservedState::Stopped);
+        Ok(())
+    }
+
+    /// A saved VM is restored once at most: a later start boots.
+    fn forget_saved(&self, m: &Machine) {
+        if m.record.lock().expect("record").saved.take().is_some()
+            && let Err(e) = m.save()
+        {
+            tracing::error!(machine = %m.id, error = format!("{e:#}"), "saving the machine's record");
+        }
+        let dir = m.dir.join(SAVED);
+        if let Err(e) = std::fs::remove_dir_all(&dir)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(dir = %dir.display(), error = %e, "removing a saved VM");
+        }
     }
 
     /// The guest agent's version, once it answers within `within`.
@@ -1305,6 +1460,8 @@ impl Manager {
     /// Shut the machine down, its disk kept: the guest first, then Cloud
     /// Hypervisor, then whatever is left.
     pub(crate) async fn stop(&self, m: &Machine) {
+        // Restored after this, it would run on what it saw before.
+        self.forget_saved(m);
         m.set(|s| s.state = ObservedState::Stopping);
         if self.supervisor.running(&m.vm_unit()).await {
             let api = m.api();
@@ -1810,6 +1967,55 @@ pub mod tests {
         until(&h.manager, &[], |s| s.is_empty()).await;
         assert!(!h.vmm.running(&vm));
         assert!(!disk.parent().unwrap().exists(), "destroyed with its files");
+    }
+
+    #[tokio::test]
+    async fn a_machine_saved_as_the_host_goes_down_is_restored_once() {
+        let h = host().await;
+        let id = Uuid::new_v4();
+        let vm = format!("anastro-vm-{id}");
+        let run = [desired(id, 1, DesiredState::Running, spec("box"))];
+        until(&h.manager, &run, |s| {
+            state(s, id) == Some(ObservedState::Running)
+        })
+        .await;
+
+        h.manager.save_all().await;
+        let dir = h.dir.path().join("vms/machines").join(id.to_string());
+        assert!(dir.join("saved/config.json").exists(), "its VM saved");
+        assert!(!h.vmm.running(&vm), "and stopped");
+        assert_eq!(h.manager.observed()[0].state, ObservedState::Stopped);
+        h.manager.converge(run.to_vec());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !h.vmm.running(&vm),
+            "nothing starts again as the host goes down"
+        );
+
+        // The host is back: its next host agent restores the VM.
+        let manager = open(h.dir.path(), &h.vmm, None).await;
+        until(&manager, &run, |s| {
+            state(s, id) == Some(ObservedState::Running)
+        })
+        .await;
+        let calls = h.vmm.vms.lock().unwrap()[&vm].lock().unwrap().calls.clone();
+        assert!(calls.contains(&"vm.restore".into()), "{calls:?}");
+        assert!(!calls.contains(&"vm.create".into()), "restored, not booted");
+        assert!(!dir.join("saved").exists(), "restored once");
+
+        // Saved again, it boots if its spec changed while it was down.
+        manager.save_all().await;
+        let manager = open(h.dir.path(), &h.vmm, None).await;
+        let mut bigger = spec("box");
+        bigger.memory_bytes *= 2;
+        let run = [desired(id, 2, DesiredState::Running, bigger)];
+        until(&manager, &run, |s| {
+            state(s, id) == Some(ObservedState::Running)
+        })
+        .await;
+        let calls = h.vmm.vms.lock().unwrap()[&vm].lock().unwrap().calls.clone();
+        assert!(calls.contains(&"vm.create".into()), "{calls:?}");
+        assert!(!dir.join("saved").exists());
     }
 
     #[tokio::test]

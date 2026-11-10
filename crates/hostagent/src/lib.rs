@@ -407,6 +407,7 @@ mod linux {
             .map(crate::vm::user_ids)
             .transpose()?;
         tokio::spawn(secrets::serve_host_ports(manager.clone(), delivery, owner));
+        let machines = manager.clone();
         let agent = agent::Agent {
             endpoint,
             proof_path: args.proof.clone(),
@@ -420,9 +421,23 @@ mod linux {
             _ = agent.run() => {}
             () = shutdown_signal() => {}
         }
-        // The machines keep running: the next host agent adopts them.
+        // The machines keep running: the next host agent adopts them. Unless
+        // the host is going down, when they're saved, to restore once it's
+        // back (§9.6).
+        if system_stopping().await {
+            machines.save_all().await;
+        }
         router.shutdown().await.ok();
         Ok(())
+    }
+
+    /// The system is rebooting or powering off, not just this service.
+    async fn system_stopping() -> bool {
+        tokio::process::Command::new("systemctl")
+            .arg("is-system-running")
+            .output()
+            .await
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "stopping")
     }
 
     /// The addresses peers may reach this endpoint at: the host's own, not

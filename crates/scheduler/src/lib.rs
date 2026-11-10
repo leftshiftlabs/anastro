@@ -4,7 +4,8 @@
 //! Each pass, in order:
 //! 1. Hosts that stopped heartbeating become unreachable, then lost; a lost
 //!    host's machines go back to pending and its bash runs are interrupted
-//!    (§6.7, §14.10).
+//!    (§6.7, §14.10). A cluster's only host is never lost: its machines
+//!    have nowhere else to go, and wait for it (§9.6).
 //! 2. Machines a host was given but didn't start in time fail.
 //! 3. A rebalance under way (§9.6, [`rebalance`]) asks for the live moves
 //!    that even hosts out, as `Machine.Move` would. Live moves (§9.6) that

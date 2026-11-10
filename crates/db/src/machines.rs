@@ -1648,7 +1648,15 @@ pub async fn expire_hosts(
     .bind(lost.as_secs_f64())
     .fetch_all(&mut *tx)
     .await?;
+    // The only host's machines have nowhere else to go: they wait for it,
+    // their disks and saved VMs with them (§9.6).
+    let (nodes,): (i64,) = sqlx::query_as(
+        "select count(*) from (select name from auth.nodes union select node from machines.hosts) n",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
     for (host, node, state, is_lost) in silent {
+        let is_lost = is_lost && nodes > 1;
         let new = if is_lost { "lost" } else { "unreachable" };
         if new == state {
             continue;
