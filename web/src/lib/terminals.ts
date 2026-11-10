@@ -6,7 +6,8 @@
 import { create } from "zustand";
 import { useUi } from "./store";
 
-export type TerminalSession = { dispose(): void };
+/** A shell; `type` sends keystrokes, held until it's connected. */
+export type TerminalSession = { dispose(): void; type(input: string): void };
 
 /** Terminals shown together (T3 Code's terminal groups): one, or up to four split side by side or stacked. */
 export type TerminalGroup = { id: string; terminals: string[]; split?: "vertical" };
@@ -33,6 +34,8 @@ export const useTerminals = create<{ layouts: Record<string, TerminalLayout>; pr
 }));
 
 const sessions = new Map<string, { thread: string; machine: string; session: TerminalSession }>();
+/** Keystrokes for shells not started yet, by key. */
+const pending = new Map<string, string>();
 
 const machineKey = (thread: string | undefined, machine: string) => `${thread ?? ""}/${machine}`;
 const terminalKey = (thread: string | undefined, machine: string, id: string) => `${machineKey(thread, machine)}/${id}`;
@@ -152,6 +155,7 @@ export function closeTerminal(thread: string | undefined, machine: string, id: s
   const key = terminalKey(thread, machine, id);
   sessions.get(key)?.session.dispose();
   sessions.delete(key);
+  pending.delete(key);
   setTerminalProcess(thread, machine, id, undefined);
   setTerminalTitle(thread, machine, id, undefined);
   const ids = terminalIds(terminalLayout(thread, machine));
@@ -180,6 +184,9 @@ export function terminalSession<T extends TerminalSession>(
   if (!s) {
     s = { thread: thread ?? "", machine, session: create(terminal) };
     sessions.set(key, s);
+    const input = pending.get(key);
+    pending.delete(key);
+    if (input) s.session.type(input);
   }
   return s.session as T;
 }
@@ -193,8 +200,24 @@ function kept<T>(record: Record<string, T>, keep: (thread: string, machine: stri
   return entries.length === Object.keys(record).length ? record : Object.fromEntries(entries);
 }
 
+/**
+ * Run a command in the terminal you're in of a machine on a thread (a new one
+ * if none is open), starting it when the Terminal tab shows it (T3 Code's run in terminal).
+ */
+export function runInTerminal(thread: string, machine: string, command: string) {
+  const key = terminalKey(thread, machine, activeTerminal(terminalLayout(thread, machine)) ?? newTerminal(thread, machine));
+  const line = `${command}\r`;
+  const s = sessions.get(key);
+  if (s) s.session.type(line);
+  else pending.set(key, (pending.get(key) ?? "") + line);
+}
+
 /** End the shells `keep` says no to, and forget their machines' terminals. */
 export function closeTerminals(keep: (thread: string, machine: string) => boolean) {
+  for (const key of pending.keys()) {
+    const [thread, machine] = key.split("/");
+    if (!keep(thread, machine)) pending.delete(key);
+  }
   for (const [key, s] of sessions) {
     if (keep(s.thread, s.machine)) continue;
     sessions.delete(key);

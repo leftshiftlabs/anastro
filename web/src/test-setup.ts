@@ -8,6 +8,6 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   localStorage.clear();
-  useUi.setState({ org: undefined, thread: undefined, threads: {}, inspector: { tab: null }, tabs: [], closed: [], diff: undefined, drafts: {} });
+  useUi.setState({ org: undefined, thread: undefined, threads: {}, inspector: { tab: null }, tabs: [], closed: [], diff: undefined, drafts: {}, favoriteModels: [], notifications: false });
   useDrafts.setState({ files: {}, stash: [] });
 });

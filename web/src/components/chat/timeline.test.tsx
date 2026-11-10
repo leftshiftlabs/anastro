@@ -1,11 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { createRef } from "react";
+import { createRef, useState } from "react";
 import { expect, test, vi } from "vitest";
 import { machineDiffQuery } from "@/api/queries";
 import { fullStamp, stamp } from "@/lib/format";
 import type { Row } from "@/lib/turns";
+import { ToastProvider } from "../ui/toast";
 import { TooltipProvider } from "../ui/tooltip";
 import { Timeline, type TimelineHandle } from "./timeline";
 
@@ -249,6 +250,23 @@ test("an answer with no text says so, with nothing to copy", () => {
   expect(screen.queryByRole("button", { name: "Copy" })).not.toBeInTheDocument();
 });
 
+test("copying a message says \"Copied!\" at the button, for a moment", async () => {
+  const writeText = vi.fn(async () => {});
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  render(
+    <ToastProvider>
+      <TooltipProvider delay={0}>
+        <Timeline rows={[{ kind: "text", id: "a", entry: 2, text: "Fixed it.", streaming: false }]} pending={[]} />
+      </TooltipProvider>
+    </ToastProvider>,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+  expect(writeText).toHaveBeenCalledWith("Fixed it.");
+  expect(await screen.findByText("Copied!")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Copied" })).toBeInTheDocument();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Copy" })).toBeInTheDocument(), { timeout: 2000 });
+});
+
 test("work rows open from the keyboard, and their own buttons keep their keys", () => {
   const openDiff = vi.fn();
   renderTimeline(
@@ -302,4 +320,47 @@ test("read back, it offers to scroll to the end; the composer pages it", () => {
   scroller.scrollTop = 1500;
   fireEvent.scroll(scroller);
   expect(screen.queryByRole("button", { name: "Scroll to end" })).not.toBeInTheDocument();
+});
+
+function FindIn({ rows, query, index = 0 }: { rows: Row[]; query: string; index?: number }) {
+  const [count, setCount] = useState(0);
+  return (
+    <TooltipProvider delay={0}>
+      <output aria-label="matches">{count}</output>
+      <Timeline rows={rows} pending={[]} find={{ query, index, onCount: setCount }} />
+    </TooltipProvider>
+  );
+}
+
+test("find counts matches in folded turns too, and opens the fold the match shown is in", () => {
+  const turn: Row[] = [
+    { kind: "user", id: "u", entry: 1, text: "fix it", images: [], files: [], at: 1_000 },
+    { kind: "text", id: "a1", entry: 2, text: "Looking at the **flaky** test", streaming: false, at: 2_000 },
+    { kind: "work", id: "w", entry: 3, live: false, entries: [{ kind: "tool", id: "t", entry: 3, call }] },
+    { kind: "text", id: "a2", entry: 4, text: "Fixed the flaky test.", streaming: false, at: 9_000 },
+  ];
+  const { rerender } = render(<FindIn rows={turn} query="" />);
+  const fold = screen.getByRole("button", { name: "Worked for 8.0s" });
+  expect(fold).toHaveAttribute("aria-expanded", "false");
+  expect(screen.queryByText(/Looking at the/)).not.toBeInTheDocument();
+
+  // The match in the last answer leaves the fold be; the one folded away opens it.
+  rerender(<FindIn rows={turn} query="FLAKY" index={1} />);
+  expect(screen.getByRole("status", { name: "matches" })).toHaveTextContent("2");
+  expect(fold).toHaveAttribute("aria-expanded", "false");
+  rerender(<FindIn rows={turn} query="FLAKY" index={0} />);
+  expect(fold).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByText(/Looking at the/)).toBeVisible();
+  // Commands aren't searched, as in T3 Code.
+  rerender(<FindIn rows={turn} query="pnpm" />);
+  expect(screen.getByRole("status", { name: "matches" })).toHaveTextContent("0");
+});
+
+test("find opens a folded message to show a match in it", () => {
+  const long = Array.from({ length: 12 }, (_, i) => `line ${i + 1}`).join("\n");
+  const rows: Row[] = [{ kind: "user", id: "u1", entry: 1, text: long, images: [], files: [] }];
+  const { rerender } = render(<FindIn rows={rows} query="" />);
+  expect(screen.getByRole("button", { name: "Show full message" })).toBeInTheDocument();
+  rerender(<FindIn rows={rows} query="line 12" />);
+  expect(screen.getByRole("button", { name: "Show less" })).toBeInTheDocument();
 });

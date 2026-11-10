@@ -41,6 +41,8 @@ pub struct State {
     /// Commits and renewals fail as if the control plane were away.
     pub away: bool,
     pub ro_leases: u32,
+    /// No snapshot is made Portable while this is set.
+    pub hold_portable: bool,
 }
 
 pub struct Fake {
@@ -302,6 +304,9 @@ impl ControlPlane for Fake {
         let mut st = self.state.lock().unwrap();
         if st.leases.get(&lease).is_none_or(|l| l.1) {
             return Err(refuse(StatusCode::CONFLICT, "released"));
+        }
+        if st.hold_portable {
+            return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "held"));
         }
         let parent = st.snapshots.get(id).and_then(|s| s.parent.clone());
         if let Some(p) = parent

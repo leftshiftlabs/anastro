@@ -67,7 +67,7 @@ async fn auth_methods(State(state): State<AppState>) -> Json<AuthMethods> {
 }
 
 /// A path on the UI, so the callback can't redirect anywhere else.
-fn return_path(to: Option<&str>) -> Result<String, ApiError> {
+pub(crate) fn return_path(to: Option<&str>) -> Result<String, ApiError> {
     let to = to.unwrap_or("/");
     let ok = to.starts_with('/')
         && !to.starts_with("//")

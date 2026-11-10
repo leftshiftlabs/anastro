@@ -8,6 +8,7 @@ pub mod inference;
 pub mod integrations;
 pub mod leader;
 pub mod machines;
+pub mod mcp;
 pub mod oidc;
 pub mod orgs;
 pub mod passkeys;

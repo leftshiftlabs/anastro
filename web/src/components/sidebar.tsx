@@ -18,8 +18,10 @@ import { machinesQuery, threadsQuery, whoamiQuery } from "@/api/queries";
 import type { Project, Thread } from "@/api/types";
 import { ago } from "@/lib/format";
 import { useCurrent } from "@/lib/org";
+import { isNewThread, mod, NEW_THREAD_SHORTCUT } from "@/lib/shortcuts";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
+import { openCommandPalette } from "./command-palette";
 import { MachineDot } from "./state";
 import { StatusBadge } from "./status-badge";
 import { Button } from "./ui/button";
@@ -34,6 +36,22 @@ export function Sidebar() {
   const { org, orgs, project, projects } = useCurrent();
   const navigate = useNavigate();
   const setOrg = useUi((s) => s.setOrg);
+
+  // A new thread: in the one project, else pick where in the palette (T3 Code's chat.new).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.repeat || !isNewThread(e)) return;
+      if (e.target instanceof Element && e.target.closest(".xterm, [data-command-palette]")) return;
+      if (projects.length === 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (projects.length > 1) openCommandPalette("action:new-thread-in");
+      else void navigate({ to: "/projects/$projectId", params: { projectId: projects[0].id } });
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [projects, navigate]);
+
   return (
     <aside className="flex h-full w-64 shrink-0 flex-col border-r bg-sidebar text-sidebar-foreground" aria-label="Navigation">
       <div className="flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 px-3">
@@ -73,7 +91,7 @@ export function Sidebar() {
             >
               <SquarePenIcon />
             </TooltipTrigger>
-            <TooltipPopup>New thread</TooltipPopup>
+            <TooltipPopup>New thread ({NEW_THREAD_SHORTCUT})</TooltipPopup>
           </Tooltip>
         )}
       </div>
@@ -139,10 +157,21 @@ function Threads({ project }: { project: Project }) {
   const navigate = useNavigate();
   const list = threads.data ?? [];
 
-  // j / k move between the project's threads (§15.1), unless you're typing.
+  // j / k move between the project's threads (§15.1), unless you're typing; mod+Shift+[ and ] from anywhere (T3 Code's thread.previous and thread.next).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
+      if (mod(e) && e.shiftKey && !e.altKey && (e.code === "BracketLeft" || e.code === "BracketRight")) {
+        if (e.defaultPrevented || document.querySelector("[data-command-palette]")) return;
+        const i = list.findIndex((x) => x.id === threadId);
+        const previous = e.code === "BracketLeft";
+        const next = i < 0 ? (previous ? list[list.length - 1] : list[0]) : list[previous ? i - 1 : i + 1];
+        if (!next) return;
+        e.preventDefault();
+        e.stopPropagation();
+        void navigate({ to: "/projects/$projectId/threads/$threadId", params: { projectId: project.id, threadId: next.id } });
+        return;
+      }
       if (e.metaKey || e.ctrlKey || e.altKey || t.closest("input, textarea, select, [contenteditable], .xterm")) return;
       if (e.key !== "j" && e.key !== "k") return;
       const i = list.findIndex((x) => x.id === threadId);

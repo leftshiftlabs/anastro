@@ -5000,6 +5000,314 @@
         }
       }
     },
+    "/v1/mcp-servers/{id}": {
+      "get": {
+        "tags": [
+          "mcp"
+        ],
+        "summary": "A server, with your status on it.",
+        "operationId": "get_mcp_server",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpServer"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      },
+      "delete": {
+        "tags": [
+          "mcp"
+        ],
+        "summary": "Remove a server, and everyone's connection to it (org admins).",
+        "operationId": "remove_mcp_server",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/mcp-servers/{id}/connect": {
+      "post": {
+        "tags": [
+          "mcp"
+        ],
+        "summary": "Start connecting your account (§19.9): the authorization server's page\nto open, which sends the browser back to `apid`'s callback.",
+        "operationId": "connect_mcp_server",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectMcpServer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpAuthorization"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/mcp-servers/{id}/connection": {
+      "delete": {
+        "tags": [
+          "mcp"
+        ],
+        "summary": "Disconnect your account: your tokens for the server are deleted.",
+        "operationId": "disconnect_mcp_server",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/mcp-servers/{id}/tools": {
+      "get": {
+        "tags": [
+          "mcp"
+        ],
+        "summary": "The server's tools, as you see them.",
+        "operationId": "list_mcp_server_tools",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/McpTool"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Needs your authorization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/mcp/oauth/callback": {
+      "get": {
+        "tags": [
+          "mcp"
+        ],
+        "summary": "Where the authorization server sends the browser back. Finishes the\nconnection, then redirects to the UI (with `mcp_error` if it failed).",
+        "operationId": "mcp_oauth_callback",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "error",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "Back to the UI"
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
     "/v1/orgs": {
       "get": {
         "tags": [
@@ -5815,6 +6123,178 @@
         },
         "x-roles": [
           "org:viewer"
+        ]
+      }
+    },
+    "/v1/orgs/{org}/mcp-servers": {
+      "get": {
+        "tags": [
+          "mcp"
+        ],
+        "summary": "The org's MCP servers, with your status on each.",
+        "operationId": "list_mcp_servers",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "The org's ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/McpServer"
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:viewer"
+        ]
+      },
+      "post": {
+        "tags": [
+          "mcp"
+        ],
+        "summary": "Add a server to the org (§19.9). It's probed first: it must answer, with\nthe header if one is given, or describe its OAuth.",
+        "operationId": "add_mcp_server",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "The org's ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddMcpServer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpServer"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The org has a server by that name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:admin"
+        ]
+      }
+    },
+    "/v1/orgs/{org}/mcp-servers/probe": {
+      "post": {
+        "tags": [
+          "mcp"
+        ],
+        "summary": "What a server answers to an `initialize`, before adding it.",
+        "operationId": "probe_mcp_server",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "The org's ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProbeMcpServer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpProbe"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:admin"
         ]
       }
     },
@@ -8172,7 +8652,7 @@
         "tags": [
           "threads"
         ],
-        "summary": "Decide on a pending approval (§14.6). A person with at least `editor` on\nthe project decides, never a thread (§18.6); `remember` adds a project\n\"always allow\" rule for the command, which takes `owner`.",
+        "summary": "Decide on a pending approval (§14.6). A person with at least `editor` on\nthe project decides, never a thread (§18.6); `remember` adds a project\n\"always allow\" rule for the command, or for an MCP tool (§19.9), which\ntakes `owner`.",
         "operationId": "decide_approval",
         "parameters": [
           {
@@ -8214,7 +8694,7 @@
             }
           },
           "400": {
-            "description": "`remember` applies to bash commands",
+            "description": "`remember` applies to bash commands and MCP tools",
             "content": {
               "application/json": {
                 "schema": {
@@ -8515,6 +8995,140 @@
         },
         "x-roles": [
           "project:editor"
+        ]
+      }
+    },
+    "/v1/threads/{id}/mcp/call": {
+      "post": {
+        "tags": [
+          "mcp"
+        ],
+        "summary": "Call one of the thread's MCP tools, as its acting-as user. Audited as\n`mcp.tool_called`, without the arguments or result.",
+        "operationId": "call_thread_mcp_tool",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CallMcpTool"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpCallResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Needs the acting-as user's authorization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/mcp/tools": {
+      "get": {
+        "tags": [
+          "mcp"
+        ],
+        "summary": "The MCP tools a thread can use (§19.9): its project's servers, as its\nacting-as user, and the servers it can't use now with why.",
+        "operationId": "list_thread_mcp_tools",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadMcpTools"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
         ]
       }
     },
@@ -9135,6 +9749,61 @@
           "revoked"
         ]
       },
+      "AddMcpServer": {
+        "type": "object",
+        "description": "`POST /v1/orgs/{org}/mcp-servers`.",
+        "required": [
+          "name",
+          "url"
+        ],
+        "properties": {
+          "auth": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`none`, `header` or `oauth`; default: `header` with a header, `oauth`\nwith a client ID or when the server asks for authorization, else\n`none`."
+          },
+          "client_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "An OAuth client registered by hand; without one `apid` registers\nitself (RFC 7591)."
+          },
+          "client_secret": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "header": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/McpHeader"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": "string",
+            "description": "1–32 lowercase letters, digits and inner dashes."
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Projects (IDs or names) that may use it; empty for all."
+          },
+          "url": {
+            "type": "string",
+            "description": "The server's Streamable HTTP endpoint (`https://…`)."
+          }
+        }
+      },
       "AddRepo": {
         "type": "object",
         "required": [
@@ -9705,6 +10374,23 @@
           }
         }
       },
+      "CallMcpTool": {
+        "type": "object",
+        "description": "`POST /v1/threads/{id}/mcp/call`.",
+        "required": [
+          "server",
+          "tool"
+        ],
+        "properties": {
+          "arguments": {},
+          "server": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string"
+          }
+        }
+      },
       "Checkpoint": {
         "type": "object",
         "description": "`POST /v1/machines/{id}/checkpoint` (§13.11, §14.3).",
@@ -9750,6 +10436,19 @@
           "down",
           "disabled"
         ]
+      },
+      "ConnectMcpServer": {
+        "type": "object",
+        "description": "`POST /v1/mcp-servers/{id}/connect`.",
+        "properties": {
+          "return_to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A path on the UI to come back to; default `/settings/mcp`."
+          }
+        }
       },
       "ConnectOnePassword": {
         "type": "object",
@@ -12018,6 +12717,262 @@
           "destroyed"
         ]
       },
+      "McpAuthorization": {
+        "type": "object",
+        "description": "Open this in a browser; the authorization server sends it back to `apid`.",
+        "required": [
+          "authorization_url",
+          "redirect_uri"
+        ],
+        "properties": {
+          "authorization_url": {
+            "type": "string"
+          },
+          "redirect_uri": {
+            "type": "string",
+            "description": "The redirect URI the authorization server sends the browser to."
+          }
+        }
+      },
+      "McpCallResult": {
+        "type": "object",
+        "description": "A tool's result, as the server sent it (MCP's `CallToolResult`).",
+        "required": [
+          "content",
+          "is_error"
+        ],
+        "properties": {
+          "content": {
+            "type": "array",
+            "items": {},
+            "description": "Content blocks: `{type: \"text\", text}`, `{type: \"image\", data,\nmimeType}`, `{type: \"resource\", …}`, …"
+          },
+          "is_error": {
+            "type": "boolean"
+          },
+          "structured_content": {}
+        }
+      },
+      "McpHeader": {
+        "type": "object",
+        "description": "A static header sent with every request to the server.",
+        "required": [
+          "name",
+          "value"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "`Authorization`, `X-API-Key`, …"
+          },
+          "value": {
+            "type": "string"
+          }
+        }
+      },
+      "McpProbe": {
+        "type": "object",
+        "description": "What a server said to an `initialize`.",
+        "required": [
+          "reachable",
+          "auth_required",
+          "oauth",
+          "registration",
+          "suggested_name",
+          "suggested_auth"
+        ],
+        "properties": {
+          "auth_required": {
+            "type": "boolean",
+            "description": "It answered 401."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issuer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "oauth": {
+            "type": "boolean",
+            "description": "Its authorization server was found (§19.9)."
+          },
+          "reachable": {
+            "type": "boolean",
+            "description": "It answered `initialize` (with the header, if one was given)."
+          },
+          "registration": {
+            "type": "boolean",
+            "description": "The authorization server takes dynamic client registration."
+          },
+          "server_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "server_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "suggested_auth": {
+            "type": "string",
+            "description": "`none`, `header` or `oauth`: what adding it would use."
+          },
+          "suggested_name": {
+            "type": "string",
+            "description": "A name for it, from what it calls itself or its host."
+          }
+        }
+      },
+      "McpServer": {
+        "type": "object",
+        "description": "A server, and where the caller stands with it.",
+        "required": [
+          "id",
+          "org",
+          "name",
+          "url",
+          "auth",
+          "projects",
+          "status",
+          "created_at"
+        ],
+        "properties": {
+          "auth": {
+            "type": "string",
+            "description": "`none`, `header` or `oauth`."
+          },
+          "connected_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "created_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string",
+            "description": "Tools are `mcp__<name>__<tool>`."
+          },
+          "org": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "The projects that may use it; empty for all of the org's."
+          },
+          "server_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the server calls itself."
+          },
+          "server_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "description": "`ready` (no user credential needed), `connected`, `needs_auth` (your\ntokens stopped working: connect again) or `not_connected`."
+          },
+          "status_detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "McpTool": {
+        "type": "object",
+        "description": "A tool of a server.",
+        "required": [
+          "name",
+          "server",
+          "tool",
+          "input_schema"
+        ],
+        "properties": {
+          "annotations": {
+            "description": "MCP's tool annotations (`readOnlyHint`, `destructiveHint`, …)."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "input_schema": {
+            "description": "JSON Schema of its arguments."
+          },
+          "name": {
+            "type": "string",
+            "description": "What the model calls it: `mcp__<server>__<tool>`, in\n`[a-zA-Z0-9_-]`, at most 64 characters."
+          },
+          "server": {
+            "type": "string"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tool": {
+            "type": "string",
+            "description": "The tool's own name on the server."
+          }
+        }
+      },
+      "McpUnavailable": {
+        "type": "object",
+        "description": "A server whose tools a thread can't use now, and why.",
+        "required": [
+          "server",
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "server": {
+            "type": "string"
+          }
+        }
+      },
       "Member": {
         "type": "object",
         "required": [
@@ -12509,6 +13464,28 @@
           "options": {
             "type": "object",
             "description": "`CredentialCreationOptions` or `CredentialRequestOptions`, as JSON\n(binary fields base64url)."
+          }
+        }
+      },
+      "ProbeMcpServer": {
+        "type": "object",
+        "description": "`POST /v1/orgs/{org}/mcp-servers/probe`.",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "header": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/McpHeader"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "url": {
+            "type": "string"
           }
         }
       },
@@ -13617,6 +14594,28 @@
           }
         }
       },
+      "ThreadMcpTools": {
+        "type": "object",
+        "description": "`GET /v1/threads/{id}/mcp/tools`.",
+        "required": [
+          "tools",
+          "unavailable"
+        ],
+        "properties": {
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpTool"
+            }
+          },
+          "unavailable": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpUnavailable"
+            }
+          }
+        }
+      },
       "ThreadStatus": {
         "type": "string",
         "enum": [
@@ -14104,6 +15103,10 @@
     {
       "name": "secrets",
       "description": "Secrets from 1Password: connections, bindings, approvals, saves (§19.4–§19.7)"
+    },
+    {
+      "name": "mcp",
+      "description": "Remote MCP servers, users' connections to them, and threads' MCP tools (§19.9)"
     }
   ]
 }

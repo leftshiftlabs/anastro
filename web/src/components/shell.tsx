@@ -2,11 +2,14 @@ import { Outlet } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
+import { CommandPalette } from "./command-palette";
 import { Inspector, useInspectorShortcuts } from "./inspector";
 import { Notices, notify } from "./notices";
 import { Sidebar } from "./sidebar";
 import { StepUpPrompt } from "./step-up";
+import { ThreadNotifications } from "./thread-notifications";
 import { Sheet, SheetPopup } from "./ui/sheet";
+import { ToastProvider } from "./ui/toast";
 import { TooltipProvider } from "./ui/tooltip";
 
 /** An OIDC link or re-authentication that failed comes back with `auth_error`. */
@@ -49,18 +52,22 @@ export function Shell() {
   const maximized = panel.open && !!panel.maximized && !sheet;
   return (
     <TooltipProvider delay={400}>
-      <div className="flex h-dvh text-sm">
-        <Sidebar />
-        <main
-          className={cn("flex min-h-0 min-w-0 flex-col overflow-x-hidden bg-background", maximized ? "w-0 flex-none" : "flex-1")}
-          data-chat-column-maximized-away={maximized}
-        >
-          <Outlet />
-        </main>
-        {sheet ? <RightPanelSheet open={panel.open} /> : panel.open && <RightPanel width={panel.width} maximized={maximized} />}
-        <Notices />
-        <StepUpPrompt />
-      </div>
+      <ToastProvider>
+        <div className="flex h-dvh text-sm">
+          <Sidebar />
+          <main
+            className={cn("flex min-h-0 min-w-0 flex-col overflow-x-hidden bg-background", maximized ? "w-0 flex-none" : "flex-1")}
+            data-chat-column-maximized-away={maximized}
+          >
+            <Outlet />
+          </main>
+          {sheet ? <RightPanelSheet open={panel.open} /> : panel.open && <RightPanel width={panel.width} maximized={maximized} />}
+          <Notices />
+          <StepUpPrompt />
+          <CommandPalette />
+          <ThreadNotifications />
+        </div>
+      </ToastProvider>
     </TooltipProvider>
   );
 }

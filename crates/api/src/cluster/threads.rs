@@ -814,7 +814,8 @@ async fn steer_queued(
 
 /// Decide on a pending approval (§14.6). A person with at least `editor` on
 /// the project decides, never a thread (§18.6); `remember` adds a project
-/// "always allow" rule for the command, which takes `owner`.
+/// "always allow" rule for the command, or for an MCP tool (§19.9), which
+/// takes `owner`.
 #[utoipa::path(
     post,
     path = "/v1/threads/{id}/approvals/{approval}",
@@ -828,7 +829,7 @@ async fn steer_queued(
     request_body = DecideApproval,
     responses(
         (status = 200, body = Approval),
-        (status = 400, description = "`remember` applies to bash commands", body = Problem),
+        (status = 400, description = "`remember` applies to bash commands and MCP tools", body = Problem),
         (status = 403, body = Problem),
         (status = 404, body = Problem),
         (status = 409, description = "Already decided, or no longer waiting", body = Problem),
@@ -860,16 +861,17 @@ async fn decide_approval(
             .iter()
             .find(|a| a.id == approval_id)
             .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "that approval isn't pending"))?;
-        let command = match (pending.tool.as_str(), pending.args.get("command")) {
-            ("bash", Some(serde_json::Value::String(c))) => c.clone(),
+        let (tool, pattern) = match (pending.tool.as_str(), pending.args.get("command")) {
+            ("bash", Some(serde_json::Value::String(c))) => ("bash", c.clone()),
+            (tool, _) if tool.starts_with("mcp__") => (tool, "*".to_owned()),
             _ => {
                 return Err(ApiError::new(
                     StatusCode::BAD_REQUEST,
-                    "remember applies to bash commands",
+                    "remember applies to bash commands and MCP tools",
                 ));
             }
         };
-        db_threads::add_allow_rule(db(&state)?, t.project_id, "bash", &command, user).await?;
+        db_threads::add_allow_rule(db(&state)?, t.project_id, tool, &pattern, user).await?;
     }
     let a = sidecar
         .client

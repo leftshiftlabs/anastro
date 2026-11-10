@@ -1,6 +1,10 @@
 // An in-memory anastrod for the sidecar's tests (§16.3): the machine API of
 // §15.5, in the fields the tools read, recording each call.
 import { anastrod, type Cluster } from "../anastrod/client";
+import type { components } from "../anastrod/cluster";
+
+type McpTool = components["schemas"]["McpTool"];
+type McpCallResult = components["schemas"]["McpCallResult"];
 
 /** The machine fields the tools read; the fake keeps no more. */
 export type FakeMachine = {
@@ -37,6 +41,12 @@ export class FakeAnastrod {
     fs_before: "snap-1",
     fs_after: "snap-2",
   });
+  /** MCP tools every thread gets (§19.9), and what a call answers. */
+  mcpTools: McpTool[] = [];
+  mcpCall: (server: string, tool: string, args: unknown) => McpCallResult = (_s, tool, args) => ({
+    content: [{ type: "text", text: `${tool} ${JSON.stringify(args)}` }],
+    is_error: false,
+  });
   private seq = 0;
 
   client(thread: string, token = `token-${thread}`): Cluster {
@@ -57,6 +67,11 @@ export class FakeAnastrod {
     const headers = Object.fromEntries(request.headers.entries());
     this.calls.push({ method: request.method, path: url.pathname + url.search, body, headers });
     const parts = url.pathname.split("/").filter(Boolean); // v1 machines {id} {action}
+    if (parts[1] === "threads" && parts[3] === "mcp") {
+      if (parts[4] === "tools") return this.json(200, { tools: this.mcpTools, unavailable: [] });
+      const b = body as { server: string; tool: string; arguments: unknown };
+      return this.json(200, this.mcpCall(b.server, b.tool, b.arguments));
+    }
     if (parts[0] !== "v1" || parts[1] !== "machines") return this.json(404, { detail: "not found" });
     const id = parts[2];
     const action = parts[3];

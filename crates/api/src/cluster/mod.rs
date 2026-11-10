@@ -44,6 +44,7 @@ use crate::{ApiError, AppState};
         (name = "threads", description = "Threads: conversations run by the agents sidecar (§14)"),
         (name = "integrations", description = "The GitHub App, repositories and git settings (§19.1, §19.2)"),
         (name = "secrets", description = "Secrets from 1Password: connections, bindings, approvals, saves (§19.4–§19.7)"),
+        (name = "mcp", description = "Remote MCP servers, users' connections to them, and threads' MCP tools (§19.9)"),
     ),
     components(schemas(anastro_api_types::Problem))
 )]

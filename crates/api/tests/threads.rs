@@ -561,6 +561,28 @@ async fn a_thread_token_acts_for_the_thread_and_no_further(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(rules, 1);
+    // For an MCP tool, it allows the tool (§19.9).
+    api.fake.lock().unwrap().pending.push(json!({
+        "id": "a2", "call_id": "c2", "tool": "mcp__linear__create_issue", "summary": "linear: create_issue",
+        "args": { "title": "x" }, "status": "pending", "requested_at": 2,
+    }));
+    let (status, decided) = api
+        .call(
+            Method::POST,
+            &format!("/v1/threads/{id}/approvals/a2"),
+            bob.clone(),
+            Some(json!({ "decision": "approve", "remember": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    let (rules,): (i64,) = sqlx::query_as(
+        "select count(*) from threads.allow_rules where project_id = $1 and tool = 'mcp__linear__create_issue' and pattern = '*'",
+    )
+    .bind(p)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rules, 1);
 
     // A takeover: the old token stops, the thread acts as bob from now on.
     let (status, taken) = api

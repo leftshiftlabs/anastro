@@ -176,6 +176,70 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     ]);
   });
 
+  it("offers the thread's MCP tools and calls them through apid, with approval in supervised mode", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    fake.mcpTools = [
+      {
+        name: "mcp__linear__create_issue",
+        server: "linear",
+        tool: "create_issue",
+        description: "Create an issue.",
+        input_schema: { type: "object", properties: { title: { type: "string" } }, required: ["title"] },
+      },
+    ];
+    fake.mcpCall = (server, tool, args) => ({
+      content: [{ type: "text", text: `${server}/${tool}: ${(args as { title: string }).title}` }],
+      structured_content: { id: "LIN-1" },
+      is_error: false,
+    });
+    const h = host(
+      fake,
+      new Map([
+        [
+          thread,
+          [
+            fauxAssistantMessage(fauxToolCall("mcp__linear__create_issue", { title: "Flaky auth test" }), { stopReason: "toolUse" }),
+            fauxAssistantMessage("filed"),
+          ],
+        ],
+      ]),
+    );
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "supervised", message: "file it" });
+    const waiting = await until(async () => {
+      const s = await h.state(thread);
+      return s.status === "waiting" ? s : undefined;
+    }, "an approval");
+    const approval = waiting.pending_approvals[0]!;
+    expect(approval).toMatchObject({ tool: "mcp__linear__create_issue", summary: 'linear: create_issue {"title":"Flaky auth test"}' });
+    expect(fake.calls.some((c) => c.path.endsWith("/mcp/call"))).toBe(false);
+    await h.decide(thread, approval.id, { decision: "approved", decided_by: "user:alice" });
+    await settled(h, thread);
+    const call = fake.calls.find((c) => c.path === `/v1/threads/${thread}/mcp/call`)!;
+    expect(call.body).toEqual({ server: "linear", tool: "create_issue", arguments: { title: "Flaky auth test" } });
+    expect(call.headers.authorization).toBe(`Bearer token-${thread}`);
+    const result = (await log(h, thread)).find((e) => e.kind === "pi.tool-result")!;
+    expect(JSON.stringify(result)).toContain("linear/create_issue: Flaky auth test");
+    expect(JSON.stringify(result)).toContain('"server":"linear"');
+  });
+
+  it("lets an always-allow rule for an MCP tool skip the approval", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    fake.mcpTools = [{ name: "mcp__fake__echo", server: "fake", tool: "echo", input_schema: { type: "object" } }];
+    const h = host(
+      fake,
+      new Map([
+        [thread, [fauxAssistantMessage(fauxToolCall("mcp__fake__echo", {}), { stopReason: "toolUse" }), fauxAssistantMessage("ok")]],
+      ]),
+      { allowRules: async () => [{ tool: "mcp__fake__echo", pattern: "*" }] },
+    );
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "supervised", message: "echo" });
+    await settled(h, thread);
+    expect(fake.calls.filter((c) => c.path.endsWith("/mcp/call"))).toHaveLength(1);
+    expect(await kinds(h, thread)).toEqual(["pi.user", "pi.assistant", "pi.tool-result", "pi.assistant"]);
+  });
+
   it("rolls back to an entry, keeping the rest as a side branch, and rolls forward", async () => {
     const thread = crypto.randomUUID();
     const h = host(new FakeAnastrod(), new Map([[thread, [fauxAssistantMessage("one"), fauxAssistantMessage("two"), fauxAssistantMessage("three")]]]));

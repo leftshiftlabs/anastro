@@ -22,6 +22,7 @@ import {
 import {
   Fragment,
   type KeyboardEvent,
+  type MouseEvent,
   type ReactNode,
   type Ref,
   useEffect,
@@ -37,10 +38,14 @@ import type { Approval } from "@/api/types";
 import type { PageKey } from "@/lib/composer";
 import type { TurnChange } from "@/lib/diff-scopes";
 import { type AttachedFile, bashDetails, type ToolCall } from "@/lib/entries";
+import { clearFind, FIND_FOLD, FIND_TEXT, findRanges, foldsHiding, paintFind, scrollToRange } from "@/lib/find";
 import { fullStamp, stamp } from "@/lib/format";
+import { mcpTool } from "@/lib/mcp";
 import { at, liveThoughtLine, type Row, summary, summaryKind, type TurnFold, turnAnswers, turnFolds, type WorkEntry, failed } from "@/lib/turns";
 import { cn } from "@/lib/utils";
+import { notify } from "../notices";
 import { Button } from "../ui/button";
+import { ANCHORED_COPY_TOAST_TIMEOUT_MS, showCopiedToast } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { ChangedFiles } from "./changed-files";
 import { ExpandedImageDialog, type ExpandedImages } from "./expanded-image-dialog";
@@ -61,6 +66,8 @@ export type EntryActions = {
   openDiff?(call: ToolCall): void;
   /** Open what a turn changed on a machine in the diff panel, at a file. */
   openTurnDiff?(change: TurnChange, path?: string): void;
+  /** Run a shell block's command from an answer in a machine's terminal. */
+  runInTerminal?(command: string): void;
 };
 
 type Props = EntryActions & {
@@ -79,6 +86,8 @@ type Props = EntryActions & {
   after?: ReactNode;
   /** For the composer to page the timeline. */
   handle?: Ref<TimelineHandle>;
+  /** Find in the thread: what to look for, the match to show, and how many there are. */
+  find?: { query: string; index: number; onCount(count: number): void };
 };
 
 export type TimelineHandle = { page(key: PageKey): void };
@@ -88,7 +97,7 @@ const AT_BOTTOM_PX = 48;
 const PAGE_OVERLAP_PX = 36;
 
 /** The thread's log as T3 Code draws a chat (§15.2), following the newest while you're at the bottom. */
-export function Timeline({ rows, pending, decide, workingSince, active = false, changes, before, after, handle, ...actions }: Props) {
+export function Timeline({ rows, pending, decide, workingSince, active = false, changes, before, after, handle, find, ...actions }: Props) {
   const scroller = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
   const [showJump, setShowJump] = useState(false);
@@ -97,8 +106,10 @@ export function Timeline({ rows, pending, decide, workingSince, active = false, 
   const folds = useMemo(() => turnFolds(rows, active), [rows, active]);
   const answers = useMemo(() => turnAnswers(rows, active), [rows, active]);
   const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set());
-  const collapsed = new Set<string>();
-  for (const f of folds.values()) if (!unfolded.has(f.turn)) for (const id of f.hidden) collapsed.add(id);
+  // A folded row's turn, by the row.
+  const collapsed = new Map<string, string>();
+  for (const f of folds.values()) if (!unfolded.has(f.turn)) for (const id of f.hidden) collapsed.set(id, f.turn);
+  const query = find?.query.trim() ?? "";
   const toggleFold = (turn: string) => {
     // Opening a fold at the bottom shouldn't scroll it away.
     atBottom.current = false;
@@ -119,6 +130,36 @@ export function Timeline({ rows, pending, decide, workingSince, active = false, 
     const el = scroller.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, []);
+  // While you find, folded rows are on the page but hidden, so their text counts; the match shown opens its fold.
+  const shownMatch = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el || !find || !query) {
+      shownMatch.current = null;
+      clearFind();
+      find?.onCount(0);
+      return;
+    }
+    const ranges = findRanges(el, query);
+    find.onCount(ranges.length);
+    const match = ranges[Math.min(find.index, ranges.length - 1)] ?? null;
+    paintFind(ranges, match);
+    const key = `${query}\n${find.index}`;
+    if (!match || shownMatch.current === key) return;
+    const hiding = foldsHiding(match, el);
+    if (hiding.length > 0) {
+      for (const f of hiding) {
+        const turn = f.getAttribute("data-fold-turn");
+        if (turn) setUnfolded((s) => new Set(s).add(turn));
+        else f.dispatchEvent(new Event("beforematch"));
+      }
+      return;
+    }
+    shownMatch.current = key;
+    atBottom.current = false;
+    scrollToRange(match, el);
+  });
+  useEffect(() => clearFind, []);
   useImperativeHandle(handle, () => ({
     page: (key) => {
       const el = scroller.current;
@@ -160,6 +201,7 @@ export function Timeline({ rows, pending, decide, workingSince, active = false, 
             {rows.map((row) => {
               const fold = folds.get(row.id);
               const answering = answers.get(row.id);
+              const foldedIn = collapsed.get(row.id);
               return (
                 <Fragment key={row.id}>
                   {fold && (
@@ -167,9 +209,11 @@ export function Timeline({ rows, pending, decide, workingSince, active = false, 
                       <TurnFoldRow fold={fold} expanded={unfolded.has(fold.turn)} onToggle={() => toggleFold(fold.turn)} />
                     </li>
                   )}
-                  {!collapsed.has(row.id) && (
+                  {(foldedIn === undefined || query) && (
                     <li
                       className="group/row relative"
+                      hidden={foldedIn !== undefined}
+                      data-fold-turn={foldedIn}
                       ref={
                         row.kind === "user"
                           ? (node) => {
@@ -246,7 +290,9 @@ function RowView({
     case "text":
       return (
         <div className="min-w-0 px-1 py-0.5">
-          <Markdown text={row.text || (row.streaming ? "" : "(empty response)")} streaming={row.streaming} />
+          <div {...{ [FIND_TEXT]: "" }}>
+            <Markdown text={row.text || (row.streaming ? "" : "(empty response)")} streaming={row.streaming} onRun={actions.runInTerminal} />
+          </div>
           {changes?.map((c) => (
             <ChangedFiles
               key={c.machine}
@@ -371,11 +417,22 @@ const FADE = "linear-gradient(to bottom, black calc(100% - 1.75rem), transparent
 /** A long message folds to a few lines that fade out, with "Show full message" (T3 Code's collapsible body). */
 function UserMessageBody({ text }: { text: string }) {
   const [expanded, setExpanded] = useState(false);
+  const body = useRef<HTMLDivElement>(null);
   const foldable = text.length > FOLD_CHARS || text.split("\n").length > FOLD_LINES;
   const folded = foldable && !expanded;
+  // Find opens it to show a match below the fold.
+  useEffect(() => {
+    const el = body.current;
+    if (!el || !folded) return;
+    const open = () => setExpanded(true);
+    el.addEventListener("beforematch", open);
+    return () => el.removeEventListener("beforematch", open);
+  }, [folded]);
   return (
     <>
       <div
+        ref={body}
+        {...{ [FIND_TEXT]: "", ...(folded ? { [FIND_FOLD]: "" } : {}) }}
         className={cn("relative whitespace-pre-wrap wrap-anywhere", folded && "max-h-44 overflow-hidden")}
         style={folded ? { WebkitMaskImage: FADE, maskImage: FADE } : undefined}
       >
@@ -478,7 +535,7 @@ function EntryButtons({ entry, actions, yours }: { entry: number; actions: Entry
   );
 }
 
-function IconAction({ label, onClick, children }: { label: string; onClick(): void; children: ReactNode }) {
+function IconAction({ label, onClick, children }: { label: string; onClick(e: MouseEvent<HTMLButtonElement>): void; children: ReactNode }) {
   return (
     <Tooltip>
       <TooltipTrigger render={<Button variant="ghost-muted" size="icon-xs" aria-label={label} onClick={onClick} />}>
@@ -489,18 +546,24 @@ function IconAction({ label, onClick, children }: { label: string; onClick(): vo
   );
 }
 
+/** Copy a message: a check and "Copied!" at the button for a second (T3 Code's MessageCopyButton). */
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
   return (
     <IconAction
       label={copied ? "Copied" : "Copy"}
-      onClick={() => {
-        void navigator.clipboard?.writeText(text);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1500);
+      onClick={(e) => {
+        const button = e.currentTarget;
+        void (navigator.clipboard?.writeText(text) ?? Promise.reject(new Error("The clipboard isn't available.")))
+          .then(() => {
+            showCopiedToast(button);
+            setCopied(true);
+            setTimeout(() => setCopied(false), ANCHORED_COPY_TOAST_TIMEOUT_MS);
+          })
+          .catch((err: Error) => notify(`Copying: ${err.message}`));
       }}
     >
-      {copied ? <CheckIcon /> : <CopyIcon />}
+      {copied ? <CheckIcon className="text-primary" /> : <CopyIcon />}
     </IconAction>
   );
 }
@@ -571,6 +634,8 @@ function WorkGroup({ row, openDiff }: { row: Extract<Row, { kind: "work" }>; ope
 
 /** What a call acts on, and the line it shows as: its command, else the tool and machine. */
 function callLabel(call: ToolCall) {
+  const mcp = mcpTool(call.name);
+  if (mcp) return { command: undefined, machine: undefined, label: `${mcp.server} · ${mcp.tool.replace(/_/g, " ")}` };
   const command = typeof call.args.command === "string" ? call.args.command : undefined;
   const machine = typeof call.args.machine === "string" ? call.args.machine : typeof call.args.name === "string" ? call.args.name : undefined;
   return { command, machine, label: command ?? `${call.name.replace(/_/g, " ")}${machine ? ` ${machine}` : ""}` };
@@ -758,7 +823,7 @@ export function ApprovalCard({ approval, decide }: { approval: Approval; decide?
   return (
     <div className="rounded-2xl border border-warning/32 bg-warning-surface p-3" role="group" aria-label="Approval">
       <div className="flex items-center gap-2 text-xs font-medium text-warning-foreground">
-        <PauseIcon className="size-3.5" /> Approve {approval.tool.replace(/_/g, " ")}?
+        <PauseIcon className="size-3.5" /> Approve {callLabel({ name: approval.tool, args: {} } as ToolCall).label}?
       </div>
       <p className="mt-1.5 font-mono text-(length:--font-size-code) whitespace-pre-wrap">{approval.summary}</p>
       {decide && (

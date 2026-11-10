@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import type { ReactNode } from "react";
 import { beforeEach, expect, test, vi } from "vitest";
 import { useUi } from "@/lib/store";
-import { closeTerminals, terminalLayout } from "@/lib/terminals";
+import { activateTerminal, closeTerminals, runInTerminal, terminalLayout } from "@/lib/terminals";
 import { fakeApi, machine } from "@/test/fake-api";
 import { Inspector } from "./inspector";
 import { isTerminalClearShortcut, openTerminalLink, Terminal, terminalContext, terminalShortcut, terminalUrl } from "./terminal";
@@ -224,6 +224,31 @@ test("draws in the --terminal-* colors and follows the app's theme", async () =>
   expect((term().created.theme as Record<string, string>).background).toBe("rgb(0, 0, 0)");
   act(() => useUi.setState({ theme: "light" }));
   await waitFor(() => expect((xterm.options.theme as Record<string, string> | undefined)?.background).toBe("rgb(252, 252, 252)"));
+});
+
+test("a command run before the shell starts or connects is typed once it does", () => {
+  useUi.getState().showThread("t9");
+  runInTerminal("t9", "m1", "pnpm test");
+  render(withTooltips(<Terminal machine="m1" thread="t9" />));
+  const ws = FakeSocket.last;
+  expect(ws.sent).toHaveLength(0);
+  opened(ws);
+  const typed = () => ws.sent.filter((d) => typeof d !== "string").map((d) => new TextDecoder().decode(d as Uint8Array));
+  expect(typed()).toEqual(["pnpm test\r"]);
+  // Connected, straight away.
+  runInTerminal("t9", "m1", "ls");
+  expect(typed()).toEqual(["pnpm test\r", "ls\r"]);
+
+  // Of several, the one you're in.
+  fireEvent.click(screen.getByRole("button", { name: /^New Terminal/ }));
+  const second = FakeSocket.last;
+  opened(second);
+  runInTerminal("t9", "m1", "pwd");
+  expect(new TextDecoder().decode(second.sent.at(-1) as Uint8Array)).toBe("pwd\r");
+  act(() => activateTerminal("t9", "m1", "term-1"));
+  runInTerminal("t9", "m1", "whoami");
+  expect(typed()).toEqual(["pnpm test\r", "ls\r", "whoami\r"]);
+  act(() => useUi.getState().showThread(undefined));
 });
 
 test("uses wss behind HTTPS", () => {

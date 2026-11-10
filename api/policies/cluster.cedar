@@ -4,6 +4,10 @@
 permit (principal, action == Action::"abort_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("add_mcp_server:org:admin")
+permit (principal, action == Action::"add_mcp_server", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
+
 @id("add_project_repo:project:owner")
 permit (principal, action == Action::"add_project_repo", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
@@ -43,6 +47,14 @@ when { resource has project_editor && principal in resource.project_editor };
 permit (principal, action == Action::"bind_secret", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
+@id("call_thread_mcp_tool:project:editor")
+permit (principal, action == Action::"call_thread_mcp_tool", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("call_thread_mcp_tool:thread:project:editor")
+permit (principal is Thread, action == Action::"call_thread_mcp_tool", resource)
+when { resource has project_editor && principal in resource.project_editor };
+
 @id("checkpoint_machine:project:editor")
 permit (principal, action == Action::"checkpoint_machine", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -59,6 +71,10 @@ permit (principal in Role::"cluster:admin", action == Action::"cluster_audit", r
 
 @id("complete_web_login:public")
 permit (principal, action == Action::"complete_web_login", resource);
+
+@id("connect_mcp_server:authenticated")
+permit (principal, action == Action::"connect_mcp_server", resource)
+when { principal is User || principal is ServiceAccount };
 
 @id("connect_onepassword:org:member")
 permit (principal, action == Action::"connect_onepassword", resource)
@@ -177,6 +193,10 @@ when { resource has project_editor && principal in resource.project_editor };
 @id("device_login_status:public")
 permit (principal, action == Action::"device_login_status", resource);
 
+@id("disconnect_mcp_server:authenticated")
+permit (principal, action == Action::"disconnect_mcp_server", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("disconnect_onepassword:org:member")
 permit (principal, action == Action::"disconnect_onepassword", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_member && principal in resource.org_member };
@@ -247,6 +267,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("get_machine:thread:project:viewer")
 permit (principal is Thread, action == Action::"get_machine", resource)
 when { resource has project_viewer && principal in resource.project_viewer };
+
+@id("get_mcp_server:authenticated")
+permit (principal, action == Action::"get_mcp_server", resource)
+when { principal is User || principal is ServiceAccount };
 
 @id("get_op_item:org:member")
 permit (principal, action == Action::"get_op_item", resource)
@@ -364,6 +388,14 @@ when { principal is User || principal is ServiceAccount };
 @id("list_machines:thread")
 permit (principal in Role::"thread", action == Action::"list_machines", resource);
 
+@id("list_mcp_server_tools:authenticated")
+permit (principal, action == Action::"list_mcp_server_tools", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("list_mcp_servers:org:viewer")
+permit (principal, action == Action::"list_mcp_servers", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_viewer && principal in resource.org_viewer };
+
 @id("list_nodes:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"list_nodes", resource);
 
@@ -439,6 +471,14 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"list_sessions", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("list_thread_mcp_tools:project:editor")
+permit (principal, action == Action::"list_thread_mcp_tools", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("list_thread_mcp_tools:thread:project:editor")
+permit (principal is Thread, action == Action::"list_thread_mcp_tools", resource)
+when { resource has project_editor && principal in resource.project_editor };
+
 @id("list_threads:project:viewer")
 permit (principal, action == Action::"list_threads", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
@@ -471,6 +511,9 @@ when { resource has project_viewer && principal in resource.project_viewer };
 permit (principal, action == Action::"machine_terminal", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("mcp_oauth_callback:public")
+permit (principal, action == Action::"mcp_oauth_callback", resource);
+
 @id("mint_thread_token:agents")
 permit (principal in Role::"agents", action == Action::"mint_thread_token", resource);
 
@@ -492,6 +535,10 @@ permit (principal, action == Action::"operator_recovery", resource);
 permit (principal, action == Action::"org_audit", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
+@id("probe_mcp_server:org:admin")
+permit (principal, action == Action::"probe_mcp_server", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
+
 @id("put_git_settings:org:admin")
 permit (principal, action == Action::"put_git_settings", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
@@ -509,6 +556,10 @@ permit (principal in Role::"cluster:operator", action == Action::"rebalance_host
 
 @id("remove_inference_account:authenticated")
 permit (principal, action == Action::"remove_inference_account", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("remove_mcp_server:authenticated")
+permit (principal, action == Action::"remove_mcp_server", resource)
 when { principal is User || principal is ServiceAccount };
 
 @id("remove_org_member:org:admin")

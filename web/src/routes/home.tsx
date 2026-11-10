@@ -1,44 +1,121 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate } from "@tanstack/react-router";
-import { FolderIcon } from "lucide-react";
+import { useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
 import { api, call } from "@/api/client";
 import type { Project } from "@/api/types";
 import { ChatDropZone, Composer, type Message } from "@/components/chat/composer";
+import { InlineButton } from "@/components/ui/button";
+import {
+  Combobox,
+  ComboboxEmpty,
+  ComboboxItem,
+  ComboboxList,
+  ComboboxPopup,
+  ComboboxSearchInput,
+  ComboboxTrigger,
+  useComboboxFilter,
+} from "@/components/ui/combobox";
+import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
+import { useDrafts } from "@/lib/drafts";
 import { useCurrent } from "@/lib/org";
+import { useUi } from "@/lib/store";
 
-/** No project picked: the current org's projects. */
+/** No thread open: T3 Code's NoActiveThreadState. */
 export function Home() {
-  const { org, projects } = useCurrent();
+  const { projects } = useCurrent();
   return (
     <>
       <header className="flex h-(--workspace-topbar-height) shrink-0 items-center border-b px-4">
-        <h1 className="text-sm font-medium">{org?.name ?? "Anastro"}</h1>
+        <span className="text-sm font-medium text-foreground md:text-muted-foreground/60">No active thread</span>
       </header>
-      <div className="flex flex-1 items-center justify-center p-6">
-        {projects.length === 0 ? (
-          <p className="text-muted-foreground">Create a project on the left (+) to start a thread.</p>
-        ) : (
-          <div className="w-full max-w-md space-y-3">
-            <h2 className="text-center text-lg font-medium">Pick a project to start a thread in</h2>
-            <ul className="space-y-1">
-              {projects.map((p) => (
-                <li key={p.id}>
-                  <Link
-                    to="/projects/$projectId"
-                    params={{ projectId: p.id }}
-                    className="flex h-10 items-center gap-2.5 rounded-lg border bg-card px-3 hover:bg-accent"
-                  >
-                    <FolderIcon className="size-4 text-muted-foreground" />
-                    <span className="font-medium">{p.name}</span>
-                  </Link>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
-      </div>
+      <Empty className="flex-1">
+        <div className="w-full max-w-lg px-8 py-12">
+          <EmptyHeader className="max-w-none">
+            {projects.length === 0 ? (
+              <>
+                <EmptyTitle>Add a project to start</EmptyTitle>
+                <EmptyDescription>Create a project on the left (+) to start a thread.</EmptyDescription>
+              </>
+            ) : (
+              <>
+                <EmptyTitle>Pick a thread to continue</EmptyTitle>
+                <EmptyDescription>Select an existing thread or create a new one to get started.</EmptyDescription>
+              </>
+            )}
+          </EmptyHeader>
+        </div>
+      </Empty>
     </>
+  );
+}
+
+const draftKey = (project: string) => `new:${project}`;
+
+/** A new thread's draft goes with you to another project; one of its own there is kept, after it. */
+export function moveDraft(from: string, to: string) {
+  const ui = useUi.getState();
+  const text = ui.drafts[draftKey(from)] ?? "";
+  const there = ui.drafts[draftKey(to)] ?? "";
+  if (text) ui.setDraft(draftKey(to), there.trim() ? `${there.replace(/\s+$/, "")}\n\n${text}` : text);
+  ui.setDraft(draftKey(from), "");
+  const drafts = useDrafts.getState();
+  const files = drafts.files[draftKey(from)] ?? [];
+  if (files.length) drafts.setFiles(draftKey(to), (have) => [...have, ...files]);
+  drafts.setFiles(draftKey(from), []);
+}
+
+/** The headline's project, a picker for another (T3 Code's DraftHeroHeadline). */
+function ProjectPicker({ project }: { project: Project }) {
+  const navigate = useNavigate();
+  const { projects } = useCurrent();
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const filter = useComboboxFilter();
+  const items = projects.map((p) => ({ value: p.id, label: p.name }));
+  const search = query.trim();
+  const shown = search ? items.filter((item) => filter.contains(item, search, (i) => i.label)) : items;
+  return (
+    <Combobox
+      items={items}
+      filteredItems={shown}
+      autoHighlight
+      itemToStringLabel={(item) => item.label}
+      isItemEqualToValue={(a, b) => a.value === b.value}
+      open={open}
+      onOpenChange={(o) => {
+        setOpen(o);
+        setQuery("");
+      }}
+      value={items.find((i) => i.value === project.id) ?? null}
+      onValueChange={(item) => {
+        if (!item) return;
+        setOpen(false);
+        if (item.value === project.id) return;
+        moveDraft(project.id, item.value);
+        void navigate({ to: "/projects/$projectId", params: { projectId: item.value } });
+      }}
+    >
+      <Tooltip>
+        <TooltipTrigger
+          render={<ComboboxTrigger render={<InlineButton tone="picker" />} aria-label={`Project: ${project.name}`} className="pointer-events-auto max-w-64 align-baseline" />}
+        >
+          <span className="min-w-0 truncate">{project.name}</span>
+        </TooltipTrigger>
+        <TooltipPopup side="top">{project.name}</TooltipPopup>
+      </Tooltip>
+      <ComboboxPopup align="center" className="w-72 overflow-hidden">
+        <ComboboxSearchInput aria-label="Search projects" placeholder="Search projects..." value={query} onChange={(e) => setQuery(e.target.value)} />
+        <ComboboxEmpty>No matching projects.</ComboboxEmpty>
+        <ComboboxList>
+          {(item: (typeof items)[number]) => (
+            <ComboboxItem key={item.value} value={item}>
+              <span className="min-w-0 flex-1 truncate text-sm">{item.label}</span>
+            </ComboboxItem>
+          )}
+        </ComboboxList>
+      </ComboboxPopup>
+    </Combobox>
   );
 }
 
@@ -69,14 +146,17 @@ export function NewThread({ project }: { project: Project }) {
           New thread <span className="ml-1 font-normal text-muted-foreground">in {project.name}</span>
         </h1>
       </header>
-      <ChatDropZone draftKey={`new:${project.id}`}>
+      <ChatDropZone draftKey={draftKey(project.id)}>
         <div className="flex flex-1 flex-col justify-center pb-[12vh]">
-          <h2 className="mx-auto mb-6 max-w-(--chat-content-max-width) px-5 text-center text-2xl font-medium tracking-tight">
-            What should we build in <span className="text-muted-foreground">{project.name}</span>?
+          <h2
+            aria-label={`What should we build in ${project.name}?`}
+            className="mx-auto mb-6 w-full max-w-(--chat-content-max-width) px-5 text-center text-2xl font-normal tracking-tight text-foreground sm:text-3xl"
+          >
+            What should we build in <ProjectPicker project={project} />?
           </h2>
           <Composer
             hero
-            draftKey={`new:${project.id}`}
+            draftKey={draftKey(project.id)}
             placeholder="Describe the task. The agent creates machines as it needs them."
             model={model}
             onModel={setModel}

@@ -4,6 +4,7 @@ pub mod dwfs;
 pub mod inference;
 pub mod integrations;
 pub mod machines;
+pub mod mcp;
 pub mod orgs;
 pub mod sessions;
 pub mod storage;

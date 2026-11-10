@@ -18,6 +18,7 @@ import { Machines, type MachinesSearch } from "./routes/machines";
 import { Enroll } from "./routes/enroll";
 import { Fleet } from "./routes/ops";
 import { InferenceSettings } from "./routes/inference";
+import { McpSettings, type McpSearch } from "./routes/mcp";
 import { MemberSettings } from "./routes/members";
 import { AccountSettings, DeviceSettings, InterfaceSettings, SettingsLayout, TokenSettings } from "./routes/settings";
 import { SignIn, SignInFinish } from "./routes/sign-in";
@@ -119,6 +120,16 @@ const settingsPages = [
   createRoute({ getParentRoute: () => settingsRoute, path: "/interface", component: InterfaceSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/members", component: MemberSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/inference", component: InferenceSettings }),
+  // Where an MCP server's authorization comes back to (§19.9), with how it went.
+  createRoute({
+    getParentRoute: () => settingsRoute,
+    path: "/mcp",
+    validateSearch: (s: Record<string, unknown>): McpSearch => ({
+      mcp_connected: typeof s.mcp_connected === "string" ? s.mcp_connected : undefined,
+      mcp_error: typeof s.mcp_error === "string" ? s.mcp_error : undefined,
+    }),
+    component: McpSettings,
+  }),
 ];
 
 function Loading() {

@@ -17,13 +17,14 @@ import {
   RotateCwIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { useMachineAction } from "@/api/machines";
 import { entriesQuery, machinesQuery, projectsQuery, threadQuery } from "@/api/queries";
 import { entryId, loadOlder, useThreadEvents } from "@/api/threads";
 import type { Approval, Branch, Machine, QueuedMessage, ThreadDetail } from "@/api/types";
 import { ChatDropZone, Composer, type Message } from "@/components/chat/composer";
+import { ThreadFindBar } from "@/components/chat/thread-find-bar";
 import { ApprovalCard, Timeline, type TimelineHandle } from "@/components/chat/timeline";
 import { ConfirmDialog } from "@/components/confirm";
 import { MachineChip, ResumingBanner } from "@/components/machine";
@@ -32,14 +33,17 @@ import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { Rows } from "@/components/ui/skeleton";
+import { showCopiedNotice } from "@/components/ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { machineCalls, type TurnChange, turnChanges } from "@/lib/diff-scopes";
 import { bashDetails, type RawEntry, items as toItems, type ToolCall } from "@/lib/entries";
+import { onFindRequest, stepFindIndex } from "@/lib/find";
 import { ago } from "@/lib/format";
 import { useProactiveDiff } from "@/lib/proactive-diff";
 import { useDrafts } from "@/lib/drafts";
+import { mod } from "@/lib/shortcuts";
 import { useUi } from "@/lib/store";
-import { closeTerminals } from "@/lib/terminals";
+import { closeTerminals, runInTerminal } from "@/lib/terminals";
 import { editDraft, type Row, rows as toRows } from "@/lib/turns";
 import { cn } from "@/lib/utils";
 
@@ -61,6 +65,24 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   const [undoOpen, setUndoOpen] = useState(false);
   const setDraft = useUi((s) => s.setDraft);
   const setFiles = useDrafts((s) => s.setFiles);
+  const [find, setFind] = useState({ open: false, query: "", index: 0, focus: 0 });
+  const [matches, setMatches] = useState(0);
+  // ⌘F finds in the thread rather than the page (T3 Code's chat.find), unless a terminal has the keys.
+  useEffect(() => {
+    const open = () => setFind((f) => ({ ...f, open: true, focus: f.focus + 1 }));
+    const onKey = (e: KeyboardEvent) => {
+      if (e.code !== "KeyF" || !mod(e) || e.shiftKey || e.altKey || e.isComposing) return;
+      if (e.target instanceof Element && e.target.closest(".xterm")) return;
+      e.preventDefault();
+      open();
+    };
+    window.addEventListener("keydown", onKey);
+    const off = onFindRequest(open);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      off();
+    };
+  }, []);
 
   // Follow the log from where the first page ended; a new branch starts a new stream.
   const conversation = detail.data?.conversation_id;
@@ -88,6 +110,17 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     const shown = useUi.getState().inspector.machine;
     closeTerminals((thread, machine) => thread !== threadId || running.has(machine) || machine === shown);
   }, [machines.data, attached, threadId]);
+  // A shell block in an answer runs in the terminal of the machine shown, or else the first running one (T3 Code's run in terminal).
+  const inspect = useUi((s) => s.inspect);
+  const runOn = (attached.find((m) => m.id === inspector.machine && m.state === "running") ?? attached.find((m) => m.state === "running"))?.id;
+  const runCommand = useCallback(
+    (command: string) => {
+      if (!runOn) return;
+      runInTerminal(threadId, runOn, command);
+      inspect("term", runOn);
+    },
+    [threadId, runOn, inspect],
+  );
 
   // When it started working, for "Working for 12s".
   const status = detail.data?.thread.status;
@@ -231,6 +264,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
         editable: (entry: number) => before(entry) > 0,
         fork: (entry: number) => fork.mutate(entry),
         openDiff,
+        ...(runOn && { runInTerminal: runCommand }),
       };
 
   return (
@@ -261,6 +295,18 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
         <ResumingBanner machines={attached} />
         <div className="relative flex min-h-0 flex-1 flex-col">
           {t.status === "failed" && d.run_failure && <RunFailureBanner threadId={threadId} failure={d.run_failure} />}
+          {find.open && (
+            <ThreadFindBar
+              query={find.query}
+              count={matches}
+              index={Math.min(find.index, Math.max(0, matches - 1))}
+              focus={find.focus}
+              onQuery={(query) => setFind((f) => ({ ...f, query, index: 0 }))}
+              onNext={() => setFind((f) => ({ ...f, index: stepFindIndex(f.index, matches, 1) }))}
+              onPrevious={() => setFind((f) => ({ ...f, index: stepFindIndex(f.index, matches, -1) }))}
+              onClose={() => setFind((f) => ({ ...f, open: false, query: "", index: 0 }))}
+            />
+          )}
           {entries.isPending ? (
             <div className="mx-auto w-full max-w-(--chat-content-max-width) flex-1 px-5 pt-6">
               <Rows n={4} />
@@ -276,6 +322,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
               active={busy(t.status) || t.status === "failed"}
               changes={changes}
               handle={timeline}
+              find={find.open ? { query: find.query, index: find.index, onCount: setMatches } : undefined}
               {...actions}
               before={
                 <>
@@ -365,7 +412,11 @@ function Breadcrumb({ thread: t, onFork, onArchive }: { thread: ThreadDetail["th
   const title = t.title || "Untitled";
   const crumb =
     "inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
-  const copy = (text: string) => void navigator.clipboard?.writeText(text);
+  // A toast says what was copied, as T3 Code's "Thread ID copied".
+  const copy = (text: string, what: string) =>
+    void (navigator.clipboard?.writeText(text) ?? Promise.reject(new Error("The clipboard isn't available.")))
+      .then(() => showCopiedNotice(`${what} copied`, text))
+      .catch((e: Error) => notify(`Copying the ${what.toLowerCase()}: ${e.message}`));
   return (
     <nav aria-label="Thread breadcrumb" className="flex min-w-0 shrink items-center gap-2 text-sm">
       {project && (
@@ -429,10 +480,10 @@ function Breadcrumb({ thread: t, onFork, onArchive }: { thread: ThreadDetail["th
           <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/thread-title:opacity-100 group-focus-visible/thread-title:opacity-100 group-data-popup-open/thread-title:opacity-100" />
         </MenuTrigger>
         <MenuPopup align="start">
-          <MenuItem onClick={() => copy(t.id)}>
+          <MenuItem onClick={() => copy(t.id, "Thread ID")}>
             <HashIcon /> Copy thread ID
           </MenuItem>
-          <MenuItem onClick={() => copy(window.location.href)}>
+          <MenuItem onClick={() => copy(window.location.href, "Link")}>
             <LinkIcon /> Copy link
           </MenuItem>
           {onFork && (

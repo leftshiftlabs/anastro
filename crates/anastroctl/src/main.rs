@@ -8,6 +8,7 @@ mod fs;
 mod inference;
 mod integrations;
 mod machines;
+mod mcp;
 mod node;
 mod orgs;
 mod remote;
@@ -256,6 +257,11 @@ enum Cmd {
     Secrets {
         #[command(subcommand)]
         cmd: integrations::SecretsCmd,
+    },
+    /// The org's remote MCP servers, and your connection to each (§19.9).
+    Mcp {
+        #[command(subcommand)]
+        cmd: mcp::Cmd,
     },
     /// Registered control-plane nodes.
     Nodes,
@@ -1216,13 +1222,14 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
         }
-        Cmd::Github { .. } | Cmd::Git { .. } | Cmd::Secrets { .. } => {
+        Cmd::Github { .. } | Cmd::Git { .. } | Cmd::Secrets { .. } | Cmd::Mcp { .. } => {
             let session = open(cli.as_operator).await?;
             let org = cli.org.as_deref();
             let result = match cli.cmd {
                 Cmd::Github { cmd } => integrations::github(&session, org, cmd).await,
                 Cmd::Git { cmd } => integrations::git(&session, org, cmd).await,
                 Cmd::Secrets { cmd } => integrations::secrets(&session, org, cmd).await,
+                Cmd::Mcp { cmd } => mcp::run(&session, org, cmd).await,
                 _ => unreachable!(),
             };
             session.close().await;

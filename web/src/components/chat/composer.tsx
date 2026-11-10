@@ -1,8 +1,5 @@
-import { useQuery } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
-import { CheckIcon, ChevronDownIcon, CornerUpRightIcon, FileIcon, ListPlusIcon, PaperclipIcon, SparklesIcon, XIcon } from "lucide-react";
+import { CornerUpRightIcon, FileIcon, ListPlusIcon, PaperclipIcon, XIcon } from "lucide-react";
 import { type ClipboardEvent, type DragEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, ApiError, call } from "@/api/client";
 import {
   caretOnEdge,
   historyEntries,
@@ -22,8 +19,8 @@ import { type DraftFile, draftFiles, type StashEntry, useDrafts } from "@/lib/dr
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { notify } from "../notices";
-import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Spinner } from "../ui/spinner";
+import { ModelPicker } from "./model-picker";
 import { StashBadge, StashMenu } from "./stash-menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
@@ -534,87 +531,4 @@ function base64(f: File): Promise<string> {
     r.onerror = () => reject(r.error);
     r.readAsDataURL(f);
   });
-}
-
-const modelsQuery = {
-  queryKey: ["inference", "models"],
-  queryFn: () => call(api.GET("/v1/inference/models")),
-  retry: false,
-  staleTime: 60_000,
-};
-
-/** The model the next message asks for, from the org's linked accounts (§17), like T3 Code's provider picker. */
-export function ModelPicker({ model, onModel }: { model: string | null; onModel(model: string): void }) {
-  const models = useQuery(modelsQuery);
-  const [filter, setFilter] = useState("");
-  const list = models.data?.data ?? [];
-  const byAccount = new Map<string, typeof list>();
-  for (const m of list.filter((m) => m.id.toLowerCase().includes(filter.toLowerCase()))) {
-    const k = m.owned_by || m.account_kind;
-    byAccount.set(k, [...(byAccount.get(k) ?? []), m]);
-  }
-  const unavailable =
-    models.error instanceof ApiError && models.error.status === 503
-      ? models.error.message
-      : models.isSuccess && list.length === 0
-        ? "No model accounts are linked."
-        : undefined;
-  return (
-    <Popover>
-      <PopoverTrigger
-        render={
-          <button
-            type="button"
-            aria-label="Model"
-            className="flex h-7 max-w-56 items-center gap-1.5 rounded-(--control-radius) px-2 text-sm text-muted-foreground hover:bg-accent hover:text-foreground data-popup-open:bg-accent data-popup-open:text-foreground"
-          />
-        }
-      >
-        <SparklesIcon className="size-3.5 shrink-0" />
-        <span className="truncate">{model ?? "Default model"}</span>
-        <ChevronDownIcon className="size-3 shrink-0 opacity-70" />
-      </PopoverTrigger>
-      <PopoverPopup side="top" align="start" width="md" padding="none">
-        <div className="flex max-h-86 flex-col">
-          <div className="border-b p-2">
-            <input
-              autoFocus
-              value={filter}
-              onChange={(e) => setFilter(e.target.value)}
-              placeholder="Search models…"
-              className="h-7 w-full rounded-md bg-transparent px-2 text-sm outline-none placeholder:text-placeholder"
-            />
-          </div>
-          <div className="min-h-0 flex-1 overflow-y-auto p-1">
-            {models.isPending && <p className="px-2 py-3 text-sm text-muted-foreground">Loading models…</p>}
-            {unavailable && (
-              <div className="space-y-2 px-2 py-3 text-sm text-muted-foreground">
-                <p>{unavailable}</p>
-                <Link to="/settings" className="text-primary hover:underline">
-                  Link an account in Settings → Inference
-                </Link>
-              </div>
-            )}
-            {models.isError && !unavailable && <p className="px-2 py-3 text-sm text-destructive-foreground">{models.error.message}</p>}
-            {[...byAccount].map(([account, ms]) => (
-              <div key={account} className="py-1">
-                <div className="px-2 pb-1 text-2xs font-medium tracking-wide text-muted-foreground uppercase">{account}</div>
-                {ms.map((m) => (
-                  <button
-                    key={`${m.account}-${m.id}`}
-                    type="button"
-                    onClick={() => onModel(m.id)}
-                    className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-sm hover:bg-accent"
-                  >
-                    <span className="min-w-0 flex-1 truncate font-mono text-xs">{m.id}</span>
-                    {m.id === model && <CheckIcon className="size-3.5 text-primary" />}
-                  </button>
-                ))}
-              </div>
-            ))}
-          </div>
-        </div>
-      </PopoverPopup>
-    </Popover>
-  );
 }

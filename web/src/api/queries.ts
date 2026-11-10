@@ -231,3 +231,18 @@ export const machineFilesQuery = (id: string, fsId: string, path: string, limit?
     staleTime: Infinity,
     retry: false,
   });
+
+export const mcpServersQuery = (org: string) =>
+  queryOptions({
+    queryKey: ["mcp", org, "servers"],
+    queryFn: () => call(api.GET("/v1/orgs/{org}/mcp-servers", { params: { path: { org } } })),
+    retry: false,
+  });
+
+export const mcpToolsQuery = (org: string, id: string) =>
+  queryOptions({
+    queryKey: ["mcp", org, "tools", id],
+    queryFn: () => call(api.GET("/v1/mcp-servers/{id}/tools", { params: { path: { id } } })),
+    retry: false,
+    staleTime: 60_000,
+  });

@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Outlet } from "@tanstack/react-router";
-import { Bot, KeyRound, Laptop, MonitorSmartphone, Plus, ShieldCheck, SlidersHorizontal, UserRound, Users } from "lucide-react";
+import { Bot, KeyRound, Laptop, MonitorSmartphone, Plug, Plus, ShieldCheck, SlidersHorizontal, UserRound, Users } from "lucide-react";
 import { type ComponentType, useState } from "react";
 import { api, call, errorMessage, isStepUp } from "@/api/client";
 import {
@@ -36,7 +36,7 @@ export const report = (what: string) => (e: Error) => {
 };
 
 type Page = {
-  to: "/settings" | "/settings/devices" | "/settings/tokens" | "/settings/interface" | "/settings/members" | "/settings/inference";
+  to: "/settings" | "/settings/devices" | "/settings/tokens" | "/settings/interface" | "/settings/members" | "/settings/inference" | "/settings/mcp";
   title: string;
   icon: ComponentType<{ className?: string }>;
 };
@@ -51,6 +51,7 @@ const personal: Page[] = [
 const organization: Page[] = [
   { to: "/settings/members", title: "Members", icon: Users },
   { to: "/settings/inference", title: "Inference", icon: Bot },
+  { to: "/settings/mcp", title: "MCP servers", icon: Plug },
 ];
 
 /** Settings, in T3 Code's layout: sections on the left, the section on the right. */
@@ -104,13 +105,53 @@ export function SettingsPage({ title, children }: { title: string; children: Rea
   );
 }
 
-/** Settings → Account (§18.2): passkeys and sign-in identities. */
+/** Settings → Account (§18.2): passkeys, sign-in identities and notifications. */
 export function AccountSettings() {
   return (
     <SettingsPage title="Account">
       <Passkeys />
       <Identities />
+      <Notifications />
     </SettingsPage>
+  );
+}
+
+/** Desktop notifications, off until you turn them on and the browser allows them (T3 Code's notification setting). */
+function Notifications() {
+  const on = useUi((s) => s.notifications);
+  const setOn = useUi((s) => s.setNotifications);
+  const supported = typeof Notification !== "undefined";
+  const [permission, setPermission] = useState(supported ? Notification.permission : "denied");
+  const toggle = async (next: boolean) => {
+    if (next && Notification.permission !== "granted") {
+      const answer = await Notification.requestPermission();
+      setPermission(answer);
+      if (answer !== "granted") return;
+    }
+    setOn(next);
+  };
+  return (
+    <SettingsSection title="Notifications">
+      <SettingsRow
+        title="Desktop notifications"
+        description="When a thread finishes, fails or needs your approval while this tab is in the background."
+        status={
+          !supported
+            ? "This browser can't show notifications."
+            : permission === "denied"
+              ? "The browser blocks notifications from this site; allow them in its site settings."
+              : undefined
+        }
+        control={
+          <Switch
+            aria-label="Desktop notifications"
+            checked={on && permission === "granted"}
+            disabled={!supported || permission === "denied"}
+            onCheckedChange={(next) => void toggle(next)}
+          />
+        }
+      />
+    </SettingsSection>
   );
 }
 

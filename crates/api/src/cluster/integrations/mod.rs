@@ -1,5 +1,6 @@
 //! Org integrations (§19): the cluster's GitHub App, git credentials for
-//! machines, and secrets from 1Password through `opd`.
+//! machines, secrets from 1Password through `opd`, and remote MCP servers
+//! (§19.9).
 //!
 //! `apid` holds `integrations/kek`, which seals what it keeps of GitHub (the
 //! app's private key and secrets, users' tokens, minted installation tokens)
@@ -9,6 +10,7 @@
 
 mod agent;
 mod github;
+pub mod mcp;
 mod secrets;
 
 use std::sync::{Arc, Mutex};
@@ -36,6 +38,7 @@ pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .merge(github::router())
         .merge(secrets::router())
+        .merge(mcp::router())
 }
 
 /// What `apid` needs for §19; one per process, any node serves any request.
@@ -47,6 +50,7 @@ pub struct Integrations {
     public_url: Option<String>,
     /// The app's parsed key, while the stored app is the one it came from.
     app: Mutex<Option<Arc<LoadedApp>>>,
+    mcp: mcp::Mcp,
 }
 
 /// `[integrations.github]`.
@@ -94,7 +98,14 @@ impl Integrations {
             opd: None,
             public_url: None,
             app: Mutex::default(),
+            mcp: mcp::Mcp::new(false),
         }
+    }
+
+    /// Take `http://` MCP servers, for tests and local development.
+    pub fn with_mcp_http(mut self) -> Self {
+        self.mcp = mcp::Mcp::new(true);
+        self
     }
 
     pub fn with_github(mut self, api: Github, require_user_access: bool) -> Self {
