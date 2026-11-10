@@ -24,7 +24,7 @@ import { filterGroups, type PaletteGroup, type PaletteItem, type PaletteSubmenu,
 import { requestFind } from "@/lib/find";
 import { ago } from "@/lib/format";
 import { useCurrent } from "@/lib/org";
-import { mod, MOD } from "@/lib/shortcuts";
+import { mod, MOD, NEW_THREAD_SHORTCUT } from "@/lib/shortcuts";
 import { useUi } from "@/lib/store";
 import { PANEL_SHORTCUT } from "./inspector";
 import {
@@ -45,19 +45,33 @@ import { Kbd, KbdGroup } from "./ui/kbd";
 
 const ICON = "size-4 text-icon-muted";
 
+// Opening the palette from elsewhere, maybe at a submenu, as T3 Code's commandPaletteBus.
+const openers = new Set<(view?: string) => void>();
+export const openCommandPalette = (view?: "action:new-thread-in") => openers.forEach((open) => open(view));
+
 /** ⌘K: search threads across the org's projects, the projects, and actions (T3 Code's command palette). */
 export function CommandPalette() {
   const [open, setOpen] = useState(false);
+  const [view, setView] = useState<string>();
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.code !== "KeyK" || !mod(e) || e.shiftKey || e.altKey || e.isComposing) return;
       if (e.target instanceof Element && e.target.closest(".xterm")) return;
       e.preventDefault();
       e.stopPropagation();
+      setView(undefined);
       setOpen((o) => !o);
     };
+    const show = (at?: string) => {
+      setView(at);
+      setOpen(true);
+    };
+    openers.add(show);
     window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
+    return () => {
+      openers.delete(show);
+      window.removeEventListener("keydown", onKey, true);
+    };
   }, []);
   return (
     <CommandDialog open={open} onOpenChange={setOpen}>
@@ -71,20 +85,20 @@ export function CommandPalette() {
           return !at || at === document.body || !!at.closest("[data-command-palette]");
         }}
       >
-        {open && <Palette close={() => setOpen(false)} />}
+        {open && <Palette key={view} initial={view} close={() => setOpen(false)} />}
       </CommandDialogPopup>
     </CommandDialog>
   );
 }
 
-function Palette({ close }: { close(): void }) {
+function Palette({ initial, close }: { initial?: string; close(): void }) {
   const navigate = useNavigate();
   const { project, projects } = useCurrent();
   const { threadId } = useParams({ strict: false }) as { threadId?: string };
   const { theme, setTheme, togglePanel } = useUi();
   const [query, setQuery] = useState("");
-  const [views, setViews] = useState<PaletteSubmenu[]>([]);
-  const view = views[views.length - 1];
+  // The submenus open, by value, so they show what's current.
+  const [views, setViews] = useState<string[]>(initial ? [initial] : []);
 
   const lists = useQueries({ queries: projects.map((p) => threadsQuery(p.id)) });
   const projectName = new Map(projects.map((p) => [p.id, p.name]));
@@ -125,6 +139,7 @@ function Palette({ close }: { close(): void }) {
       ),
       searchTerms: ["new thread", "chat", "create", "draft"],
       icon: <SquarePenIcon className={ICON} />,
+      ...(projects.length === 1 && { shortcut: NEW_THREAD_SHORTCUT }),
       run: newThreadIn(project.id),
     });
   if (projects.length > 0)
@@ -134,6 +149,7 @@ function Palette({ close }: { close(): void }) {
       title: "New thread in...",
       searchTerms: ["new thread", "project", "pick", "choose", "select"],
       icon: <SquarePenIcon className={ICON} />,
+      ...(projects.length > 1 && { shortcut: NEW_THREAD_SHORTCUT }),
       groups: [{ value: "projects", label: "Projects", items: projectItems }],
     });
   if (threadId)
@@ -188,12 +204,13 @@ function Palette({ close }: { close(): void }) {
     },
   );
 
+  const view = actions.find((a): a is PaletteSubmenu => a.kind === "submenu" && a.value === views[views.length - 1]);
   const groups: PaletteGroup[] = view ? view.groups : rootGroups(actions, threads.slice(0, RECENT_THREAD_LIMIT).map(threadItem));
   const shown = filterGroups({ groups, query, inSubmenu: !!view, projects: projectItems, threads: threads.map(threadItem) });
 
   const run = (item: PaletteItem) => {
     if (item.kind === "submenu") {
-      setViews((v) => [...v, item]);
+      setViews((v) => [...v, item.value]);
       setQuery("");
       return;
     }
