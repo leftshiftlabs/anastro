@@ -8003,6 +8003,26 @@
               }
             }
           },
+          "413": {
+            "description": "An attachment, or all of them, too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Too many attachments, or one of a type the model can't take",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "503": {
             "content": {
               "application/json": {
@@ -8349,7 +8369,7 @@
         "tags": [
           "threads"
         ],
-        "summary": "The thread's events as Server-Sent Events: `entry` (a new log entry:\n`{conversation_id, entry}`), `live` (streaming model output and running\ntool output) and `status` (the `AgentsThreadState` the sidecar reports).",
+        "summary": "The thread's events as Server-Sent Events: `entry` (a new log entry:\n`{conversation_id, entry}`), `live` (streaming model output and running\ntool output), `queue` (the queued messages changed: `{conversation_id,\nqueued}`) and `status` (the `AgentsThreadState` the sidecar reports).",
         "operationId": "thread_events",
         "parameters": [
           {
@@ -8472,7 +8492,7 @@
         "tags": [
           "threads"
         ],
-        "summary": "Send a message. It starts work if the thread is idle, and runs after the current work otherwise.",
+        "summary": "Send a message. It starts work if the thread is idle, and otherwise\nwaits in the thread's `queued` until the current work finishes.",
         "operationId": "send_message",
         "parameters": [
           {
@@ -8515,6 +8535,160 @@
             }
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "An attachment, or all of them, too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Too many attachments, or one of a type the model can't take",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/threads/{id}/queue/{queued}": {
+      "delete": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "Withdraw a queued message (§14.6) before it starts.",
+        "operationId": "withdraw_queued",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "queued",
+            "in": "path",
+            "description": "`queued[].id`",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "It has started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/threads/{id}/queue/{queued}/steer": {
+      "post": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "Send a queued message now, as a steer (`next_round`, §14.6), rather than\nafter the current work.",
+        "operationId": "steer_queued",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "queued",
+            "in": "path",
+            "description": "`queued[].id`",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Submitted"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "It has started",
             "content": {
               "application/json": {
                 "schema": {
@@ -8704,6 +8878,26 @@
             }
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "An attachment, or all of them, too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Too many attachments, or one of a type the model can't take",
             "content": {
               "application/json": {
                 "schema": {
@@ -9155,6 +9349,42 @@
           "thread": {
             "type": "string",
             "format": "uuid"
+          }
+        }
+      },
+      "Attachment": {
+        "type": "object",
+        "description": "A file sent with a message (§14.6). Images (`image/png`, `image/jpeg`,\n`image/gif`, `image/webp`) go to the model as images; text (`text/*`,\nJSON, XML, YAML, TOML, scripts) is put in the message as a fenced block\nunder its name. At most 10 a message, 5 MiB an image, 512 KiB a text\nfile and 20 MiB in all.",
+        "required": [
+          "name",
+          "media_type",
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "type": "string",
+            "description": "The file, base64."
+          },
+          "media_type": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "AttachmentName": {
+        "type": "object",
+        "required": [
+          "name",
+          "media_type"
+        ],
+        "properties": {
+          "media_type": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
           }
         }
       },
@@ -9789,6 +10019,13 @@
                 "type": "null"
               }
             ]
+          },
+          "attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Attachment"
+            },
+            "description": "Files sent with `message`."
           },
           "message": {
             "type": [
@@ -12366,6 +12603,35 @@
           }
         }
       },
+      "QueuedMessage": {
+        "type": "object",
+        "required": [
+          "id",
+          "message",
+          "attachments",
+          "created_at"
+        ],
+        "properties": {
+          "attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AttachmentName"
+            }
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Withdraw it with `DELETE …/queue/{id}`, or send it now with `POST …/queue/{id}/steer`."
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
       "Reauth": {
         "type": "object",
         "description": "`POST /v1/inference/accounts/{id}/reauth`: a new API key, a Codex login to\nimport, or neither for a new device code.",
@@ -12818,8 +13084,22 @@
           "message"
         ],
         "properties": {
+          "attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Attachment"
+            }
+          },
           "message": {
-            "type": "string"
+            "type": "string",
+            "description": "May be empty when there are attachments."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Switch the thread to this model: its next model call, and each one\nafter, asks for it, the work under way's too."
           },
           "request_id": {
             "type": [
@@ -13040,11 +13320,25 @@
           "message"
         ],
         "properties": {
+          "attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Attachment"
+            }
+          },
           "message": {
-            "type": "string"
+            "type": "string",
+            "description": "May be empty when there are attachments."
           },
           "mode": {
             "$ref": "#/components/schemas/SteerMode"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Switch the thread to this model: its next model call, and each one\nafter, asks for it."
           },
           "request_id": {
             "type": [
@@ -13202,7 +13496,8 @@
         "required": [
           "thread",
           "pending_approvals",
-          "branches"
+          "branches",
+          "queued"
         ],
         "properties": {
           "branches": {
@@ -13225,6 +13520,13 @@
             "items": {
               "$ref": "#/components/schemas/Approval"
             }
+          },
+          "queued": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QueuedMessage"
+            },
+            "description": "Messages sent with `queue` that wait for the current work, oldest\nfirst (§14.6). The `queue` event says when this changes."
           },
           "run_failure": {
             "type": [

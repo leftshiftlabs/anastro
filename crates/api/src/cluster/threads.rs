@@ -10,19 +10,22 @@
 use anastro_agents_client as agents;
 use anastro_api_types::Problem;
 use anastro_api_types::threads::{
-    Approval, ApprovalStatus, Branch, CreateThread, DecideApproval, Decision, Fork, Forked,
-    MachineAction, MachineAtEntry, Rollback, RolledBack, SendMessage, Steer, SteerMode, Submitted,
-    Thread, ThreadAccess, ThreadDetail, ThreadEntries, ThreadEntry, ThreadStatus, ThreadToken,
+    Approval, ApprovalStatus, Attachment, AttachmentName, Branch, CreateThread, DecideApproval,
+    Decision, Fork, Forked, MachineAction, MachineAtEntry, QueuedMessage, Rollback, RolledBack,
+    SendMessage, Steer, SteerMode, Submitted, Thread, ThreadAccess, ThreadDetail, ThreadEntries,
+    ThreadEntry, ThreadStatus, ThreadToken,
 };
 use anastro_db::machines as db_machines;
 use anastro_db::threads::{self as db_threads, NewThread};
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::Response;
 use axum::{Extension, Json};
 use dwfs_control::SnapshotId;
 use serde::Deserialize;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -38,6 +41,8 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(archive_thread))
         .routes(routes!(send_message))
         .routes(routes!(steer_thread))
+        .routes(routes!(withdraw_queued))
+        .routes(routes!(steer_queued))
         .routes(routes!(decide_approval))
         .routes(routes!(rollback_thread))
         .routes(routes!(fork_thread))
@@ -47,6 +52,150 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(thread_entries))
         .routes(routes!(thread_events))
         .routes(routes!(mint_thread_token))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+}
+
+/// What a message may carry (§14.6): images go to the model as they are,
+/// text is put in the message, so a text file is held to what fits in a
+/// model's context with room to spare.
+const MAX_ATTACHMENTS: usize = 10;
+const MAX_IMAGE: usize = 5 << 20;
+const MAX_TEXT: usize = 512 << 10;
+const MAX_ATTACHED: usize = 20 << 20;
+/// A body with the most a message may carry, as base64, and room for the rest.
+const MAX_BODY: usize = 32 << 20;
+
+/// Images the model gets as images, and how each begins: a provider refuses
+/// an image that isn't what it says, and the thread would keep it.
+const IMAGES: &[(&str, &[u8])] = &[
+    ("image/png", b"\x89PNG\r\n\x1a\n"),
+    ("image/jpeg", b"\xff\xd8\xff"),
+    ("image/gif", b"GIF8"),
+    ("image/webp", b"RIFF"),
+];
+
+fn text_like(media_type: &str) -> bool {
+    media_type.starts_with("text/")
+        || media_type.ends_with("+json")
+        || media_type.ends_with("+xml")
+        || matches!(
+            media_type,
+            "application/json"
+                | "application/xml"
+                | "application/yaml"
+                | "application/x-yaml"
+                | "application/toml"
+                | "application/javascript"
+                | "application/typescript"
+                | "application/x-sh"
+                | "application/sql"
+                | "application/graphql"
+                | "application/x-ndjson"
+        )
+}
+
+fn unprocessable(detail: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, detail)
+}
+
+fn mib(n: usize) -> String {
+    if n >= 1 << 20 {
+        format!("{:.1} MiB", n as f64 / f64::from(1 << 20))
+    } else {
+        format!("{} KiB", n.div_ceil(1 << 10))
+    }
+}
+
+/// Check a message's attachments for the sidecar: known types, base64,
+/// within the limits. The media type goes on without its parameters.
+fn attachments(list: Vec<Attachment>) -> Result<Option<Vec<agents::Attachment>>, ApiError> {
+    if list.is_empty() {
+        return Ok(None);
+    }
+    if list.len() > MAX_ATTACHMENTS {
+        return Err(unprocessable(format!(
+            "at most {MAX_ATTACHMENTS} attachments a message"
+        )));
+    }
+    let mut total = 0;
+    let mut out = Vec::with_capacity(list.len());
+    for a in list {
+        let name = a.name.trim();
+        if name.is_empty() || name.len() > 255 || name.contains(['\n', '\r']) {
+            return Err(unprocessable(
+                "an attachment's name is one line of at most 255 bytes",
+            ));
+        }
+        let media_type = a
+            .media_type
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let bytes = data_encoding::BASE64
+            .decode(a.data.as_bytes())
+            .map_err(|_| unprocessable(format!("{name}: data isn't base64")))?;
+        let max = if let Some((_, magic)) = IMAGES.iter().find(|(t, _)| *t == media_type) {
+            let webp = media_type != "image/webp" || bytes.get(8..12) == Some(b"WEBP");
+            if !bytes.starts_with(magic) || !webp {
+                return Err(unprocessable(format!("{name} isn't a {media_type} image")));
+            }
+            MAX_IMAGE
+        } else if text_like(&media_type) {
+            if std::str::from_utf8(&bytes).is_err() {
+                return Err(unprocessable(format!("{name} isn't UTF-8 text")));
+            }
+            MAX_TEXT
+        } else {
+            return Err(unprocessable(format!(
+                "{name}: {media_type} is neither an image (png, jpeg, gif, webp) nor text"
+            )));
+        };
+        if bytes.len() > max {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "{name} is {}; a {} may be at most {}",
+                    mib(bytes.len()),
+                    if max == MAX_IMAGE {
+                        "image"
+                    } else {
+                        "text file"
+                    },
+                    mib(max)
+                ),
+            ));
+        }
+        total += bytes.len();
+        if total > MAX_ATTACHED {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "a message's attachments may come to at most {}",
+                    mib(MAX_ATTACHED)
+                ),
+            ));
+        }
+        out.push(agents::Attachment {
+            name: name.to_owned(),
+            media_type,
+            data: a.data,
+        });
+    }
+    Ok(Some(out))
+}
+
+/// A model name for the gateway; whether it serves it is the gateway's to say.
+fn model_name(model: Option<String>) -> Result<Option<String>, ApiError> {
+    let Some(model) = model else { return Ok(None) };
+    let model = model.trim();
+    if model.is_empty() || model.len() > 200 || model.chars().any(char::is_whitespace) {
+        return Err(unprocessable(
+            "model is a name of at most 200 bytes, without spaces",
+        ));
+    }
+    Ok(Some(model.to_owned()))
 }
 
 /// The sidecar on this node, and what new threads default to.
@@ -191,6 +340,7 @@ fn detail(t: &db_threads::Thread, s: Option<agents::ThreadState>) -> ThreadDetai
                 })
                 .collect(),
             run_failure: s.run_failure,
+            queued: s.queued.into_iter().map(queued).collect(),
         },
         None => ThreadDetail {
             thread: thread(t, None),
@@ -198,7 +348,25 @@ fn detail(t: &db_threads::Thread, s: Option<agents::ThreadState>) -> ThreadDetai
             pending_approvals: Vec::new(),
             branches: Vec::new(),
             run_failure: None,
+            queued: Vec::new(),
         },
+    }
+}
+
+fn queued(q: agents::QueuedMessage) -> QueuedMessage {
+    QueuedMessage {
+        id: q.id,
+        message: q.message,
+        attachments: q
+            .attachments
+            .into_iter()
+            .map(|a| AttachmentName {
+                name: a.name,
+                media_type: a.media_type,
+            })
+            .collect(),
+        created_at: OffsetDateTime::parse(&q.created_at, &Rfc3339)
+            .unwrap_or(OffsetDateTime::UNIX_EPOCH),
     }
 }
 
@@ -315,6 +483,8 @@ async fn restore_machines(
         (status = 201, body = ThreadDetail),
         (status = 403, body = Problem),
         (status = 404, description = "No such project", body = Problem),
+        (status = 413, description = "An attachment, or all of them, too large", body = Problem),
+        (status = 422, description = "Too many attachments, or one of a type the model can't take", body = Problem),
         (status = 503, body = Problem),
     )
 )]
@@ -327,6 +497,8 @@ async fn create_thread(
     let db = db(&state)?;
     let sidecar = sidecar(&state)?;
     let access = req.access.unwrap_or(sidecar.default_access);
+    let attached = attachments(req.attachments)?;
+    let model = model_name(req.model)?;
     let t = db_threads::create(
         db,
         NewThread {
@@ -337,7 +509,7 @@ async fn create_thread(
                 ThreadAccess::Full => "full",
                 ThreadAccess::Supervised => "supervised",
             },
-            model: req.model.as_deref(),
+            model: model.as_deref(),
             forked_from: None,
         },
     )
@@ -351,8 +523,9 @@ async fn create_thread(
                 ThreadAccess::Full => agents::CreateThreadAccess::Full,
                 ThreadAccess::Supervised => agents::CreateThreadAccess::Supervised,
             },
-            model: req.model,
+            model,
             message: req.message,
+            attachments: attached,
             request_id: Some(format!("create:{}", t.id)),
         })
         .await;
@@ -460,7 +633,8 @@ async fn archive_thread(
     Ok(Json(detail(&t, Some(live))))
 }
 
-/// Send a message. It starts work if the thread is idle, and runs after the current work otherwise.
+/// Send a message. It starts work if the thread is idle, and otherwise
+/// waits in the thread's `queued` until the current work finishes.
 #[utoipa::path(
     post,
     path = "/v1/threads/{id}/messages",
@@ -472,7 +646,13 @@ async fn archive_thread(
     ),
     params(("id" = Uuid, Path)),
     request_body = SendMessage,
-    responses((status = 200, body = Submitted), (status = 404, body = Problem), (status = 409, body = Problem))
+    responses(
+        (status = 200, body = Submitted),
+        (status = 404, body = Problem),
+        (status = 409, body = Problem),
+        (status = 413, description = "An attachment, or all of them, too large", body = Problem),
+        (status = 422, description = "Too many attachments, or one of a type the model can't take", body = Problem),
+    )
 )]
 async fn send_message(
     State(state): State<AppState>,
@@ -481,7 +661,13 @@ async fn send_message(
     Json(req): Json<SendMessage>,
 ) -> Result<Json<Submitted>, ApiError> {
     thread_for(&state, &principal, id).await?;
-    submit(&state, id, req.message, SteerMode::Queue, req.request_id).await
+    let message = Message {
+        text: req.message,
+        attachments: attachments(req.attachments)?,
+        model: model_name(req.model)?,
+        request_id: req.request_id,
+    };
+    submit(&state, id, message, SteerMode::Queue).await
 }
 
 /// Steer the running work (§14.6): after the current tool round, interrupting it, or queued.
@@ -496,7 +682,13 @@ async fn send_message(
     ),
     params(("id" = Uuid, Path)),
     request_body = Steer,
-    responses((status = 200, body = Submitted), (status = 404, body = Problem), (status = 409, body = Problem))
+    responses(
+        (status = 200, body = Submitted),
+        (status = 404, body = Problem),
+        (status = 409, body = Problem),
+        (status = 413, description = "An attachment, or all of them, too large", body = Problem),
+        (status = 422, description = "Too many attachments, or one of a type the model can't take", body = Problem),
+    )
 )]
 async fn steer_thread(
     State(state): State<AppState>,
@@ -505,30 +697,114 @@ async fn steer_thread(
     Json(req): Json<Steer>,
 ) -> Result<Json<Submitted>, ApiError> {
     thread_for(&state, &principal, id).await?;
-    submit(&state, id, req.message, req.mode, req.request_id).await
+    let message = Message {
+        text: req.message,
+        attachments: attachments(req.attachments)?,
+        model: model_name(req.model)?,
+        request_id: req.request_id,
+    };
+    submit(&state, id, message, req.mode).await
+}
+
+/// A message as checked for the sidecar.
+struct Message {
+    text: String,
+    attachments: Option<Vec<agents::Attachment>>,
+    model: Option<String>,
+    request_id: Option<String>,
 }
 
 async fn submit(
     state: &AppState,
     id: Uuid,
-    message: String,
+    message: Message,
     mode: SteerMode,
-    request_id: Option<String>,
 ) -> Result<Json<Submitted>, ApiError> {
     let r = sidecar(state)?
         .client
         .submit(
             &id,
             &agents::Submit {
-                message,
+                message: message.text,
                 mode: match mode {
                     SteerMode::NextRound => agents::SubmitMode::NextRound,
                     SteerMode::Interrupt => agents::SubmitMode::Interrupt,
                     SteerMode::Queue => agents::SubmitMode::Queue,
                 },
-                request_id,
+                request_id: message.request_id,
+                model: message.model.clone(),
+                attachments: message.attachments,
             },
         )
+        .await
+        .map_err(from_agents)?;
+    // The sidecar has switched; the thread's record follows.
+    if let Some(model) = &message.model {
+        db_threads::set_model(db(state)?, id, model).await?;
+    }
+    Ok(Json(Submitted {
+        submission_id: r.submission_id,
+    }))
+}
+
+/// Withdraw a queued message (§14.6) before it starts.
+#[utoipa::path(
+    delete,
+    path = "/v1/threads/{id}/queue/{queued}",
+    tag = "threads",
+    operation_id = "withdraw_queued",
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
+    params(("id" = Uuid, Path), ("queued" = i64, Path, description = "`queued[].id`")),
+    responses(
+        (status = 200, body = ThreadDetail),
+        (status = 404, body = Problem),
+        (status = 409, description = "It has started", body = Problem),
+    )
+)]
+async fn withdraw_queued(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path((id, queued)): Path<(Uuid, i64)>,
+) -> Result<Json<ThreadDetail>, ApiError> {
+    let (t, ..) = thread_for(&state, &principal, id).await?;
+    let s = sidecar(&state)?
+        .client
+        .withdraw(&id, &queued)
+        .await
+        .map_err(from_agents)?;
+    Ok(Json(detail(&t, Some(s))))
+}
+
+/// Send a queued message now, as a steer (`next_round`, §14.6), rather than
+/// after the current work.
+#[utoipa::path(
+    post,
+    path = "/v1/threads/{id}/queue/{queued}/steer",
+    tag = "threads",
+    operation_id = "steer_queued",
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
+    params(("id" = Uuid, Path), ("queued" = i64, Path, description = "`queued[].id`")),
+    responses(
+        (status = 200, body = Submitted),
+        (status = 404, body = Problem),
+        (status = 409, description = "It has started", body = Problem),
+    )
+)]
+async fn steer_queued(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path((id, queued)): Path<(Uuid, i64)>,
+) -> Result<Json<Submitted>, ApiError> {
+    thread_for(&state, &principal, id).await?;
+    let r = sidecar(&state)?
+        .client
+        .steer_queued(&id, &queued)
         .await
         .map_err(from_agents)?;
     Ok(Json(Submitted {
@@ -673,6 +949,7 @@ async fn rollback_thread(
         run_failure: r.run_failure,
         pending_approvals: r.pending_approvals,
         branches: r.branches,
+        queued: r.queued,
     };
     Ok(Json(RolledBack {
         thread: detail(&t, Some(state)),
@@ -938,7 +1215,8 @@ struct EventsQuery {
 
 /// The thread's events as Server-Sent Events: `entry` (a new log entry:
 /// `{conversation_id, entry}`), `live` (streaming model output and running
-/// tool output) and `status` (the `AgentsThreadState` the sidecar reports).
+/// tool output), `queue` (the queued messages changed: `{conversation_id,
+/// queued}`) and `status` (the `AgentsThreadState` the sidecar reports).
 #[utoipa::path(
     get,
     path = "/v1/threads/{id}/events",

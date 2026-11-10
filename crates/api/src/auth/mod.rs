@@ -254,8 +254,10 @@ pub(crate) struct Gate {
     pub web: Arc<web::WebAuth>,
 }
 
-/// Largest JSON body the gate reads for a `body` x-resource.
-const MAX_SCOPED_BODY: usize = 1 << 20;
+/// Largest JSON body the gate reads for a `body` x-resource: a thread's
+/// first message comes with its attachments (§14.6). Only callers who
+/// signed in get this far.
+const MAX_SCOPED_BODY: usize = 32 << 20;
 
 /// Authenticate the caller, resolve the resource, decide with Cedar, and
 /// audit (§18.5, §18.7). Installed with `route_layer`, so it only sees

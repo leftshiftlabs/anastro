@@ -14,16 +14,21 @@ import {
   createRegistry,
   defineExtension,
   Harness,
+  InboxDoc,
   LiveDoc,
   section,
   type Conversation,
   type ConversationId,
   type EntryId,
   type EntryRecord,
+  type InboxState,
   type LiveState,
   type Report,
+  type SubmissionId,
+  type UserInput,
 } from "@earendil-works/pi-durable";
 import type { Cluster } from "./anastrod/client";
+import { content, messageText, type Attachment } from "./attachments";
 import { ApprovalsDoc, decide, pending, UnknownApproval, type AllowRule, type Approval, type ApprovalsState } from "./approvals";
 import type { Sql } from "./db";
 import { claim, LEASE_TTL_MS, orphaned, release, renew } from "./leases";
@@ -43,6 +48,23 @@ export type ThreadState = {
   run_failure?: string;
   pending_approvals: Approval[];
   branches: { conversation_id: number; left_at_entry: number }[];
+  queued: QueuedMessage[];
+};
+
+/** A message sent with `queue` while the thread works, waiting in Pi's inbox (§14.6). */
+export type QueuedMessage = {
+  id: number;
+  message: string;
+  attachments: { name: string; media_type: string }[];
+  created_at: string;
+};
+
+export type Submit = {
+  message: string;
+  mode: SteerMode;
+  request_id?: string;
+  model?: string;
+  attachments?: Attachment[];
 };
 
 export type HostOptions = {
@@ -120,6 +142,7 @@ export class Host {
   private readonly sessions = new Map<string, Promise<OpenSession>>();
   private readonly listeners = new Map<string, Set<(event: HostEvent) => void>>();
   private readonly statusWrites = new Map<string, ThreadStatus>();
+  private readonly queues = new Map<string, string>();
   private recoveryTimer: ReturnType<typeof setInterval> | undefined;
   private stopped = false;
 
@@ -310,8 +333,9 @@ export class Host {
     const conversationId = row.conversation_id as ConversationId;
     const live = (await session.harness.snapshot(LiveDoc, conversationId, context)) as LiveState | undefined;
     const approvals = (await session.harness.snapshot(ApprovalsDoc, conversationId, context)) as ApprovalsState | undefined;
+    const inbox = (await session.harness.snapshot(InboxDoc, conversationId, context)) as InboxState | undefined;
     if (live?.run !== undefined) session.lastBusy = Date.now();
-    const state = await this.stateOf(row, live, approvals);
+    const state = await this.stateOf(row, live, approvals, inbox);
     if (this.statusWrites.get(thread) !== state.status) {
       this.statusWrites.set(thread, state.status);
       row.status = state.status;
@@ -319,12 +343,23 @@ export class Host {
         update pi.threads set status = ${state.status}, updated_at = now()
         where thread_id = ${thread} and status <> 'archived'`;
     }
+    const queue = JSON.stringify(state.queued);
+    if (this.queues.get(thread) !== queue) {
+      this.queues.set(thread, queue);
+      this.emit(thread, { type: "queue", data: { conversation_id: row.conversation_id, queued: state.queued } });
+      await this.sweepQueued(thread);
+    }
     this.emit(thread, { type: "status", data: state });
     if (live !== undefined) this.emit(thread, { type: "live", data: { conversation_id: row.conversation_id, live } });
     return state;
   }
 
-  private async stateOf(row: Row, live: LiveState | undefined, approvals: ApprovalsState | undefined): Promise<ThreadState> {
+  private async stateOf(
+    row: Row,
+    live: LiveState | undefined,
+    approvals: ApprovalsState | undefined,
+    inbox: InboxState | undefined,
+  ): Promise<ThreadState> {
     const running = new Set((live?.tools ?? []).filter((t) => t.status !== "done").map((t) => t.callId));
     // An approval whose call no longer runs (a restart interrupted it) isn't waiting for anyone.
     const waiting = pending(approvals).filter((a) => running.has(a.callId));
@@ -348,7 +383,41 @@ export class Host {
       ...(live?.runFailure ? { run_failure: live.runFailure.reason } : {}),
       pending_approvals: waiting,
       branches: [...branches],
+      queued: await this.queuedOf(row, inbox),
     };
+  }
+
+  /** The follow-ups waiting in the inbox, oldest first, with what `pi.queued` noted of them. */
+  private async queuedOf(row: Row, inbox: InboxState | undefined): Promise<QueuedMessage[]> {
+    const items = (inbox?.items ?? []).flatMap((i) => (i.mode === "followUp" ? [i] : []));
+    if (items.length === 0) return [];
+    const ids = items.map((i) => i.id as number);
+    // `pi.submissions` keeps request IDs JSON-encoded, as Pi's SQLite storage does.
+    const notes =await this.opts.sql<{ id: number; attachments: string; created_at: Date }[]>`
+      select s.id, q.attachments::text as attachments, q.created_at
+      from pi.submissions s join pi.queued q on q.thread_id = ${row.thread_id} and q.request_id = s.request_id::jsonb #>> '{}'
+      where s.session_id = ${row.session_id} and s.conversation_id = ${row.conversation_id} and s.id in ${this.opts.sql(ids)}`;
+    const byId = new Map(notes.map((n) => [n.id, n]));
+    return items.map((i) => {
+      const input = i.content as UserInput;
+      const note = byId.get(i.id as number);
+      return {
+        id: i.id as number,
+        message: messageText(input),
+        // Without a note, the names the content keeps: its text files'.
+        attachments: note ? (JSON.parse(note.attachments) as QueuedMessage["attachments"]) : namesIn(input),
+        created_at: (note?.created_at ?? new Date(0)).toISOString(),
+      };
+    });
+  }
+
+  /** Forget the notes of messages no longer queued; one younger than a minute may be for a message being admitted. */
+  private async sweepQueued(thread: string) {
+    await this.opts.sql`
+      delete from pi.queued q where q.thread_id = ${thread} and q.created_at < now() - interval '1 minute'
+      and not exists (
+        select 1 from pi.submissions s join pi.threads t on t.session_id = s.session_id
+        where t.thread_id = q.thread_id and s.request_id::jsonb #>> '{}' = q.request_id and s.status = 'queued')`;
   }
 
   private async closeSession(id: string, releaseLease: boolean) {
@@ -362,7 +431,10 @@ export class Host {
     for (const detach of session.observed.values()) detach();
     await session.harness.close(context).catch(() => undefined);
     if (releaseLease) await release(this.opts.sql, id, session.fence).catch(() => undefined);
-    for (const thread of session.threads.keys()) this.statusWrites.delete(thread);
+    for (const thread of session.threads.keys()) {
+      this.statusWrites.delete(thread);
+      this.queues.delete(thread);
+    }
   }
 
   /** Close sessions nothing has run in for `idleMs`, so memory follows the active threads. */
@@ -385,6 +457,7 @@ export class Host {
     access: Access;
     model?: string;
     message?: string;
+    attachments?: Attachment[];
     request_id?: string;
   }): Promise<ThreadState> {
     const existing = await this.opts.sql<{ n: number }[]>`select 1 as n from pi.threads where thread_id = ${req.thread_id}`;
@@ -411,18 +484,35 @@ export class Host {
       session.add(row);
       this.register(session, row);
     }
-    if (req.message !== undefined) {
-      await this.submit(req.thread_id, { message: req.message, mode: "queue", request_id: req.request_id ?? `create:${req.thread_id}` });
+    if (req.message !== undefined || req.attachments !== undefined) {
+      await this.submit(req.thread_id, {
+        message: req.message ?? "",
+        mode: "queue",
+        request_id: req.request_id ?? `create:${req.thread_id}`,
+        ...(req.attachments ? { attachments: req.attachments } : {}),
+      });
     }
     return this.state(req.thread_id);
   }
 
-  private providerFor(row: Row): Provider {
+  /** `previous`: the model the thread is switching from, which a call under way may still resolve. */
+  private providerFor(row: Row, previous?: string): Provider {
     const model = row.model ?? this.opts.defaultModel;
+    const models = previous !== undefined && previous !== model ? [model, previous] : [model];
     return (
       this.opts.provider?.(row.thread_id, model) ??
-      gatewayProvider({ thread: row.thread_id, gateway: this.opts.gateway, model, token: (t) => this.opts.token(t, false) })
+      gatewayProvider({ thread: row.thread_id, gateway: this.opts.gateway, models, token: (t) => this.opts.token(t, false) })
     );
+  }
+
+  /** Make `model` the thread's from now on: the conversation's next model call asks for it. */
+  private async switchModel(session: OpenSession, row: Row, conversation: Conversation, model: string) {
+    const previous = row.model ?? this.opts.defaultModel;
+    if (model === previous) return;
+    row.model = model;
+    session.models.setProvider(this.providerFor(row, previous));
+    await conversation.configure({ model: { provider: providerId(row.thread_id), modelId: model } }, context);
+    await this.opts.sql`update pi.threads set model = ${model}, updated_at = now() where thread_id = ${row.thread_id}`;
   }
 
   private async conversation(session: OpenSession, row: Row): Promise<Conversation> {
@@ -438,24 +528,66 @@ export class Host {
   /**
    * Send a message (§14.6). `queue` runs after the current work (or now, when idle); `next_round` joins the running
    * work after the current tool round; `interrupt` also aborts the tool calls running now, so a running `bash` is
-   * interrupted and recorded as such, then delivers the message.
+   * interrupted and recorded as such, then delivers the message. `model` switches the thread's model first.
    */
-  async submit(thread: string, req: { message: string; mode: SteerMode; request_id?: string }): Promise<{ submission_id: number }> {
+  async submit(thread: string, req: Submit): Promise<{ submission_id: number }> {
     const { session, row } = await this.sessionOf(thread);
     this.notArchived(row);
     const conversation = await this.conversation(session, row);
+    if (req.model !== undefined) await this.switchModel(session, row, conversation, req.model);
+    // A follow-up may wait in the inbox: note what its queue entry shows first, under its request ID.
+    const requestId = req.request_id ?? (req.mode === "queue" ? crypto.randomUUID() : undefined);
+    if (req.mode === "queue") {
+      const names = (req.attachments ?? []).map((a) => ({ name: a.name, media_type: a.media_type }));
+      await this.opts.sql`
+        insert into pi.queued (thread_id, request_id, attachments)
+        values (${thread}, ${requestId!}, ${JSON.stringify(names)}::text::jsonb) on conflict do nothing`;
+    }
     const submission = await conversation.submit(
       {
         type: "input",
-        content: req.message,
+        content: content(req.message, req.attachments),
         whenBusy: req.mode === "queue" ? "followUp" : "steer",
-        ...(req.request_id ? { requestId: req.request_id } : {}),
+        ...(requestId ? { requestId } : {}),
       },
       context,
     );
     if (req.mode === "interrupt") await this.interruptTools(session, row);
     session.lastBusy = Date.now();
     return { submission_id: submission.id };
+  }
+
+  /** Withdraw a queued message; one that has started is a conflict. */
+  async withdraw(thread: string, id: number): Promise<ThreadState> {
+    const { session, row } = await this.sessionOf(thread);
+    await this.unqueue(session, row, id);
+    return this.refresh(session, thread);
+  }
+
+  /** Send a queued message now, as a steer (`next_round`), instead of after the current work. */
+  async steerQueued(thread: string, id: number): Promise<{ submission_id: number }> {
+    const { session, row } = await this.sessionOf(thread);
+    this.notArchived(row);
+    const inbox = (await session.harness.snapshot(InboxDoc, row.conversation_id as ConversationId, context)) as InboxState | undefined;
+    // Items only leave the inbox from here on: one not there now is refused below, as it isn't queued.
+    const item = inbox?.items.find((i) => i.id === id);
+    if (item?.mode === "write") throw new HostError(409, `${id} isn't a message`);
+    await this.unqueue(session, row, id);
+    if (item === undefined) throw new HostError(409, `message ${id} isn't queued any more`);
+    const conversation = await this.conversation(session, row);
+    const submission = await conversation.submit(
+      { type: "input", content: item.content as UserInput, whenBusy: "steer", requestId: `steer:${id}` },
+      context,
+    );
+    session.lastBusy = Date.now();
+    await this.refresh(session, thread);
+    return { submission_id: submission.id };
+  }
+
+  private async unqueue(session: OpenSession, row: Row, id: number) {
+    const r = await session.harness.abortSubmission(id as SubmissionId, context, row.conversation_id as ConversationId);
+    if (r === "not_found") throw new HostError(404, `thread ${row.thread_id} has no message ${id}`);
+    if (r !== "aborted") throw new HostError(409, `message ${id} isn't queued any more: it has started`);
   }
 
   private async interruptTools(session: OpenSession, row: Row) {
@@ -531,7 +663,9 @@ export class Host {
     const visible = await source.entries({ minEntryId: req.to_entry as EntryId, maxEntryId: req.to_entry as EntryId }, 1, undefined, context);
     if (visible.items.length === 0) throw new HostError(400, `entry ${req.to_entry} isn't in that branch`);
     await current.abort(context);
-    const fork = await source.fork(req.to_entry as EntryId, { ownership: { kind: "ownerless" } }, context);
+    // The model is the thread's, whichever branch it is on.
+    const model = { provider: providerId(thread), modelId: row.model ?? this.opts.defaultModel };
+    const fork = await source.fork(req.to_entry as EntryId, { ownership: { kind: "ownerless" }, agent: { model } }, context);
     const previous = row.conversation_id;
     await this.opts.sql.begin(async (tx) => {
       await tx`update pi.threads set conversation_id = ${fork.id}, updated_at = now() where thread_id = ${thread}`;
@@ -588,8 +722,9 @@ export class Host {
     const storage = await PostgresStorage.open(this.opts.sql, row.session_id);
     const live = await readDoc<LiveState>(storage, "pi.live", row.conversation_id);
     const approvals = await readDoc<ApprovalsState>(storage, "anastro.approvals", row.conversation_id);
+    const inbox = await readDoc<InboxState>(storage, "pi.inbox", row.conversation_id);
     await storage.close(context);
-    return this.stateOf(row, live, approvals);
+    return this.stateOf(row, live, approvals, inbox);
   }
 
   /**
@@ -674,6 +809,9 @@ export class Host {
             listener({ type: "entry", data: e });
           }
           const next = await this.state(thread);
+          if (JSON.stringify(next.queued) !== JSON.stringify(status.queued)) {
+            listener({ type: "queue", data: { conversation_id: next.conversation_id, queued: next.queued } });
+          }
           if (JSON.stringify(next) !== JSON.stringify(status)) listener({ type: "status", data: (status = next) });
         } catch {
           // Try again on the next tick.
@@ -701,7 +839,18 @@ export class Host {
 export type HostEvent =
   | { type: "entry"; data: { conversation_id: number; entry: EntryRecord } }
   | { type: "live"; data: { conversation_id: number; live: LiveState } }
+  | { type: "queue"; data: { conversation_id: number; queued: QueuedMessage[] } }
   | { type: "status"; data: ThreadState };
+
+/** The attachments a message's content names: its text files (§14.6); images keep no name. */
+function namesIn(input: UserInput): QueuedMessage["attachments"] {
+  if (typeof input === "string") return [];
+  return input.slice(1).map((part) =>
+    part.type === "image"
+      ? { name: "", media_type: part.mimeType }
+      : { name: part.text.slice(0, Math.max(0, part.text.indexOf("\n"))), media_type: "text/plain" },
+  );
+}
 
 async function readDoc<T>(storage: PostgresStorage, kind: string, conversationId: number): Promise<T | undefined> {
   const record = await storage.findDocument(

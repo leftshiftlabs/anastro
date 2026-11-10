@@ -675,6 +675,10 @@ permit (principal, action == Action::"start_passkey_sign_in", resource);
 @id("start_web_login:public")
 permit (principal, action == Action::"start_web_login", resource);
 
+@id("steer_queued:project:editor")
+permit (principal, action == Action::"steer_queued", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("steer_thread:project:editor")
 permit (principal, action == Action::"steer_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -727,6 +731,10 @@ permit (principal, action == Action::"version", resource);
 
 @id("whoami:public")
 permit (principal, action == Action::"whoami", resource);
+
+@id("withdraw_queued:project:editor")
+permit (principal, action == Action::"withdraw_queued", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 // Hand-written rules (crates/api/src/auth/cluster.rules.cedar).
 

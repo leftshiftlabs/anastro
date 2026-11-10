@@ -248,10 +248,12 @@ action "abort_thread",
   "retry_thread",
   "rollback_thread",
   "send_message",
+  "steer_queued",
   "steer_thread",
   "take_over_thread",
   "thread_entries",
-  "thread_events" appliesTo {
+  "thread_events",
+  "withdraw_queued" appliesTo {
   principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
   resource: [Thread],
   context: AuthContext,

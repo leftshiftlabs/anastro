@@ -58,6 +58,38 @@ pub struct ThreadDetail {
     pub branches: Vec<Branch>,
     /// Why the last run ended without an answer.
     pub run_failure: Option<String>,
+    /// Messages sent with `queue` that wait for the current work, oldest
+    /// first (§14.6). The `queue` event says when this changes.
+    pub queued: Vec<QueuedMessage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct QueuedMessage {
+    /// Withdraw it with `DELETE …/queue/{id}`, or send it now with `POST …/queue/{id}/steer`.
+    pub id: i64,
+    pub message: String,
+    pub attachments: Vec<AttachmentName>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AttachmentName {
+    pub name: String,
+    pub media_type: String,
+}
+
+/// A file sent with a message (§14.6). Images (`image/png`, `image/jpeg`,
+/// `image/gif`, `image/webp`) go to the model as images; text (`text/*`,
+/// JSON, XML, YAML, TOML, scripts) is put in the message as a fenced block
+/// under its name. At most 10 a message, 5 MiB an image, 512 KiB a text
+/// file and 20 MiB in all.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Attachment {
+    pub name: String,
+    pub media_type: String,
+    /// The file, base64.
+    pub data: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -96,6 +128,9 @@ pub struct CreateThread {
     pub title: String,
     /// Start the thread on this message.
     pub message: Option<String>,
+    /// Files sent with `message`.
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
     /// The model to ask the inference gateway for; the sidecar's default otherwise.
     pub model: Option<String>,
     /// Defaults to `[threads] default_access`.
@@ -104,7 +139,13 @@ pub struct CreateThread {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SendMessage {
+    /// May be empty when there are attachments.
     pub message: String,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    /// Switch the thread to this model: its next model call, and each one
+    /// after, asks for it, the work under way's too.
+    pub model: Option<String>,
     /// Retries with the same ID are admitted once.
     pub request_id: Option<String>,
 }
@@ -123,9 +164,15 @@ pub enum SteerMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Steer {
+    /// May be empty when there are attachments.
     pub message: String,
     #[serde(default)]
     pub mode: SteerMode,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    /// Switch the thread to this model: its next model call, and each one
+    /// after, asks for it.
+    pub model: Option<String>,
     pub request_id: Option<String>,
 }
 

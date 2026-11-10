@@ -61,6 +61,13 @@
               "$ref": "#/components/schemas/AgentsBranch"
             },
             "description": "Side branches rollbacks left, oldest first"
+          },
+          "queued": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentsQueuedMessage"
+            },
+            "description": "Messages waiting for the current work to finish, oldest first"
           }
         },
         "required": [
@@ -69,7 +76,8 @@
           "conversation_id",
           "status",
           "pending_approvals",
-          "branches"
+          "branches",
+          "queued"
         ]
       },
       "AgentsApproval": {
@@ -137,6 +145,49 @@
           "left_at_entry"
         ]
       },
+      "AgentsQueuedMessage": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "The Pi submission"
+          },
+          "message": {
+            "type": "string"
+          },
+          "attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentsAttachmentName"
+            }
+          },
+          "created_at": {
+            "type": "string",
+            "description": "RFC 3339"
+          }
+        },
+        "required": [
+          "id",
+          "message",
+          "attachments",
+          "created_at"
+        ]
+      },
+      "AgentsAttachmentName": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "media_type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "media_type"
+        ]
+      },
       "AgentsProblem": {
         "type": "object",
         "properties": {
@@ -180,6 +231,12 @@
             "type": "string",
             "description": "Start the thread on this message"
           },
+          "attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentsAttachment"
+            }
+          },
           "request_id": {
             "type": "string"
           }
@@ -188,6 +245,28 @@
           "thread_id",
           "project_id",
           "access"
+        ]
+      },
+      "AgentsAttachment": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "media_type": {
+            "type": "string",
+            "description": "An image (png, jpeg, gif, webp) goes to the model as one; anything else is text"
+          },
+          "data": {
+            "type": "string",
+            "description": "Base64; apid has checked the type and size"
+          }
+        },
+        "required": [
+          "name",
+          "media_type",
+          "data"
         ]
       },
       "AgentsSubmitted": {
@@ -218,6 +297,16 @@
           "request_id": {
             "type": "string",
             "description": "Retries with the same ID are admitted once"
+          },
+          "model": {
+            "type": "string",
+            "description": "Switch the thread to this model first"
+          },
+          "attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentsAttachment"
+            }
           }
         },
         "required": [
@@ -286,6 +375,13 @@
             },
             "description": "Side branches rollbacks left, oldest first"
           },
+          "queued": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentsQueuedMessage"
+            },
+            "description": "Messages waiting for the current work to finish, oldest first"
+          },
           "previous_conversation_id": {
             "type": "integer"
           }
@@ -297,6 +393,7 @@
           "status",
           "pending_approvals",
           "branches",
+          "queued",
           "previous_conversation_id"
         ]
       },
@@ -1089,6 +1186,172 @@
         }
       }
     },
+    "/threads/{id}/queue/{queued}": {
+      "delete": {
+        "operationId": "withdraw",
+        "summary": "Withdraw a queued message; 409 once it has started",
+        "tags": [
+          "threads"
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          },
+          {
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "required": false,
+            "name": "queued",
+            "in": "path"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Withdrawn",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsThreadState"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such thread",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicts with the thread's state",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/threads/{id}/queue/{queued}/steer": {
+      "post": {
+        "operationId": "steer_queued",
+        "summary": "Send a queued message now, as a steer; 409 once it has started",
+        "tags": [
+          "threads"
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          },
+          {
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "required": false,
+            "name": "queued",
+            "in": "path"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Steered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsSubmitted"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such thread",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicts with the thread's state",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/threads/{id}/entries": {
       "get": {
         "operationId": "entries",
@@ -1208,7 +1471,7 @@
     "/threads/{id}/events": {
       "get": {
         "operationId": "events",
-        "summary": "Server-sent events: `entry` (new log entries), `live` (streaming progress), `status`",
+        "summary": "Server-sent events: `entry` (new log entries), `live` (streaming progress), `queue` (the queued messages changed), `status`",
         "tags": [
           "threads"
         ],

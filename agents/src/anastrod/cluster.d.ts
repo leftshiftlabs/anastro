@@ -2484,7 +2484,8 @@ export interface paths {
         /**
          * The thread's events as Server-Sent Events: `entry` (a new log entry:
          *     `{conversation_id, entry}`), `live` (streaming model output and running
-         *     tool output) and `status` (the `AgentsThreadState` the sidecar reports).
+         *     tool output), `queue` (the queued messages changed: `{conversation_id,
+         *     queued}`) and `status` (the `AgentsThreadState` the sidecar reports).
          */
         get: operations["thread_events"];
         put?: never;
@@ -2526,8 +2527,48 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Send a message. It starts work if the thread is idle, and runs after the current work otherwise. */
+        /**
+         * Send a message. It starts work if the thread is idle, and otherwise
+         *     waits in the thread's `queued` until the current work finishes.
+         */
         post: operations["send_message"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/queue/{queued}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Withdraw a queued message (§14.6) before it starts. */
+        delete: operations["withdraw_queued"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/queue/{queued}/steer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send a queued message now, as a steer (`next_round`, §14.6), rather than
+         *     after the current work.
+         */
+        post: operations["steer_queued"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2760,6 +2801,23 @@ export interface components {
             force?: boolean;
             /** Format: uuid */
             thread: string;
+        };
+        /**
+         * @description A file sent with a message (§14.6). Images (`image/png`, `image/jpeg`,
+         *     `image/gif`, `image/webp`) go to the model as images; text (`text/*`,
+         *     JSON, XML, YAML, TOML, scripts) is put in the message as a fenced block
+         *     under its name. At most 10 a message, 5 MiB an image, 512 KiB a text
+         *     file and 20 MiB in all.
+         */
+        Attachment: {
+            /** @description The file, base64. */
+            data: string;
+            media_type: string;
+            name: string;
+        };
+        AttachmentName: {
+            media_type: string;
+            name: string;
         };
         /** @description An audit record (§18.7), or a change it records: an event (§6.7). */
         AuditEvent: {
@@ -3001,6 +3059,8 @@ export interface components {
         };
         CreateThread: {
             access?: components["schemas"]["ThreadAccess"] | null;
+            /** @description Files sent with `message`. */
+            attachments?: components["schemas"]["Attachment"][];
             /** @description Start the thread on this message. */
             message?: string | null;
             /** @description The model to ask the inference gateway for; the sidecar's default otherwise. */
@@ -3924,6 +3984,17 @@ export interface components {
             needed: components["schemas"]["SecretNeed"][];
             settings: components["schemas"]["SecretSettings"];
         };
+        QueuedMessage: {
+            attachments: components["schemas"]["AttachmentName"][];
+            /** Format: date-time */
+            created_at: string;
+            /**
+             * Format: int64
+             * @description Withdraw it with `DELETE …/queue/{id}`, or send it now with `POST …/queue/{id}/steer`.
+             */
+            id: number;
+            message: string;
+        };
         /**
          * @description `POST /v1/inference/accounts/{id}/reauth`: a new API key, a Codex login to
          *     import, or neither for a new device code.
@@ -4084,7 +4155,14 @@ export interface components {
             save_approval: components["schemas"]["SaveApproval"];
         };
         SendMessage: {
+            attachments?: components["schemas"]["Attachment"][];
+            /** @description May be empty when there are attachments. */
             message: string;
+            /**
+             * @description Switch the thread to this model: its next model call, and each one
+             *     after, asks for it, the work under way's too.
+             */
+            model?: string | null;
             /** @description Retries with the same ID are admitted once. */
             request_id?: string | null;
         };
@@ -4166,8 +4244,15 @@ export interface components {
             name?: string | null;
         };
         Steer: {
+            attachments?: components["schemas"]["Attachment"][];
+            /** @description May be empty when there are attachments. */
             message: string;
             mode?: components["schemas"]["SteerMode"];
+            /**
+             * @description Switch the thread to this model: its next model call, and each one
+             *     after, asks for it.
+             */
+            model?: string | null;
             request_id?: string | null;
         };
         /** @enum {string} */
@@ -4225,6 +4310,11 @@ export interface components {
              */
             conversation_id?: number | null;
             pending_approvals: components["schemas"]["Approval"][];
+            /**
+             * @description Messages sent with `queue` that wait for the current work, oldest
+             *     first (§14.6). The `queue` event says when this changes.
+             */
+            queued: components["schemas"]["QueuedMessage"][];
             /** @description Why the last run ended without an answer. */
             run_failure?: string | null;
             thread: components["schemas"]["Thread"];
@@ -9730,6 +9820,24 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description An attachment, or all of them, too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many attachments, or one of a type the model can't take */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -10037,6 +10145,104 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description An attachment, or all of them, too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many attachments, or one of a type the model can't take */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    withdraw_queued: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                /** @description `queued[].id` */
+                queued: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadDetail"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description It has started */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    steer_queued: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                /** @description `queued[].id` */
+                queued: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Submitted"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description It has started */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     retry_thread: {
@@ -10150,6 +10356,24 @@ export interface operations {
                 };
             };
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description An attachment, or all of them, too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many attachments, or one of a type the model can't take */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

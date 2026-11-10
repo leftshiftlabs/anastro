@@ -11,18 +11,18 @@ export const providerId = (thread: string) => `anastro-${thread}`;
 
 /**
  * The gateway's OpenAI Chat Completions endpoint (`POST {gateway}/chat/completions`), which it translates for
- * whichever account serves the model.
+ * whichever account serves the model. `models`: the thread's, and while it switches, the one it had.
  */
 export function gatewayProvider(options: {
   thread: string;
   gateway: string;
-  model: string;
+  models: readonly string[];
   token: TokenSource;
 }): Provider {
   const id = providerId(options.thread);
-  const model: Model<"openai-completions"> = {
-    id: options.model,
-    name: options.model,
+  const models = options.models.map((m): Model<"openai-completions"> => ({
+    id: m,
+    name: m,
     api: "openai-completions",
     provider: id,
     baseUrl: options.gateway,
@@ -31,7 +31,7 @@ export function gatewayProvider(options: {
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: 200_000,
     maxTokens: 32_000,
-  };
+  }));
   return createProvider<"openai-completions">({
     id,
     name: "Anastro inference gateway",
@@ -42,7 +42,7 @@ export function gatewayProvider(options: {
         resolve: async () => ({ auth: { apiKey: await options.token(options.thread) }, source: "thread token" }),
       },
     },
-    models: [model],
+    models,
     api: openAICompletionsApi(),
   }) as Provider;
 }

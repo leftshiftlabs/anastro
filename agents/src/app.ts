@@ -15,6 +15,26 @@ const Problem = z
 
 const ThreadId = z.object({ id: z.string().uuid() });
 const ApprovalPath = z.object({ id: z.string().uuid(), approval: z.string() });
+const QueuedPath = z.object({ id: z.string().uuid(), queued: z.coerce.number().int() });
+
+const Attachment = z
+  .object({
+    name: z.string().min(1),
+    media_type: z.string().openapi({ description: "An image (png, jpeg, gif, webp) goes to the model as one; anything else is text" }),
+    data: z.string().openapi({ description: "Base64; apid has checked the type and size" }),
+  })
+  .openapi("AgentsAttachment");
+
+const AttachmentName = z.object({ name: z.string(), media_type: z.string() }).openapi("AgentsAttachmentName");
+
+const QueuedMessage = z
+  .object({
+    id: z.number().int().openapi({ description: "The Pi submission" }),
+    message: z.string(),
+    attachments: z.array(AttachmentName),
+    created_at: z.string().openapi({ description: "RFC 3339" }),
+  })
+  .openapi("AgentsQueuedMessage");
 
 const ApprovalSchema = z
   .object({
@@ -46,6 +66,7 @@ const State = z
     run_failure: z.string().optional().openapi({ description: "Why the last run ended without an answer" }),
     pending_approvals: z.array(ApprovalSchema),
     branches: z.array(Branch).openapi({ description: "Side branches rollbacks left, oldest first" }),
+    queued: z.array(QueuedMessage).openapi({ description: "Messages waiting for the current work to finish, oldest first" }),
   })
   .openapi("AgentsThreadState");
 
@@ -60,6 +81,7 @@ const CreateThread = z
     access: z.enum(["supervised", "full"]),
     model: z.string().optional(),
     message: z.string().optional().openapi({ description: "Start the thread on this message" }),
+    attachments: z.array(Attachment).optional(),
     request_id: z.string().optional(),
   })
   .openapi("AgentsCreateThread");
@@ -69,6 +91,8 @@ const Submit = z
     message: z.string(),
     mode: z.enum(["next_round", "interrupt", "queue"]),
     request_id: z.string().optional().openapi({ description: "Retries with the same ID are admitted once" }),
+    model: z.string().optional().openapi({ description: "Switch the thread to this model first" }),
+    attachments: z.array(Attachment).optional(),
   })
   .openapi("AgentsSubmit");
 
@@ -203,6 +227,24 @@ const routes = {
   ),
   rollback: postWith("/threads/{id}/rollback", "rollback", "Roll the log back to an entry (§14.7)", ThreadId, Rollback, RollbackState),
   fork: postWith("/threads/{id}/fork", "fork", "A new thread from this one's log up to an entry (§14.7)", ThreadId, Fork, State),
+  withdraw: createRoute({
+    method: "delete",
+    path: "/threads/{id}/queue/{queued}",
+    operationId: "withdraw",
+    summary: "Withdraw a queued message; 409 once it has started",
+    tags: ["threads"],
+    request: { params: QueuedPath },
+    responses: { 200: json(State, "Withdrawn"), ...errors },
+  }),
+  steerQueued: createRoute({
+    method: "post",
+    path: "/threads/{id}/queue/{queued}/steer",
+    operationId: "steer_queued",
+    summary: "Send a queued message now, as a steer; 409 once it has started",
+    tags: ["threads"],
+    request: { params: QueuedPath },
+    responses: { 200: json(Submitted, "Steered"), ...errors },
+  }),
   entries: createRoute({
     method: "get",
     path: "/threads/{id}/entries",
@@ -216,7 +258,7 @@ const routes = {
     method: "get",
     path: "/threads/{id}/events",
     operationId: "events",
-    summary: "Server-sent events: `entry` (new log entries), `live` (streaming progress), `status`",
+    summary: "Server-sent events: `entry` (new log entries), `live` (streaming progress), `queue` (the queued messages changed), `status`",
     tags: ["threads"],
     request: { params: ThreadId, query: z.object({ after: z.coerce.number().int().optional() }) },
     responses: {
@@ -300,6 +342,14 @@ export function createApp(host?: Host, commands?: Commands) {
       200,
     ),
   );
+  app.openapi(routes.withdraw, async (c) => {
+    const { id, queued } = c.req.valid("param");
+    return c.json(stateOut((await dispatch.dispatch({ op: "withdraw", thread: id, queued })) as ThreadState), 200);
+  });
+  app.openapi(routes.steerQueued, async (c) => {
+    const { id, queued } = c.req.valid("param");
+    return c.json((await dispatch.dispatch({ op: "steer_queued", thread: id, queued })) as { submission_id: number }, 200);
+  });
   app.openapi(routes.entries, async (c) => {
     const page = await host.entries(c.req.valid("param").id, c.req.valid("query"));
     return c.json(page as z.infer<typeof EntriesPage>, 200);

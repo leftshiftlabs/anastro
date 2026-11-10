@@ -223,6 +223,119 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect(await kinds(h, thread)).toEqual(["pi.user", "pi.assistant"]);
   });
 
+  it("gives the model a message's attachments, and keeps them in the log", async () => {
+    const thread = crypto.randomUUID();
+    let seen: unknown;
+    const h = host(new FakeAnastrod(), new Map(), {
+      provider: (t, model) => {
+        const faux = fauxProvider({ provider: providerId(t), models: [{ id: model }] });
+        faux.setResponses([
+          (context) => {
+            seen = context.messages.at(-1);
+            return fauxAssistantMessage("a red square");
+          },
+        ]);
+        return faux.provider;
+      },
+    });
+    const notes = Buffer.from("line one\n```js\nx\n```\n").toString("base64");
+    await h.create({
+      thread_id: thread,
+      project_id: PROJECT,
+      access: "full",
+      message: "what is this?",
+      attachments: [
+        { name: "square.png", media_type: "image/png", data: "iVBORw0KGgo=" },
+        { name: "notes.md", media_type: "text/markdown", data: notes },
+      ],
+    });
+    await settled(h, thread);
+    const expected = [
+      { type: "text", text: "what is this?" },
+      { type: "text", text: "notes.md\n````\nline one\n```js\nx\n```\n````" },
+      { type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" },
+    ];
+    expect((seen as { content: unknown }).content).toEqual(expected);
+    const [user] = await log(h, thread);
+    expect(user!.kind).toBe("pi.user");
+    expect((user!.model as unknown as { content: unknown }[])[0]!.content).toEqual(expected);
+  });
+
+  it("switches a thread's model from a message on", async () => {
+    const thread = crypto.randomUUID();
+    const h = host(new FakeAnastrod(), new Map([[thread, [fauxAssistantMessage("one")]]]));
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "first" });
+    await settled(h, thread);
+    await h.submit(thread, { message: "think harder", mode: "queue", model: "big-model" });
+    await until(async () => ((await kinds(h, thread)).length === 4 ? true : undefined), "the second answer");
+    const answers = (await log(h, thread)).filter((e) => e.kind === "pi.assistant");
+    expect(answers.map((e) => (e.model as unknown as { model: string }[])[0]!.model)).toEqual(["test-model", "big-model"]);
+    const [row] = await db.sql<{ model: string }[]>`select model from pi.threads where thread_id = ${thread}`;
+    expect(row!.model).toBe("big-model");
+  });
+
+  it("lists queued messages, withdraws them, and sends one now as a steer", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const box = { id: crypto.randomUUID(), name: "box", project: PROJECT, state: "running", thread };
+    fake.machines.set(box.id, box);
+    const h = host(
+      fake,
+      new Map([
+        [
+          thread,
+          [
+            fauxAssistantMessage(fauxToolCall("bash", { machine: box.id, command: "make" }), { stopReason: "toolUse" }),
+            fauxAssistantMessage("built"),
+            fauxAssistantMessage("and then"),
+          ],
+        ],
+      ]),
+    );
+    const events: { type: string; data: unknown }[] = [];
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "supervised", message: "build" });
+    await h.subscribe(thread, (e) => events.push(e));
+    // Waiting on an approval, the thread is busy: messages sent now queue.
+    const waiting = await until(async () => {
+      const s = await h.state(thread);
+      return s.status === "waiting" ? s : undefined;
+    }, "an approval");
+    const a = await h.submit(thread, {
+      message: "then lint",
+      mode: "queue",
+      attachments: [{ name: "lint.json", media_type: "application/json", data: Buffer.from("{}").toString("base64") }],
+    });
+    const b = await h.submit(thread, { message: "and test", mode: "queue" });
+    const queued = await until(async () => {
+      const s = await h.state(thread);
+      return s.queued.length === 2 ? s.queued : undefined;
+    }, "two queued messages");
+    expect(queued.map((q) => [q.id, q.message, q.attachments])).toEqual([
+      [a.submission_id, "then lint", [{ name: "lint.json", media_type: "application/json" }]],
+      [b.submission_id, "and test", []],
+    ]);
+    expect(Date.parse(queued[0]!.created_at)).toBeGreaterThan(Date.now() - 60_000);
+    await until(async () => (events.some((e) => e.type === "queue" && JSON.stringify(e.data).includes("and test")) ? true : undefined), "a queue event");
+
+    // Another sidecar sees the queue in Postgres.
+    const other = host(fake, new Map());
+    expect((await other.state(thread)).queued.map((q) => q.message)).toEqual(["then lint", "and test"]);
+
+    expect((await h.withdraw(thread, a.submission_id)).queued.map((q) => q.message)).toEqual(["and test"]);
+    await expect(h.withdraw(thread, a.submission_id)).rejects.toMatchObject({ status: 409 });
+    await expect(h.withdraw(thread, 9_999_999)).rejects.toMatchObject({ status: 404 });
+
+    // "and test" steers now: it joins the run after the bash call's round, before the run's answer.
+    await h.steerQueued(thread, b.submission_id);
+    expect((await h.state(thread)).queued).toEqual([]);
+    await h.decide(thread, waiting.pending_approvals[0]!.id, { decision: "approved", decided_by: "user:alice" });
+    await settled(h, thread);
+    const entries = (await log(h, thread)).filter((e) => e.kind === "pi.user" || e.kind === "pi.tool-result" || e.kind === "pi.assistant");
+    expect(entries.map((e) => e.kind)).toEqual(["pi.user", "pi.assistant", "pi.tool-result", "pi.user", "pi.assistant"]);
+    expect((entries[3]!.model as unknown as { content: unknown }[])[0]!.content).toBe("and test");
+    await expect(h.steerQueued(thread, b.submission_id)).rejects.toMatchObject({ status: 409 });
+  });
+
   it("hands a session to another sidecar only once its lease lapses, and never reruns bash", async () => {
     const thread = crypto.randomUUID();
     const fake = new FakeAnastrod();

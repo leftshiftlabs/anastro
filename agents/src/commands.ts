@@ -13,6 +13,8 @@ export type Command =
   | { op: "archive"; thread: string }
   | { op: "decide"; thread: string; approval: string; args: Parameters<Host["decide"]>[2] }
   | { op: "rollback"; thread: string; args: Parameters<Host["rollback"]>[1] }
+  | { op: "withdraw"; thread: string; queued: number }
+  | { op: "steer_queued"; thread: string; queued: number }
   | { op: "fork"; thread: string; args: Parameters<Host["fork"]>[1] };
 
 const CHANNEL = "anastro_agents";
@@ -32,6 +34,10 @@ export function run(host: Host, c: Command): Promise<unknown> {
       return host.decide(c.thread, c.approval, c.args);
     case "rollback":
       return host.rollback(c.thread, c.args);
+    case "withdraw":
+      return host.withdraw(c.thread, c.queued);
+    case "steer_queued":
+      return host.steerQueued(c.thread, c.queued);
     case "fork":
       return host.fork(c.thread, c.args);
   }

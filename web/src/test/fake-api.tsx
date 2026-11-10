@@ -146,6 +146,7 @@ export function thread(over: Partial<ThreadDetail["thread"]> = {}, detail: Parti
     pending_approvals: [],
     branches: [],
     run_failure: null,
+    queued: [],
     ...detail,
   };
 }

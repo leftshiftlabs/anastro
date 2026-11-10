@@ -25,6 +25,8 @@ test("every route is in the OpenAPI document", () => {
     "/threads/{id}/approvals/{approval}",
     "/threads/{id}/rollback",
     "/threads/{id}/fork",
+    "/threads/{id}/queue/{queued}",
+    "/threads/{id}/queue/{queued}/steer",
     "/threads/{id}/entries",
     "/threads/{id}/events",
   ]);
@@ -134,5 +136,11 @@ describe.skipIf(DATABASE_URL === undefined)("the internal API", () => {
       await new Promise((r) => setTimeout(r, 50));
     }
     expect(kinds).toContain("pi.assistant");
+
+    // The queue's operations go to the holder too, and its refusals come back.
+    expect((await call(other, "DELETE", `/threads/${thread}/queue/999999`)).status).toBe(404);
+    expect((await call(other, "POST", `/threads/${thread}/queue/${sent.body.submission_id}/steer`)).status).toBe(409);
+    const state = await call(other, "GET", `/threads/${thread}`);
+    expect(state.body.queued).toEqual([]);
   });
 });

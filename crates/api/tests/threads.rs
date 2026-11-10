@@ -13,7 +13,7 @@ use anastro_iroh_transport::{EndpointId, Peer, SecretKey};
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{Method, Request, StatusCode};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -26,6 +26,7 @@ struct Fake {
     calls: Vec<(String, Value)>,
     threads: HashMap<Uuid, Value>,
     pending: Vec<Value>,
+    queued: Vec<Value>,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -62,6 +63,7 @@ fn state_of(thread: Uuid, conversation: i64, pending: &[Value]) -> Value {
         "status": if pending.is_empty() { "idle" } else { "waiting" },
         "pending_approvals": pending,
         "branches": [],
+        "queued": [],
     })
 }
 
@@ -86,7 +88,11 @@ async fn sidecar(fake: Shared) -> String {
             get(|State(f): State<Shared>, Path(id): Path<Uuid>| async move {
                 let f = f.lock().unwrap();
                 match f.threads.get(&id) {
-                    Some(_) => Ok(Json(state_of(id, 1, &f.pending))),
+                    Some(_) => {
+                        let mut s = state_of(id, 1, &f.pending);
+                        s["queued"] = json!(f.queued);
+                        Ok(Json(s))
+                    }
                     None => Err((
                         StatusCode::NOT_FOUND,
                         Json(json!({"title": "Not Found", "status": 404, "detail": "no thread"})),
@@ -152,11 +158,42 @@ async fn sidecar(fake: Shared) -> String {
             }),
         )
         .route(
+            "/threads/{id}/queue/{queued}",
+            delete(
+                |State(f): State<Shared>, Path((id, queued)): Path<(Uuid, i64)>| async move {
+                    record(&f, "withdraw", json!(queued));
+                    let mut f = f.lock().unwrap();
+                    let before = f.queued.len();
+                    f.queued.retain(|q| q["id"] != queued);
+                    if f.queued.len() == before {
+                        return Err((
+                            StatusCode::CONFLICT,
+                            Json(json!({"title": "Conflict", "status": 409, "detail": "it has started"})),
+                        ));
+                    }
+                    let mut s = state_of(id, 1, &[]);
+                    s["queued"] = json!(f.queued);
+                    Ok(Json(s))
+                },
+            ),
+        )
+        .route(
+            "/threads/{id}/queue/{queued}/steer",
+            post(
+                |State(f): State<Shared>, Path((_, queued)): Path<(Uuid, i64)>| async move {
+                    record(&f, "steer_queued", json!(queued));
+                    Json(json!({ "submission_id": 8 }))
+                },
+            ),
+        )
+        .route(
             "/threads/{id}/entries",
             get(|| async {
                 Json(json!({ "entries": [{ "conversation_id": 1, "entry": { "id": 3, "kind": "pi.user" } }] }))
             }),
         )
+        // As Bun takes up to 128 MiB.
+        .layer(axum::extract::DefaultBodyLimit::disable())
         .with_state(fake);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -665,4 +702,219 @@ async fn without_the_sidecar_nothing_is_half_created(pool: PgPool) {
         StatusCode::SERVICE_UNAVAILABLE
     );
     let _ = Db::from(pool);
+}
+
+fn b64(bytes: &[u8]) -> String {
+    data_encoding::BASE64.encode(bytes)
+}
+
+/// A PNG's signature and then `size` bytes: enough for apid, which checks no more.
+fn png(size: usize) -> String {
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.resize(8 + size, 0);
+    b64(&bytes)
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn messages_carry_attachments_and_switch_the_model(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let p = project(&pool, &[(alice_id, "editor")]).await;
+
+    // The first message's attachments pass the gate's read of the body for its project.
+    let shot = png(3 << 20);
+    let (status, body) = api
+        .call(
+            Method::POST,
+            "/v1/threads",
+            alice.clone(),
+            Some(json!({ "project": p, "message": "what's wrong here?",
+                "attachments": [{ "name": "shot.png", "media_type": "image/png", "data": shot }] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["queued"], json!([]));
+    let id = body["thread"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        api.calls("create")[0]["attachments"],
+        json!([{ "name": "shot.png", "media_type": "image/png", "data": shot }])
+    );
+
+    let notes = b64(b"a\nb\n");
+    let (status, body) = api
+        .call(
+            Method::POST,
+            &format!("/v1/threads/{id}/messages"),
+            alice.clone(),
+            Some(
+                json!({ "message": "", "model": "big-model", "attachments": [
+                { "name": "notes.md", "media_type": "text/markdown; charset=utf-8", "data": notes },
+            ] }),
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sent = &api.calls("submit")[0];
+    assert_eq!(sent["model"], "big-model");
+    assert_eq!(
+        sent["attachments"],
+        json!([{ "name": "notes.md", "media_type": "text/markdown", "data": notes }])
+    );
+    let (_, got) = api
+        .call(
+            Method::GET,
+            &format!("/v1/threads/{id}"),
+            alice.clone(),
+            None,
+        )
+        .await;
+    assert_eq!(got["thread"]["model"], "big-model");
+
+    let refused = |attachments: Value| {
+        let api = &api;
+        let (alice, id) = (alice.clone(), id.clone());
+        async move {
+            let (status, body) = api
+                .call(
+                    Method::POST,
+                    &format!("/v1/threads/{id}/steer"),
+                    alice,
+                    Some(json!({ "message": "look", "attachments": attachments })),
+                )
+                .await;
+            (
+                status,
+                body["detail"].as_str().unwrap_or_default().to_owned(),
+            )
+        }
+    };
+    let file = |name: &str, media_type: &str, data: String| json!({ "name": name, "media_type": media_type, "data": data });
+    let (status, why) = refused(json!([file("a.zip", "application/zip", b64(b"PK"))])).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{why}");
+    assert!(why.contains("neither an image"), "{why}");
+    let (status, why) = refused(json!([file("a.png", "image/png", b64(b"GIF89a"))])).await;
+    assert_eq!(
+        (status, why.as_str()),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a.png isn't a image/png image"
+        )
+    );
+    let (status, _) = refused(json!([file("a.txt", "text/plain", "not base64!".into())])).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = refused(json!([file("a.txt", "text/plain", b64(b"\xff\xfe"))])).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let many: Vec<Value> = (0..11)
+        .map(|i| file(&format!("{i}.txt"), "text/plain", b64(b"x")))
+        .collect();
+    let (status, _) = refused(json!(many)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, why) = refused(json!([file("big.png", "image/png", png(6 << 20))])).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{why}");
+    let (status, why) = refused(json!([file(
+        "big.txt",
+        "text/plain",
+        b64(&[b'x'; 600 << 10])
+    )]))
+    .await;
+    assert_eq!(
+        (status, why.as_str()),
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "big.txt is 600 KiB; a text file may be at most 512 KiB"
+        )
+    );
+    let five: Vec<Value> = (0..5)
+        .map(|i| file(&format!("{i}.png"), "image/png", png(4 << 20)))
+        .collect();
+    let (status, why) = refused(json!(five)).await;
+    assert_eq!(
+        (status, why.as_str()),
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "a message's attachments may come to at most 20.0 MiB"
+        )
+    );
+    let (status, _) = api
+        .call(
+            Method::POST,
+            &format!("/v1/threads/{id}/steer"),
+            alice.clone(),
+            Some(json!({ "message": "x", "model": "two words" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        api.calls("submit").len(),
+        1,
+        "nothing refused reached the sidecar"
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn queued_messages_are_listed_withdrawn_and_sent_now(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (vic, vic_id) = person(&pool, "vic").await;
+    let p = project(&pool, &[(alice_id, "editor"), (vic_id, "viewer")]).await;
+    let (_, body) = api
+        .call(
+            Method::POST,
+            "/v1/threads",
+            alice.clone(),
+            Some(json!({ "project": p })),
+        )
+        .await;
+    let id = body["thread"]["id"].as_str().unwrap().to_owned();
+    api.fake.lock().unwrap().queued = vec![
+        json!({ "id": 12, "message": "then lint", "attachments": [{ "name": "lint.json", "media_type": "application/json" }],
+                "created_at": "2026-11-10T12:00:00.000Z" }),
+        json!({ "id": 13, "message": "and test", "attachments": [], "created_at": "2026-11-10T12:00:01.000Z" }),
+    ];
+
+    let (status, got) = api
+        .call(Method::GET, &format!("/v1/threads/{id}"), vic.clone(), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        got["queued"],
+        json!([
+            { "id": 12, "message": "then lint", "attachments": [{ "name": "lint.json", "media_type": "application/json" }],
+              "created_at": "2026-11-10T12:00:00Z" },
+            { "id": 13, "message": "and test", "attachments": [], "created_at": "2026-11-10T12:00:01Z" },
+        ])
+    );
+
+    let withdraw = format!("/v1/threads/{id}/queue/12");
+    assert_eq!(
+        api.call(Method::DELETE, &withdraw, vic.clone(), None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, after) = api
+        .call(Method::DELETE, &withdraw, alice.clone(), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after["queued"][0]["id"], 13);
+    let (status, again) = api
+        .call(Method::DELETE, &withdraw, alice.clone(), None)
+        .await;
+    assert_eq!(
+        (status, again["detail"].clone()),
+        (StatusCode::CONFLICT, json!("it has started"))
+    );
+
+    let steer = format!("/v1/threads/{id}/queue/13/steer");
+    assert_eq!(
+        api.call(Method::POST, &steer, vic, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, sent) = api.call(Method::POST, &steer, alice, None).await;
+    assert_eq!(
+        (status, sent["submission_id"].clone()),
+        (StatusCode::OK, json!(8))
+    );
+    assert_eq!(api.calls("withdraw"), [json!(12), json!(12)]);
+    assert_eq!(api.calls("steer_queued"), [json!(13)]);
 }
