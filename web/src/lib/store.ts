@@ -40,7 +40,14 @@ export type DiffPrefs = {
 };
 
 /** How a file shows in the Files tab: lines wrapped, the explorer beside it (T3 Code keeps both). */
-export type FilePrefs = { wrap: boolean; explorer: boolean };
+export type FilePrefs = {
+  wrap: boolean;
+  explorer: boolean;
+  /** Shown rendered rather than as source (T3 Code's defaults: markdown as source, tables and pages rendered). */
+  markdown?: boolean;
+  table?: boolean;
+  html?: boolean;
+};
 
 /** What the panel shows on a thread, kept per thread as T3 Code keeps its right panel's. */
 export type ThreadPanel = {

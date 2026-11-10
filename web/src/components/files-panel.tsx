@@ -3,14 +3,27 @@
 // FileExplorerPane.tsx and fileSurfaceChrome.tsx, over a machine's snapshot (§13.11).
 import { FileTree, useFileTree, useFileTreeSearch, useFileTreeSelector } from "@pierre/trees/react";
 import { useIsFetching, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeftIcon, ChevronRightIcon, ChevronsDownUp, ChevronsUpDown, FolderIcon, FolderTree, WrapTextIcon } from "lucide-react";
+import {
+  ArrowLeftIcon,
+  ChevronRightIcon,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  Code2,
+  Eye,
+  FolderIcon,
+  FolderTree,
+  Table2,
+  WrapTextIcon,
+} from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage } from "@/api/client";
 import { machineFilesQuery } from "@/api/queries";
 import type { FsDirEntry, Machine } from "@/api/types";
+import { filePreviewDelimiter, parseDelimitedPreview } from "@/lib/delimited";
 import { areAllDirectoriesExpanded, buildFileTreePathUpdates, loadedTreePaths, setAllDirectoriesExpanded } from "@/lib/file-tree";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
+import { Markdown } from "./chat/markdown";
 import { FileEntryIcon, PIERRE_TREE_ICONS, PIERRE_TREE_UNSAFE_CSS, pierreTreeStyle, ReadOnlySourcePreview } from "./pierre";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -281,7 +294,74 @@ function FileSurfaceFailure({ message, onRetry }: { message: string; onRetry?: (
   );
 }
 
-function FilePreview({ machine, fsId, path, wrap }: { machine: string; fsId: string; path: string; wrap: boolean }) {
+/** What a file can be shown as besides its source (T3 Code's renderedMode). */
+export function renderedMode(path: string): "markdown" | "table" | "html" | null {
+  if (/\.(?:md|mdx)$/i.test(path)) return "markdown";
+  if (filePreviewDelimiter(path)) return "table";
+  if (/\.html?$/i.test(path)) return "html";
+  return null;
+}
+
+function renderedToggleLabel(mode: "markdown" | "html" | "table", rendered: boolean): string {
+  if (mode === "markdown") return rendered ? "Show markdown source" : "Show rendered markdown";
+  if (mode === "table") return rendered ? "Show source" : "Show table";
+  return rendered ? "Show HTML source" : "Show rendered page";
+}
+
+/** A CSV or TSV as a table (T3 Code's DelimitedTablePreview). */
+function DelimitedTablePreview({ name, text, delimiter }: { name: string; text: string; delimiter: "," | "\t" }) {
+  const table = parseDelimitedPreview(text, delimiter);
+  const [header, ...body] = table.rows;
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      {table.truncated && <FileSurfaceNotice>Table limited to the first 100 rows and 30 columns. Switch to source for the rest.</FileSurfaceNotice>}
+      <div className="min-h-0 flex-1 overflow-auto">
+        <table className="min-w-full border-separate border-spacing-0 text-xs" aria-label={name}>
+          {header && (
+            <thead className="sticky top-0 z-10">
+              <tr>
+                {header.map((cell, i) => (
+                  <th
+                    key={i}
+                    scope="col"
+                    className="max-w-80 border-b border-border bg-muted/60 px-3 py-1.5 text-left align-bottom font-medium whitespace-pre-wrap break-words backdrop-blur"
+                  >
+                    {cell}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+          )}
+          <tbody>
+            {body.map((row, r) => (
+              <tr key={r} className="even:bg-muted/30">
+                {row.map((cell, i) => (
+                  <td key={i} className="max-w-80 border-b border-border/60 px-3 py-1.5 align-top whitespace-pre-wrap break-words tabular-nums">
+                    {cell}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function FilePreview({
+  machine,
+  fsId,
+  path,
+  wrap,
+  rendered,
+}: {
+  machine: string;
+  fsId: string;
+  path: string;
+  wrap: boolean;
+  rendered: boolean;
+}) {
   const file = useQuery(machineFilesQuery(machine, fsId, path));
   if (file.isPending)
     return (
@@ -306,6 +386,17 @@ function FilePreview({ machine, fsId, path, wrap }: { machine: string; fsId: str
         <div className="flex min-h-0 flex-1 items-center justify-center px-6 text-center text-xs text-muted-foreground">
           Binary file, {f.size.toLocaleString()} bytes.
         </div>
+      ) : rendered && renderedMode(path) === "markdown" ? (
+        <ScrollArea className="min-h-0 flex-1">
+          <div className="mx-auto max-w-4xl px-6 py-5">
+            <Markdown text={text} />
+          </div>
+        </ScrollArea>
+      ) : rendered && renderedMode(path) === "table" ? (
+        <DelimitedTablePreview name={path} text={text} delimiter={filePreviewDelimiter(path)!} />
+      ) : rendered && renderedMode(path) === "html" ? (
+        // No scripts, no origin: the page as markup and styles only; what it links to doesn't load.
+        <iframe title={path} sandbox="" srcDoc={text} className="min-h-0 w-full flex-1 border-0 bg-white" />
       ) : (
         <ReadOnlySourcePreview name={path} text={text} cacheKey={`${fsId}:${path}`} wordWrap={wrap} />
       )}
@@ -568,7 +659,10 @@ export function FilesPanel({ machine: m, path, tab }: { machine: Machine; path?:
     if (p) ui.inspectFile(m.id, p);
     else if (tab) ui.showRoot(tab);
   };
-  const { wrap, explorer } = useUi((s) => s.filePrefs);
+  const filePrefs = useUi((s) => s.filePrefs);
+  const { wrap, explorer } = filePrefs;
+  const mode = path ? renderedMode(path) : null;
+  const rendered = mode === "markdown" ? !!filePrefs.markdown : mode === "table" ? filePrefs.table !== false : mode === "html" && filePrefs.html !== false;
   const setWrap = (v: boolean) => useUi.getState().setFilePrefs({ wrap: v });
   const setExplorer = (v: boolean) => useUi.getState().setFilePrefs({ explorer: v });
   // A folder crumb picked shows that folder in the explorer, until another file opens.
@@ -591,7 +685,12 @@ export function FilesPanel({ machine: m, path, tab }: { machine: Machine; path?:
             <Breadcrumbs machine={m.id} fsId={m.head} root={m.name} path={path ?? ""} onNavigate={navigate} onOpenFile={open} />
           </div>
         </ScrollArea>
-        {path && (
+        {mode && (
+          <SurfaceAction label={renderedToggleLabel(mode, rendered)} pressed={rendered} onPress={() => useUi.getState().setFilePrefs({ [mode]: !rendered })}>
+            {rendered ? <Code2 className="size-3.5" /> : mode === "table" ? <Table2 className="size-3.5" /> : <Eye className="size-3.5" />}
+          </SurfaceAction>
+        )}
+        {path && !rendered && (
           <SurfaceAction label={wrap ? "Disable word wrap" : "Enable word wrap"} pressed={wrap} onPress={() => setWrap(!wrap)}>
             <WrapTextIcon className="size-3.5" />
           </SurfaceAction>
@@ -605,7 +704,7 @@ export function FilesPanel({ machine: m, path, tab }: { machine: Machine; path?:
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {path && (
           <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-            <FilePreview key={`${m.head}:${path}`} machine={m.id} fsId={m.head} path={path} wrap={wrap} />
+            <FilePreview key={`${m.head}:${path}`} machine={m.id} fsId={m.head} path={path} wrap={wrap} rendered={rendered} />
           </div>
         )}
         {showExplorer && (

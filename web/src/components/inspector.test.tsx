@@ -435,6 +435,50 @@ test("a file's word wrap and explorer stay as you left them, for every file and 
   expect(useUi.getState().filePrefs).toEqual({ wrap: true, explorer: false });
 });
 
+test("markdown, tables and pages show rendered or as source, as you last chose for each", async () => {
+  const bodies: Record<string, string> = {
+    "README.md": "# Hello\n\nSome *text*.",
+    "data.csv": 'name,qty\n"Ann, B",2\n',
+    "page.html": "<h1>Page</h1><script>parent.hacked = true</script>",
+  };
+  fakeApi({
+    "GET /v1/machines/:id": m,
+    "GET /v1/machines/:id/files": (c: Call): FsEntry => {
+      const path = c.query.get("path") ?? "";
+      if (!path) return { fs_id: "s2", path, kind: "dir", size: 0, mode: 0o755, mtime: "2026-11-10T00:00:00Z", entries: [] };
+      return { fs_id: "s2", path, kind: "file", size: bodies[path].length, mode: 0o644, mtime: "2026-11-10T00:00:00Z", content: btoa(bodies[path]) };
+    },
+  });
+  useUi.setState({ inspector: { tab: "machine" } });
+  renderInspector();
+
+  act(() => useUi.getState().inspectFile("m1", "README.md"));
+  expect(await screen.findByTestId("source-preview")).toHaveTextContent("# Hello");
+  fireEvent.click(screen.getByRole("button", { name: "Show rendered markdown" }));
+  expect(await screen.findByRole("heading", { name: "Hello" })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Enable word wrap" })).not.toBeInTheDocument();
+
+  act(() => useUi.getState().inspectFile("m1", "data.csv"));
+  const table = await screen.findByRole("table", { name: "data.csv" });
+  expect(within(table).getAllByRole("row").map((r) => [...r.children].map((c) => c.textContent))).toEqual([
+    ["name", "qty"],
+    ["Ann, B", "2"],
+  ]);
+  fireEvent.click(screen.getByRole("button", { name: "Show source" }));
+  expect(await screen.findByTestId("source-preview")).toHaveTextContent("name,qty");
+
+  act(() => useUi.getState().inspectFile("m1", "page.html"));
+  const frame = await screen.findByTitle("page.html");
+  expect(frame).toHaveAttribute("sandbox", "");
+  expect(frame).toHaveAttribute("srcdoc", bodies["page.html"]);
+  fireEvent.click(screen.getByRole("button", { name: "Show HTML source" }));
+  expect(await screen.findByTestId("source-preview")).toHaveTextContent("<h1>Page</h1>");
+
+  expect(useUi.getState().filePrefs).toMatchObject({ markdown: true, table: false, html: false });
+  act(() => useUi.getState().inspectFile("m1", "README.md"));
+  expect(await screen.findByRole("heading", { name: "Hello" })).toBeInTheDocument();
+});
+
 test("the scope menu picks all changes, or goes back to following the latest turn", async () => {
   const api = fakeApi({
     "GET /v1/machines/:id": m,
