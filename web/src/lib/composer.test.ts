@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { caretOnEdge, historyEntries, stepHistory } from "./composer";
+import { caretOnEdge, historyEntries, listContinuation, listIndent, stepHistory, type TextEdit } from "./composer";
 
 describe("prompt history", () => {
   test("keeps your prompts trimmed, without empty ones or repeats in a row", () => {
@@ -35,5 +35,33 @@ describe("prompt history", () => {
     expect(caretOnEdge("ab\ncd", 4, 4, "end")).toBe(true);
     expect(caretOnEdge("ab\ncd", 1, 1, "end")).toBe(false);
     expect(caretOnEdge("abcd", 0, 2, "start")).toBe(false);
+  });
+});
+
+describe("lists", () => {
+  const apply = (value: string, e: TextEdit | null) => e && value.slice(0, e.start) + e.replacement + value.slice(e.end);
+
+  test("a new line in an item starts the next", () => {
+    expect(apply("- one", listContinuation("- one", 5))).toBe("- one\n- ");
+    expect(apply("  * one", listContinuation("  * one", 7))).toBe("  * one\n  * ");
+    expect(apply("- [x] done", listContinuation("- [x] done", 10))).toBe("- [x] done\n- [ ] ");
+    expect(apply("9. nine", listContinuation("9. nine", 7))).toBe("9. nine\n10. ");
+    expect(apply("09) nine", listContinuation("09) nine", 8))).toBe("09) nine\n10) ");
+  });
+
+  test("an empty item ends the list", () => {
+    expect(apply("- one\n- ", listContinuation("- one\n- ", 8))).toBe("- one\n");
+  });
+
+  test("outside a list, or before the marker, it's a plain new line", () => {
+    expect(listContinuation("plain", 5)).toBeNull();
+    expect(listContinuation("- one", 1)).toBeNull();
+    expect(listContinuation("-not a list", 11)).toBeNull();
+  });
+
+  test("Tab indents an item", () => {
+    expect(apply("a\n- two", listIndent("a\n- two", 7, 7))).toBe("a\n  - two");
+    expect(listIndent("plain", 2, 2)).toBeNull();
+    expect(listIndent("- one", 0, 3)).toBeNull();
   });
 });

@@ -3,7 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { CheckIcon, ChevronDownIcon, CornerUpRightIcon, FileIcon, ListPlusIcon, PaperclipIcon, SparklesIcon, XIcon } from "lucide-react";
 import { type ClipboardEvent, type DragEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, ApiError, call } from "@/api/client";
-import { caretOnEdge, historyEntries, type HistoryPosition, stepHistory } from "@/lib/composer";
+import { caretOnEdge, historyEntries, type HistoryPosition, listContinuation, listIndent, stepHistory } from "@/lib/composer";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
@@ -46,6 +46,8 @@ const MAX_BYTES = 5 * 1024 * 1024;
  * T3 Code's composer: Enter sends and Shift+Enter breaks the line; while the
  * thread works, Enter steers it, ⌘Enter queues the message for after it, and
  * ⌥Enter interrupts it first. Files come from the clip, a paste or a drop.
+ * ↑ and ↓ recall what you sent; in a list, Shift+Enter starts the next item
+ * and Tab indents it.
  */
 export function Composer({ draftKey, running, disabledReason, placeholder, model, onModel, onSend, onStop, footer, hero, history }: Props) {
   const text = useUi((s) => s.drafts[draftKey] ?? "");
@@ -152,6 +154,23 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
     return true;
   };
 
+  /** Shift+Enter in a list item starts the next one, Tab indents it (T3 Code's list editing). */
+  const listEdit = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.altKey || e.metaKey || e.ctrlKey || e.nativeEvent.isComposing) return false;
+    const el = e.currentTarget;
+    if (el.selectionStart !== el.selectionEnd) return false;
+    const edit =
+      e.key === "Enter" && e.shiftKey
+        ? listContinuation(el.value, el.selectionStart)
+        : e.key === "Tab" && !e.shiftKey
+          ? listIndent(el.value, el.selectionStart, el.selectionEnd)
+          : null;
+    if (!edit) return false;
+    const next = el.value.slice(0, edit.start) + edit.replacement + el.value.slice(edit.end);
+    replace(next, e.key === "Tab" ? el.selectionStart + edit.replacement.length : edit.start + edit.replacement.length);
+    return true;
+  };
+
   const queueing = running && mod;
   const primary: SendMode = running ? (queueing ? "queue" : "steer") : "send";
   const label = !running ? "Send message" : queueing ? "Queue message" : "Steer message";
@@ -212,6 +231,10 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
               }}
               onKeyDown={(e) => {
                 if ((e.key === "ArrowUp" || e.key === "ArrowDown") && recall(e, e.key === "ArrowUp" ? "backward" : "forward")) {
+                  e.preventDefault();
+                  return;
+                }
+                if (listEdit(e)) {
                   e.preventDefault();
                   return;
                 }

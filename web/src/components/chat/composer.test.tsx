@@ -25,6 +25,20 @@ test("↑ and ↓ recall the prompts you sent", () => {
   expect(input.value).toBe("");
 });
 
+test("Shift+Enter continues a list and Tab indents it; Enter still sends", async () => {
+  useUi.getState().setDraft("t1", "- one");
+  const { input, onSend } = composer();
+  input.setSelectionRange(5, 5);
+  fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+  expect(input.value).toBe("- one\n- ");
+  expect(input.selectionStart).toBe(8);
+  fireEvent.keyDown(input, { key: "Tab" });
+  expect(input.value).toBe("- one\n  - ");
+  expect(input.selectionStart).toBe(10);
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(onSend).toHaveBeenCalledWith(expect.objectContaining({ text: "- one\n  -" }));
+});
+
 test("↑ leaves a draft of yours alone", () => {
   useUi.getState().setDraft("t1", "my draft");
   const { input } = composer({ history: ["first"] });

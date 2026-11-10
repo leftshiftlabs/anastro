@@ -1,4 +1,4 @@
-// The composer's text editing, as T3 Code's: recalling earlier prompts.
+// The composer's text editing, as T3 Code's: recalling earlier prompts, lists.
 
 /** Where ↑ left you in the prompts you sent: which one, and its text, to tell whether you've edited it since. */
 export type HistoryPosition = { index: number; recalled: string };
@@ -48,4 +48,61 @@ export function stepHistory(input: {
 export function caretOnEdge(value: string, start: number, end: number, edge: "start" | "end"): boolean {
   if (start !== end) return false;
   return edge === "start" ? !value.slice(0, start).includes("\n") : !value.slice(end).includes("\n");
+}
+
+/** An edit to the composer's text: `replacement` for `[start, end)`. */
+export type TextEdit = { start: number; end: number; replacement: string };
+
+type ListMarker =
+  | { kind: "ordered"; indent: string; number: string; delimiter: string }
+  | { kind: "task"; indent: string }
+  | { kind: "bullet"; indent: string; bullet: string };
+
+function listMarker(line: string): { marker: ListMarker; end: number } | null {
+  const indent = /^[ \t]*/.exec(line)?.[0] ?? "";
+  const rest = line.slice(indent.length);
+  const ordered = /^(\d+)([.)])(?:[ \t]+|\s*$)/.exec(rest);
+  if (ordered) return { marker: { kind: "ordered", indent, number: ordered[1], delimiter: ordered[2] }, end: indent.length + ordered[0].length };
+  const task = /^-\s\[[ xX]\](?:[ \t]+|\s*$)/.exec(rest);
+  if (task) return { marker: { kind: "task", indent }, end: indent.length + task[0].length };
+  const bullet = /^([-*+])(?:[ \t]+|\s*$)/.exec(rest);
+  if (bullet) return { marker: { kind: "bullet", indent, bullet: bullet[1] }, end: indent.length + bullet[0].length };
+  return null;
+}
+
+function nextMarker(m: ListMarker): string {
+  if (m.kind === "task") return `${m.indent}- [ ] `;
+  if (m.kind === "bullet") return `${m.indent}${m.bullet} `;
+  const n = Number.parseInt(m.number, 10);
+  const next = Number.isSafeInteger(n) ? String(n + 1).padStart(m.number.length, "0") : m.number;
+  return `${m.indent}${next}${m.delimiter} `;
+}
+
+function lineAt(value: string, cursor: number) {
+  const start = value.lastIndexOf("\n", cursor - 1) + 1;
+  const end = value.indexOf("\n", cursor);
+  return { start, end: end < 0 ? value.length : end };
+}
+
+/**
+ * A new line in a list item starts the next item (T3 Code's
+ * listContinuationForEnter): `- `, `- [ ] `, or the next number. In an empty
+ * item it ends the list instead, taking the marker away.
+ */
+export function listContinuation(value: string, cursor: number): TextEdit | null {
+  const line = lineAt(value, cursor);
+  const parsed = listMarker(value.slice(line.start, line.end));
+  if (!parsed) return null;
+  const markerEnd = line.start + parsed.end;
+  if (cursor < markerEnd) return null;
+  if (value.slice(markerEnd, line.end).trim() === "") return { start: line.start, end: Math.max(cursor, markerEnd), replacement: "" };
+  return { start: cursor, end: cursor, replacement: `\n${nextMarker(parsed.marker)}` };
+}
+
+/** Tab in a list item indents it two spaces (T3 Code's listIndentForTab). */
+export function listIndent(value: string, start: number, end: number): TextEdit | null {
+  if (start !== end) return null;
+  const line = lineAt(value, start);
+  if (!listMarker(value.slice(line.start, line.end))) return null;
+  return { start: line.start, end: line.start, replacement: "  " };
 }
