@@ -4,7 +4,8 @@
 //! Each pass, in order:
 //! 1. Hosts that stopped heartbeating become unreachable, then lost; a lost
 //!    host's machines go back to pending and its bash runs are interrupted
-//!    (§6.7, §14.10). A cluster's only host is never lost: its machines
+//!    (§6.7, §14.10). Only silence the leader watched counts
+//!    ([`pass_watching`]). A cluster's only host is never lost: its machines
 //!    have nowhere else to go, and wait for it (§9.6).
 //! 2. Machines a host was given but didn't start in time fail.
 //! 3. A rebalance under way (§9.6, [`rebalance`]) asks for the live moves
@@ -189,8 +190,24 @@ pub enum Error {
 
 /// One pass. Safe to run at any time, but only the leader should.
 pub async fn pass(db: &Db, opts: &Options) -> Result<Pass, Error> {
+    pass_watching(db, opts, Duration::MAX).await
+}
+
+/// A pass by a scheduler that has watched for `watched` without a gap
+/// ([`run`]): a host's silence counts only as far as it was watched, so a
+/// scheduler that just took over, or that was frozen with its node (a VM
+/// paused while the machine running it slept, or the database down), loses
+/// no host to silence it wasn't there to see; heartbeats couldn't have
+/// reached it either.
+pub async fn pass_watching(db: &Db, opts: &Options, watched: Duration) -> Result<Pass, Error> {
+    let hosts = if watched >= opts.unreachable_after {
+        let lost = (watched >= opts.lost_after).then_some(opts.lost_after);
+        db::expire_hosts(db, opts.unreachable_after, lost).await?
+    } else {
+        Vec::new()
+    };
     let mut out = Pass {
-        hosts: db::expire_hosts(db, opts.unreachable_after, opts.lost_after).await?,
+        hosts,
         failed: db::fail_stuck(db, opts.start_timeout).await?,
         ..Default::default()
     };
@@ -469,13 +486,34 @@ pub async fn run(db: Db, opts: Options) {
         };
         let mut gc_task: Option<tokio::task::JoinHandle<bool>> = None;
         let mut gc_retry = OffsetDateTime::UNIX_EPOCH;
+        // Since when this leader has watched without a gap, and its last
+        // pass, by the database's clock, which heartbeats are stamped with.
+        let mut watch: Option<(OffsetDateTime, OffsetDateTime)> = None;
         loop {
             if !lead.held().await {
                 tracing::warn!("lost leadership");
                 break;
             }
-            if let Err(e) = pass(&db, &opts).await {
-                tracing::warn!(error = %e, "scheduling pass");
+            match db_now(&db).await {
+                Ok(now) => {
+                    let since = match watch {
+                        Some((since, last)) if now - last <= opts.unreachable_after => since,
+                        Some((_, last)) => {
+                            tracing::warn!(
+                                gap_s = (now - last).whole_seconds(),
+                                "no pass for a while; judging no host by its silence until it's been watched again"
+                            );
+                            now
+                        }
+                        None => now,
+                    };
+                    let watched = (now - since).try_into().unwrap_or(Duration::ZERO);
+                    match pass_watching(&db, &opts, watched).await {
+                        Ok(_) => watch = Some((since, now)),
+                        Err(e) => tracing::warn!(error = %e, "scheduling pass"),
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "scheduling pass"),
             }
             if let Some(gc) = &opts.gc {
                 if let Some(t) = gc_task.take_if(|t| t.is_finished())
@@ -512,4 +550,11 @@ pub async fn run(db: Db, opts: Options) {
             }
         }
     }
+}
+
+async fn db_now(db: &Db) -> Result<OffsetDateTime, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_scalar("select now()")
+        .fetch_one(&mut *conn)
+        .await
 }

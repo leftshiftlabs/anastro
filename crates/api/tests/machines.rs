@@ -755,6 +755,46 @@ async fn a_lost_host_interrupts_its_commands_and_its_machines_move(pool: PgPool)
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn hosts_are_judged_only_on_silence_the_scheduler_watched(pool: PgPool) {
+    let c = Cluster::with_workspaces(pool).await;
+    let (h1, _h2) = two_hosts(&c).await;
+    let m = c.create(json!({ "tolerations": [TRUSTED] })).await;
+    c.pass().await;
+    h1.heartbeat().await.unwrap();
+    let node = c.machine(&m["id"]).await["node"].clone();
+    assert!(node.is_string(), "placed");
+
+    // Every heartbeat minutes old at once: the scheduler's node was frozen
+    // too (a VM paused while its machine slept), or it just took over.
+    sqlx::query("update machines.hosts set last_heartbeat = now() - interval '10 minutes'")
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let opts = Options::default();
+    let pass = |watched: u64| {
+        let (db, opts) = (c.db.clone(), opts.clone());
+        async move {
+            anastro_scheduler::pass_watching(&db, &opts, Duration::from_secs(watched))
+                .await
+                .unwrap()
+        }
+    };
+    assert!(pass(0).await.hosts.is_empty());
+    assert!(pass(14).await.hosts.is_empty());
+    // Watched past unreachable_after, but not lost_after: they stay put.
+    let p = pass(20).await;
+    assert_eq!(p.hosts.len(), 2, "{p:?}");
+    assert!(p.hosts.iter().all(|h| h.state == "unreachable"));
+    assert_eq!(c.machine(&m["id"]).await["node"], node);
+    assert!(p.fenced.is_empty());
+
+    // Silent while watched for longer than lost_after: lost, and moved.
+    let p = pass(61).await;
+    assert!(p.hosts.iter().all(|h| h.state == "lost"), "{p:?}");
+    assert_eq!(c.events("host.lost").await, 2);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn the_only_host_is_waited_for_not_lost(pool: PgPool) {
     let c = Cluster::new(pool, None).await;
     let cp1 = cp_node(&c.db, "cp1").await;

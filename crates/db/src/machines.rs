@@ -1633,21 +1633,21 @@ pub struct HostChange {
 /// running machines go back to pending to be placed elsewhere, its stopped
 /// ones lose their host (their disk was there), and the bash runs on them
 /// are recorded as interrupted, never re-run. `schedd` then fences their
-/// branches (§13.7).
+/// branches (§13.7). With no `lost`, no host is lost yet.
 pub async fn expire_hosts(
     db: &Db,
     unreachable: std::time::Duration,
-    lost: std::time::Duration,
+    lost: Option<std::time::Duration>,
 ) -> Result<Vec<HostChange>, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
     let mut changes = Vec::new();
     let silent: Vec<(Uuid, String, String, bool)> = sqlx::query_as(
-        "select id, node, state, last_heartbeat < now() - make_interval(secs => $2) from machines.hosts \
+        "select id, node, state, coalesce(last_heartbeat < now() - make_interval(secs => $2), false) from machines.hosts \
          where state <> 'lost' and last_heartbeat < now() - make_interval(secs => $1) for update",
     )
     .bind(unreachable.as_secs_f64())
-    .bind(lost.as_secs_f64())
+    .bind(lost.map(|d| d.as_secs_f64()))
     .fetch_all(&mut *tx)
     .await?;
     // The only host's machines have nowhere else to go: they wait for it,
