@@ -163,6 +163,39 @@ async fn terminal_with_resize_and_env() {
     assert!(out.contains("33 101"), "{out}");
 }
 
+#[tokio::test]
+async fn a_terminal_says_what_runs_in_its_foreground() {
+    let a = Agent::start("foreground").await;
+    let mut t = a
+        .request(&GuestRequest::Terminal {
+            rows: 24,
+            cols: 80,
+            env: BTreeMap::new(),
+            session: None,
+        })
+        .await;
+    t.w.write_all(b"sleep 2\r").await.unwrap();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 1024];
+    // Nothing's said while the shell is in the foreground, as it starts.
+    while !String::from_utf8_lossy(&out).contains("\x1b]6973;\x07") {
+        let n = timeout(Duration::from_secs(10), t.r.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0, "closed: {}", String::from_utf8_lossy(&out));
+        out.extend_from_slice(&buf[..n]);
+    }
+    let out = String::from_utf8_lossy(&out);
+    let running = out
+        .find("\x1b]6973;sleep\x07")
+        .expect("sleep in the foreground");
+    assert!(
+        out[running..].contains("\x1b]6973;\x07"),
+        "then the shell again: {out:?}"
+    );
+}
+
 fn exec_req(command: &str, session: Option<&str>) -> GuestRequest {
     GuestRequest::Exec(ExecRequest {
         command: command.into(),

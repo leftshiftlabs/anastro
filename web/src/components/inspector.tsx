@@ -1,7 +1,7 @@
 // The right panel's tab strip and empty state follow T3 Code's RightPanelTabs
 // and PanelLayoutControls (MIT; see THIRD_PARTY_NOTICES.md).
 import { useQuery } from "@tanstack/react-query";
-import { ChevronLeft, ChevronRight, FileDiff, FileIcon, Files, Hexagon, Maximize2, Minimize2, PanelRightIcon, Plus, type LucideIcon, TerminalSquare, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, FileDiff, FileIcon, Files, Hexagon, Maximize2, Minimize2, PanelRightIcon, Plus, type LucideIcon, TerminalSquare } from "lucide-react";
 import {
   type DragEvent as ReactDragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -23,6 +23,7 @@ import { MachineDetails } from "./machine";
 import { Button } from "./ui/button";
 import { Kbd } from "./ui/kbd";
 import { Menu, MenuItem, MenuPopup, MenuShortcut, MenuTrigger } from "./ui/menu";
+import { PanelTabCloseButton } from "./ui/panel-tab-close-button";
 import { ScrollArea } from "./ui/scroll-area";
 import { Rows } from "./ui/skeleton";
 import { Toggle } from "./ui/toggle";
@@ -188,23 +189,6 @@ function tabLabel(tab: PanelTab): { title: string; icon: ReactNode; shortcut?: s
   return { title: label, icon: <Icon className="size-3 shrink-0" />, shortcut };
 }
 
-/** The tab's icon, turning into its close button while the tab is hovered (T3 Code's PanelTabCloseButton). */
-function TabCloseButton({ label, onClick, children }: { label: string; onClick: () => void; children: ReactNode }) {
-  return (
-    <button
-      type="button"
-      className="group/close relative flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-sm hover:bg-muted"
-      aria-label={label}
-      onClick={onClick}
-    >
-      <span className="relative flex size-3 items-center justify-center group-hover/tab:hidden group-focus-visible/close:hidden">
-        {children}
-      </span>
-      <X className="hidden size-3 group-hover/tab:block group-focus-visible/close:block" />
-    </button>
-  );
-}
-
 function PanelTabView(props: {
   tab: PanelTab;
   active: boolean;
@@ -243,9 +227,9 @@ function PanelTabView(props: {
         props.active ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
       )}
     >
-      <TabCloseButton label={`Close ${title}`} onClick={props.onClose}>
+      <PanelTabCloseButton label={`Close ${title}`} onClick={props.onClose}>
         {icon}
-      </TabCloseButton>
+      </PanelTabCloseButton>
       <Tooltip>
         <TooltipTrigger
           render={

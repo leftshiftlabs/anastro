@@ -4,7 +4,9 @@
 //!
 //! Binary (or text) messages from the client are keystrokes; a text message
 //! `{"type":"resize","rows":R,"cols":C}` resizes the PTY. Everything the
-//! terminal prints comes back as binary messages.
+//! terminal prints comes back as binary messages. When the shell exits, the
+//! socket closes with code 1000 and the reason `exited`; any other close
+//! means the terminal was lost, not ended.
 //!
 //! The shell is a session the guest keeps (§9.6): when the machine live-moves,
 //! the old host's stream ends saying how far it got, and the bridge attaches
@@ -14,7 +16,7 @@
 use anastro_agent_proto::terminal::{Decoder, Frame};
 use anastro_api_types::Problem;
 use axum::Extension;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -48,7 +50,10 @@ pub fn router() -> OpenApiRouter<AppState> {
                     "binary": "keystrokes",
                     "text": { "type": "resize", "rows": "integer", "cols": "integer" },
                 },
-                "server": { "binary": "terminal output" },
+                "server": {
+                    "binary": "terminal output",
+                    "close": { "code": 1000, "reason": "exited" },
+                },
             }),
         )]));
     }
@@ -148,8 +153,10 @@ struct Bridge {
 
 /// How a host's stream ended.
 enum Ended {
-    /// The client went, or the shell did.
+    /// The client went, or the stream broke.
     Done,
+    /// The host ended it: the shell exited.
+    Exited,
     /// The machine moved: go on from this offset on its new host.
     Moved(u64),
 }
@@ -160,6 +167,14 @@ impl Bridge {
         loop {
             let ended = self.relay(&mut socket, &mut remote, &mut held).await;
             remote.shutdown().await.ok();
+            if let Ended::Exited = ended {
+                let exited = CloseFrame {
+                    code: close_code::NORMAL,
+                    reason: "exited".into(),
+                };
+                socket.send(Message::Close(Some(exited))).await.ok();
+                return;
+            }
             let Ended::Moved(offset) = ended else { break };
             match self.resume(offset).await {
                 Ok(r) => remote = r,
@@ -217,7 +232,8 @@ impl Bridge {
                 }
                 n = from_host.read(&mut buf) => {
                     let n = match n {
-                        Ok(0) | Err(_) => return Ended::Done,
+                        Ok(0) => return Ended::Exited,
+                        Err(_) => return Ended::Done,
                         Ok(n) => n,
                     };
                     if !self.framed {

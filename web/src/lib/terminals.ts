@@ -18,12 +18,35 @@ export const MAX_TERMINALS_PER_GROUP = 4;
 
 const FIRST: TerminalLayout = { groups: [{ id: "group-term-1", terminals: ["term-1"] }], active: "term-1" };
 
-/** The layouts, by `thread/machine`; one not here is a single terminal, as when first shown. */
-export const useTerminals = create<{ layouts: Record<string, TerminalLayout> }>(() => ({ layouts: {} }));
+/**
+ * The layouts, by `thread/machine`; one not here is a single terminal, as
+ * when first shown. And what runs in each terminal's foreground when it
+ * isn't the shell, by `thread/machine/terminal`, as its guest says.
+ */
+export const useTerminals = create<{ layouts: Record<string, TerminalLayout>; processes: Record<string, string> }>(() => ({
+  layouts: {},
+  processes: {},
+}));
 
 const sessions = new Map<string, { thread: string; machine: string; session: TerminalSession }>();
 
 const machineKey = (thread: string | undefined, machine: string) => `${thread ?? ""}/${machine}`;
+const terminalKey = (thread: string | undefined, machine: string, id: string) => `${machineKey(thread, machine)}/${id}`;
+
+export function setTerminalProcess(thread: string | undefined, machine: string, id: string, name: string | undefined) {
+  const key = terminalKey(thread, machine, id);
+  if (useTerminals.getState().processes[key] === name) return;
+  useTerminals.setState((s) => {
+    const processes = { ...s.processes };
+    if (name) processes[key] = name;
+    else delete processes[key];
+    return { processes };
+  });
+}
+
+/** The program running in a terminal, if it's not at its shell's prompt. */
+export const terminalProcess = (thread: string | undefined, machine: string, id: string): string | undefined =>
+  useTerminals.getState().processes[terminalKey(thread, machine, id)];
 
 export const terminalIds = (layout: TerminalLayout) => layout.groups.flatMap((g) => g.terminals);
 
@@ -90,20 +113,49 @@ export function activateTerminal(thread: string | undefined, machine: string, id
   setLayout(thread, machine, (l) => ({ ...l, active: id }));
 }
 
+/** End a terminal's shell and take it out of its group; the one you're in then is the next, as T3 Code picks it. */
+export function closeTerminal(thread: string | undefined, machine: string, id: string) {
+  const key = terminalKey(thread, machine, id);
+  sessions.get(key)?.session.dispose();
+  sessions.delete(key);
+  setTerminalProcess(thread, machine, id, undefined);
+  const ids = terminalIds(terminalLayout(thread, machine));
+  const i = ids.indexOf(id);
+  if (i < 0) return;
+  const rest = ids.filter((t) => t !== id);
+  setLayout(thread, machine, (l) => ({
+    groups: l.groups.map((g) => ({ ...g, terminals: g.terminals.filter((t) => t !== id) })).filter((g) => g.terminals.length > 0),
+    active: l.active === id ? (rest[Math.min(i, rest.length - 1)] ?? "") : l.active,
+  }));
+}
+
 /**
  * The shell for a terminal of a machine on a thread (none: outside threads),
  * started by `create` the first time; without `id`, the one you're in (a new one if none is open).
  */
-export function terminalSession<T extends TerminalSession>(thread: string | undefined, machine: string, create: () => T, id?: string): T {
+export function terminalSession<T extends TerminalSession>(
+  thread: string | undefined,
+  machine: string,
+  create: (id: string) => T,
+  id?: string,
+): T {
   const layout = terminalLayout(thread, machine);
   const terminal = id ?? (terminalIds(layout).includes(layout.active) ? layout.active : newTerminal(thread, machine));
-  const key = `${machineKey(thread, machine)}/${terminal}`;
+  const key = terminalKey(thread, machine, terminal);
   let s = sessions.get(key);
   if (!s) {
-    s = { thread: thread ?? "", machine, session: create() };
+    s = { thread: thread ?? "", machine, session: create(terminal) };
     sessions.set(key, s);
   }
   return s.session as T;
+}
+
+/** `thread/machine…` keys `keep` says no to. */
+function unkept(keys: string[], keep: (thread: string, machine: string) => boolean): string[] {
+  return keys.filter((key) => {
+    const [thread, machine] = key.split("/");
+    return !keep(thread, machine);
+  });
 }
 
 /** End the shells `keep` says no to, and forget their machines' terminals. */
@@ -113,15 +165,15 @@ export function closeTerminals(keep: (thread: string, machine: string) => boolea
     sessions.delete(key);
     s.session.dispose();
   }
-  const { layouts } = useTerminals.getState();
-  const gone = Object.keys(layouts).filter((key) => {
-    const i = key.indexOf("/");
-    return !keep(key.slice(0, i), key.slice(i + 1));
-  });
-  if (gone.length === 0) return;
+  const { layouts, processes } = useTerminals.getState();
+  const gone = unkept(Object.keys(layouts), keep);
+  const ended = unkept(Object.keys(processes), keep);
+  if (gone.length === 0 && ended.length === 0) return;
   const kept = { ...layouts };
   for (const key of gone) delete kept[key];
-  useTerminals.setState({ layouts: kept });
+  const running = { ...processes };
+  for (const key of ended) delete running[key];
+  useTerminals.setState({ layouts: kept, processes: running });
 }
 
 // Leaving a thread ends its shells; outside threads, a shell lasts while its machine is the one shown.

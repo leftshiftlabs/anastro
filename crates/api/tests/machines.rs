@@ -969,7 +969,22 @@ async fn terminals_reach_the_machine_through_its_host(pool: PgPool) {
         }
     }
     assert_eq!(got, b"\x1b[8;40;120T", "resizes go to the PTY in band");
-    ws.close(None).await.ok();
+
+    // The shell exiting closes the socket, saying so.
+    ws.send(Message::Binary(b"exit\n".to_vec().into()))
+        .await
+        .unwrap();
+    loop {
+        match ws.next().await.unwrap().unwrap() {
+            Message::Close(Some(frame)) => {
+                assert_eq!(u16::from(frame.code), 1000);
+                assert_eq!(frame.reason.as_str(), "exited");
+                break;
+            }
+            Message::Binary(_) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]

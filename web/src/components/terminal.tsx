@@ -1,24 +1,30 @@
 import { FitAddon } from "@xterm/addon-fit";
 import { type ITheme, Terminal as XTerm } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { Plus, RotateCw, Square, SquareSplitHorizontal, SquareSplitVertical, TerminalSquare } from "lucide-react";
+import { Plus, RotateCw, Square, SquareSplitHorizontal, SquareSplitVertical, TerminalSquare, Trash2 } from "lucide-react";
 import { type ReactNode, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
 import { useUi } from "@/lib/store";
 import {
   activateTerminal,
+  closeTerminal,
   MAX_TERMINALS_PER_GROUP,
   newTerminal,
+  setTerminalProcess,
   splitTerminal,
   type TerminalGroup,
   terminalIds,
   terminalLabel,
+  terminalProcess,
   terminalSession,
   useTerminalLayout,
 } from "@/lib/terminals";
 import { cn } from "@/lib/utils";
+import { ConfirmDialog } from "./confirm";
+import { Button } from "./ui/button";
+import { PanelTabCloseButton } from "./ui/panel-tab-close-button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 
-type Status = "connecting" | "open" | "closed";
+type Status = "connecting" | "open" | "closed" | "exited";
 
 /** `ws(s)://` for the machine's terminal on the page's own origin, where the session cookie goes. */
 export function terminalUrl(machine: string, rows: number, cols: number, loc: Location = window.location): string {
@@ -80,8 +86,10 @@ const SHIFT = mac ? "⇧" : "Shift+";
 export const NEW_TERMINAL_SHORTCUT = `${MOD}${ALT}N`;
 export const SPLIT_TERMINAL_SHORTCUT = mac ? "⌘D" : "Ctrl+Alt+D";
 export const SPLIT_TERMINAL_VERTICAL_SHORTCUT = mac ? "⌘⇧D" : `Ctrl+Alt+${SHIFT}D`;
+// T3 Code's mod+W, with Alt as the panel's close is.
+export const CLOSE_TERMINAL_SHORTCUT = `${MOD}${ALT}W`;
 
-export type TerminalAction = "new" | "split" | "splitVertical";
+export type TerminalAction = "new" | "split" | "splitVertical" | "close";
 
 /** What a key does in a focused terminal, if it's one of the terminal's shortcuts (T3 Code's, with `terminalFocus`). */
 export function terminalShortcut(
@@ -93,15 +101,24 @@ export function terminalShortcut(
   const chord = `${e.altKey ? "Alt+" : ""}${e.shiftKey ? "Shift+" : ""}${e.code}`;
   const split = isMac ? "" : "Alt+";
   if (chord === "Alt+KeyN") return "new";
+  if (chord === "Alt+KeyW") return "close";
   if (chord === `${split}KeyD`) return "split";
   if (chord === `${split}Shift+KeyD`) return "splitVertical";
   return undefined;
 }
 
+/** The guest's sequence for what runs in a terminal's foreground: a program's name, or none at the shell's prompt. */
+const PROCESS_OSC = 6973;
+
+/** A WebSocket closed by apid because the shell exited, not lost. */
+export const exited = (e: Pick<CloseEvent, "code" | "reason">) => e.code === 1000 && e.reason === "exited";
+
 /**
  * A login shell in a machine over apid's WebSocket: keystrokes go as binary
  * messages, resizes as `{"type":"resize"}` text, output comes back binary.
  * It and its xterm outlive the view that shows it (see `lib/terminals`).
+ * When the shell exits it says so and closes, as T3 Code's do; a
+ * connection that's lost can be reconnected, to a new shell.
  */
 class Session {
   readonly host = document.createElement("div");
@@ -117,6 +134,8 @@ class Session {
 
   constructor(
     private readonly machine: string,
+    private readonly thread: string | undefined,
+    private readonly id: string,
     parent: HTMLElement,
   ) {
     this.host.className = "h-full w-full";
@@ -145,6 +164,10 @@ class Session {
       if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(this.encoder.encode(d));
     });
     this.term.onResize(() => this.resize());
+    this.term.parser.registerOscHandler(PROCESS_OSC, (name) => {
+      setTerminalProcess(this.thread, this.machine, this.id, name || undefined);
+      return true;
+    });
     this.connect();
   }
 
@@ -163,7 +186,13 @@ class Session {
       if (this.focusOnOpen && this.host.isConnected) this.term.focus();
     };
     ws.onmessage = (e) => this.term.write(typeof e.data === "string" ? e.data : new Uint8Array(e.data as ArrayBuffer));
-    ws.onclose = () => this.set("closed");
+    ws.onclose = (e) => {
+      setTerminalProcess(this.thread, this.machine, this.id, undefined);
+      if (!exited(e)) return this.set("closed");
+      this.term.write("\r\n[terminal] Process exited\r\n");
+      this.set("exited");
+      setTimeout(() => closeTerminal(this.thread, this.machine, this.id), 0);
+    };
   }
 
   /** Show it in `parent`, sized to it; focused, unless it's beside the one you're in. */
@@ -247,7 +276,7 @@ function TerminalViewport({
 
   useEffect(() => {
     const parent = el.current!;
-    const s = terminalSession(thread, machine, () => new Session(machine, parent), id);
+    const s = terminalSession(thread, machine, () => new Session(machine, thread, id, parent), id);
     s.attach(parent, focus());
     s.onAction = (a) => act(a);
     setSession(s);
@@ -275,7 +304,7 @@ function TerminalViewport({
   return (
     <div className="relative h-full w-full bg-(--terminal-background) py-1 pl-2" data-terminal-id={id} data-terminal-status={status}>
       <div ref={el} className="relative h-full w-full overflow-hidden" />
-      {status !== "open" && (
+      {(status === "connecting" || status === "closed") && (
         <div className="pointer-events-none absolute right-2 bottom-2 z-10">
           <div className="pointer-events-auto inline-flex items-center overflow-hidden rounded-md border border-border/80 bg-background shadow-xs">
             <span
@@ -352,8 +381,7 @@ function TerminalActionButton({
   );
 }
 
-
-/** The toolbar's buttons: split either way (not past four), and a new terminal. */
+/** The toolbar's buttons: split either way (not past four), a new terminal, and closing the one you're in. */
 function TerminalActions({ full, className, onAction }: { full: boolean; className: (i: number) => string; onAction: (a: TerminalAction) => void }) {
   const limit = ` (max ${MAX_TERMINALS_PER_GROUP} per group)`;
   const actions = [
@@ -370,6 +398,7 @@ function TerminalActions({ full, className, onAction }: { full: boolean; classNa
       disabled: full,
     },
     { label: `New Terminal (${NEW_TERMINAL_SHORTCUT})`, icon: Plus, action: "new", disabled: false },
+    { label: `Close Terminal (${CLOSE_TERMINAL_SHORTCUT})`, icon: Trash2, action: "close", disabled: false },
   ] as const;
   return actions.map(({ label, icon: Icon, action, disabled }, i) => (
     <TerminalActionButton key={action} className={className(i)} onClick={() => onAction(action)} label={label} disabled={disabled}>
@@ -384,11 +413,13 @@ function TerminalSidebarGroup({
   active,
   header,
   onActivate,
+  onClose,
 }: {
   group: TerminalGroup;
   active: string;
   header: boolean;
   onActivate: (id: string) => void;
+  onClose: (id: string) => void;
 }) {
   const isActive = group.terminals.includes(active);
   const split = group.terminals.length > 1;
@@ -419,7 +450,12 @@ function TerminalSidebarGroup({
               id === active ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
             )}
           >
-            <TerminalSquare className="size-3 shrink-0" />
+            <PanelTabCloseButton
+              label={`Close ${terminalLabel(id)}${id === active ? ` (${CLOSE_TERMINAL_SHORTCUT})` : ""}`}
+              onClick={() => onClose(id)}
+            >
+              <TerminalSquare className="size-3 shrink-0" />
+            </PanelTabCloseButton>
             <button
               type="button"
               aria-current={id === active}
@@ -454,10 +490,42 @@ export function Terminal({ machine, thread }: { machine: string; thread?: string
   const sidebar = ids.length > 1;
   const headers = layout.groups.length > 1 || layout.groups.some((g) => g.terminals.length > 1);
   const onActivate = (id: string) => activateTerminal(thread, machine, id);
+  const [closing, setClosing] = useState<{ id: string; process: string } | null>(null);
+  // Asked first while a program runs in it (T3 Code asks always, as it can't tell).
+  const onClose = (id: string) => {
+    const process = terminalProcess(thread, machine, id);
+    if (process) setClosing({ id, process });
+    else closeTerminal(thread, machine, id);
+  };
   const onAction = (action: TerminalAction) => {
     if (action === "new") newTerminal(thread, machine);
-    else splitTerminal(thread, machine, action === "splitVertical" ? "vertical" : "horizontal");
+    else if (action === "close") {
+      if (active) onClose(active);
+    } else splitTerminal(thread, machine, action === "splitVertical" ? "vertical" : "horizontal");
   };
+  const confirm = (
+    <ConfirmDialog
+      open={!!closing}
+      onOpenChange={(open) => !open && setClosing(null)}
+      title={`Close terminal "${closing ? terminalLabel(closing.id) : ""}"?`}
+      description={`${closing?.process} is still running. This stops the running process and clears its history.`}
+      action="Close"
+      onConfirm={() => closing && closeTerminal(thread, machine, closing.id)}
+    />
+  );
+
+  if (ids.length === 0)
+    return (
+      <div
+        data-thread-terminal-drawer
+        className="relative flex h-full min-h-0 min-w-0 flex-1 flex-col items-center justify-center gap-3 overflow-hidden bg-background px-4 py-6 text-center text-muted-foreground text-sm"
+      >
+        <p>No terminal sessions for this machine yet.</p>
+        <Button size="xs" variant="outline" onClick={() => onAction("new")}>
+          New Terminal ({NEW_TERMINAL_SHORTCUT})
+        </Button>
+      </div>
+    );
 
   return (
     <div
@@ -520,13 +588,14 @@ export function Terminal({ machine, thread }: { machine: string; thread?: string
               </div>
               <div className="min-h-0 flex-1 overflow-y-auto px-1 py-1">
                 {layout.groups.map((g) => (
-                  <TerminalSidebarGroup key={g.id} group={g} active={active} header={headers} onActivate={onActivate} />
+                  <TerminalSidebarGroup key={g.id} group={g} active={active} header={headers} onActivate={onActivate} onClose={onClose} />
                 ))}
               </div>
             </aside>
           )}
         </div>
       </div>
+      {confirm}
     </div>
   );
 }

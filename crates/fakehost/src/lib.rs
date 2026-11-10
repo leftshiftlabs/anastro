@@ -964,7 +964,8 @@ struct TerminalQuery {
 }
 
 /// A terminal that echoes what it's sent, upper-cased so it's told apart.
-/// With a session it's the guest's, framed, and goes on across a live move.
+/// With a session it's the guest's, framed, and goes on across a live move,
+/// until it's sent `exit\n`.
 async fn terminal(
     State(host): State<FakeHost>,
     Path(id): Path<Uuid>,
@@ -1026,7 +1027,13 @@ async fn terminal(
                 async move {
                     loop {
                         tokio::select! {
-                            Some(k) = keys.recv() => s.push(STDOUT, k.to_ascii_uppercase()).await,
+                            // `exit` ends the shell.
+                            Some(k) = keys.recv() => {
+                                if k == b"exit\n" {
+                                    break;
+                                }
+                                s.push(STDOUT, k.to_ascii_uppercase()).await;
+                            }
                             _ = rx.recv() => break,
                         }
                     }

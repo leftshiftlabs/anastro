@@ -4992,7 +4992,11 @@
           }
         },
         "server": {
-          "binary": "terminal output"
+          "binary": "terminal output",
+          "close": {
+            "code": 1000,
+            "reason": "exited"
+          }
         }
       }
     },

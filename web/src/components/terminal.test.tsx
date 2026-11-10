@@ -17,6 +17,7 @@ type FakeTerm = {
   created: Record<string, unknown>;
   options: Record<string, unknown>;
   focused: number;
+  osc: Record<number, (data: string) => boolean>;
 };
 const xterm = vi.hoisted(() => ({ all: [] as FakeTerm[], options: {} as Record<string, unknown> }));
 const term = () => xterm.all[xterm.all.length - 1];
@@ -26,7 +27,7 @@ vi.mock("@xterm/xterm", () => ({
     cols = 100;
     t: FakeTerm;
     constructor(options: Record<string, unknown>) {
-      this.t = { written: [], created: options, options: xterm.options, focused: 0 };
+      this.t = { written: [], created: options, options: xterm.options, focused: 0, osc: {} };
       xterm.all.push(this.t);
     }
     get options() {
@@ -51,6 +52,12 @@ vi.mock("@xterm/xterm", () => ({
     onResize() {
       return { dispose() {} };
     }
+    parser = {
+      registerOscHandler: (ident: number, fn: (data: string) => boolean) => {
+        this.t.osc[ident] = fn;
+        return { dispose() {} };
+      },
+    };
   },
 }));
 vi.mock("@xterm/addon-fit", () => ({ FitAddon: class { fit() {} } }));
@@ -65,7 +72,7 @@ class FakeSocket {
   sent: unknown[] = [];
   onopen?: () => void;
   onmessage?: (e: { data: unknown }) => void;
-  onclose?: () => void;
+  onclose?: (e: { code: number; reason: string }) => void;
   constructor(readonly url: string) {
     FakeSocket.last = this;
     FakeSocket.all.push(this);
@@ -73,9 +80,10 @@ class FakeSocket {
   send(d: unknown) {
     this.sent.push(d);
   }
-  close() {
+  /** Lost, as the client sees it without a close frame; or as apid closes it when the shell exits. */
+  close(code = 1006, reason = "") {
     this.readyState = 3;
-    this.onclose?.();
+    this.onclose?.({ code, reason });
   }
 }
 
@@ -267,4 +275,60 @@ test("mod+D splits the terminal you're in, mod+Shift+D under it", () => {
   expect(terminalLayout("t1", "m1").groups[0]).toMatchObject({ terminals: ["term-1", "term-2", "term-3"], split: "vertical" });
   expect(terminalShortcut(key("KeyD", { ctrlKey: true }), false)).toBeUndefined();
   expect(terminalShortcut(key("KeyD", { metaKey: true }), true)).toBe("split");
+});
+
+test("closing a terminal at its prompt ends its shell; the last leaves a button for a new one", () => {
+  useUi.getState().showThread("t1");
+  render(withTooltips(<Terminal machine="m1" thread="t1" />));
+  const first = FakeSocket.last;
+  fireEvent.click(screen.getByRole("button", { name: /^New Terminal/ }));
+  const second = FakeSocket.last;
+  fireEvent.click(screen.getByRole("button", { name: "Close Terminal 1" }));
+  expect(first.readyState).toBe(3);
+  expect(second.readyState).toBe(0);
+  expect(terminalLayout("t1", "m1")).toEqual({ groups: [{ id: "group-term-2", terminals: ["term-2"] }], active: "term-2" });
+
+  fireEvent.click(screen.getByRole("button", { name: /^Close Terminal \(/ }));
+  expect(second.readyState).toBe(3);
+  expect(screen.getByText("No terminal sessions for this machine yet.")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: /^New Terminal/ }));
+  expect(FakeSocket.all).toHaveLength(3);
+  expect(terminalLayout("t1", "m1").active).toBe("term-1");
+});
+
+test("closing one with a program running asks first", async () => {
+  useUi.getState().showThread("t1");
+  render(withTooltips(<Terminal machine="m1" thread="t1" />));
+  const ws = FakeSocket.last;
+  opened(ws);
+  act(() => void term().osc[6973]("vim"));
+  act(() => void term().keys!(key("KeyW", { ...MOD, altKey: true })));
+  const dialog = await screen.findByRole("dialog");
+  expect(dialog).toHaveTextContent('Close terminal "Terminal 1"?');
+  expect(dialog).toHaveTextContent("vim is still running");
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(ws.readyState).toBe(1);
+
+  // Back at the prompt, it closes without asking.
+  act(() => void term().osc[6973](""));
+  act(() => void term().keys!(key("KeyW", { ...MOD, altKey: true })));
+  expect(ws.readyState).toBe(3);
+});
+
+test("a shell that exits says so and closes; a lost connection can be reconnected", async () => {
+  useUi.getState().showThread("t1");
+  render(withTooltips(<Terminal machine="m1" thread="t1" />));
+  fireEvent.click(screen.getByRole("button", { name: /^New Terminal/ }));
+  const [lost, ended] = FakeSocket.all;
+  opened(lost);
+  opened(ended);
+  act(() => lost.close());
+  expect(terminalLayout("t1", "m1").groups).toHaveLength(2);
+
+  act(() => ended.close(1000, "exited"));
+  expect(term().written).toContain("\r\n[terminal] Process exited\r\n");
+  await waitFor(() => expect(terminalLayout("t1", "m1").groups).toEqual([{ id: "group-term-1", terminals: ["term-1"] }]));
+  expect(screen.getByTestId("terminal-status")).toHaveTextContent("closed");
+  fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+  expect(FakeSocket.all).toHaveLength(3);
 });

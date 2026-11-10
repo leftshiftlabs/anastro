@@ -1,6 +1,30 @@
 //! A terminal's input stream carries its window size in band, as xterm's
 //! "resize" control sequence `ESC [ 8 ; rows ; cols t` (§14, the host agent's
 //! terminal relay). [`InputFilter`] takes those out and passes the rest on.
+//!
+//! Its output says what runs in its foreground ([`process_sequence`]), for
+//! the web UI to name the terminal for it and ask before closing it.
+
+/// The guest's own OSC: `ESC ] 6973 ; name BEL`, the program in the
+/// terminal's foreground, or no name once the shell is again. Terminals that
+/// don't know it ignore it.
+pub fn process_sequence(name: Option<&str>) -> String {
+    let name: String = name
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    format!("\x1b]6973;{name}\x07")
+}
+
+/// The foreground process group of a process's terminal, from its
+/// `/proc/<pid>/stat`: `tpgid`, the sixth field after the command's
+/// parenthesized name (which may hold spaces and parentheses itself).
+pub fn foreground_group(stat: &str) -> Option<i32> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    let group: i32 = rest.split_whitespace().nth(5)?.parse().ok()?;
+    (group > 0).then_some(group)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WinSize {
@@ -148,6 +172,24 @@ mod tests {
             vec![bytes("\x1b"), Input::Resize(WinSize { rows: 1, cols: 2 })]
         });
         assert_eq!(f.push(b"\x1b[8;1;2;3t"), vec![bytes("\x1b[8;1;2;3t")]);
+    }
+
+    #[test]
+    fn foreground_from_stat() {
+        let stat = "412 (my (odd) cmd) S 1 412 412 34816 977 4194560 1000 0 0 0";
+        assert_eq!(foreground_group(stat), Some(977));
+        assert_eq!(
+            foreground_group("412 (bash) S 1 412 412 0 -1 4194560"),
+            None
+        );
+        assert_eq!(foreground_group("garbage"), None);
+    }
+
+    #[test]
+    fn process_sequences() {
+        assert_eq!(process_sequence(Some("vim")), "\x1b]6973;vim\x07");
+        assert_eq!(process_sequence(Some("a\x07b")), "\x1b]6973;ab\x07");
+        assert_eq!(process_sequence(None), "\x1b]6973;\x07");
     }
 
     #[test]

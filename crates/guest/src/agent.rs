@@ -39,6 +39,9 @@ const DRAIN: Duration = Duration::from_millis(500);
 /// How often sessions without a host are looked at.
 const SWEEP: Duration = Duration::from_secs(5);
 
+/// How often a terminal's foreground process is looked at.
+const FOREGROUND_POLL: Duration = Duration::from_millis(500);
+
 pub enum Listen {
     Vsock(u32),
     /// For tests outside a VM.
@@ -460,12 +463,14 @@ async fn run_terminal(
         }
     });
     *pty.output.lock().expect("output") = Some(output.abort_handle());
+    let foreground = tokio::spawn(watch_foreground(session.clone(), pty.leader));
     tokio::select! {
         _ = &mut output => {}
         _ = child.wait() => {
             let _ = tokio::time::timeout(DRAIN, &mut output).await;
         }
     }
+    foreground.abort();
     output.abort();
     pty.writer.lock().await.take();
     if tokio::time::timeout(Duration::from_secs(2), child.wait())
@@ -476,6 +481,32 @@ async fn run_terminal(
         let _ = child.wait().await;
     }
     session.end(End::Terminal);
+}
+
+/// Says in a terminal's output when what runs in its foreground changes: a
+/// program other than its shell, or the shell again (`term::process_sequence`).
+async fn watch_foreground(session: Arc<Session>, leader: Pid) {
+    let mut shown = None;
+    let mut tick = tokio::time::interval(FOREGROUND_POLL);
+    loop {
+        tick.tick().await;
+        let now = foreground(leader);
+        if now != shown {
+            let seq = crate::term::process_sequence(now.as_deref());
+            session.push(STDOUT, seq.into_bytes()).await;
+            shown = now;
+        }
+    }
+}
+
+/// The name of the foreground process group's leader on the shell's
+/// terminal, unless that's the shell.
+fn foreground(leader: Pid) -> Option<String> {
+    let shell = leader.as_raw_nonzero().get();
+    let stat = std::fs::read_to_string(format!("/proc/{shell}/stat")).ok()?;
+    let group = crate::term::foreground_group(&stat).filter(|&g| g != shell)?;
+    let comm = std::fs::read_to_string(format!("/proc/{group}/comm")).ok()?;
+    Some(comm.trim_end().to_owned())
 }
 
 /// The checkpoint barrier's guest half (§13.7, §13.15): dirty pages in the
