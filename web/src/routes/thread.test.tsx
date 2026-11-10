@@ -85,9 +85,9 @@ test("shows the log as turns, with tool calls, snapshots and the pending approva
   renderApp("/projects/p1/threads/t1");
   expect(await screen.findByText("The auth test fails ~1 in 10")).toBeInTheDocument();
   expect(screen.getByText("Plan: 1. reproduce")).toBeInTheDocument();
-  expect(screen.getByText("auth-repro pnpm test")).toBeInTheDocument();
-  // The committing step's machine and snapshot.
-  expect(screen.getByText(/auth-repro a91c0ffee123… ✓/)).toBeInTheDocument();
+  expect(screen.getByText("pnpm test")).toBeInTheDocument();
+  // The committing step opens what it changed.
+  expect(screen.getByRole("button", { name: "Diff" })).toBeInTheDocument();
   // The machine chip in the header.
   expect(await screen.findByRole("button", { name: /auth-repro.*running on cp1/ })).toBeInTheDocument();
 
@@ -118,16 +118,18 @@ test("follows the event stream from the newest entry", async () => {
   expect(await screen.findByText("Looking at it")).toBeInTheDocument();
 
   act(() => events.emit("status", { status: "running", conversation_id: 1, pending_approvals: [], branches: [] }));
-  expect(await screen.findByPlaceholderText("Steer…")).toBeInTheDocument();
+  expect(await screen.findByPlaceholderText(/Steer the agent/)).toBeInTheDocument();
   expect(screen.queryByRole("group", { name: "Approval" })).not.toBeInTheDocument();
 });
 
-test("sending replies when idle and steers when busy", async () => {
+test("Enter sends when idle; when busy it steers, ⌘Enter queues and ⌥Enter interrupts", async () => {
   const api = setup("idle");
   const view = renderApp("/projects/p1/threads/t1");
   const box = await screen.findByRole("textbox", { name: "Message" });
   fireEvent.change(box, { target: { value: "and the e2e ones" } });
-  fireEvent.keyDown(box, { key: "Enter", metaKey: true });
+  fireEvent.keyDown(box, { key: "Enter", shiftKey: true });
+  expect(api.find("POST", "/v1/threads/t1/messages")).toHaveLength(0);
+  fireEvent.keyDown(box, { key: "Enter" });
   await waitFor(() => expect(api.find("POST", "/v1/threads/t1/messages")).toHaveLength(1));
   expect(api.find("POST", "/v1/threads/t1/messages")[0].body).toMatchObject({ message: "and the e2e ones" });
   expect(box).toHaveValue("");
@@ -135,15 +137,19 @@ test("sending replies when idle and steers when busy", async () => {
 
   const busy = setup("running");
   renderApp("/projects/p1/threads/t1");
-  const steer = await screen.findByPlaceholderText("Steer…");
-  fireEvent.change(steer, { target: { value: "stop, wrong file" } });
-  fireEvent.keyDown(steer, { key: "Enter", altKey: true });
-  fireEvent.change(steer, { target: { value: "also check CI" } });
-  fireEvent.keyDown(steer, { key: "Enter", ctrlKey: true });
-  await waitFor(() => expect(busy.find("POST", "/v1/threads/t1/steer")).toHaveLength(2));
+  const steer = await screen.findByPlaceholderText(/Steer the agent/);
+  const say = async (text: string, keys: object, n: number) => {
+    fireEvent.change(steer, { target: { value: text } });
+    fireEvent.keyDown(steer, { key: "Enter", ...keys });
+    await waitFor(() => expect(busy.find("POST", "/v1/threads/t1/steer")).toHaveLength(n));
+  };
+  await say("stop, wrong file", { altKey: true }, 1);
+  await say("also check CI", {}, 2);
+  await say("then deploy", { ctrlKey: true }, 3);
   expect(busy.find("POST", "/v1/threads/t1/steer").map((c) => c.body)).toMatchObject([
     { message: "stop, wrong file", mode: "interrupt" },
     { message: "also check CI", mode: "next_round" },
+    { message: "then deploy", mode: "queue" },
   ]);
 });
 
@@ -151,7 +157,7 @@ test("rolls back to an entry and forks from one", async () => {
   const api = setup("idle");
   const { router } = renderApp("/projects/p1/threads/t1");
   await screen.findByText("The auth test fails ~1 in 10");
-  fireEvent.click(screen.getAllByRole("button", { name: "Rollback to here" })[0]);
+  fireEvent.click(screen.getAllByRole("button", { name: "Roll back to here" })[0]);
   await waitFor(() => expect(api.find("POST", "/v1/threads/t1/rollback")).toHaveLength(1));
   expect(api.find("POST", "/v1/threads/t1/rollback")[0].body).toEqual({ to_entry: 1 });
 

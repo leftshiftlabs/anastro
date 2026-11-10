@@ -1,0 +1,377 @@
+import { useQuery } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
+import { CheckIcon, ChevronDownIcon, CornerUpRightIcon, FileIcon, ListPlusIcon, PaperclipIcon, SparklesIcon, XIcon } from "lucide-react";
+import { type ClipboardEvent, type DragEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { api, ApiError, call } from "@/api/client";
+import { useUi } from "@/lib/store";
+import { cn } from "@/lib/utils";
+import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
+import { Spinner } from "../ui/spinner";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+
+/** `send` starts work; while the thread works, `steer` joins it, `queue` waits for it, `interrupt` stops it first (§14.6). */
+export type SendMode = "send" | "steer" | "queue" | "interrupt";
+
+export type Attachment = { name: string; media_type: string; data: string; preview?: string };
+
+export type Message = { text: string; attachments: Attachment[]; mode: SendMode; model?: string };
+
+type Props = {
+  /** Where the draft is kept while you're away (§15.1). */
+  draftKey: string;
+  /** The thread is working: sending steers or queues. */
+  running?: boolean;
+  /** Why nothing can be sent now. */
+  disabledReason?: string | null;
+  placeholder?: string;
+  /** The model the next message asks for, and the thread's. */
+  model?: string | null;
+  onModel?(model: string): void;
+  onSend(message: Message): Promise<unknown>;
+  onStop?(): void;
+  /** More controls in the footer, after the model picker. */
+  footer?: ReactNode;
+  /** The empty-thread composer sits higher and larger. */
+  hero?: boolean;
+};
+
+const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
+const MAX_FILES = 10;
+const MAX_BYTES = 5 * 1024 * 1024;
+
+/**
+ * T3 Code's composer: Enter sends and Shift+Enter breaks the line; while the
+ * thread works, Enter steers it, ⌘Enter queues the message for after it, and
+ * ⌥Enter interrupts it first. Files come from the clip, a paste or a drop.
+ */
+export function Composer({ draftKey, running, disabledReason, placeholder, model, onModel, onSend, onStop, footer, hero }: Props) {
+  const text = useUi((s) => s.drafts[draftKey] ?? "");
+  const setDraft = useUi((s) => s.setDraft);
+  const [files, setFiles] = useState<Attachment[]>([]);
+  const [sending, setSending] = useState(false);
+  const [mod, setMod] = useState(false);
+  const [error, setError] = useState<string>();
+  const input = useRef<HTMLTextAreaElement>(null);
+  const picker = useRef<HTMLInputElement>(null);
+
+  // Holding ⌘ turns the steer button into the queue one, as in T3 Code.
+  useEffect(() => {
+    const on = (e: KeyboardEvent) => setMod(e.metaKey || e.ctrlKey);
+    const off = () => setMod(false);
+    window.addEventListener("keydown", on);
+    window.addEventListener("keyup", on);
+    window.addEventListener("blur", off);
+    return () => {
+      window.removeEventListener("keydown", on);
+      window.removeEventListener("keyup", on);
+      window.removeEventListener("blur", off);
+    };
+  }, []);
+
+  // Grow with the text, up to the cap.
+  useLayoutEffect(() => {
+    const el = input.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${el.scrollHeight}px`;
+  }, [text]);
+
+  useEffect(() => {
+    input.current?.focus();
+  }, [draftKey]);
+
+  const sendable = (text.trim() !== "" || files.length > 0) && !disabledReason;
+  const submit = async (mode: SendMode) => {
+    if (!sendable || sending) return;
+    const message = { text: text.trim(), attachments: files, mode, model: model ?? undefined };
+    setSending(true);
+    setError(undefined);
+    setDraft(draftKey, "");
+    setFiles([]);
+    try {
+      await onSend(message);
+    } catch (e) {
+      // Keep what was typed when it didn't go through.
+      setDraft(draftKey, message.text);
+      setFiles(message.attachments);
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSending(false);
+      input.current?.focus();
+    }
+  };
+
+  const add = async (list: FileList | File[]) => {
+    const next: Attachment[] = [];
+    for (const f of Array.from(list)) {
+      if (files.length + next.length >= MAX_FILES) {
+        setError(`At most ${MAX_FILES} files a message.`);
+        break;
+      }
+      if (f.size > MAX_BYTES) {
+        setError(`${f.name} is over 5 MiB.`);
+        continue;
+      }
+      const data = await base64(f);
+      next.push({
+        name: f.name || "pasted",
+        media_type: f.type || "application/octet-stream",
+        data,
+        preview: f.type.startsWith("image/") ? URL.createObjectURL(f) : undefined,
+      });
+    }
+    setFiles((have) => [...have, ...next]);
+  };
+
+  const queueing = running && mod;
+  const primary: SendMode = running ? (queueing ? "queue" : "steer") : "send";
+  const label = !running ? "Send message" : queueing ? "Queue message" : "Steer message";
+
+  return (
+    <div className={cn("px-5 pb-4", hero && "pb-0")}>
+      <div className="group/composer-surface relative isolate mx-auto w-full max-w-(--chat-content-max-width) before:pointer-events-none before:absolute before:inset-0 before:z-0 before:rounded-2xl before:bg-card/(--glass-opacity) before:backdrop-blur-(--glass-blur) dark:before:bg-[color-mix(in_srgb,var(--color-neutral-950)_97%,var(--color-white))]/(--glass-opacity)">
+        <div
+          className={cn(
+            "relative z-10 w-full rounded-2xl shadow-composer dark:shadow-composer-dark",
+            "after:pointer-events-none after:absolute after:inset-0 after:z-1 after:rounded-[inherit] after:border after:border-[rgb(0_0_0/8%)] dark:after:border-[color-mix(in_srgb,var(--color-white)_5%,transparent)] dark:after:inset-shadow-2xs dark:after:inset-shadow-[rgb(255_255_255/3%)]",
+            "focus-within:after:border-ring/40",
+          )}
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e: DragEvent) => {
+            e.preventDefault();
+            if (e.dataTransfer.files.length) void add(e.dataTransfer.files);
+          }}
+        >
+          <div className="relative z-10 rounded-2xl p-px">
+            {files.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 px-3 pt-3">
+                {files.map((f, i) => (
+                  <span key={`${f.name}-${i}`} className="group/file relative">
+                    {f.preview ? (
+                      <img src={f.preview} alt={f.name} className="size-14 rounded-lg border border-border/70 object-cover" />
+                    ) : (
+                      <span className="flex h-14 max-w-48 items-center gap-2 rounded-lg border border-border/70 bg-background/60 px-2.5 text-xs">
+                        <FileIcon className="size-4 shrink-0 text-muted-foreground" />
+                        <span className="truncate">{f.name}</span>
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      aria-label={`Remove ${f.name}`}
+                      onClick={() => setFiles((have) => have.filter((_, j) => j !== i))}
+                      className="absolute -top-1.5 -right-1.5 flex size-5 items-center justify-center rounded-full border bg-popover text-muted-foreground opacity-0 shadow-sm transition-opacity group-hover/file:opacity-100 hover:text-foreground focus-visible:opacity-100"
+                    >
+                      <XIcon className="size-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+            <textarea
+              ref={input}
+              aria-label="Message"
+              rows={hero ? 3 : 2}
+              value={text}
+              disabled={sending}
+              placeholder={placeholder ?? (running ? "Steer the agent, or ⌘↵ to queue…" : "Ask anything…")}
+              onChange={(e) => setDraft(draftKey, e.target.value)}
+              onPaste={(e: ClipboardEvent) => {
+                if (e.clipboardData.files.length) {
+                  e.preventDefault();
+                  void add(e.clipboardData.files);
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return;
+                e.preventDefault();
+                if (e.altKey && running) void submit("interrupt");
+                else if ((e.metaKey || e.ctrlKey) && running) void submit("queue");
+                else void submit(running ? "steer" : "send");
+              }}
+              className="block max-h-52 min-h-[calc(2lh+--spacing(2))] w-full resize-none overflow-y-auto bg-transparent px-4 pt-3.5 pb-1 text-(length:--font-size-prompt) leading-relaxed text-foreground outline-none placeholder:text-placeholder"
+            />
+            <div className="flex items-center gap-1 px-2 pb-2">
+              <input
+                ref={picker}
+                type="file"
+                multiple
+                hidden
+                onChange={(e) => {
+                  if (e.target.files) void add(e.target.files);
+                  e.target.value = "";
+                }}
+              />
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <button
+                      type="button"
+                      aria-label="Attach files"
+                      onClick={() => picker.current?.click()}
+                      className="flex size-7 items-center justify-center rounded-(--control-radius) text-muted-foreground hover:bg-accent hover:text-foreground"
+                    />
+                  }
+                >
+                  <PaperclipIcon className="size-4" />
+                </TooltipTrigger>
+                <TooltipPopup>Attach files or images</TooltipPopup>
+              </Tooltip>
+              {onModel && <ModelPicker model={model ?? null} onModel={onModel} />}
+              {footer}
+              <div className="ml-auto flex items-center gap-2">
+                {running && !sendable && onStop ? (
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <button
+                          type="button"
+                          aria-label="Stop"
+                          onClick={onStop}
+                          className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-destructive/90 text-white shadow-xs shadow-destructive/24 transition-colors hover:bg-destructive"
+                        />
+                      }
+                    >
+                      <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+                        <rect x="2" y="2" width="8" height="8" rx="1.5" />
+                      </svg>
+                    </TooltipTrigger>
+                    <TooltipPopup>Interrupt</TooltipPopup>
+                  </Tooltip>
+                ) : (
+                  <Tooltip>
+                    <TooltipTrigger render={<span className="inline-flex" />}>
+                      <button
+                        type="button"
+                        aria-label={disabledReason ?? label}
+                        disabled={!sendable || sending}
+                        onClick={(e) => void submit(running && (e.metaKey || e.ctrlKey) ? "queue" : primary)}
+                        className="relative flex size-8 items-center justify-center overflow-hidden rounded-full bg-message-action text-message-action-foreground shadow-xs shadow-message-action/24 transition-all duration-150 enabled:cursor-pointer hover:scale-105 hover:bg-message-action-hover disabled:pointer-events-none disabled:bg-foreground/12 disabled:text-muted-foreground disabled:shadow-none disabled:hover:scale-100"
+                      >
+                        {sending ? (
+                          <Spinner className="size-4" />
+                        ) : running ? (
+                          queueing ? (
+                            <ListPlusIcon className="size-4" />
+                          ) : (
+                            <CornerUpRightIcon className="size-4" />
+                          )
+                        ) : (
+                          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                            <path d="M7 11.5V2.5M7 2.5L3 6.5M7 2.5L11 6.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                          </svg>
+                        )}
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipPopup>
+                      {disabledReason ??
+                        (running
+                          ? `Enter to steer, ${isMac ? "⌘" : "Ctrl"}↵ to queue, ${isMac ? "⌥" : "Alt"}↵ to interrupt and steer`
+                          : "Send (Enter)")}
+                    </TooltipPopup>
+                  </Tooltip>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      {(error || disabledReason) && (
+        <p className="mx-auto mt-2 max-w-(--chat-content-max-width) px-1 text-xs text-muted-foreground" role={error ? "alert" : undefined}>
+          {error ? <span className="text-destructive-foreground">{error}</span> : disabledReason}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function base64(f: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).replace(/^data:[^,]*,/, ""));
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(f);
+  });
+}
+
+const modelsQuery = {
+  queryKey: ["inference", "models"],
+  queryFn: () => call(api.GET("/v1/inference/models")),
+  retry: false,
+  staleTime: 60_000,
+};
+
+/** The model the next message asks for, from the org's linked accounts (§17), like T3 Code's provider picker. */
+export function ModelPicker({ model, onModel }: { model: string | null; onModel(model: string): void }) {
+  const models = useQuery(modelsQuery);
+  const [filter, setFilter] = useState("");
+  const list = models.data?.data ?? [];
+  const byAccount = new Map<string, typeof list>();
+  for (const m of list.filter((m) => m.id.toLowerCase().includes(filter.toLowerCase()))) {
+    const k = m.owned_by || m.account_kind;
+    byAccount.set(k, [...(byAccount.get(k) ?? []), m]);
+  }
+  const unavailable =
+    models.error instanceof ApiError && models.error.status === 503
+      ? models.error.message
+      : models.isSuccess && list.length === 0
+        ? "No model accounts are linked."
+        : undefined;
+  return (
+    <Popover>
+      <PopoverTrigger
+        render={
+          <button
+            type="button"
+            aria-label="Model"
+            className="flex h-7 max-w-56 items-center gap-1.5 rounded-(--control-radius) px-2 text-sm text-muted-foreground hover:bg-accent hover:text-foreground data-popup-open:bg-accent data-popup-open:text-foreground"
+          />
+        }
+      >
+        <SparklesIcon className="size-3.5 shrink-0" />
+        <span className="truncate">{model ?? "Default model"}</span>
+        <ChevronDownIcon className="size-3 shrink-0 opacity-70" />
+      </PopoverTrigger>
+      <PopoverPopup side="top" align="start" width="md" padding="none">
+        <div className="flex max-h-86 flex-col">
+          <div className="border-b p-2">
+            <input
+              autoFocus
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              placeholder="Search models…"
+              className="h-7 w-full rounded-md bg-transparent px-2 text-sm outline-none placeholder:text-placeholder"
+            />
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto p-1">
+            {models.isPending && <p className="px-2 py-3 text-sm text-muted-foreground">Loading models…</p>}
+            {unavailable && (
+              <div className="space-y-2 px-2 py-3 text-sm text-muted-foreground">
+                <p>{unavailable}</p>
+                <Link to="/settings" className="text-primary hover:underline">
+                  Link an account in Settings → Inference
+                </Link>
+              </div>
+            )}
+            {models.isError && !unavailable && <p className="px-2 py-3 text-sm text-destructive-foreground">{models.error.message}</p>}
+            {[...byAccount].map(([account, ms]) => (
+              <div key={account} className="py-1">
+                <div className="px-2 pb-1 text-2xs font-medium tracking-wide text-muted-foreground uppercase">{account}</div>
+                {ms.map((m) => (
+                  <button
+                    key={`${m.account}-${m.id}`}
+                    type="button"
+                    onClick={() => onModel(m.id)}
+                    className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-sm hover:bg-accent"
+                  >
+                    <span className="min-w-0 flex-1 truncate font-mono text-xs">{m.id}</span>
+                    {m.id === model && <CheckIcon className="size-3.5 text-primary" />}
+                  </button>
+                ))}
+              </div>
+            ))}
+          </div>
+        </div>
+      </PopoverPopup>
+    </Popover>
+  );
+}

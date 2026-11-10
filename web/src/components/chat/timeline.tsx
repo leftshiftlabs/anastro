@@ -1,0 +1,477 @@
+import {
+  ArrowDownIcon,
+  BrainIcon,
+  CheckIcon,
+  CopyIcon,
+  FileDiffIcon,
+  FileIcon,
+  GitCommitHorizontalIcon,
+  GitForkIcon,
+  HexagonIcon,
+  ListIcon,
+  PauseIcon,
+  RotateCcwIcon,
+  SquareTerminalIcon,
+  WrenchIcon,
+  XIcon,
+} from "lucide-react";
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { Approval } from "@/api/types";
+import { bashDetails, type ToolCall } from "@/lib/entries";
+import { type Row, summary, type WorkEntry, failed } from "@/lib/turns";
+import { cn } from "@/lib/utils";
+import { Button } from "../ui/button";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { Markdown } from "./markdown";
+import { Minimap, type MinimapItem } from "./minimap";
+import { WorkLogButton, WorkLogDetails, WorkLogList, WorkLogRow } from "./work-log";
+
+export type EntryActions = {
+  rollback?(entry: number): void;
+  fork?(entry: number): void;
+  /** On a side branch: go back to this entry of it (§14.7). */
+  restore?(entry: number): void;
+  /** Open what a committing call changed in the diff panel. */
+  openDiff?(call: ToolCall): void;
+};
+
+type Props = EntryActions & {
+  rows: Row[];
+  pending: Approval[];
+  decide?(approval: Approval, decision: "approve" | "deny", remember: boolean): void;
+  /** Since when the thread has been working, for "Working for 12s". */
+  workingSince?: number;
+  /** Above the rows: older entries, side branches. */
+  before?: ReactNode;
+  /** Below the rows: approvals not in the log yet, failures, queued messages. */
+  after?: ReactNode;
+};
+
+const AT_BOTTOM_PX = 48;
+
+/** The thread's log as T3 Code draws a chat (§15.2), following the newest while you're at the bottom. */
+export function Timeline({ rows, pending, decide, workingSince, before, after, ...actions }: Props) {
+  const scroller = useRef<HTMLDivElement>(null);
+  const atBottom = useRef(true);
+  const [showJump, setShowJump] = useState(false);
+  const userRows = useRef(new Map<string, HTMLElement>());
+  const [current, setCurrent] = useState<number | null>(null);
+
+  // Follow new output while you're at the bottom; leave the page where it is while you read back.
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (el && atBottom.current) el.scrollTop = el.scrollHeight;
+  });
+  // Start at the bottom.
+  useEffect(() => {
+    const el = scroller.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, []);
+
+  const minimap: MinimapItem[] = [];
+  rows.forEach((r, i) => {
+    if (r.kind !== "user") return;
+    const answer = rows.slice(i + 1).find((x) => x.kind === "text" || x.kind === "user");
+    minimap.push({ id: r.id, userText: r.text, assistantText: answer?.kind === "text" ? answer.text : undefined });
+  });
+
+  const onScroll = () => {
+    const el = scroller.current;
+    if (!el) return;
+    atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight <= AT_BOTTOM_PX;
+    setShowJump(!atBottom.current);
+    // The turn being read: the last of your messages above the middle of the view.
+    const middle = el.getBoundingClientRect().top + el.clientHeight / 3;
+    let at: number | null = null;
+    minimap.forEach((m, i) => {
+      const node = userRows.current.get(m.id);
+      if (node && node.getBoundingClientRect().top <= middle) at = i;
+    });
+    setCurrent(at ?? (minimap.length ? 0 : null));
+  };
+
+  const open = new Map(pending.map((a) => [a.id, a]));
+  return (
+    <div className="relative min-h-0 flex-1">
+      <div ref={scroller} onScroll={onScroll} className="h-full overflow-y-auto overscroll-y-contain [scrollbar-gutter:stable]">
+        <div className="mx-auto w-full max-w-(--chat-content-max-width) px-5 pt-6 pb-8">
+          {before}
+          <ol className="flex flex-col gap-4">
+            {rows.map((row) => (
+              <li
+                key={row.id}
+                className="group/row relative"
+                ref={
+                  row.kind === "user"
+                    ? (node) => {
+                        if (node) userRows.current.set(row.id, node);
+                        else userRows.current.delete(row.id);
+                      }
+                    : undefined
+                }
+              >
+                <RowView row={row} open={open} decide={decide} actions={actions} />
+              </li>
+            ))}
+          </ol>
+          {workingSince !== undefined && <Working since={workingSince} />}
+          {after}
+        </div>
+      </div>
+      <Minimap
+        items={minimap}
+        current={current}
+        onSelect={(item) => {
+          const node = userRows.current.get(item.id);
+          node?.scrollIntoView({ block: "start", behavior: "smooth" });
+        }}
+      />
+      {showJump && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
+          <Button
+            variant="glass"
+            size="icon-sm-pill"
+            aria-label="Scroll to the bottom"
+            className="pointer-events-auto"
+            onClick={() => {
+              const el = scroller.current;
+              el?.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+            }}
+          >
+            <ArrowDownIcon />
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function RowView({
+  row,
+  open,
+  decide,
+  actions,
+}: {
+  row: Row;
+  open: Map<string, Approval>;
+  decide?: Props["decide"];
+  actions: EntryActions;
+}) {
+  switch (row.kind) {
+    case "user":
+      return <UserMessage row={row} actions={actions} />;
+    case "text":
+      return (
+        <div className="min-w-0 px-1 py-0.5">
+          <Markdown text={row.text} streaming={row.streaming} />
+          {!row.streaming && <AnswerActions text={row.text} entry={row.entry} actions={actions} />}
+        </div>
+      );
+    case "work":
+      return <WorkGroup row={row} openDiff={actions.openDiff} />;
+    case "approval": {
+      const pending = open.get(row.approval.id);
+      return pending ? (
+        <ApprovalCard approval={pending} decide={decide} />
+      ) : (
+        <WorkLogRow
+          icon={<PauseIcon className="size-4 text-icon-muted" />}
+          label={<span className="font-mono">{row.approval.summary}</span>}
+        />
+      );
+    }
+    case "decision":
+      return (
+        <WorkLogRow
+          icon={
+            row.approval.status === "approved" ? (
+              <CheckIcon className="size-4 text-success-foreground" />
+            ) : (
+              <XIcon className="size-4 text-destructive-foreground" />
+            )
+          }
+          label={
+            <span>
+              {row.approval.status === "approved" ? "Approved" : "Denied"}{" "}
+              <span className="font-mono">{row.approval.summary}</span>
+              {row.approval.decidedBy && ` · ${row.approval.decidedBy}`}
+            </span>
+          }
+        />
+      );
+    case "note":
+      return (
+        <div className="flex items-center gap-3 py-1 text-xs text-muted-foreground">
+          <span className="h-px flex-1 bg-border" />
+          {row.text}
+          <span className="h-px flex-1 bg-border" />
+        </div>
+      );
+  }
+}
+
+/** Your message: a bubble on the right, its actions under it on hover (T3 Code's user row). */
+function UserMessage({ row, actions }: { row: Extract<Row, { kind: "user" }>; actions: EntryActions }) {
+  return (
+    <div className="group flex flex-col items-end gap-1">
+      {(row.images.length > 0 || row.files.length > 0) && (
+        <div className="flex max-w-[80%] flex-wrap justify-end gap-1">
+          {row.images.map((src, i) => (
+            <img key={i} src={src} alt="" className="size-24 rounded-2xl border border-border/70 object-cover" />
+          ))}
+          {row.files.map((name) => (
+            <span key={name} className="flex items-center gap-1.5 rounded-xl bg-message px-2.5 py-1.5 text-xs">
+              <FileIcon className="size-3.5 text-muted-foreground" />
+              {name}
+            </span>
+          ))}
+        </div>
+      )}
+      {row.text && (
+        <div className="relative max-w-[80%] min-w-0 rounded-2xl bg-message p-3 text-[0.9375rem] leading-relaxed whitespace-pre-wrap text-message-foreground wrap-anywhere">
+          {row.text}
+        </div>
+      )}
+      <div className="flex items-center gap-0.5 pe-1 opacity-0 transition-opacity duration-200 group-hover:opacity-100 focus-within:opacity-100">
+        <EntryButtons entry={row.entry} actions={actions} />
+        <CopyButton text={row.text} />
+      </div>
+    </div>
+  );
+}
+
+function AnswerActions({ text, entry, actions }: { text: string; entry: number; actions: EntryActions }) {
+  return (
+    <div className="mt-1 flex items-center gap-0.5 opacity-0 transition-opacity duration-200 group-hover/row:opacity-100 focus-within:opacity-100">
+      <CopyButton text={text} />
+      <EntryButtons entry={entry} actions={actions} />
+    </div>
+  );
+}
+
+function EntryButtons({ entry, actions }: { entry: number; actions: EntryActions }) {
+  return (
+    <>
+      {actions.rollback && (
+        <IconAction label="Roll back to here" onClick={() => actions.rollback?.(entry)}>
+          <RotateCcwIcon />
+        </IconAction>
+      )}
+      {actions.fork && (
+        <IconAction label="Fork from here" onClick={() => actions.fork?.(entry)}>
+          <GitForkIcon />
+        </IconAction>
+      )}
+      {actions.restore && (
+        <IconAction label="Roll forward to here" onClick={() => actions.restore?.(entry)}>
+          <RotateCcwIcon className="-scale-x-100" />
+        </IconAction>
+      )}
+    </>
+  );
+}
+
+function IconAction({ label, onClick, children }: { label: string; onClick(): void; children: ReactNode }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger render={<Button variant="ghost-muted" size="icon-xs" aria-label={label} onClick={onClick} />}>
+        {children}
+      </TooltipTrigger>
+      <TooltipPopup>{label}</TooltipPopup>
+    </Tooltip>
+  );
+}
+
+function CopyButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <IconAction
+      label={copied ? "Copied" : "Copy"}
+      onClick={() => {
+        void navigator.clipboard?.writeText(text);
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      }}
+    >
+      {copied ? <CheckIcon /> : <CopyIcon />}
+    </IconAction>
+  );
+}
+
+const toolIcons: Record<string, typeof WrenchIcon> = {
+  bash: SquareTerminalIcon,
+  machine_create: HexagonIcon,
+  machine_list: ListIcon,
+  fs_diff: FileDiffIcon,
+  fs_checkpoint: GitCommitHorizontalIcon,
+};
+
+/**
+ * The agent's work between its answers. Live, each step shows; finished, a
+ * group of several folds into one line ("Ran 3 commands") you can open.
+ */
+function WorkGroup({ row, openDiff }: { row: Extract<Row, { kind: "work" }>; openDiff?: EntryActions["openDiff"] }) {
+  const [expanded, setExpanded] = useState<boolean | undefined>();
+  const fold = row.entries.length > 1 && !row.live;
+  const open = expanded ?? !fold;
+  const anyFailed = row.entries.some(failed);
+  return (
+    <section aria-label="Activity" className="px-0.5">
+      {fold && (
+        <WorkLogButton
+          aria-expanded={open}
+          onClick={() => setExpanded(!open)}
+          icon={(() => {
+            const first = row.entries.find((e) => e.kind === "tool");
+            const Icon = first?.kind === "tool" ? (toolIcons[first.call.name] ?? WrenchIcon) : BrainIcon;
+            return <Icon className="size-4 stroke-2 text-icon-muted" />;
+          })()}
+          label={
+            <span className="flex items-center gap-1.5">
+              <span className="truncate">{summary(row.entries)}</span>
+              {anyFailed && <XIcon className="size-3 shrink-0 text-tool-error-icon" aria-label="a call failed" />}
+            </span>
+          }
+        />
+      )}
+      {open && (
+        <div className={cn(fold && "ms-3 border-s border-border/60 ps-2")}>
+          <WorkLogList>
+            {row.entries.map((e, i) => (
+              <WorkEntryRow key={e.id} entry={e} live={row.live && i === row.entries.length - 1} openDiff={openDiff} />
+            ))}
+          </WorkLogList>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function WorkEntryRow({ entry, live, openDiff }: { entry: WorkEntry; live: boolean; openDiff?: EntryActions["openDiff"] }) {
+  const [open, setOpen] = useState(false);
+  if (entry.kind === "thinking") {
+    return (
+      <WorkLogRow
+        onClick={() => setOpen(!open)}
+        aria-expanded={open}
+        icon={<BrainIcon className={cn("size-4 stroke-2", live ? "text-foreground" : "text-icon-muted")} />}
+        label={
+          <span className={cn("block truncate", entry.live && "live-tool-shine")}>
+            {entry.live ? "Thinking" : open ? "Thought" : firstLine(entry.text) || "Thought"}
+          </span>
+        }
+      >
+        {open && (
+          <WorkLogDetails>
+            <div className="text-sm leading-relaxed whitespace-pre-wrap text-muted-foreground">{entry.text}</div>
+          </WorkLogDetails>
+        )}
+      </WorkLogRow>
+    );
+  }
+  const call = entry.call;
+  const Icon = toolIcons[call.name] ?? WrenchIcon;
+  const running = !call.result;
+  const bad = failed(entry);
+  const bash = bashDetails(call);
+  const output = call.result?.text ?? call.live?.output;
+  const command = typeof call.args.command === "string" ? call.args.command : undefined;
+  const machine = typeof call.args.machine === "string" ? call.args.machine : typeof call.args.name === "string" ? call.args.name : undefined;
+  const label = command ?? `${call.name.replace(/_/g, " ")}${machine ? ` ${machine}` : ""}`;
+  return (
+    <WorkLogRow
+      onClick={() => setOpen(!open)}
+      aria-expanded={open}
+      icon={<Icon className={cn("size-4 stroke-2", bad ? "text-tool-error-icon" : running && live ? "text-foreground" : "text-icon-muted")} />}
+      label={<span className={cn("block truncate", command && "font-mono text-(length:--font-size-code)", running && "live-tool-shine")}>{label}</span>}
+      trailing={
+        <span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground tabular-nums">
+          {machine && command && <span className="hidden max-w-32 truncate font-mono sm:inline">{machine}</span>}
+          {bash?.exit_code != null && bash.exit_code !== 0 && <span className="text-destructive-foreground">exit {bash.exit_code}</span>}
+          {bash?.interrupted && <span>interrupted</span>}
+          {bash?.fs_after && bash.fs_before !== bash.fs_after && openDiff && (
+            <Button
+              variant="ghost-muted"
+              size="micro"
+              onClick={(e) => {
+                e.stopPropagation();
+                openDiff(call);
+              }}
+            >
+              <FileDiffIcon /> Diff
+            </Button>
+          )}
+          {bad && !bash && <XIcon className="size-3 text-tool-error-icon" aria-label="failed" />}
+        </span>
+      }
+    >
+      {open && (
+        <WorkLogDetails followLive={running}>
+          {command && (
+            <pre className="font-mono text-(length:--font-size-code) leading-relaxed whitespace-pre-wrap text-foreground/85">
+              <span className="text-muted-foreground select-none">$ </span>
+              {command}
+            </pre>
+          )}
+          {!command && Object.keys(call.args).length > 0 && (
+            <pre className="font-mono text-(length:--font-size-code) whitespace-pre-wrap text-foreground/85">
+              {JSON.stringify(call.args, null, 2)}
+            </pre>
+          )}
+          {output ? (
+            <pre className="max-h-80 overflow-auto font-mono text-(length:--font-size-code) leading-relaxed whitespace-pre-wrap text-muted-foreground">
+              {output}
+            </pre>
+          ) : (
+            !running && <p className="text-muted-foreground italic">No output.</p>
+          )}
+        </WorkLogDetails>
+      )}
+    </WorkLogRow>
+  );
+}
+
+function firstLine(text: string): string {
+  return text.split("\n").find((l) => l.trim())?.replace(/^[#*\s]+|\*+$/g, "") ?? "";
+}
+
+/** "Working for 12s", under the log while the thread works. */
+function Working({ since }: { since: number }) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const s = Math.max(0, Math.round((now - since) / 1000));
+  const label = s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+  return (
+    <div className="mt-4 flex h-6 items-baseline gap-2 px-1 text-sm leading-relaxed text-muted-foreground tabular-nums">
+      <span className="live-tool-shine">Working for {label}</span>
+    </div>
+  );
+}
+
+/** Supervised mode's pause: approve, deny, or always allow this in the project (§15.3). */
+export function ApprovalCard({ approval, decide }: { approval: Approval; decide?: Props["decide"] }) {
+  return (
+    <div className="rounded-2xl border border-warning/32 bg-warning-surface p-3" role="group" aria-label="Approval">
+      <div className="flex items-center gap-2 text-xs font-medium text-warning-foreground">
+        <PauseIcon className="size-3.5" /> Approve {approval.tool.replace(/_/g, " ")}?
+      </div>
+      <p className="mt-1.5 font-mono text-(length:--font-size-code) whitespace-pre-wrap">{approval.summary}</p>
+      {decide && (
+        <div className="mt-3 flex gap-2">
+          <Button size="xs" onClick={() => decide(approval, "approve", false)}>
+            Approve
+          </Button>
+          <Button variant="outline" size="xs" onClick={() => decide(approval, "deny", false)}>
+            Deny
+          </Button>
+          <Button size="xs" variant="ghost" onClick={() => decide(approval, "approve", true)}>
+            Always allow
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
