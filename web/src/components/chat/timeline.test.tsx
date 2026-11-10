@@ -1,12 +1,13 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { createRef } from "react";
 import { expect, test, vi } from "vitest";
 import { machineDiffQuery } from "@/api/queries";
 import { fullStamp, stamp } from "@/lib/format";
 import type { Row } from "@/lib/turns";
 import { TooltipProvider } from "../ui/tooltip";
-import { Timeline } from "./timeline";
+import { Timeline, type TimelineHandle } from "./timeline";
 
 function renderTimeline(rows: Row[], props: Partial<Parameters<typeof Timeline>[0]> = {}) {
   return render(
@@ -273,4 +274,32 @@ test("work rows open from the keyboard, and their own buttons keep their keys", 
 
   fireEvent.keyDown(screen.getByRole("button", { name: "Diff" }), { key: "Enter" });
   expect(row).toHaveAttribute("aria-expanded", "false");
+});
+
+test("read back, it offers to scroll to the end; the composer pages it", () => {
+  const handle = createRef<TimelineHandle>();
+  const { container } = renderTimeline([{ kind: "user", id: "u", entry: 1, text: "hi", images: [], files: [] }], { handle });
+  const scroller = container.querySelector(".overflow-y-auto") as HTMLDivElement;
+  Object.defineProperties(scroller, {
+    scrollHeight: { value: 2000, configurable: true },
+    clientHeight: { value: 500, configurable: true },
+  });
+  const scrollTo = vi.fn();
+  const scrollBy = vi.fn();
+  Object.assign(scroller, { scrollTo, scrollBy });
+  expect(screen.queryByRole("button", { name: "Scroll to end" })).not.toBeInTheDocument();
+
+  scroller.scrollTop = 200;
+  fireEvent.scroll(scroller);
+  fireEvent.click(screen.getByRole("button", { name: "Scroll to end" }));
+  expect(scrollTo).toHaveBeenCalledWith({ top: 2000, behavior: "smooth" });
+
+  act(() => handle.current!.page("PageUp"));
+  expect(scrollBy).toHaveBeenLastCalledWith({ top: -464, behavior: "smooth" });
+  act(() => handle.current!.page("PageDown"));
+  expect(scrollBy).toHaveBeenLastCalledWith({ top: 464, behavior: "smooth" });
+
+  scroller.scrollTop = 1500;
+  fireEvent.scroll(scroller);
+  expect(screen.queryByRole("button", { name: "Scroll to end" })).not.toBeInTheDocument();
 });

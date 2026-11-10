@@ -12,6 +12,7 @@ import {
   promptLengthError,
   stepHistory,
   type TextEdit,
+  timelinePageKey,
 } from "./composer";
 
 describe("prompt history", () => {
@@ -79,6 +80,19 @@ describe("pastes", () => {
     expect(isPasteAsText({ ...key, ctrlKey: true }, false)).toBe(true);
     expect(isPasteAsText({ ...key, shiftKey: false, ctrlKey: true }, false)).toBe(false);
   });
+});
+
+test("PageUp and PageDown scroll the timeline once the composer can't scroll that way", () => {
+  const key = (k: string, mods = {}) => ({ key: k, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false, isComposing: false, ...mods });
+  const fits = { scrollTop: 0, scrollHeight: 100, clientHeight: 100 };
+  expect(timelinePageKey(key("PageUp"), fits)).toBe("PageUp");
+  expect(timelinePageKey(key("PageDown"), fits)).toBe("PageDown");
+  expect(timelinePageKey(key("PageUp", { shiftKey: true }), fits)).toBeNull();
+  expect(timelinePageKey(key("ArrowUp"), fits)).toBeNull();
+  const middle = { scrollTop: 50, scrollHeight: 300, clientHeight: 100 };
+  expect(timelinePageKey(key("PageUp"), middle)).toBeNull();
+  expect(timelinePageKey(key("PageDown"), middle)).toBeNull();
+  expect(timelinePageKey(key("PageDown"), { ...middle, scrollTop: 200 })).toBe("PageDown");
 });
 
 describe("lists", () => {

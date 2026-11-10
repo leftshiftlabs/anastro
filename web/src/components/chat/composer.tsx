@@ -13,8 +13,10 @@ import {
   pasteAsFile,
   MAX_PROMPT_CHARS,
   pastedTextName,
+  type PageKey,
   promptLengthError,
   stepHistory,
+  timelinePageKey,
 } from "@/lib/composer";
 import { type DraftFile, draftFiles, type StashEntry, useDrafts } from "@/lib/drafts";
 import { useUi } from "@/lib/store";
@@ -51,6 +53,8 @@ type Props = {
   hero?: boolean;
   /** Your earlier messages in the thread, oldest first, for ↑ and ↓ to recall. */
   history?: readonly string[];
+  /** PageUp or PageDown that the composer leaves to the timeline. */
+  onPageScroll?(key: PageKey): void;
 };
 
 const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
@@ -141,7 +145,7 @@ export function ChatDropZone({ draftKey, disabled, children }: { draftKey: strin
  * ↑ and ↓ recall what you sent; in a list, Shift+Enter starts the next item
  * and Tab indents it. ⌘S stashes the draft for later.
  */
-export function Composer({ draftKey, running, disabledReason, placeholder, model, onModel, onSend, onStop, footer, hero, history }: Props) {
+export function Composer({ draftKey, running, disabledReason, placeholder, model, onModel, onSend, onStop, footer, hero, history, onPageScroll }: Props) {
   const text = useUi((s) => s.drafts[draftKey] ?? "");
   const setDraft = useUi((s) => s.setDraft);
   const files = useDrafts(draftFiles(draftKey));
@@ -407,6 +411,12 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
                 }
                 if (listEdit(e)) {
                   e.preventDefault();
+                  return;
+                }
+                const page = onPageScroll && timelinePageKey(e.nativeEvent, e.currentTarget);
+                if (page) {
+                  e.preventDefault();
+                  onPageScroll(page);
                   return;
                 }
                 if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return;

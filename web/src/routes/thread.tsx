@@ -24,7 +24,7 @@ import { entriesQuery, machinesQuery, projectsQuery, threadQuery } from "@/api/q
 import { entryId, loadOlder, useThreadEvents } from "@/api/threads";
 import type { Approval, Branch, Machine, QueuedMessage, ThreadDetail } from "@/api/types";
 import { ChatDropZone, Composer, type Message } from "@/components/chat/composer";
-import { ApprovalCard, Timeline } from "@/components/chat/timeline";
+import { ApprovalCard, Timeline, type TimelineHandle } from "@/components/chat/timeline";
 import { ConfirmDialog } from "@/components/confirm";
 import { MachineChip, ResumingBanner } from "@/components/machine";
 import { notify } from "@/components/notices";
@@ -52,6 +52,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   const machines = useQuery(machinesQuery({ thread: threadId }));
   const attached = useMemo(() => (machines.data ?? []).filter((m) => m.state !== "destroyed"), [machines.data]);
   const [model, setModel] = useState<string | null>(null);
+  const timeline = useRef<TimelineHandle>(null);
 
   // Follow the log from where the first page ended; a new branch starts a new stream.
   const conversation = detail.data?.conversation_id;
@@ -242,6 +243,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
               workingSince={status && busy(status) && t.status !== "waiting" ? since.current : undefined}
               active={busy(t.status) || t.status === "failed"}
               changes={changes}
+              handle={timeline}
               {...actions}
               before={
                 <>
@@ -293,6 +295,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
             onSend={send}
             onStop={() => control.mutate("abort")}
             history={history}
+            onPageScroll={(key) => timeline.current?.page(key)}
             footer={
               <span className="px-1.5 text-xs text-muted-foreground" title="What the thread may do without asking (§14.4)">
                 {t.access === "full" ? "Full access" : "Supervised"}

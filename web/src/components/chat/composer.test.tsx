@@ -134,6 +134,15 @@ test("a prompt over the limit isn't sent, and says so until it fits", () => {
   expect(onSend).toHaveBeenCalled();
 });
 
+test("PageUp and PageDown go to the timeline", () => {
+  const onPageScroll = vi.fn();
+  const { input } = composer({ onPageScroll });
+  fireEvent.keyDown(input, { key: "PageUp" });
+  fireEvent.keyDown(input, { key: "PageDown", shiftKey: true });
+  fireEvent.keyDown(input, { key: "PageDown" });
+  expect(onPageScroll.mock.calls).toEqual([["PageUp"], ["PageDown"]]);
+});
+
 test("↑ leaves a draft of yours alone", () => {
   useUi.getState().setDraft("t1", "my draft");
   const { input } = composer({ history: ["first"] });

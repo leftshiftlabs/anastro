@@ -84,6 +84,25 @@ export function isPasteAsText(e: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKe
   return e.key.toLowerCase() === "v" && e.shiftKey && !e.altKey && (mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey);
 }
 
+export type PageKey = "PageUp" | "PageDown";
+
+/**
+ * PageUp or PageDown in the composer that scrolls the timeline (T3 Code's
+ * getTimelinePageScrollKey): without modifiers, and once the composer itself
+ * can't scroll that way.
+ */
+export function timelinePageKey(
+  e: Pick<KeyboardEvent, "key" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey" | "isComposing">,
+  box: { scrollTop: number; scrollHeight: number; clientHeight: number },
+): PageKey | null {
+  if (e.key !== "PageUp" && e.key !== "PageDown") return null;
+  if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing) return null;
+  const max = Math.max(0, box.scrollHeight - box.clientHeight);
+  const top = Math.min(max, Math.max(0, box.scrollTop));
+  const boxCanScroll = e.key === "PageUp" ? top > 1 : top < max - 1;
+  return boxCanScroll ? null : e.key;
+}
+
 /** An edit to the composer's text: `replacement` for `[start, end)`. */
 export type TextEdit = { start: number; end: number; replacement: string };
 

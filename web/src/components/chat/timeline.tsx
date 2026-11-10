@@ -1,5 +1,4 @@
 import {
-  ArrowDownIcon,
   BrainIcon,
   CheckIcon,
   ChevronDownIcon,
@@ -19,10 +18,22 @@ import {
   WrenchIcon,
   XIcon,
 } from "lucide-react";
-import { Fragment, type KeyboardEvent, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  type KeyboardEvent,
+  type ReactNode,
+  type Ref,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Approval } from "@/api/types";
+import type { PageKey } from "@/lib/composer";
 import type { TurnChange } from "@/lib/diff-scopes";
 import { type AttachedFile, bashDetails, type ToolCall } from "@/lib/entries";
 import { fullStamp, stamp } from "@/lib/format";
@@ -61,12 +72,18 @@ type Props = EntryActions & {
   before?: ReactNode;
   /** Below the rows: approvals not in the log yet, failures, queued messages. */
   after?: ReactNode;
+  /** For the composer to page the timeline. */
+  handle?: Ref<TimelineHandle>;
 };
 
+export type TimelineHandle = { page(key: PageKey): void };
+
 const AT_BOTTOM_PX = 48;
+/** What a page keeps of the one before, as T3 Code's page scroll. */
+const PAGE_OVERLAP_PX = 36;
 
 /** The thread's log as T3 Code draws a chat (§15.2), following the newest while you're at the bottom. */
-export function Timeline({ rows, pending, decide, workingSince, active = false, changes, before, after, ...actions }: Props) {
+export function Timeline({ rows, pending, decide, workingSince, active = false, changes, before, after, handle, ...actions }: Props) {
   const scroller = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
   const [showJump, setShowJump] = useState(false);
@@ -97,6 +114,14 @@ export function Timeline({ rows, pending, decide, workingSince, active = false, 
     const el = scroller.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, []);
+  useImperativeHandle(handle, () => ({
+    page: (key) => {
+      const el = scroller.current;
+      if (!el) return;
+      if (key === "PageUp") atBottom.current = false;
+      el.scrollBy({ top: (key === "PageUp" ? -1 : 1) * Math.max(0, el.clientHeight - PAGE_OVERLAP_PX), behavior: "smooth" });
+    },
+  }));
 
   const minimap: MinimapItem[] = [];
   rows.forEach((r, i) => {
@@ -175,18 +200,20 @@ export function Timeline({ rows, pending, decide, workingSince, active = false, 
         }}
       />
       {showJump && (
-        <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
+        <div className="pointer-events-none absolute inset-x-0 bottom-1 z-30 flex justify-center py-1.5">
           <Button
-            variant="glass"
-            size="icon-sm-pill"
-            aria-label="Scroll to the bottom"
-            className="pointer-events-auto"
+            aria-label="Scroll to end"
+            onPointerDown={(e) => e.preventDefault()}
             onClick={() => {
               const el = scroller.current;
               el?.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
             }}
+            className="pointer-events-auto"
+            size="xs"
+            variant="glass"
           >
-            <ArrowDownIcon />
+            <ChevronDownIcon className="size-3.5" />
+            Scroll to end
           </Button>
         </div>
       )}
