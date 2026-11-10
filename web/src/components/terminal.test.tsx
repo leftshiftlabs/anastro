@@ -229,3 +229,42 @@ test("the terminal's shortcuts take mod as the platform has it", () => {
   expect(terminalShortcut(key("KeyN", { ctrlKey: true, altKey: true }), false)).toBe("new");
   expect(terminalShortcut(key("KeyN", { metaKey: true }), true)).toBeUndefined();
 });
+
+test("splits beside or under the terminal you're in, up to four in a group, listed by group", () => {
+  useUi.getState().showThread("t1");
+  render(withTooltips(<Terminal machine="m1" thread="t1" />));
+  fireEvent.click(screen.getByRole("button", { name: /^Split Terminal Horizontally/ }));
+  expect(FakeSocket.all).toHaveLength(2);
+  expect(terminalLayout("t1", "m1").groups).toEqual([{ id: "group-term-1", terminals: ["term-1", "term-2"] }]);
+  expect([...document.querySelectorAll("[data-terminal-id]")].map((e) => e.getAttribute("data-terminal-id"))).toEqual(["term-1", "term-2"]);
+  const list = screen.getByRole("complementary", { name: "Terminals" });
+  expect(list).toHaveTextContent("Side by side2");
+
+  fireEvent.click(screen.getByRole("button", { name: /^Split Terminal Vertically/ }));
+  expect(terminalLayout("t1", "m1").groups[0]).toEqual({ id: "group-term-1", terminals: ["term-1", "term-2", "term-3"], split: "vertical" });
+  expect(list).toHaveTextContent("Stacked3");
+  fireEvent.click(screen.getByRole("button", { name: /^Split Terminal Vertically/ }));
+  expect(screen.getByRole("button", { name: "Split Terminal Horizontally (max 4 per group)" })).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(screen.getByRole("button", { name: "Split Terminal Horizontally (max 4 per group)" }));
+  expect(FakeSocket.all).toHaveLength(4);
+
+  // A new terminal is a group of its own, shown alone; its list header says so.
+  fireEvent.click(screen.getByRole("button", { name: /^New Terminal/ }));
+  expect(document.querySelectorAll("[data-terminal-id]")).toHaveLength(1);
+  expect(list).toHaveTextContent("Single1");
+  fireEvent.click(screen.getByRole("button", { name: "Terminal 2" }));
+  expect(document.querySelectorAll("[data-terminal-id]")).toHaveLength(4);
+  expect(FakeSocket.all).toHaveLength(5);
+});
+
+test("mod+D splits the terminal you're in, mod+Shift+D under it", () => {
+  useUi.getState().showThread("t1");
+  render(withTooltips(<Terminal machine="m1" thread="t1" />));
+  const split = navigator.platform.includes("Mac") ? {} : { altKey: true };
+  act(() => void term().keys!(key("KeyD", { ...MOD, ...split })));
+  expect(terminalLayout("t1", "m1").groups[0].terminals).toEqual(["term-1", "term-2"]);
+  act(() => void term().keys!(key("KeyD", { ...MOD, ...split, shiftKey: true })));
+  expect(terminalLayout("t1", "m1").groups[0]).toMatchObject({ terminals: ["term-1", "term-2", "term-3"], split: "vertical" });
+  expect(terminalShortcut(key("KeyD", { ctrlKey: true }), false)).toBeUndefined();
+  expect(terminalShortcut(key("KeyD", { metaKey: true }), true)).toBe("split");
+});

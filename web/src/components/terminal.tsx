@@ -1,10 +1,20 @@
 import { FitAddon } from "@xterm/addon-fit";
 import { type ITheme, Terminal as XTerm } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { Plus, RotateCw, TerminalSquare } from "lucide-react";
+import { Plus, RotateCw, Square, SquareSplitHorizontal, SquareSplitVertical, TerminalSquare } from "lucide-react";
 import { type ReactNode, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
 import { useUi } from "@/lib/store";
-import { activateTerminal, newTerminal, terminalIds, terminalLabel, terminalSession, useTerminalLayout } from "@/lib/terminals";
+import {
+  activateTerminal,
+  MAX_TERMINALS_PER_GROUP,
+  newTerminal,
+  splitTerminal,
+  type TerminalGroup,
+  terminalIds,
+  terminalLabel,
+  terminalSession,
+  useTerminalLayout,
+} from "@/lib/terminals";
 import { cn } from "@/lib/utils";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 
@@ -62,11 +72,16 @@ export function terminalTheme(el: HTMLElement | null, dark: boolean): ITheme {
 const mac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 const MOD = mac ? "⌘" : "Ctrl+";
 const ALT = mac ? "⌥" : "Alt+";
+const SHIFT = mac ? "⇧" : "Shift+";
 
-// T3 Code's mod+N is the browser's in a tab; this takes Alt as well, as the panel's do.
+// T3 Code's mod+N is the browser's in a tab; this takes Alt as well, as the
+// panel's do. Its mod+D splits, but Ctrl+D is the shell's end of input, so
+// off a Mac the splits take Alt too.
 export const NEW_TERMINAL_SHORTCUT = `${MOD}${ALT}N`;
+export const SPLIT_TERMINAL_SHORTCUT = mac ? "⌘D" : "Ctrl+Alt+D";
+export const SPLIT_TERMINAL_VERTICAL_SHORTCUT = mac ? "⌘⇧D" : `Ctrl+Alt+${SHIFT}D`;
 
-export type TerminalAction = "new";
+export type TerminalAction = "new" | "split" | "splitVertical";
 
 /** What a key does in a focused terminal, if it's one of the terminal's shortcuts (T3 Code's, with `terminalFocus`). */
 export function terminalShortcut(
@@ -76,7 +91,10 @@ export function terminalShortcut(
   const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
   if (!mod) return undefined;
   const chord = `${e.altKey ? "Alt+" : ""}${e.shiftKey ? "Shift+" : ""}${e.code}`;
+  const split = isMac ? "" : "Alt+";
   if (chord === "Alt+KeyN") return "new";
+  if (chord === `${split}KeyD`) return "split";
+  if (chord === `${split}Shift+KeyD`) return "splitVertical";
   return undefined;
 }
 
@@ -334,23 +352,112 @@ function TerminalActionButton({
   );
 }
 
+
+/** The toolbar's buttons: split either way (not past four), and a new terminal. */
+function TerminalActions({ full, className, onAction }: { full: boolean; className: (i: number) => string; onAction: (a: TerminalAction) => void }) {
+  const limit = ` (max ${MAX_TERMINALS_PER_GROUP} per group)`;
+  const actions = [
+    {
+      label: `Split Terminal Horizontally${full ? limit : ` (${SPLIT_TERMINAL_SHORTCUT})`}`,
+      icon: SquareSplitHorizontal,
+      action: "split",
+      disabled: full,
+    },
+    {
+      label: `Split Terminal Vertically${full ? limit : ` (${SPLIT_TERMINAL_VERTICAL_SHORTCUT})`}`,
+      icon: SquareSplitVertical,
+      action: "splitVertical",
+      disabled: full,
+    },
+    { label: `New Terminal (${NEW_TERMINAL_SHORTCUT})`, icon: Plus, action: "new", disabled: false },
+  ] as const;
+  return actions.map(({ label, icon: Icon, action, disabled }, i) => (
+    <TerminalActionButton key={action} className={className(i)} onClick={() => onAction(action)} label={label} disabled={disabled}>
+      <Icon className="size-3.25" />
+    </TerminalActionButton>
+  ));
+}
+
+/** A group in the terminals' list: what it is and how many, when there's more than a single one to tell apart, then its terminals. */
+function TerminalSidebarGroup({
+  group,
+  active,
+  header,
+  onActivate,
+}: {
+  group: TerminalGroup;
+  active: string;
+  header: boolean;
+  onActivate: (id: string) => void;
+}) {
+  const isActive = group.terminals.includes(active);
+  const split = group.terminals.length > 1;
+  const label = !split ? "Single" : group.split === "vertical" ? "Stacked" : "Side by side";
+  const Icon = !split ? Square : group.split === "vertical" ? SquareSplitVertical : SquareSplitHorizontal;
+  return (
+    <div className="pb-0.5">
+      {header && (
+        <button
+          type="button"
+          className={cn(
+            "flex h-[22px] w-full cursor-pointer items-center gap-1 rounded px-1.5 text-2xs",
+            isActive ? "bg-accent/50 text-foreground" : "text-muted-foreground hover:bg-accent/40 hover:text-foreground",
+          )}
+          onClick={() => onActivate(isActive ? active : group.terminals[0])}
+        >
+          <Icon className="size-3 shrink-0" />
+          <span className="min-w-0 flex-1 truncate text-left">{label}</span>
+          <span className="text-3xs text-muted-foreground/70 tabular-nums">{group.terminals.length}</span>
+        </button>
+      )}
+      <div className="flex flex-col gap-0.5">
+        {group.terminals.map((id) => (
+          <div
+            key={id}
+            className={cn(
+              "group/tab flex h-6 w-full items-center gap-0.5 rounded-md pr-2 pl-1.5 text-xs",
+              id === active ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+            )}
+          >
+            <TerminalSquare className="size-3 shrink-0" />
+            <button
+              type="button"
+              aria-current={id === active}
+              className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 text-left"
+              onClick={() => onActivate(id)}
+            >
+              <span className="truncate">{terminalLabel(id)}</span>
+            </button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 /**
  * A machine's terminals on a thread (§15.3), drawn as T3 Code's terminal
  * drawer in the `--terminal-*` colors: "+" (or ⌘⌥N in one) opens another,
- * each its own shell, listed beside them once there are two. Unmounting it
- * (another tab, the panel hidden) keeps the shells; showing it again picks
- * them up where they were.
+ * each its own shell; the split buttons (⌘D, ⌘⇧D) put one beside or under
+ * the one you're in, up to four in a group; once there are two, they're
+ * listed beside them by group. Unmounting it (another tab, the panel hidden)
+ * keeps the shells; showing it again picks them up where they were.
  */
 export function Terminal({ machine, thread }: { machine: string; thread?: string }) {
   const layout = useTerminalLayout(thread, machine);
   const ids = terminalIds(layout);
   const active = ids.includes(layout.active) ? layout.active : (ids[0] ?? "");
+  const group = layout.groups.find((g) => g.terminals.includes(active));
+  const shown = group?.terminals ?? [];
+  const vertical = group?.split === "vertical";
+  const full = shown.length >= MAX_TERMINALS_PER_GROUP;
   const sidebar = ids.length > 1;
-  const onNew = () => void newTerminal(thread, machine);
+  const headers = layout.groups.length > 1 || layout.groups.some((g) => g.terminals.length > 1);
+  const onActivate = (id: string) => activateTerminal(thread, machine, id);
   const onAction = (action: TerminalAction) => {
-    if (action === "new") onNew();
+    if (action === "new") newTerminal(thread, machine);
+    else splitTerminal(thread, machine, action === "splitVertical" ? "vertical" : "horizontal");
   };
-  const newLabel = `New Terminal (${NEW_TERMINAL_SHORTCUT})`;
 
   return (
     <div
@@ -360,52 +467,61 @@ export function Terminal({ machine, thread }: { machine: string; thread?: string
       {!sidebar && (
         <div className="pointer-events-none absolute top-2 right-2 z-20">
           <div className="pointer-events-auto inline-flex items-center overflow-hidden rounded-md border border-border/80 bg-background shadow-xs">
-            <TerminalActionButton className="p-1 text-foreground/90 transition-colors hover:bg-accent" onClick={onNew} label={newLabel}>
-              <Plus className="size-3.25" />
-            </TerminalActionButton>
+            <TerminalActions
+              full={full}
+              onAction={onAction}
+              className={(i) =>
+                cn(
+                  "p-1 text-foreground/90 transition-colors",
+                  i > 0 && "border-l border-border/80",
+                  full && i < 2 ? "cursor-not-allowed opacity-64 hover:bg-transparent" : "hover:bg-accent",
+                )
+              }
+            />
           </div>
         </div>
       )}
       <div className="min-h-0 w-full flex-1">
         <div className={cn("flex h-full min-h-0 bg-(--terminal-background)", sidebar && "gap-1.5")}>
-          <div className="min-w-0 flex-1">
-            {active && <TerminalViewport key={active} machine={machine} thread={thread} id={active} active onAction={onAction} />}
+          <div
+            className="grid h-full min-w-0 flex-1 gap-0 overflow-hidden"
+            style={vertical ? { gridTemplateRows: `repeat(${shown.length}, minmax(0, 1fr))` } : { gridTemplateColumns: `repeat(${shown.length}, minmax(0, 1fr))` }}
+          >
+            {shown.map((id) => (
+              <div
+                key={id}
+                className={cn(
+                  "min-h-0 min-w-0",
+                  shown.length > 1 && (vertical ? "border-t first:border-t-0" : "border-l first:border-l-0"),
+                  id === active ? "border-border" : "border-border/70",
+                )}
+                onPointerDown={() => id !== active && onActivate(id)}
+              >
+                <TerminalViewport machine={machine} thread={thread} id={id} active={id === active} onAction={onAction} />
+              </div>
+            ))}
           </div>
           {sidebar && (
             <aside className="flex w-36 min-w-36 flex-col border border-border/70 bg-muted/10" aria-label="Terminals">
               <div className="flex h-[22px] items-stretch justify-end border-b border-border/70">
                 <div className="inline-flex h-full items-stretch">
-                  <TerminalActionButton
-                    className="inline-flex h-full items-center px-1 text-foreground/90 transition-colors hover:bg-accent/70"
-                    onClick={onNew}
-                    label={newLabel}
-                  >
-                    <Plus className="size-3.25" />
-                  </TerminalActionButton>
+                  <TerminalActions
+                    full={full}
+                    onAction={onAction}
+                    className={(i) =>
+                      cn(
+                        "inline-flex h-full items-center px-1 text-foreground/90 transition-colors",
+                        i > 0 && "border-l border-border/70",
+                        full && i < 2 ? "cursor-not-allowed opacity-64 hover:bg-transparent" : "hover:bg-accent/70",
+                      )
+                    }
+                  />
                 </div>
               </div>
               <div className="min-h-0 flex-1 overflow-y-auto px-1 py-1">
-                <div className="flex flex-col gap-0.5">
-                  {ids.map((id) => (
-                    <div
-                      key={id}
-                      className={cn(
-                        "group/tab flex h-6 w-full items-center gap-0.5 rounded-md pr-2 pl-1.5 text-xs",
-                        id === active ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
-                      )}
-                    >
-                      <TerminalSquare className="size-3 shrink-0" />
-                      <button
-                        type="button"
-                        aria-current={id === active}
-                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 text-left"
-                        onClick={() => activateTerminal(thread, machine, id)}
-                      >
-                        <span className="truncate">{terminalLabel(id)}</span>
-                      </button>
-                    </div>
-                  ))}
-                </div>
+                {layout.groups.map((g) => (
+                  <TerminalSidebarGroup key={g.id} group={g} active={active} header={headers} onActivate={onActivate} />
+                ))}
               </div>
             </aside>
           )}

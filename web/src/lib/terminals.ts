@@ -56,7 +56,32 @@ function setLayout(thread: string | undefined, machine: string, fn: (l: Terminal
 /** Another terminal on the machine, in a group of its own, shown. */
 export function newTerminal(thread: string | undefined, machine: string): string {
   const id = nextTerminalId(terminalIds(terminalLayout(thread, machine)));
-  setLayout(thread, machine, (l) => ({ groups: [...l.groups, { id: `group-${id}`, terminals: [id] }], active: id }));
+  setLayout(thread, machine, (l) => ({ groups: [...l.groups, { id: groupId(l, id), terminals: [id] }], active: id }));
+  return id;
+}
+
+/** `group-<terminal>`, made unique as T3 Code's are: a group keeps its id when its first terminal goes. */
+function groupId(layout: TerminalLayout, terminal: string): string {
+  const taken = new Set(layout.groups.map((g) => g.id));
+  let id = `group-${terminal}`;
+  for (let n = 2; taken.has(id); n++) id = `group-${terminal}-${n}`;
+  return id;
+}
+
+/**
+ * Another terminal beside the one you're in, in its group, which then shows
+ * them side by side or (`vertical`) stacked; none past four in a group.
+ */
+export function splitTerminal(thread: string | undefined, machine: string, direction: "horizontal" | "vertical" = "horizontal"): string | undefined {
+  const layout = terminalLayout(thread, machine);
+  const group = layout.groups.find((g) => g.terminals.includes(layout.active));
+  if (!group) return newTerminal(thread, machine);
+  if (group.terminals.length >= MAX_TERMINALS_PER_GROUP) return undefined;
+  const id = nextTerminalId(terminalIds(layout));
+  const terminals = [...group.terminals];
+  terminals.splice(terminals.indexOf(layout.active) + 1, 0, id);
+  const split = { id: group.id, terminals, ...(direction === "vertical" && { split: "vertical" as const }) };
+  setLayout(thread, machine, (l) => ({ groups: l.groups.map((g) => (g.id === group.id ? split : g)), active: id }));
   return id;
 }
 
