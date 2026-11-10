@@ -49,7 +49,7 @@ export function Fleet() {
           <>
             <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
               <Stat label="Workers ready" value={`${ready.length} of ${list.length}`} detail={list.length > ready.length ? `${list.length - ready.length} not ready` : undefined} />
-              <Stat label="Machines running" value={sum((h) => h.machines)} />
+              <Stat label="Machines on workers" value={sum((h) => h.machines)} />
               <Stat label="CPUs allocated" value={`${sum((h) => h.allocated.cpus)} of ${cpus}`} />
               <Stat label="Memory allocated" value={`${bytes(sum((h) => h.allocated.memory_bytes))}`} detail={memory ? `of ${bytes(memory)}` : undefined} />
             </div>

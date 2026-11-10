@@ -98,6 +98,7 @@ function Form({ projects, initial, onClose }: { projects: Project[]; initial?: P
   if (made) return <Placing machine={made} onClose={onClose} />;
   return (
     <form
+      className="flex min-h-0 flex-col"
       onSubmit={(e) => {
         e.preventDefault();
         if (problems.length === 0) create.mutate();

@@ -186,13 +186,16 @@ function Account({
       description={facts.join(" · ")}
       status={
         (a.status !== "active" || a.status_detail) && (
-          <span className={cn(a.status === "needs_reauth" || a.status === "not_eligible" ? "text-warning-foreground" : undefined)}>
-            {a.status === "limited" && a.limited_until
-              ? `Limit reached; resets ${new Date(a.limited_until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}. `
-              : a.status === "needs_reauth"
-                ? "Its sign-in stopped working: threads using it pause until it's re-authenticated. "
-                : ""}
-            {a.status_detail}
+          <span className={cn("block space-y-0.5", a.status !== "active" && "text-warning-foreground")}>
+            {a.status === "limited" && a.limited_until && (
+              <span className="block">
+                Limit reached; resets {new Date(a.limited_until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.
+              </span>
+            )}
+            {a.status === "needs_reauth" && (
+              <span className="block">Its sign-in stopped working: threads using it pause until it's re-authenticated.</span>
+            )}
+            {a.status_detail && <span className="block text-muted-foreground">The provider said: {a.status_detail}</span>}
           </span>
         )
       }
@@ -283,7 +286,7 @@ function UsageBar({ name, used, detail }: { name: string; used: number; detail: 
   return (
     <div className="min-w-0 space-y-1.5">
       <div className="flex items-baseline justify-between gap-2 text-xs">
-        <span className="font-medium">{name}</span>
+        <span className="shrink-0 font-medium whitespace-nowrap">{name}</span>
         <span className="truncate text-muted-foreground">{detail}</span>
       </div>
       <Meter used={used} label={name} />
@@ -328,6 +331,7 @@ function EditAccount({ account: a }: { account: InferenceAccount }) {
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogPopup className="max-w-md">
           <form
+            className="flex min-h-0 flex-col"
             onSubmit={(e) => {
               e.preventDefault();
               save.mutate();
@@ -460,6 +464,7 @@ function LinkDialog({ org, open, reauth, onClose }: { org: Org; open: boolean; r
         )}
         {kind && (
           <form
+            className="flex min-h-0 flex-col"
             onSubmit={(e) => {
               e.preventDefault();
               submit.mutate(kind);

@@ -204,7 +204,7 @@ function Row({ machine: m, project, names }: { machine: Machine; project: Projec
       </TableCell>
       <TableCell>{ago(m.last_activity)}</TableCell>
       <TableCell>{m.state === "running" ? duration(m.running_since) : "—"}</TableCell>
-      <TableCell className="pe-5">
+      <TableCell className="pe-5 [&>div]:flex-nowrap">
         <MachineActions machine={m} />
       </TableCell>
     </TableRow>

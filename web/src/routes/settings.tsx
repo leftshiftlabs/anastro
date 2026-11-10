@@ -233,6 +233,7 @@ function RenamePasskey({ passkey }: { passkey: Passkey }) {
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogPopup className="max-w-md">
           <form
+            className="flex min-h-0 flex-col"
             onSubmit={(e) => {
               e.preventDefault();
               if (name.trim() && name.trim() !== passkey.name) rename.mutate();
@@ -595,6 +596,7 @@ function CreateToken({ onMade }: { onMade(t: { id: string; token: string }): voi
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogPopup className="max-w-md">
           <form
+            className="flex min-h-0 flex-col"
             onSubmit={(e) => {
               e.preventDefault();
               create.mutate();

@@ -261,6 +261,7 @@ function InviteDialog({ org }: { org: Org }) {
             </>
           ) : (
             <form
+              className="flex min-h-0 flex-col"
               onSubmit={(e) => {
                 e.preventDefault();
                 invite.mutate();
