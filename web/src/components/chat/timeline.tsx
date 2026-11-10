@@ -166,7 +166,7 @@ function RowView({
     case "text":
       return (
         <div className="min-w-0 px-1 py-0.5">
-          <Markdown text={row.text} streaming={row.streaming} />
+          <Markdown text={row.text || (row.streaming ? "" : "(empty response)")} streaming={row.streaming} />
           {!row.streaming && <AnswerActions text={row.text} entry={row.entry} at={row.at} actions={actions} />}
         </div>
       );
@@ -308,7 +308,7 @@ function AnswerActions({ text, entry, at, actions }: { text: string; entry: numb
   return (
     <div className="mt-1 flex items-center gap-2 opacity-0 transition-opacity duration-200 group-hover/row:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100">
       <div className="flex items-center gap-0.5">
-        <CopyButton text={text} />
+        {text && <CopyButton text={text} />}
         <EntryButtons entry={entry} actions={actions} />
       </div>
       {at !== undefined && <Stamp at={at} />}

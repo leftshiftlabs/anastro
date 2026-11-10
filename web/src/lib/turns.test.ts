@@ -23,6 +23,12 @@ test("work between answers is one group, thinking and calls together", () => {
   expect(work.live).toBe(false);
 });
 
+test("a finished answer with nothing in it still gets a row; one still streaming doesn't", () => {
+  const empty: Item = { kind: "assistant", id: 2, text: "", thinking: "hmm", tools: [] };
+  expect(rows([empty], false).map((r) => r.kind)).toEqual(["work", "text"]);
+  expect(rows([{ ...empty, streaming: true }], true).map((r) => r.kind)).toEqual(["work"]);
+});
+
 test("the last group is live while the thread works", () => {
   const out = rows([{ kind: "assistant", id: 2, text: "", thinking: "", tools: [bash("a", "ls", false)] }], true);
   expect(out[0]).toMatchObject({ kind: "work", live: true });

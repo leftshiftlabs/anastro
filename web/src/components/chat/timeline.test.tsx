@@ -101,6 +101,15 @@ test("attached images open in a gallery, and files download", async () => {
   click.mockRestore();
 });
 
+test("an answer with no text says so, with nothing to copy", () => {
+  renderTimeline([
+    { kind: "text", id: "a", entry: 2, text: "", streaming: false },
+    { kind: "text", id: "b", entry: 3, text: "", streaming: true },
+  ]);
+  expect(screen.getAllByText("(empty response)")).toHaveLength(1);
+  expect(screen.queryByRole("button", { name: "Copy" })).not.toBeInTheDocument();
+});
+
 test("work rows open from the keyboard, and their own buttons keep their keys", () => {
   const openDiff = vi.fn();
   renderTimeline(

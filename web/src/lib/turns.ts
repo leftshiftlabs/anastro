@@ -37,7 +37,8 @@ export function rows(items: Item[], running: boolean): Row[] {
         break;
       case "assistant": {
         if (item.thinking) add({ kind: "thinking", id: `think-${item.id}`, entry: item.id, text: item.thinking, live: !!item.streaming && !item.text && item.tools.length === 0, at: item.at });
-        if (item.text) {
+        // A finished answer with neither text nor calls still gets its row, to say it was empty.
+        if (item.text || (item.tools.length === 0 && !item.streaming)) {
           flush();
           out.push({ kind: "text", id: `text-${item.id}`, entry: item.id, text: item.text, streaming: !!item.streaming, at: item.done });
         }
