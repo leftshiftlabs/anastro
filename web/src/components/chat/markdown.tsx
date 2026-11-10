@@ -1,5 +1,5 @@
 import { CheckIcon, CopyIcon } from "lucide-react";
-import { memo, useState } from "react";
+import { lazy, memo, Suspense, useState } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { cn } from "@/lib/utils";
@@ -25,11 +25,26 @@ function CodeBlock({ language, code }: { language?: string; code: string }) {
           {copied ? "Copied" : "Copy"}
         </button>
       </div>
-      <pre className="overflow-x-auto p-3 font-mono text-(length:--font-size-code) leading-relaxed text-foreground/90">
-        <code>{code}</code>
-      </pre>
+      <Suspense
+        fallback={
+          // Its size until the highlighted code replaces it, as T3 Code holds the place.
+          <pre aria-hidden className="invisible overflow-x-auto p-3 font-mono text-(length:--font-size-code) leading-relaxed">
+            <code>{code}</code>
+          </pre>
+        }
+      >
+        <HighlightedCode code={code} language={highlightLanguage(language)} />
+      </Suspense>
     </div>
   );
+}
+
+const HighlightedCode = lazy(() => import("./highlighted-code"));
+
+/** A fence's language as the highlighter knows it: `text` without one; no grammar for gitignore, ini is close (T3 Code's). */
+function highlightLanguage(language: string | undefined): string {
+  if (!language) return "text";
+  return language === "gitignore" ? "ini" : language;
 }
 
 const components: Components = {
