@@ -1688,6 +1688,98 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/mcp-servers/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A server, with your status on it. */
+        get: operations["get_mcp_server"];
+        put?: never;
+        post?: never;
+        /** Remove a server, and everyone's connection to it (org admins). */
+        delete: operations["remove_mcp_server"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp-servers/{id}/connect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start connecting your account (§19.9): the authorization server's page
+         *     to open, which sends the browser back to `apid`'s callback.
+         */
+        post: operations["connect_mcp_server"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp-servers/{id}/connection": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Disconnect your account: your tokens for the server are deleted. */
+        delete: operations["disconnect_mcp_server"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp-servers/{id}/tools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The server's tools, as you see them. */
+        get: operations["list_mcp_server_tools"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp/oauth/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Where the authorization server sends the browser back. Finishes the
+         *     connection, then redirects to the UI (with `mcp_error` if it failed).
+         */
+        get: operations["mcp_oauth_callback"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/orgs": {
         parameters: {
             query?: never;
@@ -1870,6 +1962,44 @@ export interface paths {
         put?: never;
         /** Leave the org and its projects. */
         post: operations["leave_org"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/orgs/{org}/mcp-servers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The org's MCP servers, with your status on each. */
+        get: operations["list_mcp_servers"];
+        put?: never;
+        /**
+         * Add a server to the org (§19.9). It's probed first: it must answer, with
+         *     the header if one is given, or describe its OAuth.
+         */
+        post: operations["add_mcp_server"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/orgs/{org}/mcp-servers/probe": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** What a server answers to an `initialize`, before adding it. */
+        post: operations["probe_mcp_server"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2431,7 +2561,8 @@ export interface paths {
         /**
          * Decide on a pending approval (§14.6). A person with at least `editor` on
          *     the project decides, never a thread (§18.6); `remember` adds a project
-         *     "always allow" rule for the command, which takes `owner`.
+         *     "always allow" rule for the command, or for an MCP tool (§19.9), which
+         *     takes `owner`.
          */
         post: operations["decide_approval"];
         delete?: never;
@@ -2512,6 +2643,46 @@ export interface paths {
          *     when the new thread uses it. This thread and its machines are untouched.
          */
         post: operations["fork_thread"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/mcp/call": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Call one of the thread's MCP tools, as its acting-as user. Audited as
+         *     `mcp.tool_called`, without the arguments or result.
+         */
+        post: operations["call_thread_mcp_tool"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/mcp/tools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The MCP tools a thread can use (§19.9): its project's servers, as its
+         *     acting-as user, and the servers it can't use now with why.
+         */
+        get: operations["list_thread_mcp_tools"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2713,6 +2884,28 @@ export interface components {
     schemas: {
         /** @enum {string} */
         AccountStatus: "active" | "needs_reauth" | "limited" | "not_eligible" | "revoked";
+        /** @description `POST /v1/orgs/{org}/mcp-servers`. */
+        AddMcpServer: {
+            /**
+             * @description `none`, `header` or `oauth`; default: `header` with a header, `oauth`
+             *     with a client ID or when the server asks for authorization, else
+             *     `none`.
+             */
+            auth?: string | null;
+            /**
+             * @description An OAuth client registered by hand; without one `apid` registers
+             *     itself (RFC 7591).
+             */
+            client_id?: string | null;
+            client_secret?: string | null;
+            header?: components["schemas"]["McpHeader"] | null;
+            /** @description 1–32 lowercase letters, digits and inner dashes. */
+            name: string;
+            /** @description Projects (IDs or names) that may use it; empty for all. */
+            projects?: string[];
+            /** @description The server's Streamable HTTP endpoint (`https://…`). */
+            url: string;
+        };
         AddRepo: {
             /** @description `owner/name`. */
             repo: string;
@@ -2932,6 +3125,12 @@ export interface components {
              */
             left_at_entry: number;
         };
+        /** @description `POST /v1/threads/{id}/mcp/call`. */
+        CallMcpTool: {
+            arguments?: unknown;
+            server: string;
+            tool: string;
+        };
         /** @description `POST /v1/machines/{id}/checkpoint` (§13.11, §14.3). */
         Checkpoint: {
             /** @description The head before it; null for the workspace's first snapshot. */
@@ -2946,6 +3145,11 @@ export interface components {
         };
         /** @enum {string} */
         ComponentStatus: "ok" | "down" | "disabled";
+        /** @description `POST /v1/mcp-servers/{id}/connect`. */
+        ConnectMcpServer: {
+            /** @description A path on the UI to come back to; default `/settings/mcp`. */
+            return_to?: string | null;
+        };
         /**
          * @description `anastroctl secrets connect-1password`: the token comes in once and is
          *     never shown again.
@@ -3762,6 +3966,98 @@ export interface components {
          * @enum {string}
          */
         MachineState: "pending" | "starting" | "running" | "stopping" | "stopped" | "failed" | "destroying" | "destroyed";
+        /** @description Open this in a browser; the authorization server sends it back to `apid`. */
+        McpAuthorization: {
+            authorization_url: string;
+            /** @description The redirect URI the authorization server sends the browser to. */
+            redirect_uri: string;
+        };
+        /** @description A tool's result, as the server sent it (MCP's `CallToolResult`). */
+        McpCallResult: {
+            /**
+             * @description Content blocks: `{type: "text", text}`, `{type: "image", data,
+             *     mimeType}`, `{type: "resource", …}`, …
+             */
+            content: unknown[];
+            is_error: boolean;
+            structured_content?: unknown;
+        };
+        /** @description A static header sent with every request to the server. */
+        McpHeader: {
+            /** @description `Authorization`, `X-API-Key`, … */
+            name: string;
+            value: string;
+        };
+        /** @description What a server said to an `initialize`. */
+        McpProbe: {
+            /** @description It answered 401. */
+            auth_required: boolean;
+            error?: string | null;
+            issuer?: string | null;
+            /** @description Its authorization server was found (§19.9). */
+            oauth: boolean;
+            /** @description It answered `initialize` (with the header, if one was given). */
+            reachable: boolean;
+            /** @description The authorization server takes dynamic client registration. */
+            registration: boolean;
+            server_name?: string | null;
+            server_version?: string | null;
+            /** @description `none`, `header` or `oauth`: what adding it would use. */
+            suggested_auth: string;
+            /** @description A name for it, from what it calls itself or its host. */
+            suggested_name: string;
+        };
+        /** @description A server, and where the caller stands with it. */
+        McpServer: {
+            /** @description `none`, `header` or `oauth`. */
+            auth: string;
+            /** Format: date-time */
+            connected_at?: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            created_by?: string | null;
+            /** Format: uuid */
+            id: string;
+            /** @description Tools are `mcp__<name>__<tool>`. */
+            name: string;
+            /** Format: uuid */
+            org: string;
+            /** @description The projects that may use it; empty for all of the org's. */
+            projects: string[];
+            /** @description What the server calls itself. */
+            server_name?: string | null;
+            server_version?: string | null;
+            /**
+             * @description `ready` (no user credential needed), `connected`, `needs_auth` (your
+             *     tokens stopped working: connect again) or `not_connected`.
+             */
+            status: string;
+            status_detail?: string | null;
+            url: string;
+        };
+        /** @description A tool of a server. */
+        McpTool: {
+            /** @description MCP's tool annotations (`readOnlyHint`, `destructiveHint`, …). */
+            annotations?: unknown;
+            description?: string | null;
+            /** @description JSON Schema of its arguments. */
+            input_schema: unknown;
+            /**
+             * @description What the model calls it: `mcp__<server>__<tool>`, in
+             *     `[a-zA-Z0-9_-]`, at most 64 characters.
+             */
+            name: string;
+            server: string;
+            title?: string | null;
+            /** @description The tool's own name on the server. */
+            tool: string;
+        };
+        /** @description A server whose tools a thread can't use now, and why. */
+        McpUnavailable: {
+            reason: string;
+            server: string;
+        };
         Member: {
             /** Format: date-time */
             created_at: string;
@@ -3943,6 +4239,11 @@ export interface components {
              *     (binary fields base64url).
              */
             options: Record<string, never>;
+        };
+        /** @description `POST /v1/orgs/{org}/mcp-servers/probe`. */
+        ProbeMcpServer: {
+            header?: components["schemas"]["McpHeader"] | null;
+            url: string;
         };
         /** @description RFC 9457 problem details. */
         Problem: {
@@ -4334,6 +4635,11 @@ export interface components {
             conversation_id: number;
             /** @description Pi Durable's entry record: `id`, `kind`, `data`, `model` (messages). */
             entry: Record<string, never>;
+        };
+        /** @description `GET /v1/threads/{id}/mcp/tools`. */
+        ThreadMcpTools: {
+            tools: components["schemas"]["McpTool"][];
+            unavailable: components["schemas"]["McpUnavailable"][];
         };
         /** @enum {string} */
         ThreadStatus: "starting" | "idle" | "running" | "waiting" | "failed" | "archived";
@@ -8028,6 +8334,214 @@ export interface operations {
             };
         };
     };
+    get_mcp_server: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpServer"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    remove_mcp_server: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    connect_mcp_server: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectMcpServer"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpAuthorization"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    disconnect_mcp_server: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_mcp_server_tools: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpTool"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Needs your authorization */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    mcp_oauth_callback: {
+        parameters: {
+            query?: {
+                code?: string | null;
+                state?: string | null;
+                error?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Back to the UI */
+            303: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     list_orgs: {
         parameters: {
             query?: never;
@@ -8522,6 +9036,113 @@ export interface operations {
             };
             /** @description You're the last owner */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_mcp_servers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The org's ID or name */
+                org: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpServer"][];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    add_mcp_server: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The org's ID or name */
+                org: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddMcpServer"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpServer"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The org has a server by that name */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    probe_mcp_server: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The org's ID or name */
+                org: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProbeMcpServer"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpProbe"];
+                };
+            };
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -9948,7 +10569,7 @@ export interface operations {
                     "application/json": components["schemas"]["Approval"];
                 };
             };
-            /** @description `remember` applies to bash commands */
+            /** @description `remember` applies to bash commands and MCP tools */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -10115,6 +10736,93 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    call_thread_mcp_tool: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CallMcpTool"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpCallResult"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Needs the acting-as user's authorization */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_thread_mcp_tools: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadMcpTools"];
+                };
+            };
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

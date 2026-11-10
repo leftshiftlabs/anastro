@@ -237,15 +237,9 @@ impl McpClient {
                 )));
             }
             (None, None) => {
-                let origin = issuer_url.origin().ascii_serialization();
-                ServerMetadata {
-                    issuer: origin.clone(),
-                    authorization_endpoint: format!("{origin}/authorize"),
-                    token_endpoint: format!("{origin}/token"),
-                    registration_endpoint: Some(format!("{origin}/register")),
-                    scopes_supported: None,
-                    code_challenge_methods_supported: None,
-                }
+                return Err(OAuthError::Discovery(
+                    "the server describes no OAuth authorization (RFC 9728 or RFC 8414)".into(),
+                ));
             }
         };
         if let Some(methods) = &server_meta.code_challenge_methods_supported

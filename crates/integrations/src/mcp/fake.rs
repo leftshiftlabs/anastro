@@ -224,13 +224,18 @@ async fn mcp(State(s): State<Shared>, headers: HeaderMap, Json(body): Json<Value
         .into_response()
 }
 
-async fn resource_metadata(State(s): State<Shared>) -> Json<Value> {
-    let url = s.lock().unwrap().url.clone();
+async fn resource_metadata(State(s): State<Shared>) -> Response {
+    let st = s.lock().unwrap();
+    if st.auth != Auth::OAuth {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let url = &st.url;
     Json(json!({
         "resource": format!("{url}/mcp"),
         "authorization_servers": [format!("{url}/as")],
         "scopes_supported": ["read"],
     }))
+    .into_response()
 }
 
 async fn server_metadata(State(s): State<Shared>) -> Json<Value> {

@@ -423,3 +423,15 @@ pub async fn record_call(
     .await
     .map(drop)
 }
+
+/// A project of `org`, by ID or name.
+pub async fn org_project(db: &Db, org: Uuid, key: &str) -> Result<Option<Uuid>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_scalar(
+        "select id from auth.projects where org_id = $1 and (id::text = $2 or name = $2)",
+    )
+    .bind(org)
+    .bind(key)
+    .fetch_optional(&mut *conn)
+    .await
+}

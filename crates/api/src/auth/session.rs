@@ -14,6 +14,10 @@ pub const OIDC_CALLBACK: &str = "/v1/auth/oidc/callback";
 /// finish, which can see the session cookie it replaces.
 pub const OIDC_FINISH_COOKIE: &str = "anastro_oidc_finish";
 pub const OIDC_FINISH: &str = "/v1/auth/oidc/finish";
+/// Binds an MCP server's authorization to the browser that started it
+/// (§19.9), as `OIDC_COOKIE` does a sign-in.
+pub const MCP_COOKIE: &str = "anastro_mcp_oauth";
+pub const MCP_CALLBACK: &str = "/v1/mcp/oauth/callback";
 
 /// The session token in the request's cookies.
 pub fn token(headers: &HeaderMap) -> Option<String> {
@@ -37,6 +41,15 @@ pub fn oidc_binding(headers: &HeaderMap, binding: &str, max_age: i64) -> HeaderV
     let secure = if loopback(headers) { "" } else { "; Secure" };
     HeaderValue::from_str(&format!(
         "{OIDC_COOKIE}={binding}; Path={OIDC_CALLBACK}; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
+    ))
+    .expect("binding is a valid header value")
+}
+
+/// `Set-Cookie` for an MCP authorization's binding secret; empty drops it.
+pub fn mcp_binding(headers: &HeaderMap, binding: &str, max_age: i64) -> HeaderValue {
+    let secure = if loopback(headers) { "" } else { "; Secure" };
+    HeaderValue::from_str(&format!(
+        "{MCP_COOKIE}={binding}; Path={MCP_CALLBACK}; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
     ))
     .expect("binding is a valid header value")
 }
