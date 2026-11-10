@@ -64,7 +64,12 @@ const fsDiff = (from: string, to: string): FsDiff => ({
 const m = machine({ head: "s2", workspace: "w1" });
 
 beforeEach(() => {
-  useUi.setState({ panel: { open: true, width: 540 }, diff: undefined, diffPrefs: { layout: "stacked", wrap: false, tree: false } });
+  useUi.setState({
+    panel: { open: true, width: 540 },
+    diff: undefined,
+    diffPrefs: { layout: "stacked", wrap: false, tree: false },
+    filePrefs: { wrap: false, explorer: true },
+  });
 });
 
 test("with no tab open, no tabs and a focused empty state that opens them on the thread's machines", async () => {
@@ -401,6 +406,33 @@ test("a file's crumbs: each folder's chevron lists it to browse and open from; t
   const tree = screen.getByRole("tree", { name: "auth-repro files" });
   await waitFor(() => expect(within(tree).getByText("src/")).toHaveAttribute("aria-selected", "true"));
   expect(useUi.getState().inspector.tab).toBe("file:m1:src/main.rs");
+});
+
+test("a file's word wrap and explorer stay as you left them, for every file and after a reload", async () => {
+  fakeApi({
+    "GET /v1/machines/:id": m,
+    "GET /v1/machines/:id/files": (c: Call): FsEntry =>
+      c.query.get("path")
+        ? { fs_id: "s2", path: c.query.get("path")!, kind: "file", size: 2, mode: 0o644, mtime: "2026-11-10T00:00:00Z", content: btoa("b\n") }
+        : { fs_id: "s2", path: "", kind: "dir", size: 0, mode: 0o755, mtime: "2026-11-10T00:00:00Z", entries: [{ name: "a.ts", kind: "file", size: 2 }, { name: "b.ts", kind: "file", size: 2 }] },
+  });
+  useUi.setState({ inspector: { tab: "machine" } });
+  const view = renderInspector();
+  act(() => useUi.getState().inspectFile("m1", "a.ts"));
+  fireEvent.click(await screen.findByRole("button", { name: "Enable word wrap" }));
+  fireEvent.click(screen.getByRole("button", { name: "Hide file explorer" }));
+  expect(screen.queryByRole("complementary", { name: "File explorer" })).not.toBeInTheDocument();
+  act(() => useUi.getState().inspectFile("m1", "b.ts"));
+  expect(await screen.findByRole("button", { name: "Disable word wrap" })).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByRole("button", { name: "Show file explorer" })).toHaveAttribute("aria-pressed", "false");
+  expect(JSON.parse(localStorage.getItem("anastro.ui")!).state.filePrefs).toEqual({ wrap: true, explorer: false });
+
+  view.unmount();
+  const stored = localStorage.getItem("anastro.ui")!;
+  useUi.setState({ filePrefs: { wrap: false, explorer: true } });
+  localStorage.setItem("anastro.ui", stored);
+  await act(() => useUi.persist.rehydrate());
+  expect(useUi.getState().filePrefs).toEqual({ wrap: true, explorer: false });
 });
 
 test("the scope menu picks all changes, or goes back to following the latest turn", async () => {

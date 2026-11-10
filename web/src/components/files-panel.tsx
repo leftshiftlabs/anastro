@@ -568,8 +568,9 @@ export function FilesPanel({ machine: m, path, tab }: { machine: Machine; path?:
     if (p) ui.inspectFile(m.id, p);
     else if (tab) ui.showRoot(tab);
   };
-  const [wrap, setWrap] = useState(false);
-  const [explorer, setExplorer] = useState(true);
+  const { wrap, explorer } = useUi((s) => s.filePrefs);
+  const setWrap = (v: boolean) => useUi.getState().setFilePrefs({ wrap: v });
+  const setExplorer = (v: boolean) => useUi.getState().setFilePrefs({ explorer: v });
   // A folder crumb picked shows that folder in the explorer, until another file opens.
   const [crumb, setCrumb] = useState<{ file?: string; dir: string }>();
   if (!m.workspace)

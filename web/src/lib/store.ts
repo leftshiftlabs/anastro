@@ -39,6 +39,9 @@ export type DiffPrefs = {
   collapsed?: boolean;
 };
 
+/** How a file shows in the Files tab: lines wrapped, the explorer beside it (T3 Code keeps both). */
+export type FilePrefs = { wrap: boolean; explorer: boolean };
+
 /** What the panel shows on a thread, kept per thread as T3 Code keeps its right panel's. */
 export type ThreadPanel = {
   tabs: PanelTab[];
@@ -70,6 +73,7 @@ type Ui = {
   /** The Diff tab's scope; unset (or another machine's) means the machine's latest turn or snapshot. */
   diff?: DiffTarget;
   diffPrefs: DiffPrefs;
+  filePrefs: FilePrefs;
   drafts: Record<string, string>;
   /** Counts your choices in the panel, so an automatic one can yield to a later one of yours (T3 Code's revisions). */
   actions: number;
@@ -104,6 +108,7 @@ type Ui = {
   showRoot(id: string): void;
   setDiff(diff?: DiffTarget): void;
   setDiffPrefs(prefs: Partial<DiffPrefs>): void;
+  setFilePrefs(prefs: Partial<FilePrefs>): void;
   setDraft(key: string, text: string): void;
   setPanel(panel: Partial<Ui["panel"]>): void;
   /** Maximize the panel over the chat, or restore its width (T3 Code's RightPanelMaximizeControl). */
@@ -174,6 +179,7 @@ export const useUi = create<Ui>()(
         closed: [],
         panel: { open: true, width: PANEL_WIDTH },
         diffPrefs: { layout: "stacked", wrap: false, tree: false },
+        filePrefs: { wrap: false, explorer: true },
         drafts: {},
         setOrg: (org) => set({ org }),
         setTheme: (theme) => set({ theme }),
@@ -257,6 +263,7 @@ export const useUi = create<Ui>()(
           }),
         setDiff: (diff) => update(() => ({ diff })),
         setDiffPrefs: (prefs) => set((s) => ({ diffPrefs: { ...s.diffPrefs, ...prefs } })),
+        setFilePrefs: (prefs) => set((s) => ({ filePrefs: { ...s.filePrefs, ...prefs } })),
         // A width is how you like the panel, not a choice of what it shows.
         // Hiding it restores its width, as T3 Code's toggle does.
         setPanel: (panel) =>
@@ -286,6 +293,7 @@ export const useUi = create<Ui>()(
           ]),
         ),
         diffPrefs: s.diffPrefs,
+        filePrefs: s.filePrefs,
         drafts: s.drafts,
       }),
       // A reload outside a thread shows the panel as it was left there; a thread's page shows its own.
