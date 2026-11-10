@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { Approval } from "@/api/types";
 import { useDrafts } from "@/lib/drafts";
 import { useUi } from "@/lib/store";
+import * as terminals from "@/lib/terminals";
 import { FakeEventSource, fakeApi, machine, renderApp, signedIn, thread } from "@/test/fake-api";
 
 const entries = {
@@ -441,4 +442,33 @@ test("⌘F finds in the thread: the count, next and previous, Escape to close", 
   expect(within(bar).getByRole("button", { name: "Next match" })).toBeDisabled();
   fireEvent.keyDown(input, { key: "Escape" });
   expect(screen.queryByRole("search", { name: "Find in thread" })).not.toBeInTheDocument();
+});
+
+/** The thread with an answer that has a shell block, and its machines. */
+function withShellBlock(machines: ReturnType<typeof machine>[]) {
+  const answer = { role: "assistant", content: [{ type: "text", text: "Run it:\n\n```bash\npnpm test\n```" }] };
+  fakeApi({
+    ...signedIn,
+    "GET /v1/threads/:id": thread(),
+    "GET /v1/threads/:id/entries": { ...entries, entries: [{ conversation_id: 1, entry: { id: 5, kind: "pi.assistant", model: [answer] } }, ...entries.entries] },
+    "GET /v1/machines": (c: { query: URLSearchParams }) => (c.query.get("thread") ? machines : []),
+  });
+}
+
+test("a shell block in an answer runs in the running machine's terminal", async () => {
+  withShellBlock([machine()]);
+  const run = vi.spyOn(terminals, "runInTerminal").mockImplementation(() => {});
+  renderApp("/projects/p1/threads/t1");
+  await screen.findByRole("button", { name: /auth-repro.*running on cp1/ });
+  fireEvent.click(await screen.findByRole("button", { name: "Run in terminal" }));
+  expect(run).toHaveBeenCalledWith("t1", "m1", "pnpm test");
+  expect(useUi.getState().inspector).toMatchObject({ tab: "term", machine: "m1" });
+  run.mockRestore();
+});
+
+test("with no running machine, shell blocks have nowhere to run", async () => {
+  withShellBlock([machine({ state: "stopped" })]);
+  renderApp("/projects/p1/threads/t1");
+  expect(await screen.findByRole("button", { name: "Copy code" })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Run in terminal" })).not.toBeInTheDocument();
 });

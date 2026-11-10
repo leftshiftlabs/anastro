@@ -1,29 +1,60 @@
-import { CheckIcon, CopyIcon } from "lucide-react";
-import { lazy, memo, Suspense, useState } from "react";
+import { CheckIcon, CopyIcon, PlayIcon } from "lucide-react";
+import { createContext, lazy, memo, Suspense, use, useState } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { cn } from "@/lib/utils";
 
-/** A fenced block, with its language and a copy button (T3 Code's MarkdownCodeBlock). */
-function CodeBlock({ language, code }: { language?: string; code: string }) {
+/** Where a shell block's command runs, if anywhere. */
+const RunContext = createContext<((command: string) => void) | undefined>(undefined);
+
+/**
+ * A block you can run in a terminal, as T3 Code decides: a finished shell
+ * block of one line, not continued, with nothing invisible in it that would
+ * make what runs differ from what shows. Its command, or null.
+ */
+export function runnableCommand(language: string | undefined, code: string): string | null {
+  const command = code.trim();
+  if (!/^(?:sh|bash|zsh|fish|shell|powershell|pwsh)$/.test(language ?? "")) return null;
+  if (!code.endsWith("\n") || !command || command.endsWith("\\")) return null;
+  return /[\p{Cc}\p{Cf}]/u.test(code.slice(0, -1)) ? null : command;
+}
+
+/** A fenced block, with its language and a copy button, and for a shell command "Run in terminal" (T3 Code's MarkdownCodeBlock). */
+function CodeBlock({ language, code, raw }: { language?: string; code: string; raw: string }) {
   const [copied, setCopied] = useState(false);
+  const run = use(RunContext);
+  const command = run ? runnableCommand(language, raw) : null;
   return (
     <div className="group/code relative my-3 overflow-hidden rounded-lg border border-border/70 bg-secondary dark:bg-input/32">
       <div data-find-ignore className="flex h-8 items-center justify-between border-b border-border/60 px-3 text-2xs text-muted-foreground">
         <span className="font-mono">{language ?? "text"}</span>
-        <button
-          type="button"
-          aria-label="Copy code"
-          className="inline-flex items-center gap-1 rounded-sm px-1 opacity-0 transition-opacity group-hover/code:opacity-100 hover:text-foreground focus-visible:opacity-100"
-          onClick={() => {
-            void navigator.clipboard?.writeText(code);
-            setCopied(true);
-            setTimeout(() => setCopied(false), 1500);
-          }}
-        >
-          {copied ? <CheckIcon className="size-3" /> : <CopyIcon className="size-3" />}
-          {copied ? "Copied" : "Copy"}
-        </button>
+        <span className="flex items-center gap-1">
+          {command && run && (
+            <button
+              type="button"
+              aria-label="Run in terminal"
+              title="Run in terminal"
+              className="inline-flex items-center gap-1 rounded-sm px-1 opacity-0 transition-opacity group-hover/code:opacity-100 hover:text-foreground focus-visible:opacity-100"
+              onClick={() => run(command)}
+            >
+              <PlayIcon className="size-3" />
+              Run
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label="Copy code"
+            className="inline-flex items-center gap-1 rounded-sm px-1 opacity-0 transition-opacity group-hover/code:opacity-100 hover:text-foreground focus-visible:opacity-100"
+            onClick={() => {
+              void navigator.clipboard?.writeText(code);
+              setCopied(true);
+              setTimeout(() => setCopied(false), 1500);
+            }}
+          >
+            {copied ? <CheckIcon className="size-3" /> : <CopyIcon className="size-3" />}
+            {copied ? "Copied" : "Copy"}
+          </button>
+        </span>
       </div>
       <Suspense
         fallback={
@@ -53,7 +84,7 @@ const components: Components = {
     const text = String(children ?? "");
     const language = /language-([\w-]+)/.exec(className ?? "")?.[1];
     // Fenced blocks end in a newline, or name a language; anything else is inline.
-    if (language || text.includes("\n")) return <CodeBlock language={language} code={text.replace(/\n$/, "")} />;
+    if (language || text.includes("\n")) return <CodeBlock language={language} code={text.replace(/\n$/, "")} raw={text} />;
     return (
       <code className="rounded-md border border-border/60 bg-secondary px-1 py-px font-mono text-[0.85em] dark:bg-input/32">
         {children}
@@ -74,8 +105,8 @@ const components: Components = {
   td: ({ children }) => <td className="border-b border-border/60 px-3 py-1.5 align-top">{children}</td>,
 };
 
-/** The agent's answers, as markdown (T3 Code's ChatMarkdown, without its extras). */
-export const Markdown = memo(function Markdown({ text, streaming }: { text: string; streaming?: boolean }) {
+/** The agent's answers, as markdown (T3 Code's ChatMarkdown, without its extras); `onRun` runs a shell block's command, once it's finished. */
+export const Markdown = memo(function Markdown({ text, streaming, onRun }: { text: string; streaming?: boolean; onRun?(command: string): void }) {
   return (
     <div
       className={cn(
@@ -88,9 +119,11 @@ export const Markdown = memo(function Markdown({ text, streaming }: { text: stri
         streaming && "[&>*:last-child]:after:ms-0.5 [&>*:last-child]:after:animate-pulse [&>*:last-child]:after:content-['▍']",
       )}
     >
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
-        {text}
-      </ReactMarkdown>
+      <RunContext value={streaming ? undefined : onRun}>
+        <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+          {text}
+        </ReactMarkdown>
+      </RunContext>
     </div>
   );
 });

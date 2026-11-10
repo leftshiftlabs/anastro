@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
 import { useUi } from "@/lib/store";
+import { runInTerminal } from "@/lib/terminals";
 import { fakeApi, machine } from "@/test/fake-api";
 import { Inspector } from "./inspector";
 import { Terminal, terminalUrl } from "./terminal";
@@ -157,6 +158,21 @@ test("draws in the --terminal-* colors and follows the app's theme", async () =>
   expect((term.created?.theme as Record<string, string>).background).toBe("rgb(0, 0, 0)");
   act(() => useUi.setState({ theme: "light" }));
   await waitFor(() => expect((term.options.theme as Record<string, string> | undefined)?.background).toBe("rgb(252, 252, 252)"));
+});
+
+test("a command run before the shell starts or connects is typed once it does", () => {
+  useUi.getState().showThread("t9");
+  runInTerminal("t9", "m1", "pnpm test");
+  render(<Terminal machine="m1" thread="t9" />);
+  const ws = FakeSocket.last;
+  expect(ws.sent).toHaveLength(0);
+  opened(ws);
+  const typed = () => ws.sent.filter((d) => typeof d !== "string").map((d) => new TextDecoder().decode(d as Uint8Array));
+  expect(typed()).toEqual(["pnpm test\r"]);
+  // Connected, straight away.
+  runInTerminal("t9", "m1", "ls");
+  expect(typed()).toEqual(["pnpm test\r", "ls\r"]);
+  act(() => useUi.getState().showThread(undefined));
 });
 
 test("uses wss behind HTTPS", () => {

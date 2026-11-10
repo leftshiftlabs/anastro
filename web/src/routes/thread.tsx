@@ -17,7 +17,7 @@ import {
   RotateCwIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { useMachineAction } from "@/api/machines";
 import { entriesQuery, machinesQuery, projectsQuery, threadQuery } from "@/api/queries";
@@ -42,7 +42,7 @@ import { useProactiveDiff } from "@/lib/proactive-diff";
 import { useDrafts } from "@/lib/drafts";
 import { mod } from "@/lib/shortcuts";
 import { useUi } from "@/lib/store";
-import { closeTerminals } from "@/lib/terminals";
+import { closeTerminals, runInTerminal } from "@/lib/terminals";
 import { editDraft, type Row, rows as toRows } from "@/lib/turns";
 import { cn } from "@/lib/utils";
 
@@ -109,6 +109,17 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     const shown = useUi.getState().inspector.machine;
     closeTerminals((thread, machine) => thread !== threadId || running.has(machine) || machine === shown);
   }, [machines.data, attached, threadId]);
+  // A shell block in an answer runs in the terminal of the machine shown, or else the first running one (T3 Code's run in terminal).
+  const inspect = useUi((s) => s.inspect);
+  const runOn = (attached.find((m) => m.id === inspector.machine && m.state === "running") ?? attached.find((m) => m.state === "running"))?.id;
+  const runCommand = useCallback(
+    (command: string) => {
+      if (!runOn) return;
+      runInTerminal(threadId, runOn, command);
+      inspect("term", runOn);
+    },
+    [threadId, runOn, inspect],
+  );
 
   // When it started working, for "Working for 12s".
   const status = detail.data?.thread.status;
@@ -252,6 +263,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
         editable: (entry: number) => before(entry) > 0,
         fork: (entry: number) => fork.mutate(entry),
         openDiff,
+        ...(runOn && { runInTerminal: runCommand }),
       };
 
   return (

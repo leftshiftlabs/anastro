@@ -62,6 +62,8 @@ export type EntryActions = {
   openDiff?(call: ToolCall): void;
   /** Open what a turn changed on a machine in the diff panel, at a file. */
   openTurnDiff?(change: TurnChange, path?: string): void;
+  /** Run a shell block's command from an answer in a machine's terminal. */
+  runInTerminal?(command: string): void;
 };
 
 type Props = EntryActions & {
@@ -285,7 +287,7 @@ function RowView({
       return (
         <div className="min-w-0 px-1 py-0.5">
           <div {...{ [FIND_TEXT]: "" }}>
-            <Markdown text={row.text || (row.streaming ? "" : "(empty response)")} streaming={row.streaming} />
+            <Markdown text={row.text || (row.streaming ? "" : "(empty response)")} streaming={row.streaming} onRun={actions.runInTerminal} />
           </div>
           {changes?.map((c) => (
             <ChangedFiles

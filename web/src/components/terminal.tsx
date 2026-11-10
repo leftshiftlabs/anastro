@@ -110,10 +110,21 @@ class Session {
     ws.onopen = () => {
       this.set("open");
       this.resize();
+      if (this.queued) ws.send(this.encoder.encode(this.queued));
+      this.queued = "";
       if (this.host.isConnected) this.term.focus();
     };
     ws.onmessage = (e) => this.term.write(typeof e.data === "string" ? e.data : new Uint8Array(e.data as ArrayBuffer));
     ws.onclose = () => this.set("closed");
+  }
+
+  /** Keystrokes typed before the shell connected. */
+  private queued = "";
+
+  /** Send keystrokes, as if typed: now, or once it's connected. */
+  type(input: string) {
+    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(this.encoder.encode(input));
+    else this.queued += input;
   }
 
   /** Show it in `parent`, sized to it. */
