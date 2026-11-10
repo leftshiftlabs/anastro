@@ -27,6 +27,8 @@ type Message = {
   timestamp?: number;
   /** An answer's time from `timestamp` to its end. */
   durationMs?: number;
+  /** Why an answer ended: `aborted` when you stopped it. */
+  stopReason?: string;
 };
 
 /** What a committing `bash` returns (§14.3). */
@@ -43,7 +45,8 @@ export type ToolCall = {
   args: Record<string, unknown>;
   /** When the model made the call (its answer ended), epoch ms. */
   at?: number;
-  result?: { entry: number; isError: boolean; text: string; details?: unknown };
+  /** `at`: when it came back, epoch ms. */
+  result?: { entry: number; isError: boolean; text: string; details?: unknown; at?: number };
   /** Output so far, while it runs. */
   live?: { status: string; output?: string };
 };
@@ -61,8 +64,18 @@ export type AttachedFile = { name: string; text: string };
 
 export type Item =
   | { kind: "user"; id: number; text: string; images?: string[]; files?: AttachedFile[]; at?: number }
-  /** `at`: when its request started; `done`: when it ended. */
-  | { kind: "assistant"; id: number; text: string; thinking: string; tools: ToolCall[]; streaming?: boolean; at?: number; done?: number }
+  /** `at`: when its request started; `done`: when it ended; `stopped`: you stopped it. */
+  | {
+      kind: "assistant";
+      id: number;
+      text: string;
+      thinking: string;
+      tools: ToolCall[];
+      streaming?: boolean;
+      at?: number;
+      done?: number;
+      stopped?: boolean;
+    }
   | { kind: "approval"; id: number; approval: ApprovalData }
   | { kind: "decision"; id: number; approval: ApprovalData }
   | { kind: "note"; id: number; text: string };
@@ -146,11 +159,12 @@ export function items(entries: RawEntry[], live?: Live): Item[] {
           tools,
           at: m?.timestamp,
           done,
+          ...(m?.stopReason === "aborted" ? { stopped: true } : {}),
         });
         break;
       }
       case "pi.tool-result": {
-        const result = { entry: e.id, isError: !!m?.isError, text: text(m?.content), details: m?.details };
+        const result = { entry: e.id, isError: !!m?.isError, text: text(m?.content), details: m?.details, at: m?.timestamp };
         const call = m?.toolCallId ? byCall.get(m.toolCallId) : undefined;
         if (call) call.result = result;
         else out.push({ kind: "note", id: e.id, text: `${m?.toolName ?? "tool"}: ${result.text}` });

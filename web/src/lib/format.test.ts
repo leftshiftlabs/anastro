@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { fullStamp, stamp } from "./format";
+import { formatDuration, fullStamp, stamp } from "./format";
 
 const clock = (d: Date) => d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
 
@@ -21,4 +21,12 @@ test("the full stamp spells out the date", () => {
   expect(fullStamp(at(1).getTime())).toMatch(/, 1st November 2026$/);
   expect(fullStamp(at(12).getTime())).toMatch(/, 12th November 2026$/);
   expect(fullStamp(at(22).getTime())).toMatch(/, 22nd November 2026$/);
+});
+
+test("a duration reads as T3 Code says it", () => {
+  expect(formatDuration(850)).toBe("850ms");
+  expect(formatDuration(4_240)).toBe("4.2s");
+  expect(formatDuration(12_400)).toBe("12s");
+  expect(formatDuration(62_000)).toBe("1m 2s");
+  expect(formatDuration(3_725_000)).toBe("1h 2m 5s");
 });

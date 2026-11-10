@@ -27,6 +27,22 @@ export function duration(since: string | null | undefined, now = Date.now()): st
   return `${Math.floor(hours / 24)}d ${hours % 24}h`;
 }
 
+/** `850ms`, `4.2s`, `12s`, `1h 2m 5s`: how long something took (T3 Code's formatDuration). */
+export function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "0ms";
+  if (ms < 1_000) return `${Math.max(1, Math.round(ms))}ms`;
+  if (ms < 10_000) {
+    const tenths = Math.round(ms / 100) / 10;
+    return tenths >= 10 ? "10s" : `${tenths.toFixed(1)}s`;
+  }
+  if (ms < 60_000) return `${Math.round(ms / 1_000)}s`;
+  const total = Math.round(ms / 1_000);
+  const hours = Math.floor(total / 3_600);
+  const minutes = Math.floor((total % 3_600) / 60);
+  const seconds = total % 60;
+  return [hours && `${hours}h`, minutes && `${minutes}m`, seconds && `${seconds}s`].filter(Boolean).join(" ");
+}
+
 export function bytes(n: number): string {
   const gib = n / 2 ** 30;
   return gib >= 1 ? `${+gib.toFixed(1)} GiB` : `${Math.round(n / 2 ** 20)} MiB`;

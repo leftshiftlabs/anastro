@@ -49,6 +49,30 @@ test("user rows, answers, work rows and folds say when they happened", async () 
   expect(await screen.findByText(fullStamp(t(1)))).toBeInTheDocument();
 });
 
+test("a finished turn's work folds behind how long it took, until you open it", () => {
+  const turn: Row[] = [
+    { kind: "user", id: "u", entry: 1, text: "fix it", images: [], files: [], at: 1_000 },
+    { kind: "work", id: "w", entry: 2, live: false, entries: [{ kind: "tool", id: "t", entry: 2, call }] },
+    { kind: "text", id: "a", entry: 4, text: "Fixed.", streaming: false, at: 9_000 },
+  ];
+  const { rerender } = renderTimeline(turn);
+  const fold = screen.getByRole("button", { name: "Worked for 8.0s" });
+  expect(fold).toHaveAttribute("aria-expanded", "false");
+  expect(screen.queryByRole("button", { name: "pnpm test" })).not.toBeInTheDocument();
+  expect(screen.getByText("Fixed.")).toBeInTheDocument();
+  fireEvent.click(fold);
+  expect(fold).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByRole("button", { name: "pnpm test" })).toBeInTheDocument();
+
+  // Still going: nothing folds.
+  rerender(
+    <TooltipProvider delay={0}>
+      <Timeline rows={turn} pending={[]} active />
+    </TooltipProvider>,
+  );
+  expect(screen.queryByRole("button", { name: /Worked for/ })).not.toBeInTheDocument();
+});
+
 test("a long message folds until you ask for all of it", () => {
   const long = Array.from({ length: 12 }, (_, i) => `line ${i + 1}`).join("\n");
   renderTimeline([

@@ -216,6 +216,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
           pending={d.pending_approvals}
           decide={(approval, decision, remember) => decide.mutate({ approval, decision, remember })}
           workingSince={status && busy(status) && t.status !== "waiting" ? since.current : undefined}
+          active={busy(t.status) || t.status === "failed"}
           {...actions}
           before={
             <>

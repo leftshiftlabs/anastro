@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { Item, ToolCall } from "./entries";
-import { rows, summary, type WorkEntry } from "./turns";
+import { rows, summary, turnFolds, type WorkEntry } from "./turns";
 
 const bash = (id: string, command: string, done = true): ToolCall => ({
   callId: id,
@@ -39,4 +39,31 @@ test("a folded group says what it did", () => {
   expect(summary([tool("bash"), tool("bash"), tool("bash")])).toBe("Ran 3 commands");
   expect(summary([tool("machine_create"), tool("bash")])).toBe("Created a machine, ran a command");
   expect(summary([{ kind: "thinking", id: "t", entry: 0, text: "", live: false }])).toBe("Thought");
+});
+
+const turn = (id: number, extra: Partial<Extract<Item, { kind: "assistant" }>> = {}): Item[] => [
+  { kind: "user", id, text: "go", at: 10_000 },
+  { kind: "assistant", id: id + 1, text: "", thinking: "plan", tools: [{ ...bash(`c${id}`, "make"), result: { entry: id + 2, isError: false, text: "", at: 14_000 } }] },
+  { kind: "assistant", id: id + 3, text: "Done.", thinking: "", tools: [], done: 22_400, ...extra },
+];
+
+test("a finished turn folds all but its answer into how long it worked", () => {
+  const out = rows([...turn(1), ...turn(10)], false);
+  const folds = turnFolds(out, false);
+  expect([...folds.keys()]).toEqual(["work-think-2", "work-think-11"]);
+  const fold = folds.get("work-think-2")!;
+  expect(fold).toMatchObject({ turn: "user-1", label: "Worked for 12s", at: 10_000 });
+  expect([...fold.hidden]).toEqual(["work-think-2"]);
+  // The last turn stays open while it's still going.
+  expect([...turnFolds(out, true).keys()]).toEqual(["work-think-2"]);
+});
+
+test("a turn you stopped says so, and one with only an answer doesn't fold", () => {
+  const stopped = rows(turn(1, { stopped: true }), false);
+  expect(turnFolds(stopped, false).get("work-think-2")?.label).toBe("You stopped after 12s");
+  const plain = rows([{ kind: "user", id: 1, text: "hi" }, { kind: "assistant", id: 2, text: "hello", thinking: "", tools: [] }], false);
+  expect(turnFolds(plain, false).size).toBe(0);
+  // Without times there's nothing to count.
+  const untimed = rows(turn(1).map((i) => (i.kind === "user" ? { ...i, at: undefined } : i)), false);
+  expect(turnFolds(untimed, false).get("work-think-2")?.label).toBe("Worked");
 });

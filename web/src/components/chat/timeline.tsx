@@ -2,6 +2,8 @@ import {
   ArrowDownIcon,
   BrainIcon,
   CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   CopyIcon,
   DownloadIcon,
   FileDiffIcon,
@@ -16,11 +18,11 @@ import {
   WrenchIcon,
   XIcon,
 } from "lucide-react";
-import { type KeyboardEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, type KeyboardEvent, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Approval } from "@/api/types";
 import { type AttachedFile, bashDetails, type ToolCall } from "@/lib/entries";
 import { fullStamp, stamp } from "@/lib/format";
-import { at, type Row, summary, type WorkEntry, failed } from "@/lib/turns";
+import { at, type Row, summary, type TurnFold, turnFolds, type WorkEntry, failed } from "@/lib/turns";
 import { cn } from "@/lib/utils";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -44,6 +46,8 @@ type Props = EntryActions & {
   decide?(approval: Approval, decision: "approve" | "deny", remember: boolean): void;
   /** Since when the thread has been working, for "Working for 12s". */
   workingSince?: number;
+  /** The last turn is still going (working, waiting or failed), so it doesn't fold. */
+  active?: boolean;
   /** Above the rows: older entries, side branches. */
   before?: ReactNode;
   /** Below the rows: approvals not in the log yet, failures, queued messages. */
@@ -53,12 +57,25 @@ type Props = EntryActions & {
 const AT_BOTTOM_PX = 48;
 
 /** The thread's log as T3 Code draws a chat (§15.2), following the newest while you're at the bottom. */
-export function Timeline({ rows, pending, decide, workingSince, before, after, ...actions }: Props) {
+export function Timeline({ rows, pending, decide, workingSince, active = false, before, after, ...actions }: Props) {
   const scroller = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
   const [showJump, setShowJump] = useState(false);
   const userRows = useRef(new Map<string, HTMLElement>());
   const [current, setCurrent] = useState<number | null>(null);
+  const folds = useMemo(() => turnFolds(rows, active), [rows, active]);
+  const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set());
+  const collapsed = new Set<string>();
+  for (const f of folds.values()) if (!unfolded.has(f.turn)) for (const id of f.hidden) collapsed.add(id);
+  const toggleFold = (turn: string) => {
+    // Opening a fold at the bottom shouldn't scroll it away.
+    atBottom.current = false;
+    setUnfolded((s) => {
+      const next = new Set(s);
+      if (!next.delete(turn)) next.add(turn);
+      return next;
+    });
+  };
 
   // Follow new output while you're at the bottom; leave the page where it is while you read back.
   useLayoutEffect(() => {
@@ -100,22 +117,33 @@ export function Timeline({ rows, pending, decide, workingSince, before, after, .
         <div className="mx-auto w-full max-w-(--chat-content-max-width) px-5 pt-6 pb-8">
           {before}
           <ol className="flex flex-col gap-4">
-            {rows.map((row) => (
-              <li
-                key={row.id}
-                className="group/row relative"
-                ref={
-                  row.kind === "user"
-                    ? (node) => {
-                        if (node) userRows.current.set(row.id, node);
-                        else userRows.current.delete(row.id);
+            {rows.map((row) => {
+              const fold = folds.get(row.id);
+              return (
+                <Fragment key={row.id}>
+                  {fold && (
+                    <li>
+                      <TurnFoldRow fold={fold} expanded={unfolded.has(fold.turn)} onToggle={() => toggleFold(fold.turn)} />
+                    </li>
+                  )}
+                  {!collapsed.has(row.id) && (
+                    <li
+                      className="group/row relative"
+                      ref={
+                        row.kind === "user"
+                          ? (node) => {
+                              if (node) userRows.current.set(row.id, node);
+                              else userRows.current.delete(row.id);
+                            }
+                          : undefined
                       }
-                    : undefined
-                }
-              >
-                <RowView row={row} open={open} decide={decide} actions={actions} />
-              </li>
-            ))}
+                    >
+                      <RowView row={row} open={open} decide={decide} actions={actions} />
+                    </li>
+                  )}
+                </Fragment>
+              );
+            })}
           </ol>
           {workingSince !== undefined && <Working since={workingSince} />}
           {after}
@@ -329,13 +357,35 @@ function Stamp({ at, className }: { at: number; className?: string }) {
 }
 
 /** A work row's stamp: out of the way until you hover or focus the row. */
-function RowStamp({ at }: { at: number | undefined }) {
+function RowStamp({ at, className }: { at: number | undefined; className?: string }) {
   if (at === undefined) return null;
   return (
     <Stamp
       at={at}
-      className="pointer-events-none absolute me-1 shrink-0 rounded-md whitespace-nowrap opacity-0 group-hover/timeline-row:pointer-events-auto group-hover/timeline-row:static group-hover/timeline-row:opacity-100 group-focus-within/timeline-row:pointer-events-auto group-focus-within/timeline-row:static group-focus-within/timeline-row:opacity-100"
+      className={cn(
+        "pointer-events-none absolute me-1 shrink-0 rounded-md whitespace-nowrap opacity-0 group-hover/timeline-row:pointer-events-auto group-hover/timeline-row:static group-hover/timeline-row:opacity-100 group-focus-within/timeline-row:pointer-events-auto group-focus-within/timeline-row:static group-focus-within/timeline-row:opacity-100",
+        className,
+      )}
     />
+  );
+}
+
+/** A finished turn's work, folded: "Worked for 12s", opening to show it (T3 Code's turn fold). */
+function TurnFoldRow({ fold, expanded, onToggle }: { fold: TurnFold; expanded: boolean; onToggle(): void }) {
+  const Chevron = expanded ? ChevronDownIcon : ChevronRightIcon;
+  return (
+    <div className="group/timeline-row relative flex items-center gap-1 border-b border-border/60 pt-1 pe-0.5 pb-2">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={onToggle}
+        className="flex cursor-pointer items-center gap-1 rounded-md px-1 text-sm leading-relaxed text-muted-foreground tabular-nums transition-colors select-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:outline-none focus-visible:ring-inset"
+      >
+        <span>{fold.label}</span>
+        <Chevron className="size-3.5" />
+      </button>
+      <RowStamp at={fold.at} className="ms-auto" />
+    </div>
   );
 }
 
