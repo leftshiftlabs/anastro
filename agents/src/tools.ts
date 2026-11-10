@@ -30,9 +30,9 @@ export type ToolDeps = {
   allowRules(project: string): Promise<AllowRule[]>;
 };
 
-const text = (t: string, isError = false): ToolExecutionResult => ({ output: [{ type: "text", text: t }], isError });
+export const text = (t: string, isError = false): ToolExecutionResult => ({ output: [{ type: "text", text: t }], isError });
 
-class ToolError extends Error {}
+export class ToolError extends Error {}
 
 function headers(info: ThreadInfo, api: ToolExecutionApi) {
   return {
@@ -41,7 +41,7 @@ function headers(info: ThreadInfo, api: ToolExecutionApi) {
   };
 }
 
-async function unwrap<T>(res: { data?: T; error?: unknown; response: Response }): Promise<T> {
+export async function unwrap<T>(res: { data?: T; error?: unknown; response: Response }): Promise<T> {
   if (res.error !== undefined || res.data === undefined) {
     const detail =
       typeof res.error === "object" && res.error !== null && "detail" in res.error
@@ -94,7 +94,7 @@ type Gate = { tool: string; summary: string; args: JsonObject; subject: string }
  * In supervised mode, ask a person first unless a project rule allows it. Returns an error result when denied,
  * `undefined` to go ahead.
  */
-async function gate(deps: ToolDeps, info: ThreadInfo, api: ToolExecutionApi, context: Context, g: Gate) {
+export async function gate(deps: ToolDeps, info: ThreadInfo, api: ToolExecutionApi, context: Context, g: Gate) {
   if (info.access === "full") return undefined;
   if (allowed(await deps.allowRules(info.project), g.tool, g.subject)) return undefined;
   const decision = await requestApproval(api, context, { tool: g.tool, summary: g.summary, args: g.args });

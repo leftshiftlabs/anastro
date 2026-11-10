@@ -23,6 +23,7 @@ import {
   type EntryRecord,
   type InboxState,
   type LiveState,
+  type Registry,
   type Report,
   type SubmissionId,
   type UserInput,
@@ -34,7 +35,8 @@ import type { Sql } from "./db";
 import { claim, LEASE_TTL_MS, orphaned, release, renew } from "./leases";
 import { gatewayProvider, providerId } from "./models";
 import { PostgresStorage, type Fence } from "./storage";
-import { machineTools, MACHINES_PROMPT, type ThreadInfo } from "./tools";
+import { listTools, MCP_TOOLS_TTL_MS, mcpTools, toolsKey } from "./mcp";
+import { machineTools, MACHINES_PROMPT, type ThreadInfo, type ToolDeps } from "./tools";
 
 export type ThreadStatus = "idle" | "running" | "waiting" | "failed" | "archived";
 export type Access = "supervised" | "full";
@@ -124,12 +126,17 @@ class OpenSession {
   renewTimer: ReturnType<typeof setInterval> | undefined;
   lastBusy = Date.now();
   closed = false;
+  /** The MCP tools installed (§19.9), and when they were last asked for. */
+  mcpKey = "";
+  mcpAt = 0;
 
   constructor(
     readonly id: string,
     readonly harness: Harness,
     readonly models: MutableModels,
     readonly fence: Fence,
+    readonly registry: Registry,
+    readonly deps: ToolDeps,
   ) {}
 
   add(row: Row) {
@@ -227,17 +234,16 @@ export class Host {
     const models = createModels();
     let session!: OpenSession;
     const registry = createRegistry();
-    registry.install(
-      machineTools({
-        thread: (conversationId) => {
-          const thread = session.byConversation.get(conversationId);
-          const row = thread === undefined ? undefined : session.threads.get(thread);
-          return row && ({ thread: row.thread_id, project: row.project_id, access: row.access } satisfies ThreadInfo);
-        },
-        cluster: (thread) => this.opts.cluster(thread),
-        allowRules: (project) => (this.opts.allowRules ?? ((p) => allowRules(sql, p)))(project),
-      }),
-    );
+    const deps: ToolDeps = {
+      thread: (conversationId) => {
+        const thread = session.byConversation.get(conversationId);
+        const row = thread === undefined ? undefined : session.threads.get(thread);
+        return row && ({ thread: row.thread_id, project: row.project_id, access: row.access } satisfies ThreadInfo);
+      },
+      cluster: (thread) => this.opts.cluster(thread),
+      allowRules: (project) => (this.opts.allowRules ?? ((p) => allowRules(sql, p)))(project),
+    };
+    registry.install(machineTools(deps));
     registry.install(defineExtension({ name: "anastro", sections: [section("anastro", () => MACHINES_PROMPT, { tag: false })] }));
     const harness = await Harness.open(
       storage,
@@ -253,7 +259,7 @@ export class Host {
       },
       context,
     );
-    session = new OpenSession(id, harness, models, fence);
+    session = new OpenSession(id, harness, models, fence, registry, deps);
     for (const row of await sql<Row[]>`
       select thread_id, session_id, conversation_id, project_id, access, model, status
       from pi.threads where session_id = ${id}`) {
@@ -270,8 +276,24 @@ export class Host {
       Math.max(1_000, Math.floor(ttl / 4)),
     );
     void harness.closed.then(() => void this.closeSession(id, false));
+    await this.refreshMcp(session, true);
     harness.resume();
     return session;
+  }
+
+  /**
+   * Install the MCP tools the session's threads can use now (§19.9), asking apid at most once a minute unless `force`.
+   * A call the model makes meanwhile to a tool that went away gets an error result.
+   */
+  private async refreshMcp(session: OpenSession, force = false) {
+    if (!force && Date.now() - session.mcpAt < MCP_TOOLS_TTL_MS) return;
+    session.mcpAt = Date.now();
+    const threads = [...session.threads.values()].filter((r) => r.status !== "archived");
+    const tools = await listTools(threads.map((r) => ({ thread: r.thread_id, cluster: this.opts.cluster(r.thread_id) })));
+    const key = toolsKey(tools);
+    if (key === session.mcpKey) return;
+    session.mcpKey = key;
+    session.registry.install(mcpTools(tools, session.deps));
   }
 
   /** A thread's model provider, and a watch that keeps its status current. */
@@ -483,6 +505,7 @@ export class Host {
         values (${row.thread_id}, ${sessionId}, ${root.id}, ${row.project_id}, ${row.access}, ${model})`;
       session.add(row);
       this.register(session, row);
+      await this.refreshMcp(session, true);
     }
     if (req.message !== undefined || req.attachments !== undefined) {
       await this.submit(req.thread_id, {
@@ -535,6 +558,7 @@ export class Host {
     this.notArchived(row);
     const conversation = await this.conversation(session, row);
     if (req.model !== undefined) await this.switchModel(session, row, conversation, req.model);
+    await this.refreshMcp(session);
     // A follow-up may wait in the inbox: note what its queue entry shows first, under its request ID.
     const requestId = req.request_id ?? (req.mode === "queue" ? crypto.randomUUID() : undefined);
     if (req.mode === "queue") {
