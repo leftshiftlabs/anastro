@@ -2,11 +2,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import {
   ArchiveIcon,
-  ArrowUpIcon,
   ChevronDownIcon,
   CircleAlertIcon,
-  Clock3Icon,
-  FileIcon,
   FolderIcon,
   GitForkIcon,
   HashIcon,
@@ -24,9 +21,10 @@ import { entriesQuery, machinesQuery, projectsQuery, threadQuery } from "@/api/q
 import { entryId, loadOlder, useThreadEvents } from "@/api/threads";
 import type { Approval, Branch, Machine, QueuedMessage, ThreadDetail } from "@/api/types";
 import { type Access, AccessPicker } from "@/components/chat/access-picker";
-import { ChatDropZone, Composer, type Message } from "@/components/chat/composer";
-import { ThreadFindBar } from "@/components/chat/thread-find-bar";
 import { ApprovalPanel } from "@/components/chat/approval-panel";
+import { ChatDropZone, Composer, type Message } from "@/components/chat/composer";
+import { QueuedMessages, type QueuedMessagesHandle } from "@/components/chat/queued-messages";
+import { ThreadFindBar } from "@/components/chat/thread-find-bar";
 import { Timeline, type TimelineHandle } from "@/components/chat/timeline";
 import { ConfirmDialog } from "@/components/confirm";
 import { MachineChip, ResumingBanner } from "@/components/machine";
@@ -43,7 +41,7 @@ import { onFindRequest, stepFindIndex } from "@/lib/find";
 import { ago } from "@/lib/format";
 import { useProactiveDiff } from "@/lib/proactive-diff";
 import { useDrafts } from "@/lib/drafts";
-import { mod } from "@/lib/shortcuts";
+import { ALT, MOD, mod, SHIFT } from "@/lib/shortcuts";
 import { useUi } from "@/lib/store";
 import { closeTerminals, runInTerminal } from "@/lib/terminals";
 import { editDraft, type Row, rows as toRows } from "@/lib/turns";
@@ -137,7 +135,79 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   };
   const failed = (what: string) => (e: Error) => notify(`${what}: ${e.message}`);
 
+  // Editing a queued message (T3 Code's queued-run edit): the composer takes a draft of its own, so the thread's
+  // stays as it was, with the attachments the message keeps, by their index in it.
+  const [editing, setEditing] = useState<{ thread: string; q: QueuedMessage; keep: number[] } | null>(null);
+  const edit = editing?.thread === threadId ? editing : null;
+  const draftKey = edit ? `queued-edit:${threadId}:${edit.q.id}` : threadId;
+  const queue = useRef<QueuedMessagesHandle>(null);
+  const beginEdit = (q: QueuedMessage) => {
+    const key = `queued-edit:${threadId}:${q.id}`;
+    setDraft(key, q.message);
+    setFiles(key, []);
+    setEditing({ thread: threadId, q, keep: q.attachments.map((_, i) => i) });
+  };
+  const endEdit = () => {
+    if (!edit) return;
+    setDraft(draftKey, "");
+    setFiles(draftKey, []);
+    setEditing(null);
+  };
+  const queued = detail.data?.queued;
+  // It started before you saved: what you wrote goes back to the thread's own draft, where it isn't lost.
+  useEffect(() => {
+    if (!edit || !queued || queued.some((q) => q.id === edit.q.id)) return;
+    const key = `queued-edit:${threadId}:${edit.q.id}`;
+    const text = useUi.getState().drafts[key] ?? "";
+    const files = useDrafts.getState().files[key] ?? [];
+    if ((text.trim() && text !== edit.q.message) || files.length) {
+      const mine = useUi.getState().drafts[threadId] ?? "";
+      setDraft(threadId, mine.trim() ? `${mine}\n\n${text}` : text);
+      setFiles(threadId, (have) => [...have, ...files]);
+      notify("The queued message started before your edit was saved; the edit is back in the composer.");
+    }
+    setDraft(key, "");
+    setFiles(key, []);
+    setEditing(null);
+  }, [edit, queued, threadId, setDraft, setFiles]);
+  const queueOp = async (op: Promise<ThreadDetail | unknown>, what: string) => {
+    try {
+      const d = await op;
+      if (d && typeof d === "object" && "queued" in d) qc.setQueryData(["thread", threadId], d as ThreadDetail);
+      else refresh();
+    } catch (e) {
+      notify(`${what}: ${(e as Error).message}`);
+    }
+  };
+  const queuePath = (q: QueuedMessage) => ({ params: { path: { id: threadId, queued: q.id } } });
+  // T3 Code's thread.steerQueuedMessage: ⌘⇧Enter, unless a terminal has the keys.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Enter" || !mod(e) || !e.shiftKey || e.altKey || e.isComposing) return;
+      if (e.target instanceof Element && e.target.closest(".xterm")) return;
+      if (queue.current?.steerNext(e.repeat)) e.preventDefault();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, []);
+
   const send = (m: Message) => {
+    if (edit) {
+      const update = call(
+        api.PATCH("/v1/threads/{id}/queue/{queued}", {
+          ...queuePath(edit.q),
+          body: {
+            message: m.text,
+            keep_attachments: edit.keep,
+            ...(m.attachments.length ? { attachments: m.attachments.map(({ name, media_type, data }) => ({ name, media_type, data })) } : {}),
+          },
+        }),
+      );
+      return update.then((d) => {
+        qc.setQueryData(["thread", threadId], d);
+        setEditing(null);
+      });
+    }
     const path = { id: threadId };
     const request_id = crypto.randomUUID();
     const extra = {
@@ -303,7 +373,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
           <PanelRightIcon />
         </HeaderAction>
       </header>
-      <ChatDropZone draftKey={threadId} disabled={archived}>
+      <ChatDropZone draftKey={draftKey} disabled={archived}>
         <ResumingBanner machines={attached} />
         <div className="relative flex min-h-0 flex-1 flex-col">
           {t.status === "failed" && d.run_failure && <RunFailureBanner threadId={threadId} failure={d.run_failure} />}
@@ -361,7 +431,6 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
                       The model call failed, retrying {ago(live.generation.retry.at)}: {live.generation.retry.error}
                     </p>
                   )}
-                  {d.queued.length > 0 && <Queue threadId={threadId} queued={d.queued} />}
                 </div>
               }
             />
@@ -369,7 +438,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
         </div>
         {!archived && (
           <Composer
-            draftKey={threadId}
+            draftKey={draftKey}
             running={busy(t.status)}
             model={model ?? t.model ?? null}
             onModel={setModel}
@@ -378,12 +447,38 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
             history={history}
             onPageScroll={(key) => timeline.current?.page(key)}
             footer={<AccessPicker access={t.access} onAccess={(access) => access !== t.access && update.mutate({ access })} />}
+            editing={
+              edit
+                ? {
+                    attachments: edit.keep.map((i) => edit.q.attachments[i]),
+                    onRemoveAttachment: (at) => setEditing({ ...edit, keep: edit.keep.filter((_, j) => j !== at) }),
+                  }
+                : undefined
+            }
+            onEditQueued={() => queue.current?.editLatest(false) ?? false}
             banners={
-              <ApprovalPanel
-                pending={pendingApprovals}
-                deciding={decide.isPending}
-                decide={(approval, decision, remember) => decide.mutate({ approval, decision, remember })}
-              />
+              <>
+                <QueuedMessages
+                  ref={queue}
+                  queued={d.queued}
+                  editing={edit?.q.id ?? null}
+                  canSteer={busy(t.status)}
+                  steerShortcut={`${MOD}${SHIFT}↵`}
+                  editShortcut={`${ALT}↑`}
+                  onEdit={beginEdit}
+                  onCancelEdit={endEdit}
+                  onSteer={(q) => queueOp(call(api.POST("/v1/threads/{id}/queue/{queued}/steer", queuePath(q))), "Steering")}
+                  onRemove={(q) => queueOp(call(api.DELETE("/v1/threads/{id}/queue/{queued}", queuePath(q))), "Removing from the queue")}
+                  onMove={(q, position) =>
+                    queueOp(call(api.PATCH("/v1/threads/{id}/queue/{queued}", { ...queuePath(q), body: { position } })), "Moving it in the queue")
+                  }
+                />
+                <ApprovalPanel
+                  pending={pendingApprovals}
+                  deciding={decide.isPending}
+                  decide={(approval, decision, remember) => decide.mutate({ approval, decision, remember })}
+                />
+              </>
             }
           />
         )}
@@ -661,65 +756,6 @@ function HeaderAction({ label, onClick, children }: { label: string; onClick(): 
       <TooltipTrigger render={<Button variant="ghost" size="icon-xs" aria-label={label} onClick={onClick} />}>{children}</TooltipTrigger>
       <TooltipPopup>{label}</TooltipPopup>
     </Tooltip>
-  );
-}
-
-/**
- * Messages waiting for the current work (§14.6), as T3 Code shows a queue:
- * dashed, unsent bubbles you can send now, take back to edit, or remove.
- */
-function Queue({ threadId, queued }: { threadId: string; queued: QueuedMessage[] }) {
-  const qc = useQueryClient();
-  const setDraft = useUi((s) => s.setDraft);
-  const draft = useUi((s) => s.drafts[threadId] ?? "");
-  const act = useMutation({
-    mutationFn: ({ op, q }: { op: "send" | "remove" | "edit"; q: QueuedMessage }): Promise<unknown> => {
-      const path = { id: threadId, queued: q.id };
-      return op === "send"
-        ? call(api.POST("/v1/threads/{id}/queue/{queued}/steer", { params: { path } }))
-        : call(api.DELETE("/v1/threads/{id}/queue/{queued}", { params: { path } }));
-    },
-    onSuccess: (_, { op, q }) => {
-      if (op === "edit") setDraft(threadId, draft ? `${draft}\n${q.message}` : q.message);
-      void qc.invalidateQueries({ queryKey: ["thread", threadId] });
-    },
-    onError: (e) => notify(`Queue: ${e.message}`),
-  });
-  return (
-    <section aria-label={`${queued.length} queued message${queued.length === 1 ? "" : "s"}`} className="flex flex-col gap-3 pt-2">
-      <ol className="flex flex-col items-end gap-3">
-        {queued.map((q, i) => (
-          <li key={q.id} aria-label={`Queued message ${i + 1} of ${queued.length}, not sent`} className="group/queued flex w-full flex-col items-end gap-1">
-            <div className="flex max-w-[80%] min-w-0 flex-col gap-2 rounded-2xl border border-dashed border-muted-foreground/40 px-3 py-2 text-sm text-muted-foreground">
-              {q.attachments.length > 0 && (
-                <span className="flex flex-wrap gap-1">
-                  {q.attachments.map((a) => (
-                    <span key={a.name} className="flex items-center gap-1 rounded-md border border-border/70 px-1.5 py-0.5 text-xs">
-                      <FileIcon className="size-3" /> {a.name}
-                    </span>
-                  ))}
-                </span>
-              )}
-              {q.message && <p className="whitespace-pre-wrap wrap-anywhere">{q.message}</p>}
-            </div>
-            <div className="flex items-center gap-0.5 pe-1 text-xs text-muted-foreground">
-              <span className="flex items-center gap-1 px-1">
-                <Clock3Icon className="size-3" /> Queued {ago(q.created_at)}
-              </span>
-              <Button size="xs" variant="ghost-muted" disabled={act.isPending} onClick={() => act.mutate({ op: "send", q })}>
-                <ArrowUpIcon /> Send now
-              </Button>
-              <HeaderAction label="Edit in the composer" onClick={() => act.mutate({ op: "edit", q })}>
-                <PencilIcon />
-              </HeaderAction>
-              <HeaderAction label="Remove from queue" onClick={() => act.mutate({ op: "remove", q })}>
-                <XIcon />
-              </HeaderAction>
-            </div>
-          </li>
-        ))}
-      </ol>
-    </section>
   );
 }
 

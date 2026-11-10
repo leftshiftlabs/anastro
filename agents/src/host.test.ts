@@ -436,6 +436,62 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     await expect(h.steerQueued(thread, b.submission_id)).rejects.toMatchObject({ status: 409 });
   });
 
+  it("edits queued messages and moves them in the queue, until they start", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const box = { id: crypto.randomUUID(), name: "box", project: PROJECT, state: "running", thread };
+    fake.machines.set(box.id, box);
+    const h = host(
+      fake,
+      new Map([
+        [
+          thread,
+          [
+            fauxAssistantMessage(fauxToolCall("bash", { machine: box.id, command: "make" }), { stopReason: "toolUse" }),
+            fauxAssistantMessage("built"),
+            fauxAssistantMessage("one"),
+            fauxAssistantMessage("two"),
+            fauxAssistantMessage("three"),
+          ],
+        ],
+      ]),
+    );
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "supervised", message: "build" });
+    const waiting = await until(async () => {
+      const s = await h.state(thread);
+      return s.status === "waiting" ? s : undefined;
+    }, "an approval");
+    const json = (name: string) => ({ name, media_type: "application/json", data: Buffer.from("{}").toString("base64") });
+    const a = await h.submit(thread, { message: "then lint", mode: "queue", attachments: [json("lint.json"), json("extra.json")] });
+    const b = await h.submit(thread, { message: "and test", mode: "queue" });
+    const c = await h.submit(thread, { message: "deploy", mode: "queue" });
+
+    let s = await h.editQueued(thread, b.submission_id, { message: "and test it" });
+    expect(s.queued.map((q) => q.message)).toEqual(["then lint", "and test it", "deploy"]);
+    s = await h.editQueued(thread, c.submission_id, { position: 0 });
+    expect(s.queued.map((q) => q.id)).toEqual([c.submission_id, a.submission_id, b.submission_id]);
+    s = await h.editQueued(thread, a.submission_id, { keep_attachments: [1], attachments: [json("new.json")], position: 5 });
+    expect(s.queued.map((q) => q.id)).toEqual([c.submission_id, b.submission_id, a.submission_id]);
+    expect(s.queued[2]!.attachments.map((x) => x.name)).toEqual(["extra.json", "new.json"]);
+    expect(s.queued[2]!.message).toBe("then lint");
+    await expect(h.editQueued(thread, a.submission_id, { keep_attachments: [7] })).rejects.toMatchObject({ status: 400 });
+    await expect(h.editQueued(thread, 9_999_999, { message: "x" })).rejects.toMatchObject({ status: 404 });
+
+    await h.decide(thread, waiting.pending_approvals[0]!.id, { decision: "approved", decided_by: "user:alice" });
+    await until(async () => ((await h.state(thread)).queued.length === 0 ? true : undefined), "the queue to drain");
+    await settled(h, thread);
+    const users = (await log(h, thread)).filter((e) => e.kind === "pi.user").map((e) => (e.model as unknown as { content: unknown }[])[0]!.content);
+    expect(users.map((u) => (typeof u === "string" ? u : (u as { text: string }[])[0]!.text))).toEqual([
+      "build",
+      "deploy",
+      "and test it",
+      "then lint",
+    ]);
+    expect(JSON.stringify(users[3])).toContain("new.json");
+    expect(JSON.stringify(users[3])).not.toContain("lint.json");
+    await expect(h.editQueued(thread, c.submission_id, { message: "too late" })).rejects.toMatchObject({ status: 409 });
+  });
+
   it("hands a session to another sidecar only once its lease lapses, and never reruns bash", async () => {
     const thread = crypto.randomUUID();
     const fake = new FakeAnastrod();

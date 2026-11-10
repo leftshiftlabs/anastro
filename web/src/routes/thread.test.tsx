@@ -5,7 +5,7 @@ import type { Approval } from "@/api/types";
 import { useDrafts } from "@/lib/drafts";
 import { useUi } from "@/lib/store";
 import * as terminals from "@/lib/terminals";
-import { FakeEventSource, fakeApi, machine, renderApp, signedIn, thread } from "@/test/fake-api";
+import { FakeEventSource, fakeApi, machine, problem, renderApp, signedIn, thread } from "@/test/fake-api";
 
 const entries = {
   entries: [
@@ -379,26 +379,97 @@ describe("a run that ends with changes opens the Diff tab", () => {
   });
 });
 
-test("queued messages wait under the log, and can be sent now or removed", async () => {
+describe("queued messages", () => {
   const queued = [
     { id: 7, message: "then deploy", attachments: [{ name: "notes.md", media_type: "text/markdown" }], created_at: "2026-01-01T00:00:00Z" },
+    { id: 8, message: "and tell me", attachments: [], created_at: "2026-01-01T00:00:01Z" },
   ];
-  const api = fakeApi({
-    ...signedIn,
-    "GET /v1/threads/:id": thread({ status: "running" }, { queued }),
-    "GET /v1/threads/:id/entries": entries,
-    "GET /v1/machines": [],
-    "POST /v1/threads/:id/queue/:queued/steer": { submission_id: 8 },
-    "DELETE /v1/threads/:id/queue/:queued": thread({ status: "running" }),
+  const queueApi = (more: Record<string, unknown> = {}) =>
+    fakeApi({
+      ...signedIn,
+      "GET /v1/threads/:id": thread({ status: "running" }, { queued }),
+      "GET /v1/threads/:id/entries": entries,
+      "GET /v1/machines": [],
+      "POST /v1/threads/:id/queue/:queued/steer": { submission_id: 9 },
+      "DELETE /v1/threads/:id/queue/:queued": thread({ status: "running" }, { queued: queued.slice(1) }),
+      "PATCH /v1/threads/:id/queue/:queued": thread({ status: "running" }, { queued: [queued[1], queued[0]] }),
+      ...more,
+    });
+
+  test("wait on top of the composer, collapsible, to steer with now or remove", async () => {
+    const api = queueApi();
+    renderApp("/projects/p1/threads/t1");
+    const region = await screen.findByRole("region", { name: "2 queued messages" });
+    const first = within(region).getByRole("listitem", { name: "Queued message 1 of 2" });
+    expect(within(first).getByText("then deploy")).toBeInTheDocument();
+    expect(within(first).getByLabelText("notes.md")).toBeInTheDocument();
+    fireEvent.click(within(first).getByRole("button", { name: /Steer/ }));
+    await waitFor(() => expect(api.find("POST", "/v1/threads/t1/queue/7/steer")).toHaveLength(1));
+    fireEvent.click(within(first).getByRole("button", { name: "Remove queued message" }));
+    await waitFor(() => expect(api.find("DELETE", "/v1/threads/t1/queue/7")).toHaveLength(1));
+    expect(await screen.findByRole("region", { name: "1 queued message" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Collapse queued messages" }));
+    expect(screen.queryByRole("listitem", { name: "Queued message 1 of 1" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Expand queued messages" }));
+    expect(screen.getByRole("listitem", { name: "Queued message 1 of 1" })).toBeVisible();
   });
-  renderApp("/projects/p1/threads/t1");
-  const item = await screen.findByRole("listitem", { name: "Queued message 1 of 1, not sent" });
-  expect(within(item).getByText("then deploy")).toBeInTheDocument();
-  expect(within(item).getByText("notes.md")).toBeInTheDocument();
-  fireEvent.click(within(item).getByRole("button", { name: "Send now" }));
-  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/queue/7/steer")).toHaveLength(1));
-  fireEvent.click(within(item).getByRole("button", { name: "Remove from queue" }));
-  await waitFor(() => expect(api.find("DELETE", "/v1/threads/t1/queue/7")).toHaveLength(1));
+
+  test("move with the grip's arrow keys", async () => {
+    const api = queueApi();
+    renderApp("/projects/p1/threads/t1");
+    const first = await screen.findByRole("listitem", { name: "Queued message 1 of 2" });
+    fireEvent.keyDown(within(first).getByRole("button", { name: /Reorder queued message/ }), { key: "ArrowDown" });
+    await waitFor(() => expect(api.find("PATCH", "/v1/threads/t1/queue/7")).toHaveLength(1));
+    expect(api.find("PATCH", "/v1/threads/t1/queue/7")[0].body).toEqual({ position: 1 });
+    expect(await within(screen.getByRole("listitem", { name: "Queued message 1 of 2" })).findByText("and tell me")).toBeInTheDocument();
+  });
+
+  test("edit in the composer, which updates the message and leaves your draft alone", async () => {
+    const api = queueApi();
+    useUi.getState().setDraft("t1", "my own draft");
+    renderApp("/projects/p1/threads/t1");
+    const first = await screen.findByRole("listitem", { name: "Queued message 1 of 2" });
+    fireEvent.click(within(first).getByRole("button", { name: "Edit queued message" }));
+    const box = screen.getByRole("textbox", { name: "Message" });
+    expect(box).toHaveValue("then deploy");
+    expect(screen.getByRole("listitem", { name: "Queued message 1 of 2" })).toHaveAttribute("aria-current", "true");
+    // It keeps its attachment until you drop it.
+    fireEvent.click(screen.getByRole("button", { name: "Remove notes.md" }));
+    fireEvent.change(box, { target: { value: "then deploy to staging" } });
+    expect(screen.getByRole("button", { name: "Update queued message" })).toBeEnabled();
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(api.find("PATCH", "/v1/threads/t1/queue/7")).toHaveLength(1));
+    expect(api.find("PATCH", "/v1/threads/t1/queue/7")[0].body).toEqual({ message: "then deploy to staging", keep_attachments: [] });
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("my own draft"));
+    expect(api.find("POST", "/v1/threads/t1/steer")).toHaveLength(0);
+  });
+
+  test("Cancel ends the edit; ⌥↑ edits the last one, ⌘⇧Enter steers with the first", async () => {
+    const api = queueApi();
+    renderApp("/projects/p1/threads/t1");
+    const box = await screen.findByRole("textbox", { name: "Message" });
+    await screen.findByRole("region", { name: "2 queued messages" });
+    fireEvent.keyDown(box, { key: "ArrowUp", altKey: true });
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("and tell me");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel editing queued message" }));
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("");
+    expect(screen.queryByRole("button", { name: "Update queued message" })).not.toBeInTheDocument();
+
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Message" }), { key: "Enter", metaKey: true, ctrlKey: true, shiftKey: true });
+    await waitFor(() => expect(api.find("POST", "/v1/threads/t1/queue/7/steer")).toHaveLength(1));
+    expect(api.find("POST", "/v1/threads/t1/steer")).toHaveLength(0);
+  });
+
+  test("one that started before you saved can't be updated", async () => {
+    queueApi({ "PATCH /v1/threads/:id/queue/:queued": problem(409, "message 8 isn't queued any more: it has started") });
+    renderApp("/projects/p1/threads/t1");
+    const second = await screen.findByRole("listitem", { name: "Queued message 2 of 2" });
+    fireEvent.click(within(second).getByRole("button", { name: "Edit queued message" }));
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Message" }), { key: "Enter" });
+    expect(await screen.findByText("message 8 isn't queued any more: it has started")).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("and tell me");
+  });
 });
 
 test("the header's breadcrumb leads to the project and the thread this was forked from", async () => {

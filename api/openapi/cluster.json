@@ -9399,6 +9399,111 @@
         "x-roles": [
           "project:editor"
         ]
+      },
+      "patch": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "Edit a queued message (§14.6) before it starts: its text, its\nattachments, or its place in the queue.",
+        "operationId": "edit_queued",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "queued",
+            "in": "path",
+            "description": "`queued[].id`",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EditQueued"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`keep_attachments` names one it hasn't, or it would have too many",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "It has started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "An attachment, or all of them, too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "An attachment of a type the model can't take",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
       }
     },
     "/v1/threads/{id}/queue/{queued}/steer": {
@@ -11114,6 +11219,47 @@
           "graceful": {
             "type": "boolean",
             "description": "Move its machines gracefully rather than live."
+          }
+        }
+      },
+      "EditQueued": {
+        "type": "object",
+        "description": "An edit of a queued message (§14.6): what's left out stays as it is.",
+        "properties": {
+          "attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Attachment"
+            },
+            "description": "New attachments, after those it keeps."
+          },
+          "keep_attachments": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Which of its `attachments` it keeps, by index; all of them by default."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its new text."
+          },
+          "position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Its place in the queue: 0 is next; past the end is last.",
+            "minimum": 0
           }
         }
       },
@@ -13749,7 +13895,7 @@
           "id": {
             "type": "integer",
             "format": "int64",
-            "description": "Withdraw it with `DELETE …/queue/{id}`, or send it now with `POST …/queue/{id}/steer`."
+            "description": "Withdraw it with `DELETE …/queue/{id}`, edit or move it with `PATCH\n…/queue/{id}`, or send it now with `POST …/queue/{id}/steer`."
           },
           "message": {
             "type": "string"

@@ -11,9 +11,9 @@ use anastro_agents_client as agents;
 use anastro_api_types::Problem;
 use anastro_api_types::threads::{
     Approval, ApprovalStatus, Attachment, AttachmentName, Branch, CreateThread, DecideApproval,
-    Decision, Fork, Forked, MachineAction, MachineAtEntry, QueuedMessage, Rollback, RolledBack,
-    SendMessage, Steer, SteerMode, Submitted, Thread, ThreadAccess, ThreadDefaults, ThreadDetail,
-    ThreadEntries, ThreadEntry, ThreadStatus, ThreadToken, UpdateThread,
+    Decision, EditQueued, Fork, Forked, MachineAction, MachineAtEntry, QueuedMessage, Rollback,
+    RolledBack, SendMessage, Steer, SteerMode, Submitted, Thread, ThreadAccess, ThreadDefaults,
+    ThreadDetail, ThreadEntries, ThreadEntry, ThreadStatus, ThreadToken, UpdateThread,
 };
 use anastro_db::machines as db_machines;
 use anastro_db::threads::{self as db_threads, NewThread};
@@ -42,7 +42,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(archive_thread))
         .routes(routes!(send_message))
         .routes(routes!(steer_thread))
-        .routes(routes!(withdraw_queued))
+        .routes(routes!(withdraw_queued, edit_queued))
         .routes(routes!(steer_queued))
         .routes(routes!(decide_approval))
         .routes(routes!(rollback_thread))
@@ -845,6 +845,54 @@ async fn submit(
     Ok(Json(Submitted {
         submission_id: r.submission_id,
     }))
+}
+
+/// Edit a queued message (§14.6) before it starts: its text, its
+/// attachments, or its place in the queue.
+#[utoipa::path(
+    patch,
+    path = "/v1/threads/{id}/queue/{queued}",
+    tag = "threads",
+    operation_id = "edit_queued",
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
+    params(("id" = Uuid, Path), ("queued" = i64, Path, description = "`queued[].id`")),
+    request_body = EditQueued,
+    responses(
+        (status = 200, body = ThreadDetail),
+        (status = 400, description = "`keep_attachments` names one it hasn't, or it would have too many", body = Problem),
+        (status = 404, body = Problem),
+        (status = 409, description = "It has started", body = Problem),
+        (status = 413, description = "An attachment, or all of them, too large", body = Problem),
+        (status = 422, description = "An attachment of a type the model can't take", body = Problem),
+    )
+)]
+async fn edit_queued(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path((id, queued)): Path<(Uuid, i64)>,
+    Json(req): Json<EditQueued>,
+) -> Result<Json<ThreadDetail>, ApiError> {
+    let (t, ..) = thread_for(&state, &principal, id).await?;
+    let s = sidecar(&state)?
+        .client
+        .edit_queued(
+            &id,
+            &queued,
+            &agents::EditQueued {
+                message: req.message,
+                attachments: attachments(req.attachments)?,
+                keep_attachments: req
+                    .keep_attachments
+                    .map(|k| k.into_iter().map(i64::from).collect()),
+                position: req.position.map(i64::from),
+            },
+        )
+        .await
+        .map_err(from_agents)?;
+    Ok(Json(detail(&t, Some(s))))
 }
 
 /// Withdraw a queued message (§14.6) before it starts.

@@ -175,6 +175,30 @@ async fn sidecar(fake: Shared) -> String {
                     s["queued"] = json!(f.queued);
                     Ok(Json(s))
                 },
+            )
+            .patch(
+                |State(f): State<Shared>,
+                 Path((id, queued)): Path<(Uuid, i64)>,
+                 Json(b): Json<Value>| async move {
+                    record(&f, "edit_queued", json!({ "queued": queued, "body": b }));
+                    let mut f = f.lock().unwrap();
+                    let Some(at) = f.queued.iter().position(|q| q["id"] == queued) else {
+                        return Err((
+                            StatusCode::CONFLICT,
+                            Json(json!({"title": "Conflict", "status": 409, "detail": "it has started"})),
+                        ));
+                    };
+                    let mut q = f.queued.remove(at);
+                    if let Some(m) = b["message"].as_str() {
+                        q["message"] = json!(m);
+                    }
+                    let to = b["position"].as_u64().map_or(at, |p| p as usize);
+                    let to = to.min(f.queued.len());
+                    f.queued.insert(to, q);
+                    let mut s = state_of(id, 1, &[]);
+                    s["queued"] = json!(f.queued);
+                    Ok(Json(s))
+                },
             ),
         )
         .route(
@@ -948,6 +972,68 @@ async fn queued_messages_are_listed_withdrawn_and_sent_now(pool: PgPool) {
     );
     assert_eq!(api.calls("withdraw"), [json!(12), json!(12)]);
     assert_eq!(api.calls("steer_queued"), [json!(13)]);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn queued_messages_are_edited_and_moved_until_they_start(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (vic, vic_id) = person(&pool, "vic").await;
+    let p = project(&pool, &[(alice_id, "editor"), (vic_id, "viewer")]).await;
+    let (_, body) = api
+        .call(
+            Method::POST,
+            "/v1/threads",
+            alice.clone(),
+            Some(json!({ "project": p })),
+        )
+        .await;
+    let id = body["thread"]["id"].as_str().unwrap().to_owned();
+    api.fake.lock().unwrap().queued = vec![
+        json!({ "id": 12, "message": "then lint", "attachments": [], "created_at": "2026-11-10T12:00:00.000Z" }),
+        json!({ "id": 13, "message": "and test", "attachments": [], "created_at": "2026-11-10T12:00:01.000Z" }),
+    ];
+    let edit = format!("/v1/threads/{id}/queue/13");
+    let body = json!({ "message": "and test it", "position": 0, "keep_attachments": [] });
+    assert_eq!(
+        api.call(Method::PATCH, &edit, vic, Some(body.clone()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, got) = api
+        .call(Method::PATCH, &edit, alice.clone(), Some(body))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["queued"][0]["id"], 13);
+    assert_eq!(got["queued"][0]["message"], "and test it");
+    assert_eq!(
+        api.calls("edit_queued"),
+        [
+            json!({ "queued": 13, "body": { "message": "and test it", "position": 0, "keep_attachments": [] } })
+        ]
+    );
+
+    // A new attachment is checked as a message's are, before the sidecar hears of it.
+    let bad = json!({ "attachments": [{ "name": "a.bin", "media_type": "application/octet-stream", "data": "AAAA" }] });
+    let (status, _) = api
+        .call(Method::PATCH, &edit, alice.clone(), Some(bad))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(api.calls("edit_queued").len(), 1);
+
+    let (status, gone) = api
+        .call(
+            Method::PATCH,
+            &format!("/v1/threads/{id}/queue/99"),
+            alice,
+            Some(json!({ "message": "too late" })),
+        )
+        .await;
+    assert_eq!(
+        (status, gone["detail"].clone()),
+        (StatusCode::CONFLICT, json!("it has started"))
+    );
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]

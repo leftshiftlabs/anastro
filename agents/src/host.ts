@@ -29,7 +29,7 @@ import {
   type UserInput,
 } from "@earendil-works/pi-durable";
 import type { Cluster } from "./anastrod/client";
-import { content, messageText, type Attachment } from "./attachments";
+import { content, edited, messageText, type Attachment, type AttachmentName } from "./attachments";
 import { ApprovalsDoc, decide, pending, UnknownApproval, type AllowRule, type Approval, type ApprovalsState } from "./approvals";
 import type { Sql } from "./db";
 import { claim, LEASE_TTL_MS, orphaned, release, renew } from "./leases";
@@ -68,6 +68,19 @@ export type Submit = {
   model?: string;
   attachments?: Attachment[];
 };
+
+/** An edit of a queued message (§14.6); what's left out stays. */
+export type EditQueued = {
+  message?: string;
+  /** New attachments, after the kept ones. */
+  attachments?: Attachment[];
+  /** Which of its `attachments` it keeps, by index; all by default. */
+  keep_attachments?: number[];
+  /** Its place in the queue: 0 is next. */
+  position?: number;
+};
+
+const MAX_ATTACHMENTS = 10;
 
 export type HostOptions = {
   sql: Sql;
@@ -595,6 +608,63 @@ export class Host {
   async withdraw(thread: string, id: number): Promise<ThreadState> {
     const { session, row } = await this.sessionOf(thread);
     await this.unqueue(session, row, id);
+    return this.refresh(session, thread);
+  }
+
+  /**
+   * Edit a queued message before it starts: its text, which of its attachments it keeps (indexes into its
+   * `attachments`) and new ones, and its place in the queue (0 is next). One that has started is a conflict.
+   */
+  async editQueued(thread: string, id: number, req: EditQueued): Promise<ThreadState> {
+    const { session, row } = await this.sessionOf(thread);
+    this.notArchived(row);
+    const conversationId = row.conversation_id as ConversationId;
+    const inbox = (await session.harness.snapshot(InboxDoc, conversationId, context)) as InboxState | undefined;
+    const names = (await this.queuedOf(row, inbox)).find((q) => q.id === id)?.attachments ?? [];
+    if (req.keep_attachments?.some((i) => i < 0 || i >= names.length)) throw new HostError(400, "keep_attachments names an attachment it hasn't");
+    const count = (req.keep_attachments?.length ?? names.length) + (req.attachments?.length ?? 0);
+    if (count > MAX_ATTACHMENTS) throw new HostError(400, `at most ${MAX_ATTACHMENTS} attachments a message`);
+    const conversation = await this.conversation(session, row);
+    const changed = req.message !== undefined || req.keep_attachments !== undefined || (req.attachments?.length ?? 0) > 0;
+    const result = await conversation.commit(async (tx) => {
+      const items = (await tx.doc(InboxDoc, conversationId)).items;
+      const at = items.findIndex((i) => i.id === id);
+      const item = items[at];
+      if (item === undefined) return "gone" as const;
+      if (item.mode !== "followUp") return "not_queued" as const;
+      let shown: AttachmentName[] | undefined;
+      if (changed) {
+        const next = edited(item.content as UserInput, names, {
+          ...(req.message !== undefined ? { message: req.message } : {}),
+          ...(req.keep_attachments !== undefined ? { keep: req.keep_attachments } : {}),
+          ...(req.attachments ? { add: req.attachments } : {}),
+        });
+        item.content = next.content as typeof item.content;
+        shown = next.names;
+      }
+      if (req.position !== undefined) {
+        items.splice(at, 1);
+        const others = items.flatMap((i, index) => (i.mode === "followUp" ? [index] : []));
+        const before = others[req.position];
+        items.splice(before ?? (others.length > 0 ? others.at(-1)! + 1 : items.length), 0, item);
+      }
+      return shown;
+    }, context);
+    if (result === "gone") {
+      const known = await this.opts.sql`
+        select 1 from pi.submissions where session_id = ${row.session_id} and conversation_id = ${row.conversation_id} and id = ${id}`;
+      if (known.length === 0) throw new HostError(404, `thread ${thread} has no message ${id}`);
+      throw new HostError(409, `message ${id} isn't queued any more: it has started`);
+    }
+    if (result === "not_queued") throw new HostError(409, `${id} isn't a queued message`);
+    if (result !== undefined) {
+      await this.opts.sql`
+        update pi.queued q set attachments = ${JSON.stringify(result)}::text::jsonb
+        from pi.submissions s
+        where q.thread_id = ${thread} and s.session_id = ${row.session_id} and s.id = ${id}
+          and q.request_id = s.request_id::jsonb #>> '{}'`;
+    }
+    session.lastBusy = Date.now();
     return this.refresh(session, thread);
   }
 

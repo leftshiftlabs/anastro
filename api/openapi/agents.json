@@ -446,6 +446,33 @@
           "access"
         ]
       },
+      "AgentsEditQueued": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentsAttachment"
+            },
+            "description": "New ones, after those it keeps"
+          },
+          "keep_attachments": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "description": "Which of its `attachments` it keeps, by index; all by default"
+          },
+          "position": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Its place in the queue: 0 is next"
+          }
+        }
+      },
       "AgentsEntriesPage": {
         "type": "object",
         "properties": {
@@ -1315,6 +1342,97 @@
         "responses": {
           "200": {
             "description": "Withdrawn",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsThreadState"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such thread",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicts with the thread's state",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "edit_queued",
+        "summary": "Edit a queued message, or move it in the queue; 409 once it has started",
+        "tags": [
+          "threads"
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          },
+          {
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "required": false,
+            "name": "queued",
+            "in": "path"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentsEditQueued"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Edited",
             "content": {
               "application/json": {
                 "schema": {

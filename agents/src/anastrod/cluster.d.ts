@@ -2744,7 +2744,11 @@ export interface paths {
         delete: operations["withdraw_queued"];
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * Edit a queued message (§14.6) before it starts: its text, its
+         *     attachments, or its place in the queue.
+         */
+        patch: operations["edit_queued"];
         trace?: never;
     };
     "/v1/threads/{id}/queue/{queued}/steer": {
@@ -3370,6 +3374,20 @@ export interface components {
             allow_stop?: boolean;
             /** @description Move its machines gracefully rather than live. */
             graceful?: boolean;
+        };
+        /** @description An edit of a queued message (§14.6): what's left out stays as it is. */
+        EditQueued: {
+            /** @description New attachments, after those it keeps. */
+            attachments?: components["schemas"]["Attachment"][];
+            /** @description Which of its `attachments` it keeps, by index; all of them by default. */
+            keep_attachments?: number[] | null;
+            /** @description Its new text. */
+            message?: string | null;
+            /**
+             * Format: int32
+             * @description Its place in the queue: 0 is next; past the end is last.
+             */
+            position?: number | null;
         };
         /** @description What an invite or recovery link is for. */
         EnrollmentInfo: {
@@ -4312,7 +4330,8 @@ export interface components {
             created_at: string;
             /**
              * Format: int64
-             * @description Withdraw it with `DELETE …/queue/{id}`, or send it now with `POST …/queue/{id}/steer`.
+             * @description Withdraw it with `DELETE …/queue/{id}`, edit or move it with `PATCH
+             *     …/queue/{id}`, or send it now with `POST …/queue/{id}/steer`.
              */
             id: number;
             message: string;
@@ -11040,6 +11059,77 @@ export interface operations {
             };
             /** @description It has started */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    edit_queued: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                /** @description `queued[].id` */
+                queued: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EditQueued"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadDetail"];
+                };
+            };
+            /** @description `keep_attachments` names one it hasn't, or it would have too many */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description It has started */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description An attachment, or all of them, too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description An attachment of a type the model can't take */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

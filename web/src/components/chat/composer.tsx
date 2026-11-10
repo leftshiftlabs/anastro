@@ -1,4 +1,4 @@
-import { CornerUpRightIcon, FileIcon, ListPlusIcon, PaperclipIcon, XIcon } from "lucide-react";
+import { CheckIcon, CornerUpRightIcon, FileIcon, ListPlusIcon, PaperclipIcon, XIcon } from "lucide-react";
 import { type ClipboardEvent, type DragEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   caretOnEdge,
@@ -48,6 +48,13 @@ type Props = {
   footer?: ReactNode;
   /** On top of the composer, tucked under its edge: a pending approval, the queue (T3 Code's composer banners). */
   banners?: ReactNode;
+  /**
+   * Editing a queued message (§14.6): the attachments it keeps so far, by name,
+   * which you can drop. Sending updates it ("Update queued message").
+   */
+  editing?: { attachments: { name: string; media_type: string }[]; onRemoveAttachment(index: number): void };
+  /** ⌥↑ with the caret at the start: edit the last queued message. True when it did. */
+  onEditQueued?(): boolean;
   /** The empty-thread composer sits higher and larger. */
   hero?: boolean;
   /** Your earlier messages in the thread, oldest first, for ↑ and ↓ to recall. */
@@ -144,7 +151,23 @@ export function ChatDropZone({ draftKey, disabled, children }: { draftKey: strin
  * ↑ and ↓ recall what you sent; in a list, Shift+Enter starts the next item
  * and Tab indents it. ⌘S stashes the draft for later.
  */
-export function Composer({ draftKey, running, disabledReason, placeholder, model, onModel, onSend, onStop, footer, banners, hero, history, onPageScroll }: Props) {
+export function Composer({
+  draftKey,
+  running,
+  disabledReason,
+  placeholder,
+  model,
+  onModel,
+  onSend,
+  onStop,
+  footer,
+  banners,
+  editing,
+  onEditQueued,
+  hero,
+  history,
+  onPageScroll,
+}: Props) {
   const text = useUi((s) => s.drafts[draftKey] ?? "");
   const setDraft = useUi((s) => s.setDraft);
   const files = useDrafts(draftFiles(draftKey));
@@ -214,7 +237,7 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
   // A shown length error follows the prompt, so it clears once the prompt fits.
   if (lengthError !== null && promptLengthError(text) !== lengthError) setLengthError(promptLengthError(text));
 
-  const sendable = (text.trim() !== "" || files.length > 0) && !disabledReason;
+  const sendable = (text.trim() !== "" || files.length > 0 || (editing?.attachments.length ?? 0) > 0) && !disabledReason;
   const submit = async (mode: SendMode) => {
     if (!sendable || sending) return;
     const tooLong = promptLengthError(text);
@@ -342,9 +365,9 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
     };
   }, []);
 
-  const queueing = running && mod;
+  const queueing = running && mod && !editing;
   const primary: SendMode = running ? (queueing ? "queue" : "steer") : "send";
-  const label = !running ? "Send message" : queueing ? "Queue message" : "Steer message";
+  const label = editing ? "Update queued message" : !running ? "Send message" : queueing ? "Queue message" : "Steer message";
 
   return (
     <div className={cn("px-5 pb-4", hero && "pb-0")}>
@@ -372,8 +395,24 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
           )}
         >
           <div className="relative z-10 rounded-2xl p-px">
-            {files.length > 0 && (
+            {(files.length > 0 || (editing?.attachments.length ?? 0) > 0) && (
               <div className="flex flex-wrap gap-1.5 px-3 pt-3">
+                {editing?.attachments.map((a, i) => (
+                  <span key={`kept-${a.name}-${i}`} className="group/file relative">
+                    <span className="flex h-14 max-w-48 items-center gap-2 rounded-lg border border-border/70 bg-background/60 px-2.5 text-xs">
+                      <FileIcon className="size-4 shrink-0 text-muted-foreground" />
+                      <span className="truncate">{a.name || a.media_type}</span>
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={`Remove ${a.name || a.media_type}`}
+                      onClick={() => editing.onRemoveAttachment(i)}
+                      className="absolute -top-1.5 -right-1.5 flex size-5 items-center justify-center rounded-full border bg-popover text-muted-foreground opacity-0 shadow-sm transition-opacity group-hover/file:opacity-100 hover:text-foreground focus-visible:opacity-100"
+                    >
+                      <XIcon className="size-3" />
+                    </button>
+                  </span>
+                ))}
                 {files.map((f, i) => (
                   <span key={`${f.name}-${i}`} className="group/file relative">
                     {f.media_type.startsWith("image/") ? (
@@ -402,10 +441,24 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
               rows={hero ? 3 : 2}
               value={text}
               disabled={sending}
-              placeholder={placeholder ?? (running ? "Steer the agent, or ⌘↵ to queue…" : "Ask anything…")}
+              placeholder={placeholder ?? (editing ? "Edit the queued message…" : running ? "Steer the agent, or ⌘↵ to queue…" : "Ask anything…")}
               onChange={(e) => setDraft(draftKey, e.target.value)}
               onPaste={paste}
               onKeyDown={(e) => {
+                // T3 Code's thread.editQueuedMessage: ⌥↑ at the very start.
+                if (
+                  e.key === "ArrowUp" &&
+                  e.altKey &&
+                  !e.shiftKey &&
+                  !e.metaKey &&
+                  !e.ctrlKey &&
+                  e.currentTarget.selectionStart === 0 &&
+                  e.currentTarget.selectionEnd === 0 &&
+                  onEditQueued?.()
+                ) {
+                  e.preventDefault();
+                  return;
+                }
                 if ((e.key === "ArrowUp" || e.key === "ArrowDown") && recall(e, e.key === "ArrowUp" ? "backward" : "forward")) {
                   e.preventDefault();
                   return;
@@ -422,7 +475,8 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
                 }
                 if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return;
                 e.preventDefault();
-                if (e.altKey && running) void submit("interrupt");
+                if (editing) void submit("queue");
+                else if (e.altKey && running) void submit("interrupt");
                 else if ((e.metaKey || e.ctrlKey) && running) void submit("queue");
                 else void submit(running ? "steer" : "send");
               }}
@@ -462,7 +516,7 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
               {onModel && <ModelPicker model={model ?? null} onModel={onModel} />}
               {footer}
               <div className="ml-auto flex items-center gap-2">
-                {running && !sendable && onStop ? (
+                {running && !sendable && onStop && !editing ? (
                   <Tooltip>
                     <TooltipTrigger
                       render={
@@ -492,6 +546,8 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
                       >
                         {sending ? (
                           <Spinner className="size-4" />
+                        ) : editing ? (
+                          <CheckIcon className="size-4" />
                         ) : running ? (
                           queueing ? (
                             <ListPlusIcon className="size-4" />
@@ -507,7 +563,9 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
                     </TooltipTrigger>
                     <TooltipPopup>
                       {disabledReason ??
-                        (running
+                        (editing
+                          ? "Update queued message (Enter)"
+                          : running
                           ? `Enter to steer, ${isMac ? "⌘" : "Ctrl"}↵ to queue, ${isMac ? "⌥" : "Alt"}↵ to interrupt and steer`
                           : "Send (Enter)")}
                     </TooltipPopup>

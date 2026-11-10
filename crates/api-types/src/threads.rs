@@ -65,12 +65,27 @@ pub struct ThreadDetail {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct QueuedMessage {
-    /// Withdraw it with `DELETE …/queue/{id}`, or send it now with `POST …/queue/{id}/steer`.
+    /// Withdraw it with `DELETE …/queue/{id}`, edit or move it with `PATCH
+    /// …/queue/{id}`, or send it now with `POST …/queue/{id}/steer`.
     pub id: i64,
     pub message: String,
     pub attachments: Vec<AttachmentName>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+}
+
+/// An edit of a queued message (§14.6): what's left out stays as it is.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct EditQueued {
+    /// Its new text.
+    pub message: Option<String>,
+    /// New attachments, after those it keeps.
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    /// Which of its `attachments` it keeps, by index; all of them by default.
+    pub keep_attachments: Option<Vec<u32>>,
+    /// Its place in the queue: 0 is next; past the end is last.
+    pub position: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

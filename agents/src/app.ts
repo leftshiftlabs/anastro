@@ -115,6 +115,18 @@ const Fork = z
 
 const SetAccess = z.object({ access: z.enum(["supervised", "full"]) }).openapi("AgentsSetAccess");
 
+const EditQueued = z
+  .object({
+    message: z.string().optional(),
+    attachments: z.array(Attachment).optional().openapi({ description: "New ones, after those it keeps" }),
+    keep_attachments: z
+      .array(z.number().int())
+      .optional()
+      .openapi({ description: "Which of its `attachments` it keeps, by index; all by default" }),
+    position: z.number().int().min(0).optional().openapi({ description: "Its place in the queue: 0 is next" }),
+  })
+  .openapi("AgentsEditQueued");
+
 const Entry = z
   .object({
     conversation_id: z.number().int(),
@@ -246,6 +258,15 @@ const routes = {
     request: { params: QueuedPath },
     responses: { 200: json(State, "Withdrawn"), ...errors },
   }),
+  editQueued: createRoute({
+    method: "patch",
+    path: "/threads/{id}/queue/{queued}",
+    operationId: "edit_queued",
+    summary: "Edit a queued message, or move it in the queue; 409 once it has started",
+    tags: ["threads"],
+    request: { params: QueuedPath, ...body(EditQueued) },
+    responses: { 200: json(State, "Edited"), ...errors },
+  }),
   steerQueued: createRoute({
     method: "post",
     path: "/threads/{id}/queue/{queued}/steer",
@@ -359,6 +380,10 @@ export function createApp(host?: Host, commands?: Commands) {
   app.openapi(routes.withdraw, async (c) => {
     const { id, queued } = c.req.valid("param");
     return c.json(stateOut((await dispatch.dispatch({ op: "withdraw", thread: id, queued })) as ThreadState), 200);
+  });
+  app.openapi(routes.editQueued, async (c) => {
+    const { id, queued } = c.req.valid("param");
+    return c.json(stateOut((await dispatch.dispatch({ op: "edit_queued", thread: id, queued, args: c.req.valid("json") })) as ThreadState), 200);
   });
   app.openapi(routes.steerQueued, async (c) => {
     const { id, queued } = c.req.valid("param");

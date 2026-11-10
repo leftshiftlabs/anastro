@@ -204,6 +204,10 @@ when { (principal is User || principal is ServiceAccount) && resource has org_me
 @id("drain_host:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"drain_host", resource);
 
+@id("edit_queued:project:editor")
+permit (principal, action == Action::"edit_queued", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("finish_enrollment:public")
 permit (principal, action == Action::"finish_enrollment", resource);
 

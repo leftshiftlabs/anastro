@@ -141,6 +141,8 @@ describe.skipIf(DATABASE_URL === undefined)("the internal API", () => {
     // The queue's operations go to the holder too, and its refusals come back.
     expect((await call(other, "DELETE", `/threads/${thread}/queue/999999`)).status).toBe(404);
     expect((await call(other, "POST", `/threads/${thread}/queue/${sent.body.submission_id}/steer`)).status).toBe(409);
+    expect((await call(other, "PATCH", `/threads/${thread}/queue/${sent.body.submission_id}`, { message: "x" })).status).toBe(409);
+    expect((await call(other, "PATCH", `/threads/${thread}/queue/1`, { position: -1 })).status).toBe(400);
     const state = await call(other, "GET", `/threads/${thread}`);
     expect(state.body.queued).toEqual([]);
   });
