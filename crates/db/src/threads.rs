@@ -188,6 +188,17 @@ pub async fn archive(db: &Db, id: Uuid, by: Uuid) -> Result<bool, sqlx::Error> {
     Ok(done)
 }
 
+/// The model the thread asks the gateway for from now on.
+pub async fn set_model(db: &Db, id: Uuid, model: &str) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query("update threads.threads set model = $2 where id = $1")
+        .bind(id)
+        .bind(model)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// Another editor takes the thread over: from now on it acts as them
 /// (§18.6). Its tokens are revoked, so the sidecar's next call fetches one
 /// that carries the new user.
