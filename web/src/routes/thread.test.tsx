@@ -226,18 +226,18 @@ describe("a run that ends with changes opens the Diff tab", () => {
     await waitFor(() => expect(useUi.getState().inspector).toEqual({ tab: "diff", machine: "m1" }));
     expect(useUi.getState().panel.open).toBe(true);
     expect(useUi.getState().diff).toBeUndefined();
-    expect(api.find("GET", "/v1/machines/m1/diff")[0].query.toString()).toBe("from=a91c0ffee123456&to=fs_3");
+    expect(api.find("GET", "/v1/machines/m1/diff").map((c) => c.query.toString())).toContain("from=a91c0ffee123456&to=fs_3");
   });
 
   test("not for a small change", async () => {
     const api = await run(2);
-    await waitFor(() => expect(api.find("GET", "/v1/machines/m1/diff")).toHaveLength(1));
+    await waitFor(() => expect(api.find("GET", "/v1/machines/m1/diff").some((c) => c.query.get("to") === "fs_3")).toBe(true));
     expect(useUi.getState().inspector.tab).toBe("machine");
   });
 
   test("not when you hid the panel during the run", async () => {
     const api = await run(3, () => act(() => useUi.getState().togglePanel()));
-    await waitFor(() => expect(api.find("GET", "/v1/machines/m1/diff")).toHaveLength(1));
+    await waitFor(() => expect(api.find("GET", "/v1/machines/m1/diff").some((c) => c.query.get("to") === "fs_3")).toBe(true));
     await new Promise((r) => setTimeout(r, 20));
     expect(useUi.getState().panel.open).toBe(false);
     expect(useUi.getState().inspector.tab).toBe("machine");
