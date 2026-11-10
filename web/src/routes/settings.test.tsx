@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { expect, test, vi } from "vitest";
 import { useUi } from "@/lib/store";
 import { choose, fakeApi, renderApp, signedIn } from "@/test/fake-api";
@@ -45,6 +45,15 @@ test("Interface: a diff's files can start collapsed", async () => {
   expect(useUi.getState().diffPrefs.collapsed).toBe(true);
   await choose("Default diff file state", "Expanded");
   expect(useUi.getState().diffPrefs.collapsed).toBe(false);
+});
+
+test("Interface: the terminal's font size", async () => {
+  fakeApi({ ...signedIn });
+  renderApp("/settings/interface");
+  await choose("Terminal font size", "15 px");
+  expect(useUi.getState().terminalFontSize).toBe(15);
+  act(() => useUi.getState().setTerminalFontSize(40));
+  expect(useUi.getState().terminalFontSize).toBe(20);
 });
 
 test("API tokens: made, shown once, listed and revoked", async () => {

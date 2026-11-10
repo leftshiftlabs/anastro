@@ -26,7 +26,7 @@ import { providerLabel, registerPasskey, startOidc } from "@/lib/auth";
 import { browserName } from "@/lib/browser";
 import { ago } from "@/lib/format";
 import { useCurrent } from "@/lib/org";
-import { useUi } from "@/lib/store";
+import { MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE, useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { cancelled, passkeysSupported } from "@/lib/webauthn";
 
@@ -134,9 +134,12 @@ export function TokenSettings() {
   );
 }
 
+const TERMINAL_FONT_SIZES = Array.from({ length: MAX_TERMINAL_FONT_SIZE - MIN_TERMINAL_FONT_SIZE + 1 }, (_, i) => MIN_TERMINAL_FONT_SIZE + i);
+
 /** Settings → Interface: how this browser shows things, kept in it. */
 export function InterfaceSettings() {
   const collapsed = useUi((s) => !!s.diffPrefs.collapsed);
+  const terminalFontSize = useUi((s) => s.terminalFontSize);
   return (
     <SettingsPage title="Interface">
       <SettingsSection title="Diffs">
@@ -152,6 +155,20 @@ export function InterfaceSettings() {
                 ["collapsed", "Collapsed"],
               ]}
               onChange={(v) => useUi.getState().setDiffPrefs({ collapsed: v === "collapsed" })}
+            />
+          }
+        />
+      </SettingsSection>
+      <SettingsSection title="Terminal">
+        <SettingsRow
+          title="Terminal font size"
+          description="The size of the text in terminals."
+          control={
+            <Choice
+              label="Terminal font size"
+              value={String(terminalFontSize)}
+              options={TERMINAL_FONT_SIZES.map((px) => [String(px), `${px} px`] as const)}
+              onChange={(v) => useUi.getState().setTerminalFontSize(Number(v))}
             />
           }
         />

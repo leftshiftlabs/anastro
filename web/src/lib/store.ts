@@ -64,6 +64,10 @@ export type ThreadPanel = {
 
 export const PANEL_WIDTH = 540;
 
+export const MIN_TERMINAL_FONT_SIZE = 8;
+export const MAX_TERMINAL_FONT_SIZE = 20;
+export const TERMINAL_FONT_SIZE = 12;
+
 /** Local UI state only (§15.1): which org you're in, the inspector, composer drafts. */
 type Ui = {
   org?: string;
@@ -81,6 +85,8 @@ type Ui = {
   diff?: DiffTarget;
   diffPrefs: DiffPrefs;
   filePrefs: FilePrefs;
+  /** The terminal's font size in px (T3 Code's, 8 to 20, 12 by default). */
+  terminalFontSize: number;
   drafts: Record<string, string>;
   /** Counts your choices in the panel, so an automatic one can yield to a later one of yours (T3 Code's revisions). */
   actions: number;
@@ -118,6 +124,7 @@ type Ui = {
   setDiff(diff?: DiffTarget): void;
   setDiffPrefs(prefs: Partial<DiffPrefs>): void;
   setFilePrefs(prefs: Partial<FilePrefs>): void;
+  setTerminalFontSize(size: number): void;
   setDraft(key: string, text: string): void;
   setPanel(panel: Partial<Ui["panel"]>): void;
   /** Maximize the panel over the chat, or restore its width (T3 Code's RightPanelMaximizeControl). */
@@ -189,6 +196,7 @@ export const useUi = create<Ui>()(
         panel: { open: true, width: PANEL_WIDTH },
         diffPrefs: { layout: "stacked", wrap: false, tree: false },
         filePrefs: { wrap: false, explorer: true },
+        terminalFontSize: TERMINAL_FONT_SIZE,
         drafts: {},
         setOrg: (org) => set({ org }),
         setTheme: (theme) => set({ theme }),
@@ -276,6 +284,7 @@ export const useUi = create<Ui>()(
         setDiff: (diff) => update(() => ({ diff })),
         setDiffPrefs: (prefs) => set((s) => ({ diffPrefs: { ...s.diffPrefs, ...prefs } })),
         setFilePrefs: (prefs) => set((s) => ({ filePrefs: { ...s.filePrefs, ...prefs } })),
+        setTerminalFontSize: (size) => set({ terminalFontSize: Math.min(MAX_TERMINAL_FONT_SIZE, Math.max(MIN_TERMINAL_FONT_SIZE, Math.round(size))) }),
         // A width is how you like the panel, not a choice of what it shows.
         // Hiding it restores its width, as T3 Code's toggle does.
         setPanel: (panel) =>
@@ -306,6 +315,7 @@ export const useUi = create<Ui>()(
         ),
         diffPrefs: s.diffPrefs,
         filePrefs: s.filePrefs,
+        terminalFontSize: s.terminalFontSize,
         drafts: s.drafts,
       }),
       // A reload outside a thread shows the panel as it was left there; a thread's page shows its own.

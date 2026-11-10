@@ -6,7 +6,7 @@ import { useUi } from "@/lib/store";
 import { closeTerminals, terminalLayout } from "@/lib/terminals";
 import { fakeApi, machine } from "@/test/fake-api";
 import { Inspector } from "./inspector";
-import { Terminal, terminalShortcut, terminalUrl } from "./terminal";
+import { isTerminalClearShortcut, openTerminalLink, Terminal, terminalContext, terminalShortcut, terminalUrl } from "./terminal";
 import { TooltipProvider } from "./ui/tooltip";
 
 // xterm needs a canvas; the test drives a stand-in with the same surface.
@@ -19,8 +19,11 @@ type FakeTerm = {
   focused: number;
   osc: Record<number, (data: string) => boolean>;
   title?: (title: string) => void;
+  /** The selection, as xterm's 0-based rows. */
+  selection?: { text: string; start: number; end: number };
+  calls: string[];
 };
-const xterm = vi.hoisted(() => ({ all: [] as FakeTerm[], options: {} as Record<string, unknown> }));
+const xterm = vi.hoisted(() => ({ all: [] as FakeTerm[], options: {} as Record<string, unknown>, link: undefined as ((e: unknown, uri: string) => void) | undefined }));
 const term = () => xterm.all[xterm.all.length - 1];
 vi.mock("@xterm/xterm", () => ({
   Terminal: class {
@@ -28,7 +31,7 @@ vi.mock("@xterm/xterm", () => ({
     cols = 100;
     t: FakeTerm;
     constructor(options: Record<string, unknown>) {
-      this.t = { written: [], created: options, options: xterm.options, focused: 0, osc: {} };
+      this.t = { written: [], created: options, options: xterm.options, focused: 0, osc: {}, calls: [] };
       xterm.all.push(this.t);
     }
     get options() {
@@ -63,9 +66,38 @@ vi.mock("@xterm/xterm", () => ({
         return { dispose() {} };
       },
     };
+    hasSelection() {
+      return !!this.t.selection;
+    }
+    getSelection() {
+      return this.t.selection?.text ?? "";
+    }
+    getSelectionPosition() {
+      const s = this.t.selection;
+      return s && { start: { x: 0, y: s.start }, end: { x: 5, y: s.end } };
+    }
+    clearSelection() {
+      this.t.selection = undefined;
+    }
+    selectAll() {
+      this.t.calls.push("selectAll");
+    }
+    scrollToBottom() {
+      this.t.calls.push("scrollToBottom");
+    }
+    paste(d: string) {
+      this.t.calls.push(`paste:${d}`);
+    }
   },
 }));
 vi.mock("@xterm/addon-fit", () => ({ FitAddon: class { fit() {} } }));
+vi.mock("@xterm/addon-web-links", () => ({
+  WebLinksAddon: class {
+    constructor(handler: (e: unknown, uri: string) => void) {
+      xterm.link = handler;
+    }
+  },
+}));
 vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
 
 class FakeSocket {
@@ -112,7 +144,7 @@ const withTooltips = (node: ReactNode) => <TooltipProvider>{node}</TooltipProvid
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? { metaKey: true } : { ctrlKey: true };
 
 const key = (code: string, mods: Partial<KeyboardEvent> = {}) =>
-  ({ type: "keydown", code, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, repeat: false, preventDefault() {}, stopPropagation() {}, ...mods }) as KeyboardEvent;
+  ({ type: "keydown", code, key: "", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, repeat: false, preventDefault() {}, stopPropagation() {}, ...mods }) as KeyboardEvent;
 
 test("the shell outlives its view, and ends when its thread is left", () => {
   useUi.getState().showThread("t1");
@@ -367,4 +399,78 @@ test("a terminal is named for the program running in it, else its shell's title;
 
   act(() => void first.osc[6973](""));
   expect(list).toHaveTextContent("root@m1: /workspace");
+});
+
+test("http(s) links open in a tab of their own", () => {
+  const open = vi.spyOn(window, "open").mockImplementation(() => null);
+  render(withTooltips(<Terminal machine="m1" />));
+  xterm.link?.({}, "https://example.com/a");
+  expect(open).toHaveBeenCalledWith("https://example.com/a", "_blank", "noopener,noreferrer");
+  openTerminalLink("javascript:alert(1)");
+  expect(open).toHaveBeenCalledTimes(1);
+  open.mockRestore();
+});
+
+test("Ctrl+L, and ⌘K on a Mac, clear the terminal", () => {
+  render(withTooltips(<Terminal machine="m1" />));
+  const ws = FakeSocket.last;
+  opened(ws);
+  expect(term().keys!(key("KeyL", { key: "l", ctrlKey: true } as Partial<KeyboardEvent>))).toBe(false);
+  expect(new TextDecoder().decode(ws.sent[1] as Uint8Array)).toBe("\x0c");
+  expect(isTerminalClearShortcut({ key: "k", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false }, true)).toBe(true);
+  expect(isTerminalClearShortcut({ key: "k", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false }, false)).toBe(false);
+  expect(isTerminalClearShortcut({ key: "l", metaKey: false, ctrlKey: true, altKey: false, shiftKey: true }, true)).toBe(false);
+});
+
+test("a right click has Copy, Paste, Select all and Jump to latest", async () => {
+  const writeText = vi.fn(() => Promise.resolve());
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText, readText: () => Promise.resolve("pasted") } });
+  render(withTooltips(<Terminal machine="m1" />));
+  opened(FakeSocket.last);
+  const surface = document.querySelector("[data-terminal-id] > div")!;
+
+  fireEvent.contextMenu(surface, { clientX: 10, clientY: 10 });
+  expect(await screen.findByRole("menuitem", { name: "Copy" })).toHaveAttribute("aria-disabled", "true");
+  expect(screen.queryByRole("menuitem", { name: "Add to chat" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("menuitem", { name: "Paste" }));
+  await waitFor(() => expect(term().calls).toContain("paste:pasted"));
+
+  fireEvent.contextMenu(surface, { clientX: 10, clientY: 10 });
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Select all" }));
+  fireEvent.contextMenu(surface, { clientX: 10, clientY: 10 });
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Jump to latest" }));
+  await waitFor(() => expect(term().calls).toEqual(["paste:pasted", "selectAll", "scrollToBottom"]));
+
+  term().selection = { text: "\nhello\r\n", start: 2, end: 2 };
+  fireEvent.contextMenu(surface, { clientX: 10, clientY: 10 });
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Copy" }));
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith("hello"));
+  vi.unstubAllGlobals();
+});
+
+test("what you select can be added to the thread's draft", async () => {
+  vi.stubGlobal("WebSocket", FakeSocket);
+  useUi.getState().showThread("t1");
+  useUi.getState().setDraft("t1", "Why does this fail?");
+  render(withTooltips(<Terminal machine="m1" thread="t1" />));
+  opened(FakeSocket.last);
+  const surface = document.querySelector("[data-terminal-id] > div")!;
+
+  term().selection = { text: "make: *** [all] Error 1\nexit 2\n", start: 11, end: 12 };
+  fireEvent.mouseUp(surface, { button: 0, clientX: 20, clientY: 20 });
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Add to chat" }));
+  expect(screen.queryByRole("menuitem", { name: "Paste" })).not.toBeInTheDocument();
+  expect(useUi.getState().drafts.t1).toBe("Why does this fail?\n\nTerminal 1 lines 12-13:\n```\nmake: *** [all] Error 1\nexit 2\n```\n");
+  expect(term().selection).toBeUndefined();
+  expect(terminalContext("vim", { text: "x", lineStart: 3, lineEnd: 3 })).toBe("vim line 3:\n```\nx\n```\n");
+  useUi.getState().setDraft("t1", "");
+});
+
+test("the font size is Settings → Interface's, and follows it", async () => {
+  useUi.getState().setTerminalFontSize(15);
+  render(withTooltips(<Terminal machine="m1" />));
+  expect(term().created).toMatchObject({ fontSize: 15 });
+  act(() => useUi.getState().setTerminalFontSize(9));
+  await waitFor(() => expect(xterm.options.fontSize).toBe(9));
+  useUi.getState().setTerminalFontSize(12);
 });

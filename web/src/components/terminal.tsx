@@ -1,8 +1,9 @@
 import { FitAddon } from "@xterm/addon-fit";
+import { WebLinksAddon } from "@xterm/addon-web-links";
 import { type ITheme, Terminal as XTerm } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { Plus, RotateCw, Square, SquareSplitHorizontal, SquareSplitVertical, TerminalSquare, Trash2 } from "lucide-react";
-import { type ReactNode, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
+import { type MouseEvent as ReactMouseEvent, type ReactNode, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
 import { useUi } from "@/lib/store";
 import {
   activateTerminal,
@@ -23,6 +24,7 @@ import {
 import { cn } from "@/lib/utils";
 import { ConfirmDialog } from "./confirm";
 import { Button } from "./ui/button";
+import { Menu, MenuItem, MenuPopup } from "./ui/menu";
 import { PanelTabCloseButton } from "./ui/panel-tab-close-button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 
@@ -109,6 +111,36 @@ export function terminalShortcut(
   return undefined;
 }
 
+/** T3 Code's: Ctrl+L, and ⌘K on a Mac, clear the terminal, even where ⌘K is something else's. */
+export function isTerminalClearShortcut(e: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey">, isMac = mac): boolean {
+  const key = e.key.toLowerCase();
+  if (e.altKey || e.shiftKey) return false;
+  if (key === "l" && e.ctrlKey && !e.metaKey) return true;
+  return isMac && key === "k" && e.metaKey && !e.ctrlKey;
+}
+
+/** A link in the terminal, in a tab of its own (T3 Code opens http(s) links only). */
+export function openTerminalLink(uri: string) {
+  if (/^https?:\/\//i.test(uri)) window.open(uri, "_blank", "noopener,noreferrer");
+}
+
+/** What's selected in a terminal, its lines counted from the top of its scrollback (T3 Code's terminal context). */
+export type TerminalSelection = { text: string; lineStart: number; lineEnd: number };
+
+/** A selection as it goes into a message: where it's from, then its text fenced. */
+export function terminalContext(name: string, s: TerminalSelection): string {
+  const lines = s.lineStart === s.lineEnd ? `line ${s.lineStart}` : `lines ${s.lineStart}-${s.lineEnd}`;
+  return `${name} ${lines}:\n\`\`\`\n${s.text}\n\`\`\`\n`;
+}
+
+/** Add a selection to the end of a thread's draft, its own paragraph. */
+export function addToChat(thread: string, name: string, s: TerminalSelection) {
+  const ui = useUi.getState();
+  const draft = ui.drafts[thread] ?? "";
+  const gap = draft === "" ? "" : draft.endsWith("\n\n") ? "" : draft.endsWith("\n") ? "\n" : "\n\n";
+  ui.setDraft(thread, `${draft}${gap}${terminalContext(name, s)}`);
+}
+
 /** The guest's sequence for what runs in a terminal's foreground: a program's name, or none at the shell's prompt. */
 const PROCESS_OSC = 6973;
 
@@ -145,26 +177,27 @@ class Session {
     const mono = getComputedStyle(document.documentElement).getPropertyValue("--font-mono").trim();
     this.term = new XTerm({
       fontFamily: mono || "ui-monospace, monospace",
-      fontSize: 12,
+      fontSize: useUi.getState().terminalFontSize,
       lineHeight: 1.2,
       cursorBlink: true,
       scrollback: 5_000,
       theme: terminalTheme(parent, useUi.getState().theme === "dark"),
     });
     this.term.loadAddon(this.fit);
+    this.term.loadAddon(new WebLinksAddon((_, uri) => openTerminalLink(uri)));
     this.term.open(this.host);
     this.refit();
     this.term.attachCustomKeyEventHandler((e) => {
-      const action = terminalShortcut(e);
-      if (!action) return true;
+      const clear = isTerminalClearShortcut(e);
+      const action = clear ? undefined : terminalShortcut(e);
+      if (!clear && !action) return true;
       e.preventDefault();
       e.stopPropagation();
-      if (e.type === "keydown" && !e.repeat) this.onAction?.(action);
+      if (e.type === "keydown" && clear) this.send("\x0c");
+      else if (e.type === "keydown" && action && !e.repeat) this.onAction?.(action);
       return false;
     });
-    this.term.onData((d) => {
-      if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(this.encoder.encode(d));
-    });
+    this.term.onData((d) => this.send(d));
     this.term.onResize(() => this.resize());
     this.term.onTitleChange((title) => setTerminalTitle(this.thread, this.machine, this.id, title));
     this.term.parser.registerOscHandler(PROCESS_OSC, (name) => {
@@ -215,6 +248,25 @@ class Session {
     this.host.remove();
   }
 
+  /** What's selected, without the blank lines around it; none if that's nothing. */
+  selection(): TerminalSelection | null {
+    const position = this.term.hasSelection() ? this.term.getSelectionPosition() : undefined;
+    const text = this.term.getSelection().replace(/\r\n/g, "\n").replace(/^\n+|\n+$/g, "");
+    if (!position || !text) return null;
+    const lineStart = position.start.y + 1;
+    return { text, lineStart, lineEnd: Math.max(lineStart, position.end.y + 1) };
+  }
+
+  setFontSize(px: number) {
+    if (this.term.options.fontSize === px) return;
+    this.term.options.fontSize = px;
+    this.refit();
+  }
+
+  private send(data: string) {
+    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(this.encoder.encode(data));
+  }
+
   refit() {
     try {
       this.fit.fit();
@@ -255,7 +307,17 @@ class Session {
 
 const idle = () => () => {};
 
-/** One terminal's shell, drawn where it's shown, saying in its corner while it isn't connected. */
+/** A menu where you clicked: all of it for a right click, Add to chat and Copy for a selection you made. */
+type TerminalMenu = { kind: "context" | "selection"; x: number; y: number; selection: TerminalSelection | null };
+
+const pointAnchor = ({ x, y }: { x: number; y: number }) => ({
+  getBoundingClientRect: () => ({ x, y, left: x, top: y, right: x, bottom: y, width: 0, height: 0, toJSON: () => ({}) }),
+});
+
+/**
+ * One terminal's shell, drawn where it's shown, saying in its corner while
+ * it isn't connected; a right click, or letting go of a selection, opens its menu.
+ */
 function TerminalViewport({
   machine,
   thread,
@@ -274,8 +336,46 @@ function TerminalViewport({
   const [attempt, setAttempt] = useState(0);
   const status = useSyncExternalStore(session?.subscribe ?? idle, () => session?.status ?? "connecting");
   const dark = useUi((s) => s.theme) === "dark";
+  const fontSize = useUi((s) => s.terminalFontSize);
+  const name = useTerminalName(thread, machine, id) ?? terminalLabel(id);
   const act = useEffectEvent(onAction);
   const focus = useEffectEvent(() => active);
+  const [menu, setMenu] = useState<TerminalMenu | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const selectionTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(selectionTimer.current), []);
+
+  const openMenu = (m: TerminalMenu) => {
+    setMenu(m);
+    setMenuOpen(true);
+  };
+  // A right click has the whole menu; letting go of a selection, what to do with it (T3 Code's selection action).
+  const onContextMenu = (e: ReactMouseEvent) => {
+    if (!session || session.disposed) return;
+    e.preventDefault();
+    clearTimeout(selectionTimer.current);
+    openMenu({ kind: "context", x: e.clientX, y: e.clientY, selection: session.selection() });
+  };
+  const onMouseUp = (e: ReactMouseEvent) => {
+    if (e.button !== 0 || !session || session.disposed) return;
+    const at = { x: e.clientX, y: e.clientY };
+    clearTimeout(selectionTimer.current);
+    // A double or triple click selects a word or a line after a moment.
+    selectionTimer.current = setTimeout(
+      () => {
+        const selection = session.disposed ? null : session.selection();
+        if (selection) openMenu({ kind: "selection", ...at, selection });
+      },
+      e.detail >= 2 ? 500 : 0,
+    );
+  };
+  const run = (fn: (s: Session) => void | Promise<void>) => () => {
+    setMenuOpen(false);
+    if (!session) return;
+    void Promise.resolve(fn(session))
+      .catch((err: unknown) => session.term.write(`\r\n[terminal] ${err instanceof Error ? err.message : String(err)}\r\n`))
+      .finally(() => session.focus());
+  };
 
   useEffect(() => {
     const parent = el.current!;
@@ -296,6 +396,8 @@ function TerminalViewport({
     if (active) session?.focus();
   }, [active, session]);
 
+  useEffect(() => session?.setFontSize(fontSize), [fontSize, session]);
+
   // Follow the app's theme, once the page has its new colors.
   useEffect(() => {
     const frame = requestAnimationFrame(() => {
@@ -306,7 +408,37 @@ function TerminalViewport({
 
   return (
     <div className="relative h-full w-full bg-(--terminal-background) py-1 pl-2" data-terminal-id={id} data-terminal-status={status}>
-      <div ref={el} className="relative h-full w-full overflow-hidden" />
+      <div ref={el} className="relative h-full w-full overflow-hidden" onContextMenu={onContextMenu} onMouseUp={onMouseUp} />
+      <Menu open={menuOpen && !!menu} onOpenChange={setMenuOpen}>
+        <MenuPopup anchor={menu ? pointAnchor(menu) : undefined} align="start" side="bottom" sideOffset={2}>
+          {menu && (
+            <>
+              {thread && (
+                <MenuItem
+                  disabled={!menu.selection}
+                  onClick={run((s) => {
+                    if (!menu.selection) return;
+                    addToChat(thread, name, menu.selection);
+                    s.term.clearSelection();
+                  })}
+                >
+                  Add to chat
+                </MenuItem>
+              )}
+              <MenuItem disabled={!menu.selection} onClick={run(() => navigator.clipboard.writeText(menu.selection?.text ?? ""))}>
+                Copy
+              </MenuItem>
+              {menu.kind === "context" && (
+                <>
+                  <MenuItem onClick={run(async (s) => s.term.paste(await navigator.clipboard.readText()))}>Paste</MenuItem>
+                  <MenuItem onClick={run((s) => s.term.selectAll())}>Select all</MenuItem>
+                  <MenuItem onClick={run((s) => s.term.scrollToBottom())}>Jump to latest</MenuItem>
+                </>
+              )}
+            </>
+          )}
+        </MenuPopup>
+      </Menu>
       {(status === "connecting" || status === "closed") && (
         <div className="pointer-events-none absolute right-2 bottom-2 z-10">
           <div className="pointer-events-auto inline-flex items-center overflow-hidden rounded-md border border-border/80 bg-background shadow-xs">
