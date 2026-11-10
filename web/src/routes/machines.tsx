@@ -1,17 +1,23 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { Plus } from "lucide-react";
+import { Hexagon } from "lucide-react";
 import { useState } from "react";
-import { api, call, errorMessage } from "@/api/client";
+import { errorMessage } from "@/api/client";
 import { useMachineAction } from "@/api/machines";
-import { machinesQuery, membersQuery, threadsQuery, whoamiQuery } from "@/api/queries";
+import { hostsQuery, machinesQuery, membersQuery, threadsQuery, whoamiQuery } from "@/api/queries";
 import type { Machine, MachineState, Project } from "@/api/types";
 import { MachineActions } from "@/components/machine";
+import { NewMachine } from "@/components/new-machine";
+import { Choice, PageHeader } from "@/components/page";
+import { PlacementNotice } from "@/components/placement";
 import { MachineDot, machineState } from "@/components/state";
 import { Button } from "@/components/ui/button";
 import { Rows } from "@/components/ui/skeleton";
-import { ago, duration, short } from "@/lib/format";
+import { Switch } from "@/components/ui/switch";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { ago, bytes, duration, short } from "@/lib/format";
 import { useCurrent } from "@/lib/org";
+import { explainPlacement, NO_WORKERS, type Placement } from "@/lib/placement";
 import { useUi } from "@/lib/store";
 
 export type MachinesSearch = {
@@ -24,18 +30,21 @@ export type MachinesSearch = {
 
 const states: MachineState[] = ["running", "stopped", "pending", "starting", "failed"];
 
+/** Why a machine has no host, when the scheduler said. */
+const waitingWhy = (m: Machine) => (m.state === "pending" || m.state === "failed" ? explainPlacement(m.error) : undefined);
+
 /**
  * Every machine in the org or a project (§14.4): state, host, environment,
  * attached thread, owner, creator, last activity and running time, filtered.
  */
 export function Machines({ search, setSearch }: { search: MachinesSearch; setSearch(s: MachinesSearch): void }) {
-  const { org, projects } = useCurrent();
+  const { org, projects, project: current } = useCurrent();
   const me = useQuery(whoamiQuery).data;
   const members = useQuery({ ...membersQuery(org?.id ?? ""), enabled: !!org });
+  // Readable with `cluster:viewer` only; without it, no notice of missing workers.
+  const hosts = useQuery({ ...hostsQuery, refetchInterval: 30_000 });
   const names = new Map(members.data?.map((m) => [m.user_id, m.name]));
-  const machines = useQuery(
-    machinesQuery({ project: search.project, attached: search.attached, state: search.state }),
-  );
+  const machines = useQuery(machinesQuery({ project: search.project, attached: search.attached, state: search.state }));
   const byId = new Map(projects.map((p) => [p.id, p]));
   const list = (machines.data ?? [])
     .filter((m) => byId.has(m.project) && m.state !== "destroyed")
@@ -43,84 +52,102 @@ export function Machines({ search, setSearch }: { search: MachinesSearch; setSea
     .filter((m) => !search.mine || (me?.kind === "user" && m.owner === me.id));
   const project = search.project ? byId.get(search.project) : undefined;
 
+  // Machines waiting for a host, explained once each way (§2.3).
+  const notices = new Map<string, Placement>();
+  if (hosts.data?.length === 0) notices.set(NO_WORKERS.title, NO_WORKERS);
+  for (const m of list) {
+    const why = waitingWhy(m);
+    if (why) notices.set(why.title, why);
+  }
+
   return (
     <>
-      <header className="flex h-11 items-center gap-3 border-b px-4">
-        <h1 className="font-medium">Machines</h1>
-        <span className="text-muted-foreground">{project ? project.name : `all of ${org?.name ?? ""}`}</span>
-        <div className="flex-1" />
-        {project && <CreateMachine project={project} />}
-      </header>
-      <div className="flex flex-wrap items-center gap-2 border-b px-4 py-2 text-xs">
-        <Filter
+      <PageHeader title="Machines" context={project ? project.name : org ? `all of ${org.name}` : undefined}>
+        <NewMachine projects={projects} project={project ?? current} />
+      </PageHeader>
+      <div className="flex flex-wrap items-center gap-2 border-b px-5 py-2">
+        <Choice
           label="Project"
-          value={search.project ?? ""}
-          onChange={(v) => setSearch({ ...search, project: v || undefined })}
-          options={[["", "All projects"], ...projects.map((p): [string, string] => [p.id, p.name])]}
+          size="xs"
+          value={search.project ?? "*"}
+          onChange={(v) => setSearch({ ...search, project: v === "*" ? undefined : v })}
+          options={[["*", "All projects"], ...projects.map((p) => [p.id, p.name] as const)]}
         />
-        <Filter
+        <Choice
           label="Attached"
-          value={search.attached === undefined ? "" : String(search.attached)}
-          onChange={(v) => setSearch({ ...search, attached: v === "" ? undefined : v === "true" })}
+          size="xs"
+          value={search.attached === undefined ? "*" : String(search.attached)}
+          onChange={(v) => setSearch({ ...search, attached: v === "*" ? undefined : v === "true" })}
           options={[
-            ["", "Attached or not"],
+            ["*", "Attached or not"],
             ["true", "Attached"],
             ["false", "Unattached"],
           ]}
         />
-        <Filter
+        <Choice
           label="State"
-          value={search.state ?? ""}
-          onChange={(v) => setSearch({ ...search, state: (v || undefined) as MachineState | undefined })}
-          options={[["", "Any state"], ...states.map((s): [string, string] => [s, s])]}
+          size="xs"
+          value={search.state ?? "*"}
+          onChange={(v) => setSearch({ ...search, state: v === "*" ? undefined : (v as MachineState) })}
+          options={[["*", "Any state"], ...states.map((s) => [s, s.charAt(0).toUpperCase() + s.slice(1)] as const)]}
         />
-        <Filter
+        <Choice
           label="Created by"
-          value={search.creator ?? ""}
-          onChange={(v) => setSearch({ ...search, creator: (v || undefined) as MachinesSearch["creator"] })}
+          size="xs"
+          value={search.creator ?? "*"}
+          onChange={(v) => setSearch({ ...search, creator: v === "*" ? undefined : (v as MachinesSearch["creator"]) })}
           options={[
-            ["", "Anyone"],
+            ["*", "Anyone"],
             ["thread", "A thread"],
             ["direct", "Directly"],
           ]}
         />
-        <label className="flex items-center gap-1 text-muted-foreground">
-          <input
-            type="checkbox"
-            checked={!!search.mine}
-            onChange={(e) => setSearch({ ...search, mine: e.target.checked || undefined })}
-          />
+        <label className="ms-1 flex items-center gap-2 text-xs text-muted-foreground">
+          <Switch size="sm" aria-label="Owned by me" checked={!!search.mine} onCheckedChange={(on) => setSearch({ ...search, mine: on || undefined })} />
           Owned by me
         </label>
       </div>
       <div className="min-h-0 flex-1 overflow-auto">
+        {notices.size > 0 && (
+          <div className="space-y-2 px-5 pt-4">
+            {[...notices.values()].map((p) => (
+              <PlacementNotice key={p.title} placement={p} />
+            ))}
+          </div>
+        )}
         {machines.isPending ? (
-          <div className="p-4">
+          <div className="p-5">
             <Rows n={5} />
           </div>
         ) : machines.isError ? (
-          <p className="p-4 text-muted-foreground">{errorMessage(machines.error)}</p>
+          <p className="p-5 text-sm text-muted-foreground">{errorMessage(machines.error)}</p>
         ) : list.length === 0 ? (
-          <p className="p-6 text-center text-muted-foreground">No machines match.</p>
+          <div className="flex flex-col items-center gap-2 px-6 py-16 text-center">
+            <Hexagon className="size-6 text-muted-foreground" />
+            <p className="text-sm font-medium">No machines match</p>
+            <p className="max-w-sm text-xs text-muted-foreground">
+              Threads make machines as they need them. Make one yourself with New machine, or change the filters.
+            </p>
+          </div>
         ) : (
-          <table className="w-full text-left text-xs">
-            <thead className="sticky top-0 bg-background text-muted-foreground">
-              <tr className="border-b">
-                {["Name", "State", "Host", "Environment", "Thread", "Owner", "Created by", "Last activity", "Running", ""].map(
-                  (h) => (
-                    <th key={h} className="px-3 py-2 font-medium">
+          <Table className="mt-2">
+            <TableHeader>
+              <TableRow className="hover:bg-transparent">
+                {["Name", "State", "Host", "Environment", "Resources", "Thread", "Owner", "Created by", "Last activity", "Running", ""].map(
+                  (h, i) => (
+                    <TableHead key={h || i} className="h-9 text-xs font-medium text-muted-foreground first:ps-5 last:pe-5">
                       {h}
-                    </th>
+                    </TableHead>
                   ),
                 )}
-              </tr>
-            </thead>
-            <tbody>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
               {list.map((m) => (
                 <Row key={m.id} machine={m} project={byId.get(m.project)!} names={names} />
               ))}
-            </tbody>
-          </table>
+            </TableBody>
+          </Table>
         )}
       </div>
     </>
@@ -130,23 +157,35 @@ export function Machines({ search, setSearch }: { search: MachinesSearch; setSea
 function Row({ machine: m, project, names }: { machine: Machine; project: Project; names: Map<string, string> }) {
   const inspect = useUi((s) => s.inspect);
   const who = (id: string) => names.get(id) ?? short(id);
+  const why = waitingWhy(m);
   return (
-    <tr className="border-b align-top hover:bg-accent" data-testid={`machine-${m.name}`}>
-      <td className="px-3 py-2">
+    <TableRow className="align-top" data-testid={`machine-${m.name}`}>
+      <TableCell className="ps-5">
         <button type="button" className="font-medium hover:underline" onClick={() => inspect("machine", m.id)}>
           {m.name}
         </button>
         <div className="text-muted-foreground">{project.name}</div>
-      </td>
-      <td className="px-3 py-2">
+      </TableCell>
+      <TableCell>
         <span className="flex items-center gap-1.5">
           <MachineDot state={m.state} /> {machineState(m)}
         </span>
-        {m.error && <div className="max-w-48 truncate text-red-300" title={m.error}>{m.error}</div>}
-      </td>
-      <td className="px-3 py-2">{m.node ?? "—"}</td>
-      <td className="px-3 py-2 font-mono">{m.environment.kind === "nix" ? m.environment.flake : "base"}</td>
-      <td className="px-3 py-2">
+        {m.error && (
+          <div
+            className={why ? "max-w-56 truncate text-warning-foreground" : "max-w-56 truncate text-error-foreground"}
+            title={m.error}
+            data-testid="machine-reason"
+          >
+            {why ? `Waiting: ${why.title.charAt(0).toLowerCase()}${why.title.slice(1)}` : m.error}
+          </div>
+        )}
+      </TableCell>
+      <TableCell>{m.node ?? "—"}</TableCell>
+      <TableCell className="font-mono">{m.environment.kind === "nix" ? m.environment.flake : "base"}</TableCell>
+      <TableCell className="text-muted-foreground tabular-nums">
+        {m.resources.cpus} CPU · {bytes(m.resources.memory_bytes)} · {bytes(m.resources.disk_bytes)}
+      </TableCell>
+      <TableCell>
         {m.thread ? (
           <Link
             to="/projects/$projectId/threads/$threadId"
@@ -158,17 +197,17 @@ function Row({ machine: m, project, names }: { machine: Machine; project: Projec
         ) : (
           <AttachTo machine={m} />
         )}
-      </td>
-      <td className="px-3 py-2">{who(m.owner)}</td>
-      <td className="px-3 py-2">
+      </TableCell>
+      <TableCell>{who(m.owner)}</TableCell>
+      <TableCell>
         {m.created_by.kind === "user" ? who(m.created_by.id) : `${m.created_by.kind.replace("_", " ")} ${short(m.created_by.id)}`}
-      </td>
-      <td className="px-3 py-2">{ago(m.last_activity)}</td>
-      <td className="px-3 py-2">{m.state === "running" ? duration(m.running_since) : "—"}</td>
-      <td className="px-3 py-2">
+      </TableCell>
+      <TableCell>{ago(m.last_activity)}</TableCell>
+      <TableCell>{m.state === "running" ? duration(m.running_since) : "—"}</TableCell>
+      <TableCell className="pe-5">
         <MachineActions machine={m} />
-      </td>
-    </tr>
+      </TableCell>
+    </TableRow>
   );
 }
 
@@ -183,94 +222,17 @@ function AttachTo({ machine }: { machine: Machine }) {
         Attach…
       </Button>
     );
+  if (threads.isPending) return <span className="text-muted-foreground">Loading…</span>;
   return (
-    <select
-      aria-label={`Attach ${machine.name} to a thread`}
-      autoFocus
-      value=""
-      onBlur={() => setOpen(false)}
-      onChange={(e) => {
-        if (e.target.value) act.mutate({ kind: "attach", machine, thread: e.target.value });
+    <Choice
+      label={`Attach ${machine.name} to a thread`}
+      size="xs"
+      value="*"
+      onChange={(t) => {
+        if (t !== "*") act.mutate({ kind: "attach", machine, thread: t });
         setOpen(false);
       }}
-      className="rounded border bg-background px-1 py-0.5"
-    >
-      <option value="">{threads.isPending ? "Loading…" : "Pick a thread"}</option>
-      {(threads.data ?? []).map((t) => (
-        <option key={t.id} value={t.id}>
-          {t.title || short(t.id)}
-        </option>
-      ))}
-    </select>
-  );
-}
-
-function Filter({
-  label,
-  value,
-  options,
-  onChange,
-}: {
-  label: string;
-  value: string;
-  options: [string, string][];
-  onChange(v: string): void;
-}) {
-  return (
-    <select
-      aria-label={label}
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
-      className="rounded-md border bg-background px-2 py-1"
-    >
-      {options.map(([v, l]) => (
-        <option key={v} value={v}>
-          {l}
-        </option>
-      ))}
-    </select>
-  );
-}
-
-/** A machine outside any thread (§14.8), from the base image. */
-function CreateMachine({ project }: { project: Project }) {
-  const [name, setName] = useState<string>();
-  const qc = useQueryClient();
-  const create = useMutation({
-    mutationFn: (name: string) =>
-      call(api.POST("/v1/machines", { body: { project: project.id, name: name || undefined } })),
-    onSuccess: () => {
-      setName(undefined);
-      void qc.invalidateQueries({ queryKey: ["machines"] });
-    },
-  });
-  if (name === undefined)
-    return (
-      <Button size="xs" variant="default" onClick={() => setName("")}>
-        <Plus className="size-3" /> New machine
-      </Button>
-    );
-  return (
-    <form
-      className="flex items-center gap-2"
-      onSubmit={(e) => {
-        e.preventDefault();
-        create.mutate(name.trim());
-      }}
-    >
-      {create.isError && <span className="text-xs text-red-400">{errorMessage(create.error)}</span>}
-      <input
-        autoFocus
-        aria-label="Machine name"
-        placeholder="name (optional)"
-        value={name}
-        onChange={(e) => setName(e.target.value)}
-        onKeyDown={(e) => e.key === "Escape" && setName(undefined)}
-        className="rounded-md border bg-background px-2 py-1 font-mono text-xs outline-none focus:border-primary"
-      />
-      <Button size="xs" variant="default" type="submit" disabled={create.isPending}>
-        Create
-      </Button>
-    </form>
+      options={[["*", "Pick a thread"], ...(threads.data ?? []).map((t) => [t.id, t.title || short(t.id)] as const)]}
+    />
   );
 }
