@@ -189,8 +189,11 @@ struct Migrating {
 /// A running machine's workspace mount, as `dwfsd` reports it.
 enum Share {
     /// The mount its `virtiofsd` shares; `hold` while its lease can't be
-    /// renewed or was fenced.
+    /// renewed.
     Live { hold: bool },
+    /// The mount its `virtiofsd` shares, whose lease was fenced: it's
+    /// read-only for good (§13.7).
+    Fenced,
     /// `dwfsd` holds no mount for it, or a newer one.
     Lost,
     /// No workspace, or no answer from `dwfsd`.
@@ -867,6 +870,15 @@ impl Manager {
                             self.stop(m).await;
                             self.start(m, &record).await
                         }
+                        // Still wanted here: a lost host's machine placed on
+                        // it again. Its lease will never renew, so it
+                        // restarts on a new one, from the workspace's last
+                        // portable snapshot, as on any host it was moved to.
+                        Share::Fenced => {
+                            tracing::warn!(machine = %m.id, "its workspace lease was fenced; restarting it on a new one");
+                            self.stop(m).await;
+                            self.start(m, &record).await
+                        }
                         Share::Live { hold } => {
                             self.hold(m, hold).await;
                             Ok(())
@@ -917,9 +929,13 @@ impl Manager {
             return Share::Unknown;
         };
         match d.get(m.id).await {
-            Ok(Some(mount)) if Some(mount.session) == record.session => Share::Live {
-                hold: mount.paused || mount.fenced,
-            },
+            Ok(Some(mount)) if Some(mount.session) == record.session => {
+                if mount.fenced {
+                    Share::Fenced
+                } else {
+                    Share::Live { hold: mount.paused }
+                }
+            }
             Ok(_) => Share::Lost,
             Err(e) => {
                 tracing::warn!(machine = %m.id, error = %e, "asking dwfsd about its mount");
@@ -928,9 +944,8 @@ impl Manager {
         }
     }
 
-    /// §13.7: while its workspace's lease can't be renewed (or was fenced),
-    /// the machine is paused along with its mount, and resumed once the
-    /// lease renews.
+    /// §13.7: while its workspace's lease can't be renewed, the machine is
+    /// paused along with its mount, and resumed once the lease renews.
     async fn hold(&self, m: &Machine, hold: bool) {
         let api = m.api();
         let Ok(info) = api.info().await else {
@@ -2155,6 +2170,20 @@ pub mod tests {
                 format!("mount {}", ws.branch)
             ]
         );
+
+        // A fenced lease never renews: the machine, still wanted here,
+        // restarts on a new one rather than staying paused.
+        dwfsd.fence(id);
+        until(&manager, &run, |_| dwfsd.calls().len() == 6).await;
+        until(&manager, &run, |s| s[0].state == ObservedState::Running).await;
+        assert_eq!(
+            dwfsd.calls()[4..],
+            [
+                "unmount checkpoint=true".to_string(),
+                format!("mount {}", ws.branch)
+            ]
+        );
+        assert_eq!(vm_state(), "Running");
 
         // Stopping checkpoints and unmounts once the VM is down.
         let stop = [desired(id, 2, DesiredState::Stopped, with_ws.clone())];

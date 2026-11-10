@@ -233,6 +233,13 @@ pub mod fake {
             }
         }
 
+        /// What a lease another one fenced does to a mount.
+        pub fn fence(&self, machine: Uuid) {
+            if let Some(m) = self.mounts.lock().unwrap().get_mut(&machine) {
+                m.0.fenced = true;
+            }
+        }
+
         /// What a `dwfsd` restart does to its mounts.
         pub fn forget(&self) {
             self.mounts.lock().unwrap().clear();
