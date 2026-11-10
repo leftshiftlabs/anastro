@@ -1,7 +1,8 @@
 # Third-party notices
 
 The UI's look, tokens and several components (`src/components/ui/*`, the chat
-timeline, composer and right panel: its tabs, diff, file browser and terminal)
+timeline, composer and right panel: its tabs, diff, file browser and terminal;
+the command palette, thread find, model picker and thread notifications)
 are adapted from T3 Code (https://github.com/pingdotgg/t3code), under the MIT
 License:
 
