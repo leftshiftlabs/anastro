@@ -130,6 +130,21 @@ in
   systemd.services.anastro-apid.environment.ANASTRO_INFERENCE_ALLOW_HTTP = "true";
   systemd.services.anastro-agents.environment.ANASTRO_AGENTS_DEFAULT_MODEL = "e2e";
 
+  # A container has the kernel's boot ID, the same every boot: each boot gets
+  # its own, so a rollout that reboots the node sees it come back.
+  systemd.services.anastro-e2e-boot-id = {
+    wantedBy = [ "multi-user.target" ];
+    before = [ "anastro-machined.service" ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+    };
+    script = ''
+      cat /proc/sys/kernel/random/uuid > /run/anastro-e2e-boot-id
+      ${pkgs.util-linux}/bin/mount --bind /run/anastro-e2e-boot-id /proc/sys/kernel/random/boot_id
+    '';
+  };
+
   # udev isn't in containers: /dev/kvm comes with the host's group, and
   # Cloud Hypervisor runs as anastro-vm, in group kvm (§2.3). And the node's
   # seed, by its hostname.

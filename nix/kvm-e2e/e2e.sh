@@ -201,9 +201,10 @@ boot() {
   # Privileged: the host agent makes bridges, taps and nftables tables, mounts
   # the machines' capped filesystem on a loop device, and runs transient
   # units; Cloud Hypervisor needs /dev/kvm and /dev/net/tun. systemd wants
-  # its own cgroup tree and a /run it didn't have to mount over.
+  # its own cgroup tree and a /run it didn't have to mount over. systemd
+  # reboots a container by exiting, and Docker starts it again.
   docker run -d --name "$c" --hostname "$node" \
-    --privileged --cgroupns=private \
+    --privileged --cgroupns=private --restart unless-stopped \
     --network "$net" --ip "$(node_ip "$node")" \
     --tmpfs /run:rw,exec,suid,mode=0755 --tmpfs /tmp:rw,exec,mode=1777 \
     -v "$volume:/nix" ${objs[@]+"${objs[@]}"} -v "$share:/anastro-e2e:ro" \

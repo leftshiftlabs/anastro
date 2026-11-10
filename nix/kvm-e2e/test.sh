@@ -10,8 +10,10 @@
 # cluster's only host. Then the worker-only node2 joins, and machines run
 # there with their workspaces, and move between the two: gracefully, then
 # live (a process in the machine counting on through each move, which a
-# drain does too, and a bash call streaming through the first). Each step
-# says what it checks; the first that fails stops it.
+# drain does too, and a bash call streaming through the first). Then a
+# rollout reboots node2 drained, and the rebalance after takes its machines
+# back off node1. Each step says what it checks; the first that fails stops
+# it.
 #
 #   test.sh <node1 container> <node2 container>
 set -euo pipefail
@@ -542,11 +544,38 @@ ctl hosts uncordon node1
 expect 2 "$(host_field node2 3)" "node2's machines"
 expect 0 "$(host_field node1 3)" "node1's machines"
 
-step "the moved machines are destroyed on node2, their leases released"
+step "a rollout reboots node2 drained: its machines live-move to node1, it comes back and is uncordoned, and the rebalance takes them back to the worker (§9.6)"
+# A change only a reboot takes: DNS for node2's interface.
+repo2=/var/lib/operator/repo
+on sh -c "rm -rf $repo2 && cp -R /anastro-e2e/repo $repo2"
+on sed -i 's|^gateway   = "172.31.213.1"$|&\ndns       = ["172.31.213.1"]|' "$repo2/nodes/node2.toml"
+on grep -q '^dns ' "$repo2/nodes/node2.toml" || fail "couldn't add DNS to node2's config"
+node2_boot=$(on2 cat /proc/sys/kernel/random/boot_id)
+run on anastroctl --anastroconfig "$both" --operator-key /var/lib/operator/operator.key -C "$repo2" apply -n node2 --reboot
+echo "$out"
+expect 0 "$code" "apply -n node2 --reboot: $err"
+for line in "node2: draining" "node2: drained" "back up" "node2: uncordoned" "rebalance: done, 2 machines moved"; do
+  contains "$line" "$out" "the rollout's report"
+done
+[ "$(on2 cat /proc/sys/kernel/random/boot_id)" != "$node2_boot" ] || fail "node2 didn't reboot"
+expect ready "$(host_field node2 2)" "node2 after the rollout"
+expect 0 "$(host_field node1 3)" "node1's machines after the rebalance"
+expect 2 "$(host_field node2 3)" "node2's machines after the rebalance"
+for m in m4 m5; do
+  expect true "$(sql "select last_move->>'live' from machines.machines where name = '$m'")" "$m's last move"
+done
+probe m4
+expect "$boot0" "$boot" "m4's boot ID after the rollout (no reboot)"
+expect alive "$alive" "the counter's process after the rollout"
+run ctl bash m4 'cat /workspace/src/a /workspace/src/b /workspace/src/c'
+expect "$(printf 'committed-on-node2\nuncommitted-on-node2\nbefore-drain')" "$out" "m4's workspace after the rollout"
+
+step "the machines are destroyed, their leases released"
 for m in m4 m5; do
   ctl machine destroy "$m"
   wait_for 120 "$m gone" sh -c "docker exec $c anastroctl --anastroconfig $client machine get $m 2>&1 | grep -q 'no machine named'"
 done
+wait_for 60 "no Cloud Hypervisor units on node1" sh -c "[ -z \"\$(docker exec $c systemctl list-units --plain --no-legend 'anastro-vm-*')\" ]"
 wait_for 60 "no Cloud Hypervisor units on node2" sh -c "[ -z \"\$(docker exec $c2 systemctl list-units --plain --no-legend 'anastro-vm-*')\" ]"
 wait_for 120 "$ws4's leases released" sh -c "[ \"\$(docker exec $c runuser -u postgres -- psql -d anastro -tAc \"select count(*) from dwfs.leases where workspace_id = '$ws4' and released_at is null\")\" = 0 ]"
 expect "[]" "$(on2 curl -sf --unix-socket /run/anastro-dwfsd/dwfsd.sock http://dwfsd/v1/mounts)" "node2's dwfsd's mounts"
