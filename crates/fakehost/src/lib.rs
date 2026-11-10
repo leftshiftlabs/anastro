@@ -1090,6 +1090,12 @@ impl FakeLink {
             .unwrap()
             .insert(host.endpoint_id().to_string(), host.clone());
     }
+
+    /// Lets go of the hosts. Each holds `apid`'s state, which holds this
+    /// link, so a test must call this for its database pool to be freed.
+    pub fn clear(&self) {
+        self.hosts.lock().unwrap().clear();
+    }
 }
 
 impl HostLink for FakeLink {

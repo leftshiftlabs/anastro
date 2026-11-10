@@ -30,6 +30,12 @@ struct Cluster {
     project: Uuid,
 }
 
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        self.link.clear();
+    }
+}
+
 impl Cluster {
     /// With the filesystem on: machines get workspaces, so they can move.
     async fn with_workspaces(pool: PgPool) -> Self {

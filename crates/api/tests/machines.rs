@@ -30,6 +30,12 @@ struct Cluster {
     project: Uuid,
 }
 
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        self.link.clear();
+    }
+}
+
 impl Cluster {
     async fn new(pool: PgPool, node_config: Option<std::path::PathBuf>) -> Self {
         Self::with(pool, node_config, false).await
