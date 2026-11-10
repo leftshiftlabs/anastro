@@ -96,11 +96,46 @@ test("shows the log as turns, with tool calls, snapshots and the pending approva
   // The machine chip in the header.
   expect(await screen.findByRole("button", { name: /auth-repro.*running on cp1/ })).toBeInTheDocument();
 
-  const card = screen.getByRole("group", { name: "Approval" });
-  expect(within(card).getByText("auth-repro$ git push origin fix-auth")).toBeInTheDocument();
-  fireEvent.click(within(card).getByRole("button", { name: "Always allow" }));
+  // The log says it waits; the composer asks.
+  expect(screen.getByText("Waiting for approval:")).toBeInTheDocument();
+  const card = screen.getByRole("group", { name: "Command approval" });
+  expect(within(card).getByRole("code", { name: "Command" })).toHaveTextContent("auth-repro$ git push origin fix-auth");
+  fireEvent.click(screen.getByRole("button", { name: "More approval options" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Always allow in this project" }));
   await waitFor(() => expect(api.find("POST", "/v1/threads/t1/approvals/a1")).toHaveLength(1));
   expect(api.find("POST", "/v1/threads/t1/approvals/a1")[0].body).toEqual({ decision: "approve", remember: true });
+});
+
+test("pending approvals wait on top of the composer, oldest first, with how many: Decline or Approve", async () => {
+  const second: Approval = { ...approval, id: "a2", tool: "machine_destroy", summary: "destroy auth-repro", requested_at: 1 };
+  let pending = [approval, second];
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/threads/:id": () => thread({ status: "waiting" }, { pending_approvals: pending }),
+    "GET /v1/threads/:id/entries": entries,
+    "GET /v1/machines": [],
+    "POST /v1/threads/:id/approvals/:approval": () => {
+      pending = [second];
+      return { ...approval, status: "denied" };
+    },
+  });
+  renderApp("/projects/p1/threads/t1");
+  const card = await screen.findByRole("group", { name: "Command approval" });
+  expect(within(card).getByText("1/2")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Decline" }));
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/approvals/a1")).toHaveLength(1));
+  expect(api.find("POST", "/v1/threads/t1/approvals/a1")[0].body).toEqual({ decision: "deny", remember: false });
+
+  await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+  act(() =>
+    FakeEventSource.instances[0].emit("status", { status: "waiting", conversation_id: 1, pending_approvals: [second], branches: [] }),
+  );
+  const next = await screen.findByRole("group", { name: "Machine change approval" });
+  expect(within(next).getByText("machine destroy")).toBeInTheDocument();
+  expect(within(next).queryByText("1/2")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/approvals/a2")).toHaveLength(1));
+  expect(api.find("POST", "/v1/threads/t1/approvals/a2")[0].body).toEqual({ decision: "approve", remember: false });
 });
 
 test("follows the event stream from the newest entry", async () => {
@@ -124,7 +159,7 @@ test("follows the event stream from the newest entry", async () => {
 
   act(() => events.emit("status", { status: "running", conversation_id: 1, pending_approvals: [], branches: [] }));
   expect(await screen.findByPlaceholderText(/Steer the agent/)).toBeInTheDocument();
-  expect(screen.queryByRole("group", { name: "Approval" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("group", { name: "Command approval" })).not.toBeInTheDocument();
 });
 
 test("Enter sends when idle; when busy it steers, ⌘Enter queues and ⌥Enter interrupts", async () => {

@@ -26,7 +26,8 @@ import type { Approval, Branch, Machine, QueuedMessage, ThreadDetail } from "@/a
 import { type Access, AccessPicker } from "@/components/chat/access-picker";
 import { ChatDropZone, Composer, type Message } from "@/components/chat/composer";
 import { ThreadFindBar } from "@/components/chat/thread-find-bar";
-import { ApprovalCard, Timeline, type TimelineHandle } from "@/components/chat/timeline";
+import { ApprovalPanel } from "@/components/chat/approval-panel";
+import { Timeline, type TimelineHandle } from "@/components/chat/timeline";
 import { ConfirmDialog } from "@/components/confirm";
 import { MachineChip, ResumingBanner } from "@/components/machine";
 import { notify } from "@/components/notices";
@@ -253,7 +254,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
       },
     );
   };
-  const shown = new Set(rows.flatMap((r) => (r.kind === "approval" ? [r.approval.id] : [])));
+  const pendingApprovals = d.pending_approvals.filter((a) => a.status === "pending");
   const byName = new Map(attached.map((m) => [m.name, m]));
   const openDiff = (c: ToolCall) => {
     const ref = String(c.args.machine ?? "");
@@ -327,8 +328,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
           ) : (
             <Timeline
               rows={rows}
-              pending={d.pending_approvals}
-              decide={(approval, decision, remember) => decide.mutate({ approval, decision, remember })}
+              pending={pendingApprovals}
               workingSince={status && busy(status) && t.status !== "waiting" ? since.current : undefined}
               active={busy(t.status) || t.status === "failed"}
               changes={changes}
@@ -356,15 +356,6 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
               }
               after={
                 <div className="mt-4 space-y-3">
-                  {d.pending_approvals
-                    .filter((a) => a.status === "pending" && !shown.has(a.id))
-                    .map((a) => (
-                      <ApprovalCard
-                        key={a.id}
-                        approval={a}
-                        decide={(approval, decision, remember) => decide.mutate({ approval, decision, remember })}
-                      />
-                    ))}
                   {live?.generation?.retry && (
                     <p className="rounded-xl border border-warning/32 bg-warning-surface px-3 py-2 text-xs text-warning-foreground" role="status">
                       The model call failed, retrying {ago(live.generation.retry.at)}: {live.generation.retry.error}
@@ -387,6 +378,13 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
             history={history}
             onPageScroll={(key) => timeline.current?.page(key)}
             footer={<AccessPicker access={t.access} onAccess={(access) => access !== t.access && update.mutate({ access })} />}
+            banners={
+              <ApprovalPanel
+                pending={pendingApprovals}
+                deciding={decide.isPending}
+                decide={(approval, decision, remember) => decide.mutate({ approval, decision, remember })}
+              />
+            }
           />
         )}
       </ChatDropZone>

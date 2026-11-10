@@ -72,8 +72,8 @@ export type EntryActions = {
 
 type Props = EntryActions & {
   rows: Row[];
+  /** The approvals still waiting; the composer decides them. */
   pending: Approval[];
-  decide?(approval: Approval, decision: "approve" | "deny", remember: boolean): void;
   /** Since when the thread has been working, for "Working for 12s". */
   workingSince?: number;
   /** The last turn is still going (working, waiting or failed), so it doesn't fold. */
@@ -97,7 +97,7 @@ const AT_BOTTOM_PX = 48;
 const PAGE_OVERLAP_PX = 36;
 
 /** The thread's log as T3 Code draws a chat (§15.2), following the newest while you're at the bottom. */
-export function Timeline({ rows, pending, decide, workingSince, active = false, changes, before, after, handle, find, ...actions }: Props) {
+export function Timeline({ rows, pending, workingSince, active = false, changes, before, after, handle, find, ...actions }: Props) {
   const scroller = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
   const [showJump, setShowJump] = useState(false);
@@ -226,7 +226,6 @@ export function Timeline({ rows, pending, decide, workingSince, active = false, 
                       <RowView
                         row={row}
                         open={open}
-                        decide={decide}
                         actions={actions}
                         changes={answering && changes?.get(answering.entry)}
                       />
@@ -273,13 +272,11 @@ export function Timeline({ rows, pending, decide, workingSince, active = false, 
 function RowView({
   row,
   open,
-  decide,
   actions,
   changes,
 }: {
   row: Row;
   open: Map<string, Approval>;
-  decide?: Props["decide"];
   actions: EntryActions;
   /** Under a turn's last answer: what the turn changed. */
   changes?: TurnChange[];
@@ -306,17 +303,22 @@ function RowView({
       );
     case "work":
       return <WorkGroup row={row} openDiff={actions.openDiff} />;
-    case "approval": {
-      const pending = open.get(row.approval.id);
-      return pending ? (
-        <ApprovalCard approval={pending} decide={decide} />
+    case "approval":
+      return open.has(row.approval.id) ? (
+        <WorkLogRow
+          icon={<PauseIcon className="size-4 text-warning-foreground" />}
+          label={
+            <span>
+              Waiting for approval: <span className="font-mono">{row.approval.summary}</span>
+            </span>
+          }
+        />
       ) : (
         <WorkLogRow
           icon={<PauseIcon className="size-4 text-icon-muted" />}
           label={<span className="font-mono">{row.approval.summary}</span>}
         />
       );
-    }
     case "decision":
       return (
         <WorkLogRow
@@ -814,31 +816,6 @@ function Working({ since }: { since: number }) {
   return (
     <div className="mt-4 flex h-6 items-baseline gap-2 px-1 text-sm leading-relaxed text-muted-foreground tabular-nums">
       <span className="live-tool-shine">Working for {label}</span>
-    </div>
-  );
-}
-
-/** Supervised mode's pause: approve, deny, or always allow this in the project (§15.3). */
-export function ApprovalCard({ approval, decide }: { approval: Approval; decide?: Props["decide"] }) {
-  return (
-    <div className="rounded-2xl border border-warning/32 bg-warning-surface p-3" role="group" aria-label="Approval">
-      <div className="flex items-center gap-2 text-xs font-medium text-warning-foreground">
-        <PauseIcon className="size-3.5" /> Approve {callLabel({ name: approval.tool, args: {} } as ToolCall).label}?
-      </div>
-      <p className="mt-1.5 font-mono text-(length:--font-size-code) whitespace-pre-wrap">{approval.summary}</p>
-      {decide && (
-        <div className="mt-3 flex gap-2">
-          <Button size="xs" onClick={() => decide(approval, "approve", false)}>
-            Approve
-          </Button>
-          <Button variant="outline" size="xs" onClick={() => decide(approval, "deny", false)}>
-            Deny
-          </Button>
-          <Button size="xs" variant="ghost" onClick={() => decide(approval, "approve", true)}>
-            Always allow
-          </Button>
-        </div>
-      )}
     </div>
   );
 }

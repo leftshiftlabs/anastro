@@ -46,6 +46,8 @@ type Props = {
   onStop?(): void;
   /** More controls in the footer, after the model picker. */
   footer?: ReactNode;
+  /** On top of the composer, tucked under its edge: a pending approval, the queue (T3 Code's composer banners). */
+  banners?: ReactNode;
   /** The empty-thread composer sits higher and larger. */
   hero?: boolean;
   /** Your earlier messages in the thread, oldest first, for ↑ and ↓ to recall. */
@@ -142,7 +144,7 @@ export function ChatDropZone({ draftKey, disabled, children }: { draftKey: strin
  * ↑ and ↓ recall what you sent; in a list, Shift+Enter starts the next item
  * and Tab indents it. ⌘S stashes the draft for later.
  */
-export function Composer({ draftKey, running, disabledReason, placeholder, model, onModel, onSend, onStop, footer, hero, history, onPageScroll }: Props) {
+export function Composer({ draftKey, running, disabledReason, placeholder, model, onModel, onSend, onStop, footer, banners, hero, history, onPageScroll }: Props) {
   const text = useUi((s) => s.drafts[draftKey] ?? "");
   const setDraft = useUi((s) => s.setDraft);
   const files = useDrafts(draftFiles(draftKey));
@@ -351,6 +353,7 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
           <StashBadge count={stash.length} open={stashOpen} pulse={pulse} onToggle={() => setStashOpen((open) => !open)} />
         </div>
       )}
+      {banners && <div className="mx-auto w-full max-w-(--chat-content-max-width)">{banners}</div>}
       <div className="group/composer-surface relative isolate mx-auto w-full max-w-(--chat-content-max-width) before:pointer-events-none before:absolute before:inset-0 before:z-0 before:rounded-2xl before:bg-card/(--glass-opacity) before:backdrop-blur-(--glass-blur) dark:before:bg-[color-mix(in_srgb,var(--color-neutral-950)_97%,var(--color-white))]/(--glass-opacity)">
         {stashOpen && (
           <StashMenu
