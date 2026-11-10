@@ -82,7 +82,7 @@ export function windows(limits: unknown): Window[] {
     const limit = num(`x-ratelimit-limit-${what}`);
     const left = num(`x-ratelimit-remaining-${what}`);
     if (limit && left !== undefined)
-      out.push({ name: `${capital(what)} per minute`, used: 1 - left / limit, detail: `${fmt(left)} of ${fmt(limit)} left` });
+      out.push({ name: `${capital(what)} per minute`, used: (limit - left) / limit, detail: `${fmt(left)} of ${fmt(limit)} left` });
   }
   for (const what of ["requests", "tokens", "input-tokens", "output-tokens"]) {
     const limit = num(`anthropic-ratelimit-${what}-limit`);
@@ -91,7 +91,7 @@ export function windows(limits: unknown): Window[] {
     const reset = str(`anthropic-ratelimit-${what}-reset`);
     out.push({
       name: `${capital(what.replace("-", " "))} per minute`,
-      used: 1 - left / limit,
+      used: (limit - left) / limit,
       resets: reset ? new Date(reset) : undefined,
       detail: `${fmt(left)} of ${fmt(limit)} left`,
     });
