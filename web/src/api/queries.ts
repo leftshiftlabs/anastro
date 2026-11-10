@@ -158,3 +158,35 @@ export const inferenceUsageQuery = (org: string, all: boolean) =>
     queryFn: () => call(api.GET("/v1/inference/usage", { params: { query: { org, all } } })),
     retry: false,
   });
+||||||| parent of 6d4c652 (Add machine diff, files and history queries, and diff scopes from a thread's calls)
+
+/** The machine's snapshots, newest first (§14.8); `head` keys it, so a new checkpoint asks again. */
+export const machineHistoryQuery = (id: string, head?: string | null) =>
+  queryOptions({
+    queryKey: ["machine", id, "history", head ?? null],
+    queryFn: () => call(api.GET("/v1/machines/{id}/history", { params: { path: { id }, query: { limit: 200 } } })),
+    staleTime: Infinity,
+  });
+
+/**
+ * What changed between two snapshots (§13.11). Without `to` it's the head,
+ * which `head` keys; two named snapshots never change.
+ */
+export const machineDiffQuery = (id: string, from: string, to?: string, head?: string | null) =>
+  queryOptions({
+    queryKey: ["machine", id, "diff", from, to ?? { head: head ?? null }],
+    queryFn: () =>
+      call(api.GET("/v1/machines/{id}/diff", { params: { path: { id }, query: { from, ...(to ? { to } : {}) } } })),
+    staleTime: Infinity,
+    retry: false,
+  });
+
+/** A directory's entries or a file's contents (base64) at a snapshot, which never changes. */
+export const machineFilesQuery = (id: string, fsId: string, path: string) =>
+  queryOptions({
+    queryKey: ["machine", id, "files", fsId, path],
+    queryFn: () =>
+      call(api.GET("/v1/machines/{id}/files", { params: { path: { id }, query: { fs_id: fsId, ...(path ? { path } : {}) } } })),
+    staleTime: Infinity,
+    retry: false,
+  });
