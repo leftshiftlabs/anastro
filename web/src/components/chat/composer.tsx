@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { CheckIcon, ChevronDownIcon, CornerUpRightIcon, FileIcon, ListPlusIcon, PaperclipIcon, SparklesIcon, XIcon } from "lucide-react";
-import { type ClipboardEvent, type DragEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type ClipboardEvent, type DragEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, ApiError, call } from "@/api/client";
 import {
   caretOnEdge,
@@ -14,12 +14,13 @@ import {
   pastedTextName,
   stepHistory,
 } from "@/lib/composer";
-import { type DraftFile, draftFiles, useDrafts } from "@/lib/drafts";
+import { type DraftFile, draftFiles, type StashEntry, useDrafts } from "@/lib/drafts";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { notify } from "../notices";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Spinner } from "../ui/spinner";
+import { StashBadge, StashMenu } from "./stash-menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 /** `send` starts work; while the thread works, `steer` joins it, `queue` waits for it, `interrupt` stops it first (§14.6). */
@@ -136,7 +137,7 @@ export function ChatDropZone({ draftKey, disabled, children }: { draftKey: strin
  * thread works, Enter steers it, ⌘Enter queues the message for after it, and
  * ⌥Enter interrupts it first. Files come from the clip, a paste or a drop.
  * ↑ and ↓ recall what you sent; in a list, Shift+Enter starts the next item
- * and Tab indents it.
+ * and Tab indents it. ⌘S stashes the draft for later.
  */
 export function Composer({ draftKey, running, disabledReason, placeholder, model, onModel, onSend, onStop, footer, hero, history }: Props) {
   const text = useUi((s) => s.drafts[draftKey] ?? "");
@@ -152,6 +153,13 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
   const recalled = useRef<{ key: string; position: HistoryPosition } | null>(null);
   const caret = useRef<number | null>(null);
   const pasteAsTextUntil = useRef(0);
+  const stash = useDrafts((s) => s.stash);
+  const stashPrompt = useDrafts((s) => s.stashPrompt);
+  const unstash = useDrafts((s) => s.unstash);
+  const [stashOpen, setStashOpen] = useState(false);
+  const closeStash = useCallback(() => setStashOpen(false), []);
+  const [pulse, setPulse] = useState({ key: 0, on: false });
+  const pulseTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
 
   // Holding ⌘ turns the steer button into the queue one, as in T3 Code.
   useEffect(() => {
@@ -274,13 +282,70 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
     return true;
   };
 
+  /** ⌘S puts the draft aside; on an empty composer it brings back the only stashed prompt, or opens the stash. */
+  const stashKey = () => {
+    if (sending) return;
+    if (text.trim() || files.length) {
+      stashPrompt(text.trim(), files);
+      setDraft(draftKey, "");
+      setFiles(draftKey, []);
+      recalled.current = null;
+      setPulse((p) => ({ key: p.key + 1, on: true }));
+      clearTimeout(pulseTimer.current);
+      pulseTimer.current = setTimeout(() => setPulse((p) => ({ ...p, on: false })), 1200);
+    } else if (stash.length === 1) restore(stash[0]);
+    else setStashOpen((open) => !open);
+  };
+  const restore = (entry: StashEntry) => {
+    setStashOpen(false);
+    if (!unstash(entry.id)) return;
+    const current = useUi.getState().drafts[draftKey] ?? "";
+    if (entry.text) replace(current.trim() ? `${current.replace(/\s+$/, "")}\n\n${entry.text}` : entry.text);
+    const room = MAX_FILES - files.length;
+    if (entry.files.length > room) setError(`At most ${MAX_FILES} files a message: ${entry.files.length - room} of the stashed ones didn't fit.`);
+    setFiles(draftKey, (have) => [...have, ...entry.files.slice(0, room)]);
+    input.current?.focus();
+  };
+  const onStashKey = useRef(stashKey);
+  useLayoutEffect(() => {
+    onStashKey.current = stashKey;
+  });
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (e.key.toLowerCase() !== "s" || !(isMac ? e.metaKey : e.ctrlKey) || e.shiftKey || e.altKey) return;
+      // Always the stash's, so the browser's save dialog never opens.
+      e.preventDefault();
+      e.stopPropagation();
+      onStashKey.current();
+    };
+    window.addEventListener("keydown", key, true);
+    return () => {
+      window.removeEventListener("keydown", key, true);
+      clearTimeout(pulseTimer.current);
+    };
+  }, []);
+
   const queueing = running && mod;
   const primary: SendMode = running ? (queueing ? "queue" : "steer") : "send";
   const label = !running ? "Send message" : queueing ? "Queue message" : "Steer message";
 
   return (
     <div className={cn("px-5 pb-4", hero && "pb-0")}>
+      {stash.length > 0 && (
+        <div className="mx-auto flex w-full max-w-(--chat-content-max-width) px-4">
+          <StashBadge count={stash.length} open={stashOpen} pulse={pulse} onToggle={() => setStashOpen((open) => !open)} />
+        </div>
+      )}
       <div className="group/composer-surface relative isolate mx-auto w-full max-w-(--chat-content-max-width) before:pointer-events-none before:absolute before:inset-0 before:z-0 before:rounded-2xl before:bg-card/(--glass-opacity) before:backdrop-blur-(--glass-blur) dark:before:bg-[color-mix(in_srgb,var(--color-neutral-950)_97%,var(--color-white))]/(--glass-opacity)">
+        {stashOpen && (
+          <StashMenu
+            entries={stash}
+            shortcut={isMac ? "⌘S" : "Ctrl+S"}
+            onRestore={restore}
+            onDelete={(e) => unstash(e.id)}
+            onClose={closeStash}
+          />
+        )}
         <div
           className={cn(
             "relative z-10 w-full rounded-2xl shadow-composer dark:shadow-composer-dark",

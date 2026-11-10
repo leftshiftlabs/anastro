@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
 import { PASTE_AS_FILE_BYTES } from "@/lib/composer";
 import { useDrafts } from "@/lib/drafts";
@@ -7,7 +7,7 @@ import { ChatDropZone, Composer } from "./composer";
 
 beforeEach(() => {
   useUi.setState({ drafts: {} });
-  useDrafts.setState({ files: {} });
+  useDrafts.setState({ files: {}, stash: [] });
 });
 
 function composer(props: Partial<Parameters<typeof Composer>[0]> = {}) {
@@ -85,6 +85,39 @@ test("a long paste goes in as a file, unless pasted as text", async () => {
   // Only that one.
   expect(fireEvent.paste(input, { clipboardData: { files: [], getData: () => long } })).toBe(false);
   expect(await screen.findByText("pasted-text-2.txt")).toBeTruthy();
+});
+
+test("Ctrl+S stashes the draft, and brings it back into another thread", async () => {
+  useUi.getState().setDraft("t1", "half a thought");
+  useDrafts.getState().setFiles("t1", [{ name: "a.txt", media_type: "text/plain", data: "YQ==" }]);
+  const { input } = composer();
+  fireEvent.keyDown(input, { key: "s", ctrlKey: true });
+  expect(input.value).toBe("");
+  expect(useDrafts.getState().files.t1).toBeUndefined();
+  expect(screen.getByRole("button", { name: "Stashed prompts: 1. Open stash." })).toBeTruthy();
+
+  // A second one, so the shortcut opens the stash rather than restoring.
+  fireEvent.change(input, { target: { value: "another" } });
+  fireEvent.keyDown(input, { key: "s", ctrlKey: true });
+  cleanup();
+  useUi.getState().setDraft("t2", "mine");
+  render(<Composer draftKey="t2" onSend={vi.fn()} />);
+  const other = screen.getByLabelText("Message") as HTMLTextAreaElement;
+  fireEvent.click(screen.getByRole("button", { name: "Stashed prompts: 2. Open stash." }));
+  const list = screen.getByRole("list", { name: "Stashed prompts" });
+  expect(within(list).getAllByRole("button", { name: /^Restore/ }).map((b) => b.textContent)).toEqual(["another", "half a thought"]);
+  fireEvent.keyDown(other, { key: "ArrowDown" });
+  fireEvent.keyDown(other, { key: "Enter" });
+  expect(other.value).toBe("mine\n\nhalf a thought");
+  expect(useDrafts.getState().files.t2.map((f) => f.name)).toEqual(["a.txt"]);
+  expect(screen.queryByRole("list", { name: "Stashed prompts" })).toBeNull();
+
+  // With one left and an empty composer, the shortcut brings it back.
+  fireEvent.change(other, { target: { value: "" } });
+  act(() => useDrafts.getState().setFiles("t2", []));
+  fireEvent.keyDown(other, { key: "s", ctrlKey: true });
+  expect(other.value).toBe("another");
+  expect(useDrafts.getState().stash).toEqual([]);
 });
 
 test("↑ leaves a draft of yours alone", () => {
