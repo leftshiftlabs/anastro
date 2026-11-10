@@ -30,12 +30,21 @@ test("settings has a section nav, for you and for the org", async () => {
   fakeApi({ ...signedIn, ...account });
   const { router } = renderApp("/settings");
   const nav = await screen.findByRole("navigation", { name: "Settings sections" });
-  for (const name of ["Account", "Devices & sessions", "API tokens", "Members", "Inference"])
+  for (const name of ["Account", "Devices & sessions", "API tokens", "Interface", "Members", "Inference"])
     expect(within(nav).getByRole("link", { name })).toBeInTheDocument();
   expect(within(nav).getByRole("link", { name: "Account" })).toHaveAttribute("aria-current", "page");
   fireEvent.click(within(nav).getByRole("link", { name: "Devices & sessions" }));
   await waitFor(() => expect(router.state.location.pathname).toBe("/settings/devices"));
   expect(await screen.findByRole("heading", { name: "Approve a device or browser" })).toBeInTheDocument();
+});
+
+test("Interface: a diff's files can start collapsed", async () => {
+  fakeApi({ ...signedIn });
+  renderApp("/settings/interface");
+  await choose("Default diff file state", "Collapsed");
+  expect(useUi.getState().diffPrefs.collapsed).toBe(true);
+  await choose("Default diff file state", "Expanded");
+  expect(useUi.getState().diffPrefs.collapsed).toBe(false);
 });
 
 test("API tokens: made, shown once, listed and revoked", async () => {

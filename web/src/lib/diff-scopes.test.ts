@@ -57,6 +57,20 @@ test("turns span their calls; all changes run from before the first to the head"
   ]);
 });
 
+test("a turn finished when its last call's result came", () => {
+  const timed = (call: string, before: string, after: string, timestamp: number) =>
+    entry("pi.tool-result", [{ role: "toolResult", toolCallId: call, content: [], details: { fs_before: before, fs_after: after }, timestamp }]);
+  const calls = machineCalls(
+    [user("go"), bash("t1", "m1", "a"), timed("t1", "s0", "s1", 1000), bash("t2", "m1", "b"), timed("t2", "s1", "s2", 5000), user("again"), bash("t3", "m1", "c"), result("t3", { fs_before: "s2", fs_after: "s3" })],
+    machine,
+  );
+  expect(calls.map((c) => c.at)).toEqual([1000, 5000, undefined]);
+  expect(diffScopes(calls, []).turns.map((t) => [t.label, t.done])).toEqual([
+    ["Turn 2", undefined],
+    ["Turn 1", 5000],
+  ]);
+});
+
 test("without a thread, the snapshots are the scopes", () => {
   const s = diffScopes([], history);
   expect(s.latest).toMatchObject({ label: "Latest snapshot", from: "s2", to: "s3" });

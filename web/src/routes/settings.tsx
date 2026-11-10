@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Outlet } from "@tanstack/react-router";
-import { Bot, KeyRound, Laptop, MonitorSmartphone, Plus, ShieldCheck, UserRound, Users } from "lucide-react";
+import { Bot, KeyRound, Laptop, MonitorSmartphone, Plus, ShieldCheck, SlidersHorizontal, UserRound, Users } from "lucide-react";
 import { type ComponentType, useState } from "react";
 import { api, call, errorMessage, isStepUp } from "@/api/client";
 import {
@@ -26,6 +26,7 @@ import { providerLabel, registerPasskey, startOidc } from "@/lib/auth";
 import { browserName } from "@/lib/browser";
 import { ago } from "@/lib/format";
 import { useCurrent } from "@/lib/org";
+import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { cancelled, passkeysSupported } from "@/lib/webauthn";
 
@@ -35,7 +36,7 @@ export const report = (what: string) => (e: Error) => {
 };
 
 type Page = {
-  to: "/settings" | "/settings/devices" | "/settings/tokens" | "/settings/members" | "/settings/inference";
+  to: "/settings" | "/settings/devices" | "/settings/tokens" | "/settings/interface" | "/settings/members" | "/settings/inference";
   title: string;
   icon: ComponentType<{ className?: string }>;
 };
@@ -44,6 +45,7 @@ const personal: Page[] = [
   { to: "/settings", title: "Account", icon: UserRound },
   { to: "/settings/devices", title: "Devices & sessions", icon: MonitorSmartphone },
   { to: "/settings/tokens", title: "API tokens", icon: KeyRound },
+  { to: "/settings/interface", title: "Interface", icon: SlidersHorizontal },
 ];
 
 const organization: Page[] = [
@@ -128,6 +130,32 @@ export function TokenSettings() {
   return (
     <SettingsPage title="API tokens">
       <ApiTokens />
+    </SettingsPage>
+  );
+}
+
+/** Settings → Interface: how this browser shows things, kept in it. */
+export function InterfaceSettings() {
+  const collapsed = useUi((s) => !!s.diffPrefs.collapsed);
+  return (
+    <SettingsPage title="Interface">
+      <SettingsSection title="Diffs">
+        <SettingsRow
+          title="Default diff file state"
+          description="Start with files expanded or collapsed when opening diffs."
+          control={
+            <Choice
+              label="Default diff file state"
+              value={collapsed ? "collapsed" : "expanded"}
+              options={[
+                ["expanded", "Expanded"],
+                ["collapsed", "Collapsed"],
+              ]}
+              onChange={(v) => useUi.getState().setDiffPrefs({ collapsed: v === "collapsed" })}
+            />
+          }
+        />
+      </SettingsSection>
     </SettingsPage>
   );
 }

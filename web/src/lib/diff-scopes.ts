@@ -11,6 +11,8 @@ export type DiffScope = {
   detail?: string;
   /** When it was made, for the snapshot list. */
   at?: string;
+  /** A turn's: when its last call finished, epoch milliseconds. */
+  done?: number;
 };
 
 export type DiffScopes = {
@@ -30,10 +32,12 @@ export type MachineCall = {
   command: string;
   fsBefore: string | null;
   fsAfter: string;
+  /** When its result came, epoch milliseconds. */
+  at?: number;
 };
 
 type Part = { type: string; id?: string; name?: string; arguments?: Record<string, unknown> };
-type Message = { role?: string; content?: string | Part[]; toolCallId?: string; details?: unknown };
+type Message = { role?: string; content?: string | Part[]; toolCallId?: string; details?: unknown; timestamp?: number };
 type Raw = { id: number; kind: string; model?: Message[] };
 
 const str = (v: unknown) => (typeof v === "string" ? v : undefined);
@@ -62,7 +66,14 @@ export function machineCalls(entries: readonly ThreadEntry[], machine: { id: str
       const call = pending.get(m.toolCallId);
       const d = m.details as { fs_before?: string | null; fs_after?: string | null } | undefined;
       if (!call || !d?.fs_after) continue;
-      out.push({ entry: e.id, turn: call.turn, command: call.command, fsBefore: d.fs_before ?? null, fsAfter: d.fs_after });
+      out.push({
+        entry: e.id,
+        turn: call.turn,
+        command: call.command,
+        fsBefore: d.fs_before ?? null,
+        fsAfter: d.fs_after,
+        ...(m.timestamp !== undefined && { at: m.timestamp }),
+      });
     }
   }
   return out;
@@ -116,7 +127,8 @@ export function diffScopes(calls: readonly MachineCall[], history: readonly Mach
   for (const [n, list] of byTurn) {
     const range = callsRange(list);
     if (!range) continue;
-    turns.unshift({ key: `turn:${n}`, label: `Turn ${n}`, ...range, detail: count(list.length) });
+    const done = list[list.length - 1].at;
+    turns.unshift({ key: `turn:${n}`, label: `Turn ${n}`, ...range, detail: count(list.length), ...(done !== undefined && { done }) });
   }
   const callScopes: DiffScope[] = calls
     .filter((c) => c.fsBefore)

@@ -23,7 +23,7 @@ import type { Machine } from "@/api/types";
 import { buildFileDiffIdentityKey, fnv1a32, getDiffLineStat, getRenderablePatch, resolveFileDiffPath, DIFF_THEMES } from "@/lib/diff-rendering";
 import { type DiffScope, diffScopes, machineCalls, selectScope } from "@/lib/diff-scopes";
 import { diffFileTreeEntries } from "@/lib/file-tree";
-import { ago } from "@/lib/format";
+import { ago, fullStamp, stamp } from "@/lib/format";
 import { gitPatch } from "@/lib/fs-patch";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
@@ -302,6 +302,11 @@ function ScopeMenu({ scope, scopes, onSelect }: { scope?: DiffScope; scopes: Ret
                     <span className="flex items-center gap-2">
                       <span>{t.label}</span>
                       <span className="ml-auto text-xs tabular-nums text-muted-foreground">{t.detail}</span>
+                      {t.done !== undefined && (
+                        <span className="text-xs tabular-nums text-muted-foreground" title={fullStamp(t.done)}>
+                          {stamp(t.done)}
+                        </span>
+                      )}
                     </span>
                   </DropdownMenuRadioItem>
                 ))}
@@ -393,10 +398,11 @@ export function DiffPanel({ machine: m }: { machine: Machine }) {
   const scopeKey = scope ? `${scope.from}..${scope.to ?? "head"}` : "";
 
   const [collapsed, setCollapsed] = useState<{ scope: string; keys: ReadonlySet<string> }>({ scope: "", keys: new Set() });
-  const collapsedKeys = collapsed.scope === scopeKey ? collapsed.keys : new Set<string>();
+  const entriesByKey = files.map((f) => ({ fileDiff: f, key: buildFileDiffIdentityKey(f), path: resolveFileDiffPath(f) }));
+  const collapsedKeys =
+    collapsed.scope === scopeKey ? collapsed.keys : new Set<string>(prefs.collapsed ? entriesByKey.map((f) => f.key) : []);
   const setCollapsedKeys = (update: (keys: ReadonlySet<string>) => ReadonlySet<string>) =>
     setCollapsed({ scope: scopeKey, keys: update(collapsedKeys) });
-  const entriesByKey = files.map((f) => ({ fileDiff: f, key: buildFileDiffIdentityKey(f), path: resolveFileDiffPath(f) }));
   const allCollapsed = entriesByKey.length > 0 && entriesByKey.every((f) => collapsedKeys.has(f.key));
   const toggle = (key: string) =>
     setCollapsedKeys((keys) => {

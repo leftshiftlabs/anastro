@@ -35,6 +35,8 @@ export type DiffPrefs = {
   tree: boolean;
   /** Lines that differ only in whitespace are left out (T3 Code's diffIgnoreWhitespace). */
   ignoreWhitespace?: boolean;
+  /** A diff's files start collapsed (T3 Code's diffFilesCollapsed). */
+  collapsed?: boolean;
 };
 
 /** What the panel shows on a thread, kept per thread as T3 Code keeps its right panel's. */

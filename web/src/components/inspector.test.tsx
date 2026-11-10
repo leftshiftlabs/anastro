@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
 import type { FsDiff, FsEntry, MachineSnapshot } from "@/api/types";
+import { stamp } from "@/lib/format";
 import { useUi } from "@/lib/store";
 import { type Call, fakeApi, machine } from "@/test/fake-api";
 import { Inspector, useInspectorShortcuts } from "./inspector";
@@ -385,6 +386,30 @@ test("the diff's file tree selects the file the chat opens, again when asked aga
   expect(selected()).toEqual(["auth.ts"]);
   act(() => useUi.getState().inspectDiff("m1", { from: "s1", to: "s2", path: "notes/new.md" }));
   await waitFor(() => expect(selected()).toEqual(["notes/new.md"]));
+});
+
+test("with the setting, a diff's files start collapsed; the scope menu says when each turn finished", async () => {
+  const done = new Date(2026, 10, 10, 9, 5).getTime();
+  const timed = { ...log, entries: log.entries.map((e) => (e.entry.id === 6 ? { ...e, entry: { ...e.entry, model: [{ ...(e.entry.model[0] as object), timestamp: done }] } } : e)) };
+  fakeApi({
+    "GET /v1/machines/:id": m,
+    "GET /v1/threads/:id/entries": timed,
+    "GET /v1/machines/:id/history": history,
+    "GET /v1/machines/:id/diff": (c: Call) => fsDiff(c.query.get("from")!, c.query.get("to") ?? "s2"),
+  });
+  useUi.setState({ tabs: [{ id: "diff", kind: "diff" }], inspector: { tab: "diff", machine: "m1" }, diffPrefs: { layout: "stacked", wrap: false, tree: false, collapsed: true } });
+  renderInspector();
+  await waitFor(() => expect(screen.getAllByTestId("diff-file")).toHaveLength(2));
+  expect(screen.queryAllByTestId("diff-body")).toHaveLength(0);
+  expect(screen.getByRole("button", { name: "Expand all files" })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Expand auth.ts" }));
+  expect(screen.getAllByTestId("diff-body")).toHaveLength(1);
+
+  fireEvent.click(screen.getByRole("button", { name: "Diff scope: Latest turn" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Turn" }));
+  const turn2 = await screen.findByRole("menuitemradio", { name: /Turn 2/ });
+  expect(turn2).toHaveTextContent(stamp(done));
+  expect(screen.getByRole("menuitemradio", { name: /Turn 1/ })).toHaveTextContent(/^Turn 11 call$/);
 });
 
 test("hiding whitespace changes asks for the diff without them, and is kept", async () => {
