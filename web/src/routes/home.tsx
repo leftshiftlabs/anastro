@@ -4,7 +4,7 @@ import { FolderIcon } from "lucide-react";
 import { useState } from "react";
 import { api, call } from "@/api/client";
 import type { Project } from "@/api/types";
-import { Composer, type Message } from "@/components/chat/composer";
+import { ChatDropZone, Composer, type Message } from "@/components/chat/composer";
 import { useCurrent } from "@/lib/org";
 
 /** No project picked: the current org's projects. */
@@ -69,19 +69,21 @@ export function NewThread({ project }: { project: Project }) {
           New thread <span className="ml-1 font-normal text-muted-foreground">in {project.name}</span>
         </h1>
       </header>
-      <div className="flex flex-1 flex-col justify-center pb-[12vh]">
-        <h2 className="mx-auto mb-6 max-w-(--chat-content-max-width) px-5 text-center text-2xl font-medium tracking-tight">
-          What should we build in <span className="text-muted-foreground">{project.name}</span>?
-        </h2>
-        <Composer
-          hero
-          draftKey={`new:${project.id}`}
-          placeholder="Describe the task. The agent creates machines as it needs them."
-          model={model}
-          onModel={setModel}
-          onSend={start}
-        />
-      </div>
+      <ChatDropZone draftKey={`new:${project.id}`}>
+        <div className="flex flex-1 flex-col justify-center pb-[12vh]">
+          <h2 className="mx-auto mb-6 max-w-(--chat-content-max-width) px-5 text-center text-2xl font-medium tracking-tight">
+            What should we build in <span className="text-muted-foreground">{project.name}</span>?
+          </h2>
+          <Composer
+            hero
+            draftKey={`new:${project.id}`}
+            placeholder="Describe the task. The agent creates machines as it needs them."
+            model={model}
+            onModel={setModel}
+            onSend={start}
+          />
+        </div>
+      </ChatDropZone>
     </>
   );
 }

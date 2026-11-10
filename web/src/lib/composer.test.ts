@@ -1,5 +1,16 @@
 import { describe, expect, test } from "vitest";
-import { caretOnEdge, historyEntries, listContinuation, listIndent, stepHistory, type TextEdit } from "./composer";
+import {
+  caretOnEdge,
+  historyEntries,
+  isPasteAsText,
+  listContinuation,
+  listIndent,
+  PASTE_AS_FILE_BYTES,
+  pasteAsFile,
+  pastedTextName,
+  stepHistory,
+  type TextEdit,
+} from "./composer";
 
 describe("prompt history", () => {
   test("keeps your prompts trimmed, without empty ones or repeats in a row", () => {
@@ -35,6 +46,27 @@ describe("prompt history", () => {
     expect(caretOnEdge("ab\ncd", 4, 4, "end")).toBe(true);
     expect(caretOnEdge("ab\ncd", 1, 1, "end")).toBe(false);
     expect(caretOnEdge("abcd", 0, 2, "start")).toBe(false);
+  });
+});
+
+describe("pastes", () => {
+  test("32 KiB or more, counted in UTF-8, goes in as a file", () => {
+    expect(pasteAsFile("x".repeat(PASTE_AS_FILE_BYTES - 1))).toBe(false);
+    expect(pasteAsFile("x".repeat(PASTE_AS_FILE_BYTES))).toBe(true);
+    expect(pasteAsFile("é".repeat(PASTE_AS_FILE_BYTES / 2))).toBe(true);
+  });
+
+  test("names a pasted file after the ones the draft has", () => {
+    expect(pastedTextName([])).toBe("pasted-text.txt");
+    expect(pastedTextName(["Pasted-Text.txt", "pasted-text-2.txt"])).toBe("pasted-text-3.txt");
+  });
+
+  test("⌘⇧V pastes as text on a Mac, Ctrl+Shift+V elsewhere", () => {
+    const key = { key: "V", shiftKey: true, altKey: false, metaKey: false, ctrlKey: false };
+    expect(isPasteAsText({ ...key, metaKey: true }, true)).toBe(true);
+    expect(isPasteAsText({ ...key, ctrlKey: true }, true)).toBe(false);
+    expect(isPasteAsText({ ...key, ctrlKey: true }, false)).toBe(true);
+    expect(isPasteAsText({ ...key, shiftKey: false, ctrlKey: true }, false)).toBe(false);
   });
 });
 

@@ -7,7 +7,7 @@ import { useMachineAction } from "@/api/machines";
 import { entriesQuery, machinesQuery, threadQuery } from "@/api/queries";
 import { entryId, loadOlder, useThreadEvents } from "@/api/threads";
 import type { Approval, Branch, Machine, QueuedMessage, ThreadDetail } from "@/api/types";
-import { Composer, type Message } from "@/components/chat/composer";
+import { ChatDropZone, Composer, type Message } from "@/components/chat/composer";
 import { ApprovalCard, Timeline } from "@/components/chat/timeline";
 import { MachineChip, ResumingBanner } from "@/components/machine";
 import { notify } from "@/components/notices";
@@ -215,83 +215,85 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
           <PanelRightIcon />
         </HeaderAction>
       </header>
-      <ResumingBanner machines={attached} />
-      {entries.isPending ? (
-        <div className="mx-auto w-full max-w-(--chat-content-max-width) flex-1 px-5 pt-6">
-          <Rows n={4} />
-        </div>
-      ) : entries.isError ? (
-        <p className="flex-1 p-6 text-muted-foreground">{errorMessage(entries.error)}</p>
-      ) : (
-        <Timeline
-          rows={rows}
-          pending={d.pending_approvals}
-          decide={(approval, decision, remember) => decide.mutate({ approval, decision, remember })}
-          workingSince={status && busy(status) && t.status !== "waiting" ? since.current : undefined}
-          active={busy(t.status) || t.status === "failed"}
-          changes={changes}
-          {...actions}
-          before={
-            <>
-              {entries.data?.next_before != null && (
-                <div className="mb-4 text-center">
-                  <Button size="xs" variant="ghost-muted" onClick={() => void loadOlder(qc, threadId, entries.data!.next_before!)}>
-                    Load earlier messages
-                  </Button>
-                </div>
-              )}
-              {d.branches.map((b) => (
-                <SideBranch
-                  key={b.conversation_id}
-                  threadId={threadId}
-                  branch={b}
-                  restore={archived ? undefined : (entry) => rollback.mutate({ entry, branch: b.conversation_id })}
-                />
-              ))}
-            </>
-          }
-          after={
-            <div className="mt-4 space-y-3">
-              {d.pending_approvals
-                .filter((a) => a.status === "pending" && !shown.has(a.id))
-                .map((a) => (
-                  <ApprovalCard
-                    key={a.id}
-                    approval={a}
-                    decide={(approval, decision, remember) => decide.mutate({ approval, decision, remember })}
+      <ChatDropZone draftKey={threadId} disabled={archived}>
+        <ResumingBanner machines={attached} />
+        {entries.isPending ? (
+          <div className="mx-auto w-full max-w-(--chat-content-max-width) flex-1 px-5 pt-6">
+            <Rows n={4} />
+          </div>
+        ) : entries.isError ? (
+          <p className="flex-1 p-6 text-muted-foreground">{errorMessage(entries.error)}</p>
+        ) : (
+          <Timeline
+            rows={rows}
+            pending={d.pending_approvals}
+            decide={(approval, decision, remember) => decide.mutate({ approval, decision, remember })}
+            workingSince={status && busy(status) && t.status !== "waiting" ? since.current : undefined}
+            active={busy(t.status) || t.status === "failed"}
+            changes={changes}
+            {...actions}
+            before={
+              <>
+                {entries.data?.next_before != null && (
+                  <div className="mb-4 text-center">
+                    <Button size="xs" variant="ghost-muted" onClick={() => void loadOlder(qc, threadId, entries.data!.next_before!)}>
+                      Load earlier messages
+                    </Button>
+                  </div>
+                )}
+                {d.branches.map((b) => (
+                  <SideBranch
+                    key={b.conversation_id}
+                    threadId={threadId}
+                    branch={b}
+                    restore={archived ? undefined : (entry) => rollback.mutate({ entry, branch: b.conversation_id })}
                   />
                 ))}
-              {live?.generation?.retry && (
-                <p className="rounded-xl border border-warning/32 bg-warning-surface px-3 py-2 text-xs text-warning-foreground" role="status">
-                  The model call failed, retrying {ago(live.generation.retry.at)}: {live.generation.retry.error}
-                </p>
-              )}
-              {d.queued.length > 0 && <Queue threadId={threadId} queued={d.queued} />}
-              {t.status === "failed" && d.run_failure && (
-                <p className="rounded-xl border border-destructive/32 bg-error-surface px-3 py-2 text-xs text-destructive-foreground">
-                  The last run ended without an answer: {d.run_failure}
-                </p>
-              )}
-            </div>
-          }
-        />
-      )}
-      {!archived && (
-        <Composer
-          draftKey={threadId}
-          running={busy(t.status)}
-          model={model ?? t.model ?? null}
-          onModel={setModel}
-          onSend={send}
-          onStop={() => control.mutate("abort")}
-          history={history}
-          footer={
-            <span className="px-1.5 text-xs text-muted-foreground" title="What the thread may do without asking (§14.4)">
-              {t.access === "full" ? "Full access" : "Supervised"}
-            </span>
-          }
-        />
-      )}
+              </>
+            }
+            after={
+              <div className="mt-4 space-y-3">
+                {d.pending_approvals
+                  .filter((a) => a.status === "pending" && !shown.has(a.id))
+                  .map((a) => (
+                    <ApprovalCard
+                      key={a.id}
+                      approval={a}
+                      decide={(approval, decision, remember) => decide.mutate({ approval, decision, remember })}
+                    />
+                  ))}
+                {live?.generation?.retry && (
+                  <p className="rounded-xl border border-warning/32 bg-warning-surface px-3 py-2 text-xs text-warning-foreground" role="status">
+                    The model call failed, retrying {ago(live.generation.retry.at)}: {live.generation.retry.error}
+                  </p>
+                )}
+                {d.queued.length > 0 && <Queue threadId={threadId} queued={d.queued} />}
+                {t.status === "failed" && d.run_failure && (
+                  <p className="rounded-xl border border-destructive/32 bg-error-surface px-3 py-2 text-xs text-destructive-foreground">
+                    The last run ended without an answer: {d.run_failure}
+                  </p>
+                )}
+              </div>
+            }
+          />
+        )}
+        {!archived && (
+          <Composer
+            draftKey={threadId}
+            running={busy(t.status)}
+            model={model ?? t.model ?? null}
+            onModel={setModel}
+            onSend={send}
+            onStop={() => control.mutate("abort")}
+            history={history}
+            footer={
+              <span className="px-1.5 text-xs text-muted-foreground" title="What the thread may do without asking (§14.4)">
+                {t.access === "full" ? "Full access" : "Supervised"}
+              </span>
+            }
+          />
+        )}
+      </ChatDropZone>
     </>
   );
 }

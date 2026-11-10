@@ -3,10 +3,21 @@ import { Link } from "@tanstack/react-router";
 import { CheckIcon, ChevronDownIcon, CornerUpRightIcon, FileIcon, ListPlusIcon, PaperclipIcon, SparklesIcon, XIcon } from "lucide-react";
 import { type ClipboardEvent, type DragEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, ApiError, call } from "@/api/client";
-import { caretOnEdge, historyEntries, type HistoryPosition, listContinuation, listIndent, stepHistory } from "@/lib/composer";
+import {
+  caretOnEdge,
+  historyEntries,
+  type HistoryPosition,
+  isPasteAsText,
+  listContinuation,
+  listIndent,
+  pasteAsFile,
+  pastedTextName,
+  stepHistory,
+} from "@/lib/composer";
 import { type DraftFile, draftFiles, useDrafts } from "@/lib/drafts";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
+import { notify } from "../notices";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Spinner } from "../ui/spinner";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -42,6 +53,83 @@ type Props = {
 const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 const MAX_FILES = 10;
 const MAX_BYTES = 5 * 1024 * 1024;
+const MAX_TEXT_BYTES = 512 * 1024;
+
+/** Add files to a draft, within what a message may carry (§14.6). What it refused, if anything. */
+export async function attachFiles(draftKey: string, list: FileList | File[]): Promise<string | undefined> {
+  const next: Attachment[] = [];
+  let refused: string | undefined;
+  for (const f of Array.from(list)) {
+    if ((useDrafts.getState().files[draftKey]?.length ?? 0) + next.length >= MAX_FILES) {
+      refused = `At most ${MAX_FILES} files a message.`;
+      break;
+    }
+    if (f.size > MAX_BYTES) {
+      refused = `${f.name} is over 5 MiB.`;
+      continue;
+    }
+    if (f.type.startsWith("text/") && f.size > MAX_TEXT_BYTES) {
+      refused = `${f.name} is over 512 KiB, the most a text file may be.`;
+      continue;
+    }
+    const data = await base64(f);
+    next.push({ name: f.name || "pasted", media_type: f.type || "application/octet-stream", data });
+  }
+  useDrafts.getState().setFiles(draftKey, (have) => [...have, ...next]);
+  return refused;
+}
+
+/**
+ * The chat as a drop target (T3 Code's workspace drop): files dragged over
+ * any of it show "Drop files to attach", and dropped go in the draft.
+ */
+export function ChatDropZone({ draftKey, disabled, children }: { draftKey: string; disabled?: boolean; children: ReactNode }) {
+  const [over, setOver] = useState(false);
+  const depth = useRef(0);
+  const files = (e: DragEvent) => !disabled && e.dataTransfer.types.includes("Files");
+  return (
+    <div
+      className="relative flex min-h-0 min-w-0 flex-1 flex-col"
+      onDragEnter={(e) => {
+        if (!files(e)) return;
+        e.preventDefault();
+        depth.current += 1;
+        setOver(true);
+      }}
+      onDragOver={(e) => {
+        if (!files(e)) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "copy";
+      }}
+      onDragLeave={(e) => {
+        if (!files(e)) return;
+        depth.current = Math.max(0, depth.current - 1);
+        if (depth.current === 0) setOver(false);
+      }}
+      onDrop={(e) => {
+        if (!files(e)) return;
+        e.preventDefault();
+        depth.current = 0;
+        setOver(false);
+        if (e.dataTransfer.files.length)
+          void attachFiles(draftKey, e.dataTransfer.files).then((refused) => refused && notify(refused));
+      }}
+    >
+      {children}
+      {over && (
+        <div className="pointer-events-none absolute inset-2 z-40 flex items-center justify-center rounded-2xl border-2 border-dashed border-primary/60 bg-primary/[0.035]">
+          <div
+            role="status"
+            className="flex items-center gap-2 rounded-full border border-primary/25 bg-background/95 px-4 py-2.5 text-sm font-medium text-foreground shadow-lg"
+          >
+            <PaperclipIcon className="size-4 text-primary" aria-hidden="true" />
+            Drop files to attach
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 
 /**
  * T3 Code's composer: Enter sends and Shift+Enter breaks the line; while the
@@ -63,6 +151,7 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
   // A recalled prompt belongs to the thread it was recalled in.
   const recalled = useRef<{ key: string; position: HistoryPosition } | null>(null);
   const caret = useRef<number | null>(null);
+  const pasteAsTextUntil = useRef(0);
 
   // Holding ⌘ turns the steer button into the queue one, as in T3 Code.
   useEffect(() => {
@@ -75,6 +164,20 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
       window.removeEventListener("keydown", on);
       window.removeEventListener("keyup", on);
       window.removeEventListener("blur", off);
+    };
+  }, []);
+
+  // ⌘⇧V arms the paste that follows it, for a second (T3 Code's paste-as-text shortcut).
+  useEffect(() => {
+    const arm = (e: KeyboardEvent) => {
+      if (e.target === input.current && isPasteAsText(e, isMac)) pasteAsTextUntil.current = Date.now() + 1000;
+    };
+    const disarm = () => (pasteAsTextUntil.current = 0);
+    window.addEventListener("keydown", arm, true);
+    window.addEventListener("blur", disarm);
+    return () => {
+      window.removeEventListener("keydown", arm, true);
+      window.removeEventListener("blur", disarm);
     };
   }, []);
 
@@ -116,21 +219,23 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
   };
 
   const add = async (list: FileList | File[]) => {
-    const key = draftKey;
-    const next: Attachment[] = [];
-    for (const f of Array.from(list)) {
-      if ((useDrafts.getState().files[key]?.length ?? 0) + next.length >= MAX_FILES) {
-        setError(`At most ${MAX_FILES} files a message.`);
-        break;
-      }
-      if (f.size > MAX_BYTES) {
-        setError(`${f.name} is over 5 MiB.`);
-        continue;
-      }
-      const data = await base64(f);
-      next.push({ name: f.name || "pasted", media_type: f.type || "application/octet-stream", data });
+    const refused = await attachFiles(draftKey, list);
+    if (refused) setError(refused);
+  };
+
+  /** A long paste goes in as a file, unless you paste it as text with ⌘⇧V (T3 Code's pasted-text attachments). */
+  const paste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const asText = Date.now() <= pasteAsTextUntil.current;
+    pasteAsTextUntil.current = 0;
+    if (e.clipboardData.files.length) {
+      e.preventDefault();
+      void add(e.clipboardData.files);
+      return;
     }
-    setFiles(key, (have) => [...have, ...next]);
+    const plain = e.clipboardData.getData("text/plain");
+    if (asText || !pasteAsFile(plain)) return;
+    e.preventDefault();
+    void add([new File([plain], pastedTextName(files.map((f) => f.name)), { type: "text/plain" })]);
   };
 
   const replace = (next: string, at = next.length) => {
@@ -182,11 +287,6 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
             "after:pointer-events-none after:absolute after:inset-0 after:z-1 after:rounded-[inherit] after:border after:border-[rgb(0_0_0/8%)] dark:after:border-[color-mix(in_srgb,var(--color-white)_5%,transparent)] dark:after:inset-shadow-2xs dark:after:inset-shadow-[rgb(255_255_255/3%)]",
             "focus-within:after:border-ring/40",
           )}
-          onDragOver={(e) => e.preventDefault()}
-          onDrop={(e: DragEvent) => {
-            e.preventDefault();
-            if (e.dataTransfer.files.length) void add(e.dataTransfer.files);
-          }}
         >
           <div className="relative z-10 rounded-2xl p-px">
             {files.length > 0 && (
@@ -221,12 +321,7 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
               disabled={sending}
               placeholder={placeholder ?? (running ? "Steer the agent, or ⌘↵ to queue…" : "Ask anything…")}
               onChange={(e) => setDraft(draftKey, e.target.value)}
-              onPaste={(e: ClipboardEvent) => {
-                if (e.clipboardData.files.length) {
-                  e.preventDefault();
-                  void add(e.clipboardData.files);
-                }
-              }}
+              onPaste={paste}
               onKeyDown={(e) => {
                 if ((e.key === "ArrowUp" || e.key === "ArrowDown") && recall(e, e.key === "ArrowUp" ? "backward" : "forward")) {
                   e.preventDefault();

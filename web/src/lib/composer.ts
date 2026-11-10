@@ -1,4 +1,4 @@
-// The composer's text editing, as T3 Code's: recalling earlier prompts, lists.
+// The composer's text editing, as T3 Code's: recalling earlier prompts, long pastes, lists.
 
 /** Where ↑ left you in the prompts you sent: which one, and its text, to tell whether you've edited it since. */
 export type HistoryPosition = { index: number; recalled: string };
@@ -48,6 +48,26 @@ export function stepHistory(input: {
 export function caretOnEdge(value: string, start: number, end: number, edge: "start" | "end"): boolean {
   if (start !== end) return false;
   return edge === "start" ? !value.slice(0, start).includes("\n") : !value.slice(end).includes("\n");
+}
+
+/** A paste this large goes in as a file, not into the text (T3 Code's PASTED_TEXT_ATTACHMENT_THRESHOLD_BYTES). */
+export const PASTE_AS_FILE_BYTES = 32 * 1024;
+
+/** A paste that goes in as a file: 32 KiB or more of text, counted in UTF-8. */
+export function pasteAsFile(text: string): boolean {
+  return text.length >= PASTE_AS_FILE_BYTES || new TextEncoder().encode(text).byteLength >= PASTE_AS_FILE_BYTES;
+}
+
+/** `pasted-text.txt`, or `pasted-text-2.txt` and on when the draft has it. */
+export function pastedTextName(names: readonly string[]): string {
+  const have = new Set(names.map((n) => n.toLowerCase()));
+  if (!have.has("pasted-text.txt")) return "pasted-text.txt";
+  for (let n = 2; ; n++) if (!have.has(`pasted-text-${n}.txt`)) return `pasted-text-${n}.txt`;
+}
+
+/** ⌘⇧V (Ctrl+Shift+V elsewhere): paste as text, however long. */
+export function isPasteAsText(e: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey">, mac: boolean): boolean {
+  return e.key.toLowerCase() === "v" && e.shiftKey && !e.altKey && (mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey);
 }
 
 /** An edit to the composer's text: `replacement` for `[start, end)`. */
