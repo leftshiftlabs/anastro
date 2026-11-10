@@ -18,14 +18,18 @@ export const MAX_TERMINALS_PER_GROUP = 4;
 
 const FIRST: TerminalLayout = { groups: [{ id: "group-term-1", terminals: ["term-1"] }], active: "term-1" };
 
+type Names = Record<string, string>;
+
 /**
  * The layouts, by `thread/machine`; one not here is a single terminal, as
- * when first shown. And what runs in each terminal's foreground when it
- * isn't the shell, by `thread/machine/terminal`, as its guest says.
+ * when first shown. And by `thread/machine/terminal`, what runs in each
+ * terminal's foreground when it isn't the shell, as its guest says, and the
+ * title its programs last set (OSC 0 or 2).
  */
-export const useTerminals = create<{ layouts: Record<string, TerminalLayout>; processes: Record<string, string> }>(() => ({
+export const useTerminals = create<{ layouts: Record<string, TerminalLayout>; processes: Names; titles: Names }>(() => ({
   layouts: {},
   processes: {},
+  titles: {},
 }));
 
 const sessions = new Map<string, { thread: string; machine: string; session: TerminalSession }>();
@@ -33,16 +37,22 @@ const sessions = new Map<string, { thread: string; machine: string; session: Ter
 const machineKey = (thread: string | undefined, machine: string) => `${thread ?? ""}/${machine}`;
 const terminalKey = (thread: string | undefined, machine: string, id: string) => `${machineKey(thread, machine)}/${id}`;
 
-export function setTerminalProcess(thread: string | undefined, machine: string, id: string, name: string | undefined) {
+function setName(field: "processes" | "titles", thread: string | undefined, machine: string, id: string, name: string | undefined) {
   const key = terminalKey(thread, machine, id);
-  if (useTerminals.getState().processes[key] === name) return;
+  if (useTerminals.getState()[field][key] === name) return;
   useTerminals.setState((s) => {
-    const processes = { ...s.processes };
-    if (name) processes[key] = name;
-    else delete processes[key];
-    return { processes };
+    const names = { ...s[field] };
+    if (name) names[key] = name;
+    else delete names[key];
+    return { [field]: names };
   });
 }
+
+export const setTerminalProcess = (thread: string | undefined, machine: string, id: string, name: string | undefined) =>
+  setName("processes", thread, machine, id, name);
+
+export const setTerminalTitle = (thread: string | undefined, machine: string, id: string, title: string | undefined) =>
+  setName("titles", thread, machine, id, title?.trim() || undefined);
 
 /** The program running in a terminal, if it's not at its shell's prompt. */
 export const terminalProcess = (thread: string | undefined, machine: string, id: string): string | undefined =>
@@ -55,6 +65,30 @@ export function terminalLabel(id: string): string {
   const n = /^term-(\d+)$/.exec(id)?.[1];
   return n ? `Terminal ${n}` : id;
 }
+
+/**
+ * What a terminal is called (T3 Code names it for its running process): the
+ * program running in it, else the title its shell set, else "Terminal N".
+ */
+export function terminalName(thread: string | undefined, machine: string, id: string): string {
+  return name(useTerminals.getState(), thread, machine, id);
+}
+
+/** A terminal's name as it changes; without `id`, the one you're in's. */
+export function useTerminalName(thread: string | undefined, machine: string | undefined, id?: string): string | undefined {
+  return useTerminals((s) => {
+    if (!machine) return undefined;
+    const terminal = id ?? activeTerminal(s.layouts[machineKey(thread, machine)] ?? FIRST);
+    return terminal && name(s, thread, machine, terminal);
+  });
+}
+
+function name(s: { processes: Names; titles: Names }, thread: string | undefined, machine: string, id: string): string {
+  const key = terminalKey(thread, machine, id);
+  return s.processes[key] ?? s.titles[key] ?? terminalLabel(id);
+}
+
+const activeTerminal = (layout: TerminalLayout) => (terminalIds(layout).includes(layout.active) ? layout.active : terminalIds(layout)[0]);
 
 /** The lowest `term-N` not taken (T3 Code's nextTerminalId). */
 export function nextTerminalId(taken: readonly string[]): string {
@@ -119,6 +153,7 @@ export function closeTerminal(thread: string | undefined, machine: string, id: s
   sessions.get(key)?.session.dispose();
   sessions.delete(key);
   setTerminalProcess(thread, machine, id, undefined);
+  setTerminalTitle(thread, machine, id, undefined);
   const ids = terminalIds(terminalLayout(thread, machine));
   const i = ids.indexOf(id);
   if (i < 0) return;
@@ -139,8 +174,7 @@ export function terminalSession<T extends TerminalSession>(
   create: (id: string) => T,
   id?: string,
 ): T {
-  const layout = terminalLayout(thread, machine);
-  const terminal = id ?? (terminalIds(layout).includes(layout.active) ? layout.active : newTerminal(thread, machine));
+  const terminal = id ?? activeTerminal(terminalLayout(thread, machine)) ?? newTerminal(thread, machine);
   const key = terminalKey(thread, machine, terminal);
   let s = sessions.get(key);
   if (!s) {
@@ -150,12 +184,13 @@ export function terminalSession<T extends TerminalSession>(
   return s.session as T;
 }
 
-/** `thread/machine…` keys `keep` says no to. */
-function unkept(keys: string[], keep: (thread: string, machine: string) => boolean): string[] {
-  return keys.filter((key) => {
+/** What `keep` says yes to of a record by `thread/machine…`, or the record itself when that's all of it. */
+function kept<T>(record: Record<string, T>, keep: (thread: string, machine: string) => boolean): Record<string, T> {
+  const entries = Object.entries(record).filter(([key]) => {
     const [thread, machine] = key.split("/");
-    return !keep(thread, machine);
+    return keep(thread, machine);
   });
+  return entries.length === Object.keys(record).length ? record : Object.fromEntries(entries);
 }
 
 /** End the shells `keep` says no to, and forget their machines' terminals. */
@@ -165,15 +200,9 @@ export function closeTerminals(keep: (thread: string, machine: string) => boolea
     sessions.delete(key);
     s.session.dispose();
   }
-  const { layouts, processes } = useTerminals.getState();
-  const gone = unkept(Object.keys(layouts), keep);
-  const ended = unkept(Object.keys(processes), keep);
-  if (gone.length === 0 && ended.length === 0) return;
-  const kept = { ...layouts };
-  for (const key of gone) delete kept[key];
-  const running = { ...processes };
-  for (const key of ended) delete running[key];
-  useTerminals.setState({ layouts: kept, processes: running });
+  const s = useTerminals.getState();
+  const next = { layouts: kept(s.layouts, keep), processes: kept(s.processes, keep), titles: kept(s.titles, keep) };
+  if (next.layouts !== s.layouts || next.processes !== s.processes || next.titles !== s.titles) useTerminals.setState(next);
 }
 
 // Leaving a thread ends its shells; outside threads, a shell lasts while its machine is the one shown.

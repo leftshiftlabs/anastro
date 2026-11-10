@@ -18,6 +18,7 @@ import { useMachineAction } from "@/api/machines";
 import { machineQuery, machinesQuery, membersQuery, projectsQuery } from "@/api/queries";
 import type { Machine } from "@/api/types";
 import { type InspectorTab, type PanelTab, useUi } from "@/lib/store";
+import { useTerminalName } from "@/lib/terminals";
 import { cn } from "@/lib/utils";
 import { MachineDetails } from "./machine";
 import { Button } from "./ui/button";
@@ -199,7 +200,12 @@ function PanelTabView(props: {
   onDragOver: (e: ReactDragEvent<HTMLDivElement>) => void;
   onDragEnd: () => void;
 }) {
-  const { title, icon, shortcut } = tabLabel(props.tab);
+  const label = tabLabel(props.tab);
+  const { icon, shortcut } = label;
+  // The terminal's is the one you're in's name: what runs in it (T3 Code's RightPanelTabs).
+  const thread = useUi((s) => s.thread);
+  const machine = useUi((s) => (props.tab.kind === "term" ? s.inspector.machine : undefined));
+  const title = useTerminalName(thread, machine) ?? label.title;
   return (
     <div
       data-active-tab={props.active}

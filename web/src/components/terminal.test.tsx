@@ -18,6 +18,7 @@ type FakeTerm = {
   options: Record<string, unknown>;
   focused: number;
   osc: Record<number, (data: string) => boolean>;
+  title?: (title: string) => void;
 };
 const xterm = vi.hoisted(() => ({ all: [] as FakeTerm[], options: {} as Record<string, unknown> }));
 const term = () => xterm.all[xterm.all.length - 1];
@@ -50,6 +51,10 @@ vi.mock("@xterm/xterm", () => ({
       return { dispose() {} };
     }
     onResize() {
+      return { dispose() {} };
+    }
+    onTitleChange(fn: (title: string) => void) {
+      this.t.title = fn;
       return { dispose() {} };
     }
     parser = {
@@ -147,7 +152,7 @@ test("switching tabs or hiding the panel keeps the terminal's socket", async () 
 
   act(() => useUi.getState().inspect("machine"));
   expect(document.querySelector("[data-terminal-status]")).toBeNull();
-  fireEvent.click(screen.getByRole("tab", { name: "Terminal" }));
+  fireEvent.click(screen.getByRole("tab", { name: "Terminal 1" }));
   act(() => useUi.getState().togglePanel());
   act(() => useUi.getState().togglePanel());
   await waitFor(() => expect(document.querySelector("[data-terminal-status]")).toHaveAttribute("data-terminal-status", "open"));
@@ -331,4 +336,35 @@ test("a shell that exits says so and closes; a lost connection can be reconnecte
   expect(screen.getByTestId("terminal-status")).toHaveTextContent("closed");
   fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
   expect(FakeSocket.all).toHaveLength(3);
+});
+
+test("a terminal is named for the program running in it, else its shell's title; the panel's tab for the one you're in", async () => {
+  fakeApi({ "GET /v1/machines/:id": machine() });
+  useUi.setState({ panel: { open: true, width: 540 } });
+  useUi.getState().showThread("t1");
+  useUi.getState().inspect("term", "m1");
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={qc}>
+      <TooltipProvider>
+        <Inspector />
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
+  await screen.findByTestId("terminal-status");
+  const first = term();
+  expect(screen.getByRole("tab", { name: "Terminal 1" })).toBeInTheDocument();
+  act(() => first.title?.("root@m1: /workspace"));
+  expect(screen.getByRole("tab", { name: "root@m1: /workspace" })).toBeInTheDocument();
+  act(() => void first.osc[6973]("vim"));
+  expect(screen.getByRole("tab", { name: "vim" })).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: /^New Terminal/ }));
+  expect(screen.getByRole("tab", { name: "Terminal 2" })).toBeInTheDocument();
+  const list = screen.getByRole("complementary", { name: "Terminals" });
+  expect(list).toHaveTextContent("vim");
+  expect(list).toHaveTextContent("Terminal 2");
+
+  act(() => void first.osc[6973](""));
+  expect(list).toHaveTextContent("root@m1: /workspace");
 });

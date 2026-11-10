@@ -10,6 +10,7 @@ import {
   MAX_TERMINALS_PER_GROUP,
   newTerminal,
   setTerminalProcess,
+  setTerminalTitle,
   splitTerminal,
   type TerminalGroup,
   terminalIds,
@@ -17,6 +18,7 @@ import {
   terminalProcess,
   terminalSession,
   useTerminalLayout,
+  useTerminalName,
 } from "@/lib/terminals";
 import { cn } from "@/lib/utils";
 import { ConfirmDialog } from "./confirm";
@@ -164,6 +166,7 @@ class Session {
       if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(this.encoder.encode(d));
     });
     this.term.onResize(() => this.resize());
+    this.term.onTitleChange((title) => setTerminalTitle(this.thread, this.machine, this.id, title));
     this.term.parser.registerOscHandler(PROCESS_OSC, (name) => {
       setTerminalProcess(this.thread, this.machine, this.id, name || undefined);
       return true;
@@ -407,14 +410,57 @@ function TerminalActions({ full, className, onAction }: { full: boolean; classNa
   ));
 }
 
+/** A terminal in the list, by its name: its icon closes it on hover. */
+function TerminalRow({
+  machine,
+  thread,
+  id,
+  active,
+  onActivate,
+  onClose,
+}: {
+  machine: string;
+  thread?: string;
+  id: string;
+  active: boolean;
+  onActivate: (id: string) => void;
+  onClose: (id: string) => void;
+}) {
+  const name = useTerminalName(thread, machine, id);
+  return (
+    <div
+      className={cn(
+        "group/tab flex h-6 w-full items-center gap-0.5 rounded-md pr-2 pl-1.5 text-xs",
+        active ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+      )}
+    >
+      <PanelTabCloseButton label={`Close ${name}${active ? ` (${CLOSE_TERMINAL_SHORTCUT})` : ""}`} onClick={() => onClose(id)}>
+        <TerminalSquare className="size-3 shrink-0" />
+      </PanelTabCloseButton>
+      <button
+        type="button"
+        aria-current={active}
+        className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 text-left"
+        onClick={() => onActivate(id)}
+      >
+        <span className="truncate">{name}</span>
+      </button>
+    </div>
+  );
+}
+
 /** A group in the terminals' list: what it is and how many, when there's more than a single one to tell apart, then its terminals. */
 function TerminalSidebarGroup({
+  machine,
+  thread,
   group,
   active,
   header,
   onActivate,
   onClose,
 }: {
+  machine: string;
+  thread?: string;
   group: TerminalGroup;
   active: string;
   header: boolean;
@@ -443,28 +489,7 @@ function TerminalSidebarGroup({
       )}
       <div className="flex flex-col gap-0.5">
         {group.terminals.map((id) => (
-          <div
-            key={id}
-            className={cn(
-              "group/tab flex h-6 w-full items-center gap-0.5 rounded-md pr-2 pl-1.5 text-xs",
-              id === active ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
-            )}
-          >
-            <PanelTabCloseButton
-              label={`Close ${terminalLabel(id)}${id === active ? ` (${CLOSE_TERMINAL_SHORTCUT})` : ""}`}
-              onClick={() => onClose(id)}
-            >
-              <TerminalSquare className="size-3 shrink-0" />
-            </PanelTabCloseButton>
-            <button
-              type="button"
-              aria-current={id === active}
-              className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 text-left"
-              onClick={() => onActivate(id)}
-            >
-              <span className="truncate">{terminalLabel(id)}</span>
-            </button>
-          </div>
+          <TerminalRow key={id} machine={machine} thread={thread} id={id} active={id === active} onActivate={onActivate} onClose={onClose} />
         ))}
       </div>
     </div>
@@ -491,7 +516,7 @@ export function Terminal({ machine, thread }: { machine: string; thread?: string
   const headers = layout.groups.length > 1 || layout.groups.some((g) => g.terminals.length > 1);
   const onActivate = (id: string) => activateTerminal(thread, machine, id);
   const [closing, setClosing] = useState<{ id: string; process: string } | null>(null);
-  // Asked first while a program runs in it (T3 Code asks always, as it can't tell).
+  // Asked first while a program runs in it.
   const onClose = (id: string) => {
     const process = terminalProcess(thread, machine, id);
     if (process) setClosing({ id, process });
@@ -588,7 +613,7 @@ export function Terminal({ machine, thread }: { machine: string; thread?: string
               </div>
               <div className="min-h-0 flex-1 overflow-y-auto px-1 py-1">
                 {layout.groups.map((g) => (
-                  <TerminalSidebarGroup key={g.id} group={g} active={active} header={headers} onActivate={onActivate} onClose={onClose} />
+                  <TerminalSidebarGroup key={g.id} machine={machine} thread={thread} group={g} active={active} header={headers} onActivate={onActivate} onClose={onClose} />
                 ))}
               </div>
             </aside>
