@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { Item, ToolCall } from "./entries";
-import { rows, summary, summaryKind, turnFolds, type WorkEntry } from "./turns";
+import { liveThoughtLine, rows, summary, summaryKind, turnFolds, type WorkEntry } from "./turns";
 
 const bash = (id: string, command: string, done = true): ToolCall => ({
   callId: id,
@@ -79,4 +79,10 @@ test("a turn you stopped says so, and one with only an answer doesn't fold", () 
   // Without times there's nothing to count.
   const untimed = rows(turn(1).map((i) => (i.kind === "user" ? { ...i, at: undefined } : i)), false);
   expect(turnFolds(untimed, false).get("work-think-2")?.label).toBe("Worked");
+});
+
+test("a live thought reads as its heading, else its first sentence", () => {
+  expect(liveThoughtLine("**Checking the auth flow**\n\nThe token *expires* early.")).toBe("Checking the auth flow");
+  expect(liveThoughtLine("The token *expires* in `auth.ts`. Then retry.")).toBe("The token expires in auth.ts.");
+  expect(liveThoughtLine("- see [the docs](http://x)")).toBe("see the docs");
 });

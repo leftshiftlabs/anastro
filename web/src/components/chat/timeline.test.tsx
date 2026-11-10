@@ -149,6 +149,44 @@ test("an open group scrolls within a capped height that grows with the rows you 
   expect(region.style.maxHeight).toMatch(/^calc\(100px \+ min\(18rem, 50dvh\)\)$/);
 });
 
+test("a live group shows its latest thought above the running call, and opens to every step", () => {
+  const running = { ...call, callId: "c2", result: undefined, args: { machine: "auth-repro", command: "pnpm lint" } };
+  renderTimeline([
+    {
+      kind: "work",
+      id: "w",
+      entry: 2,
+      live: true,
+      entries: [
+        { kind: "tool", id: "t1", entry: 2, call },
+        { kind: "thinking", id: "th", entry: 3, text: "**Lint next**\n\nthen ship", live: false },
+        { kind: "tool", id: "t2", entry: 3, call: running },
+      ],
+    },
+  ]);
+  const live = screen.getByRole("button", { name: "Lint next pnpm lint" });
+  expect(within(live).getByText("pnpm lint")).toHaveClass("live-tool-shine");
+  expect(screen.queryByRole("button", { name: "pnpm test" })).not.toBeInTheDocument();
+  fireEvent.click(live);
+  expect(live).toHaveAttribute("aria-expanded", "true");
+  // Open, the steps show, and the thought is in them rather than over the call.
+  expect(within(live).queryByText("Lint next")).not.toBeInTheDocument();
+  const steps = screen.getByRole("region", { name: "Tool calls" });
+  expect(within(steps).getByRole("button", { name: "pnpm test" })).toBeInTheDocument();
+  expect(within(steps).getByText("Lint next then ship")).toBeInTheDocument();
+});
+
+test("a thought folds to one line of its text, and opens as markdown", () => {
+  renderTimeline([
+    { kind: "work", id: "w", entry: 2, live: false, entries: [{ kind: "thinking", id: "th", entry: 2, text: "# Plan\n\nRun **the** `tests`", live: false }] },
+  ]);
+  const row = screen.getByRole("button", { name: "Plan Run the tests" });
+  fireEvent.click(row);
+  expect(within(row).getByText("Thought")).toBeInTheDocument();
+  expect(within(row).getByRole("heading", { name: "Plan" })).toBeInTheDocument();
+  expect(within(row).getByText("the").tagName).toBe("STRONG");
+});
+
 test("a long message folds until you ask for all of it", () => {
   const long = Array.from({ length: 12 }, (_, i) => `line ${i + 1}`).join("\n");
   renderTimeline([

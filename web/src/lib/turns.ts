@@ -111,6 +111,25 @@ export function summary(entries: WorkEntry[]): string {
   return sentence.length < 3 ? sentence.join(" and ") : `${sentence.slice(0, -1).join(", ")}, and ${sentence.at(-1)}`;
 }
 
+/**
+ * A live thought as one line above the running call (T3 Code's
+ * liveThoughtLine): its bold heading if it opens with one, else its first
+ * sentence, without the markdown.
+ */
+export function liveThoughtLine(markdown: string): string {
+  const heading = /^\s*\*\*([^*\r\n]+)\*\*[ \t]*\r?(?:\n|$)/.exec(markdown)?.[1];
+  const text = (heading ?? markdown)
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/^[ \t]*(?:#{1,6}|[-*+]|\d+\.)[ \t]+/gm, "")
+    .replace(/`+|\*\*|~~/g, "")
+    .replace(/(^|[^\w*])[*_]([^*_\n]+)[*_](?![\w*])/g, "$1$2")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (heading !== undefined) return text;
+  const end = /[.?!]["'”’)]?(?=\s)/.exec(text);
+  return end ? text.slice(0, end.index + end[0].length) : text;
+}
+
 /** When a work entry happened: a thought when its answer started, a call when the model made it. */
 export function at(e: WorkEntry): number | undefined {
   return e.kind === "thinking" ? e.at : e.call.at;

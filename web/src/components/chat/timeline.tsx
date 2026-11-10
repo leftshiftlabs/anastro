@@ -20,11 +20,13 @@ import {
   XIcon,
 } from "lucide-react";
 import { Fragment, type KeyboardEvent, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import type { Approval } from "@/api/types";
 import type { TurnChange } from "@/lib/diff-scopes";
 import { type AttachedFile, bashDetails, type ToolCall } from "@/lib/entries";
 import { fullStamp, stamp } from "@/lib/format";
-import { at, type Row, summary, summaryKind, type TurnFold, turnAnswers, turnFolds, type WorkEntry, failed } from "@/lib/turns";
+import { at, liveThoughtLine, type Row, summary, summaryKind, type TurnFold, turnAnswers, turnFolds, type WorkEntry, failed } from "@/lib/turns";
 import { cn } from "@/lib/utils";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -473,8 +475,10 @@ const toolIcons: Record<string, typeof WrenchIcon> = {
 };
 
 /**
- * The agent's work between its answers. Live, each step shows; finished, a
- * group of several folds into one line ("Ran 3 commands") you can open.
+ * The agent's work between its answers. Live, one row says what it's doing
+ * (its latest thought above the running call) and opens to every step;
+ * finished, a group of several folds into one line ("Ran 3 commands") you
+ * can open.
  */
 function WorkGroup({ row, openDiff }: { row: Extract<Row, { kind: "work" }>; openDiff?: EntryActions["openDiff"] }) {
   const [expanded, setExpanded] = useState<boolean | undefined>();
@@ -489,6 +493,21 @@ function WorkGroup({ row, openDiff }: { row: Extract<Row, { kind: "work" }>; ope
         <WorkEntryRow key={e.id} entry={e} live={row.live && i === row.entries.length - 1} openDiff={openDiff} />
       ))}
     </WorkLogList>
+  );
+  if (row.live) {
+    const liveOpen = expanded ?? false;
+    return (
+      <section aria-label="Activity" className="px-0.5">
+        <LiveWorkRow entries={row.entries} expanded={liveOpen} onToggle={() => setExpanded(!liveOpen)} />
+        {liveOpen && <WorkLogScroller follow>{list}</WorkLogScroller>}
+      </section>
+    );
+  }
+  // An open group of thoughts only reads as them, one after another (T3 Code's reasoning trace).
+  const thoughts = fold && kind === "reasoning" && (
+    <WorkLogDetails>
+      {row.entries.map((e) => e.kind === "thinking" && <Markdown key={e.id} text={e.text} />)}
+    </WorkLogDetails>
   );
   return (
     <section aria-label="Activity" className="px-0.5">
@@ -506,25 +525,74 @@ function WorkGroup({ row, openDiff }: { row: Extract<Row, { kind: "work" }>; ope
           trailing={<RowStamp at={at(row.entries[0])} />}
         />
       )}
-      {open && (fold ? <WorkLogScroller>{list}</WorkLogScroller> : list)}
+      {open && (thoughts || (fold ? <WorkLogScroller>{list}</WorkLogScroller> : list))}
     </section>
+  );
+}
+
+/** What a call acts on, and the line it shows as: its command, else the tool and machine. */
+function callLabel(call: ToolCall) {
+  const command = typeof call.args.command === "string" ? call.args.command : undefined;
+  const machine = typeof call.args.machine === "string" ? call.args.machine : typeof call.args.name === "string" ? call.args.name : undefined;
+  return { command, machine, label: command ?? `${call.name.replace(/_/g, " ")}${machine ? ` ${machine}` : ""}` };
+}
+
+/**
+ * A live group, folded to what it's doing now: the latest thought's first
+ * line over the running call, or "Thinking" (T3 Code's live work row).
+ */
+function LiveWorkRow({ entries, expanded, onToggle }: { entries: WorkEntry[]; expanded: boolean; onToggle(): void }) {
+  const current = entries[entries.length - 1];
+  const thought = entries.findLast((e) => e.kind === "thinking" && e.text.trim() !== "");
+  const line = thought?.kind === "thinking" && !expanded ? liveThoughtLine(thought.text) : "";
+  const call = current.kind === "tool" ? callLabel(current.call) : undefined;
+  const Icon = current.kind === "tool" ? (toolIcons[current.call.name] ?? WrenchIcon) : BrainIcon;
+  const bad = failed(current);
+  const label = call?.label ?? "Thinking";
+  return (
+    <button
+      type="button"
+      aria-expanded={expanded}
+      aria-label={bad ? `${line ? `${line} ` : ""}${label}, tool call failed` : undefined}
+      onClick={onToggle}
+      className={cn(
+        "group/live-work flex w-full max-w-full cursor-pointer rounded-md text-left focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:outline-none focus-visible:ring-inset",
+        line ? "flex-col items-start" : "min-h-6 items-center",
+      )}
+    >
+      {line && (
+        <WorkLogRow icon={<BrainIcon className="size-4 stroke-2 text-icon-muted" />} label={<span className="line-clamp-4">{line}</span>} wrapLabel />
+      )}
+      <WorkLogRow
+        icon={<Icon className={cn("size-4 stroke-2", bad ? "text-tool-error-icon" : "text-foreground")} />}
+        label={
+          <span className={cn("block truncate", call?.command && "font-mono text-(length:--font-size-code)", !bad && "live-tool-shine")}>
+            {label}
+          </span>
+        }
+      />
+    </button>
   );
 }
 
 function WorkEntryRow({ entry, live, openDiff }: { entry: WorkEntry; live: boolean; openDiff?: EntryActions["openDiff"] }) {
   const [open, setOpen] = useState(false);
   if (entry.kind === "thinking") {
-    const label = entry.live ? "Thinking" : open ? "Thought" : firstLine(entry.text) || "Thought";
+    const fallback = entry.live ? "Thinking" : "Thought";
     return (
       <WorkLogRow
-        {...disclosure(open, setOpen, label)}
+        {...disclosure(open, setOpen)}
         icon={<BrainIcon className={cn("size-4 stroke-2", live ? "text-foreground" : "text-icon-muted")} />}
-        label={<span className={cn("block truncate", entry.live && "live-tool-shine")}>{label}</span>}
+        label={
+          <span className={cn("block truncate", entry.live && "live-tool-shine")}>
+            {entry.live || open ? fallback : <ThoughtPreview text={entry.text} fallback={fallback} />}
+          </span>
+        }
         trailing={<RowStamp at={entry.at} />}
       >
         {open && (
-          <WorkLogDetails>
-            <div className="text-sm leading-relaxed whitespace-pre-wrap text-muted-foreground">{entry.text}</div>
+          <WorkLogDetails followLive={entry.live}>
+            <Markdown text={entry.text} streaming={entry.live} />
           </WorkLogDetails>
         )}
       </WorkLogRow>
@@ -536,9 +604,7 @@ function WorkEntryRow({ entry, live, openDiff }: { entry: WorkEntry; live: boole
   const bad = failed(entry);
   const bash = bashDetails(call);
   const output = call.result?.text ?? call.live?.output;
-  const command = typeof call.args.command === "string" ? call.args.command : undefined;
-  const machine = typeof call.args.machine === "string" ? call.args.machine : typeof call.args.name === "string" ? call.args.name : undefined;
-  const label = command ?? `${call.name.replace(/_/g, " ")}${machine ? ` ${machine}` : ""}`;
+  const { command, machine, label } = callLabel(call);
   return (
     <WorkLogRow
       {...disclosure(open, setOpen, bad ? `${label}, tool call failed` : label)}
@@ -593,11 +659,11 @@ function WorkEntryRow({ entry, live, openDiff }: { entry: WorkEntry; live: boole
 }
 
 /** A work row opens like a button: click, Enter or Space (T3 Code's row toggle). Keys on its own buttons stay theirs. */
-function disclosure(open: boolean, setOpen: (open: boolean) => void, label: string) {
+function disclosure(open: boolean, setOpen: (open: boolean) => void, label?: string) {
   return {
     role: "button" as const,
     tabIndex: 0,
-    "aria-label": label,
+    ...(label !== undefined ? { "aria-label": label } : {}),
     "aria-expanded": open,
     onClick: () => setOpen(!open),
     onKeyDown: (e: KeyboardEvent<HTMLDivElement>) => {
@@ -608,8 +674,28 @@ function disclosure(open: boolean, setOpen: (open: boolean) => void, label: stri
   };
 }
 
-function firstLine(text: string): string {
-  return text.split("\n").find((l) => l.trim())?.replace(/^[#*\s]+|\*+$/g, "") ?? "";
+type MdNode = { type: string; value?: string; alt?: string | null; children?: MdNode[] };
+
+const SPACED = new Set(["root", "blockquote", "list", "listItem", "table", "tableRow"]);
+
+function plainText(node: MdNode): string {
+  if (node.type === "html" || node.type === "definition") return "";
+  if ("alt" in node) return node.alt ?? "";
+  if ("value" in node) return node.value ?? "";
+  if (node.children) return node.children.map(plainText).join(SPACED.has(node.type) ? " " : "");
+  return node.type === "break" ? " " : "";
+}
+
+/** A thought's markdown as one line of its text, or `fallback` when it has none (T3 Code's remarkThoughtPreview). */
+function remarkThoughtPreview(fallback: string) {
+  return (tree: MdNode) => {
+    tree.children = [{ type: "text", value: plainText(tree).replace(/\s+/g, " ").trim() || fallback }];
+  };
+}
+
+/** A folded thought: its markdown read as one line. */
+function ThoughtPreview({ text, fallback }: { text: string; fallback: string }) {
+  return <ReactMarkdown remarkPlugins={[remarkGfm, [remarkThoughtPreview, fallback]]}>{text || fallback}</ReactMarkdown>;
 }
 
 /** "Working for 12s", under the log while the thread works. */
