@@ -49,6 +49,22 @@ test("user rows, answers, work rows and folds say when they happened", async () 
   expect(await screen.findByText(fullStamp(t(1)))).toBeInTheDocument();
 });
 
+test("a long message folds until you ask for all of it", () => {
+  const long = Array.from({ length: 12 }, (_, i) => `line ${i + 1}`).join("\n");
+  renderTimeline([
+    { kind: "user", id: "u1", entry: 1, text: long, images: [], files: [] },
+    { kind: "user", id: "u2", entry: 2, text: "short", images: [], files: [] },
+  ]);
+  const body = screen.getByText(/line 12/);
+  expect(body).toHaveClass("max-h-44", "overflow-hidden");
+  const toggle = screen.getByRole("button", { name: "Show full message" });
+  expect(screen.getAllByRole("button", { name: /Show full message|Show less/ })).toHaveLength(1);
+  fireEvent.click(toggle);
+  expect(body).not.toHaveClass("max-h-44");
+  expect(toggle).toHaveTextContent("Show less");
+  expect(toggle).toHaveAttribute("aria-expanded", "true");
+});
+
 test("work rows open from the keyboard, and their own buttons keep their keys", () => {
   const openDiff = vi.fn();
   renderTimeline(

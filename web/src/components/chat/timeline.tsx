@@ -229,8 +229,8 @@ function UserMessage({ row, actions }: { row: Extract<Row, { kind: "user" }>; ac
         </div>
       )}
       {row.text && (
-        <div className="relative max-w-[80%] min-w-0 rounded-2xl bg-message p-3 text-[0.9375rem] leading-relaxed whitespace-pre-wrap text-message-foreground wrap-anywhere">
-          {row.text}
+        <div className="relative max-w-[80%] min-w-0 rounded-2xl bg-message p-3 text-[0.9375rem] leading-relaxed text-message-foreground">
+          <UserMessageBody text={row.text} />
         </div>
       )}
       <div className="flex items-center gap-2 pe-1 opacity-0 transition-opacity duration-200 group-hover:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100">
@@ -241,6 +241,34 @@ function UserMessage({ row, actions }: { row: Extract<Row, { kind: "user" }>; ac
         </div>
       </div>
     </div>
+  );
+}
+
+const FOLD_LINES = 8;
+const FOLD_CHARS = 600;
+const FADE = "linear-gradient(to bottom, black calc(100% - 1.75rem), transparent)";
+
+/** A long message folds to a few lines that fade out, with "Show full message" (T3 Code's collapsible body). */
+function UserMessageBody({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const foldable = text.length > FOLD_CHARS || text.split("\n").length > FOLD_LINES;
+  const folded = foldable && !expanded;
+  return (
+    <>
+      <div
+        className={cn("relative whitespace-pre-wrap wrap-anywhere", folded && "max-h-44 overflow-hidden")}
+        style={folded ? { WebkitMaskImage: FADE, maskImage: FADE } : undefined}
+      >
+        {text}
+      </div>
+      {foldable && (
+        <div className="mt-1.5 flex items-center justify-end gap-2">
+          <Button size="xs" variant="ghost-muted" aria-expanded={expanded} onClick={() => setExpanded(!expanded)} className="-ml-1">
+            {expanded ? "Show less" : "Show full message"}
+          </Button>
+        </div>
+      )}
+    </>
   );
 }
 
