@@ -6,8 +6,10 @@
 //! that run on it or are on their way to it, as a share of its own. Hosts
 //! are weighed within their migration group (a machine live-moves only
 //! inside it), among the group's ready, uncordoned dedicated workers, or its
-//! converged nodes if it has no workers (placement prefers workers, so
-//! machines aren't moved onto converged nodes beside them).
+//! converged nodes if it has no workers. Placement prefers workers, so
+//! machines aren't moved onto converged nodes beside them, and those on one
+//! (a drained worker's, say) move to the workers first, whenever one takes
+//! them.
 //!
 //! How even a group is: the sum over its hosts of each one's memory times
 //! its load squared, which only a perfectly even group minimises. A machine
@@ -156,16 +158,21 @@ fn next(hosts: &[Host], movable: &[&Machine]) -> Option<Planned> {
         .collect();
     groups.sort_unstable();
     groups.dedup();
-    let mut best: Option<(&Host, Planned)> = None;
+    let mut best: Option<(&Host, bool, Planned)> = None;
     for group in groups {
         let mut members: Vec<&Host> = hosts
             .iter()
             .filter(|h| h.room.migration_group == group)
             .collect();
-        if members.iter().any(|h| !h.room.controlplane) {
-            members.retain(|h| !h.room.controlplane);
-        }
-        members.sort_by(|a, b| heavier(b, a).then_with(|| a.room.node.cmp(&b.room.node)));
+        // Beside workers, a converged node only gives its machines to them.
+        let workers = members.iter().any(|h| !h.room.controlplane);
+        let beside = |h: &Host| workers && h.room.controlplane;
+        members.sort_by(|a, b| {
+            beside(b)
+                .cmp(&beside(a))
+                .then_with(|| heavier(b, a))
+                .then_with(|| a.room.node.cmp(&b.room.node))
+        });
         'sources: for h in &members {
             let mut on: Vec<&&Machine> = movable
                 .iter()
@@ -182,8 +189,10 @@ fn next(hosts: &[Host], movable: &[&Machine]) -> Option<Planned> {
                 // m · ((2t + m) / t's − (2h − m) / h's): it evens the group
                 // out if that's negative, the more the lower the first term.
                 let gain = |t: &Host| (2 * i128::from(t.load) + mem, i128::from(t.memory));
-                let mut targets: Vec<&&Host> =
-                    members.iter().filter(|t| t.room.id != h.room.id).collect();
+                let mut targets: Vec<&&Host> = members
+                    .iter()
+                    .filter(|t| t.room.id != h.room.id && !beside(t))
+                    .collect();
                 targets.sort_by(|a, b| {
                     let ((an, ad), (bn, bd)) = (gain(a), gain(b));
                     (an * bd)
@@ -192,7 +201,9 @@ fn next(hosts: &[Host], movable: &[&Machine]) -> Option<Planned> {
                 });
                 for t in targets {
                     let (tn, td) = gain(t);
-                    if tn * i128::from(h.memory) >= (2 * i128::from(h.load) - mem) * td {
+                    if !beside(h)
+                        && tn * i128::from(h.memory) >= (2 * i128::from(h.load) - mem) * td
+                    {
                         break;
                     }
                     if place::place(&need(m, hosts, h.room.id, t.room.id), &rooms).is_ok() {
@@ -205,9 +216,13 @@ fn next(hosts: &[Host], movable: &[&Machine]) -> Option<Planned> {
                             to_node: t.room.node.clone(),
                             memory_bytes: m.memory_bytes,
                         };
-                        // The most loaded source across groups goes first.
-                        if best.as_ref().is_none_or(|(b, _)| heavier(h, b).is_gt()) {
-                            best = Some((h, p));
+                        // Converged nodes beside workers first, then the
+                        // most loaded source across groups.
+                        let off = beside(h);
+                        if best.as_ref().is_none_or(|(b, b_off, _)| {
+                            off.cmp(b_off).then_with(|| heavier(h, b)).is_gt()
+                        }) {
+                            best = Some((h, off, p));
                         }
                         break 'sources;
                     }
@@ -215,7 +230,7 @@ fn next(hosts: &[Host], movable: &[&Machine]) -> Option<Planned> {
             }
         }
     }
-    best.map(|(_, p)| p)
+    best.map(|(_, _, p)| p)
 }
 
 /// Step 3's start (§9.6): the rebalance under way, if any, takes stock of
@@ -536,6 +551,29 @@ mod tests {
         assert_eq!(
             moves(&plan(&[w1, w2, cp], &ms)),
             [("w1", "w2"), ("w1", "w2")]
+        );
+    }
+
+    #[test]
+    fn converged_nodes_give_their_machines_to_workers() {
+        let (w1, w2, mut cp) = (
+            host("w1", "g", "v1"),
+            host("w2", "g", "v1"),
+            host("cp", "g", "v1"),
+        );
+        cp.room.controlplane = true;
+        let ms: Vec<Machine> = (0..3)
+            .map(|i| machine(&format!("m{i}"), &mut cp, 4 * GIB))
+            .collect();
+        assert_eq!(
+            moves(&plan(&[w1.clone(), w2, cp.clone()], &ms)),
+            [("cp", "w1"), ("cp", "w2"), ("cp", "w1")]
+        );
+        let mut full = w1;
+        full.room.free_cpus = 0;
+        assert!(
+            plan(&[full, cp], &ms).is_empty(),
+            "they stay while no worker takes them"
         );
     }
 }
