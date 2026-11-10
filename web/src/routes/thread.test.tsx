@@ -391,6 +391,14 @@ test("the title opens the thread's actions: copy, fork from latest, archive", as
   fireEvent.click(title);
   fireEvent.click(await screen.findByRole("menuitem", { name: "Copy thread ID" }));
   expect(writeText).toHaveBeenCalledWith("t1");
+  // A toast says so, as T3 Code's.
+  expect(await screen.findByText("Thread ID copied")).toBeInTheDocument();
+
+  fireEvent.click(title);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Copy link" }));
+  expect(writeText).toHaveBeenLastCalledWith(window.location.href);
+  expect(await screen.findByText("Link copied")).toBeInTheDocument();
+  expect(screen.getByText(window.location.href)).toBeInTheDocument();
 
   fireEvent.click(title);
   fireEvent.click(await screen.findByRole("menuitem", { name: "Archive thread" }));

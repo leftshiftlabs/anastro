@@ -6,6 +6,7 @@ import { expect, test, vi } from "vitest";
 import { machineDiffQuery } from "@/api/queries";
 import { fullStamp, stamp } from "@/lib/format";
 import type { Row } from "@/lib/turns";
+import { ToastProvider } from "../ui/toast";
 import { TooltipProvider } from "../ui/tooltip";
 import { Timeline, type TimelineHandle } from "./timeline";
 
@@ -247,6 +248,23 @@ test("an answer with no text says so, with nothing to copy", () => {
   ]);
   expect(screen.getAllByText("(empty response)")).toHaveLength(1);
   expect(screen.queryByRole("button", { name: "Copy" })).not.toBeInTheDocument();
+});
+
+test("copying a message says \"Copied!\" at the button, for a moment", async () => {
+  const writeText = vi.fn(async () => {});
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  render(
+    <ToastProvider>
+      <TooltipProvider delay={0}>
+        <Timeline rows={[{ kind: "text", id: "a", entry: 2, text: "Fixed it.", streaming: false }]} pending={[]} />
+      </TooltipProvider>
+    </ToastProvider>,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+  expect(writeText).toHaveBeenCalledWith("Fixed it.");
+  expect(await screen.findByText("Copied!")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Copied" })).toBeInTheDocument();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Copy" })).toBeInTheDocument(), { timeout: 2000 });
 });
 
 test("work rows open from the keyboard, and their own buttons keep their keys", () => {

@@ -22,6 +22,7 @@ import {
 import {
   Fragment,
   type KeyboardEvent,
+  type MouseEvent,
   type ReactNode,
   type Ref,
   useEffect,
@@ -41,7 +42,9 @@ import { clearFind, FIND_FOLD, FIND_TEXT, findRanges, foldsHiding, paintFind, sc
 import { fullStamp, stamp } from "@/lib/format";
 import { at, liveThoughtLine, type Row, summary, summaryKind, type TurnFold, turnAnswers, turnFolds, type WorkEntry, failed } from "@/lib/turns";
 import { cn } from "@/lib/utils";
+import { notify } from "../notices";
 import { Button } from "../ui/button";
+import { ANCHORED_COPY_TOAST_TIMEOUT_MS, showCopiedToast } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { ChangedFiles } from "./changed-files";
 import { ExpandedImageDialog, type ExpandedImages } from "./expanded-image-dialog";
@@ -531,7 +534,7 @@ function EntryButtons({ entry, actions, yours }: { entry: number; actions: Entry
   );
 }
 
-function IconAction({ label, onClick, children }: { label: string; onClick(): void; children: ReactNode }) {
+function IconAction({ label, onClick, children }: { label: string; onClick(e: MouseEvent<HTMLButtonElement>): void; children: ReactNode }) {
   return (
     <Tooltip>
       <TooltipTrigger render={<Button variant="ghost-muted" size="icon-xs" aria-label={label} onClick={onClick} />}>
@@ -542,18 +545,24 @@ function IconAction({ label, onClick, children }: { label: string; onClick(): vo
   );
 }
 
+/** Copy a message: a check and "Copied!" at the button for a second (T3 Code's MessageCopyButton). */
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
   return (
     <IconAction
       label={copied ? "Copied" : "Copy"}
-      onClick={() => {
-        void navigator.clipboard?.writeText(text);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1500);
+      onClick={(e) => {
+        const button = e.currentTarget;
+        void (navigator.clipboard?.writeText(text) ?? Promise.reject(new Error("The clipboard isn't available.")))
+          .then(() => {
+            showCopiedToast(button);
+            setCopied(true);
+            setTimeout(() => setCopied(false), ANCHORED_COPY_TOAST_TIMEOUT_MS);
+          })
+          .catch((err: Error) => notify(`Copying: ${err.message}`));
       }}
     >
-      {copied ? <CheckIcon /> : <CopyIcon />}
+      {copied ? <CheckIcon className="text-primary" /> : <CopyIcon />}
     </IconAction>
   );
 }

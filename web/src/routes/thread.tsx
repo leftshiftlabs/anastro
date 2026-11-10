@@ -33,6 +33,7 @@ import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { Rows } from "@/components/ui/skeleton";
+import { showCopiedNotice } from "@/components/ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { machineCalls, type TurnChange, turnChanges } from "@/lib/diff-scopes";
 import { bashDetails, type RawEntry, items as toItems, type ToolCall } from "@/lib/entries";
@@ -411,7 +412,11 @@ function Breadcrumb({ thread: t, onFork, onArchive }: { thread: ThreadDetail["th
   const title = t.title || "Untitled";
   const crumb =
     "inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
-  const copy = (text: string) => void navigator.clipboard?.writeText(text);
+  // A toast says what was copied, as T3 Code's "Thread ID copied".
+  const copy = (text: string, what: string) =>
+    void (navigator.clipboard?.writeText(text) ?? Promise.reject(new Error("The clipboard isn't available.")))
+      .then(() => showCopiedNotice(`${what} copied`, text))
+      .catch((e: Error) => notify(`Copying the ${what.toLowerCase()}: ${e.message}`));
   return (
     <nav aria-label="Thread breadcrumb" className="flex min-w-0 shrink items-center gap-2 text-sm">
       {project && (
@@ -475,10 +480,10 @@ function Breadcrumb({ thread: t, onFork, onArchive }: { thread: ThreadDetail["th
           <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/thread-title:opacity-100 group-focus-visible/thread-title:opacity-100 group-data-popup-open/thread-title:opacity-100" />
         </MenuTrigger>
         <MenuPopup align="start">
-          <MenuItem onClick={() => copy(t.id)}>
+          <MenuItem onClick={() => copy(t.id, "Thread ID")}>
             <HashIcon /> Copy thread ID
           </MenuItem>
-          <MenuItem onClick={() => copy(window.location.href)}>
+          <MenuItem onClick={() => copy(window.location.href, "Link")}>
             <LinkIcon /> Copy link
           </MenuItem>
           {onFork && (
