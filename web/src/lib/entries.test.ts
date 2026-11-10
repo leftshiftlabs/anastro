@@ -52,6 +52,31 @@ test("items carry when they happened: a call when its answer ended", () => {
   expect(out[1].tools[0].at).toBe(2500);
 });
 
+test("your attachments come back as files with their text, and images", () => {
+  const [u] = items([
+    {
+      id: 1,
+      kind: "pi.user",
+      model: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "see these" },
+            { type: "text", text: "notes.md\n````\nuse ```js\n````" },
+            { type: "image", data: "AAAA", mimeType: "image/jpeg" },
+          ],
+        },
+      ],
+    },
+  ]);
+  expect(u).toMatchObject({
+    kind: "user",
+    text: "see these",
+    files: [{ name: "notes.md", text: "use ```js\n" }],
+    images: ["data:image/jpeg;base64,AAAA"],
+  });
+});
+
 test("live state streams the answer and running tool output", () => {
   const out = items(log, {
     run: {},

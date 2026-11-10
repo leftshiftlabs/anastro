@@ -3,6 +3,7 @@ import {
   BrainIcon,
   CheckIcon,
   CopyIcon,
+  DownloadIcon,
   FileDiffIcon,
   FileIcon,
   GitCommitHorizontalIcon,
@@ -17,12 +18,13 @@ import {
 } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Approval } from "@/api/types";
-import { bashDetails, type ToolCall } from "@/lib/entries";
+import { type AttachedFile, bashDetails, type ToolCall } from "@/lib/entries";
 import { fullStamp, stamp } from "@/lib/format";
 import { at, type Row, summary, type WorkEntry, failed } from "@/lib/turns";
 import { cn } from "@/lib/utils";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { ExpandedImageDialog, type ExpandedImages } from "./expanded-image-dialog";
 import { Markdown } from "./markdown";
 import { Minimap, type MinimapItem } from "./minimap";
 import { WorkLogButton, WorkLogDetails, WorkLogList, WorkLogRow } from "./work-log";
@@ -213,26 +215,47 @@ function RowView({
 
 /** Your message: a bubble on the right, its actions under it on hover (T3 Code's user row). */
 function UserMessage({ row, actions }: { row: Extract<Row, { kind: "user" }>; actions: EntryActions }) {
+  const [expanded, setExpanded] = useState<ExpandedImages | null>(null);
+  const images = row.images.map((src, i) => ({ src, name: `Image ${i + 1}` }));
   return (
     <div className="group flex flex-col items-end gap-1">
-      {(row.images.length > 0 || row.files.length > 0) && (
-        <div className="flex max-w-[80%] flex-wrap justify-end gap-1">
-          {row.images.map((src, i) => (
-            <img key={i} src={src} alt="" className="size-24 rounded-2xl border border-border/70 object-cover" />
-          ))}
-          {row.files.map((name) => (
-            <span key={name} className="flex items-center gap-1.5 rounded-xl bg-message px-2.5 py-1.5 text-xs">
-              <FileIcon className="size-3.5 text-muted-foreground" />
-              {name}
-            </span>
-          ))}
-        </div>
-      )}
-      {row.text && (
+      {(row.text || images.length > 0 || row.files.length > 0) && (
         <div className="relative max-w-[80%] min-w-0 rounded-2xl bg-message p-3 text-[0.9375rem] leading-relaxed text-message-foreground">
-          <UserMessageBody text={row.text} />
+          {images.length > 0 && (
+            <div className="mb-2 grid max-w-[210px] grid-cols-2 gap-2">
+              {images.map((image, i) => (
+                <div key={i} className="aspect-[4/3] overflow-hidden rounded-lg border border-border/80 bg-background/70">
+                  <button
+                    type="button"
+                    className="block size-full cursor-zoom-in"
+                    aria-label={`Preview ${image.name}`}
+                    onClick={() => setExpanded({ images, index: i })}
+                  >
+                    <img src={image.src} alt={image.name} className="block size-full object-cover" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          {row.files.length > 0 && (
+            <div className="mb-2 flex flex-col gap-1">
+              {row.files.map((file, i) => (
+                <div key={i} className="flex min-w-0 items-center gap-1">
+                  <span className="flex min-w-0 flex-1 items-center gap-2 py-1 text-sm">
+                    <FileIcon className="size-4 shrink-0 text-muted-foreground" />
+                    <span className="min-w-0 flex-1 truncate">{file.name}</span>
+                  </span>
+                  <IconAction label={`Download ${file.name}`} onClick={() => download(file)}>
+                    <DownloadIcon />
+                  </IconAction>
+                </div>
+              ))}
+            </div>
+          )}
+          {row.text && <UserMessageBody text={row.text} />}
         </div>
       )}
+      {expanded && <ExpandedImageDialog preview={expanded} onClose={() => setExpanded(null)} />}
       <div className="flex items-center gap-2 pe-1 opacity-0 transition-opacity duration-200 group-hover:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100">
         {row.at !== undefined && <Stamp at={row.at} />}
         <div className="flex items-center gap-0.5">
@@ -242,6 +265,15 @@ function UserMessage({ row, actions }: { row: Extract<Row, { kind: "user" }>; ac
       </div>
     </div>
   );
+}
+
+function download(file: AttachedFile) {
+  const url = URL.createObjectURL(new Blob([file.text], { type: "text/plain" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = file.name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url));
 }
 
 const FOLD_LINES = 8;

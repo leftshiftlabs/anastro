@@ -1,7 +1,7 @@
 // The conversation as the timeline draws it (T3 Code's rows): your messages,
 // the agent's answers, and between them its work, consecutive thinking and
 // tool calls grouped so a finished turn folds them into one summary line.
-import type { ApprovalData, Item, ToolCall } from "./entries";
+import type { ApprovalData, AttachedFile, Item, ToolCall } from "./entries";
 
 export type WorkEntry =
   | { kind: "thinking"; id: string; entry: number; text: string; live: boolean; at?: number }
@@ -9,7 +9,7 @@ export type WorkEntry =
 
 /** `at`: when it happened, epoch ms, if the entry says. */
 export type Row =
-  | { kind: "user"; id: string; entry: number; text: string; images: string[]; files: string[]; at?: number }
+  | { kind: "user"; id: string; entry: number; text: string; images: string[]; files: AttachedFile[]; at?: number }
   | { kind: "text"; id: string; entry: number; text: string; streaming: boolean; at?: number }
   | { kind: "work"; id: string; entry: number; entries: WorkEntry[]; live: boolean }
   | { kind: "approval"; id: string; entry: number; approval: ApprovalData }

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, test, vi } from "vitest";
 import { fullStamp, stamp } from "@/lib/format";
@@ -63,6 +63,42 @@ test("a long message folds until you ask for all of it", () => {
   expect(body).not.toHaveClass("max-h-44");
   expect(toggle).toHaveTextContent("Show less");
   expect(toggle).toHaveAttribute("aria-expanded", "true");
+});
+
+test("attached images open in a gallery, and files download", async () => {
+  const createObjectURL = vi.fn((_blob: Blob) => "blob:notes");
+  vi.stubGlobal(
+    "URL",
+    class extends URL {
+      static createObjectURL = createObjectURL;
+      static revokeObjectURL = vi.fn();
+    },
+  );
+  const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  renderTimeline([
+    {
+      kind: "user",
+      id: "u",
+      entry: 1,
+      text: "",
+      images: ["data:image/png;base64,AA", "data:image/png;base64,BB"],
+      files: [{ name: "notes.md", text: "# notes\n" }],
+    },
+  ]);
+  fireEvent.click(screen.getByRole("button", { name: "Preview Image 2" }));
+  const dialog = await screen.findByRole("dialog");
+  expect(within(dialog).getByText("Image 2 (2/2)")).toBeInTheDocument();
+  fireEvent.keyDown(within(dialog).getByRole("region", { name: "Image 2, zoomable image" }), { key: "ArrowRight" });
+  expect(within(dialog).getByText("Image 1 (1/2)")).toBeInTheDocument();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Previous media" }));
+  expect(within(dialog).getByText("Image 2 (2/2)")).toBeInTheDocument();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Close image preview" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+  fireEvent.click(screen.getByRole("button", { name: "Download notes.md" }));
+  expect(click).toHaveBeenCalled();
+  expect(await createObjectURL.mock.calls[0][0].text()).toBe("# notes\n");
+  click.mockRestore();
 });
 
 test("work rows open from the keyboard, and their own buttons keep their keys", () => {

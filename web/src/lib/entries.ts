@@ -56,8 +56,11 @@ export type ApprovalData = {
   decidedBy?: string;
 };
 
+/** A text file attached to your message. */
+export type AttachedFile = { name: string; text: string };
+
 export type Item =
-  | { kind: "user"; id: number; text: string; images?: string[]; files?: string[]; at?: number }
+  | { kind: "user"; id: number; text: string; images?: string[]; files?: AttachedFile[]; at?: number }
   /** `at`: when its request started; `done`: when it ended. */
   | { kind: "assistant"; id: number; text: string; thinking: string; tools: ToolCall[]; streaming?: boolean; at?: number; done?: number }
   | { kind: "approval"; id: number; approval: ApprovalData }
@@ -85,14 +88,21 @@ function text(content: Message["content"] | undefined): string {
  * Your message and what it attached: the text first, then a text part per
  * file (its name on the first line, then the file fenced), then the images.
  */
-function user(content: Message["content"] | undefined): { text: string; images: string[]; files: string[] } {
+function user(content: Message["content"] | undefined): { text: string; images: string[]; files: AttachedFile[] } {
   if (content === undefined || typeof content === "string") return { text: content ?? "", images: [], files: [] };
   const texts = content.filter((c): c is { type: "text"; text: string } => c.type === "text");
   return {
     text: texts[0]?.text ?? "",
-    files: texts.slice(1).map((c) => c.text.split("\n", 1)[0]),
+    files: texts.slice(1).map((c) => unfence(c.text)),
     images: content.flatMap((c) => (c.type === "image" && c.data ? [`data:${c.mimeType ?? "image/png"};base64,${c.data}`] : [])),
   };
+}
+
+/** A file's part back to its name and text: undoes the agents' `fenced`. */
+function unfence(part: string): AttachedFile {
+  const [name, fence, ...rest] = part.split("\n");
+  if (fence && /^`{3,}$/.test(fence) && rest.at(-1) === fence) return { name, text: `${rest.slice(0, -1).join("\n")}\n` };
+  return { name, text: part.slice(name.length + 1) };
 }
 
 function thinking(content: Message["content"]): string {
