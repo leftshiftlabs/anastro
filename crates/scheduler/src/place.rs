@@ -42,7 +42,7 @@ pub struct Candidate {
 }
 
 impl Candidate {
-    pub fn from_host(h: &Host, single_node: bool) -> Self {
+    pub fn from_host(h: &Host, converged_only: bool) -> Self {
         let inv = h.inventory();
         let (cpus, memory, disk) = inv.as_ref().map_or((0, 0, 0), |i| {
             (i.cpus as i64, i.memory_bytes as i64, i.disk_bytes as i64)
@@ -55,7 +55,7 @@ impl Candidate {
             id: h.id,
             node: h.node.clone(),
             ready: h.state == "ready",
-            taints: h.effective_taints(single_node),
+            taints: h.effective_taints(converged_only),
             controlplane: h.controlplane,
             environments: inv.map(|i| i.environments).unwrap_or_default(),
             free_cpus: cpus - h.used_cpus,

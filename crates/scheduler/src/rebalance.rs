@@ -73,12 +73,12 @@ pub fn counts_on(m: &Machine) -> Option<Uuid> {
 }
 
 /// The hosts a rebalance may move machines between, with their loads.
-pub fn hosts(listed: &[db::Host], single_node: bool, running: &[Machine]) -> Vec<Host> {
+pub fn hosts(listed: &[db::Host], converged_only: bool, running: &[Machine]) -> Vec<Host> {
     listed
         .iter()
         .filter_map(|h| {
             let memory = h.inventory()?.memory_bytes as i64;
-            let room = Candidate::from_host(h, single_node);
+            let room = Candidate::from_host(h, converged_only);
             let usable = room.ready
                 && !h.cordoned
                 && !room.taints.iter().any(|t| t == DRAINING)
@@ -244,7 +244,7 @@ pub async fn step(db: &Db, opts: &Options, out: &mut Pass) -> Result<(), Error> 
         return Ok(());
     }
     let mut listed = db::list_hosts(db).await?;
-    let single = db::single_node(db).await?;
+    let single = db::converged_only(db).await?;
     let mut running = db::running(db).await?;
     let asked = db::rebalance_moves(db, r.id).await?;
     let rooms: Vec<Candidate> = listed

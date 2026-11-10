@@ -237,7 +237,7 @@ async fn place_all(
     pending: Vec<db::Machine>,
     out: &mut Pass,
 ) -> Result<(), Error> {
-    let single = db::single_node(db).await?;
+    let single = db::converged_only(db).await?;
     let listed = db::list_hosts(db).await?;
     let mut hosts: Vec<Candidate> = listed
         .iter()

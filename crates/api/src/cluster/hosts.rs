@@ -28,7 +28,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(get_rebalance))
 }
 
-pub(super) fn host(h: db::Host, single_node: bool) -> Host {
+pub(super) fn host(h: db::Host, converged_only: bool) -> Host {
     let inventory = h.inventory().map(|i| HostInventory {
         arch: i.arch,
         cpus: i.cpus,
@@ -46,7 +46,7 @@ pub(super) fn host(h: db::Host, single_node: bool) -> Host {
             disk_bytes: r.disk_bytes,
         });
     Host {
-        taints: h.effective_taints(single_node),
+        taints: h.effective_taints(converged_only),
         id: h.id,
         node: h.node,
         endpoint_id: h.endpoint_id,
@@ -90,7 +90,7 @@ pub(super) async fn find(db: &Db, host: &str) -> Result<db::Host, ApiError> {
 )]
 async fn list_hosts(State(state): State<AppState>) -> Result<Json<Vec<Host>>, ApiError> {
     let db = database(&state)?;
-    let single = db::single_node(db).await?;
+    let single = db::converged_only(db).await?;
     Ok(Json(
         db::list_hosts(db)
             .await?
@@ -114,7 +114,10 @@ async fn get_host(
     Path(id): Path<String>,
 ) -> Result<Json<Host>, ApiError> {
     let db = database(&state)?;
-    Ok(Json(host(find(db, &id).await?, db::single_node(db).await?)))
+    Ok(Json(host(
+        find(db, &id).await?,
+        db::converged_only(db).await?,
+    )))
 }
 
 /// Cordon a host: it carries `draining:NoSchedule`, so no new machine lands
@@ -190,7 +193,7 @@ async fn drain_host(
     Ok(Json(HostDrain {
         host: host(
             find(db, &h.id.to_string()).await?,
-            db::single_node(db).await?,
+            db::converged_only(db).await?,
         ),
         moving: moving.into_iter().map(super::machines::machine).collect(),
         unmovable: stuck
@@ -312,6 +315,6 @@ async fn set_cordon(
     db::cordon(db, h.id, cordoned, &principal.subject()).await?;
     Ok(Json(host(
         find(db, &h.id.to_string()).await?,
-        db::single_node(db).await?,
+        db::converged_only(db).await?,
     )))
 }

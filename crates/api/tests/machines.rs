@@ -932,6 +932,23 @@ async fn terminals_reach_the_machine_through_its_host(pool: PgPool) {
     ws.close(None).await.ok();
 }
 
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn converged_nodes_take_any_machine_while_there_are_no_workers(pool: PgPool) {
+    let c = Cluster::new(pool, None).await;
+    let _hosts = two_hosts(&c).await;
+    let hosts = c.get("/v1/hosts").await;
+    for h in hosts.as_array().unwrap() {
+        assert_eq!(h["taints"], json!([]), "no dedicated workers: {h}");
+    }
+    let plain = c.create(json!({ "name": "plain" })).await;
+    c.pass().await;
+    let placed = c.machine(&plain["id"]).await;
+    assert!(
+        placed["node"] == "cp1" || placed["node"] == "cp2",
+        "{placed}"
+    );
+}
+
 /// Two control-plane nodes, each a host with a fake `dwfsd` on the catalog.
 /// Machines tolerate `controlplane:trusted-only` to land on either.
 async fn two_hosts(c: &Cluster) -> (FakeHost, FakeHost) {

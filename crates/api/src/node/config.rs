@@ -568,9 +568,7 @@ async fn take_effect(
             actions.push("systemd: reloaded the slices' settings".into());
         }
         let hostagent = super::services::HOSTAGENT;
-        if written.iter().any(|f| f.unit == Some(hostagent))
-            && active(hostagent).await
-        {
+        if written.iter().any(|f| f.unit == Some(hostagent)) && active(hostagent).await {
             run(Command::new("systemctl").args(["restart", hostagent])).await?;
             actions.push(format!("restarted {hostagent}; its machines keep running"));
         }

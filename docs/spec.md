@@ -138,11 +138,11 @@ flowchart TB
 | Services | `hostagent` runs alongside CP services and registers with the local `apid` over iroh (`anastro/agent/1`, loopback path) exactly like a remote worker. The scheduler treats it as a normal host. |
 | Resource isolation | CP services run in `system.slice` with guaranteed `CPUWeight`/`MemoryMin`; VMs run in `workloads.slice` capped by `max_cpu`/`max_memory`. Postgres and etcd I/O get higher `IOWeight`. |
 | Storage | VM rootfs, `fs` layer cache, and microVM snapshots go on `node.worker.vm_disk`. If unset (allowed only in single-node mode), they use a capped directory on `EPHEMERAL` with a disk quota. |
-| Scheduling | Converged nodes carry the taint `controlplane:trusted-only` by default and are scored **last**, so multi-node clusters prefer dedicated workers. Single-node clusters drop the taint automatically. |
+| Scheduling | Converged nodes carry the taint `controlplane:trusted-only` while the cluster has dedicated workers, and are scored **last**, so multi-node clusters prefer dedicated workers. A cluster with no dedicated workers (a single node, or only converged ones) drops the taint automatically: its control plane is all there is to run machines. |
 | Devices | No GPU/USB passthrough on converged nodes in v1. |
 | Upgrades | A node that reboots (an upgrade, a config change, a reset) is drained first: its running machines **live-move** to other hosts and keep running, and it takes none until it's back (§9.6). On a single-node cluster there's nowhere to move them: they're paused and saved to `vm_disk` across the reboot, and resume where they were. |
 
-What's built so far: `schedd` places machines this way. A host's node is converged when it's also a registered control-plane node (`auth.nodes`); such a host carries `controlplane:trusted-only` unless the cluster is that one node, and a machine lands on it only if it lists the taint in its `tolerations` (there's no trusted-workload policy beyond that yet). Of the hosts a machine fits on, dedicated workers come first, then hosts that list its environment, then the one with the most memory left. A host offers what's within `max_cpu`/`max_memory`. On a converged node `machined` renders the reservations as drop-ins: `system.slice` gets `CPUWeight=1000`, `IOWeight=1000` and `MemoryMin` of Postgres's reservation (below), and Postgres (or Patroni and etcd) `IOWeight=1000` within it; `workloads.slice` keeps the default weights under its `CPUQuota` and `MemoryMax`. Not yet: a `MemoryMin` for `apid`, `schedd` and the other control-plane services beyond Postgres's share, and I/O weights that take effect without the BFQ scheduler.
+What's built so far: `schedd` places machines this way. A host's node is converged when it's also a registered control-plane node (`auth.nodes`); such a host carries `controlplane:trusted-only` while some host is a dedicated worker (one that isn't a control-plane node), and a machine lands on it only if it lists the taint in its `tolerations` (there's no trusted-workload policy beyond that yet). Of the hosts a machine fits on, dedicated workers come first, then hosts that list its environment, then the one with the most memory left. A host offers what's within `max_cpu`/`max_memory`. On a converged node `machined` renders the reservations as drop-ins: `system.slice` gets `CPUWeight=1000`, `IOWeight=1000` and `MemoryMin` of Postgres's reservation (below), and Postgres (or Patroni and etcd) `IOWeight=1000` within it; `workloads.slice` keeps the default weights under its `CPUQuota` and `MemoryMax`. Not yet: a `MemoryMin` for `apid`, `schedd` and the other control-plane services beyond Postgres's share, and I/O weights that take effect without the BFQ scheduler.
 
 **Security note:** a VM escape on a converged node reaches the database, the in-memory KEK, and the cluster CA. Use converged mode for trusted workloads and testing; run untrusted workloads on dedicated workers.
 
@@ -438,7 +438,7 @@ secure_boot = true
 max_cpu    = "50%"                        # cap for workloads.slice
 max_memory = "60%"
 vm_disk    = "/dev/disk/by-id/nvme-…"     # VM rootfs, layer cache, snapshots
-taints     = ["controlplane:trusted-only"] # default for converged nodes in multi-node clusters
+taints     = ["controlplane:trusted-only"] # default for converged nodes in clusters with dedicated workers
 warm_pools = [{ env = "github:you/envs#python", count = 2 }]
 ```
 

@@ -783,13 +783,13 @@ impl Host {
 
     /// The taints the scheduler sees: the config's, `draining:NoSchedule`
     /// while cordoned, and `controlplane:trusted-only` on a converged node
-    /// unless the cluster is this one node (§2.3).
-    pub fn effective_taints(&self, single_node: bool) -> Vec<String> {
+    /// while the cluster has dedicated workers for other machines (§2.3).
+    pub fn effective_taints(&self, converged_only: bool) -> Vec<String> {
         let mut taints: Vec<String> = self.taints.clone();
-        if self.controlplane && !single_node && !taints.iter().any(|t| t == TRUSTED_ONLY) {
+        if self.controlplane && !converged_only && !taints.iter().any(|t| t == TRUSTED_ONLY) {
             taints.push(TRUSTED_ONLY.into());
         }
-        if single_node {
+        if converged_only {
             taints.retain(|t| t != TRUSTED_ONLY);
         }
         if self.cordoned {
@@ -839,15 +839,17 @@ pub async fn host_by_node(db: &Db, node: &str) -> Result<Option<Host>, sqlx::Err
         .await
 }
 
-/// The cluster is one node: every host and control-plane node is the same.
-pub async fn single_node(db: &Db) -> Result<bool, sqlx::Error> {
+/// No host is a dedicated worker: the control-plane nodes are all there is
+/// to run machines, so they take any (§2.3). A one-node cluster is one.
+pub async fn converged_only(db: &Db) -> Result<bool, sqlx::Error> {
     let mut conn = db.read().await?;
-    let (n,): (i64,) = sqlx::query_as(
-        "select count(*) from (select name from auth.nodes union select node from machines.hosts) n",
+    let (workers,): (bool,) = sqlx::query_as(
+        "select exists (select from machines.hosts h \
+         where not exists (select from auth.nodes n where n.name = h.node))",
     )
     .fetch_one(&mut *conn)
     .await?;
-    Ok(n <= 1)
+    Ok(!workers)
 }
 
 /// Record a host agent once its node vouched for it. A node keeps its host
