@@ -18,10 +18,15 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 export function DiffFileTree({
   entries,
   onSelectFile,
+  selectedPath = null,
+  revealRequestId = 0,
   ariaLabel,
 }: {
   entries: ReadonlyArray<DiffFileTreeEntry>;
   onSelectFile: (path: string) => void;
+  /** A file opened from elsewhere (the chat): selected, its folders opened, scrolled to; again for a new `revealRequestId`. */
+  selectedPath?: string | null;
+  revealRequestId?: number;
   ariaLabel: string;
 }) {
   const theme = useUi((s) => s.theme);
@@ -43,6 +48,8 @@ export function DiffFileTree({
   select.current = onSelectFile;
   const known = useRef(new Set<string>());
   known.current = new Set(paths);
+  const syncing = useRef(false);
+  const handled = useRef<{ path: string; request: number } | null>(null);
 
   const { model } = useFileTree({
     density: "compact",
@@ -50,6 +57,7 @@ export function DiffFileTree({
     initialExpansion: "open",
     icons: PIERRE_TREE_ICONS,
     onSelectionChange: (selected) => {
+      if (syncing.current) return;
       const path = selected.at(-1);
       if (path && known.current.has(path)) select.current(path);
     },
@@ -67,6 +75,34 @@ export function DiffFileTree({
     const status = statuses.split(",");
     model.setGitStatus(list.map((path, i) => ({ path, status: status[i] as DiffFileTreeEntry["status"] })));
   }, [key, statuses, model, ordering]);
+
+  // A file that arrives after it was asked for is still revealed.
+  useEffect(() => {
+    if (selectedPath === null) {
+      handled.current = null;
+      return;
+    }
+    const item = model.getItem(selectedPath);
+    if (!item || item.isDirectory()) {
+      handled.current = null;
+      return;
+    }
+    if (handled.current?.path === selectedPath && handled.current.request === revealRequestId) return;
+    handled.current = { path: selectedPath, request: revealRequestId };
+    syncing.current = true;
+    for (const p of model.getSelectedPaths()) if (p !== selectedPath) model.getItem(p)?.deselect();
+    let ancestor = "";
+    for (const segment of selectedPath.split("/").slice(0, -1)) {
+      ancestor += `${segment}/`;
+      const dir = model.getItem(ancestor);
+      if (dir && "expand" in dir) dir.expand();
+    }
+    item.select();
+    model.scrollToPath(selectedPath, { offset: "nearest" });
+    queueMicrotask(() => {
+      syncing.current = false;
+    });
+  }, [model, key, revealRequestId, selectedPath]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-background">

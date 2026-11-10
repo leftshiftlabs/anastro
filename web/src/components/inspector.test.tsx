@@ -367,6 +367,26 @@ test("the diff refreshes by its button and when the window gets focus", async ()
   expect(asked("/v1/machines/m1/history")).toBe(3);
 });
 
+test("the diff's file tree selects the file the chat opens, again when asked again", async () => {
+  fakeApi({
+    "GET /v1/machines/:id": m,
+    "GET /v1/threads/:id/entries": log,
+    "GET /v1/machines/:id/history": history,
+    "GET /v1/machines/:id/diff": (c: Call) => fsDiff(c.query.get("from")!, c.query.get("to") ?? "s2"),
+  });
+  useUi.setState({ tabs: [{ id: "diff", kind: "diff" }], inspector: { tab: "diff", machine: "m1" }, diffPrefs: { layout: "stacked", wrap: false, tree: true } });
+  renderInspector();
+  const tree = await screen.findByRole("tree", { name: "Latest turn files" });
+  const selected = () => within(tree).getAllByRole("treeitem").filter((t) => t.getAttribute("aria-selected") === "true").map((t) => t.textContent);
+  expect(selected()).toEqual([]);
+  act(() => useUi.getState().inspectDiff("m1", { from: "s1", to: "s2", path: "notes/new.md" }));
+  await waitFor(() => expect(selected()).toEqual(["notes/new.md"]));
+  fireEvent.click(within(tree).getByText("auth.ts"));
+  expect(selected()).toEqual(["auth.ts"]);
+  act(() => useUi.getState().inspectDiff("m1", { from: "s1", to: "s2", path: "notes/new.md" }));
+  await waitFor(() => expect(selected()).toEqual(["notes/new.md"]));
+});
+
 test("hiding whitespace changes asks for the diff without them, and is kept", async () => {
   const api = fakeApi({
     "GET /v1/machines/:id": m,

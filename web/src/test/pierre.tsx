@@ -151,6 +151,7 @@ function FileTree({ model, "aria-label": label }: { model: FakeTree; "aria-label
           role="treeitem"
           data-item-path={p}
           aria-expanded={p.endsWith("/") ? model.expanded.has(p) : undefined}
+          aria-selected={model.selected.includes(p)}
           onClick={() => {
             const item = model.getItem(p)!;
             if (!p.endsWith("/")) item.select();

@@ -636,7 +636,13 @@ export function DiffPanel({ machine: m }: { machine: Machine }) {
         </div>
         {prefs.tree && (
           <aside aria-label="Changed files" className="relative flex min-h-0 w-64 min-w-0 shrink-0 border-l border-border/60 bg-background">
-            <DiffFileTree ariaLabel={`${scope?.label ?? "Diff"} files`} entries={diffFileTreeEntries(files)} onSelectFile={revealFile} />
+            <DiffFileTree
+              ariaLabel={`${scope?.label ?? "Diff"} files`}
+              entries={diffFileTreeEntries(files)}
+              selectedPath={target?.machine === m.id ? (target.path ?? null) : null}
+              revealRequestId={target?.request}
+              onSelectFile={revealFile}
+            />
           </aside>
         )}
       </div>
