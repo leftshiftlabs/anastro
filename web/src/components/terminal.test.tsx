@@ -1,36 +1,51 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { beforeEach, expect, test, vi } from "vitest";
 import { useUi } from "@/lib/store";
+import { closeTerminals, terminalLayout } from "@/lib/terminals";
 import { fakeApi, machine } from "@/test/fake-api";
 import { Inspector } from "./inspector";
-import { Terminal, terminalUrl } from "./terminal";
+import { Terminal, terminalShortcut, terminalUrl } from "./terminal";
 import { TooltipProvider } from "./ui/tooltip";
 
 // xterm needs a canvas; the test drives a stand-in with the same surface.
-const term = vi.hoisted(() => ({
-  written: [] as unknown[],
-  data: undefined as ((d: string) => void) | undefined,
-  created: undefined as Record<string, unknown> | undefined,
-  options: {} as Record<string, unknown>,
-}));
+type FakeTerm = {
+  written: unknown[];
+  data?: (d: string) => void;
+  keys?: (e: KeyboardEvent) => boolean;
+  created: Record<string, unknown>;
+  options: Record<string, unknown>;
+  focused: number;
+};
+const xterm = vi.hoisted(() => ({ all: [] as FakeTerm[], options: {} as Record<string, unknown> }));
+const term = () => xterm.all[xterm.all.length - 1];
 vi.mock("@xterm/xterm", () => ({
   Terminal: class {
     rows = 30;
     cols = 100;
-    options = term.options;
+    t: FakeTerm;
     constructor(options: Record<string, unknown>) {
-      term.created = options;
+      this.t = { written: [], created: options, options: xterm.options, focused: 0 };
+      xterm.all.push(this.t);
+    }
+    get options() {
+      return this.t.options;
     }
     loadAddon() {}
     open() {}
-    focus() {}
+    focus() {
+      this.t.focused++;
+    }
     dispose() {}
     write(d: unknown) {
-      term.written.push(d);
+      this.t.written.push(d);
+    }
+    attachCustomKeyEventHandler(fn: (e: KeyboardEvent) => boolean) {
+      this.t.keys = fn;
     }
     onData(fn: (d: string) => void) {
-      term.data = fn;
+      this.t.data = fn;
       return { dispose() {} };
     }
     onResize() {
@@ -65,8 +80,9 @@ class FakeSocket {
 }
 
 beforeEach(() => {
-  term.written = [];
-  term.options = {};
+  closeTerminals(() => false);
+  xterm.all = [];
+  xterm.options = {};
   FakeSocket.all = [];
   vi.stubGlobal("WebSocket", FakeSocket);
   useUi.setState({ tabs: [{ id: "term", kind: "term" }], inspector: { tab: "term", machine: "m1" } });
@@ -78,17 +94,24 @@ const opened = (ws: FakeSocket) =>
     ws.onopen?.();
   });
 
+const withTooltips = (node: ReactNode) => <TooltipProvider>{node}</TooltipProvider>;
+
+const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? { metaKey: true } : { ctrlKey: true };
+
+const key = (code: string, mods: Partial<KeyboardEvent> = {}) =>
+  ({ type: "keydown", code, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, repeat: false, preventDefault() {}, stopPropagation() {}, ...mods }) as KeyboardEvent;
+
 test("the shell outlives its view, and ends when its thread is left", () => {
   useUi.getState().showThread("t1");
-  const first = render(<Terminal machine="m1" thread="t1" />);
+  const first = render(withTooltips(<Terminal machine="m1" thread="t1" />));
   const ws = FakeSocket.last;
   opened(ws);
   first.unmount();
   expect(ws.readyState).toBe(1);
 
-  render(<Terminal machine="m1" thread="t1" />);
+  render(withTooltips(<Terminal machine="m1" thread="t1" />));
   expect(FakeSocket.all).toEqual([ws]);
-  expect(screen.getByTestId("terminal-status")).toHaveTextContent("connected");
+  expect(document.querySelector("[data-terminal-status]")).toHaveAttribute("data-terminal-status", "open");
 
   act(() => useUi.getState().showThread("t2"));
   expect(ws.readyState).toBe(3);
@@ -115,52 +138,94 @@ test("switching tabs or hiding the panel keeps the terminal's socket", async () 
   opened(FakeSocket.last);
 
   act(() => useUi.getState().inspect("machine"));
-  expect(screen.queryByTestId("terminal-status")).not.toBeInTheDocument();
+  expect(document.querySelector("[data-terminal-status]")).toBeNull();
   fireEvent.click(screen.getByRole("tab", { name: "Terminal" }));
   act(() => useUi.getState().togglePanel());
   act(() => useUi.getState().togglePanel());
-  expect(await screen.findByTestId("terminal-status")).toHaveTextContent("connected");
+  await waitFor(() => expect(document.querySelector("[data-terminal-status]")).toHaveAttribute("data-terminal-status", "open"));
   expect(FakeSocket.all).toHaveLength(1);
   expect(FakeSocket.last.readyState).toBe(1);
 });
 
 test("connects on the page's origin, resizes, types and prints", async () => {
-  render(<Terminal machine="m1" />);
+  render(withTooltips(<Terminal machine="m1" />));
   const ws = FakeSocket.last;
   expect(ws.url).toBe(`ws://${window.location.host}/v1/machines/m1/terminal?rows=30&cols=100`);
   expect(ws.binaryType).toBe("arraybuffer");
+  expect(screen.getByTestId("terminal-status")).toHaveTextContent("connecting");
 
-  act(() => {
-    ws.readyState = 1;
-    ws.onopen?.();
-  });
-  expect(screen.getByTestId("terminal-status")).toHaveTextContent("connected");
+  opened(ws);
+  expect(screen.queryByTestId("terminal-status")).not.toBeInTheDocument();
   expect(ws.sent[0]).toBe(JSON.stringify({ type: "resize", rows: 30, cols: 100 }));
 
-  term.data?.("ls\r");
+  term().data?.("ls\r");
   expect(new TextDecoder().decode(ws.sent[1] as Uint8Array)).toBe("ls\r");
 
   const out = new TextEncoder().encode("README.md\r\n").buffer;
   ws.onmessage?.({ data: out });
-  expect(new TextDecoder().decode(term.written[0] as Uint8Array)).toBe("README.md\r\n");
+  expect(new TextDecoder().decode(term().written[0] as Uint8Array)).toBe("README.md\r\n");
 
   act(() => ws.close());
+  expect(screen.getByTestId("terminal-status")).toHaveTextContent("closed");
   fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
   expect(FakeSocket.last).not.toBe(ws);
 });
 
 test("draws in the --terminal-* colors and follows the app's theme", async () => {
   useUi.setState({ theme: "dark" });
-  render(<Terminal machine="m1" />);
-  expect(term.created).toMatchObject({ fontSize: 12, cursorBlink: true });
+  render(withTooltips(<Terminal machine="m1" />));
+  expect(term().created).toMatchObject({ fontSize: 12, cursorBlink: true });
   // jsdom has no canvas to resolve CSS colors: the dark fallbacks.
-  expect((term.created?.theme as Record<string, string>).background).toBe("rgb(0, 0, 0)");
+  expect((term().created.theme as Record<string, string>).background).toBe("rgb(0, 0, 0)");
   act(() => useUi.setState({ theme: "light" }));
-  await waitFor(() => expect((term.options.theme as Record<string, string> | undefined)?.background).toBe("rgb(252, 252, 252)"));
+  await waitFor(() => expect((xterm.options.theme as Record<string, string> | undefined)?.background).toBe("rgb(252, 252, 252)"));
 });
 
 test("uses wss behind HTTPS", () => {
   expect(terminalUrl("m1", 24, 80, { protocol: "https:", host: "anastro.example.com" } as Location)).toBe(
     "wss://anastro.example.com/v1/machines/m1/terminal?rows=24&cols=80",
   );
+});
+
+test("+ opens another terminal, its own shell, listed beside the first to switch between", () => {
+  useUi.getState().showThread("t1");
+  render(withTooltips(<Terminal machine="m1" thread="t1" />));
+  const first = FakeSocket.last;
+  opened(first);
+  expect(screen.queryByRole("complementary", { name: "Terminals" })).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: /^New Terminal/ }));
+  expect(FakeSocket.all).toHaveLength(2);
+  const second = FakeSocket.last;
+  expect(second).not.toBe(first);
+  expect(first.readyState).toBe(1);
+  const list = screen.getByRole("complementary", { name: "Terminals" });
+  expect(list).toHaveTextContent("Terminal 1");
+  expect(list).toHaveTextContent("Terminal 2");
+  expect(screen.getByRole("button", { name: "Terminal 2" })).toHaveAttribute("aria-current", "true");
+
+  fireEvent.click(screen.getByRole("button", { name: "Terminal 1" }));
+  expect(terminalLayout("t1", "m1").active).toBe("term-1");
+  expect(FakeSocket.all).toHaveLength(2);
+  expect(document.querySelector("[data-terminal-id]")).toHaveAttribute("data-terminal-id", "term-1");
+});
+
+test("mod+Alt+N in a terminal opens another; other keys are the shell's", () => {
+  useUi.getState().showThread("t1");
+  render(withTooltips(<Terminal machine="m1" thread="t1" />));
+  const keys = term().keys!;
+  expect(keys(key("KeyN", { ...MOD }))).toBe(true);
+  expect(FakeSocket.all).toHaveLength(1);
+  let handled: boolean | undefined;
+  act(() => void (handled = keys(key("KeyN", { ...MOD, altKey: true }))));
+  expect(handled).toBe(false);
+  expect(FakeSocket.all).toHaveLength(2);
+  expect(terminalLayout("t1", "m1").active).toBe("term-2");
+});
+
+test("the terminal's shortcuts take mod as the platform has it", () => {
+  expect(terminalShortcut(key("KeyN", { metaKey: true, altKey: true }), true)).toBe("new");
+  expect(terminalShortcut(key("KeyN", { ctrlKey: true, altKey: true }), true)).toBeUndefined();
+  expect(terminalShortcut(key("KeyN", { ctrlKey: true, altKey: true }), false)).toBe("new");
+  expect(terminalShortcut(key("KeyN", { metaKey: true }), true)).toBeUndefined();
 });
