@@ -20,12 +20,14 @@ import {
 } from "lucide-react";
 import { Fragment, type KeyboardEvent, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Approval } from "@/api/types";
+import type { TurnChange } from "@/lib/diff-scopes";
 import { type AttachedFile, bashDetails, type ToolCall } from "@/lib/entries";
 import { fullStamp, stamp } from "@/lib/format";
-import { at, type Row, summary, type TurnFold, turnFolds, type WorkEntry, failed } from "@/lib/turns";
+import { at, type Row, summary, type TurnFold, turnAnswers, turnFolds, type WorkEntry, failed } from "@/lib/turns";
 import { cn } from "@/lib/utils";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { ChangedFiles } from "./changed-files";
 import { ExpandedImageDialog, type ExpandedImages } from "./expanded-image-dialog";
 import { Markdown } from "./markdown";
 import { Minimap, type MinimapItem } from "./minimap";
@@ -38,6 +40,8 @@ export type EntryActions = {
   restore?(entry: number): void;
   /** Open what a committing call changed in the diff panel. */
   openDiff?(call: ToolCall): void;
+  /** Open what a turn changed on a machine in the diff panel, at a file. */
+  openTurnDiff?(change: TurnChange, path?: string): void;
 };
 
 type Props = EntryActions & {
@@ -48,6 +52,8 @@ type Props = EntryActions & {
   workingSince?: number;
   /** The last turn is still going (working, waiting or failed), so it doesn't fold. */
   active?: boolean;
+  /** What each turn changed, by the entry of the message that started it. */
+  changes?: ReadonlyMap<number, TurnChange[]>;
   /** Above the rows: older entries, side branches. */
   before?: ReactNode;
   /** Below the rows: approvals not in the log yet, failures, queued messages. */
@@ -57,13 +63,14 @@ type Props = EntryActions & {
 const AT_BOTTOM_PX = 48;
 
 /** The thread's log as T3 Code draws a chat (§15.2), following the newest while you're at the bottom. */
-export function Timeline({ rows, pending, decide, workingSince, active = false, before, after, ...actions }: Props) {
+export function Timeline({ rows, pending, decide, workingSince, active = false, changes, before, after, ...actions }: Props) {
   const scroller = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
   const [showJump, setShowJump] = useState(false);
   const userRows = useRef(new Map<string, HTMLElement>());
   const [current, setCurrent] = useState<number | null>(null);
   const folds = useMemo(() => turnFolds(rows, active), [rows, active]);
+  const answers = useMemo(() => turnAnswers(rows, active), [rows, active]);
   const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set());
   const collapsed = new Set<string>();
   for (const f of folds.values()) if (!unfolded.has(f.turn)) for (const id of f.hidden) collapsed.add(id);
@@ -119,6 +126,7 @@ export function Timeline({ rows, pending, decide, workingSince, active = false, 
           <ol className="flex flex-col gap-4">
             {rows.map((row) => {
               const fold = folds.get(row.id);
+              const answering = answers.get(row.id);
               return (
                 <Fragment key={row.id}>
                   {fold && (
@@ -138,7 +146,13 @@ export function Timeline({ rows, pending, decide, workingSince, active = false, 
                           : undefined
                       }
                     >
-                      <RowView row={row} open={open} decide={decide} actions={actions} />
+                      <RowView
+                        row={row}
+                        open={open}
+                        decide={decide}
+                        actions={actions}
+                        changes={answering && changes?.get(answering.entry)}
+                      />
                     </li>
                   )}
                 </Fragment>
@@ -182,11 +196,14 @@ function RowView({
   open,
   decide,
   actions,
+  changes,
 }: {
   row: Row;
   open: Map<string, Approval>;
   decide?: Props["decide"];
   actions: EntryActions;
+  /** Under a turn's last answer: what the turn changed. */
+  changes?: TurnChange[];
 }) {
   switch (row.kind) {
     case "user":
@@ -195,6 +212,14 @@ function RowView({
       return (
         <div className="min-w-0 px-1 py-0.5">
           <Markdown text={row.text || (row.streaming ? "" : "(empty response)")} streaming={row.streaming} />
+          {changes?.map((c) => (
+            <ChangedFiles
+              key={c.machine}
+              change={c}
+              showMachine={changes.length > 1}
+              onOpen={(path) => actions.openTurnDiff?.(c, path)}
+            />
+          ))}
           {!row.streaming && <AnswerActions text={row.text} entry={row.entry} at={row.at} actions={actions} />}
         </div>
       );

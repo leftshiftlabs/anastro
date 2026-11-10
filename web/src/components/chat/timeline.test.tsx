@@ -1,6 +1,8 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, test, vi } from "vitest";
+import { machineDiffQuery } from "@/api/queries";
 import { fullStamp, stamp } from "@/lib/format";
 import type { Row } from "@/lib/turns";
 import { TooltipProvider } from "../ui/tooltip";
@@ -71,6 +73,45 @@ test("a finished turn's work folds behind how long it took, until you open it", 
     </TooltipProvider>,
   );
   expect(screen.queryByRole("button", { name: /Worked for/ })).not.toBeInTheDocument();
+});
+
+test("a finished turn lists what it changed, and opens the turn's diff", async () => {
+  const change = { machine: "m1", name: "auth-repro", from: "s0", to: "s1" };
+  const qc = new QueryClient();
+  qc.setQueryData(machineDiffQuery("m1", "s0", "s1").queryKey, {
+    from: "s0",
+    to: "s1",
+    changes: [
+      { path: "src/auth.ts", kind: "file", change: "modified", content: true },
+      { path: "src/session.ts", kind: "file", change: "added", content: true },
+    ],
+    diff: ["--- a/src/auth.ts", "+++ b/src/auth.ts", "@@ -1 +1 @@", "-a", "+b", "--- /dev/null", "+++ b/src/session.ts", "@@ -0,0 +1,2 @@", "+x", "+y"].join("\n"),
+  });
+  const openTurnDiff = vi.fn();
+  render(
+    <QueryClientProvider client={qc}>
+      <TooltipProvider delay={0}>
+        <Timeline
+          rows={[
+            { kind: "user", id: "u", entry: 1, text: "fix it", images: [], files: [] },
+            { kind: "text", id: "a", entry: 4, text: "Fixed.", streaming: false },
+          ]}
+          pending={[]}
+          changes={new Map([[1, [change]]])}
+          openTurnDiff={openTurnDiff}
+        />
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
+  expect(await screen.findByText("2 changed files")).toBeInTheDocument();
+  // The card's total, and the folder's.
+  expect(screen.getAllByRole("group", { name: "3 additions, 1 deletions" })).toHaveLength(2);
+  expect(screen.queryByText("auth.ts")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Expand all folders" }));
+  fireEvent.click(screen.getByRole("button", { name: /session\.ts/ }));
+  expect(openTurnDiff).toHaveBeenLastCalledWith(change, "src/session.ts");
+  fireEvent.click(screen.getByRole("button", { name: "Open diff" }));
+  expect(openTurnDiff).toHaveBeenLastCalledWith(change, "src/auth.ts");
 });
 
 test("a long message folds until you ask for all of it", () => {

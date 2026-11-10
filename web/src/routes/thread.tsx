@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/ui/menu";
 import { Rows } from "@/components/ui/skeleton";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
+import { machineCalls, type TurnChange, turnChanges } from "@/lib/diff-scopes";
 import { bashDetails, type RawEntry, items as toItems, type ToolCall } from "@/lib/entries";
 import { ago } from "@/lib/format";
 import { useProactiveDiff } from "@/lib/proactive-diff";
@@ -139,6 +140,14 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     () => toRows(toItems(raw, live), !!status && busy(status)),
     [raw, live, status],
   );
+  const changes = useMemo(
+    () =>
+      turnChanges(
+        rows.flatMap((r) => (r.kind === "user" ? [r.entry] : [])),
+        attached.map((m) => ({ id: m.id, name: m.name, calls: machineCalls(entries.data?.entries ?? [], m) })),
+      ),
+    [rows, attached, entries.data],
+  );
 
   if (detail.isPending)
     return (
@@ -159,9 +168,11 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     const details = bashDetails(c);
     if (m && details?.fs_before) inspectDiff(m.id, { from: details.fs_before, to: details.fs_after ?? undefined });
   };
+  const openTurnDiff = (c: TurnChange, path?: string) => inspectDiff(c.machine, { from: c.from, to: c.to, path });
   const actions = archived
-    ? { openDiff }
+    ? { openDiff, openTurnDiff }
     : {
+        openTurnDiff,
         rollback: (entry: number) => {
           if (confirm("Roll the conversation and its machines back to here? Later turns stay as a side branch."))
             rollback.mutate({ entry });
@@ -217,6 +228,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
           decide={(approval, decision, remember) => decide.mutate({ approval, decision, remember })}
           workingSince={status && busy(status) && t.status !== "waiting" ? since.current : undefined}
           active={busy(t.status) || t.status === "failed"}
+          changes={changes}
           {...actions}
           before={
             <>

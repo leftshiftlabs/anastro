@@ -128,26 +128,48 @@ const stoppedRow = (r: Row) =>
   ((r.kind === "text" || r.kind === "work") && !!r.stopped) ||
   (r.kind === "work" && r.entries.some((e) => e.kind === "tool" && !!bashDetails(e.call)?.interrupted));
 
+type FinishedTurn = {
+  user: Extract<Row, { kind: "user" }>;
+  /** The rows after your message, up to the next. */
+  turn: Row[];
+  /** Where in `turn` its last answer is: `turn.length` without one. */
+  terminal: number;
+};
+
+/**
+ * The turns that are over: all after one of your messages, but the last
+ * while `active` (still going), and any with something streaming. Rows
+ * before your first message (an older page's turn) aren't one.
+ */
+function finishedTurns(rows: Row[], active: boolean): FinishedTurn[] {
+  const starts = rows.flatMap((r, i) => (r.kind === "user" ? [i] : []));
+  return starts.flatMap((start, n) => {
+    const last = n === starts.length - 1;
+    const turn = rows.slice(start + 1, last ? rows.length : starts[n + 1]);
+    if (turn.length === 0 || (last && active)) return [];
+    if (turn.some((r) => (r.kind === "text" && r.streaming) || (r.kind === "work" && r.live))) return [];
+    const terminal = turn.findLastIndex((r) => r.kind === "text");
+    return [{ user: rows[start] as FinishedTurn["user"], turn, terminal: terminal < 0 ? turn.length : terminal }];
+  });
+}
+
+/** Each finished turn's last answer, by its row: the user row of the turn it ends. */
+export function turnAnswers(rows: Row[], active: boolean): Map<string, Extract<Row, { kind: "user" }>> {
+  return new Map(finishedTurns(rows, active).flatMap((t) => (t.terminal < t.turn.length ? [[t.turn[t.terminal].id, t.user]] : [])));
+}
+
 /**
  * T3 Code's finished-turn folds, by the row they go before (the turn's
  * first after your message): once a turn is over its work folds into
  * "Worked for 12s" ("You stopped after 8s" when you stopped it), leaving its
  * last answer and any failed work after it. `active`: the last turn is still
- * going. Rows before your first message (an older page's turn) don't fold.
+ * going.
  */
 export function turnFolds(rows: Row[], active: boolean): Map<string, TurnFold> {
   const out = new Map<string, TurnFold>();
-  const starts = rows.flatMap((r, i) => (r.kind === "user" ? [i] : []));
-  starts.forEach((start, n) => {
-    const user = rows[start] as Extract<Row, { kind: "user" }>;
-    const last = n === starts.length - 1;
-    const turn = rows.slice(start + 1, last ? rows.length : starts[n + 1]);
-    if (turn.length === 0 || (last && active)) return;
-    if (turn.some((r) => (r.kind === "text" && r.streaming) || (r.kind === "work" && r.live))) return;
-    let terminal = turn.findLastIndex((r) => r.kind === "text");
-    if (terminal < 0) terminal = turn.length;
+  for (const { user, turn, terminal } of finishedTurns(rows, active)) {
     const hidden = turn.filter((r, i) => i !== terminal && !(i > terminal && r.kind === "work" && r.entries.some(failed)));
-    if (!hidden.some((r) => r.kind !== "note")) return;
+    if (!hidden.some((r) => r.kind !== "note")) continue;
     const ends = turn.map(end).filter((t) => t !== undefined);
     const elapsed = user.at !== undefined && ends.length > 0 ? Math.max(...ends) - user.at : undefined;
     const duration = elapsed !== undefined && elapsed >= 0 ? formatDuration(elapsed) : undefined;
@@ -159,6 +181,6 @@ export function turnFolds(rows: Row[], active: boolean): Map<string, TurnFold> {
         ? `Worked for ${duration}`
         : "Worked";
     out.set(turn[0].id, { turn: user.id, label, at: user.at, hidden: new Set(hidden.map((r) => r.id)) });
-  });
+  }
   return out;
 }

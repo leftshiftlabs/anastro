@@ -68,6 +68,35 @@ export function machineCalls(entries: readonly ThreadEntry[], machine: { id: str
   return out;
 }
 
+/** What some calls changed together: from before the first that says to after the last. */
+export function callsRange(calls: readonly MachineCall[]): { from: string; to: string } | undefined {
+  const from = calls.find((c) => c.fsBefore)?.fsBefore;
+  return from ? { from, to: calls[calls.length - 1].fsAfter } : undefined;
+}
+
+/** A turn's change on one machine, for the changed files under its answer. */
+export type TurnChange = { machine: string; name: string; from: string; to: string };
+
+/**
+ * Each turn's change on each machine, by the entry of the message that
+ * started it (`turns`, oldest first): its calls are those after that entry
+ * and before the next turn's. A turn whose calls changed nothing is left out.
+ */
+export function turnChanges(
+  turns: readonly number[],
+  machines: readonly { id: string; name: string; calls: readonly MachineCall[] }[],
+): Map<number, TurnChange[]> {
+  const out = new Map<number, TurnChange[]>();
+  for (const m of machines) {
+    turns.forEach((start, i) => {
+      const range = callsRange(m.calls.filter((c) => c.entry > start && (i + 1 >= turns.length || c.entry < turns[i + 1])));
+      if (!range || range.from === range.to) return;
+      out.set(start, [...(out.get(start) ?? []), { machine: m.id, name: m.name, ...range }]);
+    });
+  }
+  return out;
+}
+
 const oneLine = (s: string, n = 48) => {
   const line = s.trim().split("\n")[0];
   return line.length > n || s.trim().includes("\n") ? `${line.slice(0, n)}…` : line;
@@ -85,9 +114,9 @@ export function diffScopes(calls: readonly MachineCall[], history: readonly Mach
   const byTurn = new Map<number, MachineCall[]>();
   for (const c of calls) byTurn.set(c.turn, [...(byTurn.get(c.turn) ?? []), c]);
   for (const [n, list] of byTurn) {
-    const from = list.find((c) => c.fsBefore)?.fsBefore;
-    if (!from) continue;
-    turns.unshift({ key: `turn:${n}`, label: `Turn ${n}`, from, to: list[list.length - 1].fsAfter, detail: count(list.length) });
+    const range = callsRange(list);
+    if (!range) continue;
+    turns.unshift({ key: `turn:${n}`, label: `Turn ${n}`, ...range, detail: count(list.length) });
   }
   const callScopes: DiffScope[] = calls
     .filter((c) => c.fsBefore)

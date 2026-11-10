@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { MachineSnapshot, ThreadEntry } from "@/api/types";
-import { diffScopes, machineCalls, selectScope } from "./diff-scopes";
+import { diffScopes, machineCalls, selectScope, turnChanges } from "./diff-scopes";
 
 let id = 0;
 const entry = (kind: string, model: unknown[]): ThreadEntry => ({ conversation_id: 1, entry: { id: ++id, kind, model } as unknown as ThreadEntry["entry"] });
@@ -72,4 +72,17 @@ test("the selection names the first scope with its snapshots", () => {
   expect(selectScope(s, "m1", { machine: "m1", from: "s0" })?.label).toBe("All changes");
   expect(selectScope(s, "m1", { machine: "m1", from: "q", to: "r" })).toEqual({ key: "selected", label: "Selected change", from: "q", to: "r" });
   expect(selectScope(s, "m1", { machine: "m2", from: "q" })?.key).toBe("latest");
+});
+
+test("each turn's change on each machine, by the message that started it", () => {
+  const calls = machineCalls(log, machine);
+  const unchanged = [{ entry: 8, turn: 2, command: "ls", fsBefore: "u0", fsAfter: "u0" }];
+  const out = turnChanges([1, 6], [
+    { ...machine, calls },
+    { id: "m2", name: "other", calls: unchanged },
+  ]);
+  expect([...out]).toEqual([
+    [1, [{ machine: "m1", name: "auth-repro", from: "s0", to: "s1" }]],
+    [6, [{ machine: "m1", name: "auth-repro", from: "s1", to: "s3" }]],
+  ]);
 });
