@@ -417,3 +417,28 @@ test("a failed run says why at the top of the chat until dismissed", async () =>
   fireEvent.click(within(banner).getByRole("button", { name: "Dismiss error" }));
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
+
+test("⌘F finds in the thread: the count, next and previous, Escape to close", async () => {
+  setup("idle");
+  renderApp("/projects/p1/threads/t1");
+  const box = await screen.findByRole("textbox", { name: "Message" });
+  // From the composer too, and not the browser's find.
+  const press = fireEvent.keyDown(box, { key: "f", code: "KeyF", ctrlKey: true });
+  expect(press).toBe(false);
+  const input = await screen.findByRole("searchbox", { name: "Find in thread" });
+  expect(input).toHaveFocus();
+  fireEvent.change(input, { target: { value: "1" } });
+  const bar = screen.getByRole("search", { name: "Find in thread" });
+  expect(await within(bar).findByText("1/3")).toBeInTheDocument();
+  fireEvent.click(within(bar).getByRole("button", { name: "Next match" }));
+  expect(within(bar).getByText("2/3")).toBeInTheDocument();
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(within(bar).getByText("3/3")).toBeInTheDocument();
+  fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+  expect(within(bar).getByText("2/3")).toBeInTheDocument();
+  fireEvent.change(input, { target: { value: "nowhere" } });
+  expect(within(bar).getByText("0/0")).toBeInTheDocument();
+  expect(within(bar).getByRole("button", { name: "Next match" })).toBeDisabled();
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(screen.queryByRole("search", { name: "Find in thread" })).not.toBeInTheDocument();
+});

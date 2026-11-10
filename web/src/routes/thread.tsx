@@ -24,6 +24,7 @@ import { entriesQuery, machinesQuery, projectsQuery, threadQuery } from "@/api/q
 import { entryId, loadOlder, useThreadEvents } from "@/api/threads";
 import type { Approval, Branch, Machine, QueuedMessage, ThreadDetail } from "@/api/types";
 import { ChatDropZone, Composer, type Message } from "@/components/chat/composer";
+import { ThreadFindBar } from "@/components/chat/thread-find-bar";
 import { ApprovalCard, Timeline, type TimelineHandle } from "@/components/chat/timeline";
 import { ConfirmDialog } from "@/components/confirm";
 import { MachineChip, ResumingBanner } from "@/components/machine";
@@ -35,9 +36,11 @@ import { Rows } from "@/components/ui/skeleton";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { machineCalls, type TurnChange, turnChanges } from "@/lib/diff-scopes";
 import { bashDetails, type RawEntry, items as toItems, type ToolCall } from "@/lib/entries";
+import { stepFindIndex } from "@/lib/find";
 import { ago } from "@/lib/format";
 import { useProactiveDiff } from "@/lib/proactive-diff";
 import { useDrafts } from "@/lib/drafts";
+import { mod } from "@/lib/shortcuts";
 import { useUi } from "@/lib/store";
 import { closeTerminals } from "@/lib/terminals";
 import { editDraft, type Row, rows as toRows } from "@/lib/turns";
@@ -61,6 +64,19 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   const [undoOpen, setUndoOpen] = useState(false);
   const setDraft = useUi((s) => s.setDraft);
   const setFiles = useDrafts((s) => s.setFiles);
+  const [find, setFind] = useState({ open: false, query: "", index: 0, focus: 0 });
+  const [matches, setMatches] = useState(0);
+  // ⌘F finds in the thread rather than the page (T3 Code's chat.find), unless a terminal has the keys.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.code !== "KeyF" || !mod(e) || e.shiftKey || e.altKey || e.isComposing) return;
+      if (e.target instanceof Element && e.target.closest(".xterm")) return;
+      e.preventDefault();
+      setFind((f) => ({ ...f, open: true, focus: f.focus + 1 }));
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   // Follow the log from where the first page ended; a new branch starts a new stream.
   const conversation = detail.data?.conversation_id;
@@ -261,6 +277,18 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
         <ResumingBanner machines={attached} />
         <div className="relative flex min-h-0 flex-1 flex-col">
           {t.status === "failed" && d.run_failure && <RunFailureBanner threadId={threadId} failure={d.run_failure} />}
+          {find.open && (
+            <ThreadFindBar
+              query={find.query}
+              count={matches}
+              index={Math.min(find.index, Math.max(0, matches - 1))}
+              focus={find.focus}
+              onQuery={(query) => setFind((f) => ({ ...f, query, index: 0 }))}
+              onNext={() => setFind((f) => ({ ...f, index: stepFindIndex(f.index, matches, 1) }))}
+              onPrevious={() => setFind((f) => ({ ...f, index: stepFindIndex(f.index, matches, -1) }))}
+              onClose={() => setFind((f) => ({ ...f, open: false, query: "", index: 0 }))}
+            />
+          )}
           {entries.isPending ? (
             <div className="mx-auto w-full max-w-(--chat-content-max-width) flex-1 px-5 pt-6">
               <Rows n={4} />
@@ -276,6 +304,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
               active={busy(t.status) || t.status === "failed"}
               changes={changes}
               handle={timeline}
+              find={find.open ? { query: find.query, index: find.index, onCount: setMatches } : undefined}
               {...actions}
               before={
                 <>

@@ -37,6 +37,7 @@ import type { Approval } from "@/api/types";
 import type { PageKey } from "@/lib/composer";
 import type { TurnChange } from "@/lib/diff-scopes";
 import { type AttachedFile, bashDetails, type ToolCall } from "@/lib/entries";
+import { clearFind, FIND_FOLD, FIND_TEXT, findRanges, foldsHiding, paintFind, scrollToRange } from "@/lib/find";
 import { fullStamp, stamp } from "@/lib/format";
 import { at, liveThoughtLine, type Row, summary, summaryKind, type TurnFold, turnAnswers, turnFolds, type WorkEntry, failed } from "@/lib/turns";
 import { cn } from "@/lib/utils";
@@ -79,6 +80,8 @@ type Props = EntryActions & {
   after?: ReactNode;
   /** For the composer to page the timeline. */
   handle?: Ref<TimelineHandle>;
+  /** Find in the thread: what to look for, the match to show, and how many there are. */
+  find?: { query: string; index: number; onCount(count: number): void };
 };
 
 export type TimelineHandle = { page(key: PageKey): void };
@@ -88,7 +91,7 @@ const AT_BOTTOM_PX = 48;
 const PAGE_OVERLAP_PX = 36;
 
 /** The thread's log as T3 Code draws a chat (§15.2), following the newest while you're at the bottom. */
-export function Timeline({ rows, pending, decide, workingSince, active = false, changes, before, after, handle, ...actions }: Props) {
+export function Timeline({ rows, pending, decide, workingSince, active = false, changes, before, after, handle, find, ...actions }: Props) {
   const scroller = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
   const [showJump, setShowJump] = useState(false);
@@ -97,8 +100,10 @@ export function Timeline({ rows, pending, decide, workingSince, active = false, 
   const folds = useMemo(() => turnFolds(rows, active), [rows, active]);
   const answers = useMemo(() => turnAnswers(rows, active), [rows, active]);
   const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set());
-  const collapsed = new Set<string>();
-  for (const f of folds.values()) if (!unfolded.has(f.turn)) for (const id of f.hidden) collapsed.add(id);
+  // A folded row's turn, by the row.
+  const collapsed = new Map<string, string>();
+  for (const f of folds.values()) if (!unfolded.has(f.turn)) for (const id of f.hidden) collapsed.set(id, f.turn);
+  const query = find?.query.trim() ?? "";
   const toggleFold = (turn: string) => {
     // Opening a fold at the bottom shouldn't scroll it away.
     atBottom.current = false;
@@ -119,6 +124,36 @@ export function Timeline({ rows, pending, decide, workingSince, active = false, 
     const el = scroller.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, []);
+  // While you find, folded rows are on the page but hidden, so their text counts; the match shown opens its fold.
+  const shownMatch = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el || !find || !query) {
+      shownMatch.current = null;
+      clearFind();
+      find?.onCount(0);
+      return;
+    }
+    const ranges = findRanges(el, query);
+    find.onCount(ranges.length);
+    const match = ranges[Math.min(find.index, ranges.length - 1)] ?? null;
+    paintFind(ranges, match);
+    const key = `${query}\n${find.index}`;
+    if (!match || shownMatch.current === key) return;
+    const hiding = foldsHiding(match, el);
+    if (hiding.length > 0) {
+      for (const f of hiding) {
+        const turn = f.getAttribute("data-fold-turn");
+        if (turn) setUnfolded((s) => new Set(s).add(turn));
+        else f.dispatchEvent(new Event("beforematch"));
+      }
+      return;
+    }
+    shownMatch.current = key;
+    atBottom.current = false;
+    scrollToRange(match, el);
+  });
+  useEffect(() => clearFind, []);
   useImperativeHandle(handle, () => ({
     page: (key) => {
       const el = scroller.current;
@@ -160,6 +195,7 @@ export function Timeline({ rows, pending, decide, workingSince, active = false, 
             {rows.map((row) => {
               const fold = folds.get(row.id);
               const answering = answers.get(row.id);
+              const foldedIn = collapsed.get(row.id);
               return (
                 <Fragment key={row.id}>
                   {fold && (
@@ -167,9 +203,11 @@ export function Timeline({ rows, pending, decide, workingSince, active = false, 
                       <TurnFoldRow fold={fold} expanded={unfolded.has(fold.turn)} onToggle={() => toggleFold(fold.turn)} />
                     </li>
                   )}
-                  {!collapsed.has(row.id) && (
+                  {(foldedIn === undefined || query) && (
                     <li
                       className="group/row relative"
+                      hidden={foldedIn !== undefined}
+                      data-fold-turn={foldedIn}
                       ref={
                         row.kind === "user"
                           ? (node) => {
@@ -246,7 +284,9 @@ function RowView({
     case "text":
       return (
         <div className="min-w-0 px-1 py-0.5">
-          <Markdown text={row.text || (row.streaming ? "" : "(empty response)")} streaming={row.streaming} />
+          <div {...{ [FIND_TEXT]: "" }}>
+            <Markdown text={row.text || (row.streaming ? "" : "(empty response)")} streaming={row.streaming} />
+          </div>
           {changes?.map((c) => (
             <ChangedFiles
               key={c.machine}
@@ -371,11 +411,22 @@ const FADE = "linear-gradient(to bottom, black calc(100% - 1.75rem), transparent
 /** A long message folds to a few lines that fade out, with "Show full message" (T3 Code's collapsible body). */
 function UserMessageBody({ text }: { text: string }) {
   const [expanded, setExpanded] = useState(false);
+  const body = useRef<HTMLDivElement>(null);
   const foldable = text.length > FOLD_CHARS || text.split("\n").length > FOLD_LINES;
   const folded = foldable && !expanded;
+  // Find opens it to show a match below the fold.
+  useEffect(() => {
+    const el = body.current;
+    if (!el || !folded) return;
+    const open = () => setExpanded(true);
+    el.addEventListener("beforematch", open);
+    return () => el.removeEventListener("beforematch", open);
+  }, [folded]);
   return (
     <>
       <div
+        ref={body}
+        {...{ [FIND_TEXT]: "", ...(folded ? { [FIND_FOLD]: "" } : {}) }}
         className={cn("relative whitespace-pre-wrap wrap-anywhere", folded && "max-h-44 overflow-hidden")}
         style={folded ? { WebkitMaskImage: FADE, maskImage: FADE } : undefined}
       >

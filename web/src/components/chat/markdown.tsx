@@ -9,7 +9,7 @@ function CodeBlock({ language, code }: { language?: string; code: string }) {
   const [copied, setCopied] = useState(false);
   return (
     <div className="group/code relative my-3 overflow-hidden rounded-lg border border-border/70 bg-secondary dark:bg-input/32">
-      <div className="flex h-8 items-center justify-between border-b border-border/60 px-3 text-2xs text-muted-foreground">
+      <div data-find-ignore className="flex h-8 items-center justify-between border-b border-border/60 px-3 text-2xs text-muted-foreground">
         <span className="font-mono">{language ?? "text"}</span>
         <button
           type="button"
