@@ -4,9 +4,10 @@
 # and a project, and takes a real machine through its life with anastroctl:
 # create, bash (output, exit codes, env, failures, idempotency), terminal,
 # signal, the disk and the workspace across spin-down and resume,
-# checkpoints, history, restore, a machine from a snapshot, destroy, and the
-# host listing; then GC over the workspaces store (test-gc.sh), and
-# test-threads.sh has threads drive machines; all on node1 while it's the
+# a rollout rebooting the node, which saves the machine and restores it
+# where it was, checkpoints, history, restore, a machine from a snapshot,
+# destroy, and the host listing; then GC over the workspaces store
+# (test-gc.sh), and test-threads.sh has threads drive machines; all on node1 while it's the
 # cluster's only host. Then the worker-only node2 joins, and machines run
 # there with their workspaces, and move between the two: gracefully, then
 # live (a process in the machine counting on through each move, which a
@@ -224,6 +225,46 @@ took=$(($(date +%s) - started))
 wait_for 180 "m1 on a new mount" sh -c "docker exec $c anastroctl --anastroconfig $client bash m1 --no-commit 'cat /workspace/at-restart' 2>/dev/null | grep -qx sealed"
 contains fuse "$(fstype "/var/lib/anastro-vms/workspaces/$m1")" "m1's workspace after the restart"
 
+step "a rollout reboots the only node: its machine is saved and restored where it was, its processes, own disk and workspace with it (§9.6)"
+# The operator's copy of the repo from here on, with a change only a reboot
+# takes: DNS for node1's interface.
+repo=/var/lib/operator/repo
+on sh -c "rm -rf $repo && cp -R /anastro-e2e/repo $repo"
+on sed -i 's|^gateway   = "172.31.213.1"$|&\ndns       = ["172.31.213.1"]|' "$repo/nodes/node1.toml"
+on grep -q '^dns ' "$repo/nodes/node1.toml" || fail "couldn't add DNS to node1's config"
+run ctl bash m1 --no-commit 'echo own-disk > /root/disk-reboot; set -m; bash -c '\''echo $$ > /root/counter.pid; exec 3>>/workspace/reboot-log; i=0; while :; do i=$((i+1)); echo $i > /root/counter; echo $i >&3; sleep 0.2; done'\'' </dev/null >/dev/null 2>&1 &'
+expect 0 "$code" "starting the counter: $err"
+wait_for 20 "the counter" ctl bash m1 --no-commit 'test -s /root/counter'
+run ctl bash m1 --no-commit 'cat /proc/sys/kernel/random/boot_id; cat /root/counter'
+guest_boot=$(sed -n 1p <<<"$out") count0=$(sed -n 2p <<<"$out")
+node1_boot=$(on cat /proc/sys/kernel/random/boot_id)
+# The operator works from node2, not in the cluster yet: node1 takes what
+# runs on it down with it.
+on tar -C /var/lib/operator -cf - repo | on2 sh -c 'mkdir -p /var/lib/operator && tar -C /var/lib/operator -xf -'
+only=/var/lib/operator/only/client.toml
+on2 sh -c "mkdir -p /var/lib/operator/only && printf 'current = \"e2e\"\n[contexts.e2e]\nnodes = [{ name = \"node1\", node_id = \"$node_id\", addrs = [\"172.31.213.10:7444\"] }]\n' > $only"
+run on2 anastroctl --anastroconfig "$only" --operator-key /anastro-e2e/operator.key -C "$repo" apply -n node1 --reboot
+echo "$out"
+expect 0 "$code" "apply -n node1 --reboot: $err"
+for line in "saved across the reboot" "back up"; do
+  contains "$line" "$out" "the rollout's report"
+done
+[ "$(on cat /proc/sys/kernel/random/boot_id)" != "$node1_boot" ] || fail "node1 didn't reboot"
+wait_for 180 "m1 running" sh -c "docker exec $c anastroctl --anastroconfig $client machine get m1 | grep -q '^state  *running'"
+run ctl bash m1 --no-commit 'cat /proc/sys/kernel/random/boot_id; kill -0 "$(cat /root/counter.pid)" && echo alive; cat /root/counter; cat /root/disk-reboot; tail -n1 /workspace/reboot-log'
+expect 0 "$code" "probing m1 after the reboot: $err"
+expect "$guest_boot" "$(sed -n 1p <<<"$out")" "m1's boot ID after the reboot (restored, not booted)"
+expect alive "$(sed -n 2p <<<"$out")" "the counter's process after the reboot"
+count=$(sed -n 3p <<<"$out")
+[ "$count" -gt "$count0" ] || fail "the counter didn't go on: $count0, then $count"
+expect own-disk "$(sed -n 4p <<<"$out")" "m1's own disk after the reboot"
+[ "$(sed -n 5p <<<"$out")" -ge "$count" ] || fail "its open file on the workspace stopped at $(sed -n 5p <<<"$out")"
+sleep 1
+run ctl bash m1 --no-commit 'cat /root/counter; kill "$(cat /root/counter.pid)"'
+[ "$(sed -n 1p <<<"$out")" -gt "$count" ] || fail "the counter stopped after the restore"
+contains fuse "$(fstype "/var/lib/anastro-vms/workspaces/$m1")" "m1's workspace after the reboot"
+on test ! -e "/var/lib/anastro-vms/machines/$m1/saved" || fail "m1's saved VM is still there"
+
 step "spin-down: the VM goes, the disk stays, the workspace is checkpointed and unmounted"
 # No commit: spin-down's own checkpoint must take what the guest wrote.
 run ctl bash m1 --no-commit 'echo kept > /root/marker && mkdir -p /workspace/src && echo ws-kept > /workspace/src/marker'
@@ -352,7 +393,7 @@ node2_id=$(on2 cat /var/lib/anastro-node/iroh.id)
 both=/var/lib/operator/both/client.toml
 on mkdir -p /var/lib/operator/both
 on sh -c "printf 'current = \"e2e\"\n[contexts.e2e]\nnodes = [{ name = \"node1\", node_id = \"$node_id\", addrs = [\"127.0.0.1:7444\"] }, { name = \"node2\", node_id = \"$node2_id\", addrs = [\"172.31.213.11:7444\"] }]\n' > $both"
-run on anastroctl --anastroconfig "$both" --operator-key /var/lib/operator/operator.key -C /anastro-e2e/repo apply
+run on anastroctl --anastroconfig "$both" --operator-key /var/lib/operator/operator.key -C "$repo" apply
 echo "$out"
 expect 0 "$code" "apply to both nodes: $err"
 contains "node2" "$out" "apply's report"
@@ -546,12 +587,10 @@ expect 0 "$(host_field node1 3)" "node1's machines"
 
 step "a rollout reboots node2 drained: its machines live-move to node1, it comes back and is uncordoned, and the rebalance takes them back to the worker (§9.6)"
 # A change only a reboot takes: DNS for node2's interface.
-repo2=/var/lib/operator/repo
-on sh -c "rm -rf $repo2 && cp -R /anastro-e2e/repo $repo2"
-on sed -i 's|^gateway   = "172.31.213.1"$|&\ndns       = ["172.31.213.1"]|' "$repo2/nodes/node2.toml"
-on grep -q '^dns ' "$repo2/nodes/node2.toml" || fail "couldn't add DNS to node2's config"
+on sed -i 's|^gateway   = "172.31.213.1"$|&\ndns       = ["172.31.213.1"]|' "$repo/nodes/node2.toml"
+on grep -q '^dns ' "$repo/nodes/node2.toml" || fail "couldn't add DNS to node2's config"
 node2_boot=$(on2 cat /proc/sys/kernel/random/boot_id)
-run on anastroctl --anastroconfig "$both" --operator-key /var/lib/operator/operator.key -C "$repo2" apply -n node2 --reboot
+run on anastroctl --anastroconfig "$both" --operator-key /var/lib/operator/operator.key -C "$repo" apply -n node2 --reboot
 echo "$out"
 expect 0 "$code" "apply -n node2 --reboot: $err"
 for line in "node2: draining" "node2: drained" "back up" "node2: uncordoned" "rebalance: done, 2 machines moved"; do
