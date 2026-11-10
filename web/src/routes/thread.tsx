@@ -1,18 +1,36 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { ArchiveIcon, ArrowUpIcon, Clock3Icon, FileIcon, GitForkIcon, Link2Icon, PanelRightIcon, PencilIcon, RotateCwIcon, XIcon } from "lucide-react";
+import {
+  ArchiveIcon,
+  ArrowUpIcon,
+  ChevronDownIcon,
+  CircleAlertIcon,
+  Clock3Icon,
+  FileIcon,
+  FolderIcon,
+  GitForkIcon,
+  HashIcon,
+  Link2Icon,
+  LinkIcon,
+  PanelRightIcon,
+  PencilIcon,
+  RotateCwIcon,
+  XIcon,
+} from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { useMachineAction } from "@/api/machines";
-import { entriesQuery, machinesQuery, threadQuery } from "@/api/queries";
+import { entriesQuery, machinesQuery, projectsQuery, threadQuery } from "@/api/queries";
 import { entryId, loadOlder, useThreadEvents } from "@/api/threads";
 import type { Approval, Branch, Machine, QueuedMessage, ThreadDetail } from "@/api/types";
 import { ChatDropZone, Composer, type Message } from "@/components/chat/composer";
 import { ApprovalCard, Timeline } from "@/components/chat/timeline";
+import { ConfirmDialog } from "@/components/confirm";
 import { MachineChip, ResumingBanner } from "@/components/machine";
 import { notify } from "@/components/notices";
+import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/ui/menu";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { Rows } from "@/components/ui/skeleton";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { machineCalls, type TurnChange, turnChanges } from "@/lib/diff-scopes";
@@ -185,7 +203,11 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   return (
     <>
       <header className="flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b px-4">
-        <h1 className="min-w-0 truncate text-sm font-medium">{t.title || "Untitled"}</h1>
+        <Breadcrumb
+          thread={t}
+          onFork={!archived && latest > 0 ? () => fork.mutate(latest) : undefined}
+          onArchive={archived ? undefined : () => control.mutate("archive")}
+        />
         <StatusPill status={t.status} />
         <div className="ml-2 flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto">
           {attached.map((m) => (
@@ -198,85 +220,70 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
             <RotateCwIcon /> Retry
           </Button>
         )}
-        {!archived && latest > 0 && (
-          <HeaderAction label="Fork from the latest entry" onClick={() => fork.mutate(latest)}>
-            <GitForkIcon />
-          </HeaderAction>
-        )}
-        {!archived && (
-          <HeaderAction
-            label="Archive"
-            onClick={() => confirm("Archive this thread? Its machines are detached and stopped.") && control.mutate("archive")}
-          >
-            <ArchiveIcon />
-          </HeaderAction>
-        )}
         <HeaderAction label={panel.open ? "Hide the panel" : "Show the panel"} onClick={() => setPanel({ open: !panel.open })}>
           <PanelRightIcon />
         </HeaderAction>
       </header>
       <ChatDropZone draftKey={threadId} disabled={archived}>
         <ResumingBanner machines={attached} />
-        {entries.isPending ? (
-          <div className="mx-auto w-full max-w-(--chat-content-max-width) flex-1 px-5 pt-6">
-            <Rows n={4} />
-          </div>
-        ) : entries.isError ? (
-          <p className="flex-1 p-6 text-muted-foreground">{errorMessage(entries.error)}</p>
-        ) : (
-          <Timeline
-            rows={rows}
-            pending={d.pending_approvals}
-            decide={(approval, decision, remember) => decide.mutate({ approval, decision, remember })}
-            workingSince={status && busy(status) && t.status !== "waiting" ? since.current : undefined}
-            active={busy(t.status) || t.status === "failed"}
-            changes={changes}
-            {...actions}
-            before={
-              <>
-                {entries.data?.next_before != null && (
-                  <div className="mb-4 text-center">
-                    <Button size="xs" variant="ghost-muted" onClick={() => void loadOlder(qc, threadId, entries.data!.next_before!)}>
-                      Load earlier messages
-                    </Button>
-                  </div>
-                )}
-                {d.branches.map((b) => (
-                  <SideBranch
-                    key={b.conversation_id}
-                    threadId={threadId}
-                    branch={b}
-                    restore={archived ? undefined : (entry) => rollback.mutate({ entry, branch: b.conversation_id })}
-                  />
-                ))}
-              </>
-            }
-            after={
-              <div className="mt-4 space-y-3">
-                {d.pending_approvals
-                  .filter((a) => a.status === "pending" && !shown.has(a.id))
-                  .map((a) => (
-                    <ApprovalCard
-                      key={a.id}
-                      approval={a}
-                      decide={(approval, decision, remember) => decide.mutate({ approval, decision, remember })}
+        <div className="relative flex min-h-0 flex-1 flex-col">
+          {t.status === "failed" && d.run_failure && <RunFailureBanner threadId={threadId} failure={d.run_failure} />}
+          {entries.isPending ? (
+            <div className="mx-auto w-full max-w-(--chat-content-max-width) flex-1 px-5 pt-6">
+              <Rows n={4} />
+            </div>
+          ) : entries.isError ? (
+            <p className="flex-1 p-6 text-muted-foreground">{errorMessage(entries.error)}</p>
+          ) : (
+            <Timeline
+              rows={rows}
+              pending={d.pending_approvals}
+              decide={(approval, decision, remember) => decide.mutate({ approval, decision, remember })}
+              workingSince={status && busy(status) && t.status !== "waiting" ? since.current : undefined}
+              active={busy(t.status) || t.status === "failed"}
+              changes={changes}
+              {...actions}
+              before={
+                <>
+                  {entries.data?.next_before != null && (
+                    <div className="mb-4 text-center">
+                      <Button size="xs" variant="ghost-muted" onClick={() => void loadOlder(qc, threadId, entries.data!.next_before!)}>
+                        Load earlier messages
+                      </Button>
+                    </div>
+                  )}
+                  {d.branches.map((b) => (
+                    <SideBranch
+                      key={b.conversation_id}
+                      threadId={threadId}
+                      branch={b}
+                      restore={archived ? undefined : (entry) => rollback.mutate({ entry, branch: b.conversation_id })}
                     />
                   ))}
-                {live?.generation?.retry && (
-                  <p className="rounded-xl border border-warning/32 bg-warning-surface px-3 py-2 text-xs text-warning-foreground" role="status">
-                    The model call failed, retrying {ago(live.generation.retry.at)}: {live.generation.retry.error}
-                  </p>
-                )}
-                {d.queued.length > 0 && <Queue threadId={threadId} queued={d.queued} />}
-                {t.status === "failed" && d.run_failure && (
-                  <p className="rounded-xl border border-destructive/32 bg-error-surface px-3 py-2 text-xs text-destructive-foreground">
-                    The last run ended without an answer: {d.run_failure}
-                  </p>
-                )}
-              </div>
-            }
-          />
-        )}
+                </>
+              }
+              after={
+                <div className="mt-4 space-y-3">
+                  {d.pending_approvals
+                    .filter((a) => a.status === "pending" && !shown.has(a.id))
+                    .map((a) => (
+                      <ApprovalCard
+                        key={a.id}
+                        approval={a}
+                        decide={(approval, decision, remember) => decide.mutate({ approval, decision, remember })}
+                      />
+                    ))}
+                  {live?.generation?.retry && (
+                    <p className="rounded-xl border border-warning/32 bg-warning-surface px-3 py-2 text-xs text-warning-foreground" role="status">
+                      The model call failed, retrying {ago(live.generation.retry.at)}: {live.generation.retry.error}
+                    </p>
+                  )}
+                  {d.queued.length > 0 && <Queue threadId={threadId} queued={d.queued} />}
+                </div>
+              }
+            />
+          )}
+        </div>
         {!archived && (
           <Composer
             draftKey={threadId}
@@ -295,6 +302,161 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
         )}
       </ChatDropZone>
     </>
+  );
+}
+
+/**
+ * The thread's place, as T3 Code's header breadcrumb: its project, which
+ * opens a new thread there; the thread it was forked from, if any; and its
+ * title, which opens the thread's actions.
+ */
+function Breadcrumb({ thread: t, onFork, onArchive }: { thread: ThreadDetail["thread"]; onFork?(): void; onArchive?(): void }) {
+  const navigate = useNavigate();
+  const project = useQuery(projectsQuery).data?.find((p) => p.id === t.project);
+  const parent = useQuery({ ...threadQuery(t.forked_from ?? ""), enabled: !!t.forked_from });
+  const [archiving, setArchiving] = useState(false);
+  const title = t.title || "Untitled";
+  const crumb =
+    "inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
+  const copy = (text: string) => void navigator.clipboard?.writeText(text);
+  return (
+    <nav aria-label="Thread breadcrumb" className="flex min-w-0 shrink items-center gap-2 text-sm">
+      {project && (
+        <>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <button
+                  type="button"
+                  aria-label={`New thread in ${project.name}`}
+                  onClick={() => void navigate({ to: "/projects/$projectId", params: { projectId: project.id } })}
+                  className={cn(crumb, "shrink")}
+                />
+              }
+            >
+              <FolderIcon className="size-3.5 shrink-0" />
+              <span className="max-w-40 truncate">{project.name}</span>
+            </TooltipTrigger>
+            <TooltipPopup side="top">New thread in {project.name}</TooltipPopup>
+          </Tooltip>
+          <span className="text-muted-foreground/60">/</span>
+        </>
+      )}
+      {t.forked_from && (
+        <>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <button
+                  type="button"
+                  aria-label={`Open parent thread: ${parent.data?.thread.title ?? "the thread it was forked from"}`}
+                  onClick={() =>
+                    void navigate({
+                      to: "/projects/$projectId/threads/$threadId",
+                      params: { projectId: parent.data?.thread.project ?? t.project, threadId: t.forked_from! },
+                    })
+                  }
+                  className={cn(crumb, "shrink-[2]")}
+                />
+              }
+            >
+              <span className="max-w-40 truncate">{parent.data?.thread.title || "Parent thread"}</span>
+            </TooltipTrigger>
+            <TooltipPopup side="top">{parent.data?.thread.title || "The thread this was forked from"}</TooltipPopup>
+          </Tooltip>
+          <span className="text-muted-foreground/60">/</span>
+        </>
+      )}
+      <Menu>
+        <MenuTrigger
+          render={
+            <button
+              type="button"
+              aria-label={`Thread actions for ${title}`}
+              title={title}
+              className="group/thread-title inline-flex min-w-0 cursor-pointer items-center gap-1 rounded-sm text-left focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            />
+          }
+        >
+          <h1 className="min-w-0 truncate font-medium">{title}</h1>
+          <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/thread-title:opacity-100 group-focus-visible/thread-title:opacity-100 group-data-popup-open/thread-title:opacity-100" />
+        </MenuTrigger>
+        <MenuPopup align="start">
+          <MenuItem onClick={() => copy(t.id)}>
+            <HashIcon /> Copy thread ID
+          </MenuItem>
+          <MenuItem onClick={() => copy(window.location.href)}>
+            <LinkIcon /> Copy link
+          </MenuItem>
+          {onFork && (
+            <>
+              <MenuSeparator />
+              <MenuItem onClick={onFork}>
+                <GitForkIcon /> Fork from latest
+              </MenuItem>
+            </>
+          )}
+          {onArchive && (
+            <>
+              <MenuSeparator />
+              <MenuItem disabled={busy(t.status)} onClick={() => setArchiving(true)}>
+                <ArchiveIcon /> Archive thread
+              </MenuItem>
+            </>
+          )}
+        </MenuPopup>
+      </Menu>
+      {onArchive && (
+        <ConfirmDialog
+          open={archiving}
+          onOpenChange={setArchiving}
+          title="Archive this thread?"
+          description="Its machines are detached and stopped."
+          action="Archive"
+          onConfirm={onArchive}
+        />
+      )}
+    </nav>
+  );
+}
+
+/** Run failures you've dismissed this session, by thread and failure. */
+const dismissedFailures = new Set<string>();
+
+/** Why the last run ended without an answer, over the top of the chat until you dismiss it (T3 Code's thread error banner). */
+function RunFailureBanner({ threadId, failure }: { threadId: string; failure: string }) {
+  const key = `${threadId}\n${failure}`;
+  const [, setDismissed] = useState(0);
+  if (dismissedFailures.has(key)) return null;
+  return (
+    <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex flex-col">
+      <div className="pointer-events-auto mx-auto w-fit max-w-[min(48rem,calc(100%-2rem))] pt-3">
+        <Alert variant="error" surface="glass" controlAlignment="first-line">
+          <CircleAlertIcon />
+          <AlertDescription>
+            <Tooltip>
+              <TooltipTrigger render={<div className="line-clamp-3" />}>The last run ended without an answer: {failure}</TooltipTrigger>
+              <TooltipPopup side="top" className="whitespace-pre-wrap">
+                {failure}
+              </TooltipPopup>
+            </Tooltip>
+          </AlertDescription>
+          <AlertAction>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              aria-label="Dismiss error"
+              onClick={() => {
+                dismissedFailures.add(key);
+                setDismissed((n) => n + 1);
+              }}
+            >
+              <XIcon />
+            </Button>
+          </AlertAction>
+        </Alert>
+      </div>
+    </div>
   );
 }
 

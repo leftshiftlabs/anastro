@@ -324,3 +324,57 @@ test("queued messages wait under the log, and can be sent now or removed", async
   fireEvent.click(within(item).getByRole("button", { name: "Remove from queue" }));
   await waitFor(() => expect(api.find("DELETE", "/v1/threads/t1/queue/7")).toHaveLength(1));
 });
+
+test("the header's breadcrumb leads to the project and the thread this was forked from", async () => {
+  fakeApi({
+    ...signedIn,
+    "GET /v1/threads/:id": (_: unknown, p: Record<string, string>) =>
+      p.id === "t1" ? thread({ forked_from: "t0", forked_at_entry: 1 }) : thread({ id: "t0", title: "The original" }),
+    "GET /v1/threads/:id/entries": entries,
+  });
+  const { router } = renderApp("/projects/p1/threads/t1");
+  const crumbs = await screen.findByRole("navigation", { name: "Thread breadcrumb" });
+  fireEvent.click(await within(crumbs).findByRole("button", { name: "Open parent thread: The original" }));
+  await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1/threads/t0"));
+  fireEvent.click(await screen.findByRole("button", { name: "New thread in api-server" }));
+  await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1"));
+});
+
+test("the title opens the thread's actions: copy, fork from latest, archive", async () => {
+  const writeText = vi.fn(async () => {});
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  const api = setup("idle", [machine()], { "POST /v1/threads/:id/archive": thread({ status: "archived" }) });
+  const { router } = renderApp("/projects/p1/threads/t1");
+  const title = await screen.findByRole("button", { name: "Thread actions for Fix flaky auth test" });
+  expect(screen.queryByRole("button", { name: "Archive" })).not.toBeInTheDocument();
+
+  fireEvent.click(title);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Copy thread ID" }));
+  expect(writeText).toHaveBeenCalledWith("t1");
+
+  fireEvent.click(title);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Archive thread" }));
+  const dialog = await screen.findByRole("dialog", { name: "Archive this thread?" });
+  expect(api.find("POST", "/v1/threads/t1/archive")).toHaveLength(0);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Archive" }));
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/archive")).toHaveLength(1));
+
+  fireEvent.click(title);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Fork from latest" }));
+  await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1/threads/t2"));
+  expect(api.find("POST", "/v1/threads/t1/fork")[0].body).toEqual({ at_entry: 4 });
+});
+
+test("a failed run says why at the top of the chat until dismissed", async () => {
+  fakeApi({
+    ...signedIn,
+    "GET /v1/threads/:id": thread({ status: "failed" }, { run_failure: "the model account is out of credit" }),
+    "GET /v1/threads/:id/entries": entries,
+  });
+  renderApp("/projects/p1/threads/t1");
+  const banner = await screen.findByRole("alert");
+  expect(banner).toHaveTextContent("The last run ended without an answer: the model account is out of credit");
+  expect(screen.getByRole("button", { name: /Retry/ })).toBeInTheDocument();
+  fireEvent.click(within(banner).getByRole("button", { name: "Dismiss error" }));
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
