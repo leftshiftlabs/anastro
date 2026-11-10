@@ -327,6 +327,37 @@ test("Files lists a directory as it's opened; each file opens in a tab of its ow
   expect(useUi.getState().inspector).toEqual({ tab: "files", machine: "m1" });
 });
 
+test("Files expands every folder, listing them as it goes, collapses them all, and refreshes to a new head", async () => {
+  const dir = (fs: string, path: string, entries: FsEntry["entries"]): FsEntry => ({ fs_id: fs, path, kind: "dir", size: 0, mode: 0o755, mtime: "2026-11-10T00:00:00Z", entries });
+  let head = "s2";
+  const api = fakeApi({
+    "GET /v1/machines/:id": () => ({ ...m, head }),
+    "GET /v1/machines/:id/files": (c: Call): FsEntry => {
+      const fs = c.query.get("fs_id")!;
+      const path = c.query.get("path") ?? "";
+      if (path === "") return dir(fs, "", [{ name: "src", kind: "dir", size: 0 }, ...(fs === "s3" ? [{ name: "new.md", kind: "file" as const, size: 1 }] : [])]);
+      if (path === "src") return dir(fs, "src", [{ name: "lib", kind: "dir", size: 0 }]);
+      return dir(fs, path, [{ name: "a.rs", kind: "file", size: 1 }]);
+    },
+  });
+  useUi.setState({ tabs: [{ id: "files", kind: "files" }], inspector: { tab: "files", machine: "m1" } });
+  renderInspector();
+  const tree = await screen.findByRole("tree", { name: "auth-repro files" });
+  const items = () => within(tree).getAllByRole("treeitem").map((t) => t.textContent);
+  await waitFor(() => expect(items()).toEqual(["src/"]));
+  fireEvent.click(screen.getByRole("button", { name: "Expand all folders" }));
+  await waitFor(() => expect(items()).toEqual(["src/", "src/lib/", "src/lib/a.rs"]));
+  expect(within(tree).getByText("src/lib/")).toHaveAttribute("aria-expanded", "true");
+  fireEvent.click(screen.getByRole("button", { name: "Collapse all folders" }));
+  expect(within(tree).getByText("src/")).toHaveAttribute("aria-expanded", "false");
+  expect(within(tree).getByText("src/lib/")).toHaveAttribute("aria-expanded", "false");
+
+  head = "s3";
+  fireEvent.click(screen.getByRole("button", { name: "Refresh workspace files" }));
+  await waitFor(() => expect(items()).toContain("new.md"));
+  expect(api.find("GET", "/v1/machines/m1/files").some((c) => c.query.get("fs_id") === "s3")).toBe(true);
+});
+
 test("the scope menu picks all changes, or goes back to following the latest turn", async () => {
   const api = fakeApi({
     "GET /v1/machines/:id": m,

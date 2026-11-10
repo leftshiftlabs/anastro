@@ -1,18 +1,20 @@
 // T3 Code's file browser and read-only preview (MIT; see THIRD_PARTY_NOTICES.md):
 // components/files/FileBrowserPanel.tsx, FilePreviewPanel.tsx, FileBreadcrumbs.tsx,
 // FileExplorerPane.tsx and fileSurfaceChrome.tsx, over a machine's snapshot (§13.11).
-import { FileTree, useFileTree, useFileTreeSearch } from "@pierre/trees/react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronRightIcon, FolderTree, WrapTextIcon } from "lucide-react";
+import { FileTree, useFileTree, useFileTreeSearch, useFileTreeSelector } from "@pierre/trees/react";
+import { useIsFetching, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ChevronRightIcon, ChevronsDownUp, ChevronsUpDown, FolderTree, WrapTextIcon } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage } from "@/api/client";
 import { machineFilesQuery } from "@/api/queries";
 import type { FsDirEntry, Machine } from "@/api/types";
-import { buildFileTreePathUpdates, loadedTreePaths } from "@/lib/file-tree";
+import { areAllDirectoriesExpanded, buildFileTreePathUpdates, loadedTreePaths, setAllDirectoriesExpanded } from "@/lib/file-tree";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { PIERRE_TREE_ICONS, PIERRE_TREE_UNSAFE_CSS, pierreTreeStyle, ReadOnlySourcePreview } from "./pierre";
+import { Button } from "./ui/button";
 import { Input } from "./ui/input";
+import { RefreshIcon } from "./ui/refresh-icon";
 import { ScrollArea } from "./ui/scroll-area";
 import { Spinner } from "./ui/spinner";
 import { Toggle } from "./ui/toggle";
@@ -231,6 +233,19 @@ function FileBrowser({
   });
   const search = useFileTreeSearch(model);
   const hasNoMatches = search.value.trim().length > 0 && search.matchingPaths.length === 0;
+  const directoryPaths = paths.filter((p) => p.endsWith("/"));
+  const allExpanded = useFileTreeSelector(model, (t) => areAllDirectoriesExpanded(t, directoryPaths));
+  // Expanding all keeps expanding the folders it lists, as T3 Code's does.
+  const [expandAll, setExpandAll] = useState(false);
+  const toggleAll = () => {
+    const expanded = !(expandAll || allExpanded);
+    setExpandAll(expanded);
+    setAllDirectoriesExpanded(model, directoryPaths, expanded);
+  };
+  const qc = useQueryClient();
+  const refreshing = useIsFetching({ queryKey: ["machine", machine.id], exact: true }) > 0;
+  // What's listed is the head snapshot's, which never changes: a new head lists again.
+  const refresh = () => void qc.invalidateQueries({ queryKey: ["machine", machine.id], exact: true });
 
   // Repaint the loading decorations.
   useEffect(() => {
@@ -252,21 +267,28 @@ function FileBrowser({
     previous.current = next;
   }, [pathsKey, model]);
 
-  // List a directory when it's opened.
+  // List a directory when it's opened; one closed ends expanding all.
   const loadRef = useRef(load);
   loadRef.current = load;
+  const expanded = useRef(new Set<string>());
   useEffect(() => {
     const dirs = pathsKey ? pathsKey.split("\0").filter((p) => p.endsWith("/")) : [];
     const check = () => {
       if (model.isSearchOpen()) return;
       for (const d of dirs) {
         const item = model.getItem(d);
-        if (item?.isDirectory() && "isExpanded" in item && item.isExpanded()) void loadRef.current(d.replace(/\/$/, ""));
+        if (item?.isDirectory() && "isExpanded" in item && item.isExpanded()) {
+          expanded.current.add(d);
+          void loadRef.current(d.replace(/\/$/, ""));
+        } else if (item?.isDirectory() && expanded.current.delete(d)) setExpandAll(false);
       }
     };
     check();
     return model.subscribe(check);
   }, [pathsKey, model]);
+  useEffect(() => {
+    if (expandAll && !search.value.trim()) setAllDirectoriesExpanded(model, pathsKey.split("\0").filter((p) => p.endsWith("/")), true);
+  }, [expandAll, pathsKey, model, search.value]);
 
   // Show a file opened from elsewhere (the chat, the diff, a breadcrumb): list and open its folders, select it.
   useEffect(() => {
@@ -303,6 +325,14 @@ function FileBrowser({
         className="flex h-10 min-h-10 shrink-0 items-center gap-1 border-b border-border/60 bg-background px-2 in-data-[preview-panel-mode=inline]:mb-1 in-data-[preview-panel-mode=inline]:h-9 in-data-[preview-panel-mode=inline]:min-h-9 in-data-[preview-panel-mode=inline]:border-b-transparent"
         data-surface-subheader
       >
+        <Tooltip>
+          <TooltipTrigger
+            render={<Button type="button" variant="ghost" size="icon-xs" aria-label="Refresh workspace files" onClick={refresh} />}
+          >
+            <RefreshIcon refreshing={refreshing} />
+          </TooltipTrigger>
+          <TooltipPopup>{refreshing ? "Refreshing…" : "Refresh files"}</TooltipPopup>
+        </Tooltip>
         <Input
           type="search"
           size="compact"
@@ -324,6 +354,24 @@ function FileBrowser({
             e.currentTarget.blur();
           }}
         />
+        {directoryPaths.length > 0 && (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost"
+                  aria-label={expandAll || allExpanded ? "Collapse all folders" : "Expand all folders"}
+                  onClick={toggleAll}
+                />
+              }
+            >
+              {allExpanded ? <ChevronsDownUp className="size-3.5" /> : <ChevronsUpDown className="size-3.5" />}
+            </TooltipTrigger>
+            <TooltipPopup>{expandAll || allExpanded ? "Collapse all folders" : "Expand all folders"}</TooltipPopup>
+          </Tooltip>
+        )}
       </div>
       {error && (
         <button type="button" onClick={() => void retry()} className="p-4 text-left text-xs leading-relaxed text-destructive">
