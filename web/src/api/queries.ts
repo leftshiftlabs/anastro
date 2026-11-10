@@ -116,3 +116,45 @@ export const apiTokensQuery = queryOptions({
   queryKey: ["api-tokens"],
   queryFn: () => call(api.GET("/v1/auth/tokens")),
 });
+
+export const devicesQuery = queryOptions({
+  queryKey: ["devices"],
+  queryFn: () => call(api.GET("/v1/auth/devices")),
+});
+
+export const invitesQuery = (org: string) =>
+  queryOptions({
+    queryKey: ["orgs", org, "invites"],
+    queryFn: () => call(api.GET("/v1/orgs/{org}/invites", { params: { path: { org } } })),
+  });
+
+/** The control-plane nodes (`cluster:viewer`). */
+export const nodesQuery = queryOptions({
+  queryKey: ["nodes"],
+  queryFn: () => call(api.GET("/v1/cluster/nodes")),
+  refetchInterval: 30_000,
+  retry: false,
+});
+
+// A cluster without inference answers 503 at once: no point retrying.
+export const inferenceAccountsQuery = (org: string) =>
+  queryOptions({
+    queryKey: ["inference", org, "accounts"],
+    queryFn: () => call(api.GET("/v1/inference/accounts", { params: { query: { org } } })),
+    retry: false,
+  });
+
+export const inferenceLoginQuery = (id: string) =>
+  queryOptions({
+    queryKey: ["inference", "login", id],
+    queryFn: () => call(api.GET("/v1/inference/logins/{id}", { params: { path: { id } } })),
+    retry: false,
+  });
+
+/** Usage in the org over the last 30 days: yours, or with `all` everyone's. */
+export const inferenceUsageQuery = (org: string, all: boolean) =>
+  queryOptions({
+    queryKey: ["inference", org, "usage", { all }],
+    queryFn: () => call(api.GET("/v1/inference/usage", { params: { query: { org, all } } })),
+    retry: false,
+  });

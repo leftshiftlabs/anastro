@@ -17,7 +17,9 @@ import { Home, NewThread } from "./routes/home";
 import { Machines, type MachinesSearch } from "./routes/machines";
 import { Enroll } from "./routes/enroll";
 import { Fleet } from "./routes/ops";
-import { Settings } from "./routes/settings";
+import { InferenceSettings } from "./routes/inference";
+import { MemberSettings } from "./routes/members";
+import { AccountSettings, DeviceSettings, SettingsLayout, TokenSettings } from "./routes/settings";
 import { SignIn, SignInFinish } from "./routes/sign-in";
 import { ThreadView } from "./routes/thread";
 
@@ -109,7 +111,14 @@ const machinesRoute = createRoute({
 });
 
 const fleetRoute = createRoute({ getParentRoute: () => appRoute, path: "/fleet", component: Fleet });
-const settingsRoute = createRoute({ getParentRoute: () => appRoute, path: "/settings", component: Settings });
+const settingsRoute = createRoute({ getParentRoute: () => appRoute, path: "/settings", component: SettingsLayout });
+const settingsPages = [
+  createRoute({ getParentRoute: () => settingsRoute, path: "/", component: AccountSettings }),
+  createRoute({ getParentRoute: () => settingsRoute, path: "/devices", component: DeviceSettings }),
+  createRoute({ getParentRoute: () => settingsRoute, path: "/tokens", component: TokenSettings }),
+  createRoute({ getParentRoute: () => settingsRoute, path: "/members", component: MemberSettings }),
+  createRoute({ getParentRoute: () => settingsRoute, path: "/inference", component: InferenceSettings }),
+];
 
 function Loading() {
   return (
@@ -135,7 +144,14 @@ const routeTree = rootRoute.addChildren([
   signInRoute,
   signInFinishRoute,
   enrollRoute,
-  appRoute.addChildren([homeRoute, projectRoute, threadRoute, machinesRoute, fleetRoute, settingsRoute]),
+  appRoute.addChildren([
+    homeRoute,
+    projectRoute,
+    threadRoute,
+    machinesRoute,
+    fleetRoute,
+    settingsRoute.addChildren(settingsPages),
+  ]),
 ]);
 
 /**
@@ -144,16 +160,16 @@ const routeTree = rootRoute.addChildren([
  * one (§18.2).
  */
 export function createApp(history?: RouterHistory) {
-  const onError = (e: unknown) => {
-    if (isStepUp(e)) useStepUp.getState().request((e as ApiError).message);
+  const onError = (e: unknown, meta?: Record<string, unknown>) => {
+    if (isStepUp(e) && meta?.stepUp !== "inline") useStepUp.getState().request((e as ApiError).message);
     if (e instanceof ApiError && e.status === 401) {
       queryClient.setQueryData(whoamiQuery.queryKey, { kind: "anonymous" });
       void router.navigate({ to: "/sign-in" });
     }
   };
   const queryClient = new QueryClient({
-    queryCache: new QueryCache({ onError }),
-    mutationCache: new MutationCache({ onError }),
+    queryCache: new QueryCache({ onError: (e) => onError(e) }),
+    mutationCache: new MutationCache({ onError: (e, _v, _c, m) => onError(e, m.meta) }),
     defaultOptions: { queries: { retry: (n, e) => !(e instanceof ApiError && e.status < 500) && n < 2 } },
   });
   const router = createRouter({

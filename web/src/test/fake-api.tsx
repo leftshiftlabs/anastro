@@ -1,6 +1,7 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider, createMemoryHistory } from "@tanstack/react-router";
-import { render } from "@testing-library/react";
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { vi } from "vitest";
 import type { Machine, Org, Project, ThreadDetail } from "@/api/types";
 import { createApp } from "@/router";
@@ -90,6 +91,13 @@ export function renderApp(path: string) {
     </QueryClientProvider>,
   );
   return { ...view, router, queryClient };
+}
+
+/** Pick an option of a Base UI select by the select's label. */
+export async function choose(name: string, option: string) {
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("combobox", { name }));
+  await user.click(await screen.findByRole("option", { name: option }));
 }
 
 // Fixtures, shaped as apid answers.

@@ -1,54 +1,134 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { KeyRound } from "lucide-react";
-import { useState } from "react";
+import { Link, Outlet } from "@tanstack/react-router";
+import { Bot, KeyRound, Laptop, MonitorSmartphone, Plus, ShieldCheck, UserRound, Users } from "lucide-react";
+import { type ComponentType, useState } from "react";
 import { api, call, errorMessage, isStepUp } from "@/api/client";
 import {
   apiTokensQuery,
+  devicesQuery,
   identitiesQuery,
   methodsQuery,
   passkeysQuery,
   projectsQuery,
   sessionsQuery,
 } from "@/api/queries";
+import type { Passkey } from "@/api/types";
+import { Confirm } from "@/components/confirm";
 import { notify } from "@/components/notices";
+import { Choice, CodeBox, CopyButton, PageBody, PageHeader } from "@/components/page";
+import { Field, SettingsEmpty, SettingsLoading, SettingsRow, SettingsSection } from "@/components/settings-layout";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Rows } from "@/components/ui/skeleton";
+import { Dialog, DialogFooter, DialogHeader, DialogPanel, DialogPopup, DialogTitle, DialogDescription } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import { providerLabel, registerPasskey, startOidc } from "@/lib/auth";
 import { browserName } from "@/lib/browser";
 import { ago } from "@/lib/format";
 import { useCurrent } from "@/lib/org";
+import { cn } from "@/lib/utils";
 import { cancelled, passkeysSupported } from "@/lib/webauthn";
 
-function Section({ title, children }: { title: string; children: React.ReactNode }) {
-  return (
-    <section className="border-b">
-      <h2 className="px-4 pt-4 pb-2 font-medium">{title}</h2>
-      {children}
-    </section>
-  );
-}
-
 /** A failure worth a notice: the step-up prompt explains itself. */
-const report = (what: string) => (e: Error) => {
+export const report = (what: string) => (e: Error) => {
   if (!isStepUp(e) && !cancelled(e)) notify(`${what}: ${e.message}`);
 };
 
-/** Settings (§18.2): your passkeys, sign-in identities, approvals and sessions. */
-export function Settings() {
+type Page = {
+  to: "/settings" | "/settings/devices" | "/settings/tokens" | "/settings/members" | "/settings/inference";
+  title: string;
+  icon: ComponentType<{ className?: string }>;
+};
+
+const personal: Page[] = [
+  { to: "/settings", title: "Account", icon: UserRound },
+  { to: "/settings/devices", title: "Devices & sessions", icon: MonitorSmartphone },
+  { to: "/settings/tokens", title: "API tokens", icon: KeyRound },
+];
+
+const organization: Page[] = [
+  { to: "/settings/members", title: "Members", icon: Users },
+  { to: "/settings/inference", title: "Inference", icon: Bot },
+];
+
+/** Settings, in T3 Code's layout: sections on the left, the section on the right. */
+export function SettingsLayout() {
+  const { org } = useCurrent();
+  return (
+    <div className="flex min-h-0 flex-1">
+      <nav aria-label="Settings sections" className="flex w-56 shrink-0 flex-col border-e max-md:w-14">
+        <div className="flex h-(--workspace-topbar-height) shrink-0 items-center border-b px-4 max-md:hidden">
+          <h1 className="text-sm font-semibold">Settings</h1>
+        </div>
+        <div className="flex flex-col gap-4 overflow-y-auto p-2">
+          <NavGroup heading="You" pages={personal} />
+          <NavGroup heading={org ? org.name : "Organization"} pages={organization} />
+        </div>
+      </nav>
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <Outlet />
+      </div>
+    </div>
+  );
+}
+
+function NavGroup({ heading, pages }: { heading: string; pages: Page[] }) {
+  return (
+    <div className="flex flex-col gap-0.5">
+      <h2 className="truncate px-2 pb-1 text-xs font-medium text-muted-foreground/80 max-md:sr-only">{heading}</h2>
+      {pages.map(({ to, title, icon: Icon }) => (
+        <Link
+          key={to}
+          to={to}
+          activeOptions={{ exact: true }}
+          className="flex h-8 items-center gap-2.5 rounded-(--control-radius) px-2.5 text-sm text-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          activeProps={{ className: "bg-accent text-foreground font-medium", "aria-current": "page" }}
+        >
+          <Icon className="size-4 shrink-0" />
+          <span className="truncate max-md:sr-only">{title}</span>
+        </Link>
+      ))}
+    </div>
+  );
+}
+
+/** A settings page: its title in the top bar, its sections below. */
+export function SettingsPage({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <>
-      <header className="flex h-11 items-center border-b px-4">
-        <h1 className="font-medium">Settings</h1>
-      </header>
-      <div className="min-h-0 flex-1 overflow-auto">
-        <Passkeys />
-        <Identities />
-        <Approve />
-        <InviteMembers />
-        <ApiTokens />
-        <Sessions />
-      </div>
+      <PageHeader title={title} />
+      <PageBody>{children}</PageBody>
     </>
+  );
+}
+
+/** Settings → Account (§18.2): passkeys and sign-in identities. */
+export function AccountSettings() {
+  return (
+    <SettingsPage title="Account">
+      <Passkeys />
+      <Identities />
+    </SettingsPage>
+  );
+}
+
+/** Settings → Devices & sessions (§18.3): approving, devices, browsers. */
+export function DeviceSettings() {
+  return (
+    <SettingsPage title="Devices & sessions">
+      <Approve />
+      <Devices />
+      <Sessions />
+    </SettingsPage>
+  );
+}
+
+/** Settings → API tokens (§18.2). */
+export function TokenSettings() {
+  return (
+    <SettingsPage title="API tokens">
+      <ApiTokens />
+    </SettingsPage>
   );
 }
 
@@ -58,74 +138,127 @@ function Passkeys() {
   const [name, setName] = useState(browserName());
   const refresh = () => void qc.invalidateQueries({ queryKey: ["passkeys"] });
   const add = useMutation({ mutationFn: () => registerPasskey(name), onSuccess: refresh, onError: report("Adding a passkey") });
-  const rename = useMutation({
-    mutationFn: ({ id, name }: { id: string; name: string }) =>
-      call(api.PATCH("/v1/auth/passkeys/{id}", { params: { path: { id } }, body: { name } })),
-    onSuccess: refresh,
-    onError: report("Renaming"),
-  });
   const remove = useMutation({
     mutationFn: (id: string) => call(api.DELETE("/v1/auth/passkeys/{id}", { params: { path: { id } } })),
     onSuccess: refresh,
     onError: report("Removing"),
   });
   return (
-    <Section title="Passkeys">
+    <SettingsSection
+      title="Passkeys"
+      icon={<KeyRound className="size-4 text-muted-foreground" />}
+      description="Sign in to this cluster with Touch ID, Windows Hello, a phone or a security key. Each is for one hostname."
+    >
       {passkeys.isPending ? (
-        <div className="px-4 pb-4">
-          <Rows n={2} />
-        </div>
+        <SettingsLoading />
       ) : passkeys.isError ? (
-        <p className="px-4 pb-4 text-muted-foreground">{errorMessage(passkeys.error)}</p>
+        <SettingsEmpty>{errorMessage(passkeys.error)}</SettingsEmpty>
+      ) : passkeys.data.length === 0 ? (
+        <SettingsEmpty>No passkeys yet.</SettingsEmpty>
       ) : (
-        <ul className="divide-y">
-          {passkeys.data.map((p) => (
-            <li key={p.id} className="flex items-center gap-4 px-4 py-2" data-testid={`passkey-${p.name}`}>
-              <KeyRound className="size-4 text-muted-foreground" />
-              <div className="flex-1">
-                <div className="font-medium">{p.name}</div>
-                <div className="text-xs text-muted-foreground">
-                  {p.rp_id} · added {ago(p.created_at)} · {p.last_used_at ? `used ${ago(p.last_used_at)}` : "never used"}
-                </div>
-              </div>
-              <Button
-                size="xs"
-                variant="ghost"
-                onClick={() => {
-                  const name = window.prompt("Rename passkey", p.name)?.trim();
-                  if (name && name !== p.name) rename.mutate({ id: p.id, name });
-                }}
-              >
-                Rename
-              </Button>
-              <Button size="xs" variant="destructive-outline" onClick={() => remove.mutate(p.id)}>
-                Remove
-              </Button>
-            </li>
-          ))}
-          {passkeys.data.length === 0 && <li className="px-4 py-2 text-muted-foreground">No passkeys yet.</li>}
-        </ul>
+        passkeys.data.map((p) => (
+          <SettingsRow
+            key={p.id}
+            data-testid={`passkey-${p.name}`}
+            title={p.name}
+            description={`${p.rp_id} · added ${ago(p.created_at)} · ${p.last_used_at ? `used ${ago(p.last_used_at)}` : "never used"}`}
+            control={
+              <>
+                <RenamePasskey passkey={p} />
+                <Confirm
+                  title={`Remove ${p.name}?`}
+                  description="You won't be able to sign in with it any more. Removing a passkey needs a fresh sign-in."
+                  action="Remove"
+                  onConfirm={() => remove.mutate(p.id)}
+                  trigger={
+                    <Button size="xs" variant="destructive-outline">
+                      Remove
+                    </Button>
+                  }
+                />
+              </>
+            }
+          />
+        ))
       )}
       {passkeysSupported() && (
-        <form
-          className="flex items-center gap-2 px-4 py-3"
-          onSubmit={(e) => {
-            e.preventDefault();
-            add.mutate();
-          }}
-        >
-          <input
-            aria-label="Passkey name"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            className="w-56 rounded-md border bg-background px-2 py-1"
-          />
-          <Button type="submit" variant="default" size="xs" disabled={add.isPending || !name.trim()}>
-            Add a passkey
-          </Button>
-        </form>
+        <SettingsRow
+          title="Add a passkey"
+          description={`For ${window.location.hostname}, named so you can tell it apart.`}
+          control={
+            <form
+              className="flex w-full items-center gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                add.mutate();
+              }}
+            >
+              <Input aria-label="Passkey name" size="sm" className="w-56" value={name} onChange={(e) => setName(e.target.value)} />
+              <Button type="submit" size="sm" disabled={add.isPending || !name.trim()}>
+                <Plus /> Add a passkey
+              </Button>
+            </form>
+          }
+        />
       )}
-    </Section>
+    </SettingsSection>
+  );
+}
+
+function RenamePasskey({ passkey }: { passkey: Passkey }) {
+  const qc = useQueryClient();
+  const [open, setOpen] = useState(false);
+  const [name, setName] = useState(passkey.name);
+  const rename = useMutation({
+    mutationFn: () =>
+      call(api.PATCH("/v1/auth/passkeys/{id}", { params: { path: { id: passkey.id } }, body: { name: name.trim() } })),
+    onSuccess: () => {
+      setOpen(false);
+      void qc.invalidateQueries({ queryKey: ["passkeys"] });
+    },
+    onError: report("Renaming"),
+  });
+  return (
+    <>
+      <Button
+        size="xs"
+        variant="ghost"
+        onClick={() => {
+          setName(passkey.name);
+          setOpen(true);
+        }}
+      >
+        Rename
+      </Button>
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogPopup className="max-w-md">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (name.trim() && name.trim() !== passkey.name) rename.mutate();
+              else setOpen(false);
+            }}
+          >
+            <DialogHeader>
+              <DialogTitle>Rename passkey</DialogTitle>
+            </DialogHeader>
+            <DialogPanel>
+              <Field label="Name">
+                <Input autoFocus value={name} onChange={(e) => setName(e.target.value)} />
+              </Field>
+            </DialogPanel>
+            <DialogFooter variant="bare">
+              <Button variant="ghost" onClick={() => setOpen(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={!name.trim() || rename.isPending}>
+                Save
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogPopup>
+      </Dialog>
+    </>
   );
 }
 
@@ -145,30 +278,43 @@ function Identities() {
   });
   if (providers.length === 0) return null;
   return (
-    <Section title="Sign-in identities">
-      <ul className="divide-y">
-        {(identities.data ?? []).map((i) => (
-          <li key={i.id} className="flex items-center gap-4 px-4 py-2">
-            <div className="flex-1">
-              <div className="font-medium">
-                {providerLabel(i.provider)} · {i.email ?? i.subject}
-              </div>
-              <div className="text-xs text-muted-foreground">linked {ago(i.created_at)}</div>
-            </div>
-            <Button size="xs" variant="destructive-outline" onClick={() => unlink.mutate(i.id)}>
-              Unlink
-            </Button>
-          </li>
-        ))}
-      </ul>
-      <div className="flex gap-2 px-4 py-3">
-        {providers.map((p) => (
-          <Button variant="outline" key={p.name} size="xs" onClick={() => link.mutate(p.name)}>
-            Link {providerLabel(p.name)}
-          </Button>
-        ))}
-      </div>
-    </Section>
+    <SettingsSection
+      title="Sign-in identities"
+      icon={<ShieldCheck className="size-4 text-muted-foreground" />}
+      description="Accounts at an identity provider that sign you in here."
+      headerAction={providers.map((p) => (
+        <Button variant="outline" key={p.name} size="xs" onClick={() => link.mutate(p.name)}>
+          Link {providerLabel(p.name)}
+        </Button>
+      ))}
+    >
+      {identities.isPending ? (
+        <SettingsLoading rows={1} />
+      ) : (identities.data ?? []).length === 0 ? (
+        <SettingsEmpty>None linked.</SettingsEmpty>
+      ) : (
+        identities.data!.map((i) => (
+          <SettingsRow
+            key={i.id}
+            title={`${providerLabel(i.provider)} · ${i.email ?? i.subject}`}
+            description={`linked ${ago(i.created_at)}`}
+            control={
+              <Confirm
+                title={`Unlink ${providerLabel(i.provider)}?`}
+                description={`${i.email ?? i.subject} won't sign you in any more.`}
+                action="Unlink"
+                onConfirm={() => unlink.mutate(i.id)}
+                trigger={
+                  <Button size="xs" variant="destructive-outline">
+                    Unlink
+                  </Button>
+                }
+              />
+            }
+          />
+        ))
+      )}
+    </SettingsSection>
   );
 }
 
@@ -188,83 +334,143 @@ function Approve() {
     onError: report("Approving"),
   });
   return (
-    <Section title="Approve a device or browser">
-      <form className="flex items-center gap-2 px-4 pb-3" onSubmit={(e) => e.preventDefault()}>
-        <input
-          aria-label="Code"
-          placeholder="KQ7-4MZ"
-          value={code}
-          onChange={(e) => {
-            setDone(undefined);
-            setCode(e.target.value);
-          }}
-          className="w-32 rounded-md border bg-background px-2 py-1 font-mono uppercase"
-        />
-        <Button variant="outline" size="xs" disabled={!code.trim() || approve.isPending} onClick={() => approve.mutate("device")}>
-          Approve device
-        </Button>
-        <Button variant="outline" size="xs" disabled={!code.trim() || approve.isPending} onClick={() => approve.mutate("browser")}>
-          Approve browser
-        </Button>
-        {done && <span className="text-xs text-primary">{done}</span>}
-      </form>
-    </Section>
+    <SettingsSection title="Approve a device or browser">
+      <SettingsRow
+        title="Code"
+        description="The six characters a new device or browser shows (anastroctl login, or a sign-in page). It becomes one of yours."
+        status={done && <span className="text-success-foreground">{done}</span>}
+        control={
+          <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => e.preventDefault()}>
+            <Input
+              aria-label="Code"
+              placeholder="KQ7-4MZ"
+              size="sm"
+              font="mono"
+              className="w-32 uppercase"
+              value={code}
+              onChange={(e) => {
+                setDone(undefined);
+                setCode(e.target.value);
+              }}
+            />
+            <Button variant="outline" size="sm" disabled={!code.trim() || approve.isPending} onClick={() => approve.mutate("device")}>
+              Approve device
+            </Button>
+            <Button variant="outline" size="sm" disabled={!code.trim() || approve.isPending} onClick={() => approve.mutate("browser")}>
+              Approve browser
+            </Button>
+          </form>
+        }
+      />
+    </SettingsSection>
   );
 }
 
-/** Invite someone to the current org by email: a link to send them (§18.3). */
-function InviteMembers() {
-  const { org } = useCurrent();
-  const [email, setEmail] = useState("");
-  const [role, setRole] = useState("member");
-  const invite = useMutation({
-    mutationFn: (org: string) => call(api.POST("/v1/orgs/{org}/invites", { params: { path: { org } }, body: { email, role } })),
-    onSuccess: () => setEmail(""),
-    onError: report("Inviting"),
+/** Your devices: CLIs and `anastroctl ui`, each its own key (§18.3). */
+function Devices() {
+  const qc = useQueryClient();
+  const devices = useQuery(devicesQuery);
+  const revoke = useMutation({
+    mutationFn: (endpoint_id: string) => call(api.DELETE("/v1/auth/devices/{endpoint_id}", { params: { path: { endpoint_id } } })),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ["devices"] }),
+    onError: report("Revoking"),
   });
-  if (!org || org.personal || !(org.role === "owner" || org.role === "admin")) return null;
-  const sent = invite.data;
-  const link = sent && (sent.url ?? window.location.origin + (sent.link ?? ""));
+  const list = (devices.data ?? []).filter((d) => !d.revoked_at);
   return (
-    <Section title={`Invite to ${org.name}`}>
-      <form
-        className="flex items-center gap-2 px-4 pb-3"
-        onSubmit={(e) => {
-          e.preventDefault();
-          invite.mutate(org.id);
-        }}
-      >
-        <input
-          aria-label="Email"
-          type="email"
-          placeholder="alice@example.com"
-          value={email}
-          onChange={(e) => setEmail(e.target.value)}
-          className="w-56 rounded-md border bg-background px-2 py-1"
-        />
-        <select
-          aria-label="Role"
-          value={role}
-          onChange={(e) => setRole(e.target.value)}
-          className="rounded-md border bg-background px-2 py-1"
-        >
-          {["owner", "admin", "member", "viewer"].map((r) => (
-            <option key={r}>{r}</option>
-          ))}
-        </select>
-        <Button variant="outline" type="submit" size="xs" disabled={!email.trim() || invite.isPending}>
-          Invite
-        </Button>
-      </form>
-      {sent && link && (
-        <p className="px-4 pb-3 text-xs text-muted-foreground">
-          Send {sent.email} this link, privately; it works once, until {new Date(sent.expires_at).toLocaleString()}:{" "}
-          <code className="break-all text-foreground" data-testid="invite-link">
-            {link}
-          </code>
-        </p>
+    <SettingsSection
+      title="Devices"
+      icon={<Laptop className="size-4 text-muted-foreground" />}
+      description="Computers you've approved to use anastroctl as you."
+    >
+      {devices.isPending ? (
+        <SettingsLoading />
+      ) : devices.isError ? (
+        <SettingsEmpty>{errorMessage(devices.error)}</SettingsEmpty>
+      ) : list.length === 0 ? (
+        <SettingsEmpty>No devices.</SettingsEmpty>
+      ) : (
+        list.map((d) => (
+          <SettingsRow
+            key={d.endpoint_id}
+            data-testid={`device-${d.name}`}
+            title={
+              <>
+                {d.name}
+                {d.current && <Badge variant="info">this device</Badge>}
+              </>
+            }
+            description={
+              <>
+                <code className="font-mono">{d.endpoint_id.slice(0, 12)}…</code> · approved {ago(d.approved_at)}
+                {d.expires_at && ` · expires ${new Date(d.expires_at).toLocaleDateString()}`}
+              </>
+            }
+            control={
+              <Confirm
+                title={`Revoke ${d.name}?`}
+                description="It's signed out at once, and needs approving again to come back."
+                action="Revoke"
+                onConfirm={() => revoke.mutate(d.endpoint_id)}
+                trigger={
+                  <Button size="xs" variant="destructive-outline">
+                    Revoke
+                  </Button>
+                }
+              />
+            }
+          />
+        ))
       )}
-    </Section>
+    </SettingsSection>
+  );
+}
+
+const signedInBy: Record<string, string> = {
+  device_code: "a device's code",
+  passkey: "a passkey",
+  oidc: "OIDC",
+  cloudflare_access: "Cloudflare Access",
+};
+
+/** Your signed-in browsers. */
+function Sessions() {
+  const sessions = useQuery(sessionsQuery);
+  const qc = useQueryClient();
+  const revoke = useMutation({
+    mutationFn: (id: string) => call(api.DELETE("/v1/auth/sessions/{id}", { params: { path: { id } } })),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ["sessions"] }),
+    onError: (e) => notify(`Signing out: ${e.message}`),
+  });
+  return (
+    <SettingsSection title="Browser sessions" description="Browsers signed in as you.">
+      {sessions.isPending ? (
+        <SettingsLoading />
+      ) : sessions.isError ? (
+        <SettingsEmpty>{errorMessage(sessions.error)}</SettingsEmpty>
+      ) : sessions.data.length === 0 ? (
+        <SettingsEmpty>No sessions.</SettingsEmpty>
+      ) : (
+        sessions.data.map((s) => (
+          <SettingsRow
+            key={s.id}
+            title={
+              <>
+                {s.name}
+                {s.current && <Badge variant="info">this browser</Badge>}
+              </>
+            }
+            description={`signed in ${ago(s.created_at)} with ${signedInBy[s.auth_method] ?? s.auth_method} · last seen ${ago(s.last_seen_at)}`}
+            control={
+              !s.current && (
+                <Button variant="outline" size="xs" onClick={() => revoke.mutate(s.id)}>
+                  Sign out
+                </Button>
+              )
+            }
+          />
+        ))
+      )}
+    </SettingsSection>
   );
 }
 
@@ -278,178 +484,173 @@ function ApiTokens() {
   const qc = useQueryClient();
   const tokens = useQuery(apiTokensQuery);
   const projects = useQuery(projectsQuery).data ?? [];
+  const [made, setMade] = useState<{ id: string; token: string }>();
+  const revoke = useMutation({
+    mutationFn: (id: string) => call(api.DELETE("/v1/auth/tokens/{id}", { params: { path: { id } } })),
+    onSuccess: (_, id) => {
+      if (made?.id === id) setMade(undefined);
+      void qc.invalidateQueries({ queryKey: ["api-tokens"] });
+    },
+    onError: report("Revoking"),
+  });
+  const projectName = (id: string) => projects.find((p) => p.id === id)?.name ?? id;
+  return (
+    <SettingsSection
+      title="API tokens"
+      icon={<KeyRound className="size-4 text-muted-foreground" />}
+      description="Bearer tokens for scripts and CI. They act as you, narrowed to what you choose, until they expire."
+      headerAction={<CreateToken onMade={setMade} />}
+    >
+      {made && (
+        <SettingsRow
+          title="Your new token"
+          description="Copy it now: it won't be shown again. Send it as an Authorization: Bearer header."
+          className="bg-success/4"
+        >
+          <div className="mt-2 flex items-center gap-2">
+            <CodeBox data-testid="new-token" className="flex-1">
+              {made.token}
+            </CodeBox>
+            <CopyButton text={made.token} />
+          </div>
+        </SettingsRow>
+      )}
+      {tokens.isPending ? (
+        <SettingsLoading />
+      ) : tokens.isError ? (
+        <SettingsEmpty>{errorMessage(tokens.error)}</SettingsEmpty>
+      ) : tokens.data.length === 0 ? (
+        <SettingsEmpty>No API tokens.</SettingsEmpty>
+      ) : (
+        tokens.data.map((t) => (
+          <SettingsRow
+            key={t.id}
+            data-testid={`token-${t.name}`}
+            title={
+              <>
+                {t.name}
+                <code className="text-xs font-normal text-muted-foreground">{t.prefix}…</code>
+              </>
+            }
+            description={
+              <>
+                {t.scopes.length ? t.scopes.join(", ") : "every operation"}
+                {t.projects ? ` · ${t.projects.map(projectName).join(", ")}` : " · all your projects"} · expires{" "}
+                {new Date(t.expires_at).toLocaleDateString()} · {t.last_used_at ? `used ${ago(t.last_used_at)}` : "never used"}
+              </>
+            }
+            control={
+              <Confirm
+                title={`Revoke ${t.name}?`}
+                description="Anything using it stops working at once."
+                action="Revoke"
+                onConfirm={() => revoke.mutate(t.id)}
+                trigger={
+                  <Button size="xs" variant="destructive-outline">
+                    Revoke
+                  </Button>
+                }
+              />
+            }
+          />
+        ))
+      )}
+    </SettingsSection>
+  );
+}
+
+function CreateToken({ onMade }: { onMade(t: { id: string; token: string }): void }) {
+  const qc = useQueryClient();
+  const projects = useQuery(projectsQuery).data ?? [];
+  const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
-  const [days, setDays] = useState(30);
+  const [days, setDays] = useState("30");
   const [readOnly, setReadOnly] = useState(false);
-  const [project, setProject] = useState("");
-  const refresh = () => void qc.invalidateQueries({ queryKey: ["api-tokens"] });
+  const [project, setProject] = useState("*");
   const create = useMutation({
     mutationFn: () =>
       call(
         api.POST("/v1/auth/tokens", {
           body: {
             name: name.trim() || undefined,
-            ttl_seconds: days * DAY,
+            ttl_seconds: Number(days) * DAY,
             scopes: readOnly ? ["read"] : undefined,
-            projects: project ? [project] : undefined,
+            projects: project !== "*" ? [project] : undefined,
           },
         }),
       ),
-    onSuccess: () => {
+    onSuccess: (t) => {
+      onMade({ id: t.id, token: t.token ?? "" });
+      setOpen(false);
       setName("");
-      refresh();
+      void qc.invalidateQueries({ queryKey: ["api-tokens"] });
     },
     onError: report("Creating a token"),
   });
-  const revoke = useMutation({
-    mutationFn: (id: string) => call(api.DELETE("/v1/auth/tokens/{id}", { params: { path: { id } } })),
-    onSuccess: (_, id) => {
-      if (create.data?.id === id) create.reset();
-      refresh();
-    },
-    onError: report("Revoking"),
-  });
-  const projectName = (id: string) => projects.find((p) => p.id === id)?.name ?? id;
-  const made = create.data?.token;
   return (
-    <Section title="API tokens">
-      {tokens.isPending ? (
-        <div className="px-4 pb-4">
-          <Rows n={2} />
-        </div>
-      ) : tokens.isError ? (
-        <p className="px-4 pb-4 text-muted-foreground">{errorMessage(tokens.error)}</p>
-      ) : (
-        <ul className="divide-y">
-          {tokens.data.map((t) => (
-            <li key={t.id} className="flex items-center gap-4 px-4 py-2" data-testid={`token-${t.name}`}>
-              <div className="flex-1">
-                <div className="font-medium">
-                  {t.name} <code className="ml-1 text-xs text-muted-foreground">{t.prefix}…</code>
-                </div>
-                <div className="text-xs text-muted-foreground">
-                  {t.scopes.length ? t.scopes.join(", ") : "every operation"}
-                  {t.projects ? ` · ${t.projects.map(projectName).join(", ")}` : " · all your projects"} · expires{" "}
-                  {new Date(t.expires_at).toLocaleDateString()} ·{" "}
-                  {t.last_used_at ? `used ${ago(t.last_used_at)}` : "never used"}
-                </div>
+    <>
+      <Button size="xs" onClick={() => setOpen(true)}>
+        <Plus /> New token
+      </Button>
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogPopup className="max-w-md">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              create.mutate();
+            }}
+          >
+            <DialogHeader>
+              <DialogTitle>New API token</DialogTitle>
+              <DialogDescription>It acts as you. You'll see it once.</DialogDescription>
+            </DialogHeader>
+            <DialogPanel>
+              <Field label="Name">
+                <Input aria-label="Token name" placeholder="ci" value={name} onChange={(e) => setName(e.target.value)} />
+              </Field>
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="Expires in">
+                  <Choice
+                    label="Expires in"
+                    className="w-full"
+                    value={days}
+                    onChange={setDays}
+                    options={[
+                      ["7", "7 days"],
+                      ["30", "30 days"],
+                      ["90", "90 days"],
+                    ]}
+                  />
+                </Field>
+                <Field label="Project">
+                  <Choice
+                    label="Token project"
+                    className="w-full"
+                    value={project}
+                    onChange={setProject}
+                    options={[["*", "All projects"], ...projects.map((p) => [p.id, p.name] as const)]}
+                  />
+                </Field>
               </div>
-              <Button size="xs" variant="destructive-outline" onClick={() => revoke.mutate(t.id)}>
-                Revoke
+              <label className={cn("flex items-center justify-between gap-4 rounded-lg border px-3 py-2.5")}>
+                <span>
+                  <span className="block text-sm font-medium">Read-only</span>
+                  <span className="block text-xs text-muted-foreground">Only GET requests; no terminals.</span>
+                </span>
+                <Switch aria-label="Read-only" checked={readOnly} onCheckedChange={setReadOnly} />
+              </label>
+            </DialogPanel>
+            <DialogFooter variant="bare">
+              <Button variant="ghost" onClick={() => setOpen(false)}>
+                Cancel
               </Button>
-            </li>
-          ))}
-          {tokens.data.length === 0 && <li className="px-4 py-2 text-muted-foreground">No API tokens.</li>}
-        </ul>
-      )}
-      <form
-        className="flex flex-wrap items-center gap-2 px-4 py-3"
-        onSubmit={(e) => {
-          e.preventDefault();
-          create.mutate();
-        }}
-      >
-        <input
-          aria-label="Token name"
-          placeholder="ci"
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          className="w-40 rounded-md border bg-background px-2 py-1"
-        />
-        <select
-          aria-label="Expires in"
-          value={days}
-          onChange={(e) => setDays(Number(e.target.value))}
-          className="rounded-md border bg-background px-2 py-1"
-        >
-          {[7, 30, 90].map((d) => (
-            <option key={d} value={d}>
-              {d} days
-            </option>
-          ))}
-        </select>
-        <select
-          aria-label="Token project"
-          value={project}
-          onChange={(e) => setProject(e.target.value)}
-          className="rounded-md border bg-background px-2 py-1"
-        >
-          <option value="">All projects</option>
-          {projects.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name}
-            </option>
-          ))}
-        </select>
-        <label className="flex items-center gap-1 text-xs">
-          <input type="checkbox" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} /> Read-only
-        </label>
-        <Button variant="outline" type="submit" size="xs" disabled={create.isPending}>
-          Create token
-        </Button>
-      </form>
-      {made && (
-        <div className="space-y-1 px-4 pb-3 text-xs text-muted-foreground">
-          <p>Copy it now: it won't be shown again. Send it as an Authorization: Bearer header.</p>
-          <div className="flex items-center gap-2">
-            <code className="break-all text-foreground" data-testid="new-token">
-              {made}
-            </code>
-            <Button size="xs" variant="ghost" onClick={() => void navigator.clipboard?.writeText(made)}>
-              Copy
-            </Button>
-          </div>
-        </div>
-      )}
-    </Section>
-  );
-}
-
-/** Your signed-in browsers. */
-function Sessions() {
-  const sessions = useQuery(sessionsQuery);
-  const qc = useQueryClient();
-  const revoke = useMutation({
-    mutationFn: (id: string) => call(api.DELETE("/v1/auth/sessions/{id}", { params: { path: { id } } })),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ["sessions"] }),
-    onError: (e) => notify(`Signing out: ${e.message}`),
-  });
-  const by = {
-    device_code: "a device's code",
-    passkey: "a passkey",
-    oidc: "OIDC",
-    cloudflare_access: "Cloudflare Access",
-  } as Record<string, string>;
-  return (
-    <Section title="Sessions">
-      {sessions.isPending ? (
-        <div className="px-4 pb-4">
-          <Rows />
-        </div>
-      ) : sessions.isError ? (
-        <p className="px-4 pb-4 text-muted-foreground">{errorMessage(sessions.error)}</p>
-      ) : (
-        <ul className="divide-y">
-          {sessions.data.map((s) => (
-            <li key={s.id} className="flex items-center gap-4 px-4 py-2">
-              <div className="flex-1">
-                <div className="font-medium">
-                  {s.name}
-                  {s.current && <span className="ml-2 text-xs text-primary">this browser</span>}
-                </div>
-                <div className="text-xs text-muted-foreground">
-                  signed in {ago(s.created_at)} with {by[s.auth_method] ?? s.auth_method} · last seen {ago(s.last_seen_at)}
-                </div>
-              </div>
-              {!s.current && (
-                <Button variant="outline" size="xs" onClick={() => revoke.mutate(s.id)}>
-                  Sign out
-                </Button>
-              )}
-            </li>
-          ))}
-        </ul>
-      )}
-    </Section>
+              <Button type="submit" disabled={create.isPending}>
+                Create token
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogPopup>
+      </Dialog>
+    </>
   );
 }
