@@ -558,7 +558,8 @@ export class Host {
     this.notArchived(row);
     const conversation = await this.conversation(session, row);
     if (req.model !== undefined) await this.switchModel(session, row, conversation, req.model);
-    await this.refreshMcp(session);
+    // Not waited for: a slow MCP server shouldn't hold the message up; the next model request sees what it installs.
+    void this.refreshMcp(session).catch(() => undefined);
     // A follow-up may wait in the inbox: note what its queue entry shows first, under its request ID.
     const requestId = req.request_id ?? (req.mode === "queue" ? crypto.randomUUID() : undefined);
     if (req.mode === "queue") {
