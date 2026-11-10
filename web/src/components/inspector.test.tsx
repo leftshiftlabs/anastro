@@ -78,7 +78,7 @@ test("with no machine, the tabs and an empty state that opens them", async () =>
   expect(useUi.getState().inspector.tab).toBe("term");
 });
 
-test("mod+D opens the diff, mod+J the terminal, mod+Alt+B hides and shows the panel; not while typing", () => {
+test("mod+D toggles the diff, mod+J the terminal, mod+Alt+B hides and shows the panel; not while typing", () => {
   useUi.setState({ inspector: { tab: "machine" } });
   renderInspector();
   fireEvent.keyDown(window, { key: "d", code: "KeyD", metaKey: true });
@@ -87,6 +87,18 @@ test("mod+D opens the diff, mod+J the terminal, mod+Alt+B hides and shows the pa
   expect(useUi.getState().inspector.tab).toBe("term");
   fireEvent.keyDown(screen.getByLabelText("elsewhere"), { key: "d", code: "KeyD", metaKey: true });
   expect(useUi.getState().inspector.tab).toBe("term");
+
+  // Again on the tab it shows: hidden, and back on that tab.
+  fireEvent.keyDown(window, { key: "j", code: "KeyJ", metaKey: true });
+  expect(useUi.getState().panel.open).toBe(false);
+  fireEvent.keyDown(window, { key: "j", code: "KeyJ", metaKey: true });
+  expect(useUi.getState()).toMatchObject({ panel: { open: true }, inspector: { tab: "term" } });
+  fireEvent.keyDown(window, { key: "d", code: "KeyD", metaKey: true });
+  fireEvent.keyDown(window, { key: "d", code: "KeyD", metaKey: true });
+  expect(useUi.getState()).toMatchObject({ panel: { open: false }, inspector: { tab: "diff" } });
+  fireEvent.keyDown(window, { key: "j", code: "KeyJ", metaKey: true });
+  expect(useUi.getState()).toMatchObject({ panel: { open: true }, inspector: { tab: "term" } });
+
   fireEvent.keyDown(window, { key: "∫", code: "KeyB", metaKey: true, altKey: true });
   expect(useUi.getState().panel.open).toBe(false);
   fireEvent.keyDown(window, { key: "d", code: "KeyD", metaKey: true });

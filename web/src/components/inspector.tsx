@@ -43,9 +43,9 @@ export function typingIn(target: EventTarget | null): boolean {
 }
 
 /**
- * The panel's shortcuts, on the window: mod+D the diff, mod+J the terminal,
- * mod+Alt+B shows or hides the panel. Mounted by the shell, so they work
- * with the panel closed.
+ * The panel's shortcuts, on the window: mod+D toggles the diff, mod+J the
+ * terminal (each hides the panel when it already shows it), mod+Alt+B shows
+ * or hides the panel. Mounted by the shell, so they work with the panel closed.
  */
 export function useInspectorShortcuts() {
   useEffect(() => {
@@ -54,8 +54,8 @@ export function useInspectorShortcuts() {
       if (typingIn(e.composedPath()[0] ?? e.target)) return;
       const ui = useUi.getState();
       if (e.altKey && e.code === "KeyB") ui.togglePanel();
-      else if (!e.altKey && e.code === "KeyD") ui.inspect("diff");
-      else if (!e.altKey && e.code === "KeyJ") ui.inspect("term");
+      else if (!e.altKey && e.code === "KeyD") ui.toggleTab("diff");
+      else if (!e.altKey && e.code === "KeyJ") ui.toggleTab("term");
       else return;
       e.preventDefault();
       e.stopPropagation();

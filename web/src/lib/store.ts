@@ -52,6 +52,8 @@ type Ui = {
   /** Show a thread's panel (none: the panel outside threads) as it was left. */
   showThread(thread?: string): void;
   inspect(tab: InspectorTab, machine?: string): void;
+  /** Show a tab, or hide the panel when it shows that tab already (T3 Code's mod+D and mod+J). */
+  toggleTab(tab: InspectorTab): void;
   /** Open the Diff tab on a machine at `{from, to}` (and scroll to `path`), or at its latest turn without one. */
   inspectDiff(machine: string, range?: { from: string; to?: string | null; path?: string }): void;
   /** Open the Files tab on a machine at a file. */
@@ -106,6 +108,12 @@ export const useUi = create<Ui>()(
           }),
         inspect: (tab, machine) =>
           update((s) => ({ inspector: { tab, machine: machine ?? s.inspector.machine }, panel: { ...s.panel, open: true } })),
+        toggleTab: (tab) =>
+          update((s) =>
+            s.panel.open && s.inspector.tab === tab
+              ? { panel: { ...s.panel, open: false } }
+              : { inspector: { ...s.inspector, tab }, panel: { ...s.panel, open: true } },
+          ),
         inspectDiff: (machine, range) =>
           update((s) => ({
             inspector: { tab: "diff", machine },
