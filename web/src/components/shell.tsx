@@ -1,11 +1,12 @@
 import { Outlet } from "@tanstack/react-router";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { Inspector, useInspectorShortcuts } from "./inspector";
 import { Notices, notify } from "./notices";
 import { Sidebar } from "./sidebar";
 import { StepUpPrompt } from "./step-up";
+import { Sheet, SheetPopup } from "./ui/sheet";
 import { TooltipProvider } from "./ui/tooltip";
 
 /** An OIDC link or re-authentication that failed comes back with `auth_error`. */
@@ -22,14 +23,30 @@ function useAuthError() {
 
 const MIN_PANEL = 360;
 const MIN_CHAT = 360;
+// T3 Code's rightPanelLayout.ts: at this width or less, the panel slides over the chat.
+const SHEET_MEDIA_QUERY = "(max-width: 980px)";
+
+function useMediaQuery(query: string) {
+  const subscribe = useCallback(
+    (onChange: () => void) => {
+      if (typeof window.matchMedia !== "function") return () => {};
+      const media = window.matchMedia(query);
+      media.addEventListener("change", onChange);
+      return () => media.removeEventListener("change", onChange);
+    },
+    [query],
+  );
+  return useSyncExternalStore(subscribe, () => typeof window.matchMedia === "function" && window.matchMedia(query).matches);
+}
 
 // Three-panel layout (§15.2): navigation, conversation, inspector.
 export function Shell() {
   useAuthError();
   useInspectorShortcuts();
   const panel = useUi((s) => s.panel);
-  // Maximized, the panel takes the chat's room (T3 Code's ChatView).
-  const maximized = panel.open && !!panel.maximized;
+  const sheet = useMediaQuery(SHEET_MEDIA_QUERY);
+  // Maximized, the panel takes the chat's room (T3 Code's ChatView); a sheet can't be.
+  const maximized = panel.open && !!panel.maximized && !sheet;
   return (
     <TooltipProvider delay={400}>
       <div className="flex h-dvh text-sm">
@@ -40,11 +57,28 @@ export function Shell() {
         >
           <Outlet />
         </main>
-        {panel.open && <RightPanel width={panel.width} maximized={maximized} />}
+        {sheet ? <RightPanelSheet open={panel.open} /> : panel.open && <RightPanel width={panel.width} maximized={maximized} />}
         <Notices />
         <StepUpPrompt />
       </div>
     </TooltipProvider>
+  );
+}
+
+/** The inspector on a narrow screen: over the chat from the right, closed by a click outside or Escape (T3 Code's RightPanelSheet). */
+function RightPanelSheet({ open }: { open: boolean }) {
+  const setPanel = useUi((s) => s.setPanel);
+  return (
+    <Sheet open={open} onOpenChange={(o) => !o && setPanel({ open: false })}>
+      <SheetPopup
+        side="right"
+        aria-label="Inspector"
+        data-preview-panel-mode="sheet"
+        className="w-[min(42vw,28rem)] min-w-80 max-w-[28rem] max-[760px]:w-[min(88vw,24rem)] max-[760px]:min-w-0"
+      >
+        <Inspector sheet />
+      </SheetPopup>
+    </Sheet>
   );
 }
 

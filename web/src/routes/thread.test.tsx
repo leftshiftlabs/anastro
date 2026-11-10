@@ -221,6 +221,37 @@ test("the panel maximizes over the chat, per thread, until it's restored or hidd
   expect(document.querySelector("main")).toHaveAttribute("data-chat-column-maximized-away", "false");
 });
 
+test("on a narrow screen the panel slides over the chat, and closes with Escape", async () => {
+  let narrow = true;
+  const listeners = new Set<() => void>();
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    get matches() {
+      return query === "(max-width: 980px)" && narrow;
+    },
+    addEventListener: (_: string, fn: () => void) => listeners.add(fn),
+    removeEventListener: (_: string, fn: () => void) => listeners.delete(fn),
+  }));
+  useUi.setState({ panel: { open: true, width: 540 }, threads: { t1: { tabs: [{ id: "machine", kind: "machine" }], tab: "machine", machine: "m1", width: 600, maximized: true } } });
+  setup("idle");
+  renderApp("/projects/p1/threads/t1");
+  const sheet = await screen.findByRole("dialog", { name: "Inspector" });
+  expect(sheet).toHaveAttribute("data-preview-panel-mode", "sheet");
+  expect(within(sheet).getByRole("tab", { name: "Machine" })).toBeInTheDocument();
+  expect(within(sheet).queryByRole("button", { name: /Maximize panel|Restore panel size/ })).not.toBeInTheDocument();
+  expect(screen.queryByRole("complementary", { name: "Inspector" })).not.toBeInTheDocument();
+  expect(document.querySelector("main")).toHaveAttribute("data-chat-column-maximized-away", "false");
+
+  fireEvent.keyDown(sheet, { key: "Escape" });
+  await waitFor(() => expect(useUi.getState().panel.open).toBe(false));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Inspector" })).not.toBeInTheDocument());
+
+  // Wider again, it's beside the chat.
+  narrow = false;
+  act(() => listeners.forEach((fn) => fn()));
+  act(() => useUi.getState().togglePanel());
+  expect(await screen.findByRole("complementary", { name: "Inspector" })).toBeInTheDocument();
+});
+
 describe("a run that ends with changes opens the Diff tab", () => {
   const change = (path: string) => ({ path, change: "modified", kind: "file", content: true });
   async function run(files: number, during?: () => void) {

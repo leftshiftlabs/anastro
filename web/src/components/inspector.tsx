@@ -635,8 +635,8 @@ function Loading() {
   );
 }
 
-/** The tabbed panel on the right (§15.2), about the selected machine. */
-export function Inspector() {
+/** The tabbed panel on the right (§15.2), about the selected machine; in a sheet (a narrow screen), it can't be maximized. */
+export function Inspector({ sheet = false }: { sheet?: boolean }) {
   const inspector = useUi((s) => s.inspector);
   const shown = useUi((s) => s.tabs.find((t) => t.id === s.inspector.tab));
   return (
@@ -646,7 +646,7 @@ export function Inspector() {
         data-right-panel-tabbar
       >
         <TabStrip />
-        <RightPanelMaximizeControl />
+        {!sheet && <RightPanelMaximizeControl />}
         <RightPanelToggle />
       </div>
       <div className="flex min-h-0 flex-1 flex-col" data-right-panel-surface-content>
