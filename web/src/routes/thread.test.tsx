@@ -175,7 +175,7 @@ test("says which machine is resuming, and where", async () => {
 });
 
 test("the panel opens on the thread as it was left; a drag keeps its width when it ends", async () => {
-  useUi.setState({ threads: { t1: { tabs: [{ id: "files", kind: "files" }], tab: "files", machine: "m1", files: { m1: "src/main.rs" }, width: 600 } } });
+  useUi.setState({ threads: { t1: { tabs: [{ id: "files", kind: "files" }], tab: "files", machine: "m1", width: 600 } } });
   vi.stubGlobal("innerWidth", 1600);
   setup("idle");
   renderApp("/projects/p1/threads/t1");
@@ -191,7 +191,7 @@ test("the panel opens on the thread as it was left; a drag keeps its width when 
   expect(useUi.getState().threads.t1.width).toBe(600);
   fireEvent.pointerUp(handle, { clientX: 900, pointerId: 1 });
   expect(useUi.getState().threads.t1.width).toBe(700);
-  expect(JSON.parse(localStorage.getItem("anastro.ui")!).state.threads.t1).toMatchObject({ tab: "files", machine: "m1", files: { m1: "src/main.rs" }, width: 700 });
+  expect(JSON.parse(localStorage.getItem("anastro.ui")!).state.threads.t1).toMatchObject({ tab: "files", machine: "m1", tabs: [{ id: "files", kind: "files" }], width: 700 });
 });
 
 describe("a run that ends with changes opens the Diff tab", () => {

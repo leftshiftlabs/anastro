@@ -1,7 +1,7 @@
 // The right panel's tab strip and empty state follow T3 Code's RightPanelTabs
 // and PanelLayoutControls (MIT; see THIRD_PARTY_NOTICES.md).
 import { useQuery } from "@tanstack/react-query";
-import { FileDiff, Files, Hexagon, PanelRightIcon, Plus, type LucideIcon, TerminalSquare, X } from "lucide-react";
+import { FileDiff, FileIcon, Files, Hexagon, PanelRightIcon, Plus, type LucideIcon, TerminalSquare, X } from "lucide-react";
 import {
   type DragEvent as ReactDragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -32,6 +32,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 const Terminal = lazy(() => import("./terminal").then((m) => ({ default: m.Terminal })));
 const DiffPanel = lazy(() => import("./diff-panel").then((m) => ({ default: m.DiffPanel })));
 const FilesPanel = lazy(() => import("./files-panel").then((m) => ({ default: m.FilesPanel })));
+const FileEntryIcon = lazy(() => import("./pierre").then((m) => ({ default: m.FileEntryIcon })));
 
 const mac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 const MOD = mac ? "⌘" : "Ctrl+";
@@ -153,7 +154,20 @@ function surfaceForKey(actions: SurfaceAction[], e: Pick<KeyboardEvent, "key" | 
   return actions.find((a) => a.available && a.key.toLowerCase() === e.key.toLowerCase());
 }
 
-const tabLabel = (tab: PanelTab) => INSPECTOR_TABS.find((t) => t.id === tab.kind)!;
+/** A tab's title, icon and shortcut: a file's is its name and the file tree's icon for it. */
+function tabLabel(tab: PanelTab): { title: string; icon: ReactNode; shortcut?: string } {
+  if (tab.kind === "file")
+    return {
+      title: tab.path.slice(tab.path.lastIndexOf("/") + 1),
+      icon: (
+        <Suspense fallback={<FileIcon className="size-3 shrink-0" />}>
+          <FileEntryIcon path={tab.path} className="size-3" />
+        </Suspense>
+      ),
+    };
+  const { label, icon: Icon, shortcut } = INSPECTOR_TABS.find((t) => t.id === tab.kind)!;
+  return { title: label, icon: <Icon className="size-3 shrink-0" />, shortcut };
+}
 
 /** The tab's icon, turning into its close button while the tab is hovered (T3 Code's PanelTabCloseButton). */
 function TabCloseButton({ label, onClick, children }: { label: string; onClick: () => void; children: ReactNode }) {
@@ -182,7 +196,7 @@ function PanelTabView(props: {
   onDragOver: (e: ReactDragEvent<HTMLDivElement>) => void;
   onDragEnd: () => void;
 }) {
-  const { label: title, icon: Icon, shortcut } = tabLabel(props.tab);
+  const { title, icon, shortcut } = tabLabel(props.tab);
   return (
     <div
       data-active-tab={props.active}
@@ -211,7 +225,7 @@ function PanelTabView(props: {
       )}
     >
       <TabCloseButton label={`Close ${title}`} onClick={props.onClose}>
-        <Icon className="size-3 shrink-0" />
+        {icon}
       </TabCloseButton>
       <Tooltip>
         <TooltipTrigger
@@ -299,6 +313,7 @@ function PanelTabs() {
   };
 
   const index = menu ? tabs.findIndex((t) => t.id === menu.id) : -1;
+  const menuTab = tabs[index] as PanelTab | undefined;
   const anchor = menu && {
     getBoundingClientRect: () => ({ x: menu.x, y: menu.y, left: menu.x, top: menu.y, right: menu.x, bottom: menu.y, width: 0, height: 0, toJSON: () => ({}) }),
   };
@@ -355,6 +370,9 @@ function PanelTabs() {
         <MenuPopup anchor={anchor ?? undefined} align="start" side="bottom" sideOffset={2}>
           {menu && (
             <>
+              {menuTab?.kind === "file" && (
+                <MenuItem onClick={run(() => void navigator.clipboard?.writeText(menuTab.path))}>Copy path</MenuItem>
+              )}
               <MenuItem onClick={run(() => ui.closeTab(menu.id))}>Close</MenuItem>
               <MenuItem disabled={tabs.length <= 1} onClick={run(() => ui.closeOtherTabs(menu.id))}>
                 Close others
@@ -510,27 +528,33 @@ export function Inspector() {
         <RightPanelToggle />
       </div>
       <div className="flex min-h-0 flex-1 flex-col" data-right-panel-surface-content>
-        {shown && inspector.machine ? <MachinePane id={inspector.machine} tab={shown.kind} /> : <RightPanelEmptyState />}
+        {shown && (shown.kind === "file" || inspector.machine) ? (
+          <MachinePane id={shown.kind === "file" ? shown.machine : inspector.machine!} tab={shown} />
+        ) : (
+          <RightPanelEmptyState />
+        )}
       </div>
     </div>
   );
 }
 
-function MachinePane({ id, tab }: { id: string; tab: InspectorTab }) {
+function MachinePane({ id, tab }: { id: string; tab: PanelTab }) {
   const machine = useQuery(machineQuery(id));
   // A failed poll keeps what was last read.
   if (!machine.data) return machine.isError ? <Empty>{machine.error.message}</Empty> : <Loading />;
   const m = machine.data;
   return (
     <Suspense fallback={<Loading />}>
-      {tab === "machine" ? (
+      {tab.kind === "machine" ? (
         <div className="min-h-0 flex-1 overflow-y-auto">
           <MachineTab machine={m} />
         </div>
-      ) : tab === "diff" ? (
+      ) : tab.kind === "diff" ? (
         <DiffPanel machine={m} />
-      ) : tab === "files" ? (
-        <FilesPanel machine={m} />
+      ) : tab.kind === "file" ? (
+        <FilesPanel key={tab.id} machine={m} path={tab.path} tab={tab.id} />
+      ) : tab.kind === "files" ? (
+        <FilesPanel key={tab.id} machine={m} />
       ) : (
         <TerminalTab machine={m} />
       )}

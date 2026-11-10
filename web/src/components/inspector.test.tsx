@@ -63,7 +63,7 @@ const fsDiff = (from: string, to: string): FsDiff => ({
 const m = machine({ head: "s2", workspace: "w1" });
 
 beforeEach(() => {
-  useUi.setState({ panel: { open: true, width: 540 }, diff: undefined, files: {}, diffPrefs: { layout: "stacked", wrap: false, tree: false } });
+  useUi.setState({ panel: { open: true, width: 540 }, diff: undefined, diffPrefs: { layout: "stacked", wrap: false, tree: false } });
 });
 
 test("with no tab open, no tabs and a focused empty state that opens them on the thread's machines", async () => {
@@ -240,12 +240,13 @@ test("the chat opens a call's diff; a file title opens it in Files", async () =>
   expect(await screen.findByRole("button", { name: "Diff scope: Turn 1" })).toBeInTheDocument();
   await waitFor(() => expect(api.find("GET", "/v1/machines/m1/diff").map((c) => c.query.get("from"))).toEqual(["s0"]));
   fireEvent.click(await screen.findByText("auth.ts", { selector: "[data-title]" }));
-  expect(useUi.getState().inspector.tab).toBe("files");
+  expect(useUi.getState().inspector.tab).toBe("file:m1:auth.ts");
+  expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["Diff", "auth.ts"]);
   expect(await screen.findByTestId("source-preview")).toHaveTextContent("b");
   expect(screen.getByRole("navigation", { name: "File path" })).toHaveTextContent("auth-reproauth.ts");
 });
 
-test("Files lists a directory as it's opened, and shows a file", async () => {
+test("Files lists a directory as it's opened; each file opens in a tab of its own", async () => {
   const dir = (path: string, entries: FsEntry["entries"]): FsEntry => ({ fs_id: "s2", path, kind: "dir", size: 0, mode: 0o755, mtime: "2026-11-10T00:00:00Z", entries });
   const api = fakeApi({
     "GET /v1/machines/:id": m,
@@ -260,19 +261,33 @@ test("Files lists a directory as it's opened, and shows a file", async () => {
   });
   useUi.setState({ tabs: [{ id: "files", kind: "files" }], inspector: { tab: "files", machine: "m1" } });
   renderInspector();
+  const tabs = () => screen.getAllByRole("tab").map((t) => t.textContent);
   const tree = await screen.findByRole("tree", { name: "auth-repro files" });
   await waitFor(() => expect(within(tree).getAllByRole("treeitem").map((t) => t.textContent)).toEqual(["README.md", "src/"]));
   fireEvent.click(within(tree).getByText("src/"));
   await waitFor(() => expect(within(tree).getByText("src/main.rs")).toBeInTheDocument());
   fireEvent.click(within(tree).getByText("src/main.rs"));
   expect(await screen.findByTestId("source-preview")).toHaveTextContent("fn main() {}");
-  expect(useUi.getState().files.m1).toBe("src/main.rs");
+  // The file takes the Files tab's place, named and drawn as the file tree draws it.
+  expect(tabs()).toEqual(["main.rs"]);
+  expect(await screen.findByRole("button", { name: "Close main.rs" })).toContainHTML('data-pierre-icon="file-tree-builtin-rust"');
   expect(api.find("GET", "/v1/machines/m1/files").every((c) => c.query.get("fs_id") === "s2")).toBe(true);
 
-  fireEvent.click(within(tree).getByText("README.md"));
+  fireEvent.click(within(await screen.findByRole("tree", { name: "auth-repro files" })).getByText("README.md"));
   expect(await screen.findByText("Binary file, 3 bytes.")).toBeInTheDocument();
+  expect(tabs()).toEqual(["main.rs", "README.md"]);
+  fireEvent.click(screen.getByRole("tab", { name: "main.rs" }));
+  expect(await screen.findByTestId("source-preview")).toHaveTextContent("fn main() {}");
+
+  // A file tab's menu copies its path; its breadcrumbs' root turns it back into Files.
+  const writeText = vi.fn(async () => {});
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+  fireEvent.contextMenu(screen.getByRole("tab", { name: "main.rs" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+  expect(writeText).toHaveBeenCalledWith("src/main.rs");
   fireEvent.click(screen.getByRole("button", { name: "auth-repro" }));
-  expect(useUi.getState().files.m1).toBeUndefined();
+  expect(tabs()).toEqual(["Files", "README.md"]);
+  expect(useUi.getState().inspector).toEqual({ tab: "files", machine: "m1" });
 });
 
 test("the scope menu picks all changes, or goes back to following the latest turn", async () => {

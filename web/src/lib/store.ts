@@ -3,8 +3,15 @@ import { persist } from "zustand/middleware";
 
 export type InspectorTab = "diff" | "files" | "term" | "machine";
 
-/** A tab you opened in the panel (T3 Code's right panel surfaces); a kind's id is the kind. */
-export type PanelTab = { id: InspectorTab; kind: InspectorTab };
+/**
+ * A tab you opened in the panel (T3 Code's right panel surfaces): one of
+ * each kind, its id the kind, about the machine shown; or a file on a machine.
+ */
+export type PanelTab =
+  | { id: InspectorTab; kind: InspectorTab }
+  | { id: `file:${string}`; kind: "file"; machine: string; path: string };
+
+export const fileTab = (machine: string, path: string): PanelTab => ({ id: `file:${machine}:${path}`, kind: "file", machine, path });
 
 const MAX_CLOSED = 20;
 
@@ -33,7 +40,6 @@ export type ThreadPanel = {
   /** The tabs closed, latest first, for reopening. */
   closed?: PanelTab[];
   diff?: DiffTarget;
-  files: Record<string, string | undefined>;
   width: number;
 };
 
@@ -55,8 +61,6 @@ type Ui = {
   /** The Diff tab's scope; unset (or another machine's) means the machine's latest turn or snapshot. */
   diff?: DiffTarget;
   diffPrefs: DiffPrefs;
-  /** The file open in the Files tab, per machine. */
-  files: Record<string, string | undefined>;
   drafts: Record<string, string>;
   /** Counts your choices in the panel, so an automatic one can yield to a later one of yours (T3 Code's revisions). */
   actions: number;
@@ -85,11 +89,11 @@ type Ui = {
   toggleTab(tab: InspectorTab): void;
   /** Open the Diff tab on a machine at `{from, to}` (and scroll to `path`), or at its latest turn without one. */
   inspectDiff(machine: string, range?: { from: string; to?: string | null; path?: string }): void;
-  /** Open the Files tab on a machine at a file. */
+  /** Open a file on a machine in its own tab, in place of the Files tab (T3 Code's openFile). */
   inspectFile(machine: string, path: string): void;
+  /** Turn a file's tab into the Files tab, at its machine's root. */
+  showRoot(id: string): void;
   setDiff(diff?: DiffTarget): void;
-  /** The file open in the Files tab on a machine; none for its root. */
-  setFile(machine: string, path?: string): void;
   setDiffPrefs(prefs: Partial<DiffPrefs>): void;
   setDraft(key: string, text: string): void;
   setPanel(panel: Partial<Ui["panel"]>): void;
@@ -100,11 +104,11 @@ let requests = 0;
 
 const kindTab = (kind: InspectorTab): PanelTab => ({ id: kind, kind });
 
-/** Show a tab, adding it after the others when it isn't open. */
+/** Show a tab, adding it after the others when it isn't open; a file's shows its machine. */
 function open(s: Ui, tab: PanelTab): Partial<Ui> {
   return {
     tabs: s.tabs.some((t) => t.id === tab.id) ? s.tabs : [...s.tabs, tab],
-    inspector: { ...s.inspector, tab: tab.id },
+    inspector: { tab: tab.id, machine: tab.kind === "file" ? tab.machine : s.inspector.machine },
     panel: { ...s.panel, open: true },
   };
 }
@@ -117,7 +121,7 @@ function close(s: Ui, tabs: PanelTab[], tab: string | null, shown: boolean): Par
   return { tabs, closed, inspector: { ...s.inspector, tab }, panel: { ...s.panel, open: shown } };
 }
 
-type Shown = Pick<Ui, "inspector" | "tabs" | "closed" | "diff" | "files">;
+type Shown = Pick<Ui, "inspector" | "tabs" | "closed" | "diff">;
 
 function restore(p: ThreadPanel | undefined): Shown & { width: number } {
   // A panel kept before its tabs were yours had just the one it showed.
@@ -127,7 +131,6 @@ function restore(p: ThreadPanel | undefined): Shown & { width: number } {
     tabs: p?.tabs ?? legacy ?? [],
     closed: p?.closed ?? [],
     diff: p?.diff,
-    files: p?.files ?? {},
     width: p?.width ?? PANEL_WIDTH,
   };
 }
@@ -139,13 +142,12 @@ export const useUi = create<Ui>()(
       const update = (fn: (s: Ui) => Partial<Ui>, yours = true) =>
         set((s) => {
           const n = { ...s, ...fn(s) };
-          const kept: ThreadPanel = { ...n.inspector, tabs: n.tabs, closed: n.closed, diff: n.diff, files: n.files, width: n.panel.width };
+          const kept: ThreadPanel = { ...n.inspector, tabs: n.tabs, closed: n.closed, diff: n.diff, width: n.panel.width };
           return {
             inspector: n.inspector,
             tabs: n.tabs,
             closed: n.closed,
             diff: n.diff,
-            files: n.files,
             panel: n.panel,
             threads: { ...s.threads, [s.thread ?? ""]: kept },
             actions: s.actions + (yours ? 1 : 0),
@@ -160,7 +162,6 @@ export const useUi = create<Ui>()(
         closed: [],
         panel: { open: true, width: PANEL_WIDTH },
         diffPrefs: { layout: "stacked", wrap: false, tree: false },
-        files: {},
         drafts: {},
         setOrg: (org) => set({ org }),
         setTheme: (theme) => set({ theme }),
@@ -232,14 +233,17 @@ export const useUi = create<Ui>()(
               ? { machine, from: range.from, to: range.to ?? undefined, path: range.path, request: ++requests }
               : undefined,
           })),
-        inspectFile: (machine, path) =>
-          update((s) => ({
-            ...open(s, kindTab("files")),
-            inspector: { tab: "files", machine },
-            files: { ...s.files, [machine]: path },
-          })),
+        inspectFile: (machine, path) => update((s) => open({ ...s, tabs: s.tabs.filter((t) => t.kind !== "files") }, fileTab(machine, path))),
+        // In its place, unless the Files tab is open already.
+        showRoot: (id) =>
+          update((s) => {
+            const tab = s.tabs.find((t) => t.id === id);
+            if (tab?.kind !== "file") return {};
+            const files = s.tabs.some((t) => t.kind === "files") ? [] : [kindTab("files")];
+            const tabs = s.tabs.flatMap((t) => (t.id === id ? files : [t]));
+            return { tabs, inspector: { tab: "files", machine: tab.machine }, panel: { ...s.panel, open: true } };
+          }),
         setDiff: (diff) => update(() => ({ diff })),
-        setFile: (machine, path) => update((s) => ({ files: { ...s.files, [machine]: path } })),
         setDiffPrefs: (prefs) => set((s) => ({ diffPrefs: { ...s.diffPrefs, ...prefs } })),
         // A width is how you like the panel, not a choice of what it shows.
         setPanel: (panel) => update((s) => ({ panel: { ...s.panel, ...panel } }), "open" in panel),

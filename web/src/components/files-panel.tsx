@@ -346,11 +346,16 @@ function FileBrowser({
   );
 }
 
-/** The Files tab: the machine's head snapshot, browsed and read, never written (§13.11). */
-export function FilesPanel({ machine: m }: { machine: Machine }) {
-  const path = useUi((s) => s.files[m.id]);
-  const setFile = useUi((s) => s.setFile);
-  const open = (p: string | undefined) => setFile(m.id, p);
+/**
+ * The Files tab, or a file's (`tab`, at `path`): the machine's head snapshot,
+ * browsed and read, never written (§13.11). A file picked opens in its own tab.
+ */
+export function FilesPanel({ machine: m, path, tab }: { machine: Machine; path?: string; tab?: string }) {
+  const open = (p: string | undefined) => {
+    const ui = useUi.getState();
+    if (p) ui.inspectFile(m.id, p);
+    else if (tab) ui.showRoot(tab);
+  };
   const [wrap, setWrap] = useState(false);
   const [explorer, setExplorer] = useState(true);
   if (!m.workspace)

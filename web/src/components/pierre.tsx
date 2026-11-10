@@ -10,10 +10,11 @@ import {
   WorkerPoolContextProvider,
 } from "@pierre/diffs/react";
 import DiffsWorker from "@pierre/diffs/worker/worker.js?worker";
-import type { FileTreeIcons } from "@pierre/trees";
-import type { CSSProperties, ReactNode, Ref } from "react";
+import { createFileTreeIconResolver, type FileTreeIcons, getBuiltInSpriteSheet } from "@pierre/trees";
+import { type CSSProperties, type ReactNode, type Ref, useInsertionEffect } from "react";
 import { DIFF_SURFACE_THEME_UNSAFE_CSS, DIFF_THEMES } from "@/lib/diff-rendering";
 import { useUi } from "@/lib/store";
+import { cn } from "@/lib/utils";
 
 /**
  * Highlights' hand-written lexers tokenize large files much faster than
@@ -306,3 +307,89 @@ export const PIERRE_TREE_ICONS = {
     "tsconfig.json": "file-tree-builtin-typescript",
   },
 } satisfies FileTreeIcons;
+
+// T3 Code's PierreEntryIcon and pierre-icons.ts: the tree's icon for a file, outside the tree.
+const ICON_SPRITE_ID = "pierre-file-icon-sprite";
+const icons = createFileTreeIconResolver(PIERRE_TREE_ICONS);
+const ICON_COLORS: Record<string, readonly [light: string, dark: string]> = {
+  astro: ["#a631be", "#d568ea"],
+  babel: ["#d5a910", "#ffd452"],
+  bash: ["#199f43", "#5ecc71"],
+  biome: ["#1a85d4", "#69b1ff"],
+  bootstrap: ["#693acf", "#9d6afb"],
+  browserslist: ["#d5a910", "#ffd452"],
+  bun: ["#594c5b", "#79697b"],
+  c: ["#1a85d4", "#69b1ff"],
+  claude: ["#d47628", "#ffa359"],
+  cpp: ["#1a85d4", "#69b1ff"],
+  css: ["#693acf", "#9d6afb"],
+  database: ["#a631be", "#d568ea"],
+  default: ["#84848a", "#adadb1"],
+  docker: ["#1a85d4", "#69b1ff"],
+  eslint: ["#693acf", "#9d6afb"],
+  git: ["#ff8c5b", "#d5512f"],
+  go: ["#1ca1c7", "#68cdf2"],
+  graphql: ["#d32a61", "#ff678d"],
+  html: ["#d47628", "#ffa359"],
+  image: ["#d32a61", "#ff678d"],
+  javascript: ["#d5a910", "#ffd452"],
+  json: ["#d47628", "#ffa359"],
+  markdown: ["#199f43", "#5ecc71"],
+  mcp: ["#17a5af", "#64d1db"],
+  nextjs: ["#84848a", "#adadb1"],
+  npm: ["#d52c36", "#ff6762"],
+  oxc: ["#1ca1c7", "#68cdf2"],
+  postcss: ["#d52c36", "#ff6762"],
+  prettier: ["#17a5af", "#64d1db"],
+  python: ["#1a85d4", "#69b1ff"],
+  react: ["#1ca1c7", "#68cdf2"],
+  ruby: ["#d52c36", "#ff6762"],
+  rust: ["#d47628", "#ffa359"],
+  sass: ["#d32a61", "#ff678d"],
+  stylelint: ["#84848a", "#adadb1"],
+  svelte: ["#d52c36", "#ff6762"],
+  svg: ["#d47628", "#ffa359"],
+  svgo: ["#199f43", "#5ecc71"],
+  swift: ["#d47628", "#ffa359"],
+  table: ["#17a5af", "#64d1db"],
+  tailwind: ["#1ca1c7", "#68cdf2"],
+  terraform: ["#693acf", "#9d6afb"],
+  text: ["#84848a", "#adadb1"],
+  typescript: ["#1a85d4", "#69b1ff"],
+  vite: ["#a631be", "#d568ea"],
+  vscode: ["#1a85d4", "#69b1ff"],
+  vue: ["#199f43", "#5ecc71"],
+  wasm: ["#693acf", "#9d6afb"],
+  webpack: ["#1a85d4", "#69b1ff"],
+  yml: ["#d52c36", "#ff6762"],
+  zig: ["#d47628", "#ffa359"],
+  zip: ["#d47628", "#ffa359"],
+};
+
+function ensureIconSprite() {
+  if (document.getElementById(ICON_SPRITE_ID)) return;
+  const sprite = document.createElement("div");
+  sprite.id = ICON_SPRITE_ID;
+  sprite.setAttribute("aria-hidden", "true");
+  sprite.style.cssText = "position:absolute;width:0;height:0;overflow:hidden;pointer-events:none";
+  sprite.innerHTML = `${getBuiltInSpriteSheet("complete")}${PIERRE_TREE_ICONS.spriteSheet}`;
+  document.body.prepend(sprite);
+}
+
+export function FileEntryIcon({ path, className }: { path: string; className?: string }) {
+  useInsertionEffect(ensureIconSprite, []);
+  const dark = useUi((s) => s.theme) === "dark";
+  const icon = icons.resolveIcon("file-tree-icon-file", path);
+  const colors = ICON_COLORS[icon.token ?? "default"] ?? ICON_COLORS.default;
+  return (
+    <svg
+      aria-hidden="true"
+      data-pierre-icon={icon.name}
+      className={cn("size-4 shrink-0", className)}
+      style={{ color: colors[dark ? 1 : 0] }}
+      viewBox="0 0 16 16"
+    >
+      <use href={`#${icon.name}`} />
+    </svg>
+  );
+}
