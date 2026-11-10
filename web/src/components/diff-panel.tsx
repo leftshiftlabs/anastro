@@ -2,7 +2,7 @@
 // DiffPanelShell.tsx, DiffFilePathCopyButton.tsx, chat/DiffStatLabel.tsx and
 // diffs/useCodeViewFileReveal.ts, on a machine's snapshots (§13.11) instead of git.
 import type { CodeViewDiffItem, CodeViewScrollTarget } from "@pierre/diffs";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Check,
   ChevronDown,
@@ -39,6 +39,7 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "./ui/menu";
+import { RefreshIcon } from "./ui/refresh-icon";
 import { Skeleton } from "./ui/skeleton";
 import { Toggle } from "./ui/toggle";
 import { ToggleGroup, Toggle as ToggleGroupItem } from "./ui/toggle-group";
@@ -369,6 +370,22 @@ export function DiffPanel({ machine: m }: { machine: Machine }) {
     [diff.data, m.id],
   );
   const files = patch?.kind === "files" ? patch.files : [];
+  const qc = useQueryClient();
+  const refreshing = entries.isFetching || history.isFetching || diff.isFetching;
+  // Turns and snapshots taken since, and the head's diff again (T3 Code's refresh, also on focus).
+  const refresh = () => {
+    void qc.invalidateQueries({ queryKey: ["machine", m.id], exact: true });
+    if (m.thread) void entries.refetch();
+    if (m.workspace) void history.refetch();
+    if (scope) void diff.refetch();
+  };
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
+  useEffect(() => {
+    const onFocus = () => refreshRef.current();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, []);
   const scopeKey = scope ? `${scope.from}..${scope.to ?? "head"}` : "";
 
   const [collapsed, setCollapsed] = useState<{ scope: string; keys: ReadonlySet<string> }>({ scope: "", keys: new Set() });
@@ -424,6 +441,24 @@ export function DiffPanel({ machine: m }: { machine: Machine }) {
       <div className="flex shrink-0 items-center gap-1">
         {files.length > 0 && (
           <DiffStatLabel additions={stat.additions} deletions={stat.deletions} className="mr-1 text-2xs" layout="inline" />
+        )}
+        {m.workspace && (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  type="button"
+                  size="icon-sm"
+                  variant="ghost"
+                  aria-label={refreshing ? "Refreshing diff" : "Refresh diff"}
+                  onClick={refresh}
+                />
+              }
+            >
+              <RefreshIcon size="sm" refreshing={refreshing} />
+            </TooltipTrigger>
+            <TooltipPopup side="top">{refreshing ? "Refreshing diff…" : "Refresh diff"}</TooltipPopup>
+          </Tooltip>
         )}
         {files.length > 0 && (
           <Tooltip>

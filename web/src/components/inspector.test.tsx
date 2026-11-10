@@ -346,6 +346,27 @@ test("the scope menu picks all changes, or goes back to following the latest tur
   expect(useUi.getState().diff).toBeUndefined();
 });
 
+test("the diff refreshes by its button and when the window gets focus", async () => {
+  const api = fakeApi({
+    "GET /v1/machines/:id": m,
+    "GET /v1/threads/:id/entries": log,
+    "GET /v1/machines/:id/history": history,
+    "GET /v1/machines/:id/diff": (c: Call) => fsDiff(c.query.get("from")!, c.query.get("to") ?? "s2"),
+  });
+  useUi.setState({ tabs: [{ id: "diff", kind: "diff" }], inspector: { tab: "diff", machine: "m1" } });
+  renderInspector();
+  await waitFor(() => expect(screen.getAllByTestId("diff-file")).toHaveLength(2));
+  const asked = (path: string) => api.find("GET", path).length;
+  expect([asked("/v1/machines/m1/diff"), asked("/v1/machines/m1/history"), asked("/v1/threads/t1/entries")]).toEqual([1, 1, 1]);
+  fireEvent.click(screen.getByRole("button", { name: /Refresh/ }));
+  await waitFor(() => expect(asked("/v1/machines/m1/diff")).toBe(2));
+  expect([asked("/v1/machines/m1/history"), asked("/v1/threads/t1/entries")]).toEqual([2, 2]);
+  await waitFor(() => expect(screen.getByRole("button", { name: "Refresh diff" })).toBeInTheDocument());
+  fireEvent.focus(window);
+  await waitFor(() => expect(asked("/v1/machines/m1/diff")).toBe(3));
+  expect(asked("/v1/machines/m1/history")).toBe(3);
+});
+
 test("a machine without a workspace has nothing to diff", async () => {
   fakeApi({ "GET /v1/machines/:id": machine({ workspace: null, head: null }) });
   useUi.setState({ tabs: [{ id: "diff", kind: "diff" }], inspector: { tab: "diff", machine: "m1" } });
