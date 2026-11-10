@@ -1761,6 +1761,7 @@ The agent works through these tools (all calls into the same machine API the CLI
 | `machine.move` | Move an attached machine to another host or a Mac with a capability (§13.7) |
 | `bash(machine, cmd)` | Run a command; committing calls return `{exit_code, output, fs_before, fs_after}` |
 | `fs.checkpoint`, `fs.diff`, `fs.restore` | Snapshot, compare, or remount an earlier snapshot of an attached machine |
+| `mcp__<server>__<tool>` | A tool of one of the org's remote MCP servers, called through `apid` as the thread's acting-as user (§19.9) |
 
 The tools are named with `_` for `.` (`machine_create`, `machine_spin_down`, `fs_checkpoint`): model providers allow only `[a-zA-Z0-9_-]` in function names.
 
@@ -1962,6 +1963,7 @@ A new thread has no machine chips; they appear when the agent (or you) creates o
 | **Move** | Move a machine to another host or a Mac with a capability (§13.7) |
 | **Inference** | Org settings → Inference: the org's linked accounts with status, plan, usage windows, Re-authenticate / Test / Set default / Remove; the composer's model picker shows account + model and usage (§17) |
 | **Org settings** | Integrations (GitHub installations, 1Password connections and write vault), git identity and branch policy, members, inference defaults |
+| **MCP servers** | Settings → MCP servers: the org's remote MCP servers, your connection to each, their tools; MCP calls in the work log under the server's name (§19.9) |
 | **Secret approvals** | Cards for first-use secret access and for agent saves, showing names, vaults and the producing command, never values (§19.5, §19.7) |
 | **Members and access** | Settings → Members (invites, roles), project member lists, Settings → Devices, Sessions, API tokens and service accounts (§18) |
 | **Ops** | Fleet, storage and lineage graph, leases, scheduler decisions, audit log |
@@ -2665,6 +2667,55 @@ anastroctl secrets list <project>                         # names, sources, last
 ```
 
 What's built so far: the `[integrations.*]` and `[git]` settings above. `apid`'s integrations need `integrations/kek` and `opd` needs `onepassword/kek`, 32 random bytes each that `anastroctl secret init` generates; both are *wanted* secrets (§8.7): a node without them runs, with the integrations off. `machined` gives `apid` the key file, `[integrations.github]` and `https://<api.public_hostname>`, and starts `opd` with its key as a systemd credential when `[integrations.onepassword]` is on and the key is there. Tested against recorded GitHub and 1Password Connect APIs and a recorded `op` CLI (`crates/integrations/src/fake.rs`, `crates/integrations/tests/fixtures`), on Postgres (`crates/api/tests/integrations.rs`), and the host agent's delivery and scrubbing with the stand-in guest (`crates/hostagent`); not yet against a real VM, GitHub or 1Password.
+
+### 19.9 Remote MCP servers
+
+Threads can use tools from third-party **MCP servers** (Linear, Sentry, GitHub's MCP, an internal one). It's the opposite direction of §18.2's MCP OAuth row: here `apid` is the MCP *client*, and the model is the gateway's (§17.3): credentials stay in `apid`, and the sidecar never sees them.
+
+**Servers are org integrations.** An org owner or admin adds one, and every project in the org can use it unless it's restricted to some projects:
+
+| Field | Example |
+|---|---|
+| `name` | `linear`: 1–32 lowercase letters, digits and inner dashes, unique in the org; tools are named after it |
+| `url` | `https://mcp.linear.app/mcp`: the Streamable HTTP transport (MCP 2025-06-18); `https` only |
+| `auth` | `none`; `header`: one static header (`Authorization: Bearer …`, `X-API-Key: …`), shared by everyone in the org, sealed; `oauth`: each user connects their own account |
+| `projects` | Empty for all of the org's projects, else the ones that may use it |
+
+Adding a server **probes** it first: an `initialize` without credentials (or with the header) says whether it answers, what it calls itself, and, on a 401, where its authorization is described.
+
+**OAuth** follows the MCP authorization spec:
+
+1. **Discovery.** The protected-resource metadata (RFC 9728) from the 401's `WWW-Authenticate: Bearer resource_metadata="…"`, else `/.well-known/oauth-protected-resource` at the server's path and then its root, names the authorization server; its metadata comes from RFC 8414's `/.well-known/oauth-authorization-server`, then OpenID Connect discovery, both with the issuer's path inserted and then appended. A server with no metadata at all is its own authorization server, at `/authorize`, `/token` and `/register` (the 2025-03-26 revision's fallback).
+2. **Client.** The admin may give a client ID (and secret) registered by hand; otherwise `apid` registers itself (RFC 7591) once per server and redirect URI, as a public client (`token_endpoint_auth_method: none`) unless the server issues a secret.
+3. **Authorization.** Authorization code with PKCE (S256), the server's URL as the `resource` indicator (RFC 8707), and the scopes the 401 or the metadata ask for. The redirect is `apid`'s `/v1/mcp/oauth/callback`, on the UI's origin (§15.1). The state is 256 random bits, kept hashed, single-use, for 10 minutes, bound to the user who started it and, when a browser started it, to that browser by a `SameSite=Lax` cookie on the callback's path (like OIDC's, §18.2).
+4. **Tokens are per user.** A thread uses its acting-as user's connection (§18.6), so the agent can do on Linear what that person can, and no more. Access and refresh tokens are sealed with `integrations/kek` (§19.1), each connection under its own context; `apid` refreshes them shortly before they expire, or after a 401, one node at a time (a row lock), since refresh tokens may rotate. A refused refresh marks the connection `needs_auth`, the user's Settings page says so, and the thread's tools from that server answer "reconnect linear in Settings → MCP servers".
+
+**At run time `apid` is the MCP client.** The sidecar asks `apid`, with the thread token, for the thread's tools, and calls them through `apid`, which attaches the credential:
+
+```mermaid
+flowchart LR
+    PD["Pi Durable sidecar"] -->|"thread token: list, call"| API["apid<br/>/v1/threads/{id}/mcp/*"]
+    API -->|"acting-as user's token, or the server's header"| MCP["MCP server<br/>(Streamable HTTP)"]
+    API -->|"sealed tokens, refresh"| PG[("Postgres")]
+    API -.->|"discovery, registration, code + PKCE, refresh"| AS["Authorization server"]
+```
+
+- Tools surface to Pi as `mcp__<server>__<tool>` (characters outside `[a-zA-Z0-9_-]` become `_`, cut to 64), with the server's descriptions and input JSON Schemas. A thread sees the servers its project may use that need no user credential, or whose OAuth its acting-as user has connected.
+- Each call is a tool call like any other: recorded in the thread's log with its arguments and result, not replayed after a crash (§14.9), and in supervised threads it asks for approval first (§14.6); "always allow" on an MCP call allows that tool in the project from then on.
+- `apid` keeps each tool list for a minute per server and user (a connection or disconnection drops it), and starts an MCP session for each list or call, so nothing about a session outlives a request.
+- Every call is audited (§18.7): the gate's `audit.request`, and an `mcp.tool_called` event with the server, tool, thread, acting-as user and outcome, never the arguments or results.
+
+**UI.** Settings → **MCP servers** lists the org's servers with their status for you (connected, needs authorization, error), and their tools. Admins add one (URL → probe → name and auth) and remove them; anyone connects (the authorization server's page, then back), reconnects and disconnects their own account. MCP calls show in a thread's work log under the server's name.
+
+```
+anastroctl mcp list                                         # the org's servers, and your status on each
+anastroctl mcp add <name> <url> [--header 'Authorization: Bearer …'] [--client-id …] [--client-secret-file …] [--project …]
+anastroctl mcp connect <name>                               # prints the authorization URL to open
+anastroctl mcp tools <name>
+anastroctl mcp disconnect <name> | remove <name>
+```
+
+What's built so far: nothing yet; the design above.
 
 ---
 
