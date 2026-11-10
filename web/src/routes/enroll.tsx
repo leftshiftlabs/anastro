@@ -1,10 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { KeyRound } from "lucide-react";
+import { CircleAlert, KeyRound } from "lucide-react";
 import { useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { methodsQuery } from "@/api/queries";
+import { Field } from "@/components/settings-layout";
+import { Or, StandaloneHeader, StandalonePage } from "@/components/standalone";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { providerLabel } from "@/lib/auth";
 import { browserName } from "@/lib/browser";
 import { cancelled, createPasskey, passkeysSupported } from "@/lib/webauthn";
@@ -81,85 +85,74 @@ export function Enroll({ error }: { error?: string }) {
   const i = info.data;
   const providers = i?.kind === "invite" ? (methods?.oidc ?? []) : [];
   return (
-    <div className="flex h-dvh items-center justify-center">
-      <div className="w-full max-w-md space-y-5 rounded-xl border bg-card p-8">
+    <StandalonePage>
+      <div className="space-y-6">
         {error && (
-          <p role="alert" className="rounded-md border border-red-500/40 px-3 py-2 text-red-400">
-            {error}
-          </p>
+          <Alert variant="error">
+            <CircleAlert />
+            <AlertDescription className="text-error-foreground">{error}</AlertDescription>
+          </Alert>
         )}
         {info.isPending ? (
-          <div className="h-24 animate-pulse rounded-md bg-border/60" />
-        ) : info.isError || !i ? (
           <>
-            <h1 className="text-lg font-medium">This link doesn't work</h1>
-            <p className="text-muted-foreground">{errorMessage(info.error)}</p>
+            <StandaloneHeader title="Opening your link…" />
+            <div className="h-24 animate-pulse rounded-xl bg-border/60" />
           </>
+        ) : info.isError || !i ? (
+          <StandaloneHeader title="This link doesn't work" description={errorMessage(info.error)} />
         ) : (
           <form
-            className="space-y-4"
+            className="space-y-5"
             onSubmit={(e) => {
               e.preventDefault();
               enroll.mutate();
             }}
           >
-            <div>
-              <h1 className="text-lg font-medium">
-                {i.kind === "invite" ? `Join ${i.org ?? "Anastro"}` : `Recover ${i.user ?? "your account"}`}
-              </h1>
-              <p className="mt-1 text-muted-foreground">
-                {i.kind === "invite"
+            <StandaloneHeader
+              context={i.kind === "invite" ? "Invite" : "Account recovery"}
+              title={i.kind === "invite" ? `Join ${i.org ?? "Anastro"}` : `Recover ${i.user ?? "your account"}`}
+              description={
+                i.kind === "invite"
                   ? `${i.email} is invited as ${i.role}${i.project ? `, and ${i.project_role} on ${i.project}` : ""}. Create a passkey to sign in${providers.length ? ", or sign in with a provider" : ""}.`
-                  : "Create a new passkey to sign in with."}
-              </p>
+                  : "Create a new passkey to sign in with."
+              }
+            />
+            <div className="space-y-3">
+              {i.kind === "invite" && (
+                <Field label="Your name">
+                  <Input aria-label="Your name" value={userName} placeholder={i.email ?? ""} onChange={(e) => setUserName(e.target.value)} />
+                </Field>
+              )}
+              <Field label="Passkey name" hint="So you can tell your passkeys apart later.">
+                <Input aria-label="Passkey name" value={keyName} onChange={(e) => setKeyName(e.target.value)} />
+              </Field>
             </div>
-            {i.kind === "invite" && (
-              <label className="block space-y-1">
-                <span className="text-xs text-muted-foreground">Your name</span>
-                <input
-                  aria-label="Your name"
-                  value={userName}
-                  placeholder={i.email ?? ""}
-                  onChange={(e) => setUserName(e.target.value)}
-                  className="w-full rounded-md border bg-background px-2 py-1"
-                />
-              </label>
-            )}
-            <label className="block space-y-1">
-              <span className="text-xs text-muted-foreground">Passkey name</span>
-              <input
-                aria-label="Passkey name"
-                value={keyName}
-                onChange={(e) => setKeyName(e.target.value)}
-                className="w-full rounded-md border bg-background px-2 py-1"
-              />
-            </label>
-            <Button
-              type="submit"
-              variant="default"
-              className="w-full justify-center"
-              disabled={!passkeysSupported() || enroll.isPending || !keyName.trim()}
-            >
-              <KeyRound className="size-4" /> Create a passkey
-            </Button>
-            {providers.map((p) => (
-              <Button variant="outline"
-                key={p.name}
-                type="button"
-                className="w-full justify-center"
-                disabled={oidc.isPending}
-                onClick={() => oidc.mutate(p.name)}
-              >
-                Continue with {providerLabel(p.name)}
+            <div className="space-y-2">
+              <Button type="submit" size="lg" className="w-full" disabled={!passkeysSupported() || enroll.isPending || !keyName.trim()}>
+                <KeyRound /> Create a passkey
               </Button>
-            ))}
-            {enroll.isError && !cancelled(enroll.error) && <p className="text-xs text-red-400">{errorMessage(enroll.error)}</p>}
-            {oidc.isError && <p className="text-xs text-red-400">{errorMessage(oidc.error)}</p>}
+              {providers.length > 0 && <Or />}
+              {providers.map((p) => (
+                <Button
+                  variant="outline"
+                  size="lg"
+                  key={p.name}
+                  type="button"
+                  className="w-full"
+                  disabled={oidc.isPending}
+                  onClick={() => oidc.mutate(p.name)}
+                >
+                  Continue with {providerLabel(p.name)}
+                </Button>
+              ))}
+            </div>
+            {enroll.isError && !cancelled(enroll.error) && <p className="text-xs text-error-foreground">{errorMessage(enroll.error)}</p>}
+            {oidc.isError && <p className="text-xs text-error-foreground">{errorMessage(oidc.error)}</p>}
             <p className="text-xs text-muted-foreground">Expires {new Date(i.expires_at).toLocaleString()}. It works once.</p>
           </form>
         )}
       </div>
-    </div>
+    </StandalonePage>
   );
 }
 

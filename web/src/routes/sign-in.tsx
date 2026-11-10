@@ -1,11 +1,15 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useRouter } from "@tanstack/react-router";
-import { KeyRound } from "lucide-react";
+import { CircleAlert, KeyRound } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { methodsQuery } from "@/api/queries";
 import type { WebLogin } from "@/api/types";
+import { CodeBox, CopyButton } from "@/components/page";
+import { Or, StandaloneHeader, StandalonePage } from "@/components/standalone";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
 import { providerLabel, signInWithPasskey, startOidc } from "@/lib/auth";
 import { browserName } from "@/lib/browser";
 import { cancelled, passkeysSupported } from "@/lib/webauthn";
@@ -48,48 +52,41 @@ export function SignIn({ error }: { error?: string }) {
   }, [m?.cloudflare_access]);
   const failed = passkey.error && !cancelled(passkey.error) ? passkey.error : (oidc.error ?? access.error);
 
+  const methods = m && (m.passkeys || m.oidc.length > 0 || m.cloudflare_access);
   return (
-    <div className="flex h-dvh items-center justify-center">
-      <div className="w-full max-w-md space-y-5 rounded-xl border bg-card p-8">
-        <h1 className="text-lg font-medium">Sign in to Anastro</h1>
+    <StandalonePage>
+      <div className="space-y-6">
+        <StandaloneHeader title="Sign in" description="With a passkey, your identity provider, or a code a signed-in device approves." />
         {error && (
-          <p role="alert" className="rounded-md border border-red-500/40 px-3 py-2 text-red-400">
-            {error}
-          </p>
+          <Alert variant="error">
+            <CircleAlert />
+            <AlertDescription className="text-error-foreground">{error}</AlertDescription>
+          </Alert>
         )}
-        {m && (m.passkeys || m.oidc.length > 0 || m.cloudflare_access) && (
+        {methods && (
           <div className="space-y-2">
             {m.passkeys && passkeysSupported() && (
-              <Button
-                variant="default"
-                className="w-full justify-center"
-                disabled={passkey.isPending}
-                onClick={() => passkey.mutate()}
-              >
-                <KeyRound className="size-4" /> Sign in with a passkey
+              <Button size="lg" className="w-full" disabled={passkey.isPending} onClick={() => passkey.mutate()}>
+                <KeyRound /> Sign in with a passkey
               </Button>
             )}
             {m.oidc.map((p) => (
-              <Button variant="outline"
-                key={p.name}
-                className="w-full justify-center"
-                disabled={oidc.isPending}
-                onClick={() => oidc.mutate(p.name)}
-              >
+              <Button size="lg" variant="outline" key={p.name} className="w-full" disabled={oidc.isPending} onClick={() => oidc.mutate(p.name)}>
                 Continue with {providerLabel(p.name)}
               </Button>
             ))}
             {m.cloudflare_access && (
-              <Button variant="outline" className="w-full justify-center" disabled={access.isPending} onClick={() => access.mutate()}>
+              <Button size="lg" variant="outline" className="w-full" disabled={access.isPending} onClick={() => access.mutate()}>
                 Continue with Cloudflare Access
               </Button>
             )}
-            {failed && <p className="text-xs text-red-400">{errorMessage(failed)}</p>}
+            {failed && <p className="text-xs text-error-foreground">{errorMessage(failed)}</p>}
           </div>
         )}
+        {methods && <Or />}
         <DeviceCode onSignedIn={signedIn} />
       </div>
-    </div>
+    </StandalonePage>
   );
 }
 
@@ -123,23 +120,25 @@ export function SignInFinish() {
     mutate();
   }, [mutate]);
   return (
-    <div className="flex h-dvh items-center justify-center">
-      <div className="w-full max-w-md space-y-4 rounded-xl border bg-card p-8">
-        {finish.isError ? (
-          <>
-            <h1 className="text-lg font-medium">Couldn't sign you in</h1>
-            <p role="alert" className="text-red-400">
-              {errorMessage(finish.error)}
-            </p>
-            <a href="/sign-in" className="text-primary">
-              Back to sign in
-            </a>
-          </>
-        ) : (
-          <p className="text-muted-foreground">Signing you in…</p>
-        )}
-      </div>
-    </div>
+    <StandalonePage>
+      {finish.isError ? (
+        <div className="space-y-5">
+          <StandaloneHeader title="Couldn't sign you in" />
+          <Alert variant="error">
+            <CircleAlert />
+            <AlertDescription className="text-error-foreground">{errorMessage(finish.error)}</AlertDescription>
+          </Alert>
+          <Button variant="outline" className="w-full" render={<a href="/sign-in" />}>
+            Back to sign in
+          </Button>
+        </div>
+      ) : (
+        <div className="space-y-5">
+          <StandaloneHeader title="Signing you in…" />
+          <Spinner size="md" tone="muted" />
+        </div>
+      )}
+    </StandalonePage>
   );
 }
 
@@ -195,32 +194,35 @@ function DeviceCode({ onSignedIn }: { onSignedIn(): void }) {
 
   return (
     <div className="space-y-3">
-      <p className="text-muted-foreground">Or approve this browser from a device that's already signed in.</p>
+      <div>
+        <p className="font-medium">Approve this browser from a signed-in device</p>
+        <p className="text-xs text-muted-foreground">In Settings → Devices & sessions there, or with anastroctl.</p>
+      </div>
       {start.isError ? (
-        <p className="text-red-400">{errorMessage(start.error)}</p>
+        <p className="text-error-foreground">{errorMessage(start.error)}</p>
       ) : !login ? (
-        <div className="h-24 animate-pulse rounded-md bg-border/60" />
+        <div className="h-20 animate-pulse rounded-xl bg-border/60" />
       ) : expired ? (
         <div className="space-y-3">
           <p className="text-muted-foreground">That code expired.</p>
-          <Button variant="default" onClick={() => start.mutate()}>
+          <Button variant="outline" className="w-full" onClick={() => start.mutate()}>
             Get a new code
           </Button>
         </div>
       ) : (
-        <div className="space-y-4">
+        <div className="space-y-3">
           <div
             data-testid="login-code"
-            className="rounded-lg border bg-background py-4 text-center font-mono text-3xl tracking-[0.3em]"
+            className="rounded-xl border bg-background py-4 text-center font-mono text-3xl tracking-[0.3em] dark:bg-input/32"
           >
             {login.code}
           </div>
-          <div className="space-y-1">
-            <p className="text-muted-foreground">Run on a signed-in device:</p>
-            <pre className="rounded-md bg-background px-3 py-2 font-mono text-xs">anastroctl sessions approve {login.code}</pre>
+          <div className="flex items-center gap-2">
+            <CodeBox className="flex-1">anastroctl sessions approve {login.code}</CodeBox>
+            <CopyButton text={`anastroctl sessions approve ${login.code}`} />
           </div>
-          <p className="text-xs text-muted-foreground">
-            Waiting for approval… The code expires at {new Date(login.expires_at).toLocaleTimeString()}.
+          <p className="flex items-center gap-2 text-xs text-muted-foreground" role="status">
+            <Spinner size="sm" /> Waiting for approval… The code expires at {new Date(login.expires_at).toLocaleTimeString()}.
           </p>
         </div>
       )}
