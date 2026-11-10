@@ -206,12 +206,19 @@ export const machineDiffQuery = (
     retry: false,
   });
 
-/** A directory's entries or a file's contents (base64) at a snapshot, which never changes. */
-export const machineFilesQuery = (id: string, fsId: string, path: string) =>
+/**
+ * A directory's entries or a file's contents (base64; the first `limit`
+ * bytes, 1 MiB by default) at a snapshot, which never changes.
+ */
+export const machineFilesQuery = (id: string, fsId: string, path: string, limit?: number) =>
   queryOptions({
-    queryKey: ["machine", id, "files", fsId, path],
+    queryKey: ["machine", id, "files", fsId, path, ...(limit ? [{ limit }] : [])],
     queryFn: () =>
-      call(api.GET("/v1/machines/{id}/files", { params: { path: { id }, query: { fs_id: fsId, ...(path ? { path } : {}) } } })),
+      call(
+        api.GET("/v1/machines/{id}/files", {
+          params: { path: { id }, query: { fs_id: fsId, ...(path ? { path } : {}), ...(limit ? { limit } : {}) } },
+        }),
+      ),
     staleTime: Infinity,
     retry: false,
   });

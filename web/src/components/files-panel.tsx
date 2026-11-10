@@ -20,6 +20,7 @@ import { errorMessage } from "@/api/client";
 import { machineFilesQuery } from "@/api/queries";
 import type { FsDirEntry, Machine } from "@/api/types";
 import { filePreviewDelimiter, parseDelimitedPreview } from "@/lib/delimited";
+import { base64Blob, MEDIA_LIMIT, type Media, mediaOf } from "@/lib/media";
 import { areAllDirectoriesExpanded, buildFileTreePathUpdates, loadedTreePaths, setAllDirectoriesExpanded } from "@/lib/file-tree";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
@@ -349,6 +350,36 @@ function DelimitedTablePreview({ name, text, delimiter }: { name: string; text: 
   );
 }
 
+/** An image, audio, video or PDF from its bytes (T3 Code's workspace media previews). */
+function MediaPreview({ media, content, name }: { media: Media; content: string; name: string }) {
+  const [url, setUrl] = useState<string>();
+  useEffect(() => {
+    const u = URL.createObjectURL(base64Blob(content, media.mime));
+    setUrl(u);
+    return () => URL.revokeObjectURL(u);
+  }, [content, media.mime]);
+  const [failed, setFailed] = useState(false);
+  if (!url) return null;
+  if (failed)
+    return (
+      <div className="flex min-h-0 flex-1 items-center justify-center px-6 text-center text-xs leading-relaxed text-destructive">
+        Unable to show this {media.kind === "pdf" ? "PDF" : media.kind}.
+      </div>
+    );
+  if (media.kind === "pdf") return <iframe title={name} src={url} className="min-h-0 w-full flex-1 border-0" />;
+  return (
+    <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-4">
+      {media.kind === "image" ? (
+        <img className="max-h-full max-w-full object-contain" src={url} alt={name} onError={() => setFailed(true)} />
+      ) : media.kind === "audio" ? (
+        <audio controls preload="metadata" src={url} aria-label={name} className="w-full max-w-xl" onError={() => setFailed(true)} />
+      ) : (
+        <video controls preload="metadata" src={url} aria-label={name} className="max-h-full max-w-full" onError={() => setFailed(true)} />
+      )}
+    </div>
+  );
+}
+
 function FilePreview({
   machine,
   fsId,
@@ -362,7 +393,8 @@ function FilePreview({
   wrap: boolean;
   rendered: boolean;
 }) {
-  const file = useQuery(machineFilesQuery(machine, fsId, path));
+  const media = mediaOf(path);
+  const file = useQuery(machineFilesQuery(machine, fsId, path, media ? MEDIA_LIMIT : undefined));
   if (file.isPending)
     return (
       <div className="flex min-h-0 flex-1 items-center justify-center text-muted-foreground">
@@ -372,6 +404,14 @@ function FilePreview({
   if (file.isError) return <FileSurfaceFailure message={file.error.message} onRetry={() => void file.refetch()} />;
   const f = file.data;
   if (f.kind === "dir") return null;
+  if (media && f.kind === "file")
+    return f.truncated ? (
+      <div className="flex min-h-0 flex-1 items-center justify-center px-6 text-center text-xs text-muted-foreground">
+        Too large to preview: {f.size.toLocaleString()} bytes, past the 16 MB a file can be read here.
+      </div>
+    ) : (
+      <MediaPreview media={media} content={f.content ?? ""} name={path} />
+    );
   const text = f.content ? decodeText(f.content) : "";
   return (
     <>

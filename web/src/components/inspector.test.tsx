@@ -479,6 +479,44 @@ test("markdown, tables and pages show rendered or as source, as you last chose f
   expect(await screen.findByRole("heading", { name: "Hello" })).toBeInTheDocument();
 });
 
+test("images, audio, video and PDFs show from their bytes, read whole; one too large says so", async () => {
+  const api = fakeApi({
+    "GET /v1/machines/:id": m,
+    "GET /v1/machines/:id/files": (c: Call): FsEntry => {
+      const path = c.query.get("path") ?? "";
+      if (!path) return { fs_id: "s2", path, kind: "dir", size: 0, mode: 0o755, mtime: "2026-11-10T00:00:00Z", entries: [] };
+      const big = path === "big.mp4";
+      return { fs_id: "s2", path, kind: "file", size: big ? 40 << 20 : 4, mode: 0o644, mtime: "2026-11-10T00:00:00Z", content: btoa("\x89PN\0"), truncated: big };
+    },
+  });
+  const blobs: Blob[] = [];
+  const revoked: string[] = [];
+  vi.stubGlobal("URL", Object.assign(class extends URL {}, {
+    createObjectURL: (b: Blob) => `blob:${blobs.push(b)}`,
+    revokeObjectURL: (u: string) => revoked.push(u),
+  }));
+  useUi.setState({ inspector: { tab: "machine" } });
+  renderInspector();
+
+  act(() => useUi.getState().inspectFile("m1", "logo.png"));
+  expect(await screen.findByRole("img", { name: "logo.png" })).toHaveAttribute("src", "blob:1");
+  expect(blobs[0].type).toBe("image/png");
+  const read = api.find("GET", "/v1/machines/m1/files").find((c) => c.query.get("path") === "logo.png");
+  expect(read?.query.get("limit")).toBe(String(16 << 20));
+
+  act(() => useUi.getState().inspectFile("m1", "song.mp3"));
+  await waitFor(() => expect(document.querySelector("audio")).toHaveAttribute("src", "blob:2"));
+  expect(revoked).toContain("blob:1");
+  act(() => useUi.getState().inspectFile("m1", "clip.webm"));
+  await waitFor(() => expect(document.querySelector("video")).toHaveAttribute("src", "blob:3"));
+  act(() => useUi.getState().inspectFile("m1", "doc.pdf"));
+  expect(await screen.findByTitle("doc.pdf")).toHaveAttribute("src", "blob:4");
+  expect(blobs.map((b) => b.type)).toEqual(["image/png", "audio/mpeg", "video/webm", "application/pdf"]);
+
+  act(() => useUi.getState().inspectFile("m1", "big.mp4"));
+  expect(await screen.findByText(/Too large to preview: 41,943,040 bytes/)).toBeInTheDocument();
+});
+
 test("the scope menu picks all changes, or goes back to following the latest turn", async () => {
   const api = fakeApi({
     "GET /v1/machines/:id": m,
