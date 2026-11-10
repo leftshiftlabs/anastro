@@ -66,6 +66,8 @@ async fn diffs_and_reads_on_the_machines_host_and_on_another() {
     let one = host.checkpoint(machine, None).await.unwrap().snapshot;
     write(vol.clone(), "a.txt", b"one\n2\n").await;
     write(vol.clone(), "b.txt", b"new\n").await;
+    until("portable", || fake.portable(&one)).await;
+    fake.state.lock().unwrap().hold_portable = true;
     let two = host.checkpoint(machine, None).await.unwrap().snapshot;
 
     let diff = |machine, patch| DiffRequest {
@@ -76,7 +78,7 @@ async fn diffs_and_reads_on_the_machines_host_and_on_another() {
         ignore_whitespace: false,
         path: None,
     };
-    // The machine's own host, before either is Portable.
+    // The machine's own host, before `two` is Portable.
     let d = host.diff(diff(Some(machine), true)).await.unwrap();
     let changes: Vec<_> = d
         .changes
@@ -119,6 +121,7 @@ async fn diffs_and_reads_on_the_machines_host_and_on_another() {
     );
     let e = other.diff(diff(None, true)).await.unwrap_err();
     assert_eq!(e.status, StatusCode::CONFLICT, "{e}");
+    fake.state.lock().unwrap().hold_portable = false;
     until("portable", || fake.portable(&two)).await;
     let d2 = other.diff(diff(None, true)).await.unwrap();
     assert_eq!(d2, d);
