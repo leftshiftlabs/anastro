@@ -37,6 +37,21 @@ test("tool results join their calls, in log order", () => {
   expect(describe(a.tools[1])).toBe("bench");
 });
 
+test("items carry when they happened: a call when its answer ended", () => {
+  const out = items([
+    { id: 1, kind: "pi.user", model: [{ role: "user", content: "hi", timestamp: 1000 }] },
+    {
+      id: 2,
+      kind: "pi.assistant",
+      model: [{ role: "assistant", content: [{ type: "toolCall", id: "c1", name: "bash", arguments: {} }], timestamp: 2000, durationMs: 500 }],
+    },
+  ]);
+  expect(out[0]).toMatchObject({ kind: "user", at: 1000 });
+  expect(out[1]).toMatchObject({ kind: "assistant", at: 2000, done: 2500 });
+  if (out[1].kind !== "assistant") throw new Error("not an assistant item");
+  expect(out[1].tools[0].at).toBe(2500);
+});
+
 test("live state streams the answer and running tool output", () => {
   const out = items(log, {
     run: {},

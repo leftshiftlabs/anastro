@@ -4,12 +4,13 @@
 import type { ApprovalData, Item, ToolCall } from "./entries";
 
 export type WorkEntry =
-  | { kind: "thinking"; id: string; entry: number; text: string; live: boolean }
+  | { kind: "thinking"; id: string; entry: number; text: string; live: boolean; at?: number }
   | { kind: "tool"; id: string; entry: number; call: ToolCall };
 
+/** `at`: when it happened, epoch ms, if the entry says. */
 export type Row =
-  | { kind: "user"; id: string; entry: number; text: string; images: string[]; files: string[] }
-  | { kind: "text"; id: string; entry: number; text: string; streaming: boolean }
+  | { kind: "user"; id: string; entry: number; text: string; images: string[]; files: string[]; at?: number }
+  | { kind: "text"; id: string; entry: number; text: string; streaming: boolean; at?: number }
   | { kind: "work"; id: string; entry: number; entries: WorkEntry[]; live: boolean }
   | { kind: "approval"; id: string; entry: number; approval: ApprovalData }
   | { kind: "decision"; id: string; entry: number; approval: ApprovalData }
@@ -32,13 +33,13 @@ export function rows(items: Item[], running: boolean): Row[] {
     switch (item.kind) {
       case "user":
         flush();
-        out.push({ kind: "user", id: `user-${item.id}`, entry: item.id, text: item.text, images: item.images ?? [], files: item.files ?? [] });
+        out.push({ kind: "user", id: `user-${item.id}`, entry: item.id, text: item.text, images: item.images ?? [], files: item.files ?? [], at: item.at });
         break;
       case "assistant": {
-        if (item.thinking) add({ kind: "thinking", id: `think-${item.id}`, entry: item.id, text: item.thinking, live: !!item.streaming && !item.text && item.tools.length === 0 });
+        if (item.thinking) add({ kind: "thinking", id: `think-${item.id}`, entry: item.id, text: item.thinking, live: !!item.streaming && !item.text && item.tools.length === 0, at: item.at });
         if (item.text) {
           flush();
-          out.push({ kind: "text", id: `text-${item.id}`, entry: item.id, text: item.text, streaming: !!item.streaming });
+          out.push({ kind: "text", id: `text-${item.id}`, entry: item.id, text: item.text, streaming: !!item.streaming, at: item.done });
         }
         for (const call of item.tools) add({ kind: "tool", id: `tool-${call.callId}`, entry: item.id, call });
         break;
@@ -78,6 +79,11 @@ export function summary(entries: WorkEntry[]): string {
   if (parts.length === 0) return thoughts > 1 ? `Thought ${thoughts} times` : "Thought";
   const [first, ...rest] = parts;
   return [first, ...rest.map((p) => p[0].toLowerCase() + p.slice(1))].join(", ");
+}
+
+/** When a work entry happened: a thought when its answer started, a call when the model made it. */
+export function at(e: WorkEntry): number | undefined {
+  return e.kind === "thinking" ? e.at : e.call.at;
 }
 
 export function failed(e: WorkEntry): boolean {

@@ -23,6 +23,10 @@ type Message = {
   toolName?: string;
   isError?: boolean;
   details?: unknown;
+  /** Epoch ms: when it was sent, or for an answer when its request started. */
+  timestamp?: number;
+  /** An answer's time from `timestamp` to its end. */
+  durationMs?: number;
 };
 
 /** What a committing `bash` returns (§14.3). */
@@ -37,6 +41,8 @@ export type ToolCall = {
   callId: string;
   name: string;
   args: Record<string, unknown>;
+  /** When the model made the call (its answer ended), epoch ms. */
+  at?: number;
   result?: { entry: number; isError: boolean; text: string; details?: unknown };
   /** Output so far, while it runs. */
   live?: { status: string; output?: string };
@@ -51,8 +57,9 @@ export type ApprovalData = {
 };
 
 export type Item =
-  | { kind: "user"; id: number; text: string; images?: string[]; files?: string[] }
-  | { kind: "assistant"; id: number; text: string; thinking: string; tools: ToolCall[]; streaming?: boolean }
+  | { kind: "user"; id: number; text: string; images?: string[]; files?: string[]; at?: number }
+  /** `at`: when its request started; `done`: when it ended. */
+  | { kind: "assistant"; id: number; text: string; thinking: string; tools: ToolCall[]; streaming?: boolean; at?: number; done?: number }
   | { kind: "approval"; id: number; approval: ApprovalData }
   | { kind: "decision"; id: number; approval: ApprovalData }
   | { kind: "note"; id: number; text: string };
@@ -115,10 +122,11 @@ export function items(entries: RawEntry[], live?: Live): Item[] {
     const m = e.model?.[0];
     switch (e.kind) {
       case "pi.user":
-        out.push({ kind: "user", id: e.id, ...user(m?.content) });
+        out.push({ kind: "user", id: e.id, ...user(m?.content), at: m?.timestamp });
         break;
       case "pi.assistant": {
-        const tools = m ? calls(m.content) : [];
+        const done = m?.timestamp !== undefined ? m.timestamp + (m.durationMs ?? 0) : undefined;
+        const tools = m ? calls(m.content).map((t) => ({ ...t, at: done })) : [];
         for (const t of tools) byCall.set(t.callId, t);
         out.push({
           kind: "assistant",
@@ -126,6 +134,8 @@ export function items(entries: RawEntry[], live?: Live): Item[] {
           text: text(m?.content),
           thinking: m ? thinking(m.content) : "",
           tools,
+          at: m?.timestamp,
+          done,
         });
         break;
       }
@@ -165,6 +175,7 @@ export function items(entries: RawEntry[], live?: Live): Item[] {
       thinking: thinking(partial.content),
       tools: calls(partial.content),
       streaming: true,
+      at: partial.timestamp,
     };
     // A failed attempt leaves an empty partial: nothing to show until text arrives.
     if (streaming.text || streaming.thinking || streaming.tools.length > 0) out.push(streaming);

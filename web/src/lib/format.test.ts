@@ -1,0 +1,24 @@
+import { expect, test } from "vitest";
+import { fullStamp, stamp } from "./format";
+
+const clock = (d: Date) => d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+
+test("a stamp says the time, and the day once it isn't today", () => {
+  const now = new Date(2026, 10, 10, 16, 0).getTime();
+  const today = new Date(2026, 10, 10, 9, 5);
+  const yesterday = new Date(2026, 10, 9, 9, 5);
+  const earlier = new Date(2026, 10, 3, 9, 5);
+  const lastYear = new Date(2025, 10, 3, 9, 5);
+  expect(stamp(today.getTime(), now)).toBe(clock(today));
+  expect(stamp(yesterday.getTime(), now)).toBe(`yesterday at ${clock(yesterday)}`);
+  expect(stamp(earlier.getTime(), now)).toBe(`${earlier.toLocaleDateString(undefined, { month: "numeric", day: "numeric" })} ${clock(earlier)}`);
+  expect(stamp(lastYear.getTime(), now)).toContain("2025");
+});
+
+test("the full stamp spells out the date", () => {
+  const at = (day: number) => new Date(2026, 10, day, 9, 5);
+  expect(fullStamp(at(3).getTime())).toBe(`${clock(at(3))}, 3rd November 2026`);
+  expect(fullStamp(at(1).getTime())).toMatch(/, 1st November 2026$/);
+  expect(fullStamp(at(12).getTime())).toMatch(/, 12th November 2026$/);
+  expect(fullStamp(at(22).getTime())).toMatch(/, 22nd November 2026$/);
+});

@@ -18,7 +18,8 @@ import {
 import { type KeyboardEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Approval } from "@/api/types";
 import { bashDetails, type ToolCall } from "@/lib/entries";
-import { type Row, summary, type WorkEntry, failed } from "@/lib/turns";
+import { fullStamp, stamp } from "@/lib/format";
+import { at, type Row, summary, type WorkEntry, failed } from "@/lib/turns";
 import { cn } from "@/lib/utils";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -164,7 +165,7 @@ function RowView({
       return (
         <div className="min-w-0 px-1 py-0.5">
           <Markdown text={row.text} streaming={row.streaming} />
-          {!row.streaming && <AnswerActions text={row.text} entry={row.entry} actions={actions} />}
+          {!row.streaming && <AnswerActions text={row.text} entry={row.entry} at={row.at} actions={actions} />}
         </div>
       );
     case "work":
@@ -232,20 +233,49 @@ function UserMessage({ row, actions }: { row: Extract<Row, { kind: "user" }>; ac
           {row.text}
         </div>
       )}
-      <div className="flex items-center gap-0.5 pe-1 opacity-0 transition-opacity duration-200 group-hover:opacity-100 focus-within:opacity-100">
-        <EntryButtons entry={row.entry} actions={actions} />
-        <CopyButton text={row.text} />
+      <div className="flex items-center gap-2 pe-1 opacity-0 transition-opacity duration-200 group-hover:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100">
+        {row.at !== undefined && <Stamp at={row.at} />}
+        <div className="flex items-center gap-0.5">
+          <EntryButtons entry={row.entry} actions={actions} />
+          <CopyButton text={row.text} />
+        </div>
       </div>
     </div>
   );
 }
 
-function AnswerActions({ text, entry, actions }: { text: string; entry: number; actions: EntryActions }) {
+function AnswerActions({ text, entry, at, actions }: { text: string; entry: number; at?: number; actions: EntryActions }) {
   return (
-    <div className="mt-1 flex items-center gap-0.5 opacity-0 transition-opacity duration-200 group-hover/row:opacity-100 focus-within:opacity-100">
-      <CopyButton text={text} />
-      <EntryButtons entry={entry} actions={actions} />
+    <div className="mt-1 flex items-center gap-2 opacity-0 transition-opacity duration-200 group-hover/row:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100">
+      <div className="flex items-center gap-0.5">
+        <CopyButton text={text} />
+        <EntryButtons entry={entry} actions={actions} />
+      </div>
+      {at !== undefined && <Stamp at={at} />}
     </div>
+  );
+}
+
+/** When a row happened, with the full date in a tooltip (T3 Code's timestamps). */
+function Stamp({ at, className }: { at: number; className?: string }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger render={<span className={cn("text-xs text-muted-foreground tabular-nums", className)} />}>
+        {stamp(at)}
+      </TooltipTrigger>
+      <TooltipPopup>{fullStamp(at)}</TooltipPopup>
+    </Tooltip>
+  );
+}
+
+/** A work row's stamp: out of the way until you hover or focus the row. */
+function RowStamp({ at }: { at: number | undefined }) {
+  if (at === undefined) return null;
+  return (
+    <Stamp
+      at={at}
+      className="pointer-events-none absolute me-1 shrink-0 rounded-md whitespace-nowrap opacity-0 group-hover/timeline-row:pointer-events-auto group-hover/timeline-row:static group-hover/timeline-row:opacity-100 group-focus-within/timeline-row:pointer-events-auto group-focus-within/timeline-row:static group-focus-within/timeline-row:opacity-100"
+    />
   );
 }
 
@@ -332,6 +362,7 @@ function WorkGroup({ row, openDiff }: { row: Extract<Row, { kind: "work" }>; ope
               {anyFailed && <XIcon className="size-3 shrink-0 text-tool-error-icon" aria-label="a call failed" />}
             </span>
           }
+          trailing={<RowStamp at={at(row.entries[0])} />}
         />
       )}
       {open && (
@@ -356,6 +387,7 @@ function WorkEntryRow({ entry, live, openDiff }: { entry: WorkEntry; live: boole
         {...disclosure(open, setOpen, label)}
         icon={<BrainIcon className={cn("size-4 stroke-2", live ? "text-foreground" : "text-icon-muted")} />}
         label={<span className={cn("block truncate", entry.live && "live-tool-shine")}>{label}</span>}
+        trailing={<RowStamp at={entry.at} />}
       >
         {open && (
           <WorkLogDetails>
@@ -397,6 +429,7 @@ function WorkEntryRow({ entry, live, openDiff }: { entry: WorkEntry; live: boole
             </Button>
           )}
           {bad && !bash && <XIcon className="size-3 text-tool-error-icon" aria-label="failed" />}
+          <RowStamp at={call.at} />
         </span>
       }
     >

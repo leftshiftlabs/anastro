@@ -36,3 +36,33 @@ export function bytes(n: number): string {
 export function short(id: string | null | undefined, n = 8): string {
   return id ? id.slice(0, n) : "—";
 }
+
+const clock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const monthDay = new Intl.DateTimeFormat(undefined, { month: "numeric", day: "numeric" });
+const monthDayYear = new Intl.DateTimeFormat(undefined, { month: "numeric", day: "numeric", year: "numeric" });
+// English, like the ordinal: a localized month would read "4th Juni 2026".
+const monthName = new Intl.DateTimeFormat("en-US", { month: "long" });
+
+/** When a chat row happened, as T3 Code labels it: `9:05 AM`, `yesterday at 9:05 AM`, `11/3 9:05 AM`. */
+export function stamp(t: number, now = Date.now()): string {
+  const date = new Date(t);
+  const today = new Date(now);
+  const time = clock.format(date);
+  // Round so DST's 23 and 25 hour days still count as whole days.
+  const days = Math.round(
+    (new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime() -
+      new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()) /
+      86_400_000,
+  );
+  if (days <= 0) return time;
+  if (days === 1) return `yesterday at ${time}`;
+  return `${(date.getFullYear() === today.getFullYear() ? monthDay : monthDayYear).format(date)} ${time}`;
+}
+
+/** A stamp's tooltip: `9:05 AM, 3rd November 2026`. */
+export function fullStamp(t: number): string {
+  const date = new Date(t);
+  const day = date.getDate();
+  const suffix = day % 100 >= 11 && day % 100 <= 13 ? "th" : (["th", "st", "nd", "rd"][day % 10] ?? "th");
+  return `${clock.format(date)}, ${day}${suffix} ${monthName.format(date)} ${date.getFullYear()}`;
+}
