@@ -1,16 +1,23 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
+import { useUi } from "@/lib/store";
 import { Terminal, terminalUrl } from "./terminal";
 
 // xterm needs a canvas; the test drives a stand-in with the same surface.
 const term = vi.hoisted(() => ({
   written: [] as unknown[],
   data: undefined as ((d: string) => void) | undefined,
+  created: undefined as Record<string, unknown> | undefined,
+  options: {} as Record<string, unknown>,
 }));
 vi.mock("@xterm/xterm", () => ({
   Terminal: class {
     rows = 30;
     cols = 100;
+    options = term.options;
+    constructor(options: Record<string, unknown>) {
+      term.created = options;
+    }
     loadAddon() {}
     open() {}
     focus() {}
@@ -53,6 +60,7 @@ class FakeSocket {
 
 beforeEach(() => {
   term.written = [];
+  term.options = {};
   vi.stubGlobal("WebSocket", FakeSocket);
 });
 
@@ -79,6 +87,16 @@ test("connects on the page's origin, resizes, types and prints", async () => {
   act(() => ws.close());
   fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
   expect(FakeSocket.last).not.toBe(ws);
+});
+
+test("draws in the --terminal-* colors and follows the app's theme", async () => {
+  useUi.setState({ theme: "dark" });
+  render(<Terminal machine="m1" />);
+  expect(term.created).toMatchObject({ fontSize: 12, cursorBlink: true });
+  // jsdom has no canvas to resolve CSS colors: the dark fallbacks.
+  expect((term.created?.theme as Record<string, string>).background).toBe("rgb(0, 0, 0)");
+  act(() => useUi.setState({ theme: "light" }));
+  await waitFor(() => expect((term.options.theme as Record<string, string> | undefined)?.background).toBe("rgb(252, 252, 252)"));
 });
 
 test("uses wss behind HTTPS", () => {

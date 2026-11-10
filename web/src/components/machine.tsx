@@ -1,10 +1,13 @@
-import { Hexagon, Pause, Play, SquareTerminal, Trash2, Unlink } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
+import { FileDiff, Hexagon, Pause, Play, SquareTerminal, Trash2, Unlink } from "lucide-react";
 import { useMachineAction } from "@/api/machines";
+import { machineHistoryQuery } from "@/api/queries";
 import type { Machine } from "@/api/types";
 import { bytes, duration, ago, short } from "@/lib/format";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { MachineDot, machineState, resuming } from "./state";
+import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 
 const live = (m: Machine) => m.state !== "destroying" && m.state !== "destroyed" && m.desired_state !== "destroyed";
@@ -55,7 +58,7 @@ export function MachineChip({ machine: m }: { machine: Machine }) {
   return (
     <button
       type="button"
-      onClick={() => inspect(inspector.tab === "term" ? "term" : "machine", m.id)}
+      onClick={() => inspect(inspector.tab, m.id)}
       className={cn(
         "flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs hover:bg-accent",
         selected && "border-primary",
@@ -82,43 +85,114 @@ export function ResumingBanner({ machines }: { machines: Machine[] }) {
   );
 }
 
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
+/** A label and its value, as T3 Code's settings rows lay them out. */
+function Row({ label, children, mono }: { label: string; children: React.ReactNode; mono?: boolean }) {
   return (
-    <>
-      <dt className="text-muted-foreground">{label}</dt>
-      <dd className="truncate">{children}</dd>
-    </>
+    <div data-slot="settings-row" className="flex min-h-9 items-center justify-between gap-4 px-3 py-2 text-xs">
+      <dt className="shrink-0 text-muted-foreground">{label}</dt>
+      <dd className={cn("min-w-0 truncate text-right text-foreground", mono && "font-mono text-2xs")}>{children}</dd>
+    </div>
   );
 }
 
+const GROUP =
+  "relative overflow-visible rounded-xl border border-border/60 bg-card/40 text-foreground shadow-xs/5 [&>*+*]:border-t [&>*+*]:border-border/50";
+
+/** T3 Code's settings group: a titled card of divided rows. */
+function Group({ title, children, list }: { title: string; children: React.ReactNode; list?: boolean }) {
+  return (
+    <section className="space-y-1.5" aria-label={title}>
+      <h3 className="px-1 font-medium text-muted-foreground text-xs">{title}</h3>
+      {list ? (
+        <ul data-slot="settings-group" className={GROUP}>
+          {children}
+        </ul>
+      ) : (
+        <dl data-slot="settings-group" className={GROUP}>
+          {children}
+        </dl>
+      )}
+    </section>
+  );
+}
+
+/** Its snapshots, newest first; each opens its change in the Diff tab. */
+function Snapshots({ machine: m }: { machine: Machine }) {
+  const history = useQuery({ ...machineHistoryQuery(m.id, m.head), enabled: !!m.workspace });
+  const inspectDiff = useUi((s) => s.inspectDiff);
+  const list = (history.data ?? []).slice(0, 8);
+  if (!m.workspace || list.length === 0) return null;
+  return (
+    <Group title="Snapshots" list>
+      {list.map((s) => (
+        <li key={s.fs_id}>
+          <button
+            type="button"
+            disabled={!s.parent}
+            aria-label={`Diff snapshot ${short(s.fs_id, 12)}`}
+            onClick={() => s.parent && inspectDiff(m.id, { from: s.parent, to: s.fs_id })}
+            className="flex h-9 w-full cursor-pointer items-center gap-2 px-3 text-left text-xs first:rounded-t-xl hover:bg-accent/60 disabled:cursor-default disabled:hover:bg-transparent"
+          >
+            <FileDiff className="size-3.5 shrink-0 text-muted-foreground" />
+            <span className="min-w-0 flex-1 truncate font-mono text-2xs">{short(s.fs_id, 16)}</span>
+            {s.head && (
+              <Badge variant="info" size="sm">
+                head
+              </Badge>
+            )}
+            <span className="shrink-0 tabular-nums text-muted-foreground">
+              {s.committed_at ? ago(s.committed_at) : s.state}
+            </span>
+          </button>
+        </li>
+      ))}
+    </Group>
+  );
+}
+
+/** The Machine tab: what a machine is and where it runs, with its actions (§15.3). */
 export function MachineDetails({ machine: m, names }: { machine: Machine; names?: Map<string, string> }) {
   const who = (id: string) => names?.get(id) ?? short(id);
   return (
-    <div className="space-y-3 p-3">
-      <div className="flex items-center gap-2">
-        <MachineDot state={m.state} />
-        <span className="font-medium">{m.name}</span>
-        <span className="text-xs text-muted-foreground">{machineState(m)}</span>
+    <div className="space-y-5 px-4 pt-1 pb-6">
+      <div className="space-y-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <MachineDot state={m.state} />
+          <h2 className="min-w-0 truncate font-semibold text-base text-foreground">{m.name}</h2>
+          <span className="shrink-0 text-muted-foreground text-xs">{machineState(m)}</span>
+        </div>
+        {m.error && (
+          <p className="rounded-lg border border-destructive/32 bg-error-surface px-3 py-2 text-error-foreground text-xs">
+            {m.error}
+          </p>
+        )}
+        <MachineActions machine={m} />
       </div>
-      {m.error && <p className="rounded border border-red-500/40 p-2 text-xs text-red-300">{m.error}</p>}
-      <MachineActions machine={m} />
-      <dl className="grid grid-cols-[7rem_1fr] gap-x-2 gap-y-1 text-xs">
-        <Field label="Host">{m.node ?? "—"}</Field>
-        <Field label="Environment">{m.environment.kind === "nix" ? m.environment.flake : "base"}</Field>
-        <Field label="Resources">
+      <Group title="Details">
+        <Row label="Host">{m.node ?? "—"}</Row>
+        <Row label="Environment">{m.environment.kind === "nix" ? m.environment.flake : "base"}</Row>
+        <Row label="Resources">
           {m.resources.cpus} CPU · {bytes(m.resources.memory_bytes)} · {bytes(m.resources.disk_bytes)}
-        </Field>
-        <Field label="Owner">{who(m.owner)}</Field>
-        <Field label="Created by">
+        </Row>
+        <Row label="Address">{m.ip ?? "—"}</Row>
+        <Row label="Last activity">{ago(m.last_activity)}</Row>
+        <Row label="Running for">{m.state === "running" ? duration(m.running_since) : "—"}</Row>
+      </Group>
+      <Group title="Ownership">
+        <Row label="Owner">{who(m.owner)}</Row>
+        <Row label="Created by">
           {m.created_by.kind.replace("_", " ")} {m.created_by.kind === "user" ? who(m.created_by.id) : short(m.created_by.id)}
-        </Field>
-        <Field label="Address">{m.ip ?? "—"}</Field>
-        <Field label="Last activity">{ago(m.last_activity)}</Field>
-        <Field label="Running for">{m.state === "running" ? duration(m.running_since) : "—"}</Field>
-        <Field label="ID">
-          <span className="font-mono">{m.id}</span>
-        </Field>
-      </dl>
+        </Row>
+      </Group>
+      <Snapshots machine={m} />
+      <Group title="Identifiers">
+        <Row label="ID" mono>
+          {m.id}
+        </Row>
+        <Row label="Head" mono>
+          {m.head ?? "—"}
+        </Row>
+      </Group>
     </div>
   );
 }

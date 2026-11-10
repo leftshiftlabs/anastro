@@ -1,8 +1,9 @@
 # Third-party notices
 
 The UI's look, tokens and several components (`src/components/ui/*`, the chat
-timeline, composer and right panel) are adapted from T3 Code
-(https://github.com/pingdotgg/t3code), under the MIT License:
+timeline, composer and right panel: its tabs, diff, file browser and terminal)
+are adapted from T3 Code (https://github.com/pingdotgg/t3code), under the MIT
+License:
 
 MIT License
 

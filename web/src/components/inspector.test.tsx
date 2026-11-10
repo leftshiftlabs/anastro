@@ -1,0 +1,210 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { beforeEach, expect, test, vi } from "vitest";
+import type { FsDiff, FsEntry, MachineSnapshot } from "@/api/types";
+import { useUi } from "@/lib/store";
+import { type Call, fakeApi, machine } from "@/test/fake-api";
+import { Inspector, useInspectorShortcuts } from "./inspector";
+import { TooltipProvider } from "./ui/tooltip";
+
+vi.mock("@pierre/diffs/react", () => import("@/test/pierre").then((m) => m.diffsReact));
+vi.mock("@pierre/diffs/worker/worker.js?worker", () => import("@/test/pierre").then((m) => m.diffsWorker));
+vi.mock("@pierre/trees/react", () => import("@/test/pierre").then((m) => m.treesReact));
+
+function Harness() {
+  useInspectorShortcuts();
+  const open = useUi((s) => s.panel.open);
+  return open ? <Inspector /> : <input aria-label="composer" />;
+}
+
+function renderInspector() {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <TooltipProvider>
+        <Harness />
+        <input aria-label="elsewhere" />
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
+}
+
+const entry = (id: number, kind: string, model: unknown[]) => ({ conversation_id: 1, entry: { id, kind, model } });
+const call = (id: number, callId: string, command: string) =>
+  entry(id, "pi.assistant", [{ role: "assistant", content: [{ type: "toolCall", id: callId, name: "bash", arguments: { machine: "auth-repro", command } }] }]);
+const result = (id: number, callId: string, before: string, after: string) =>
+  entry(id, "pi.tool-result", [{ role: "toolResult", toolCallId: callId, toolName: "bash", content: [], details: { exit_code: 0, fs_before: before, fs_after: after } }]);
+const log = {
+  entries: [
+    result(6, "c2", "s1", "s2"),
+    call(5, "c2", "sed -i s/a/b/ auth.ts"),
+    entry(4, "pi.user", [{ role: "user", content: "fix it" }]),
+    result(3, "c1", "s0", "s1"),
+    call(2, "c1", "pnpm test"),
+    entry(1, "pi.user", [{ role: "user", content: "reproduce" }]),
+  ],
+  next_before: null,
+  next_after: null,
+};
+const history: MachineSnapshot[] = [
+  { fs_id: "s2", parent: "s1", head: true, state: "portable", committed_at: new Date().toISOString() },
+  { fs_id: "s1", parent: "s0", head: false, state: "portable" },
+  { fs_id: "s0", parent: null, head: false, state: "portable" },
+];
+const fsDiff = (from: string, to: string): FsDiff => ({
+  from,
+  to,
+  changes: [
+    { path: "auth.ts", change: "modified", kind: "file", content: true, mode_before: 0o644, mode_after: 0o644 },
+    { path: "notes/new.md", change: "added", kind: "file", content: true, mode_after: 0o644 },
+  ],
+  diff: "--- a/auth.ts\n+++ b/auth.ts\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/notes/new.md\n@@ -0,0 +1 @@\n+hello\n",
+});
+const m = machine({ head: "s2", workspace: "w1" });
+
+beforeEach(() => {
+  useUi.setState({ panel: { open: true, width: 540 }, diff: undefined, files: {}, diffPrefs: { layout: "stacked", wrap: false, tree: false } });
+});
+
+test("with no machine, the tabs and an empty state that opens them", async () => {
+  useUi.setState({ inspector: { tab: "machine" } });
+  renderInspector();
+  expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["Diff", "Files", "Terminal", "Machine"]);
+  expect(screen.getByRole("tab", { name: "Machine" })).toHaveAttribute("aria-selected", "true");
+  expect(screen.getByText("Open a surface")).toBeInTheDocument();
+  fireEvent.click(within(screen.getByLabelText("Open a surface")).getByRole("button", { name: /Files/ }));
+  expect(useUi.getState().inspector.tab).toBe("files");
+  fireEvent.keyDown(window, { key: "t", code: "KeyT" });
+  expect(useUi.getState().inspector.tab).toBe("term");
+});
+
+test("mod+D opens the diff, mod+J the terminal, mod+Alt+B hides and shows the panel; not while typing", () => {
+  useUi.setState({ inspector: { tab: "machine" } });
+  renderInspector();
+  fireEvent.keyDown(window, { key: "d", code: "KeyD", metaKey: true });
+  expect(useUi.getState().inspector.tab).toBe("diff");
+  fireEvent.keyDown(window, { key: "j", code: "KeyJ", ctrlKey: true });
+  expect(useUi.getState().inspector.tab).toBe("term");
+  fireEvent.keyDown(screen.getByLabelText("elsewhere"), { key: "d", code: "KeyD", metaKey: true });
+  expect(useUi.getState().inspector.tab).toBe("term");
+  fireEvent.keyDown(window, { key: "∫", code: "KeyB", metaKey: true, altKey: true });
+  expect(useUi.getState().panel.open).toBe(false);
+  fireEvent.keyDown(window, { key: "d", code: "KeyD", metaKey: true });
+  expect(useUi.getState().panel.open).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Toggle right panel" }));
+  expect(useUi.getState().panel.open).toBe(false);
+});
+
+test("the diff of the latest turn, from the thread's calls on the machine", async () => {
+  const api = fakeApi({
+    "GET /v1/machines/:id": m,
+    "GET /v1/threads/:id/entries": log,
+    "GET /v1/machines/:id/history": history,
+    "GET /v1/machines/:id/diff": (c: Call) => fsDiff(c.query.get("from")!, c.query.get("to") ?? "s2"),
+  });
+  useUi.setState({ inspector: { tab: "diff", machine: "m1" } });
+  renderInspector();
+  expect(await screen.findByRole("button", { name: "Diff scope: Latest turn" })).toBeInTheDocument();
+  await waitFor(() => expect(screen.getAllByTestId("diff-file")).toHaveLength(2));
+  expect(api.find("GET", "/v1/machines/m1/diff").map((c) => c.query.toString())).toEqual(["from=s1&to=s2"]);
+  expect(screen.getByRole("group", { name: "2 additions, 1 deletions" })).toHaveTextContent("+2-1");
+  expect(screen.getAllByTestId("diff-file").map((f) => f.querySelector("[data-title]")?.textContent)).toEqual(["auth.ts", "notes/new.md"]);
+  expect(screen.getAllByTestId("diff-file")[1].querySelector("[data-change-type]")).toHaveTextContent("new");
+
+  // Collapse one file, then all, then expand them again.
+  fireEvent.click(screen.getByRole("button", { name: "Collapse auth.ts" }));
+  expect(screen.getAllByTestId("diff-body")).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "Collapse all files" }));
+  expect(screen.queryAllByTestId("diff-body")).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", { name: "Expand all files" }));
+  expect(screen.getAllByTestId("diff-body")).toHaveLength(2);
+
+  // Split, wrapped, with the file tree.
+  fireEvent.click(screen.getByRole("button", { name: "Split diff view" }));
+  fireEvent.click(screen.getByRole("button", { name: "Enable diff line wrapping" }));
+  expect(screen.getByTestId("code-view")).toHaveAttribute("data-diff-style", "split");
+  expect(screen.getByTestId("code-view")).toHaveAttribute("data-overflow", "wrap");
+  fireEvent.click(screen.getByRole("button", { name: "Show file tree" }));
+  const tree = screen.getByRole("tree", { name: "Latest turn files" });
+  expect(within(tree).getAllByRole("treeitem").map((t) => t.textContent)).toEqual(["auth.ts", "notes/new.md"]);
+  expect(useUi.getState().diffPrefs).toEqual({ layout: "split", wrap: true, tree: true });
+});
+
+test("the chat opens a call's diff; a file title opens it in Files", async () => {
+  const api = fakeApi({
+    "GET /v1/machines/:id": m,
+    "GET /v1/threads/:id/entries": log,
+    "GET /v1/machines/:id/history": history,
+    "GET /v1/machines/:id/diff": (c: Call) => fsDiff(c.query.get("from")!, c.query.get("to") ?? "s2"),
+    "GET /v1/machines/:id/files": (c: Call): FsEntry =>
+      c.query.get("path")
+        ? { fs_id: "s2", path: "auth.ts", kind: "file", size: 2, mode: 0o644, mtime: "2026-11-10T00:00:00Z", content: btoa("b\n") }
+        : { fs_id: "s2", path: "", kind: "dir", size: 0, mode: 0o755, mtime: "2026-11-10T00:00:00Z", entries: [{ name: "auth.ts", kind: "file", size: 2 }] },
+  });
+  useUi.setState({ inspector: { tab: "machine" } });
+  renderInspector();
+  act(() => useUi.getState().inspectDiff("m1", { from: "s0", to: "s1" }));
+  expect(await screen.findByRole("button", { name: "Diff scope: Turn 1" })).toBeInTheDocument();
+  await waitFor(() => expect(api.find("GET", "/v1/machines/m1/diff").map((c) => c.query.get("from"))).toEqual(["s0"]));
+  fireEvent.click(await screen.findByText("auth.ts", { selector: "[data-title]" }));
+  expect(useUi.getState().inspector.tab).toBe("files");
+  expect(await screen.findByTestId("source-preview")).toHaveTextContent("b");
+  expect(screen.getByRole("navigation", { name: "File path" })).toHaveTextContent("auth-reproauth.ts");
+});
+
+test("Files lists a directory as it's opened, and shows a file", async () => {
+  const dir = (path: string, entries: FsEntry["entries"]): FsEntry => ({ fs_id: "s2", path, kind: "dir", size: 0, mode: 0o755, mtime: "2026-11-10T00:00:00Z", entries });
+  const api = fakeApi({
+    "GET /v1/machines/:id": m,
+    "GET /v1/machines/:id/files": (c: Call): FsEntry => {
+      const path = c.query.get("path") ?? "";
+      if (path === "") return dir("", [{ name: "src", kind: "dir", size: 0 }, { name: "README.md", kind: "file", size: 6 }]);
+      if (path === "src") return dir("src", [{ name: "main.rs", kind: "file", size: 12 }]);
+      if (path === "src/main.rs")
+        return { fs_id: "s2", path, kind: "file", size: 12, mode: 0o644, mtime: "2026-11-10T00:00:00Z", content: btoa("fn main() {}"), truncated: false };
+      return { fs_id: "s2", path, kind: "file", size: 3, mode: 0o644, mtime: "2026-11-10T00:00:00Z", content: btoa("\0\x01\x02") };
+    },
+  });
+  useUi.setState({ inspector: { tab: "files", machine: "m1" } });
+  renderInspector();
+  const tree = await screen.findByRole("tree", { name: "auth-repro files" });
+  await waitFor(() => expect(within(tree).getAllByRole("treeitem").map((t) => t.textContent)).toEqual(["README.md", "src/"]));
+  fireEvent.click(within(tree).getByText("src/"));
+  await waitFor(() => expect(within(tree).getByText("src/main.rs")).toBeInTheDocument());
+  fireEvent.click(within(tree).getByText("src/main.rs"));
+  expect(await screen.findByTestId("source-preview")).toHaveTextContent("fn main() {}");
+  expect(useUi.getState().files.m1).toBe("src/main.rs");
+  expect(api.find("GET", "/v1/machines/m1/files").every((c) => c.query.get("fs_id") === "s2")).toBe(true);
+
+  fireEvent.click(within(tree).getByText("README.md"));
+  expect(await screen.findByText("Binary file, 3 bytes.")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "auth-repro" }));
+  expect(useUi.getState().files.m1).toBeUndefined();
+});
+
+test("the scope menu picks all changes, or goes back to following the latest turn", async () => {
+  const api = fakeApi({
+    "GET /v1/machines/:id": m,
+    "GET /v1/threads/:id/entries": log,
+    "GET /v1/machines/:id/history": history,
+    "GET /v1/machines/:id/diff": (c: Call) => fsDiff(c.query.get("from")!, c.query.get("to") ?? "s2"),
+  });
+  useUi.setState({ inspector: { tab: "diff", machine: "m1" } });
+  renderInspector();
+  fireEvent.click(await screen.findByRole("button", { name: "Diff scope: Latest turn" }));
+  fireEvent.click(await screen.findByRole("menuitemradio", { name: "All changes" }));
+  expect(await screen.findByRole("button", { name: "Diff scope: All changes" })).toBeInTheDocument();
+  expect(useUi.getState().diff).toEqual({ machine: "m1", from: "s0", to: undefined });
+  await waitFor(() => expect(api.find("GET", "/v1/machines/m1/diff").at(-1)?.query.toString()).toBe("from=s0"));
+  fireEvent.click(screen.getByRole("button", { name: "Diff scope: All changes" }));
+  fireEvent.click(await screen.findByRole("menuitemradio", { name: "Latest turn" }));
+  expect(await screen.findByRole("button", { name: "Diff scope: Latest turn" })).toBeInTheDocument();
+  expect(useUi.getState().diff).toBeUndefined();
+});
+
+test("a machine without a workspace has nothing to diff", async () => {
+  fakeApi({ "GET /v1/machines/:id": machine({ workspace: null, head: null }) });
+  useUi.setState({ inspector: { tab: "diff", machine: "m1" } });
+  renderInspector();
+  expect(await screen.findByText(/keeps its files on its host/)).toBeInTheDocument();
+});

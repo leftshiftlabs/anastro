@@ -2,7 +2,7 @@ import { Outlet } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
-import { Inspector } from "./inspector";
+import { Inspector, useInspectorShortcuts } from "./inspector";
 import { Notices, notify } from "./notices";
 import { Sidebar } from "./sidebar";
 import { StepUpPrompt } from "./step-up";
@@ -26,6 +26,7 @@ const MIN_CHAT = 360;
 // Three-panel layout (§15.2): navigation, conversation, inspector.
 export function Shell() {
   useAuthError();
+  useInspectorShortcuts();
   const panel = useUi((s) => s.panel);
   return (
     <TooltipProvider delay={400}>
@@ -53,6 +54,7 @@ function RightPanel({ width }: { width: number }) {
       className="relative flex h-full shrink-0 flex-col border-l bg-background"
       style={{ width: Math.min(width, max()) }}
       aria-label="Inspector"
+      data-preview-panel-mode="inline"
     >
       <div
         role="separator"

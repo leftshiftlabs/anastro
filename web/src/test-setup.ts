@@ -7,5 +7,5 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   localStorage.clear();
-  useUi.setState({ org: undefined, inspector: { tab: "machine" }, drafts: {} });
+  useUi.setState({ org: undefined, inspector: { tab: "machine" }, diff: undefined, files: {}, drafts: {} });
 });
