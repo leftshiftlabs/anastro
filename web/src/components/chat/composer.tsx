@@ -330,6 +330,7 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (e.key.toLowerCase() !== "s" || !(isMac ? e.metaKey : e.ctrlKey) || e.shiftKey || e.altKey) return;
+      if (e.target instanceof Element && e.target.closest(".xterm")) return;
       // Always the stash's, so the browser's save dialog never opens.
       e.preventDefault();
       e.stopPropagation();
