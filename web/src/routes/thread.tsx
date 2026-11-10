@@ -456,6 +456,9 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
                 : undefined
             }
             onEditQueued={() => queue.current?.editLatest(false) ?? false}
+            onResume={
+              t.status === "failed" ? () => call(api.POST("/v1/threads/{id}/retry", { params: { path: { id: threadId } } })).then(refresh) : undefined
+            }
             banners={
               <>
                 <QueuedMessages

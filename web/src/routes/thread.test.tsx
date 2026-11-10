@@ -553,6 +553,35 @@ test("double-clicking the title, or Rename thread, renames it: Enter saves, Esca
   expect(await screen.findByRole("button", { name: "Thread actions for Auth flake, found" })).toBeInTheDocument();
 });
 
+test("a stopped or failed thread resumes from the composer's button, until you type", async () => {
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/threads/:id": thread({ status: "failed" }, { run_failure: "aborted" }),
+    "GET /v1/threads/:id/entries": entries,
+    "GET /v1/machines": [],
+    "POST /v1/threads/:id/retry": { submission_id: 3 },
+    "POST /v1/threads/:id/messages": { submission_id: 4 },
+  });
+  renderApp("/projects/p1/threads/t1");
+  const resume = await screen.findByRole("button", { name: "Resume thread" });
+  expect(resume).toBeEnabled();
+  fireEvent.click(resume);
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/retry")).toHaveLength(1));
+
+  fireEvent.change(screen.getByRole("textbox", { name: "Message" }), { target: { value: "try it another way" } });
+  expect(screen.queryByRole("button", { name: "Resume thread" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/messages")).toHaveLength(1));
+  expect(api.find("POST", "/v1/threads/t1/retry")).toHaveLength(1);
+});
+
+test("an idle thread has nothing to resume", async () => {
+  setup("idle");
+  renderApp("/projects/p1/threads/t1");
+  expect(await screen.findByRole("button", { name: "Send message" })).toBeDisabled();
+  expect(screen.queryByRole("button", { name: "Resume thread" })).not.toBeInTheDocument();
+});
+
 test("the composer's access mode switches the thread between supervised and full access; ⌘⇧A opens it", async () => {
   const api = setup("idle", [machine()], {
     "PATCH /v1/threads/:id": (c: { body: { access: "full" | "supervised" } }) => thread({ access: c.body.access }),

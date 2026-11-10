@@ -1,4 +1,4 @@
-import { CheckIcon, CornerUpRightIcon, FileIcon, ListPlusIcon, PaperclipIcon, XIcon } from "lucide-react";
+import { CheckIcon, CornerUpRightIcon, FileIcon, ListPlusIcon, PaperclipIcon, PlayIcon, XIcon } from "lucide-react";
 import { type ClipboardEvent, type DragEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   caretOnEdge,
@@ -55,6 +55,8 @@ type Props = {
   editing?: { attachments: { name: string; media_type: string }[]; onRemoveAttachment(index: number): void };
   /** ⌥↑ with the caret at the start: edit the last queued message. True when it did. */
   onEditQueued?(): boolean;
+  /** The last run stopped or failed: with nothing typed, the send button resumes it (T3 Code's Resume thread). */
+  onResume?(): Promise<unknown>;
   /** The empty-thread composer sits higher and larger. */
   hero?: boolean;
   /** Your earlier messages in the thread, oldest first, for ↑ and ↓ to recall. */
@@ -164,6 +166,7 @@ export function Composer({
   banners,
   editing,
   onEditQueued,
+  onResume,
   hero,
   history,
   onPageScroll,
@@ -367,7 +370,28 @@ export function Composer({
 
   const queueing = running && mod && !editing;
   const primary: SendMode = running ? (queueing ? "queue" : "steer") : "send";
-  const label = editing ? "Update queued message" : !running ? "Send message" : queueing ? "Queue message" : "Steer message";
+  const resume = onResume && !running && !editing && !sendable && !disabledReason ? onResume : undefined;
+  const label = resume
+    ? "Resume thread"
+    : editing
+      ? "Update queued message"
+      : !running
+        ? "Send message"
+        : queueing
+          ? "Queue message"
+          : "Steer message";
+  const resumeThread = async () => {
+    if (!resume || sending) return;
+    setSending(true);
+    setError(undefined);
+    try {
+      await resume();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSending(false);
+    }
+  };
 
   return (
     <div className={cn("px-5 pb-4", hero && "pb-0")}>
@@ -540,12 +564,14 @@ export function Composer({
                       <button
                         type="button"
                         aria-label={disabledReason ?? label}
-                        disabled={!sendable || sending}
-                        onClick={(e) => void submit(running && (e.metaKey || e.ctrlKey) ? "queue" : primary)}
+                        disabled={(!sendable && !resume) || sending}
+                        onClick={(e) => void (resume ? resumeThread() : submit(running && (e.metaKey || e.ctrlKey) ? "queue" : primary))}
                         className="relative flex size-8 items-center justify-center overflow-hidden rounded-full bg-message-action text-message-action-foreground shadow-xs shadow-message-action/24 transition-all duration-150 enabled:cursor-pointer hover:scale-105 hover:bg-message-action-hover disabled:pointer-events-none disabled:bg-foreground/12 disabled:text-muted-foreground disabled:shadow-none disabled:hover:scale-100"
                       >
                         {sending ? (
                           <Spinner className="size-4" />
+                        ) : resume ? (
+                          <PlayIcon className="size-4 fill-current" />
                         ) : editing ? (
                           <CheckIcon className="size-4" />
                         ) : running ? (
@@ -563,11 +589,13 @@ export function Composer({
                     </TooltipTrigger>
                     <TooltipPopup>
                       {disabledReason ??
-                        (editing
-                          ? "Update queued message (Enter)"
-                          : running
-                          ? `Enter to steer, ${isMac ? "⌘" : "Ctrl"}↵ to queue, ${isMac ? "⌥" : "Alt"}↵ to interrupt and steer`
-                          : "Send (Enter)")}
+                        (resume
+                          ? "Resume thread"
+                          : editing
+                            ? "Update queued message (Enter)"
+                            : running
+                              ? `Enter to steer, ${isMac ? "⌘" : "Ctrl"}↵ to queue, ${isMac ? "⌥" : "Alt"}↵ to interrupt and steer`
+                              : "Send (Enter)")}
                     </TooltipPopup>
                   </Tooltip>
                 )}
