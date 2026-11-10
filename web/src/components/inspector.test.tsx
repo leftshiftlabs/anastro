@@ -223,6 +223,42 @@ test("the diff of the latest turn, from the thread's calls on the machine", asyn
   expect(useUi.getState().diffPrefs).toEqual({ layout: "split", wrap: true, tree: true });
 });
 
+test("tabs that overflow scroll sideways: by the wheel, by the arrows, and to the tab shown", async () => {
+  fakeApi({});
+  const kinds = ["diff", "files", "term", "machine"] as const;
+  useUi.setState({ tabs: kinds.map((id) => ({ id, kind: id })), inspector: { tab: "diff", machine: "m1" } });
+  const intoView = vi.fn();
+  Element.prototype.scrollIntoView = intoView;
+  try {
+    renderInspector();
+    const viewport = document.querySelector<HTMLElement>('[data-right-panel-tab-list] [data-slot="scroll-area-viewport"]')!;
+    let left = 0;
+    Object.defineProperties(viewport, {
+      scrollWidth: { value: 600 },
+      clientWidth: { value: 200 },
+      scrollLeft: { get: () => left, set: (v: number) => (left = Math.max(0, Math.min(400, v))) },
+    });
+    viewport.scrollBy = vi.fn();
+    expect(screen.queryByRole("group", { name: "Scroll panel tabs" })).not.toBeInTheDocument();
+    fireEvent.scroll(viewport);
+    expect(await screen.findByRole("button", { name: "Scroll tabs left" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Scroll tabs right" }));
+    expect(viewport.scrollBy).toHaveBeenCalledWith({ left: 150, behavior: "smooth" });
+
+    fireEvent.wheel(viewport, { deltaY: 100 });
+    expect(left).toBe(100);
+    expect(screen.getByRole("button", { name: "Scroll tabs left" })).toBeEnabled();
+    fireEvent.wheel(viewport, { deltaX: 0, deltaY: 1000 });
+    expect(screen.getByRole("button", { name: "Scroll tabs right" })).toBeDisabled();
+
+    expect(intoView.mock.contexts.at(-1)).toHaveAttribute("data-tab-id", "diff");
+    act(() => useUi.getState().activateTab("machine"));
+    expect(intoView.mock.contexts.at(-1)).toHaveAttribute("data-tab-id", "machine");
+  } finally {
+    delete (Element.prototype as Partial<Element>).scrollIntoView;
+  }
+});
+
 test("the chat opens a call's diff; a file title opens it in Files", async () => {
   const api = fakeApi({
     "GET /v1/machines/:id": m,

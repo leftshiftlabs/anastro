@@ -1,7 +1,7 @@
 // The right panel's tab strip and empty state follow T3 Code's RightPanelTabs
 // and PanelLayoutControls (MIT; see THIRD_PARTY_NOTICES.md).
 import { useQuery } from "@tanstack/react-query";
-import { FileDiff, FileIcon, Files, Hexagon, PanelRightIcon, Plus, type LucideIcon, TerminalSquare, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, FileDiff, FileIcon, Files, Hexagon, PanelRightIcon, Plus, type LucideIcon, TerminalSquare, X } from "lucide-react";
 import {
   type DragEvent as ReactDragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -391,6 +391,110 @@ function PanelTabs() {
   );
 }
 
+const TAB_SCROLL_EDGE_TOLERANCE = 1;
+
+const tabViewport = (root: HTMLDivElement | null) => root?.querySelector<HTMLDivElement>('[data-slot="scroll-area-viewport"]') ?? null;
+
+/**
+ * The tabs, scrolled sideways when they overflow: by the wheel, by the
+ * arrows that show then, and to the tab shown (T3 Code's RightPanelTabs).
+ */
+function TabStrip() {
+  const active = useUi((s) => s.inspector.tab);
+  const ref = useRef<HTMLDivElement>(null);
+  const [scroll, setScroll] = useState({ hasOverflow: false, canScrollLeft: false, canScrollRight: false });
+
+  const measure = useEffectEvent(() => {
+    const v = tabViewport(ref.current);
+    if (!v) return;
+    const hasOverflow = v.scrollWidth - v.clientWidth > TAB_SCROLL_EDGE_TOLERANCE;
+    const canScrollLeft = hasOverflow && v.scrollLeft > TAB_SCROLL_EDGE_TOLERANCE;
+    const canScrollRight = hasOverflow && v.scrollLeft + v.clientWidth < v.scrollWidth - TAB_SCROLL_EDGE_TOLERANCE;
+    setScroll((c) =>
+      c.hasOverflow === hasOverflow && c.canScrollLeft === canScrollLeft && c.canScrollRight === canScrollRight
+        ? c
+        : { hasOverflow, canScrollLeft, canScrollRight },
+    );
+  });
+
+  const scrollTabs = (direction: -1 | 1) => {
+    const v = tabViewport(ref.current);
+    if (!v) return;
+    const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    v.scrollBy({ left: direction * Math.max(120, v.clientWidth * 0.75), behavior: reduceMotion ? "auto" : "smooth" });
+  };
+
+  useEffect(() => {
+    if (!active || !scroll.hasOverflow) return;
+    ref.current?.querySelector<HTMLElement>("[data-active-tab='true']")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [active, scroll.hasOverflow]);
+
+  useEffect(() => {
+    const v = tabViewport(ref.current);
+    if (!v) return;
+    const onChange = () => measure();
+    const resize = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(onChange);
+    resize?.observe(v);
+    if (v.firstElementChild) resize?.observe(v.firstElementChild);
+    v.addEventListener("scroll", onChange, { passive: true });
+    measure();
+    // A vertical wheel scrolls the tabs sideways, unless it's a pinch.
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey) return;
+      let delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      if (e.deltaMode === WheelEvent.DOM_DELTA_LINE) delta *= 16;
+      if (e.deltaMode === WheelEvent.DOM_DELTA_PAGE) delta *= v.clientWidth;
+      if (delta === 0) return;
+      const before = v.scrollLeft;
+      v.scrollLeft += delta;
+      if (v.scrollLeft === before) return;
+      e.preventDefault();
+      measure();
+    };
+    v.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      resize?.disconnect();
+      v.removeEventListener("scroll", onChange);
+      v.removeEventListener("wheel", onWheel);
+    };
+  }, []);
+
+  return (
+    <>
+      <ScrollArea ref={ref} radius="none" hideScrollbars scrollFade className="min-w-0 flex-1" data-right-panel-tab-list>
+        <PanelTabs />
+      </ScrollArea>
+      {scroll.hasOverflow && (
+        <div className="flex shrink-0 items-center gap-0.5" role="group" aria-label="Scroll panel tabs">
+          {([-1, 1] as const).map((d) => {
+            const label = d < 0 ? "Scroll tabs left" : "Scroll tabs right";
+            return (
+              <Tooltip key={d}>
+                <TooltipTrigger
+                  render={
+                    <span className="inline-flex">
+                      <Button
+                        aria-label={label}
+                        disabled={d < 0 ? !scroll.canScrollLeft : !scroll.canScrollRight}
+                        onClick={() => scrollTabs(d)}
+                        size="icon-xs"
+                        variant="ghost"
+                      >
+                        {d < 0 ? <ChevronLeft /> : <ChevronRight />}
+                      </Button>
+                    </span>
+                  }
+                />
+                <TooltipPopup>{label}</TooltipPopup>
+              </Tooltip>
+            );
+          })}
+        </div>
+      )}
+    </>
+  );
+}
+
 // Module-level, so React runs it on mount and unmount only; the composer keeps a caret it has.
 function focusOnMount(node: HTMLDivElement | null) {
   if (node && !typingIn(document.activeElement)) node.focus();
@@ -522,9 +626,7 @@ export function Inspector() {
         className="flex h-(--workspace-topbar-height) min-h-(--workspace-topbar-height) shrink-0 items-center gap-1 pr-3 pl-2"
         data-right-panel-tabbar
       >
-        <ScrollArea radius="none" hideScrollbars scrollFade className="min-w-0 flex-1">
-          <PanelTabs />
-        </ScrollArea>
+        <TabStrip />
         <RightPanelToggle />
       </div>
       <div className="flex min-h-0 flex-1 flex-col" data-right-panel-surface-content>
