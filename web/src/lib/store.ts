@@ -41,6 +41,7 @@ export type ThreadPanel = {
   closed?: PanelTab[];
   diff?: DiffTarget;
   width: number;
+  maximized?: boolean;
 };
 
 export const PANEL_WIDTH = 540;
@@ -56,8 +57,8 @@ type Ui = {
   inspector: { tab: string | null; machine?: string };
   tabs: PanelTab[];
   closed: PanelTab[];
-  /** The right panel: shown, and how wide (T3 Code's: 540px, 360px at least). */
-  panel: { open: boolean; width: number };
+  /** The right panel: shown, how wide (T3 Code's: 540px, 360px at least), and whether it's over the chat. */
+  panel: { open: boolean; width: number; maximized?: boolean };
   /** The Diff tab's scope; unset (or another machine's) means the machine's latest turn or snapshot. */
   diff?: DiffTarget;
   diffPrefs: DiffPrefs;
@@ -97,6 +98,8 @@ type Ui = {
   setDiffPrefs(prefs: Partial<DiffPrefs>): void;
   setDraft(key: string, text: string): void;
   setPanel(panel: Partial<Ui["panel"]>): void;
+  /** Maximize the panel over the chat, or restore its width (T3 Code's RightPanelMaximizeControl). */
+  setMaximized(maximized: boolean): void;
   togglePanel(): void;
 };
 
@@ -123,7 +126,7 @@ function close(s: Ui, tabs: PanelTab[], tab: string | null, shown: boolean): Par
 
 type Shown = Pick<Ui, "inspector" | "tabs" | "closed" | "diff">;
 
-function restore(p: ThreadPanel | undefined): Shown & { width: number } {
+function restore(p: ThreadPanel | undefined): Shown & Pick<ThreadPanel, "width" | "maximized"> {
   // A panel kept before its tabs were yours had just the one it showed.
   const legacy = p && !p.tabs && p.tab ? [kindTab(p.tab as InspectorTab)] : undefined;
   return {
@@ -132,6 +135,7 @@ function restore(p: ThreadPanel | undefined): Shown & { width: number } {
     closed: p?.closed ?? [],
     diff: p?.diff,
     width: p?.width ?? PANEL_WIDTH,
+    maximized: p?.maximized,
   };
 }
 
@@ -142,7 +146,7 @@ export const useUi = create<Ui>()(
       const update = (fn: (s: Ui) => Partial<Ui>, yours = true) =>
         set((s) => {
           const n = { ...s, ...fn(s) };
-          const kept: ThreadPanel = { ...n.inspector, tabs: n.tabs, closed: n.closed, diff: n.diff, width: n.panel.width };
+          const kept: ThreadPanel = { ...n.inspector, tabs: n.tabs, closed: n.closed, diff: n.diff, width: n.panel.width, maximized: n.panel.maximized };
           return {
             inspector: n.inspector,
             tabs: n.tabs,
@@ -168,8 +172,8 @@ export const useUi = create<Ui>()(
         showThread: (thread) =>
           set((s) => {
             if (s.thread === thread) return {};
-            const { width, ...shown } = restore(s.threads[thread ?? ""]);
-            return { thread, ...shown, panel: { ...s.panel, width } };
+            const { width, maximized, ...shown } = restore(s.threads[thread ?? ""]);
+            return { thread, ...shown, panel: { ...s.panel, width, maximized } };
           }),
         inspect: (tab, machine) =>
           update((s) => {
@@ -246,8 +250,11 @@ export const useUi = create<Ui>()(
         setDiff: (diff) => update(() => ({ diff })),
         setDiffPrefs: (prefs) => set((s) => ({ diffPrefs: { ...s.diffPrefs, ...prefs } })),
         // A width is how you like the panel, not a choice of what it shows.
-        setPanel: (panel) => update((s) => ({ panel: { ...s.panel, ...panel } }), "open" in panel),
-        togglePanel: () => update((s) => ({ panel: { ...s.panel, open: !s.panel.open } })),
+        // Hiding it restores its width, as T3 Code's toggle does.
+        setPanel: (panel) =>
+          update((s) => ({ panel: { ...s.panel, ...panel, ...(panel.open === false && { maximized: false }) } }), "open" in panel),
+        togglePanel: () => update((s) => ({ panel: { ...s.panel, open: !s.panel.open, ...(s.panel.open && { maximized: false }) } })),
+        setMaximized: (maximized) => update((s) => ({ panel: { ...s.panel, maximized } }), false),
         setDraft: (key, text) =>
           set((s) => {
             const drafts = { ...s.drafts };
@@ -277,8 +284,8 @@ export const useUi = create<Ui>()(
       merge: (persisted, current) => {
         const p = (persisted ?? {}) as Partial<Ui>;
         const threads = p.threads ?? current.threads;
-        const { width, ...shown } = restore(threads[""]);
-        return { ...current, ...p, threads, ...shown, panel: { ...current.panel, ...p.panel, width } };
+        const { width, maximized, ...shown } = restore(threads[""]);
+        return { ...current, ...p, threads, ...shown, panel: { ...current.panel, ...p.panel, width, maximized } };
       },
     },
   ),

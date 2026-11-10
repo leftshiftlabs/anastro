@@ -1,7 +1,7 @@
 // The right panel's tab strip and empty state follow T3 Code's RightPanelTabs
 // and PanelLayoutControls (MIT; see THIRD_PARTY_NOTICES.md).
 import { useQuery } from "@tanstack/react-query";
-import { ChevronLeft, ChevronRight, FileDiff, FileIcon, Files, Hexagon, PanelRightIcon, Plus, type LucideIcon, TerminalSquare, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, FileDiff, FileIcon, Files, Hexagon, Maximize2, Minimize2, PanelRightIcon, Plus, type LucideIcon, TerminalSquare, X } from "lucide-react";
 import {
   type DragEvent as ReactDragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -109,6 +109,25 @@ export function RightPanelToggle({ className }: { className?: string }) {
         </Toggle>
       </TooltipTrigger>
       <TooltipPopup side="bottom">Toggle right panel ({PANEL_SHORTCUT})</TooltipPopup>
+    </Tooltip>
+  );
+}
+
+/** Maximizes the panel over the chat, or restores its width (T3 Code's RightPanelMaximizeControl). */
+function RightPanelMaximizeControl() {
+  const maximized = useUi((s) => !!s.panel.maximized);
+  const setMaximized = useUi((s) => s.setMaximized);
+  const label = maximized ? "Restore panel size" : "Maximize panel";
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Toggle className="shrink-0" pressed={maximized} onPressedChange={() => setMaximized(!maximized)} aria-label={label} variant="ghost" size="sm">
+            {maximized ? <Minimize2 className="size-4" /> : <Maximize2 className="size-4" />}
+          </Toggle>
+        }
+      />
+      <TooltipPopup side="bottom">{label}</TooltipPopup>
     </Tooltip>
   );
 }
@@ -627,6 +646,7 @@ export function Inspector() {
         data-right-panel-tabbar
       >
         <TabStrip />
+        <RightPanelMaximizeControl />
         <RightPanelToggle />
       </div>
       <div className="flex min-h-0 flex-1 flex-col" data-right-panel-surface-content>

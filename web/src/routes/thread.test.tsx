@@ -194,6 +194,33 @@ test("the panel opens on the thread as it was left; a drag keeps its width when 
   expect(JSON.parse(localStorage.getItem("anastro.ui")!).state.threads.t1).toMatchObject({ tab: "files", machine: "m1", tabs: [{ id: "files", kind: "files" }], width: 700 });
 });
 
+test("the panel maximizes over the chat, per thread, until it's restored or hidden", async () => {
+  useUi.setState({ panel: { open: true, width: 540 }, threads: { t1: { tabs: [{ id: "machine", kind: "machine" }], tab: "machine", machine: "m1", width: 600 } } });
+  vi.stubGlobal("innerWidth", 1600);
+  setup("idle");
+  renderApp("/projects/p1/threads/t1");
+  const panel = await screen.findByRole("complementary", { name: "Inspector" });
+  const chat = document.querySelector("main")!;
+  fireEvent.click(screen.getByRole("button", { name: "Maximize panel" }));
+  expect(chat).toHaveAttribute("data-chat-column-maximized-away", "true");
+  expect(chat).toHaveClass("w-0");
+  expect(panel).toHaveClass("flex-1");
+  expect(panel.style.width).toBe("");
+  expect(screen.queryByRole("separator", { name: "Resize the panel" })).not.toBeInTheDocument();
+  expect(useUi.getState().threads.t1).toMatchObject({ maximized: true, width: 600 });
+
+  fireEvent.click(screen.getByRole("button", { name: "Restore panel size" }));
+  expect(chat).toHaveAttribute("data-chat-column-maximized-away", "false");
+  expect(panel).toHaveStyle({ width: "600px" });
+
+  // Hiding the panel restores it.
+  fireEvent.click(screen.getByRole("button", { name: "Maximize panel" }));
+  act(() => useUi.getState().togglePanel());
+  act(() => useUi.getState().togglePanel());
+  expect(await screen.findByRole("button", { name: "Maximize panel" })).toHaveAttribute("aria-pressed", "false");
+  expect(document.querySelector("main")).toHaveAttribute("data-chat-column-maximized-away", "false");
+});
+
 describe("a run that ends with changes opens the Diff tab", () => {
   const change = (path: string) => ({ path, change: "modified", kind: "file", content: true });
   async function run(files: number, during?: () => void) {
