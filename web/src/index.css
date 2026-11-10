@@ -178,6 +178,7 @@
   --sidebar-row-active: var(--color-white);
   --sidebar-row-selected: var(--color-white);
   --code-background: color-mix(in srgb, var(--card) 90%, var(--background));
+  --code-foreground: var(--foreground);
   --terminal-background: var(--background);
   --terminal-foreground: var(--foreground);
   --terminal-cursor: rgb(38 56 78);
@@ -231,6 +232,53 @@
   --contrast-secondary-label: var(--muted-foreground);
   --contrast-border: var(--border);
   --contrast-input: var(--input);
+}
+
+/* Modified files get a muted blue so added and deleted files lead. */
+:root {
+  --diff-modified-icon: color-mix(in srgb, var(--info-foreground) 50%, var(--muted-foreground));
+
+  @variant dark {
+    /* On black a gray mix stays as bright as the blue, so dim with transparency instead. */
+    --diff-modified-icon: color-mix(in srgb, var(--info-foreground) 65%, transparent);
+    --diff-added-icon: var(--success-foreground);
+  }
+}
+
+/* A diff header's copy button shows on file hover or focus. */
+@media (hover: hover) {
+  diffs-container:not(:hover) [data-diff-copy-path]:not(:focus-within) {
+    opacity: 0;
+  }
+}
+
+.diff-render-surface diffs-container {
+  border: 0;
+  border-radius: 0;
+  overflow: clip;
+  background: var(--code-background);
+  color: var(--code-foreground);
+}
+
+/* Pierre's find panel is a sibling of the diff containers, so it misses their theme tokens.
+   The top inset clears the 32px sticky file header and its line counts. */
+.diff-render-surface > [data-search-panel] {
+  --diffs-search-panel-bg: var(--popover);
+  --diffs-search-panel-fg: var(--popover-foreground);
+  --diffs-search-panel-modified: var(--primary);
+  --diffs-header-font-fallback: var(--font-sans);
+  --diffs-search-panel-inset-top: 40px;
+}
+
+/* Pierre's file renderer owns its own surface tokens. Keep the root of a file
+   preview on the same code surface as the diff panel. */
+.diff-render-surface diffs-container,
+.file-preview-virtualizer diffs-container {
+  --diffs-bg: var(--code-background) !important;
+  --diffs-light-bg: var(--code-background) !important;
+  --diffs-dark-bg: var(--code-background) !important;
+  background-color: var(--code-background) !important;
+  color: var(--code-foreground) !important;
 }
 
 @utility surface-glass {

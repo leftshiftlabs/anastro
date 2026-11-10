@@ -1,0 +1,168 @@
+// Stand-ins for Pierre's views, which draw into shadow roots, workers and
+// canvases jsdom lacks: `vi.mock("@pierre/diffs/react", () => import("@/test/pierre").then((m) => m.diffsReact))`.
+import type { CodeViewItem } from "@pierre/diffs";
+import { type ReactNode, useState, useSyncExternalStore } from "react";
+
+type Item = CodeViewItem<undefined>;
+
+type CodeViewProps = {
+  items: Item[];
+  className?: string;
+  options?: Record<string, unknown>;
+  renderHeaderPrefix?(item: Item): ReactNode;
+  renderHeaderFilenameSuffix?(item: Item): ReactNode;
+};
+
+/** Each file as a header (prefix, `data-title`, suffix) and, unless collapsed, its hunks' lines. */
+function CodeView({ items, options, renderHeaderPrefix, renderHeaderFilenameSuffix }: CodeViewProps) {
+  return (
+    <div data-testid="code-view" data-diff-style={String(options?.diffStyle)} data-overflow={String(options?.overflow)}>
+      {items.map((item) =>
+        item.type === "diff" ? (
+          <section key={item.id} data-testid="diff-file">
+            <div data-diffs-header>
+              {renderHeaderPrefix?.(item)}
+              <span data-title>{item.fileDiff.name}</span>
+              <span data-change-type>{item.fileDiff.type}</span>
+              {renderHeaderFilenameSuffix?.(item)}
+            </div>
+            {!item.collapsed && (
+              <pre data-testid="diff-body">{item.fileDiff.additionLines.join("")}</pre>
+            )}
+          </section>
+        ) : (
+          <pre key={item.id} data-testid="source-preview" data-name={item.file.name}>
+            {item.file.contents}
+          </pre>
+        ),
+      )}
+    </div>
+  );
+}
+
+const Pass = ({ children }: { children?: ReactNode }) => <>{children}</>;
+
+export const diffsReact = { CodeView, WorkerPoolContextProvider: Pass };
+
+export const diffsWorker = { default: class {} };
+
+type TreeOptions = { onSelectionChange?(paths: readonly string[]): void };
+
+/** Enough of Pierre's tree model for the panels: paths, expansion, selection, a subscription. */
+export class FakeTree {
+  paths: string[] = [];
+  status: unknown;
+  selected: string[] = [];
+  expanded = new Set<string>();
+  version = 0;
+  private listeners = new Set<() => void>();
+  constructor(readonly options: TreeOptions) {}
+  private emit() {
+    this.version += 1;
+    for (const l of [...this.listeners]) l();
+  }
+  resetPaths(paths: readonly string[]) {
+    this.paths = [...paths];
+    this.emit();
+  }
+  batch(ops: { type: string; path: string; recursive?: boolean }[]) {
+    for (const op of ops) {
+      if (op.type === "add") this.paths.push(op.path);
+      else this.paths = this.paths.filter((p) => p !== op.path && !(op.recursive && p.startsWith(op.path)));
+    }
+    this.emit();
+  }
+  setGitStatus(status: unknown) {
+    this.status = status;
+  }
+  setIcons() {}
+  setComposition() {}
+  getComposition() {
+    return undefined;
+  }
+  getItem(path: string) {
+    if (!this.paths.includes(path)) return null;
+    const dir = path.endsWith("/");
+    return {
+      isDirectory: () => dir,
+      isExpanded: () => this.expanded.has(path),
+      expand: () => {
+        this.expanded.add(path);
+        this.emit();
+      },
+      collapse: () => {
+        this.expanded.delete(path);
+        this.emit();
+      },
+      select: () => {
+        this.selected = [path];
+        this.options.onSelectionChange?.(this.selected);
+        this.emit();
+      },
+      deselect: () => {
+        this.selected = this.selected.filter((p) => p !== path);
+      },
+    };
+  }
+  getSelectedPaths() {
+    return this.selected;
+  }
+  subscribe(fn: () => void) {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+  isSearchOpen() {
+    return false;
+  }
+  scrollToPath() {}
+  closeSearch() {}
+}
+
+function useFileTree(options: TreeOptions) {
+  const [model] = useState(() => new FakeTree(options));
+  return { model };
+}
+
+function useVersion(model: FakeTree) {
+  return useSyncExternalStore(
+    (fn) => model.subscribe(fn) as () => void,
+    () => model.version,
+  );
+}
+
+function useFileTreeSelector<T>(model: FakeTree, select: (m: FakeTree) => T): T {
+  useVersion(model);
+  return select(model);
+}
+
+function useFileTreeSearch() {
+  return { value: "", matchingPaths: [], isOpen: false, close() {}, setValue() {}, open() {}, focusNextMatch() {}, focusPreviousMatch() {} };
+}
+
+/** The tree's paths as buttons: a directory opens or closes, a file is selected. */
+function FileTree({ model, "aria-label": label }: { model: FakeTree; "aria-label"?: string }) {
+  useVersion(model);
+  return (
+    <div role="tree" aria-label={label}>
+      {model.paths.map((p) => (
+        <button
+          key={p}
+          type="button"
+          role="treeitem"
+          data-item-path={p}
+          aria-expanded={p.endsWith("/") ? model.expanded.has(p) : undefined}
+          onClick={() => {
+            const item = model.getItem(p)!;
+            if (!p.endsWith("/")) item.select();
+            else if (item.isExpanded()) item.collapse();
+            else item.expand();
+          }}
+        >
+          {p}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+export const treesReact = { FileTree, useFileTree, useFileTreeSelector, useFileTreeSearch };
