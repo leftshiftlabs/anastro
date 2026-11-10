@@ -1926,12 +1926,18 @@ async fn diffs_and_reads_run_on_a_host_holding_the_key(pool: PgPool) {
     assert_eq!(d["diff"], format!("fake diff {x}..{y}\n"));
     let asked = h1.diffs();
     assert_eq!(asked.len(), 1);
-    assert_eq!((asked[0].machine, asked[0].patch), (Some(id_of(&id)), true));
+    assert_eq!(
+        (asked[0].machine, asked[0].patch, asked[0].ignore_whitespace),
+        (Some(id_of(&id)), true, false)
+    );
     let d = c
-        .get(&format!("{path}/diff?from={y}&to={x}&patch=false"))
+        .get(&format!(
+            "{path}/diff?from={y}&to={x}&patch=false&ignore_whitespace=true"
+        ))
         .await;
     assert_eq!(d["to"], x.as_str());
     assert!(!h1.diffs()[1].patch);
+    assert!(h1.diffs()[1].ignore_whitespace);
     let f = c.get(&format!("{path}/files?fs_id={x}")).await;
     assert_eq!(
         (f["kind"].as_str(), f["fs_id"].as_str()),

@@ -204,8 +204,9 @@ impl Runner {
             .join("diffs")
             .join(view.lineage.to_string());
         let vol = view.vol.clone();
-        let patch = req.patch;
-        let out = tokio::task::spawn_blocking(move || cached_diff(&vol, &dir, a, b, patch)).await;
+        let (patch, ws) = (req.patch, req.ignore_whitespace);
+        let out =
+            tokio::task::spawn_blocking(move || cached_diff(&vol, &dir, a, b, patch, ws)).await;
         self.release_all(view.leases).await;
         out?
     }
@@ -226,8 +227,16 @@ fn cached_diff(
     a: SnapshotId,
     b: SnapshotId,
     patch: bool,
+    ws: bool,
 ) -> Result<FsDiff, RunError> {
-    let name = format!("{a}-{b}{}", if patch { ".patch" } else { "" });
+    let name = format!(
+        "{a}-{b}{}",
+        match (patch, ws) {
+            (false, _) => "",
+            (true, false) => ".patch",
+            (true, true) => ".w.patch",
+        }
+    );
     let label = format!("diff {CACHE_VERSION} {name}");
     let path = dir.join(&name);
     if let Ok(sealed) = std::fs::read(&path) {
@@ -240,7 +249,7 @@ fn cached_diff(
             Err(e) => tracing::warn!(path = %path.display(), error = e, "dropping a cached diff"),
         }
     }
-    let d = compute(vol, a, b, patch).map_err(engine)?;
+    let d = compute(vol, a, b, patch, ws).map_err(engine)?;
     let sealed = vol.seal_private(
         label.as_bytes(),
         &serde_json::to_vec(&d).expect("serializes"),
@@ -290,6 +299,7 @@ pub fn compute(
     a: SnapshotId,
     b: SnapshotId,
     patch: bool,
+    ws: bool,
 ) -> anastro_dwfs_engine::Result<FsDiff> {
     let changes = vol.diff_paths(&a, &b)?;
     let mut out = FsDiff {
@@ -323,7 +333,7 @@ pub fn compute(
     if patch {
         let (ta, tb) = (vol.snapshot_tree(&a)?, vol.snapshot_tree(&b)?);
         for c in &changes {
-            let piece = describe(&ta, &tb, c)?;
+            let piece = describe(&ta, &tb, c, ws)?;
             if out.diff.len() + piece.len() > PATCH_MAX {
                 out.truncated = true;
                 break;
@@ -362,6 +372,7 @@ fn describe(
     ta: &SnapshotTree<'_>,
     tb: &SnapshotTree<'_>,
     c: &PathChange,
+    ws: bool,
 ) -> anastro_dwfs_engine::Result<String> {
     let path = text(&c.path);
     let item = c.new.as_ref().or(c.old.as_ref()).expect("a side");
@@ -418,13 +429,23 @@ fn describe(
             };
             let d = similar::TextDiff::configure()
                 .timeout(std::time::Duration::from_secs(1))
+                .whitespace_mode(if ws {
+                    similar::WhitespaceMode::IgnoreAll
+                } else {
+                    similar::WhitespaceMode::Exact
+                })
                 .diff_lines(&o, &n);
-            s.push_str(
-                &d.unified_diff()
-                    .context_radius(3)
-                    .header(&a, &b)
-                    .to_string(),
-            );
+            let unified = d
+                .unified_diff()
+                .context_radius(3)
+                .header(&a, &b)
+                .to_string();
+            // No hunks (an empty file, or only whitespace changed): the
+            // header still says it's text.
+            if unified.is_empty() {
+                s.push_str(&format!("--- {a}\n+++ {b}\n"));
+            }
+            s.push_str(&unified);
         }
         _ => {
             let what = match c.change {

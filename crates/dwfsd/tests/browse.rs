@@ -73,6 +73,7 @@ async fn diffs_and_reads_on_the_machines_host_and_on_another() {
         to: two.clone(),
         machine,
         patch,
+        ignore_whitespace: false,
     };
     // The machine's own host, before either is Portable.
     let d = host.diff(diff(Some(machine), true)).await.unwrap();
@@ -169,9 +170,35 @@ async fn diffs_and_reads_on_the_machines_host_and_on_another() {
             to: two.clone(),
             machine: None,
             patch: false,
+            ignore_whitespace: false,
         })
         .await
         .unwrap_err();
     assert_eq!(e.status, StatusCode::BAD_REQUEST);
     assert!(ro_released(&fake));
+
+    // Ignoring whitespace, a file whose lines differ only in it has no hunks.
+    write(vol.clone(), "a.txt", b"one\n  2\t\n").await;
+    write(vol.clone(), "b.txt", b"new\nline\n").await;
+    let three = host.checkpoint(machine, None).await.unwrap().snapshot;
+    let ws = |ignore_whitespace| DiffRequest {
+        from: two.clone(),
+        to: three.clone(),
+        machine: Some(machine),
+        patch: true,
+        ignore_whitespace,
+    };
+    let exact = host.diff(ws(false)).await.unwrap();
+    assert!(
+        exact
+            .diff
+            .starts_with("--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n one\n-2\n+  2\t\n")
+    );
+    let ignored = host.diff(ws(true)).await.unwrap();
+    assert_eq!(
+        ignored.diff,
+        "--- a/a.txt\n+++ b/a.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1,2 @@\n new\n+line\n"
+    );
+    assert_eq!(ignored.changes, exact.changes);
+    assert_eq!(host.diff(ws(false)).await.unwrap(), exact, "cached apart");
 }

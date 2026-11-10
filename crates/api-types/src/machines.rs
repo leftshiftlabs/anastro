@@ -262,6 +262,9 @@ pub struct DiffQuery {
     pub to: Option<String>,
     /// Include `diff`, the unified diff of the text files (default true).
     pub patch: Option<bool>,
+    /// Compare lines ignoring whitespace, as `git diff -w` (default
+    /// false): a file whose lines differ only in whitespace has no hunks.
+    pub ignore_whitespace: Option<bool>,
 }
 
 /// What changed between two snapshots, computed on a worker host holding

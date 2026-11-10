@@ -7561,6 +7561,11 @@ export interface operations {
                 to?: string;
                 /** @description Include `diff`, the unified diff of the text files (default true). */
                 patch?: boolean;
+                /**
+                 * @description Compare lines ignoring whitespace, as `git diff -w` (default
+                 *     false): a file whose lines differ only in whitespace has no hunks.
+                 */
+                ignore_whitespace?: boolean;
             };
             header?: never;
             path: {

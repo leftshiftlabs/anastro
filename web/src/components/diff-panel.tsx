@@ -13,6 +13,7 @@ import {
   Columns2Icon,
   Copy,
   FolderTreeIcon,
+  PilcrowIcon,
   Rows3Icon,
   TextWrapIcon,
 } from "lucide-react";
@@ -364,7 +365,10 @@ export function DiffPanel({ machine: m }: { machine: Machine }) {
     [entries.data, history.data, m],
   );
   const scope = selectScope(scopes, m.id, target);
-  const diff = useQuery({ ...machineDiffQuery(m.id, scope?.from ?? "", scope?.to, m.head), enabled: !!scope });
+  const diff = useQuery({
+    ...machineDiffQuery(m.id, scope?.from ?? "", scope?.to, m.head, { ignoreWhitespace: prefs.ignoreWhitespace }),
+    enabled: !!scope,
+  });
   const patch = useMemo(
     () => (diff.data ? getRenderablePatch(gitPatch(diff.data), `diff:${m.id}:${diff.data.from}:${diff.data.to}`) : null),
     [diff.data, m.id],
@@ -510,6 +514,22 @@ export function DiffPanel({ machine: m }: { machine: Machine }) {
             <TextWrapIcon className="size-3.5" />
           </TooltipTrigger>
           <TooltipPopup side="top">{prefs.wrap ? "Disable line wrapping" : "Enable line wrapping"}</TooltipPopup>
+        </Tooltip>
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Toggle
+                aria-label={prefs.ignoreWhitespace ? "Show whitespace changes" : "Hide whitespace changes"}
+                variant="ghost"
+                size="sm"
+                pressed={!!prefs.ignoreWhitespace}
+                onPressedChange={(pressed) => setPrefs({ ignoreWhitespace: Boolean(pressed) })}
+              />
+            }
+          >
+            <PilcrowIcon className="size-3.5" />
+          </TooltipTrigger>
+          <TooltipPopup side="top">{prefs.ignoreWhitespace ? "Show whitespace changes" : "Hide whitespace changes"}</TooltipPopup>
         </Tooltip>
         {files.length > 0 && (
           <Tooltip>

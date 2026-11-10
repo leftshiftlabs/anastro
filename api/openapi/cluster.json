@@ -4275,6 +4275,15 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "name": "ignore_whitespace",
+            "in": "query",
+            "description": "Compare lines ignoring whitespace, as `git diff -w` (default\nfalse): a file whose lines differ only in whitespace has no hunks.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {

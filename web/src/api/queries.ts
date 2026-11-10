@@ -169,13 +169,24 @@ export const machineHistoryQuery = (id: string, head?: string | null) =>
 
 /**
  * What changed between two snapshots (§13.11). Without `to` it's the head,
- * which `head` keys; two named snapshots never change.
+ * which `head` keys; two named snapshots never change. `ignoreWhitespace`
+ * compares lines as `git diff -w` does.
  */
-export const machineDiffQuery = (id: string, from: string, to?: string, head?: string | null) =>
+export const machineDiffQuery = (
+  id: string,
+  from: string,
+  to?: string,
+  head?: string | null,
+  opts: { ignoreWhitespace?: boolean } = {},
+) =>
   queryOptions({
-    queryKey: ["machine", id, "diff", from, to ?? { head: head ?? null }],
+    queryKey: ["machine", id, "diff", from, to ?? { head: head ?? null }, ...(opts.ignoreWhitespace ? [{ ignoreWhitespace: true }] : [])],
     queryFn: () =>
-      call(api.GET("/v1/machines/{id}/diff", { params: { path: { id }, query: { from, ...(to ? { to } : {}) } } })),
+      call(
+        api.GET("/v1/machines/{id}/diff", {
+          params: { path: { id }, query: { from, ...(to ? { to } : {}), ...(opts.ignoreWhitespace ? { ignore_whitespace: true } : {}) } },
+        }),
+      ),
     staleTime: Infinity,
     retry: false,
   });

@@ -107,6 +107,9 @@ pub struct DiffRequest {
     /// With the unified diff of the text files.
     #[serde(default)]
     pub patch: bool,
+    /// Lines that differ only in whitespace compare equal.
+    #[serde(default)]
+    pub ignore_whitespace: bool,
 }
 
 /// `POST /v1/read`, from `anastro/host/1`'s `POST /v1/fs/read`: a file or

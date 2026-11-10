@@ -367,6 +367,25 @@ test("the diff refreshes by its button and when the window gets focus", async ()
   expect(asked("/v1/machines/m1/history")).toBe(3);
 });
 
+test("hiding whitespace changes asks for the diff without them, and is kept", async () => {
+  const api = fakeApi({
+    "GET /v1/machines/:id": m,
+    "GET /v1/threads/:id/entries": log,
+    "GET /v1/machines/:id/history": history,
+    "GET /v1/machines/:id/diff": (c: Call) => fsDiff(c.query.get("from")!, c.query.get("to") ?? "s2"),
+  });
+  useUi.setState({ tabs: [{ id: "diff", kind: "diff" }], inspector: { tab: "diff", machine: "m1" } });
+  renderInspector();
+  await waitFor(() => expect(screen.getAllByTestId("diff-file")).toHaveLength(2));
+  fireEvent.click(screen.getByRole("button", { name: "Hide whitespace changes" }));
+  await waitFor(() =>
+    expect(api.find("GET", "/v1/machines/m1/diff").map((c) => c.query.toString())).toEqual(["from=s1&to=s2", "from=s1&to=s2&ignore_whitespace=true"]),
+  );
+  expect(screen.getByRole("button", { name: "Show whitespace changes" })).toHaveAttribute("aria-pressed", "true");
+  expect(useUi.getState().diffPrefs.ignoreWhitespace).toBe(true);
+  expect(JSON.parse(localStorage.getItem("anastro.ui")!).state.diffPrefs.ignoreWhitespace).toBe(true);
+});
+
 test("a machine without a workspace has nothing to diff", async () => {
   fakeApi({ "GET /v1/machines/:id": machine({ workspace: null, head: null }) });
   useUi.setState({ tabs: [{ id: "diff", kind: "diff" }], inspector: { tab: "diff", machine: "m1" } });
