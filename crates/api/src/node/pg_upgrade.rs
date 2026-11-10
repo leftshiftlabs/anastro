@@ -1294,7 +1294,7 @@ pub(super) fn put_back(layout: &Layout, b: &Backups, st: &PgState) {
 pub(super) fn restart_machined() {
     tokio::spawn(async {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        tracing::warn!("restarting machined for the Postgres major it now runs");
+        tracing::warn!("restarting machined for the services it now runs");
         std::process::exit(0);
     });
 }

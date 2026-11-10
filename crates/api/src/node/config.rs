@@ -569,16 +569,43 @@ async fn take_effect(
         }
         let hostagent = super::services::HOSTAGENT;
         if written.iter().any(|f| f.unit == Some(hostagent))
-            && Command::new("systemctl")
-                .args(["is-active", "--quiet", hostagent])
-                .status()
-                .await
-                .is_ok_and(|s| s.success())
+            && active(hostagent).await
         {
             run(Command::new("systemctl").args(["restart", hostagent])).await?;
             actions.push(format!("restarted {hostagent}; its machines keep running"));
         }
+        let before = state.services.iter().map(|(_, u)| u.as_str());
+        let before: Vec<&str> = before.collect();
+        let after: Vec<&str> = plan.services.iter().map(|(_, u)| u.as_str()).collect();
+        for &unit in &after {
+            if services::held(unit, layout) {
+                continue;
+            }
+            if !before.contains(&unit) {
+                run(Command::new("systemctl").args(["start", "--no-block", unit])).await?;
+                actions.push(format!("started {unit}"));
+            } else if RESTARTED.contains(&unit)
+                && written.iter().any(|f| f.unit == Some(unit))
+                && active(unit).await
+            {
+                run(Command::new("systemctl").args(["restart", "--no-block", unit])).await?;
+                actions.push(format!("restarted {unit} with its new settings"));
+            }
+        }
+        for &unit in before.iter().filter(|u| !after.contains(u)) {
+            if RESTARTED.contains(&unit) {
+                run(Command::new("systemctl").args(["stop", "--no-block", unit])).await?;
+                actions.push(format!("stopped {unit}"));
+            }
+        }
+        if before != after {
+            // For the services it runs now (`anastroctl services`).
+            super::pg_upgrade::restart_machined();
+        }
     }
+    let units_changed = actions.iter().any(|a| {
+        a.starts_with("started ") || a.starts_with("restarted ") || a.starts_with("stopped ")
+    });
     let backups = |p: &str| {
         (p.starts_with("backup.") && !p.starts_with("backup.verify.")) || p.starts_with("storage.")
     };
@@ -620,10 +647,33 @@ async fn take_effect(
             "postgres.max_connections" => {
                 max_connections(state, new.postgres.max_connections, &mut actions).await?
             }
+            // A restarted service took it into effect, as said above.
+            _ if units_changed => {}
             path => actions.push(format!("{path}: stored; nothing on this node uses it yet")),
         }
     }
     Ok(actions)
+}
+
+/// Services an apply restarts when their rendered settings change, and stops
+/// when the config drops them. Not Postgres, etcd or `dwfsd`, whose restarts
+/// would cost the cluster its database or the machines their workspaces
+/// (their changes take effect their own ways, or at a reboot), nor the relay,
+/// which the reply may go out through.
+const RESTARTED: [&str; 5] = [
+    services::APID,
+    services::SCHEDD,
+    services::AGENTS,
+    services::KEYD,
+    services::OPD,
+];
+
+async fn active(unit: &str) -> bool {
+    Command::new("systemctl")
+        .args(["is-active", "--quiet", unit])
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
 }
 
 async fn synchronous(pg: &Postgres, new: &Config) -> Result<String, ApiError> {
