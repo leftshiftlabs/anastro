@@ -103,6 +103,7 @@ async fn diffs_and_reads_on_the_machines_host_and_on_another() {
             path: "/a.txt".into(),
             machine: Some(machine),
             limit: 4,
+            search: None,
         })
         .await
         .unwrap();
@@ -141,6 +142,7 @@ async fn diffs_and_reads_on_the_machines_host_and_on_another() {
             path: String::new(),
             machine: None,
             limit: 1 << 20,
+            search: None,
         })
         .await
         .unwrap();
@@ -161,6 +163,7 @@ async fn diffs_and_reads_on_the_machines_host_and_on_another() {
             path: "nope".into(),
             machine: None,
             limit: 10,
+            search: None,
         })
         .await
         .unwrap_err();
@@ -226,4 +229,48 @@ async fn diffs_and_reads_on_the_machines_host_and_on_another() {
         .await
         .unwrap();
     assert_eq!((none.changes.len(), none.diff.as_str()), (0, ""));
+
+    // A search: names containing it at any depth, shallowest first.
+    let v = vol.clone();
+    tokio::task::spawn_blocking(move || {
+        let src = v.create(ROOT_INO, b"src", Kind::Dir, 0o755)?.ino;
+        let lib = v.create(src, b"Lib", Kind::Dir, 0o755)?.ino;
+        v.create(lib, b"a.txt", Kind::File, 0o644)?;
+        v.create(src, b"main.rs", Kind::File, 0o644).map(drop)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let four = host.checkpoint(machine, None).await.unwrap().snapshot;
+    let search = |path: &str, q: &str| ReadRequest {
+        fs_id: four.clone(),
+        path: path.into(),
+        machine: Some(machine),
+        limit: 10,
+        search: Some(q.into()),
+    };
+    let found = |e: anastro_api_types::machines::FsEntry| {
+        e.entries
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.name, e.kind))
+            .collect::<Vec<_>>()
+    };
+    let hits = host.read(search("", "A.TXT")).await.unwrap();
+    assert!(!hits.truncated);
+    assert_eq!(
+        found(hits),
+        [
+            ("a.txt".into(), FsKind::File),
+            ("src/Lib/a.txt".into(), FsKind::File)
+        ]
+    );
+    assert_eq!(
+        found(host.read(search("src", "lib")).await.unwrap()),
+        [("Lib".into(), FsKind::Dir)]
+    );
+    assert_eq!(
+        found(host.read(search("", "src/m")).await.unwrap()),
+        [("src/main.rs".into(), FsKind::File)]
+    );
 }

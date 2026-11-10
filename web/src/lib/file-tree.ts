@@ -138,6 +138,18 @@ export function treePaths(dir: string, entries: readonly FsDirEntry[]): string[]
   return entries.map((e) => `${prefix}${e.name}${e.kind === "dir" ? "/" : ""}`);
 }
 
+/** The tree's paths with a search's matches (named by path) and their folders added, sorted (T3 Code's buildTreeEntries). */
+export function withMatches(paths: readonly string[], matches: readonly FsDirEntry[]): string[] {
+  if (matches.length === 0) return [...paths];
+  const out = new Set(paths);
+  for (const m of matches) {
+    const parts = m.name.split("/");
+    for (let i = 1; i < parts.length; i++) out.add(`${parts.slice(0, i).join("/")}/`);
+    out.add(m.kind === "dir" ? `${m.name}/` : m.name);
+  }
+  return [...out].sort();
+}
+
 /** Every loaded directory's entries as one sorted list of tree paths. */
 export function loadedTreePaths(listings: ReadonlyMap<string, readonly FsDirEntry[]>): string[] {
   const out: string[] = [];

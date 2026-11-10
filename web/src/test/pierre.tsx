@@ -131,11 +131,18 @@ export class FakeTree {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
   }
+  search = "";
   isSearchOpen() {
-    return false;
+    return this.search !== "";
+  }
+  setSearch(value: string) {
+    this.search = value;
+    this.emit();
   }
   scrollToPath() {}
-  closeSearch() {}
+  closeSearch() {
+    this.setSearch("");
+  }
 }
 
 function useFileTree(options: TreeOptions) {
@@ -155,8 +162,21 @@ function useFileTreeSelector<T>(model: FakeTree, select: (m: FakeTree) => T): T 
   return select(model);
 }
 
-function useFileTreeSearch() {
-  return { value: "", matchingPaths: [], isOpen: false, close() {}, setValue() {}, open() {}, focusNextMatch() {}, focusPreviousMatch() {} };
+/** Matches are the paths whose name contains the search, ignoring case. */
+function useFileTreeSearch(model: FakeTree) {
+  useVersion(model);
+  const q = model.search.toLowerCase();
+  const name = (p: string) => p.replace(/\/$/, "").split("/").at(-1)!.toLowerCase();
+  return {
+    value: model.search,
+    matchingPaths: q ? model.paths.filter((p) => name(p).includes(q)) : [],
+    isOpen: model.isSearchOpen(),
+    close: () => model.closeSearch(),
+    setValue: (v: string) => model.setSearch(v),
+    open() {},
+    focusNextMatch() {},
+    focusPreviousMatch() {},
+  };
 }
 
 /** The tree's paths as buttons: a directory opens or closes, a file is selected. */

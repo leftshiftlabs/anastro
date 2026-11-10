@@ -550,6 +550,32 @@ test("a file opens at a line: scrolled to and marked, again when asked again, in
   expect(useUi.getState().filePrefs.markdown).toBe(true);
 });
 
+test("searching files asks the host about the whole snapshot, not just the folders listed", async () => {
+  const api = fakeApi({
+    "GET /v1/machines/:id": m,
+    "GET /v1/machines/:id/files": (c: Call): FsEntry => {
+      const search = c.query.get("search");
+      const entries: FsEntry["entries"] = search
+        ? [{ name: "src/deep/auth.ts", kind: "file", size: 1 }]
+        : [{ name: "src", kind: "dir", size: 0 }, { name: "README.md", kind: "file", size: 1 }];
+      return { fs_id: "s2", path: "", kind: "dir", size: 0, mode: 0o755, mtime: "2026-11-10T00:00:00Z", entries, truncated: !!search };
+    },
+  });
+  useUi.setState({ tabs: [{ id: "files", kind: "files" }], inspector: { tab: "files", machine: "m1" } });
+  renderInspector();
+  const tree = await screen.findByRole("tree", { name: "auth-repro files" });
+  const items = () => within(tree).getAllByRole("treeitem").map((t) => t.textContent);
+  await waitFor(() => expect(items()).toEqual(["README.md", "src/"]));
+  fireEvent.change(screen.getByRole("searchbox", { name: "Search auth-repro files" }), { target: { value: "auth" } });
+  await waitFor(() => expect(items()).toEqual(["README.md", "src/", "src/deep/", "src/deep/auth.ts"]));
+  const asked = api.find("GET", "/v1/machines/m1/files").filter((c) => c.query.has("search"));
+  expect(asked.map((c) => c.query.toString())).toEqual(["fs_id=s2&search=auth"]);
+  expect(screen.getByText("More matches available. Refine your search.")).toBeInTheDocument();
+
+  fireEvent.click(within(tree).getByText("src/deep/auth.ts"));
+  await waitFor(() => expect(useUi.getState().inspector.tab).toBe("file:m1:src/deep/auth.ts"));
+});
+
 test("the scope menu picks all changes, or goes back to following the latest turn", async () => {
   const api = fakeApi({
     "GET /v1/machines/:id": m,

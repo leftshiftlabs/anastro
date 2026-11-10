@@ -17,11 +17,11 @@ import {
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage } from "@/api/client";
-import { machineFilesQuery } from "@/api/queries";
+import { machineFileSearchQuery, machineFilesQuery } from "@/api/queries";
 import type { FsDirEntry, Machine } from "@/api/types";
 import { filePreviewDelimiter, parseDelimitedPreview } from "@/lib/delimited";
 import { base64Blob, MEDIA_LIMIT, type Media, mediaOf } from "@/lib/media";
-import { areAllDirectoriesExpanded, buildFileTreePathUpdates, loadedTreePaths, setAllDirectoriesExpanded } from "@/lib/file-tree";
+import { areAllDirectoriesExpanded, buildFileTreePathUpdates, loadedTreePaths, setAllDirectoriesExpanded, withMatches } from "@/lib/file-tree";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { Markdown } from "./chat/markdown";
@@ -501,10 +501,7 @@ function FileBrowser({
 }) {
   const theme = useUi((s) => s.theme);
   const { listings, loading, error, load, retry } = useDirectoryListings(machine.id, fsId);
-  const paths = loadedTreePaths(listings);
-  const kinds = new Map(paths.map((p) => [p.replace(/\/$/, ""), p.endsWith("/") ? "dir" : "file"]));
-  const kindsRef = useRef(kinds);
-  kindsRef.current = kinds;
+  const kindsRef = useRef(new Map<string, string>());
   const openRef = useRef(onOpenFile);
   openRef.current = onOpenFile;
   const loadingRef = useRef(loading);
@@ -531,7 +528,20 @@ function FileBrowser({
     unsafeCSS: PIERRE_TREE_UNSAFE_CSS,
   });
   const search = useFileTreeSearch(model);
-  const hasNoMatches = search.value.trim().length > 0 && search.matchingPaths.length === 0;
+  // The whole snapshot searched on its host, not just the folders listed (T3 Code's path search).
+  const query = search.value.trim();
+  const [asked, setAsked] = useState("");
+  useEffect(() => {
+    const t = setTimeout(() => setAsked(query), 150);
+    return () => clearTimeout(t);
+  }, [query]);
+  const found = useQuery({ ...machineFileSearchQuery(machine.id, fsId, asked), enabled: !!asked });
+  const searching = !!query && (asked !== query || found.isPending);
+  const paths = withMatches(loadedTreePaths(listings), query && asked === query ? (found.data?.entries ?? []) : []);
+  const kinds = new Map(paths.map((p) => [p.replace(/\/$/, ""), p.endsWith("/") ? "dir" : "file"]));
+  kindsRef.current = kinds;
+  // The host's matches count before the tree holds them.
+  const hasNoMatches = query.length > 0 && !searching && search.matchingPaths.length === 0 && !found.data?.entries?.length;
   const directoryPaths = paths.filter((p) => p.endsWith("/"));
   const allExpanded = useFileTreeSelector(model, (t) => areAllDirectoriesExpanded(t, directoryPaths));
   // Expanding all keeps expanding the folders it lists, as T3 Code's does.
@@ -677,7 +687,15 @@ function FileBrowser({
           {error} Click to retry.
         </button>
       )}
-      {!listings.has("") && !error && (
+      {found.isError && query && (
+        <button type="button" onClick={() => void found.refetch()} className="p-4 text-left text-xs leading-relaxed text-destructive">
+          {found.error.message} Click to retry.
+        </button>
+      )}
+      {query && found.data?.truncated && !searching && (
+        <div className="px-3 py-1 text-xs text-muted-foreground">More matches available. Refine your search.</div>
+      )}
+      {((!listings.has("") && !error) || searching) && (
         <div role="status" className="px-3 py-1 text-xs text-muted-foreground">
           Loading files…
         </div>

@@ -4400,6 +4400,15 @@
               "format": "int64",
               "minimum": 0
             }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "description": "At a directory, search it instead of listing it: `entries` are what\nis under it at any depth whose name contains this, ignoring case\n(its path below the directory, with a `/` in it), each named by that\npath; at most 200, and `truncated` if there were more.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {

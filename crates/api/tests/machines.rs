@@ -1946,6 +1946,9 @@ async fn diffs_and_reads_run_on_a_host_holding_the_key(pool: PgPool) {
         (Some("dir"), Some(x.as_str())),
         "{f}"
     );
+    assert_eq!(f["entries"], serde_json::json!([]));
+    let f = c.get(&format!("{path}/files?fs_id={x}&search=main")).await;
+    assert_eq!(f["entries"][0]["name"], "found/main", "{f}");
     let (status, _) = c
         .call(
             Method::GET,

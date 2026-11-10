@@ -11,6 +11,7 @@
 //! A diff is cached per `(a, b)` under `<state>/diffs/<lineage>/`, sealed
 //! with a key from the LMK; snapshots never change, so neither do diffs.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -19,7 +20,7 @@ use anastro_api_types::machines::{FsChange, FsChangeKind, FsDiff, FsDirEntry, Fs
 use anastro_dwfs_engine::browse::{Change, Item, PathChange, SnapshotTree};
 use anastro_dwfs_engine::crypto::{KeyKind, KeyProvider, UnwrapRequest, VolumeKeys};
 use anastro_dwfs_engine::ids::SnapshotId;
-use anastro_dwfs_engine::model::Kind;
+use anastro_dwfs_engine::model::{Ino, Kind};
 use anastro_dwfs_engine::volume::DEFAULT_COMPACT_AT;
 use anastro_dwfs_engine::{Errno, Error, Mode, Volume, VolumeOptions};
 use axum::http::StatusCode;
@@ -37,6 +38,10 @@ pub const PATCH_MAX: usize = 1 << 20;
 pub const TEXT_MAX: u64 = 256 << 10;
 /// A directory listing stops here.
 const ENTRIES_MAX: usize = 10_000;
+/// A search's matches stop here.
+const MATCHES_MAX: usize = 200;
+/// A search looks at this many entries at most.
+const SEARCH_VISIT_MAX: usize = 100_000;
 /// Cached diffs kept per lineage.
 const CACHE_KEEP: usize = 256;
 const CACHE_VERSION: &str = "v1";
@@ -219,7 +224,10 @@ impl Runner {
         let s = parse(&req.fs_id)?;
         let view = self.view(req.machine, &[s]).await?;
         let vol = view.vol.clone();
-        let out = tokio::task::spawn_blocking(move || read(&vol, s, &req.path, req.limit)).await;
+        let out = tokio::task::spawn_blocking(move || {
+            read(&vol, s, &req.path, req.limit, req.search.as_deref())
+        })
+        .await;
         self.release_all(view.leases).await;
         out?
     }
@@ -468,7 +476,13 @@ fn describe(
     Ok(s)
 }
 
-fn read(vol: &Volume, s: SnapshotId, path: &str, limit: u64) -> Result<FsEntry, RunError> {
+fn read(
+    vol: &Volume,
+    s: SnapshotId,
+    path: &str,
+    limit: u64,
+    search: Option<&str>,
+) -> Result<FsEntry, RunError> {
     let t = vol.snapshot_tree(&s).map_err(engine)?;
     let rel = path.trim_matches('/');
     let (ino, i) = t.lookup(rel.as_bytes()).map_err(engine)?;
@@ -485,6 +499,11 @@ fn read(vol: &Volume, s: SnapshotId, path: &str, limit: u64) -> Result<FsEntry, 
         truncated: false,
     };
     match i.kind {
+        Kind::Dir if let Some(q) = search => {
+            let (matches, more) = find(&t, ino, q).map_err(engine)?;
+            e.entries = Some(matches);
+            e.truncated = more;
+        }
         Kind::Dir => {
             let mut list = t.list(ino).map_err(engine)?;
             e.truncated = list.len() > ENTRIES_MAX;
@@ -507,4 +526,49 @@ fn read(vol: &Volume, s: SnapshotId, path: &str, limit: u64) -> Result<FsEntry, 
         _ => {}
     }
     Ok(e)
+}
+
+/// What's under `dir` whose name contains `q`, ignoring case (its path
+/// below `dir`, if `q` has a `/`), shallowest first, each named by that
+/// path; whether there were more, past [`MATCHES_MAX`] or
+/// [`SEARCH_VISIT_MAX`] entries looked at.
+fn find(
+    t: &SnapshotTree<'_>,
+    dir: Ino,
+    q: &str,
+) -> anastro_dwfs_engine::Result<(Vec<FsDirEntry>, bool)> {
+    let needle = q.to_lowercase();
+    let by_path = needle.contains('/');
+    let mut out = Vec::new();
+    let mut seen = 0;
+    let mut queue = VecDeque::from([(dir, String::new())]);
+    while let Some((ino, below)) = queue.pop_front() {
+        for (name, child, i) in t.list(ino)? {
+            seen += 1;
+            if seen > SEARCH_VISIT_MAX {
+                return Ok((out, true));
+            }
+            let name = text(&name);
+            let path = if below.is_empty() {
+                name.clone()
+            } else {
+                format!("{below}/{name}")
+            };
+            let hay = if by_path { &path } else { &name };
+            if hay.to_lowercase().contains(&needle) {
+                if out.len() == MATCHES_MAX {
+                    return Ok((out, true));
+                }
+                out.push(FsDirEntry {
+                    name: path.clone(),
+                    kind: kind(i.kind),
+                    size: i.size,
+                });
+            }
+            if i.kind == Kind::Dir {
+                queue.push_back((child, path));
+            }
+        }
+    }
+    Ok((out, false))
 }

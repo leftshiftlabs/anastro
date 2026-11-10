@@ -239,6 +239,7 @@ async fn machine_files(
             path,
             machine: Some(id),
             limit: q.limit.unwrap_or(READ_DEFAULT).min(READ_MAX),
+            search: q.search.clone().filter(|s| !s.is_empty()),
         })
         .await?;
     Ok(Json(e))

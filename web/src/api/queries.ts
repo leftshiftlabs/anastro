@@ -206,6 +206,15 @@ export const machineDiffQuery = (
     retry: false,
   });
 
+/** What's anywhere under the snapshot's root whose name contains `q`, by path (at most 200; `truncated` past that). */
+export const machineFileSearchQuery = (id: string, fsId: string, q: string) =>
+  queryOptions({
+    queryKey: ["machine", id, "files", fsId, { search: q }],
+    queryFn: () => call(api.GET("/v1/machines/{id}/files", { params: { path: { id }, query: { fs_id: fsId, search: q } } })),
+    staleTime: Infinity,
+    retry: false,
+  });
+
 /**
  * A directory's entries or a file's contents (base64; the first `limit`
  * bytes, 1 MiB by default) at a snapshot, which never changes.

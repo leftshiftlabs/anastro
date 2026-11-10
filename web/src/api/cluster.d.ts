@@ -7635,6 +7635,13 @@ export interface operations {
                 path?: string;
                 /** @description Bytes of a file to return: default 1 MiB, at most 16 MiB. */
                 limit?: number;
+                /**
+                 * @description At a directory, search it instead of listing it: `entries` are what
+                 *     is under it at any depth whose name contains this, ignoring case
+                 *     (its path below the directory, with a `/` in it), each named by that
+                 *     path; at most 200, and `truncated` if there were more.
+                 */
+                search?: string;
             };
             header?: never;
             path: {

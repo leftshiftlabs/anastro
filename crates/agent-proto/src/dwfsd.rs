@@ -127,4 +127,7 @@ pub struct ReadRequest {
     pub machine: Option<Uuid>,
     /// Bytes of a file to return.
     pub limit: u64,
+    /// At a directory, what's under it matching this, instead of its entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
 }

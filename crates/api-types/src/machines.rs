@@ -337,6 +337,11 @@ pub struct FilesQuery {
     pub path: Option<String>,
     /// Bytes of a file to return: default 1 MiB, at most 16 MiB.
     pub limit: Option<u64>,
+    /// At a directory, search it instead of listing it: `entries` are what
+    /// is under it at any depth whose name contains this, ignoring case
+    /// (its path below the directory, with a `/` in it), each named by that
+    /// path; at most 200, and `truncated` if there were more.
+    pub search: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

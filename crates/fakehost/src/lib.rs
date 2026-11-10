@@ -30,7 +30,7 @@ use anastro_agent_proto::{
     RegisterResponse, Resources, SignalRequest, node_proof_message, terminal as frames,
 };
 use anastro_api::agent::{HostLink, Io};
-use anastro_api_types::machines::{FsDiff, FsEntry, FsKind};
+use anastro_api_types::machines::{FsDiff, FsDirEntry, FsEntry, FsKind};
 use anastro_guest::session::{
     Attachment, BoxFuture as GuestFuture, Control, End, Item, Kind, STDERR, STDOUT, Session,
     Sessions,
@@ -690,7 +690,8 @@ async fn fs_diff(
     .into_response()
 }
 
-/// Every snapshot is an empty root directory.
+/// Every snapshot is an empty root directory; a search of it finds one
+/// file, named for what was searched.
 async fn fs_read(
     State(host): State<FakeHost>,
     axum::Json(req): axum::Json<ReadRequest>,
@@ -712,7 +713,16 @@ async fn fs_read(
         size: 0,
         mode: 0o755,
         mtime: OffsetDateTime::UNIX_EPOCH,
-        entries: Some(Vec::new()),
+        entries: Some(
+            req.search
+                .map(|q| FsDirEntry {
+                    name: format!("found/{q}"),
+                    kind: FsKind::File,
+                    size: 0,
+                })
+                .into_iter()
+                .collect(),
+        ),
         content: None,
         truncated: false,
     })
