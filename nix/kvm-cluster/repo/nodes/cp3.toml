@@ -1,0 +1,19 @@
+[node]
+name         = "cp3"
+roles        = ["controlplane", "worker"]
+install_disk = "/dev/vda"
+
+# Docker's address for the container (cluster.sh runs it with --ip).
+[[node.network.interfaces]]
+match     = { name = "eth0" }
+dhcp      = false
+addresses = ["172.31.214.13/24"]
+gateway   = "172.31.214.1"
+
+[node.iroh]
+relay_url = "http://172.31.214.13:3340"
+
+[node.worker]
+max_cpu    = "75%"
+max_memory = "3G"
+vm_disk    = "/var/lib/anastro-vm-disk.img"   # a sparse file (node.nix)

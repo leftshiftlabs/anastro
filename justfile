@@ -157,6 +157,11 @@ kvm-run dir *cmd:
 kvm-e2e *args:
     nix/kvm-e2e/e2e.sh {{args}}
 
+# Three converged nodes (cp1..cp3: controlplane + worker, Patroni + etcd), each in a container with /dev/kvm (Colima),
+# so machines run too: `just kvm-cluster up|down|destroy|status|deploy|shell <node>|crash <node>|start <node>|ctl ...|ui`.
+kvm-cluster *args:
+    nix/kvm-cluster/cluster.sh {{args}}
+
 # The Linux-only unit tests in a Linux container (default: -p anastro-hostagent -p anastro-guest).
 linux-test *args:
     nix/kvm-e2e/linux-test.sh {{args}}

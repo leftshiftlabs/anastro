@@ -102,7 +102,7 @@
         }
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           inherit guest;
-          # The KVM end-to-end lane's node (`just kvm-e2e`).
+          # Nodes in containers with /dev/kvm: `just kvm-e2e`, `just kvm-cluster`.
           kvmE2e = import ./nix/kvm-e2e { inherit pkgs; };
         };
 

@@ -86,6 +86,25 @@ first cluster admin through the bootstrap-admin file (§18.3). In the `ha` clust
 its own relay on `192.168.1.n:3340`, pinned as its home relay (§11.3). The Mac reaches
 nodes directly; the VM test proves the relay-only path with direct UDP blocked.
 
+The VMs have no `/dev/kvm` on a Mac, so they run no machines. For a cluster
+that does, `just kvm-cluster` boots three converged nodes (`controlplane` +
+`worker`, Patroni + etcd, `nix/kvm-cluster/repo`) as containers with `/dev/kvm`
+in Colima (vmType `vz` with nested virtualization), like `just kvm-e2e`:
+
+```sh
+just kvm-cluster up      # build, boot cp1..cp3, unseal; again to start stopped nodes
+just kvm-cluster ui      # the web UI, signed in as this Mac's device (the first admin)
+just kvm-cluster ctl whoami   # anastroctl against it; `ctl hosts list` shows the three workers
+just kvm-cluster deploy  # cross-build anastrod, anastroctl and web/dist and restart them
+just kvm-cluster shell cp1 patronictl list
+just kvm-cluster crash cp1   # kill a node's container; `start cp1` to bring it back
+just kvm-cluster down    # keep state; `destroy` to wipe it
+```
+
+Colima forwards TCP but not UDP, so the Mac reaches each node through the relay
+it runs: node *n*'s relay is on `127.0.0.1:335n` and its apid HTTP on `127.0.0.1:845n`.
+Workspaces are on RustFS on cp1. Its state is in `.data/kvm-cluster` and the containers.
+
 The node image carries no cluster config. A node without one is in maintenance
 mode (§3.4): it prints a ticket and takes a first config signed by an operator key
 the config lists, either over the network

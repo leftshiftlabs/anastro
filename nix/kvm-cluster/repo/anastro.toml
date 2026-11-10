@@ -1,0 +1,63 @@
+# The KVM dev cluster (`just kvm-cluster`, nix/kvm-cluster): three converged
+# nodes (controlplane + worker), each a container with /dev/kvm in Colima, so
+# machines run as well as Patroni + etcd across cp1..cp3 (§2.2, §2.3, §6.1).
+# cluster.sh signs their first configs with the dev operator key and unseals
+# them from secrets.age (nix/dev/age.key).
+[cluster]
+name          = "kvm"
+id            = "c_local_kvm"
+control_plane = ["cp1", "cp2", "cp3"]
+# The dev operator key: publicly known, VMs and containers only.
+operator_keys = ["f99e63e0e652e379aa0a3f117db9bf052340efaa532e9a93ff3046f75b23aa77"]
+
+[network.private]
+cidr = "172.31.214.0/24"   # the containers' Docker network (cluster.sh)
+
+[postgres]
+mode            = "auto"
+synchronous     = "quorum"
+max_connections = 200
+
+[backup]
+enabled = false
+
+[cloudflare]
+enabled = false
+
+# RustFS on cp1 (nix/kvm-cluster/node.nix), with its STS for runners'
+# read-only credentials (§12.3), at cp1's address so every node's dwfsd
+# reaches it. Its root credentials are the lane's (nix/kvm-e2e/node.nix).
+[storage.workspaces]
+provider          = "s3"
+endpoint          = "http://172.31.214.11:9000"
+bucket            = "workspaces"
+access_key_id     = "secret:storage/workspaces/access_key_id"
+secret_access_key = "secret:storage/workspaces/secret_access_key"
+sts_role_arn      = "arn:aws:iam::000000000000:role/runners"
+
+# Machines' workspaces: keyd and dwfsd on every node.
+[filesystem]
+enabled = true
+store   = "workspaces"
+
+[filesystem.keys]
+provider = "builtin"
+
+# Threads: the agents sidecar on every node, its model calls through the
+# inference gateway to the accounts an org links (§14, §17).
+[pidurable]
+enabled = true
+
+[threads]
+default_access = "full"
+
+[inference]
+enabled = true
+
+# Each node runs a relay, which is how the Mac reaches them: Colima forwards
+# TCP ports but not UDP (cluster.sh).
+[iroh]
+run_relay = true
+
+[secrets]
+recipients = ["age1cjkhn83rug0h5xlfddrlrlrfrx3uctufrkw9u8y9klq5mh28sqfq06sg6w"]   # nix/dev/age.key
