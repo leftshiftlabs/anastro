@@ -41,3 +41,6 @@ export type InferenceLogin = S["InferenceLogin"];
 export type LinkOutcome = S["LinkOutcome"];
 export type TestResult = S["TestResult"];
 export type UsageEntry = S["UsageEntry"];
+export type McpServer = S["McpServer"];
+export type McpTool = S["McpTool"];
+export type McpProbe = S["McpProbe"];

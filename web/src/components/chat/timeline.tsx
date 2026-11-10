@@ -40,6 +40,7 @@ import type { TurnChange } from "@/lib/diff-scopes";
 import { type AttachedFile, bashDetails, type ToolCall } from "@/lib/entries";
 import { clearFind, FIND_FOLD, FIND_TEXT, findRanges, foldsHiding, paintFind, scrollToRange } from "@/lib/find";
 import { fullStamp, stamp } from "@/lib/format";
+import { mcpTool } from "@/lib/mcp";
 import { at, liveThoughtLine, type Row, summary, summaryKind, type TurnFold, turnAnswers, turnFolds, type WorkEntry, failed } from "@/lib/turns";
 import { cn } from "@/lib/utils";
 import { notify } from "../notices";
@@ -633,6 +634,8 @@ function WorkGroup({ row, openDiff }: { row: Extract<Row, { kind: "work" }>; ope
 
 /** What a call acts on, and the line it shows as: its command, else the tool and machine. */
 function callLabel(call: ToolCall) {
+  const mcp = mcpTool(call.name);
+  if (mcp) return { command: undefined, machine: undefined, label: `${mcp.server} · ${mcp.tool.replace(/_/g, " ")}` };
   const command = typeof call.args.command === "string" ? call.args.command : undefined;
   const machine = typeof call.args.machine === "string" ? call.args.machine : typeof call.args.name === "string" ? call.args.name : undefined;
   return { command, machine, label: command ?? `${call.name.replace(/_/g, " ")}${machine ? ` ${machine}` : ""}` };
@@ -820,7 +823,7 @@ export function ApprovalCard({ approval, decide }: { approval: Approval; decide?
   return (
     <div className="rounded-2xl border border-warning/32 bg-warning-surface p-3" role="group" aria-label="Approval">
       <div className="flex items-center gap-2 text-xs font-medium text-warning-foreground">
-        <PauseIcon className="size-3.5" /> Approve {approval.tool.replace(/_/g, " ")}?
+        <PauseIcon className="size-3.5" /> Approve {callLabel({ name: approval.tool, args: {} } as ToolCall).label}?
       </div>
       <p className="mt-1.5 font-mono text-(length:--font-size-code) whitespace-pre-wrap">{approval.summary}</p>
       {decide && (

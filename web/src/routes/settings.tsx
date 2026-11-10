@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Outlet } from "@tanstack/react-router";
-import { Bot, KeyRound, Laptop, MonitorSmartphone, Plus, ShieldCheck, SlidersHorizontal, UserRound, Users } from "lucide-react";
+import { Bot, KeyRound, Laptop, MonitorSmartphone, Plug, Plus, ShieldCheck, SlidersHorizontal, UserRound, Users } from "lucide-react";
 import { type ComponentType, useState } from "react";
 import { api, call, errorMessage, isStepUp } from "@/api/client";
 import {
@@ -36,7 +36,7 @@ export const report = (what: string) => (e: Error) => {
 };
 
 type Page = {
-  to: "/settings" | "/settings/devices" | "/settings/tokens" | "/settings/interface" | "/settings/members" | "/settings/inference";
+  to: "/settings" | "/settings/devices" | "/settings/tokens" | "/settings/interface" | "/settings/members" | "/settings/inference" | "/settings/mcp";
   title: string;
   icon: ComponentType<{ className?: string }>;
 };
@@ -51,6 +51,7 @@ const personal: Page[] = [
 const organization: Page[] = [
   { to: "/settings/members", title: "Members", icon: Users },
   { to: "/settings/inference", title: "Inference", icon: Bot },
+  { to: "/settings/mcp", title: "MCP servers", icon: Plug },
 ];
 
 /** Settings, in T3 Code's layout: sections on the left, the section on the right. */
