@@ -31,10 +31,10 @@ export function Composer({ draftKey, busy, disabled, placeholder, footer, onSend
   };
   return (
     <div className="p-4 pt-2">
-      <div className={cn("rounded-lg border bg-panel p-3 focus-within:border-accent", disabled && "opacity-60")}>
+      <div className={cn("rounded-lg border bg-card p-3 focus-within:border-primary", disabled && "opacity-60")}>
         <textarea
           aria-label="Message"
-          className="w-full resize-none bg-transparent outline-none placeholder:text-muted"
+          className="w-full resize-none bg-transparent outline-none placeholder:text-muted-foreground"
           rows={2}
           value={text}
           disabled={disabled}
@@ -51,7 +51,7 @@ export function Composer({ draftKey, busy, disabled, placeholder, footer, onSend
             }
           }}
         />
-        <div className="flex items-center gap-3 text-xs text-muted">
+        <div className="flex items-center gap-3 text-xs text-muted-foreground">
           <div className="flex flex-1 items-center gap-2">{footer}</div>
           <span>
             <kbd className="font-mono">⌘↵</kbd> {busy ? "steer" : "send"}

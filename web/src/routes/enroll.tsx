@@ -82,7 +82,7 @@ export function Enroll({ error }: { error?: string }) {
   const providers = i?.kind === "invite" ? (methods?.oidc ?? []) : [];
   return (
     <div className="flex h-dvh items-center justify-center">
-      <div className="w-full max-w-md space-y-5 rounded-xl border bg-panel p-8">
+      <div className="w-full max-w-md space-y-5 rounded-xl border bg-card p-8">
         {error && (
           <p role="alert" className="rounded-md border border-red-500/40 px-3 py-2 text-red-400">
             {error}
@@ -93,7 +93,7 @@ export function Enroll({ error }: { error?: string }) {
         ) : info.isError || !i ? (
           <>
             <h1 className="text-lg font-medium">This link doesn't work</h1>
-            <p className="text-muted">{errorMessage(info.error)}</p>
+            <p className="text-muted-foreground">{errorMessage(info.error)}</p>
           </>
         ) : (
           <form
@@ -107,7 +107,7 @@ export function Enroll({ error }: { error?: string }) {
               <h1 className="text-lg font-medium">
                 {i.kind === "invite" ? `Join ${i.org ?? "Anastro"}` : `Recover ${i.user ?? "your account"}`}
               </h1>
-              <p className="mt-1 text-muted">
+              <p className="mt-1 text-muted-foreground">
                 {i.kind === "invite"
                   ? `${i.email} is invited as ${i.role}${i.project ? `, and ${i.project_role} on ${i.project}` : ""}. Create a passkey to sign in${providers.length ? ", or sign in with a provider" : ""}.`
                   : "Create a new passkey to sign in with."}
@@ -115,7 +115,7 @@ export function Enroll({ error }: { error?: string }) {
             </div>
             {i.kind === "invite" && (
               <label className="block space-y-1">
-                <span className="text-xs text-muted">Your name</span>
+                <span className="text-xs text-muted-foreground">Your name</span>
                 <input
                   aria-label="Your name"
                   value={userName}
@@ -126,7 +126,7 @@ export function Enroll({ error }: { error?: string }) {
               </label>
             )}
             <label className="block space-y-1">
-              <span className="text-xs text-muted">Passkey name</span>
+              <span className="text-xs text-muted-foreground">Passkey name</span>
               <input
                 aria-label="Passkey name"
                 value={keyName}
@@ -143,7 +143,7 @@ export function Enroll({ error }: { error?: string }) {
               <KeyRound className="size-4" /> Create a passkey
             </Button>
             {providers.map((p) => (
-              <Button
+              <Button variant="outline"
                 key={p.name}
                 type="button"
                 className="w-full justify-center"
@@ -155,7 +155,7 @@ export function Enroll({ error }: { error?: string }) {
             ))}
             {enroll.isError && !cancelled(enroll.error) && <p className="text-xs text-red-400">{errorMessage(enroll.error)}</p>}
             {oidc.isError && <p className="text-xs text-red-400">{errorMessage(oidc.error)}</p>}
-            <p className="text-xs text-muted">Expires {new Date(i.expires_at).toLocaleString()}. It works once.</p>
+            <p className="text-xs text-muted-foreground">Expires {new Date(i.expires_at).toLocaleString()}. It works once.</p>
           </form>
         )}
       </div>

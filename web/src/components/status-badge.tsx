@@ -21,7 +21,7 @@ export function StatusBadge() {
       : "bg-amber-500";
 
   return (
-    <div className="flex items-center gap-2 text-xs text-muted">
+    <div className="flex items-center gap-2 text-xs text-muted-foreground">
       <span className={cn("size-2 rounded-full", color)} aria-hidden />
       <span>{`apid ${state}`}</span>
       {version.data && <span className="ml-auto font-mono">v{version.data.version}</span>}

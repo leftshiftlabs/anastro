@@ -50,7 +50,7 @@ export function SignIn({ error }: { error?: string }) {
 
   return (
     <div className="flex h-dvh items-center justify-center">
-      <div className="w-full max-w-md space-y-5 rounded-xl border bg-panel p-8">
+      <div className="w-full max-w-md space-y-5 rounded-xl border bg-card p-8">
         <h1 className="text-lg font-medium">Sign in to Anastro</h1>
         {error && (
           <p role="alert" className="rounded-md border border-red-500/40 px-3 py-2 text-red-400">
@@ -70,7 +70,7 @@ export function SignIn({ error }: { error?: string }) {
               </Button>
             )}
             {m.oidc.map((p) => (
-              <Button
+              <Button variant="outline"
                 key={p.name}
                 className="w-full justify-center"
                 disabled={oidc.isPending}
@@ -80,7 +80,7 @@ export function SignIn({ error }: { error?: string }) {
               </Button>
             ))}
             {m.cloudflare_access && (
-              <Button className="w-full justify-center" disabled={access.isPending} onClick={() => access.mutate()}>
+              <Button variant="outline" className="w-full justify-center" disabled={access.isPending} onClick={() => access.mutate()}>
                 Continue with Cloudflare Access
               </Button>
             )}
@@ -124,19 +124,19 @@ export function SignInFinish() {
   }, [mutate]);
   return (
     <div className="flex h-dvh items-center justify-center">
-      <div className="w-full max-w-md space-y-4 rounded-xl border bg-panel p-8">
+      <div className="w-full max-w-md space-y-4 rounded-xl border bg-card p-8">
         {finish.isError ? (
           <>
             <h1 className="text-lg font-medium">Couldn't sign you in</h1>
             <p role="alert" className="text-red-400">
               {errorMessage(finish.error)}
             </p>
-            <a href="/sign-in" className="text-accent">
+            <a href="/sign-in" className="text-primary">
               Back to sign in
             </a>
           </>
         ) : (
-          <p className="text-muted">Signing you in…</p>
+          <p className="text-muted-foreground">Signing you in…</p>
         )}
       </div>
     </div>
@@ -195,14 +195,14 @@ function DeviceCode({ onSignedIn }: { onSignedIn(): void }) {
 
   return (
     <div className="space-y-3">
-      <p className="text-muted">Or approve this browser from a device that's already signed in.</p>
+      <p className="text-muted-foreground">Or approve this browser from a device that's already signed in.</p>
       {start.isError ? (
         <p className="text-red-400">{errorMessage(start.error)}</p>
       ) : !login ? (
         <div className="h-24 animate-pulse rounded-md bg-border/60" />
       ) : expired ? (
         <div className="space-y-3">
-          <p className="text-muted">That code expired.</p>
+          <p className="text-muted-foreground">That code expired.</p>
           <Button variant="default" onClick={() => start.mutate()}>
             Get a new code
           </Button>
@@ -216,10 +216,10 @@ function DeviceCode({ onSignedIn }: { onSignedIn(): void }) {
             {login.code}
           </div>
           <div className="space-y-1">
-            <p className="text-muted">Run on a signed-in device:</p>
+            <p className="text-muted-foreground">Run on a signed-in device:</p>
             <pre className="rounded-md bg-background px-3 py-2 font-mono text-xs">anastroctl sessions approve {login.code}</pre>
           </div>
-          <p className="text-xs text-muted">
+          <p className="text-xs text-muted-foreground">
             Waiting for approval… The code expires at {new Date(login.expires_at).toLocaleTimeString()}.
           </p>
         </div>

@@ -30,7 +30,7 @@ const unbuilt: Partial<Record<InspectorTab, string>> = {
 export function Inspector() {
   const { inspector, inspect } = useUi();
   return (
-    <aside className="flex min-h-0 flex-col border-l bg-panel" aria-label="Inspector">
+    <div className="flex min-h-0 flex-1 flex-col">
       <div role="tablist" className="flex gap-1 border-b px-2 py-1.5">
         {tabs.map((t) => (
           <button
@@ -40,7 +40,7 @@ export function Inspector() {
             aria-selected={inspector.tab === t.id}
             onClick={() => inspect(t.id)}
             className={cn(
-              "rounded px-2 py-1 text-muted hover:text-foreground",
+              "rounded px-2 py-1 text-muted-foreground hover:text-foreground",
               inspector.tab === t.id && "bg-background text-foreground",
             )}
           >
@@ -57,12 +57,12 @@ export function Inspector() {
           <Empty>Select a machine to inspect.</Empty>
         )}
       </div>
-    </aside>
+    </div>
   );
 }
 
 function Empty({ children }: { children: React.ReactNode }) {
-  return <div className="flex h-full items-center justify-center p-6 text-center text-muted">{children}</div>;
+  return <div className="flex h-full items-center justify-center p-6 text-center text-muted-foreground">{children}</div>;
 }
 
 function MachinePane({ id, tab }: { id: string; tab: InspectorTab }) {
@@ -91,7 +91,7 @@ function MachinePane({ id, tab }: { id: string; tab: InspectorTab }) {
             {m.name} is {m.state}.
           </p>
           {m.desired_state !== "running" && m.state !== "destroyed" && (
-            <Button onClick={() => act.mutate({ kind: "resume", machine: m })}>Resume</Button>
+            <Button variant="outline" onClick={() => act.mutate({ kind: "resume", machine: m })}>Resume</Button>
           )}
         </div>
       </Empty>

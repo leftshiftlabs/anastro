@@ -120,7 +120,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
         <Rows n={4} />
       </div>
     );
-  if (detail.isError) return <div className="p-6 text-muted">{detail.error.message}</div>;
+  if (detail.isError) return <div className="p-6 text-muted-foreground">{detail.error.message}</div>;
   const d = detail.data;
   const t = d.thread;
   const archived = t.status === "archived";
@@ -142,25 +142,25 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
         <div className="flex items-center gap-2">
           <ThreadDot status={t.status} />
           <h1 className="min-w-0 flex-1 truncate font-medium">{t.title || "Untitled"}</h1>
-          <span className="text-xs text-muted">{t.status}</span>
+          <span className="text-xs text-muted-foreground">{t.status}</span>
           {busy(t.status) && (
-            <Button size="sm" onClick={() => control.mutate("abort")}>
+            <Button variant="outline" size="xs" onClick={() => control.mutate("abort")}>
               <Square className="size-3" /> Stop
             </Button>
           )}
           {t.status === "failed" && (
-            <Button size="sm" onClick={() => control.mutate("retry")}>
+            <Button variant="outline" size="xs" onClick={() => control.mutate("retry")}>
               <RotateCw className="size-3" /> Retry
             </Button>
           )}
           {!archived && latest > 0 && (
-            <Button size="sm" onClick={() => fork.mutate(latest)} title="Fork from the latest entry">
+            <Button variant="outline" size="xs" onClick={() => fork.mutate(latest)} title="Fork from the latest entry">
               <GitFork className="size-3" /> Fork
             </Button>
           )}
           {!archived && (
             <Button
-              size="sm"
+              size="xs"
               variant="ghost"
               title="Archive"
               aria-label="Archive"
@@ -181,7 +181,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
         {entries.data?.next_before != null && (
           <div className="mb-4 text-center">
-            <Button size="sm" variant="ghost" onClick={() => void loadOlder(qc, threadId, entries.data!.next_before!)}>
+            <Button size="xs" variant="ghost" onClick={() => void loadOlder(qc, threadId, entries.data!.next_before!)}>
               Load earlier
             </Button>
           </div>
@@ -197,7 +197,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
         {entries.isPending ? (
           <Rows n={4} />
         ) : entries.isError ? (
-          <p className="text-muted">{errorMessage(entries.error)}</p>
+          <p className="text-muted-foreground">{errorMessage(entries.error)}</p>
         ) : (
           <Conversation
             items={items}
@@ -259,7 +259,7 @@ function SideBranch({ threadId, branch, restore }: { threadId: string; branch: B
     [entries.data, branch.left_at_entry],
   );
   return (
-    <details className="mb-4 rounded-md border border-dashed px-3 py-2 text-muted" onToggle={(e) => setOpen(e.currentTarget.open)}>
+    <details className="mb-4 rounded-md border border-dashed px-3 py-2 text-muted-foreground" onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary className="cursor-pointer text-xs">Side branch, rolled back to entry {branch.left_at_entry}</summary>
       <div className="mt-3 opacity-80">
         {entries.isPending ? (
@@ -279,7 +279,7 @@ function AttachMachine({ projectId, threadId }: { projectId: string; threadId: s
   const free = (machines.data ?? []).filter((m: Machine) => m.state !== "destroyed" && m.desired_state !== "destroyed");
   if (free.length === 0) return null;
   return (
-    <label className="flex items-center gap-1 text-xs text-muted">
+    <label className="flex items-center gap-1 text-xs text-muted-foreground">
       <Link2 className="size-3" />
       <select
         aria-label="Attach a machine"

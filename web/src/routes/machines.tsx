@@ -47,7 +47,7 @@ export function Machines({ search, setSearch }: { search: MachinesSearch; setSea
     <>
       <header className="flex h-11 items-center gap-3 border-b px-4">
         <h1 className="font-medium">Machines</h1>
-        <span className="text-muted">{project ? project.name : `all of ${org?.name ?? ""}`}</span>
+        <span className="text-muted-foreground">{project ? project.name : `all of ${org?.name ?? ""}`}</span>
         <div className="flex-1" />
         {project && <CreateMachine project={project} />}
       </header>
@@ -84,7 +84,7 @@ export function Machines({ search, setSearch }: { search: MachinesSearch; setSea
             ["direct", "Directly"],
           ]}
         />
-        <label className="flex items-center gap-1 text-muted">
+        <label className="flex items-center gap-1 text-muted-foreground">
           <input
             type="checkbox"
             checked={!!search.mine}
@@ -99,12 +99,12 @@ export function Machines({ search, setSearch }: { search: MachinesSearch; setSea
             <Rows n={5} />
           </div>
         ) : machines.isError ? (
-          <p className="p-4 text-muted">{errorMessage(machines.error)}</p>
+          <p className="p-4 text-muted-foreground">{errorMessage(machines.error)}</p>
         ) : list.length === 0 ? (
-          <p className="p-6 text-center text-muted">No machines match.</p>
+          <p className="p-6 text-center text-muted-foreground">No machines match.</p>
         ) : (
           <table className="w-full text-left text-xs">
-            <thead className="sticky top-0 bg-background text-muted">
+            <thead className="sticky top-0 bg-background text-muted-foreground">
               <tr className="border-b">
                 {["Name", "State", "Host", "Environment", "Thread", "Owner", "Created by", "Last activity", "Running", ""].map(
                   (h) => (
@@ -131,12 +131,12 @@ function Row({ machine: m, project, names }: { machine: Machine; project: Projec
   const inspect = useUi((s) => s.inspect);
   const who = (id: string) => names.get(id) ?? short(id);
   return (
-    <tr className="border-b align-top hover:bg-panel" data-testid={`machine-${m.name}`}>
+    <tr className="border-b align-top hover:bg-accent" data-testid={`machine-${m.name}`}>
       <td className="px-3 py-2">
         <button type="button" className="font-medium hover:underline" onClick={() => inspect("machine", m.id)}>
           {m.name}
         </button>
-        <div className="text-muted">{project.name}</div>
+        <div className="text-muted-foreground">{project.name}</div>
       </td>
       <td className="px-3 py-2">
         <span className="flex items-center gap-1.5">
@@ -151,7 +151,7 @@ function Row({ machine: m, project, names }: { machine: Machine; project: Projec
           <Link
             to="/projects/$projectId/threads/$threadId"
             params={{ projectId: m.project, threadId: m.thread }}
-            className="text-accent hover:underline"
+            className="text-primary hover:underline"
           >
             {short(m.thread)}
           </Link>
@@ -179,7 +179,7 @@ function AttachTo({ machine }: { machine: Machine }) {
   const act = useMachineAction();
   if (!open)
     return (
-      <Button size="sm" variant="ghost" onClick={() => setOpen(true)}>
+      <Button size="xs" variant="ghost" onClick={() => setOpen(true)}>
         Attach…
       </Button>
     );
@@ -246,7 +246,7 @@ function CreateMachine({ project }: { project: Project }) {
   });
   if (name === undefined)
     return (
-      <Button size="sm" variant="default" onClick={() => setName("")}>
+      <Button size="xs" variant="default" onClick={() => setName("")}>
         <Plus className="size-3" /> New machine
       </Button>
     );
@@ -266,9 +266,9 @@ function CreateMachine({ project }: { project: Project }) {
         value={name}
         onChange={(e) => setName(e.target.value)}
         onKeyDown={(e) => e.key === "Escape" && setName(undefined)}
-        className="rounded-md border bg-background px-2 py-1 font-mono text-xs outline-none focus:border-accent"
+        className="rounded-md border bg-background px-2 py-1 font-mono text-xs outline-none focus:border-primary"
       />
-      <Button size="sm" variant="default" type="submit" disabled={create.isPending}>
+      <Button size="xs" variant="default" type="submit" disabled={create.isPending}>
         Create
       </Button>
     </form>

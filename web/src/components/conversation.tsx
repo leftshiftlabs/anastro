@@ -41,17 +41,17 @@ function EntryMenu({ entry, rollback, fork, restore }: EntryActions & { entry: n
   return (
     <div className="absolute top-0 right-0 hidden gap-1 group-focus-within:flex group-hover:flex">
       {rollback && (
-        <Button size="sm" variant="ghost" title="Rollback to here" onClick={() => rollback(entry)}>
+        <Button size="xs" variant="ghost" title="Rollback to here" onClick={() => rollback(entry)}>
           <RotateCcw className="size-3" /> Rollback to here
         </Button>
       )}
       {fork && (
-        <Button size="sm" variant="ghost" title="Fork from here" onClick={() => fork(entry)}>
+        <Button size="xs" variant="ghost" title="Fork from here" onClick={() => fork(entry)}>
           <GitFork className="size-3" /> Fork from here
         </Button>
       )}
       {restore && (
-        <Button size="sm" variant="ghost" title="Roll forward to here" onClick={() => restore(entry)}>
+        <Button size="xs" variant="ghost" title="Roll forward to here" onClick={() => restore(entry)}>
           <RotateCcw className="size-3 -scale-x-100" /> Roll forward to here
         </Button>
       )}
@@ -60,7 +60,7 @@ function EntryMenu({ entry, rollback, fork, restore }: EntryActions & { entry: n
 }
 
 function Who({ children }: { children: string }) {
-  return <span className="w-12 shrink-0 pt-px text-xs text-muted">{children}</span>;
+  return <span className="w-12 shrink-0 pt-px text-xs text-muted-foreground">{children}</span>;
 }
 
 function ItemView({
@@ -86,7 +86,7 @@ function ItemView({
           <Who>agent</Who>
           <div className="min-w-0 flex-1 space-y-1.5">
             {item.thinking && (
-              <details className="text-xs text-muted">
+              <details className="text-xs text-muted-foreground">
                 <summary className="cursor-pointer">Thinking</summary>
                 <p className="mt-1 whitespace-pre-wrap">{item.thinking}</p>
               </details>
@@ -107,7 +107,7 @@ function ItemView({
       return pending ? (
         <ApprovalCard approval={pending} decide={decide} />
       ) : (
-        <div className="flex gap-3 text-xs text-muted">
+        <div className="flex gap-3 text-xs text-muted-foreground">
           <Who>approve</Who>
           <span className="font-mono">{item.approval.summary}</span>
         </div>
@@ -115,7 +115,7 @@ function ItemView({
     }
     case "decision":
       return (
-        <div className="flex gap-3 text-xs text-muted">
+        <div className="flex gap-3 text-xs text-muted-foreground">
           <Who>{item.approval.status === "approved" ? "✓" : "✗"}</Who>
           <span>
             {item.approval.status} <span className="font-mono">{item.approval.summary}</span>
@@ -124,7 +124,7 @@ function ItemView({
         </div>
       );
     case "note":
-      return <p className="text-center text-xs text-muted">{item.text}</p>;
+      return <p className="text-center text-xs text-muted-foreground">{item.text}</p>;
   }
 }
 
@@ -139,7 +139,7 @@ function ToolCallView({ call }: { call: ToolCall }) {
       <Check className="size-3 text-emerald-400" aria-label="done" />
     )
   ) : (
-    <LoaderCircle className="size-3 animate-spin text-muted" aria-label="running" />
+    <LoaderCircle className="size-3 animate-spin text-muted-foreground" aria-label="running" />
   );
   return (
     <div className="text-xs">
@@ -147,7 +147,7 @@ function ToolCallView({ call }: { call: ToolCall }) {
         type="button"
         onClick={() => setOpen(!open)}
         aria-expanded={open}
-        className="flex max-w-full items-center gap-1.5 text-muted hover:text-foreground"
+        className="flex max-w-full items-center gap-1.5 text-muted-foreground hover:text-foreground"
       >
         <ChevronRight className={cn("size-3 shrink-0 transition-transform", open && "rotate-90")} />
         <span className="font-mono text-foreground">{call.name.replace(/_/, ".")}</span>
@@ -155,13 +155,13 @@ function ToolCallView({ call }: { call: ToolCall }) {
         {icon}
       </button>
       {open && output !== undefined && (
-        <pre className="mt-1 max-h-80 overflow-auto rounded-md border bg-panel p-2 font-mono whitespace-pre-wrap">
+        <pre className="mt-1 max-h-80 overflow-auto rounded-md border bg-card p-2 font-mono whitespace-pre-wrap">
           {output}
         </pre>
       )}
       {bash?.fs_after && (
         // Each committing step shows the machine it changed and its new snapshot (§15.3).
-        <div className="my-1 flex items-center gap-2 text-muted" title={`fs_before ${bash.fs_before ?? "—"}`}>
+        <div className="my-1 flex items-center gap-2 text-muted-foreground" title={`fs_before ${bash.fs_before ?? "—"}`}>
           <span className="h-px flex-1 bg-border" />
           <span>
             {String(call.args.machine ?? "")} {short(bash.fs_after, 12)}… {bash.exit_code === 0 ? "✓" : `exit ${bash.exit_code ?? "?"}`}
@@ -183,13 +183,13 @@ export function ApprovalCard({ approval, decide }: { approval: Approval; decide?
       <p className="mt-1 font-mono">{approval.summary}</p>
       {decide && (
         <div className="mt-2 flex gap-2">
-          <Button size="sm" variant="default" onClick={() => decide(approval, "approve", false)}>
+          <Button size="xs" variant="default" onClick={() => decide(approval, "approve", false)}>
             Approve
           </Button>
-          <Button size="sm" onClick={() => decide(approval, "deny", false)}>
+          <Button variant="outline" size="xs" onClick={() => decide(approval, "deny", false)}>
             Deny
           </Button>
-          <Button size="sm" variant="ghost" onClick={() => decide(approval, "approve", true)}>
+          <Button size="xs" variant="ghost" onClick={() => decide(approval, "approve", true)}>
             Always allow
           </Button>
         </div>

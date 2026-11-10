@@ -1,25 +1,42 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { Hexagon, LogOut, Moon, Plus, Sun } from "lucide-react";
+import {
+  ChevronRightIcon,
+  FolderIcon,
+  HexagonIcon,
+  LogOutIcon,
+  MoonIcon,
+  PlusIcon,
+  ServerIcon,
+  SettingsIcon,
+  SquarePenIcon,
+  SunIcon,
+} from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { machinesQuery, threadsQuery, whoamiQuery } from "@/api/queries";
-import type { Project } from "@/api/types";
+import type { Project, Thread } from "@/api/types";
+import { ago } from "@/lib/format";
 import { useCurrent } from "@/lib/org";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
-import { MachineDot, ThreadDot } from "./state";
+import { MachineDot } from "./state";
 import { StatusBadge } from "./status-badge";
+import { Button } from "./ui/button";
 import { Rows } from "./ui/skeleton";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 
-/** Projects, threads and machines on the left (§15.2). */
+const row =
+  "flex w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-2.5 text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
+
+/** Projects, threads and machines on the left (§15.2), in T3 Code's sidebar. */
 export function Sidebar() {
   const { org, orgs, project, projects } = useCurrent();
   const navigate = useNavigate();
   const setOrg = useUi((s) => s.setOrg);
   return (
-    <aside className="flex min-h-0 flex-col border-r bg-panel" aria-label="Navigation">
-      <div className="flex items-center gap-2 border-b px-3 py-2">
+    <aside className="flex h-full w-64 shrink-0 flex-col border-r bg-sidebar text-sidebar-foreground" aria-label="Navigation">
+      <div className="flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 px-3">
         {orgs.length > 1 ? (
           <select
             aria-label="Org"
@@ -29,7 +46,7 @@ export function Sidebar() {
               const id = e.target.value;
               void navigate({ to: "/" }).then(() => setOrg(id));
             }}
-            className="min-w-0 flex-1 rounded-md border bg-background px-2 py-1"
+            className="h-7 min-w-0 flex-1 truncate rounded-(--control-radius) bg-transparent px-1.5 text-sm font-semibold outline-none hover:bg-sidebar-row-hover"
           >
             {orgs.map((o) => (
               <option key={o.id} value={o.id}>
@@ -39,53 +56,82 @@ export function Sidebar() {
             ))}
           </select>
         ) : (
-          <span className="flex-1 truncate font-medium">{org?.name ?? "Anastro"}</span>
+          <span className="min-w-0 flex-1 truncate px-1.5 text-sm font-semibold">{org?.name ?? "Anastro"}</span>
         )}
         <ThemeToggle />
+        {project && (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label="New thread"
+                  onClick={() => void navigate({ to: "/projects/$projectId", params: { projectId: project.id } })}
+                />
+              }
+            >
+              <SquarePenIcon />
+            </TooltipTrigger>
+            <TooltipPopup>New thread</TooltipPopup>
+          </Tooltip>
+        )}
       </div>
-      <nav className="min-h-0 flex-1 space-y-5 overflow-y-auto px-3 py-3">
-        <section>
-          <h2 className="mb-1.5 text-xs font-medium tracking-wide text-muted uppercase">Projects</h2>
-          <ul className="space-y-0.5">
-            {projects.map((p) => (
-              <li key={p.id}>
-                <Link
-                  to="/projects/$projectId"
-                  params={{ projectId: p.id }}
-                  className={cn(
-                    "block truncate rounded px-1.5 py-0.5 hover:bg-background",
-                    p.id === project?.id && "font-medium text-foreground",
-                  )}
-                >
-                  {p.id === project?.id ? "▾" : "▸"} {p.name}
-                </Link>
-                {p.id === project?.id && <Threads project={p} />}
-              </li>
-            ))}
-          </ul>
+      <nav className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+        <div className="relative flex h-7 items-center justify-between px-2.5 text-xs font-medium text-sidebar-muted-foreground">
+          <span>Projects</span>
           {org && <NewProject org={org.id} />}
-        </section>
+        </div>
+        <ul className="space-y-0.5">
+          {projects.map((p) => (
+            <ProjectFolder key={p.id} project={p} open={p.id === project?.id} />
+          ))}
+          {projects.length === 0 && (
+            <li className="px-2.5 py-1 text-xs text-sidebar-muted-foreground">Create a project to start a thread.</li>
+          )}
+        </ul>
         {project && <Machines project={project} />}
-        <section>
-          <h2 className="mb-1.5 text-xs font-medium tracking-wide text-muted uppercase">Ops</h2>
-          <div className="flex gap-2 px-1.5 text-muted">
-            <Link to="/fleet" className="hover:text-foreground" activeProps={{ className: "text-foreground" }}>
-              Fleet
-            </Link>
-            ·
-            <Link to="/settings" className="hover:text-foreground" activeProps={{ className: "text-foreground" }}>
-              Settings
-            </Link>
-          </div>
-        </section>
       </nav>
-      <footer className="space-y-1.5 border-t px-3 py-2">
-        <Me />
-        <StatusBadge />
-      </footer>
+      <div className="space-y-0.5 border-t px-2 py-2">
+        <Link to="/machines" className={cn(row, "h-8 text-sidebar-muted-foreground hover:text-foreground")} activeProps={{ className: "bg-sidebar-row-active text-foreground" }}>
+          <HexagonIcon className="size-4" /> Machines
+        </Link>
+        <Link to="/fleet" className={cn(row, "h-8 text-sidebar-muted-foreground hover:text-foreground")} activeProps={{ className: "bg-sidebar-row-active text-foreground" }}>
+          <ServerIcon className="size-4" /> Fleet
+        </Link>
+        <Link to="/settings" className={cn(row, "h-8 text-sidebar-muted-foreground hover:text-foreground")} activeProps={{ className: "bg-sidebar-row-active text-foreground" }}>
+          <SettingsIcon className="size-4" /> Settings
+        </Link>
+        <div className="space-y-1.5 px-2.5 pt-2">
+          <Me />
+          <StatusBadge />
+        </div>
+      </div>
     </aside>
   );
 }
+
+function ProjectFolder({ project, open }: { project: Project; open: boolean }) {
+  return (
+    <li className="list-none">
+      <Link to="/projects/$projectId" params={{ projectId: project.id }} className={cn(row, "group h-8")}>
+        <ChevronRightIcon
+          className={cn("size-3.5 shrink-0 text-sidebar-muted-foreground transition-transform duration-150", open && "rotate-90")}
+        />
+        <FolderIcon className="size-4 shrink-0 text-sidebar-muted-foreground" />
+        <span className="min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90">{project.name}</span>
+      </Link>
+      {open && <Threads project={project} />}
+    </li>
+  );
+}
+
+const statusDot: Partial<Record<Thread["status"], string>> = {
+  running: "bg-primary animate-status-pulse",
+  starting: "bg-primary animate-status-pulse",
+  waiting: "bg-warning",
+  failed: "bg-destructive",
+};
 
 function Threads({ project }: { project: Project }) {
   const threads = useQuery(threadsQuery(project.id));
@@ -109,29 +155,44 @@ function Threads({ project }: { project: Project }) {
 
   if (threads.isPending)
     return (
-      <div className="py-1 pl-4">
+      <div className="py-1 ps-9 pe-2">
         <Rows n={2} />
       </div>
     );
-  if (threads.isError) return <p className="pl-4 text-xs text-muted">{threads.error.message}</p>;
+  if (threads.isError) return <p className="ps-9 text-xs text-sidebar-muted-foreground">{threads.error.message}</p>;
   return (
-    <ul className="mt-0.5 space-y-0.5 pl-3">
-      {list.map((t) => (
-        <li key={t.id}>
-          <Link
-            to="/projects/$projectId/threads/$threadId"
-            params={{ projectId: project.id, threadId: t.id }}
-            className={cn(
-              "flex items-center gap-2 rounded px-1.5 py-0.5 text-muted hover:bg-background hover:text-foreground",
-              t.id === threadId && "bg-background text-foreground",
-            )}
-          >
-            <ThreadDot status={t.status} />
-            <span className="truncate">{t.title || "Untitled"}</span>
-          </Link>
-        </li>
-      ))}
-      {list.length === 0 && <li className="px-1.5 text-xs text-muted">No threads yet</li>}
+    <ul className="mt-0.5 space-y-0.5">
+      {list.map((t) => {
+        const active = t.id === threadId;
+        const dot = statusDot[t.status];
+        return (
+          <li key={t.id}>
+            <Link
+              to="/projects/$projectId/threads/$threadId"
+              params={{ projectId: project.id, threadId: t.id }}
+              className={cn(
+                "group/sidebar-row flex h-9 w-full items-center gap-2 rounded-md ps-9 pe-2.5 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                active && "bg-sidebar-row-active",
+              )}
+            >
+              <span
+                className={cn(
+                  "min-w-0 flex-1 truncate text-sm",
+                  active || t.status === "running" ? "font-medium text-foreground" : "text-foreground/75 group-hover/sidebar-row:text-foreground",
+                )}
+              >
+                {t.title || "Untitled"}
+              </span>
+              {dot ? (
+                <span role="img" aria-label={t.status} className={cn("size-1.5 shrink-0 rounded-full", dot)} />
+              ) : (
+                <span className="shrink-0 text-xs tabular-nums text-sidebar-muted-foreground">{ago(t.created_at)}</span>
+              )}
+            </Link>
+          </li>
+        );
+      })}
+      {list.length === 0 && <li className="py-1 ps-9 text-xs text-sidebar-muted-foreground">No threads yet</li>}
     </ul>
   );
 }
@@ -140,28 +201,25 @@ function Machines({ project }: { project: Project }) {
   const machines = useQuery(machinesQuery({ project: project.id }));
   const list = (machines.data ?? []).filter((m) => m.state !== "destroyed");
   const inspect = useUi((s) => s.inspect);
+  if (list.length === 0) return null;
   return (
-    <section>
-      <h2 className="mb-1.5 text-xs font-medium tracking-wide text-muted uppercase">
+    <section className="mt-4">
+      <div className="flex h-7 items-center px-2.5 text-xs font-medium text-sidebar-muted-foreground">
         <Link to="/machines" search={{ project: project.id }} className="hover:text-foreground">
-          Machines ({list.length})
+          Machines
         </Link>
-      </h2>
+        <span className="ml-auto tabular-nums">{list.length}</span>
+      </div>
       <ul className="space-y-0.5">
         {list.map((m) => (
           <li key={m.id}>
-            <button
-              type="button"
-              onClick={() => inspect("machine", m.id)}
-              className="flex w-full items-center gap-2 rounded px-1.5 py-0.5 text-left text-muted hover:bg-background hover:text-foreground"
-            >
-              <Hexagon className="size-3" />
-              <span className="flex-1 truncate">{m.name}</span>
+            <button type="button" onClick={() => inspect("machine", m.id)} className={cn(row, "h-8 text-foreground/75 hover:text-foreground")}>
+              <HexagonIcon className="size-4 shrink-0 text-sidebar-muted-foreground" />
+              <span className="min-w-0 flex-1 truncate font-mono text-xs">{m.name}</span>
               <MachineDot state={m.state} />
             </button>
           </li>
         ))}
-        {list.length === 0 && <li className="px-1.5 text-xs text-muted">No machines</li>}
       </ul>
     </section>
   );
@@ -181,17 +239,16 @@ function NewProject({ org }: { org: string }) {
   });
   if (name === undefined)
     return (
-      <button
-        type="button"
-        onClick={() => setName("")}
-        className="mt-1 flex items-center gap-1 px-1.5 text-xs text-muted hover:text-foreground"
-      >
-        <Plus className="size-3" /> New project
-      </button>
+      <Tooltip>
+        <TooltipTrigger render={<Button variant="ghost-muted" size="icon-micro" aria-label="New project" onClick={() => setName("")} />}>
+          <PlusIcon />
+        </TooltipTrigger>
+        <TooltipPopup>New project</TooltipPopup>
+      </Tooltip>
     );
   return (
     <form
-      className="mt-1 space-y-1"
+      className="absolute inset-x-0 top-8 z-10 space-y-1 rounded-lg border bg-popover p-2 shadow-lg"
       onSubmit={(e) => {
         e.preventDefault();
         create.mutate(name.trim());
@@ -204,9 +261,10 @@ function NewProject({ org }: { org: string }) {
         value={name}
         onChange={(e) => setName(e.target.value)}
         onKeyDown={(e) => e.key === "Escape" && setName(undefined)}
-        className="w-full rounded-md border bg-background px-2 py-1 font-mono text-xs outline-none focus:border-accent"
+        onBlur={() => !name && setName(undefined)}
+        className="h-8 w-full rounded-md border border-input bg-background px-2 font-mono text-xs text-foreground outline-none focus:border-ring"
       />
-      {create.isError && <p className="text-xs text-red-400">{errorMessage(create.error)}</p>}
+      {create.isError && <p className="text-xs text-destructive-foreground">{errorMessage(create.error)}</p>}
     </form>
   );
 }
@@ -217,14 +275,21 @@ function ThemeToggle() {
     document.documentElement.classList.toggle("dark", theme === "dark");
   }, [theme]);
   return (
-    <button
-      type="button"
-      aria-label={theme === "dark" ? "Light mode" : "Dark mode"}
-      onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-      className="text-muted hover:text-foreground"
-    >
-      {theme === "dark" ? <Sun className="size-4" /> : <Moon className="size-4" />}
-    </button>
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            aria-label={theme === "dark" ? "Light mode" : "Dark mode"}
+            onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+          />
+        }
+      >
+        {theme === "dark" ? <SunIcon /> : <MoonIcon />}
+      </TooltipTrigger>
+      <TooltipPopup>{theme === "dark" ? "Light mode" : "Dark mode"}</TooltipPopup>
+    </Tooltip>
   );
 }
 
@@ -242,14 +307,16 @@ function Me() {
   if (me?.kind !== "user") return null;
   return (
     <div className="flex items-center gap-2 text-xs">
-      <span className="flex-1 truncate">{me.name}</span>
-      <button
-        type="button"
-        onClick={() => signOut.mutate()}
-        className="flex items-center gap-1 text-muted hover:text-foreground"
-      >
-        <LogOut className="size-3" /> Sign out
-      </button>
+      <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-sidebar-control-surface text-2xs font-semibold uppercase">
+        {me.name.slice(0, 1)}
+      </span>
+      <span className="min-w-0 flex-1 truncate">{me.name}</span>
+      <Tooltip>
+        <TooltipTrigger render={<Button variant="ghost-muted" size="icon-micro" aria-label="Sign out" onClick={() => signOut.mutate()} />}>
+          <LogOutIcon />
+        </TooltipTrigger>
+        <TooltipPopup>Sign out</TooltipPopup>
+      </Tooltip>
     </div>
   );
 }

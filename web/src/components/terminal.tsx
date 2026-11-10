@@ -74,10 +74,10 @@ export function Terminal({ machine }: { machine: string }) {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex items-center justify-between px-2 py-1 text-xs text-muted">
+      <div className="flex items-center justify-between px-2 py-1 text-xs text-muted-foreground">
         <span data-testid="terminal-status">{status === "open" ? "connected" : status}</span>
         {status === "closed" && (
-          <Button size="sm" onClick={() => setAttempt((n) => n + 1)}>
+          <Button variant="outline" size="xs" onClick={() => setAttempt((n) => n + 1)}>
             Reconnect
           </Button>
         )}

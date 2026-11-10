@@ -123,8 +123,8 @@ function Failed({ error, reset }: { error: unknown; reset(): void }) {
   return (
     <div className="space-y-2 p-6" role="alert">
       <p className="font-medium">Something went wrong</p>
-      <pre className="text-xs whitespace-pre-wrap text-muted">{error instanceof Error ? error.message : String(error)}</pre>
-      <button type="button" className="text-accent" onClick={reset}>
+      <pre className="text-xs whitespace-pre-wrap text-muted-foreground">{error instanceof Error ? error.message : String(error)}</pre>
+      <button type="button" className="text-primary" onClick={reset}>
         Try again
       </button>
     </div>

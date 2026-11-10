@@ -48,12 +48,12 @@ export function StepUpPrompt() {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50" role="dialog" aria-modal="true" aria-labelledby="step-up-title">
-      <div className="w-full max-w-sm space-y-4 rounded-xl border bg-panel p-6 shadow-xl">
+      <div className="w-full max-w-sm space-y-4 rounded-xl border bg-card p-6 shadow-xl">
         <div>
           <h2 id="step-up-title" className="font-medium">
             {done ? "Confirmed" : "Confirm it's you"}
           </h2>
-          <p className="mt-1 text-muted">{done ? "Try that again now." : reason}</p>
+          <p className="mt-1 text-muted-foreground">{done ? "Try that again now." : reason}</p>
         </div>
         {done ? (
           <Button variant="default" onClick={close}>
@@ -67,7 +67,7 @@ export function StepUpPrompt() {
               </Button>
             )}
             {methods.data?.oidc.map((p) => (
-              <Button key={p.name} className="w-full justify-center" onClick={() => oidc(p.name)}>
+              <Button variant="outline" key={p.name} className="w-full justify-center" onClick={() => oidc(p.name)}>
                 Continue with {providerLabel(p.name)}
               </Button>
             ))}

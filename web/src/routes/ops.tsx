@@ -25,12 +25,12 @@ export function Fleet() {
           <Rows />
         </div>
       ) : hosts.isError ? (
-        <p className="p-4 text-muted">{errorMessage(hosts.error)}</p>
+        <p className="p-4 text-muted-foreground">{errorMessage(hosts.error)}</p>
       ) : hosts.data.length === 0 ? (
-        <p className="p-6 text-center text-muted">No worker hosts have registered.</p>
+        <p className="p-6 text-center text-muted-foreground">No worker hosts have registered.</p>
       ) : (
         <table className="w-full text-left text-xs">
-          <thead className="text-muted">
+          <thead className="text-muted-foreground">
             <tr className="border-b">
               {["Node", "State", "Machines", "Allocated", "Free", "Taints", "Last heartbeat"].map((h) => (
                 <th key={h} className="px-3 py-2 font-medium">
@@ -44,7 +44,7 @@ export function Fleet() {
               <tr key={h.id} className="border-b">
                 <td className="px-3 py-2 font-medium">
                   {h.node}
-                  {h.converged && <span className="ml-1 text-muted">(converged)</span>}
+                  {h.converged && <span className="ml-1 text-muted-foreground">(converged)</span>}
                 </td>
                 <td className="px-3 py-2">
                   {h.state}

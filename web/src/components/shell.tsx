@@ -1,9 +1,12 @@
 import { Outlet } from "@tanstack/react-router";
-import { useEffect } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useUi } from "@/lib/store";
+import { cn } from "@/lib/utils";
 import { Inspector } from "./inspector";
 import { Notices, notify } from "./notices";
 import { Sidebar } from "./sidebar";
 import { StepUpPrompt } from "./step-up";
+import { TooltipProvider } from "./ui/tooltip";
 
 /** An OIDC link or re-authentication that failed comes back with `auth_error`. */
 function useAuthError() {
@@ -17,18 +20,68 @@ function useAuthError() {
   }, []);
 }
 
+const MIN_PANEL = 360;
+const MIN_CHAT = 360;
+
 // Three-panel layout (§15.2): navigation, conversation, inspector.
 export function Shell() {
   useAuthError();
+  const panel = useUi((s) => s.panel);
   return (
-    <div className="grid h-dvh grid-cols-[260px_minmax(0,1fr)_380px] text-sm">
-      <Sidebar />
-      <main className="flex min-h-0 min-w-0 flex-col">
-        <Outlet />
-      </main>
+    <TooltipProvider delay={400}>
+      <div className="flex h-dvh text-sm">
+        <Sidebar />
+        <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-background">
+          <Outlet />
+        </main>
+        {panel.open && <RightPanel width={panel.width} />}
+        <Notices />
+        <StepUpPrompt />
+      </div>
+    </TooltipProvider>
+  );
+}
+
+/** The inspector, resizable from its left edge; its width is kept. */
+function RightPanel({ width }: { width: number }) {
+  const setPanel = useUi((s) => s.setPanel);
+  const [dragging, setDragging] = useState(false);
+  const start = useRef<{ x: number; width: number } | null>(null);
+  const max = () => Math.max(MIN_PANEL, Math.min(window.innerWidth * 0.7, window.innerWidth - 256 - MIN_CHAT));
+  return (
+    <aside
+      className="relative flex h-full shrink-0 flex-col border-l bg-background"
+      style={{ width: Math.min(width, max()) }}
+      aria-label="Inspector"
+    >
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize the panel"
+        className="group absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize"
+        onPointerDown={(e) => {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          start.current = { x: e.clientX, width };
+          setDragging(true);
+        }}
+        onPointerMove={(e) => {
+          if (!start.current) return;
+          const next = start.current.width + (start.current.x - e.clientX);
+          setPanel({ width: Math.round(Math.max(MIN_PANEL, Math.min(next, max()))) });
+        }}
+        onPointerUp={() => {
+          start.current = null;
+          setDragging(false);
+        }}
+      >
+        <span
+          className={cn(
+            "absolute inset-y-0 left-1 w-px transition-colors group-hover:bg-border",
+            dragging && "bg-primary/60 group-hover:bg-primary/60",
+          )}
+        />
+      </div>
       <Inspector />
-      <Notices />
-      <StepUpPrompt />
-    </div>
+    </aside>
   );
 }

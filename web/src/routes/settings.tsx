@@ -76,20 +76,20 @@ function Passkeys() {
           <Rows n={2} />
         </div>
       ) : passkeys.isError ? (
-        <p className="px-4 pb-4 text-muted">{errorMessage(passkeys.error)}</p>
+        <p className="px-4 pb-4 text-muted-foreground">{errorMessage(passkeys.error)}</p>
       ) : (
         <ul className="divide-y">
           {passkeys.data.map((p) => (
             <li key={p.id} className="flex items-center gap-4 px-4 py-2" data-testid={`passkey-${p.name}`}>
-              <KeyRound className="size-4 text-muted" />
+              <KeyRound className="size-4 text-muted-foreground" />
               <div className="flex-1">
                 <div className="font-medium">{p.name}</div>
-                <div className="text-xs text-muted">
+                <div className="text-xs text-muted-foreground">
                   {p.rp_id} · added {ago(p.created_at)} · {p.last_used_at ? `used ${ago(p.last_used_at)}` : "never used"}
                 </div>
               </div>
               <Button
-                size="sm"
+                size="xs"
                 variant="ghost"
                 onClick={() => {
                   const name = window.prompt("Rename passkey", p.name)?.trim();
@@ -98,12 +98,12 @@ function Passkeys() {
               >
                 Rename
               </Button>
-              <Button size="sm" variant="danger" onClick={() => remove.mutate(p.id)}>
+              <Button size="xs" variant="destructive-outline" onClick={() => remove.mutate(p.id)}>
                 Remove
               </Button>
             </li>
           ))}
-          {passkeys.data.length === 0 && <li className="px-4 py-2 text-muted">No passkeys yet.</li>}
+          {passkeys.data.length === 0 && <li className="px-4 py-2 text-muted-foreground">No passkeys yet.</li>}
         </ul>
       )}
       {passkeysSupported() && (
@@ -120,7 +120,7 @@ function Passkeys() {
             onChange={(e) => setName(e.target.value)}
             className="w-56 rounded-md border bg-background px-2 py-1"
           />
-          <Button type="submit" variant="default" size="sm" disabled={add.isPending || !name.trim()}>
+          <Button type="submit" variant="default" size="xs" disabled={add.isPending || !name.trim()}>
             Add a passkey
           </Button>
         </form>
@@ -153,9 +153,9 @@ function Identities() {
               <div className="font-medium">
                 {providerLabel(i.provider)} · {i.email ?? i.subject}
               </div>
-              <div className="text-xs text-muted">linked {ago(i.created_at)}</div>
+              <div className="text-xs text-muted-foreground">linked {ago(i.created_at)}</div>
             </div>
-            <Button size="sm" variant="danger" onClick={() => unlink.mutate(i.id)}>
+            <Button size="xs" variant="destructive-outline" onClick={() => unlink.mutate(i.id)}>
               Unlink
             </Button>
           </li>
@@ -163,7 +163,7 @@ function Identities() {
       </ul>
       <div className="flex gap-2 px-4 py-3">
         {providers.map((p) => (
-          <Button key={p.name} size="sm" onClick={() => link.mutate(p.name)}>
+          <Button variant="outline" key={p.name} size="xs" onClick={() => link.mutate(p.name)}>
             Link {providerLabel(p.name)}
           </Button>
         ))}
@@ -200,13 +200,13 @@ function Approve() {
           }}
           className="w-32 rounded-md border bg-background px-2 py-1 font-mono uppercase"
         />
-        <Button size="sm" disabled={!code.trim() || approve.isPending} onClick={() => approve.mutate("device")}>
+        <Button variant="outline" size="xs" disabled={!code.trim() || approve.isPending} onClick={() => approve.mutate("device")}>
           Approve device
         </Button>
-        <Button size="sm" disabled={!code.trim() || approve.isPending} onClick={() => approve.mutate("browser")}>
+        <Button variant="outline" size="xs" disabled={!code.trim() || approve.isPending} onClick={() => approve.mutate("browser")}>
           Approve browser
         </Button>
-        {done && <span className="text-xs text-accent">{done}</span>}
+        {done && <span className="text-xs text-primary">{done}</span>}
       </form>
     </Section>
   );
@@ -252,12 +252,12 @@ function InviteMembers() {
             <option key={r}>{r}</option>
           ))}
         </select>
-        <Button type="submit" size="sm" disabled={!email.trim() || invite.isPending}>
+        <Button variant="outline" type="submit" size="xs" disabled={!email.trim() || invite.isPending}>
           Invite
         </Button>
       </form>
       {sent && link && (
-        <p className="px-4 pb-3 text-xs text-muted">
+        <p className="px-4 pb-3 text-xs text-muted-foreground">
           Send {sent.email} this link, privately; it works once, until {new Date(sent.expires_at).toLocaleString()}:{" "}
           <code className="break-all text-foreground" data-testid="invite-link">
             {link}
@@ -318,28 +318,28 @@ function ApiTokens() {
           <Rows n={2} />
         </div>
       ) : tokens.isError ? (
-        <p className="px-4 pb-4 text-muted">{errorMessage(tokens.error)}</p>
+        <p className="px-4 pb-4 text-muted-foreground">{errorMessage(tokens.error)}</p>
       ) : (
         <ul className="divide-y">
           {tokens.data.map((t) => (
             <li key={t.id} className="flex items-center gap-4 px-4 py-2" data-testid={`token-${t.name}`}>
               <div className="flex-1">
                 <div className="font-medium">
-                  {t.name} <code className="ml-1 text-xs text-muted">{t.prefix}…</code>
+                  {t.name} <code className="ml-1 text-xs text-muted-foreground">{t.prefix}…</code>
                 </div>
-                <div className="text-xs text-muted">
+                <div className="text-xs text-muted-foreground">
                   {t.scopes.length ? t.scopes.join(", ") : "every operation"}
                   {t.projects ? ` · ${t.projects.map(projectName).join(", ")}` : " · all your projects"} · expires{" "}
                   {new Date(t.expires_at).toLocaleDateString()} ·{" "}
                   {t.last_used_at ? `used ${ago(t.last_used_at)}` : "never used"}
                 </div>
               </div>
-              <Button size="sm" variant="danger" onClick={() => revoke.mutate(t.id)}>
+              <Button size="xs" variant="destructive-outline" onClick={() => revoke.mutate(t.id)}>
                 Revoke
               </Button>
             </li>
           ))}
-          {tokens.data.length === 0 && <li className="px-4 py-2 text-muted">No API tokens.</li>}
+          {tokens.data.length === 0 && <li className="px-4 py-2 text-muted-foreground">No API tokens.</li>}
         </ul>
       )}
       <form
@@ -384,18 +384,18 @@ function ApiTokens() {
         <label className="flex items-center gap-1 text-xs">
           <input type="checkbox" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} /> Read-only
         </label>
-        <Button type="submit" size="sm" disabled={create.isPending}>
+        <Button variant="outline" type="submit" size="xs" disabled={create.isPending}>
           Create token
         </Button>
       </form>
       {made && (
-        <div className="space-y-1 px-4 pb-3 text-xs text-muted">
+        <div className="space-y-1 px-4 pb-3 text-xs text-muted-foreground">
           <p>Copy it now: it won't be shown again. Send it as an Authorization: Bearer header.</p>
           <div className="flex items-center gap-2">
             <code className="break-all text-foreground" data-testid="new-token">
               {made}
             </code>
-            <Button size="sm" variant="ghost" onClick={() => void navigator.clipboard?.writeText(made)}>
+            <Button size="xs" variant="ghost" onClick={() => void navigator.clipboard?.writeText(made)}>
               Copy
             </Button>
           </div>
@@ -427,7 +427,7 @@ function Sessions() {
           <Rows />
         </div>
       ) : sessions.isError ? (
-        <p className="px-4 pb-4 text-muted">{errorMessage(sessions.error)}</p>
+        <p className="px-4 pb-4 text-muted-foreground">{errorMessage(sessions.error)}</p>
       ) : (
         <ul className="divide-y">
           {sessions.data.map((s) => (
@@ -435,14 +435,14 @@ function Sessions() {
               <div className="flex-1">
                 <div className="font-medium">
                   {s.name}
-                  {s.current && <span className="ml-2 text-xs text-accent">this browser</span>}
+                  {s.current && <span className="ml-2 text-xs text-primary">this browser</span>}
                 </div>
-                <div className="text-xs text-muted">
+                <div className="text-xs text-muted-foreground">
                   signed in {ago(s.created_at)} with {by[s.auth_method] ?? s.auth_method} · last seen {ago(s.last_seen_at)}
                 </div>
               </div>
               {!s.current && (
-                <Button size="sm" onClick={() => revoke.mutate(s.id)}>
+                <Button variant="outline" size="xs" onClick={() => revoke.mutate(s.id)}>
                   Sign out
                 </Button>
               )}

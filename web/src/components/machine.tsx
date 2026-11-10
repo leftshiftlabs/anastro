@@ -10,7 +10,7 @@ import { Button } from "./ui/button";
 const live = (m: Machine) => m.state !== "destroying" && m.state !== "destroyed" && m.desired_state !== "destroyed";
 
 /** Spin down or resume, detach, open a terminal, destroy (§15.3). */
-export function MachineActions({ machine: m, size = "sm" }: { machine: Machine; size?: "sm" | "md" }) {
+export function MachineActions({ machine: m, size = "xs" }: { machine: Machine; size?: "xs" | "sm" }) {
   const act = useMachineAction();
   const inspect = useUi((s) => s.inspect);
   if (!live(m)) return null;
@@ -18,25 +18,25 @@ export function MachineActions({ machine: m, size = "sm" }: { machine: Machine; 
   return (
     <div className="flex flex-wrap gap-1">
       {running ? (
-        <Button size={size} onClick={() => act.mutate({ kind: "spin-down", machine: m })}>
+        <Button variant="outline" size={size} onClick={() => act.mutate({ kind: "spin-down", machine: m })}>
           <Pause className="size-3" /> Spin down
         </Button>
       ) : (
-        <Button size={size} onClick={() => act.mutate({ kind: "resume", machine: m })}>
+        <Button variant="outline" size={size} onClick={() => act.mutate({ kind: "resume", machine: m })}>
           <Play className="size-3" /> Resume
         </Button>
       )}
-      <Button size={size} onClick={() => inspect("term", m.id)} disabled={m.state !== "running"}>
+      <Button variant="outline" size={size} onClick={() => inspect("term", m.id)} disabled={m.state !== "running"}>
         <SquareTerminal className="size-3" /> Terminal
       </Button>
       {m.thread && (
-        <Button size={size} onClick={() => act.mutate({ kind: "detach", machine: m })}>
+        <Button variant="outline" size={size} onClick={() => act.mutate({ kind: "detach", machine: m })}>
           <Unlink className="size-3" /> Detach
         </Button>
       )}
       <Button
         size={size}
-        variant="danger"
+        variant="destructive-outline"
         onClick={() => {
           if (confirm(`Destroy ${m.name}? Its files are kept only in its snapshots.`))
             act.mutate({ kind: "destroy", machine: m });
@@ -57,13 +57,13 @@ export function MachineChip({ machine: m }: { machine: Machine }) {
       type="button"
       onClick={() => inspect(inspector.tab === "term" ? "term" : "machine", m.id)}
       className={cn(
-        "flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs hover:bg-panel",
-        selected && "border-accent",
+        "flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs hover:bg-accent",
+        selected && "border-primary",
       )}
     >
-      <Hexagon className="size-3 text-muted" />
+      <Hexagon className="size-3 text-muted-foreground" />
       <span className="font-medium">{m.name}</span>
-      <span className="text-muted">· {machineState(m)}</span>
+      <span className="text-muted-foreground">· {machineState(m)}</span>
       <MachineDot state={m.state} />
     </button>
   );
@@ -85,7 +85,7 @@ export function ResumingBanner({ machines }: { machines: Machine[] }) {
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <>
-      <dt className="text-muted">{label}</dt>
+      <dt className="text-muted-foreground">{label}</dt>
       <dd className="truncate">{children}</dd>
     </>
   );
@@ -98,7 +98,7 @@ export function MachineDetails({ machine: m, names }: { machine: Machine; names?
       <div className="flex items-center gap-2">
         <MachineDot state={m.state} />
         <span className="font-medium">{m.name}</span>
-        <span className="text-xs text-muted">{machineState(m)}</span>
+        <span className="text-xs text-muted-foreground">{machineState(m)}</span>
       </div>
       {m.error && <p className="rounded border border-red-500/40 p-2 text-xs text-red-300">{m.error}</p>}
       <MachineActions machine={m} />

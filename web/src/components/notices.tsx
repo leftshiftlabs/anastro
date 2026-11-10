@@ -24,10 +24,10 @@ export function Notices() {
         <div
           key={n.id}
           role="alert"
-          className="pointer-events-auto flex max-w-sm items-start gap-2 rounded-md border border-red-500/40 bg-panel px-3 py-2 text-sm shadow-lg"
+          className="pointer-events-auto flex max-w-sm items-start gap-2 rounded-md border border-red-500/40 bg-card px-3 py-2 text-sm shadow-lg"
         >
           <span className="flex-1">{n.text}</span>
-          <button type="button" aria-label="Dismiss" onClick={() => drop(n.id)} className="text-muted">
+          <button type="button" aria-label="Dismiss" onClick={() => drop(n.id)} className="text-muted-foreground">
             <X className="size-4" />
           </button>
         </div>

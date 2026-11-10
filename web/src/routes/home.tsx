@@ -14,7 +14,7 @@ export function Home() {
       <header className="flex h-11 items-center border-b px-4">
         <h1 className="font-medium">{org?.name ?? "Anastro"}</h1>
       </header>
-      <div className="flex flex-1 items-center justify-center text-muted">
+      <div className="flex flex-1 items-center justify-center text-muted-foreground">
         {projects.length === 0 ? (
           <p>Create a project on the left to start a thread.</p>
         ) : (
@@ -26,7 +26,7 @@ export function Home() {
                   <Link
                     to="/projects/$projectId"
                     params={{ projectId: p.id }}
-                    className="rounded-md border px-3 py-1 text-foreground hover:bg-panel"
+                    className="rounded-md border px-3 py-1 text-foreground hover:bg-accent"
                   >
                     {p.name}
                   </Link>
@@ -64,10 +64,10 @@ export function NewThread({ project }: { project: Project }) {
     <>
       <header className="flex h-11 items-center border-b px-4">
         <h1 className="font-medium">
-          New thread <span className="ml-1 font-normal text-muted">in {project.name}</span>
+          New thread <span className="ml-1 font-normal text-muted-foreground">in {project.name}</span>
         </h1>
       </header>
-      <div className="flex flex-1 items-center justify-center text-muted">
+      <div className="flex flex-1 items-center justify-center text-muted-foreground">
         Start a thread below. It gets machines when the agent, or you, creates or attaches them.
       </div>
       <Composer
