@@ -11,7 +11,8 @@
 # cluster's only host. Then the worker-only node2 joins, and machines run
 # there with their workspaces, and move between the two: gracefully, then
 # live (a process in the machine counting on through each move, which a
-# drain does too, and a bash call streaming through the first). Then a
+# drain does too, a bash call streaming through the first and a terminal
+# open through the second). Then a
 # rollout reboots node2 drained, and the rebalance after takes its machines
 # back off node1. Each step says what it checks; the first that fails stops
 # it.
@@ -553,8 +554,33 @@ expect 0 "$(vm_units | wc -l | tr -d ' ')" "Cloud Hypervisor units on node1 afte
 expect 1 "$(vm_units2 | wc -l | tr -d ' ')" "Cloud Hypervisor units on node2 after the live move"
 [ -z "$(fstype "/var/lib/anastro-vms/workspaces/$m4")" ] || fail "m4's workspace is still mounted on node1"
 
-step "live move back: m4 runs on from node2 to node1"
+step "live move back: m4 runs on from node2 to node1, a terminal open through it"
+# The terminal's keystrokes come through a FIFO, held open meanwhile. The
+# guest keeps its shell, and apid attaches to it again on node1: its output
+# none lost or sent twice, the same shell after.
+on sh -c 'rm -f /tmp/term.*; mkfifo /tmp/term.in; sleep 600 </dev/null 1<>/tmp/term.in 2>/dev/null & echo $! >/tmp/term.hold'
+on sh -c "anastroctl --anastroconfig $client terminal m4 </tmp/term.in >/tmp/term.out 2>/tmp/term.err; echo \$? >/tmp/term.code" &
+term=$!
+keys() { printf '%s\n' "$1" | on sh -c 'cat >/tmp/term.in'; }
+# Its output's lines, without the shell's escapes (bracketed paste).
+term_lines() { on sed -e 's/\x1b\[[0-9;?]*[a-zA-Z]//g; s/\r//g' /tmp/term.out | grep -x "$1" || true; }
+term_has() { [ -n "$(term_lines "$1")" ]; }
+keys 'echo shell-$$'
+wait_for 30 "the terminal's shell" term_has 'shell-[0-9]*'
+shell=$(term_lines 'shell-[0-9]*')
+keys 'for i in $(seq 1 100); do echo tick$i; sleep 0.2; done'
+wait_for 30 "the terminal's output" term_has tick3
 live_move m4 node1
+term_has tick100 && fail "the terminal's loop ended before the move did: nothing to resume"
+wait_for 60 "the terminal's loop" term_has tick100
+keys 'echo after-$((6*7)) shell-$$'
+keys exit
+wait_for 30 "the terminal to close" on test -s /tmp/term.code
+wait "$term"
+on sh -c 'kill "$(cat /tmp/term.hold)"'
+expect 0 "$(on cat /tmp/term.code)" "the terminal open through the live move ($(on cat /tmp/term.err))"
+expect "$(seq 1 100 | sed 's/^/tick/')" "$(term_lines 'tick[0-9]*')" "its output, from both hosts"
+expect "after-42 $shell" "$(term_lines 'after-42 .*')" "the shell after the move"
 probe m4
 expect "$boot0" "$boot" "m4's boot ID after the second live move"
 expect alive "$alive" "the counter's process after the second live move"
