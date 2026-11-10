@@ -7,6 +7,7 @@ import { Inspector, useInspectorShortcuts } from "./inspector";
 import { Notices, notify } from "./notices";
 import { Sidebar } from "./sidebar";
 import { StepUpPrompt } from "./step-up";
+import { ThreadNotifications } from "./thread-notifications";
 import { Sheet, SheetPopup } from "./ui/sheet";
 import { TooltipProvider } from "./ui/tooltip";
 
@@ -62,6 +63,7 @@ export function Shell() {
         <Notices />
         <StepUpPrompt />
         <CommandPalette />
+        <ThreadNotifications />
       </div>
     </TooltipProvider>
   );

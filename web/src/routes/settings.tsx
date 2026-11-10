@@ -104,13 +104,53 @@ export function SettingsPage({ title, children }: { title: string; children: Rea
   );
 }
 
-/** Settings → Account (§18.2): passkeys and sign-in identities. */
+/** Settings → Account (§18.2): passkeys, sign-in identities and notifications. */
 export function AccountSettings() {
   return (
     <SettingsPage title="Account">
       <Passkeys />
       <Identities />
+      <Notifications />
     </SettingsPage>
+  );
+}
+
+/** Desktop notifications, off until you turn them on and the browser allows them (T3 Code's notification setting). */
+function Notifications() {
+  const on = useUi((s) => s.notifications);
+  const setOn = useUi((s) => s.setNotifications);
+  const supported = typeof Notification !== "undefined";
+  const [permission, setPermission] = useState(supported ? Notification.permission : "denied");
+  const toggle = async (next: boolean) => {
+    if (next && Notification.permission !== "granted") {
+      const answer = await Notification.requestPermission();
+      setPermission(answer);
+      if (answer !== "granted") return;
+    }
+    setOn(next);
+  };
+  return (
+    <SettingsSection title="Notifications">
+      <SettingsRow
+        title="Desktop notifications"
+        description="When a thread finishes, fails or needs your approval while this tab is in the background."
+        status={
+          !supported
+            ? "This browser can't show notifications."
+            : permission === "denied"
+              ? "The browser blocks notifications from this site; allow them in its site settings."
+              : undefined
+        }
+        control={
+          <Switch
+            aria-label="Desktop notifications"
+            checked={on && permission === "granted"}
+            disabled={!supported || permission === "denied"}
+            onCheckedChange={(next) => void toggle(next)}
+          />
+        }
+      />
+    </SettingsSection>
   );
 }
 
