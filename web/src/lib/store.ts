@@ -82,6 +82,8 @@ type Ui = {
   diffPrefs: DiffPrefs;
   filePrefs: FilePrefs;
   drafts: Record<string, string>;
+  /** The model picker's favorites, as `account/model` (T3 Code's favorite models). */
+  favoriteModels: string[];
   /** Counts your choices in the panel, so an automatic one can yield to a later one of yours (T3 Code's revisions). */
   actions: number;
   setOrg(org: string): void;
@@ -119,6 +121,7 @@ type Ui = {
   setDiffPrefs(prefs: Partial<DiffPrefs>): void;
   setFilePrefs(prefs: Partial<FilePrefs>): void;
   setDraft(key: string, text: string): void;
+  toggleFavoriteModel(key: string): void;
   setPanel(panel: Partial<Ui["panel"]>): void;
   /** Maximize the panel over the chat, or restore its width (T3 Code's RightPanelMaximizeControl). */
   setMaximized(maximized: boolean): void;
@@ -190,6 +193,11 @@ export const useUi = create<Ui>()(
         diffPrefs: { layout: "stacked", wrap: false, tree: false },
         filePrefs: { wrap: false, explorer: true },
         drafts: {},
+        favoriteModels: [],
+        toggleFavoriteModel: (key) =>
+          set((s) => ({
+            favoriteModels: s.favoriteModels.includes(key) ? s.favoriteModels.filter((k) => k !== key) : [...s.favoriteModels, key],
+          })),
         setOrg: (org) => set({ org }),
         setTheme: (theme) => set({ theme }),
         showThread: (thread) =>
@@ -307,6 +315,7 @@ export const useUi = create<Ui>()(
         diffPrefs: s.diffPrefs,
         filePrefs: s.filePrefs,
         drafts: s.drafts,
+        favoriteModels: s.favoriteModels,
       }),
       // A reload outside a thread shows the panel as it was left there; a thread's page shows its own.
       merge: (persisted, current) => {

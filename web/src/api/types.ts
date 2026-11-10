@@ -35,6 +35,7 @@ export type NodeInfo = S["NodeInfo"];
 export type CreateMachine = S["CreateMachine"];
 export type Environment = S["Environment"];
 export type InferenceAccount = S["InferenceAccount"];
+export type InferenceModel = S["Model"];
 export type AccountStatus = S["AccountStatus"];
 export type InferenceLogin = S["InferenceLogin"];
 export type LinkOutcome = S["LinkOutcome"];
