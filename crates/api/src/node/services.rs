@@ -88,6 +88,9 @@ pub struct Layout {
     pub meminfo: PathBuf,
     /// The image has `anastro-dwfsd.service`.
     pub dwfsd: bool,
+    /// Patroni requires the watchdog (§6.1). Off only where nodes share a
+    /// kernel, and so its one watchdog (the KVM dev cluster's containers).
+    pub patroni_watchdog: bool,
 }
 
 /// Postgres's data directory under Patroni.
@@ -1138,11 +1141,13 @@ fn patroni(
         },
         "watchdog": { "mode": "required", "device": "/dev/watchdog", "safety_margin": 5 },
     });
-    if inst.other {
+    if inst.other || !layout.patroni_watchdog {
         doc["watchdog"] = json!({ "mode": "off" });
-        if let Some(b) = doc["bootstrap"].as_object_mut() {
-            b.remove("post_bootstrap");
-        }
+    }
+    if inst.other
+        && let Some(b) = doc["bootstrap"].as_object_mut()
+    {
+        b.remove("post_bootstrap");
     }
     // YAML is a superset of JSON.
     serde_json::to_string_pretty(&doc).expect("patroni config serializes")
@@ -1546,6 +1551,7 @@ mod tests {
             apid_control: "/run/anastro-apid/control.sock".into(),
             meminfo: "/nonexistent/meminfo".into(),
             dwfsd: true,
+            patroni_watchdog: true,
         }
     }
 
@@ -1835,6 +1841,7 @@ mod tests {
             green["postgresql"]["parameters"]["unix_socket_directories"],
             "/run/patroni-other"
         );
+        assert_eq!(blue["watchdog"]["mode"], "required");
         assert_eq!(green["watchdog"]["mode"], "off");
         assert!(green["bootstrap"].get("post_bootstrap").is_none());
         assert_eq!(
@@ -1861,6 +1868,16 @@ mod tests {
         assert_eq!(plan.pgdata, Path::new("/var/lib/patroni/pg18-1794009600"));
         assert_eq!(plan.walg_prefix.as_deref(), Some("pg18-1794009600"));
         assert_eq!(plan.major, 18);
+
+        // Nodes sharing a kernel's one watchdog: neither takes it.
+        layout.patroni_watchdog = false;
+        let plan = super::plan(&cfg, &layout).unwrap();
+        assert_eq!(yml(&plan, "patroni/patroni.yml")["watchdog"]["mode"], "off");
+        assert!(
+            yml(&plan, "patroni/patroni.yml")["bootstrap"]
+                .get("post_bootstrap")
+                .is_some()
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 

@@ -84,6 +84,11 @@ pub struct Args {
     )]
     apid_control_socket: PathBuf,
 
+    /// Patroni requires the watchdog (§6.1): `false` only where nodes share a
+    /// kernel, and so its one watchdog (the KVM dev cluster's containers).
+    #[arg(long, env = "ANASTRO_PATRONI_WATCHDOG", default_value_t = true, action = clap::ArgAction::Set)]
+    patroni_watchdog: bool,
+
     /// Where the node keeps the last config applied to it.
     #[arg(long, env = "ANASTRO_CONFIG_STATE")]
     config_state: PathBuf,
@@ -229,6 +234,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         dwfsd: Path::new("/etc/systemd/system")
             .join(services::DWFSD)
             .exists(),
+        patroni_watchdog: args.patroni_watchdog,
     });
     // The network first: a sealed node must be reachable to be unsealed.
     if let (Some(cfg), Some(layout)) = (&config, &layout) {
