@@ -358,6 +358,51 @@ test("Files expands every folder, listing them as it goes, collapses them all, a
   expect(api.find("GET", "/v1/machines/m1/files").some((c) => c.query.get("fs_id") === "s3")).toBe(true);
 });
 
+test("a file's crumbs: each folder's chevron lists it to browse and open from; the folder shows it in the explorer", async () => {
+  const dir = (path: string, entries: FsEntry["entries"]): FsEntry => ({ fs_id: "s2", path, kind: "dir", size: 0, mode: 0o755, mtime: "2026-11-10T00:00:00Z", entries });
+  const text = (path: string, body: string): FsEntry => ({ fs_id: "s2", path, kind: "file", size: body.length, mode: 0o644, mtime: "2026-11-10T00:00:00Z", content: btoa(body) });
+  fakeApi({
+    "GET /v1/machines/:id": m,
+    "GET /v1/machines/:id/files": (c: Call): FsEntry => {
+      const path = c.query.get("path") ?? "";
+      if (path === "") return dir("", [{ name: "README.md", kind: "file", size: 6 }, { name: "src", kind: "dir", size: 0 }]);
+      if (path === "src") return dir("src", [{ name: "main.rs", kind: "file", size: 12 }, { name: "lib", kind: "dir", size: 0 }]);
+      if (path === "src/lib") return dir("src/lib", []);
+      return text(path, `// ${path}`);
+    },
+  });
+  useUi.setState({ tabs: [{ id: "files", kind: "files" }], inspector: { tab: "files", machine: "m1" } });
+  renderInspector();
+  act(() => useUi.getState().inspectFile("m1", "src/main.rs"));
+  expect(await screen.findByTestId("source-preview")).toHaveTextContent("// src/main.rs");
+
+  fireEvent.click(screen.getByRole("button", { name: "Browse src" }));
+  const menu = await screen.findByRole("menu");
+  await within(menu).findByRole("menuitemradio", { name: "main.rs" });
+  expect([...menu.querySelectorAll('[role^="menuitem"]')].map((i) => i.textContent)).toEqual(["lib", "main.rs"]);
+  expect(within(menu).getByRole("menuitemradio", { name: "main.rs" })).toHaveAttribute("aria-current", "page");
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "lib" }));
+  expect(await within(menu).findByText("This folder is empty.")).toBeInTheDocument();
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Back to src" }));
+  expect(await within(menu).findByRole("menuitemradio", { name: "main.rs" })).toBeInTheDocument();
+  expect(within(menu).queryByRole("menuitem", { name: /Back to/ })).not.toBeInTheDocument();
+  fireEvent.keyDown(menu, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+
+  fireEvent.click(screen.getByRole("button", { name: "Browse auth-repro" }));
+  const rootMenu = await screen.findByRole("menu");
+  expect(await within(rootMenu).findByRole("menuitemradio", { name: "README.md" })).toBeInTheDocument();
+  fireEvent.click(within(rootMenu).getByRole("menuitemradio", { name: "README.md" }));
+  await waitFor(() => expect(useUi.getState().inspector.tab).toBe("file:m1:README.md"));
+  expect(await screen.findByTestId("source-preview")).toHaveTextContent("// README.md");
+
+  act(() => useUi.getState().activateTab("file:m1:src/main.rs"));
+  fireEvent.click(await screen.findByRole("button", { name: "src" }));
+  const tree = screen.getByRole("tree", { name: "auth-repro files" });
+  await waitFor(() => expect(within(tree).getByText("src/")).toHaveAttribute("aria-selected", "true"));
+  expect(useUi.getState().inspector.tab).toBe("file:m1:src/main.rs");
+});
+
 test("the scope menu picks all changes, or goes back to following the latest turn", async () => {
   const api = fakeApi({
     "GET /v1/machines/:id": m,

@@ -3,7 +3,7 @@
 // FileExplorerPane.tsx and fileSurfaceChrome.tsx, over a machine's snapshot (§13.11).
 import { FileTree, useFileTree, useFileTreeSearch, useFileTreeSelector } from "@pierre/trees/react";
 import { useIsFetching, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronRightIcon, ChevronsDownUp, ChevronsUpDown, FolderTree, WrapTextIcon } from "lucide-react";
+import { ArrowLeftIcon, ChevronRightIcon, ChevronsDownUp, ChevronsUpDown, FolderIcon, FolderTree, WrapTextIcon } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage } from "@/api/client";
 import { machineFilesQuery } from "@/api/queries";
@@ -11,9 +11,10 @@ import type { FsDirEntry, Machine } from "@/api/types";
 import { areAllDirectoriesExpanded, buildFileTreePathUpdates, loadedTreePaths, setAllDirectoriesExpanded } from "@/lib/file-tree";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
-import { PIERRE_TREE_ICONS, PIERRE_TREE_UNSAFE_CSS, pierreTreeStyle, ReadOnlySourcePreview } from "./pierre";
+import { FileEntryIcon, PIERRE_TREE_ICONS, PIERRE_TREE_UNSAFE_CSS, pierreTreeStyle, ReadOnlySourcePreview } from "./pierre";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
+import { Menu, MenuGroup, MenuItem, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "./ui/menu";
 import { RefreshIcon } from "./ui/refresh-icon";
 import { ScrollArea } from "./ui/scroll-area";
 import { Spinner } from "./ui/spinner";
@@ -55,7 +56,168 @@ function SurfaceAction(props: { label: string; pressed: boolean; onPress: () => 
   );
 }
 
-function Breadcrumbs({ root, path, onNavigate }: { root: string; path: string; onNavigate: (dir: string) => void }) {
+const label = (path: string, root: string) => path.slice(path.lastIndexOf("/") + 1) || root;
+const parentOf = (path: string) => (path ? path.slice(0, Math.max(0, path.lastIndexOf("/"))) : null);
+
+/** A folder's entries in a crumb's menu (T3 Code's BreadcrumbMenuContent): folders open in it, files open. */
+function FolderMenuContent(props: {
+  machine: string;
+  fsId: string;
+  root: string;
+  /** The crumb's folder: the menu goes no higher. */
+  top: string;
+  dir: string;
+  current: string;
+  onDirectoryChange: (dir: string) => void;
+  onOpenFile: (path: string) => void;
+}) {
+  const listing = useQuery(machineFilesQuery(props.machine, props.fsId, props.dir));
+  const entries = [...(listing.data?.entries ?? [])].sort(
+    (a, b) => Number(b.kind === "dir") - Number(a.kind === "dir") || a.name.localeCompare(b.name),
+  );
+  const parent = parentOf(props.dir);
+  const canGoBack = props.dir !== props.top && parent !== null;
+  const join = (name: string) => (props.dir ? `${props.dir}/${name}` : name);
+  return (
+    <MenuPopup
+      align="start"
+      side="bottom"
+      onKeyDown={(e) => {
+        if (e.key !== "ArrowLeft" || !canGoBack) return;
+        e.preventDefault();
+        e.stopPropagation();
+        props.onDirectoryChange(parent);
+      }}
+    >
+      {canGoBack && (
+        <>
+          <MenuItem closeOnClick={false} onClick={() => props.onDirectoryChange(parent)}>
+            <ArrowLeftIcon />
+            <span className="truncate">Back to {label(parent, props.root)}</span>
+          </MenuItem>
+          <MenuSeparator />
+        </>
+      )}
+      <MenuGroup key={props.dir}>
+        {listing.isPending ? (
+          <MenuItem disabled>
+            <Spinner />
+            Loading folder…
+          </MenuItem>
+        ) : listing.isError ? (
+          <MenuItem closeOnClick={false} onClick={() => void listing.refetch()}>
+            <RefreshIcon refreshing={listing.isFetching} />
+            <span className="min-w-0 flex-1 truncate">Retry loading folder</span>
+          </MenuItem>
+        ) : entries.length === 0 ? (
+          <MenuItem disabled>This folder is empty.</MenuItem>
+        ) : (
+          <MenuRadioGroup value={props.current} onValueChange={(p) => props.onOpenFile(String(p))}>
+            {entries.map((e) => {
+              const path = join(e.name);
+              const row = (
+                <>
+                  {e.kind === "dir" ? <FolderIcon className="size-4 shrink-0 text-muted-foreground" /> : <FileEntryIcon path={path} />}
+                  <Tooltip>
+                    <TooltipTrigger render={<span className="min-w-0 flex-1 truncate" />}>{e.name}</TooltipTrigger>
+                    <TooltipPopup side="right">{path}</TooltipPopup>
+                  </Tooltip>
+                </>
+              );
+              return e.kind === "dir" ? (
+                <MenuItem key={path} closeOnClick={false} onClick={() => props.onDirectoryChange(path)}>
+                  {row}
+                  <ChevronRightIcon />
+                </MenuItem>
+              ) : (
+                <MenuRadioItem key={path} value={path} closeOnClick aria-current={path === props.current ? "page" : undefined}>
+                  <span className="flex min-w-0 items-center gap-2">{row}</span>
+                </MenuRadioItem>
+              );
+            })}
+          </MenuRadioGroup>
+        )}
+      </MenuGroup>
+      {listing.data?.truncated && (
+        <>
+          <MenuSeparator />
+          <MenuItem disabled>Some entries are not shown.</MenuItem>
+        </>
+      )}
+    </MenuPopup>
+  );
+}
+
+/** The chevron after a folder crumb lists that folder (T3 Code's FolderContentsMenu). */
+function FolderContentsMenu(props: {
+  machine: string;
+  fsId: string;
+  root: string;
+  crumb: { label: string; path: string };
+  current: string;
+  onOpenFile: (path: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [dir, setDir] = useState(props.crumb.path);
+  // Opening another file closes the menu and returns it to the crumb's folder.
+  const [shownFor, setShownFor] = useState({ crumb: props.crumb.path, current: props.current });
+  if (shownFor.crumb !== props.crumb.path || shownFor.current !== props.current) {
+    setShownFor({ crumb: props.crumb.path, current: props.current });
+    setOpen(false);
+    setDir(props.crumb.path);
+  }
+  const onOpenChange = (next: boolean) => {
+    setOpen(next);
+    if (next) setDir(props.crumb.path);
+  };
+  return (
+    <Menu open={open} onOpenChange={onOpenChange}>
+      <MenuTrigger
+        render={
+          <button
+            type="button"
+            aria-label={`Browse ${props.crumb.label}`}
+            className="relative mx-0.5 flex h-5 w-4 shrink-0 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/60 outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-accent data-popup-open:text-foreground"
+          />
+        }
+      >
+        <ChevronRightIcon className="size-3.5" />
+      </MenuTrigger>
+      {open && (
+        <FolderMenuContent
+          machine={props.machine}
+          fsId={props.fsId}
+          root={props.root}
+          top={props.crumb.path}
+          dir={dir}
+          current={props.current}
+          onDirectoryChange={setDir}
+          onOpenFile={(p) => {
+            onOpenChange(false);
+            props.onOpenFile(p);
+          }}
+        />
+      )}
+    </Menu>
+  );
+}
+
+/** Each folder crumb shows that folder, and the chevron after it lists the folder (T3 Code's FileBreadcrumbs). */
+function Breadcrumbs({
+  machine,
+  fsId,
+  root,
+  path,
+  onNavigate,
+  onOpenFile,
+}: {
+  machine: string;
+  fsId: string;
+  root: string;
+  path: string;
+  onNavigate: (dir: string) => void;
+  onOpenFile: (path: string) => void;
+}) {
   const parts = path ? path.split("/") : [];
   const crumbs = [{ label: root, path: "" }, ...parts.map((p, i) => ({ label: p, path: parts.slice(0, i + 1).join("/") }))];
   return (
@@ -83,7 +245,9 @@ function Breadcrumbs({ root, path, onNavigate }: { root: string; path: string; o
                 </TooltipTrigger>
                 <TooltipPopup side="top">{c.path || root}</TooltipPopup>
               </Tooltip>
-              {!current && <ChevronRightIcon aria-hidden className="mx-1 size-3.5 shrink-0 text-muted-foreground/60" />}
+              {!current && (
+                <FolderContentsMenu machine={machine} fsId={fsId} root={root} crumb={c} current={path} onOpenFile={onOpenFile} />
+              )}
             </li>
           );
         })}
@@ -406,16 +570,24 @@ export function FilesPanel({ machine: m, path, tab }: { machine: Machine; path?:
   };
   const [wrap, setWrap] = useState(false);
   const [explorer, setExplorer] = useState(true);
+  // A folder crumb picked shows that folder in the explorer, until another file opens.
+  const [crumb, setCrumb] = useState<{ file?: string; dir: string }>();
   if (!m.workspace)
     return <Centered>{m.name} keeps its files on its host; only machines with a workspace can be browsed.</Centered>;
   if (!m.head) return <Centered>No snapshots yet.</Centered>;
   const showExplorer = explorer || !path;
+  const selected = crumb && crumb.file === path ? crumb.dir : path;
+  const navigate = (dir: string) => {
+    if (!dir) return open(undefined);
+    setCrumb({ file: path, dir });
+    setExplorer(true);
+  };
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background">
       <div className={SUBHEADER} data-surface-subheader>
         <ScrollArea radius="none" hideScrollbars scrollFade className="min-w-0 flex-1">
           <div className="flex h-full w-max min-w-full items-center text-xs">
-            <Breadcrumbs root={m.name} path={path ?? ""} onNavigate={() => open(undefined)} />
+            <Breadcrumbs machine={m.id} fsId={m.head} root={m.name} path={path ?? ""} onNavigate={navigate} onOpenFile={open} />
           </div>
         </ScrollArea>
         {path && (
@@ -440,7 +612,7 @@ export function FilesPanel({ machine: m, path, tab }: { machine: Machine; path?:
             aria-label="File explorer"
             className={cn("relative flex min-h-0 min-w-0 shrink-0 bg-background", path ? "w-64 border-l border-border/60" : "flex-1")}
           >
-            <FileBrowser machine={m} fsId={m.head} selectedPath={path} onOpenFile={open} />
+            <FileBrowser machine={m} fsId={m.head} selectedPath={selected} onOpenFile={open} />
           </aside>
         )}
       </div>
