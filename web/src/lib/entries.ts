@@ -14,7 +14,7 @@ type Content =
   | { type: "text"; text: string }
   | { type: "thinking"; thinking: string }
   | { type: "toolCall"; id: string; name: string; arguments: Record<string, unknown> }
-  | { type: "image" };
+  | { type: "image"; data?: string; mimeType?: string };
 
 type Message = {
   role: string;
@@ -51,7 +51,7 @@ export type ApprovalData = {
 };
 
 export type Item =
-  | { kind: "user"; id: number; text: string }
+  | { kind: "user"; id: number; text: string; images?: string[]; files?: string[] }
   | { kind: "assistant"; id: number; text: string; thinking: string; tools: ToolCall[]; streaming?: boolean }
   | { kind: "approval"; id: number; approval: ApprovalData }
   | { kind: "decision"; id: number; approval: ApprovalData }
@@ -72,6 +72,20 @@ function text(content: Message["content"] | undefined): string {
     .filter((c): c is { type: "text"; text: string } => c.type === "text")
     .map((c) => c.text)
     .join("");
+}
+
+/**
+ * Your message and what it attached: the text first, then a text part per
+ * file (its name on the first line, then the file fenced), then the images.
+ */
+function user(content: Message["content"] | undefined): { text: string; images: string[]; files: string[] } {
+  if (content === undefined || typeof content === "string") return { text: content ?? "", images: [], files: [] };
+  const texts = content.filter((c): c is { type: "text"; text: string } => c.type === "text");
+  return {
+    text: texts[0]?.text ?? "",
+    files: texts.slice(1).map((c) => c.text.split("\n", 1)[0]),
+    images: content.flatMap((c) => (c.type === "image" && c.data ? [`data:${c.mimeType ?? "image/png"};base64,${c.data}`] : [])),
+  };
 }
 
 function thinking(content: Message["content"]): string {
@@ -101,7 +115,7 @@ export function items(entries: RawEntry[], live?: Live): Item[] {
     const m = e.model?.[0];
     switch (e.kind) {
       case "pi.user":
-        out.push({ kind: "user", id: e.id, text: text(m?.content) });
+        out.push({ kind: "user", id: e.id, ...user(m?.content) });
         break;
       case "pi.assistant": {
         const tools = m ? calls(m.content) : [];

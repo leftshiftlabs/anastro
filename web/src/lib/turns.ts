@@ -32,7 +32,7 @@ export function rows(items: Item[], running: boolean): Row[] {
     switch (item.kind) {
       case "user":
         flush();
-        out.push({ kind: "user", id: `user-${item.id}`, entry: item.id, text: item.text, images: [], files: [] });
+        out.push({ kind: "user", id: `user-${item.id}`, entry: item.id, text: item.text, images: item.images ?? [], files: item.files ?? [] });
         break;
       case "assistant": {
         if (item.thinking) add({ kind: "thinking", id: `think-${item.id}`, entry: item.id, text: item.thinking, live: !!item.streaming && !item.text && item.tools.length === 0 });

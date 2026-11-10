@@ -30,7 +30,7 @@ export async function loadOlder(qc: QueryClient, id: string, before: number) {
   mergeEntries(qc, id, page.entries, page);
 }
 
-type SidecarState = Partial<Pick<ThreadDetail, "conversation_id" | "pending_approvals" | "branches" | "run_failure">> & {
+type SidecarState = Partial<Pick<ThreadDetail, "conversation_id" | "pending_approvals" | "branches" | "run_failure" | "queued">> & {
   status?: ThreadDetail["thread"]["status"];
 };
 
@@ -53,6 +53,11 @@ export function useThreadEvents(id: string, after: number | undefined, enabled: 
     events.addEventListener("live", (e) => {
       setLive((JSON.parse((e as MessageEvent).data) as { live: Live }).live);
     });
+    // The messages waiting for the current work (§14.6).
+    events.addEventListener("queue", (e) => {
+      const { queued } = JSON.parse((e as MessageEvent).data) as Pick<ThreadDetail, "queued">;
+      qc.setQueryData<ThreadDetail>(["thread", id], (d) => d && { ...d, queued });
+    });
     events.addEventListener("status", (e) => {
       const s = JSON.parse((e as MessageEvent).data) as SidecarState;
       const before = qc.getQueryData<ThreadDetail>(["thread", id]);
@@ -64,6 +69,7 @@ export function useThreadEvents(id: string, after: number | undefined, enabled: 
           pending_approvals: s.pending_approvals ?? d.pending_approvals,
           branches: s.branches ?? d.branches,
           run_failure: s.run_failure ?? null,
+          queued: s.queued ?? d.queued,
         },
       );
       // A rollback moved the thread onto another branch: its log is another one now.

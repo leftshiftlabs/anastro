@@ -13,6 +13,7 @@ export type ThreadEntry = S["ThreadEntry"];
 export type ThreadEntries = S["ThreadEntries"];
 export type Approval = S["Approval"];
 export type Branch = S["Branch"];
+export type QueuedMessage = S["QueuedMessage"];
 export type Machine = S["Machine"];
 export type MachineState = S["MachineState"];
 export type Host = S["Host"];

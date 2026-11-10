@@ -1,12 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { ArchiveIcon, GitForkIcon, Link2Icon, PanelRightIcon, RotateCwIcon } from "lucide-react";
+import { ArchiveIcon, ArrowUpIcon, Clock3Icon, FileIcon, GitForkIcon, Link2Icon, PanelRightIcon, PencilIcon, RotateCwIcon, XIcon } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { useMachineAction } from "@/api/machines";
 import { entriesQuery, machinesQuery, threadQuery } from "@/api/queries";
 import { entryId, loadOlder, useThreadEvents } from "@/api/threads";
-import type { Approval, Branch, Machine, ThreadDetail } from "@/api/types";
+import type { Approval, Branch, Machine, QueuedMessage, ThreadDetail } from "@/api/types";
 import { Composer, type Message } from "@/components/chat/composer";
 import { ApprovalCard, Timeline } from "@/components/chat/timeline";
 import { MachineChip, ResumingBanner } from "@/components/machine";
@@ -236,6 +236,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
                   The model call failed, retrying {ago(live.generation.retry.at)}: {live.generation.retry.error}
                 </p>
               )}
+              {d.queued.length > 0 && <Queue threadId={threadId} queued={d.queued} />}
               {t.status === "failed" && d.run_failure && (
                 <p className="rounded-xl border border-destructive/32 bg-error-surface px-3 py-2 text-xs text-destructive-foreground">
                   The last run ended without an answer: {d.run_failure}
@@ -289,6 +290,65 @@ function HeaderAction({ label, onClick, children }: { label: string; onClick(): 
       <TooltipTrigger render={<Button variant="ghost" size="icon-xs" aria-label={label} onClick={onClick} />}>{children}</TooltipTrigger>
       <TooltipPopup>{label}</TooltipPopup>
     </Tooltip>
+  );
+}
+
+/**
+ * Messages waiting for the current work (§14.6), as T3 Code shows a queue:
+ * dashed, unsent bubbles you can send now, take back to edit, or remove.
+ */
+function Queue({ threadId, queued }: { threadId: string; queued: QueuedMessage[] }) {
+  const qc = useQueryClient();
+  const setDraft = useUi((s) => s.setDraft);
+  const draft = useUi((s) => s.drafts[threadId] ?? "");
+  const act = useMutation({
+    mutationFn: ({ op, q }: { op: "send" | "remove" | "edit"; q: QueuedMessage }): Promise<unknown> => {
+      const path = { id: threadId, queued: q.id };
+      return op === "send"
+        ? call(api.POST("/v1/threads/{id}/queue/{queued}/steer", { params: { path } }))
+        : call(api.DELETE("/v1/threads/{id}/queue/{queued}", { params: { path } }));
+    },
+    onSuccess: (_, { op, q }) => {
+      if (op === "edit") setDraft(threadId, draft ? `${draft}\n${q.message}` : q.message);
+      void qc.invalidateQueries({ queryKey: ["thread", threadId] });
+    },
+    onError: (e) => notify(`Queue: ${e.message}`),
+  });
+  return (
+    <section aria-label={`${queued.length} queued message${queued.length === 1 ? "" : "s"}`} className="flex flex-col gap-3 pt-2">
+      <ol className="flex flex-col items-end gap-3">
+        {queued.map((q, i) => (
+          <li key={q.id} aria-label={`Queued message ${i + 1} of ${queued.length}, not sent`} className="group/queued flex w-full flex-col items-end gap-1">
+            <div className="flex max-w-[80%] min-w-0 flex-col gap-2 rounded-2xl border border-dashed border-muted-foreground/40 px-3 py-2 text-sm text-muted-foreground">
+              {q.attachments.length > 0 && (
+                <span className="flex flex-wrap gap-1">
+                  {q.attachments.map((a) => (
+                    <span key={a.name} className="flex items-center gap-1 rounded-md border border-border/70 px-1.5 py-0.5 text-xs">
+                      <FileIcon className="size-3" /> {a.name}
+                    </span>
+                  ))}
+                </span>
+              )}
+              {q.message && <p className="whitespace-pre-wrap wrap-anywhere">{q.message}</p>}
+            </div>
+            <div className="flex items-center gap-0.5 pe-1 text-xs text-muted-foreground">
+              <span className="flex items-center gap-1 px-1">
+                <Clock3Icon className="size-3" /> Queued {ago(q.created_at)}
+              </span>
+              <Button size="xs" variant="ghost-muted" disabled={act.isPending} onClick={() => act.mutate({ op: "send", q })}>
+                <ArrowUpIcon /> Send now
+              </Button>
+              <HeaderAction label="Edit in the composer" onClick={() => act.mutate({ op: "edit", q })}>
+                <PencilIcon />
+              </HeaderAction>
+              <HeaderAction label="Remove from queue" onClick={() => act.mutate({ op: "remove", q })}>
+                <XIcon />
+              </HeaderAction>
+            </div>
+          </li>
+        ))}
+      </ol>
+    </section>
   );
 }
 

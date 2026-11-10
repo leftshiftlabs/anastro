@@ -171,3 +171,25 @@ test("says which machine is resuming, and where", async () => {
   renderApp("/projects/p1/threads/t1");
   expect(await screen.findByRole("status")).toHaveTextContent("resuming auth-repro on cp2…");
 });
+
+test("queued messages wait under the log, and can be sent now or removed", async () => {
+  const queued = [
+    { id: 7, message: "then deploy", attachments: [{ name: "notes.md", media_type: "text/markdown" }], created_at: "2026-01-01T00:00:00Z" },
+  ];
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/threads/:id": thread({ status: "running" }, { queued }),
+    "GET /v1/threads/:id/entries": entries,
+    "GET /v1/machines": [],
+    "POST /v1/threads/:id/queue/:queued/steer": { submission_id: 8 },
+    "DELETE /v1/threads/:id/queue/:queued": thread({ status: "running" }),
+  });
+  renderApp("/projects/p1/threads/t1");
+  const item = await screen.findByRole("listitem", { name: "Queued message 1 of 1, not sent" });
+  expect(within(item).getByText("then deploy")).toBeInTheDocument();
+  expect(within(item).getByText("notes.md")).toBeInTheDocument();
+  fireEvent.click(within(item).getByRole("button", { name: "Send now" }));
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/queue/7/steer")).toHaveLength(1));
+  fireEvent.click(within(item).getByRole("button", { name: "Remove from queue" }));
+  await waitFor(() => expect(api.find("DELETE", "/v1/threads/t1/queue/7")).toHaveLength(1));
+});
