@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
-import { PASTE_AS_FILE_BYTES } from "@/lib/composer";
+import { MAX_PROMPT_CHARS, PASTE_AS_FILE_BYTES } from "@/lib/composer";
 import { useDrafts } from "@/lib/drafts";
 import { useUi } from "@/lib/store";
 import { ChatDropZone, Composer } from "./composer";
@@ -118,6 +118,20 @@ test("Ctrl+S stashes the draft, and brings it back into another thread", async (
   fireEvent.keyDown(other, { key: "s", ctrlKey: true });
   expect(other.value).toBe("another");
   expect(useDrafts.getState().stash).toEqual([]);
+});
+
+test("a prompt over the limit isn't sent, and says so until it fits", () => {
+  useUi.getState().setDraft("t1", "x".repeat(MAX_PROMPT_CHARS + 2));
+  const { input, onSend } = composer();
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(onSend).not.toHaveBeenCalled();
+  expect(screen.getByRole("alert").textContent).toMatch(/^Prompt is 2 characters over/);
+  fireEvent.change(input, { target: { value: "x".repeat(MAX_PROMPT_CHARS + 1) } });
+  expect(screen.getByRole("alert").textContent).toMatch(/^Prompt is 1 character over/);
+  fireEvent.change(input, { target: { value: "short" } });
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(onSend).toHaveBeenCalled();
 });
 
 test("↑ leaves a draft of yours alone", () => {

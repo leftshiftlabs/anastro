@@ -11,7 +11,9 @@ import {
   listContinuation,
   listIndent,
   pasteAsFile,
+  MAX_PROMPT_CHARS,
   pastedTextName,
+  promptLengthError,
   stepHistory,
 } from "@/lib/composer";
 import { type DraftFile, draftFiles, type StashEntry, useDrafts } from "@/lib/drafts";
@@ -147,6 +149,7 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
   const [sending, setSending] = useState(false);
   const [mod, setMod] = useState(false);
   const [error, setError] = useState<string>();
+  const [lengthError, setLengthError] = useState<string | null>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   // A recalled prompt belongs to the thread it was recalled in.
@@ -205,9 +208,17 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
     input.current?.focus();
   }, [draftKey]);
 
+  // A shown length error follows the prompt, so it clears once the prompt fits.
+  if (lengthError !== null && promptLengthError(text) !== lengthError) setLengthError(promptLengthError(text));
+
   const sendable = (text.trim() !== "" || files.length > 0) && !disabledReason;
   const submit = async (mode: SendMode) => {
     if (!sendable || sending) return;
+    const tooLong = promptLengthError(text);
+    if (tooLong) {
+      setLengthError(tooLong);
+      return;
+    }
     const message = { text: text.trim(), attachments: files, mode, model: model ?? undefined };
     setSending(true);
     setError(undefined);
@@ -241,7 +252,9 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
       return;
     }
     const plain = e.clipboardData.getData("text/plain");
-    if (asText || !pasteAsFile(plain)) return;
+    const el = e.currentTarget;
+    const tooLong = el.value.length - (el.selectionEnd - el.selectionStart) + plain.length > MAX_PROMPT_CHARS;
+    if (asText || !(pasteAsFile(plain) || tooLong)) return;
     e.preventDefault();
     void add([new File([plain], pastedTextName(files.map((f) => f.name)), { type: "text/plain" })]);
   };
@@ -404,6 +417,11 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
               }}
               className="block max-h-52 min-h-[calc(2lh+--spacing(2))] w-full resize-none overflow-y-auto bg-transparent px-4 pt-3.5 pb-1 text-(length:--font-size-prompt) leading-relaxed text-foreground outline-none placeholder:text-placeholder"
             />
+            {lengthError && (
+              <p role="alert" className="px-4 pb-2 text-xs text-destructive-foreground">
+                {lengthError}
+              </p>
+            )}
             <div className="flex items-center gap-1 px-2 pb-2">
               <input
                 ref={picker}

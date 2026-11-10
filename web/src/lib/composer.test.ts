@@ -5,9 +5,11 @@ import {
   isPasteAsText,
   listContinuation,
   listIndent,
+  MAX_PROMPT_CHARS,
   PASTE_AS_FILE_BYTES,
   pasteAsFile,
   pastedTextName,
+  promptLengthError,
   stepHistory,
   type TextEdit,
 } from "./composer";
@@ -47,6 +49,15 @@ describe("prompt history", () => {
     expect(caretOnEdge("ab\ncd", 1, 1, "end")).toBe(false);
     expect(caretOnEdge("abcd", 0, 2, "start")).toBe(false);
   });
+});
+
+test("a prompt over the limit says by how much", () => {
+  expect(promptLengthError("x".repeat(MAX_PROMPT_CHARS))).toBeNull();
+  expect(promptLengthError(` ${"x".repeat(MAX_PROMPT_CHARS)} `)).toBeNull();
+  expect(promptLengthError("x".repeat(MAX_PROMPT_CHARS + 1))).toBe(
+    "Prompt is 1 character over the 120,000-character limit. Shorten or split it before sending.",
+  );
+  expect(promptLengthError("x".repeat(MAX_PROMPT_CHARS + 1500))).toMatch(/^Prompt is 1,500 characters over/);
 });
 
 describe("pastes", () => {

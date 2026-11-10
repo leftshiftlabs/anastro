@@ -1,4 +1,4 @@
-// The composer's text editing, as T3 Code's: recalling earlier prompts, long pastes, lists.
+// The composer's text editing, as T3 Code's: recalling earlier prompts, long prompts and pastes, lists.
 
 /** Where ↑ left you in the prompts you sent: which one, and its text, to tell whether you've edited it since. */
 export type HistoryPosition = { index: number; recalled: string };
@@ -48,6 +48,20 @@ export function stepHistory(input: {
 export function caretOnEdge(value: string, start: number, end: number, edge: "start" | "end"): boolean {
   if (start !== end) return false;
   return edge === "start" ? !value.slice(0, start).includes("\n") : !value.slice(end).includes("\n");
+}
+
+/**
+ * The longest prompt the composer sends, T3 Code's (PROVIDER_SEND_TURN_MAX_INPUT_CHARS):
+ * the API takes any length up to its 32 MiB body, but a model's context
+ * doesn't, and a long text goes better as a file.
+ */
+export const MAX_PROMPT_CHARS = 120_000;
+
+/** Why a prompt is too long to send, if it is (T3 Code's prompt length validation). */
+export function promptLengthError(prompt: string): string | null {
+  const over = prompt.trim().length - MAX_PROMPT_CHARS;
+  if (over <= 0) return null;
+  return `Prompt is ${over.toLocaleString("en-US")} character${over === 1 ? "" : "s"} over the ${MAX_PROMPT_CHARS.toLocaleString("en-US")}-character limit. Shorten or split it before sending.`;
 }
 
 /** A paste this large goes in as a file, not into the text (T3 Code's PASTED_TEXT_ATTACHMENT_THRESHOLD_BYTES). */
