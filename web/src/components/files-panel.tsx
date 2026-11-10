@@ -386,12 +386,16 @@ function FilePreview({
   path,
   wrap,
   rendered,
+  line,
+  request,
 }: {
   machine: string;
   fsId: string;
   path: string;
   wrap: boolean;
   rendered: boolean;
+  line?: number;
+  request?: number;
 }) {
   const media = mediaOf(path);
   const file = useQuery(machineFilesQuery(machine, fsId, path, media ? MEDIA_LIMIT : undefined));
@@ -438,7 +442,7 @@ function FilePreview({
         // No scripts, no origin: the page as markup and styles only; what it links to doesn't load.
         <iframe title={path} sandbox="" srcDoc={text} className="min-h-0 w-full flex-1 border-0 bg-white" />
       ) : (
-        <ReadOnlySourcePreview name={path} text={text} cacheKey={`${fsId}:${path}`} wordWrap={wrap} />
+        <ReadOnlySourcePreview name={path} text={text} cacheKey={`${fsId}:${path}`} wordWrap={wrap} line={line} request={request} />
       )}
     </>
   );
@@ -701,8 +705,14 @@ export function FilesPanel({ machine: m, path, tab }: { machine: Machine; path?:
   };
   const filePrefs = useUi((s) => s.filePrefs);
   const { wrap, explorer } = filePrefs;
+  const fileLine = useUi((s) => (tab && s.fileLine?.tab === tab ? s.fileLine : undefined));
+  // A line asked for shows in the source, until you switch to rendered (T3 Code's revealHandled).
+  const [shownRendered, setShownRendered] = useState<number>();
+  const revealing = !!fileLine && fileLine.request !== shownRendered;
   const mode = path ? renderedMode(path) : null;
-  const rendered = mode === "markdown" ? !!filePrefs.markdown : mode === "table" ? filePrefs.table !== false : mode === "html" && filePrefs.html !== false;
+  const rendered =
+    !revealing &&
+    (mode === "markdown" ? !!filePrefs.markdown : mode === "table" ? filePrefs.table !== false : mode === "html" && filePrefs.html !== false);
   const setWrap = (v: boolean) => useUi.getState().setFilePrefs({ wrap: v });
   const setExplorer = (v: boolean) => useUi.getState().setFilePrefs({ explorer: v });
   // A folder crumb picked shows that folder in the explorer, until another file opens.
@@ -726,7 +736,11 @@ export function FilesPanel({ machine: m, path, tab }: { machine: Machine; path?:
           </div>
         </ScrollArea>
         {mode && (
-          <SurfaceAction label={renderedToggleLabel(mode, rendered)} pressed={rendered} onPress={() => useUi.getState().setFilePrefs({ [mode]: !rendered })}>
+          <SurfaceAction label={renderedToggleLabel(mode, rendered)} pressed={rendered} onPress={() => {
+              setShownRendered(fileLine?.request);
+              useUi.getState().setFilePrefs({ [mode]: !rendered });
+            }}
+          >
             {rendered ? <Code2 className="size-3.5" /> : mode === "table" ? <Table2 className="size-3.5" /> : <Eye className="size-3.5" />}
           </SurfaceAction>
         )}
@@ -744,7 +758,16 @@ export function FilesPanel({ machine: m, path, tab }: { machine: Machine; path?:
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {path && (
           <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-            <FilePreview key={`${m.head}:${path}`} machine={m.id} fsId={m.head} path={path} wrap={wrap} rendered={rendered} />
+            <FilePreview
+              key={`${m.head}:${path}`}
+              machine={m.id}
+              fsId={m.head}
+              path={path}
+              wrap={wrap}
+              rendered={rendered}
+              line={fileLine?.line}
+              request={fileLine?.request}
+            />
           </div>
         )}
         {showExplorer && (

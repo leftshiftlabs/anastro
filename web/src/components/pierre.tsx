@@ -11,7 +11,7 @@ import {
 } from "@pierre/diffs/react";
 import DiffsWorker from "@pierre/diffs/worker/worker.js?worker";
 import { createFileTreeIconResolver, type FileTreeIcons, getBuiltInSpriteSheet } from "@pierre/trees";
-import { type CSSProperties, type ReactNode, type Ref, useInsertionEffect } from "react";
+import { type CSSProperties, type ReactNode, type Ref, useEffect, useInsertionEffect, useRef } from "react";
 import { DIFF_SURFACE_THEME_UNSAFE_CSS, DIFF_THEMES } from "@/lib/diff-rendering";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
@@ -241,12 +241,38 @@ const SOURCE_PREVIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
  * `File` in a `Virtualizer`; here it's the diff's `CodeView` with one file,
  * whose scrolling holds steady while highlighting lands.
  */
-export function ReadOnlySourcePreview(props: { name: string; text: string; cacheKey?: string; wordWrap: boolean }) {
+export function ReadOnlySourcePreview(props: {
+  name: string;
+  text: string;
+  cacheKey?: string;
+  wordWrap: boolean;
+  /** A line to scroll to and mark (T3 Code's useFileLineReveal); again for a new `request`. */
+  line?: number;
+  request?: number;
+}) {
   const theme = useUi((s) => s.theme);
+  const viewer = useRef<CodeViewHandle<undefined, undefined> | null>(null);
+  const pending = useRef<number | null>(null);
+  const line = props.line === undefined ? undefined : Math.min(Math.max(1, props.line), props.text.replace(/\n$/, "").split("\n").length);
+  const flush = () => {
+    const v = viewer.current;
+    if (pending.current === null || !v?.getInstance() || !v.getItem(props.name)) return;
+    v.scrollTo({ type: "line", id: props.name, lineNumber: pending.current, align: "center" });
+    pending.current = null;
+  };
+  const flushRef = useRef(flush);
+  flushRef.current = flush;
+  useEffect(() => {
+    if (line === undefined) return;
+    pending.current = line;
+    flushRef.current();
+  }, [line, props.request]);
   return (
     <DiffWorkerPool>
       <CodeView
         key={`${props.name}:${props.text.length}`}
+        ref={viewer}
+        selectedLines={line === undefined ? null : { id: props.name, range: { start: line, end: line } }}
         className="file-preview-virtualizer min-h-0 flex-1 overflow-auto [--code-background:var(--background)] outline-none"
         items={[
           {
@@ -262,6 +288,7 @@ export function ReadOnlySourcePreview(props: { name: string; text: string; cache
           preferredHighlighter: PREFERRED_HIGHLIGHTER,
           themeType: theme,
           unsafeCSS: SOURCE_PREVIEW_UNSAFE_CSS,
+          onPostRender: () => flushRef.current(),
           itemMetrics: { spacing: 0, paddingTop: 0, paddingBottom: 8 },
           layout: { paddingTop: 0, paddingBottom: 0, gap: 0 },
         }}

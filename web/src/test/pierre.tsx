@@ -1,7 +1,7 @@
 // Stand-ins for Pierre's views, which draw into shadow roots, workers and
 // canvases jsdom lacks: `vi.mock("@pierre/diffs/react", () => import("@/test/pierre").then((m) => m.diffsReact))`.
 import type { CodeViewItem } from "@pierre/diffs";
-import { type ReactNode, useState, useSyncExternalStore } from "react";
+import { type ReactNode, type Ref, useImperativeHandle, useState, useSyncExternalStore } from "react";
 
 type Item = CodeViewItem<undefined>;
 
@@ -12,12 +12,30 @@ type CodeViewProps = {
   renderHeaderPrefix?(item: Item): ReactNode;
   renderHeaderFilenameSuffix?(item: Item): ReactNode;
   renderCodeViewFooter?(): ReactNode;
+  selectedLines?: { id: string; range: { start: number; end: number } } | null;
+  ref?: Ref<unknown>;
 };
 
-/** Each file as a header (prefix, `data-title`, suffix) and, unless collapsed, its hunks' lines; then the footer. */
-function CodeView({ items, options, renderHeaderPrefix, renderHeaderFilenameSuffix, renderCodeViewFooter }: CodeViewProps) {
+/** Where every code view was asked to scroll, latest last. */
+export const scrolls: unknown[] = [];
+
+/**
+ * Each file as a header (prefix, `data-title`, suffix) and, unless collapsed,
+ * its hunks' lines; then the footer. Its handle records `scrollTo`.
+ */
+function CodeView({ items, options, renderHeaderPrefix, renderHeaderFilenameSuffix, renderCodeViewFooter, selectedLines, ref }: CodeViewProps) {
+  useImperativeHandle(ref, () => ({
+    getInstance: () => ({}),
+    getItem: (id: string) => items.find((i) => i.id === id),
+    scrollTo: (target: unknown) => scrolls.push(target),
+  }));
   return (
-    <div data-testid="code-view" data-diff-style={String(options?.diffStyle)} data-overflow={String(options?.overflow)}>
+    <div
+      data-testid="code-view"
+      data-diff-style={String(options?.diffStyle)}
+      data-overflow={String(options?.overflow)}
+      data-selected-lines={selectedLines ? `${selectedLines.range.start}-${selectedLines.range.end}` : undefined}
+    >
       {items.map((item) =>
         item.type === "diff" ? (
           <section key={item.id} data-testid="diff-file">

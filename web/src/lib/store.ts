@@ -109,8 +109,10 @@ type Ui = {
   toggleTab(tab: InspectorTab): void;
   /** Open the Diff tab on a machine at `{from, to}` (and scroll to `path`), or at its latest turn without one. */
   inspectDiff(machine: string, range?: { from: string; to?: string | null; path?: string }): void;
-  /** Open a file on a machine in its own tab, in place of the Files tab (T3 Code's openFile). */
-  inspectFile(machine: string, path: string): void;
+  /** Open a file on a machine in its own tab, in place of the Files tab, at `line` if given (T3 Code's openFile). */
+  inspectFile(machine: string, path: string, line?: number): void;
+  /** The line a file's tab was last asked to show; `request` bumps with each ask, so the same line shows again. */
+  fileLine?: { tab: string; line: number; request: number };
   /** Turn a file's tab into the Files tab, at its machine's root. */
   showRoot(id: string): void;
   setDiff(diff?: DiffTarget): void;
@@ -258,7 +260,10 @@ export const useUi = create<Ui>()(
               ? { machine, from: range.from, to: range.to ?? undefined, path: range.path, request: ++requests }
               : undefined,
           })),
-        inspectFile: (machine, path) => update((s) => open({ ...s, tabs: s.tabs.filter((t) => t.kind !== "files") }, fileTab(machine, path))),
+        inspectFile: (machine, path, line) => {
+          update((s) => open({ ...s, tabs: s.tabs.filter((t) => t.kind !== "files") }, fileTab(machine, path)));
+          if (line !== undefined) set({ fileLine: { tab: fileTab(machine, path).id, line, request: ++requests } });
+        },
         // In its place, unless the Files tab is open already.
         showRoot: (id) =>
           update((s) => {

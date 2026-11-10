@@ -5,6 +5,7 @@ import type { FsDiff, FsEntry, MachineSnapshot } from "@/api/types";
 import { stamp } from "@/lib/format";
 import { useUi } from "@/lib/store";
 import { type Call, fakeApi, machine, problem } from "@/test/fake-api";
+import { scrolls } from "@/test/pierre";
 import { Inspector, useInspectorShortcuts } from "./inspector";
 import { TooltipProvider } from "./ui/tooltip";
 
@@ -515,6 +516,38 @@ test("images, audio, video and PDFs show from their bytes, read whole; one too l
 
   act(() => useUi.getState().inspectFile("m1", "big.mp4"));
   expect(await screen.findByText(/Too large to preview: 41,943,040 bytes/)).toBeInTheDocument();
+});
+
+test("a file opens at a line: scrolled to and marked, again when asked again, in source even when it'd render", async () => {
+  const bodies: Record<string, string> = { "src/main.rs": "a\nb\nc\nd\n", "NOTES.md": "# Notes\n\none\ntwo\n" };
+  fakeApi({
+    "GET /v1/machines/:id": m,
+    "GET /v1/machines/:id/files": (c: Call): FsEntry => {
+      const path = c.query.get("path") ?? "";
+      if (!path) return { fs_id: "s2", path, kind: "dir", size: 0, mode: 0o755, mtime: "2026-11-10T00:00:00Z", entries: [] };
+      return { fs_id: "s2", path, kind: "file", size: 8, mode: 0o644, mtime: "2026-11-10T00:00:00Z", content: btoa(bodies[path]) };
+    },
+  });
+  scrolls.length = 0;
+  useUi.setState({ inspector: { tab: "machine" }, filePrefs: { wrap: false, explorer: true, markdown: true } });
+  renderInspector();
+  act(() => useUi.getState().inspectFile("m1", "src/main.rs", 3));
+  await screen.findByTestId("source-preview");
+  const view = () => screen.getByTestId("source-preview").closest("[data-testid=code-view]");
+  expect(view()).toHaveAttribute("data-selected-lines", "3-3");
+  await waitFor(() => expect(scrolls).toEqual([{ type: "line", id: "src/main.rs", lineNumber: 3, align: "center" }]));
+  act(() => useUi.getState().inspectFile("m1", "src/main.rs", 99));
+  await waitFor(() => expect(scrolls.at(-1)).toMatchObject({ lineNumber: 4 }));
+  expect(view()).toHaveAttribute("data-selected-lines", "4-4");
+  act(() => useUi.getState().inspectFile("m1", "src/main.rs", 4));
+  await waitFor(() => expect(scrolls).toHaveLength(3));
+
+  act(() => useUi.getState().inspectFile("m1", "NOTES.md", 3));
+  expect(await screen.findByTestId("source-preview")).toHaveTextContent("# Notes");
+  expect(view()).toHaveAttribute("data-selected-lines", "3-3");
+  fireEvent.click(screen.getByRole("button", { name: "Show rendered markdown" }));
+  expect(await screen.findByRole("heading", { name: "Notes" })).toBeInTheDocument();
+  expect(useUi.getState().filePrefs.markdown).toBe(true);
 });
 
 test("the scope menu picks all changes, or goes back to following the latest turn", async () => {
