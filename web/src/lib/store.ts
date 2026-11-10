@@ -19,10 +19,25 @@ export type DiffTarget = {
 
 export type DiffPrefs = { layout: "stacked" | "split"; wrap: boolean; tree: boolean };
 
+/** What the panel shows on a thread, kept per thread as T3 Code keeps its right panel's. */
+export type ThreadPanel = {
+  tab: InspectorTab;
+  machine?: string;
+  diff?: DiffTarget;
+  files: Record<string, string | undefined>;
+  width: number;
+};
+
+export const PANEL_WIDTH = 540;
+
 /** Local UI state only (§15.1): which org you're in, the inspector, composer drafts. */
 type Ui = {
   org?: string;
   theme: "dark" | "light";
+  /** The thread on screen; the panel fields below are its, and are kept in `threads`. */
+  thread?: string;
+  /** Each thread's panel, by thread id; `""` is the panel outside threads. */
+  threads: Record<string, ThreadPanel>;
   inspector: { tab: InspectorTab; machine?: string };
   /** The right panel: shown, and how wide (T3 Code's: 540px, 360px at least). */
   panel: { open: boolean; width: number };
@@ -34,11 +49,16 @@ type Ui = {
   drafts: Record<string, string>;
   setOrg(org: string): void;
   setTheme(theme: "dark" | "light"): void;
+  /** Show a thread's panel (none: the panel outside threads) as it was left. */
+  showThread(thread?: string): void;
   inspect(tab: InspectorTab, machine?: string): void;
   /** Open the Diff tab on a machine at `{from, to}` (and scroll to `path`), or at its latest turn without one. */
   inspectDiff(machine: string, range?: { from: string; to?: string | null; path?: string }): void;
   /** Open the Files tab on a machine at a file. */
   inspectFile(machine: string, path: string): void;
+  setDiff(diff?: DiffTarget): void;
+  /** The file open in the Files tab on a machine; none for its root. */
+  setFile(machine: string, path?: string): void;
   setDiffPrefs(prefs: Partial<DiffPrefs>): void;
   setDraft(key: string, text: string): void;
   setPanel(panel: Partial<Ui["panel"]>): void;
@@ -47,47 +67,96 @@ type Ui = {
 
 let requests = 0;
 
+type Shown = Pick<Ui, "inspector" | "diff" | "files">;
+
+function restore(p: ThreadPanel | undefined): Shown & { width: number } {
+  return {
+    inspector: { tab: p?.tab ?? "machine", machine: p?.machine },
+    diff: p?.diff,
+    files: p?.files ?? {},
+    width: p?.width ?? PANEL_WIDTH,
+  };
+}
+
 export const useUi = create<Ui>()(
   persist(
-    (set) => ({
-      theme: "dark",
-      inspector: { tab: "machine" },
-      panel: { open: true, width: 540 },
-      diffPrefs: { layout: "stacked", wrap: false, tree: false },
-      files: {},
-      drafts: {},
-      setOrg: (org) => set({ org }),
-      setTheme: (theme) => set({ theme }),
-      inspect: (tab, machine) =>
-        set((s) => ({ inspector: { tab, machine: machine ?? s.inspector.machine }, panel: { ...s.panel, open: true } })),
-      inspectDiff: (machine, range) =>
-        set((s) => ({
-          inspector: { tab: "diff", machine },
-          panel: { ...s.panel, open: true },
-          diff: range
-            ? { machine, from: range.from, to: range.to ?? undefined, path: range.path, request: ++requests }
-            : undefined,
-        })),
-      inspectFile: (machine, path) =>
-        set((s) => ({
-          inspector: { tab: "files", machine },
-          panel: { ...s.panel, open: true },
-          files: { ...s.files, [machine]: path },
-        })),
-      setDiffPrefs: (prefs) => set((s) => ({ diffPrefs: { ...s.diffPrefs, ...prefs } })),
-      setPanel: (panel) => set((s) => ({ panel: { ...s.panel, ...panel } })),
-      togglePanel: () => set((s) => ({ panel: { ...s.panel, open: !s.panel.open } })),
-      setDraft: (key, text) =>
+    (set) => {
+      // Every change to the panel is kept for the thread it's on.
+      const update = (fn: (s: Ui) => Partial<Ui>) =>
         set((s) => {
-          const drafts = { ...s.drafts };
-          if (text) drafts[key] = text;
-          else delete drafts[key];
-          return { drafts };
-        }),
-    }),
+          const n = { ...s, ...fn(s) };
+          const kept: ThreadPanel = { ...n.inspector, diff: n.diff, files: n.files, width: n.panel.width };
+          return { inspector: n.inspector, diff: n.diff, files: n.files, panel: n.panel, threads: { ...s.threads, [s.thread ?? ""]: kept } };
+        });
+      return {
+        theme: "dark",
+        threads: {},
+        inspector: { tab: "machine" },
+        panel: { open: true, width: PANEL_WIDTH },
+        diffPrefs: { layout: "stacked", wrap: false, tree: false },
+        files: {},
+        drafts: {},
+        setOrg: (org) => set({ org }),
+        setTheme: (theme) => set({ theme }),
+        showThread: (thread) =>
+          set((s) => {
+            if (s.thread === thread) return {};
+            const { width, ...shown } = restore(s.threads[thread ?? ""]);
+            return { thread, ...shown, panel: { ...s.panel, width } };
+          }),
+        inspect: (tab, machine) =>
+          update((s) => ({ inspector: { tab, machine: machine ?? s.inspector.machine }, panel: { ...s.panel, open: true } })),
+        inspectDiff: (machine, range) =>
+          update((s) => ({
+            inspector: { tab: "diff", machine },
+            panel: { ...s.panel, open: true },
+            diff: range
+              ? { machine, from: range.from, to: range.to ?? undefined, path: range.path, request: ++requests }
+              : undefined,
+          })),
+        inspectFile: (machine, path) =>
+          update((s) => ({
+            inspector: { tab: "files", machine },
+            panel: { ...s.panel, open: true },
+            files: { ...s.files, [machine]: path },
+          })),
+        setDiff: (diff) => update(() => ({ diff })),
+        setFile: (machine, path) => update((s) => ({ files: { ...s.files, [machine]: path } })),
+        setDiffPrefs: (prefs) => set((s) => ({ diffPrefs: { ...s.diffPrefs, ...prefs } })),
+        setPanel: (panel) => update((s) => ({ panel: { ...s.panel, ...panel } })),
+        togglePanel: () => set((s) => ({ panel: { ...s.panel, open: !s.panel.open } })),
+        setDraft: (key, text) =>
+          set((s) => {
+            const drafts = { ...s.drafts };
+            if (text) drafts[key] = text;
+            else delete drafts[key];
+            return { drafts };
+          }),
+      };
+    },
     {
       name: "anastro.ui",
-      partialize: (s) => ({ org: s.org, theme: s.theme, panel: s.panel, diffPrefs: s.diffPrefs, drafts: s.drafts }),
+      partialize: (s) => ({
+        org: s.org,
+        theme: s.theme,
+        panel: { open: s.panel.open },
+        // The scope is kept, not the file the chat last scrolled it to.
+        threads: Object.fromEntries(
+          Object.entries(s.threads).map(([id, p]) => [
+            id,
+            { ...p, diff: p.diff && { machine: p.diff.machine, from: p.diff.from, to: p.diff.to } },
+          ]),
+        ),
+        diffPrefs: s.diffPrefs,
+        drafts: s.drafts,
+      }),
+      // A reload outside a thread shows the panel as it was left there; a thread's page shows its own.
+      merge: (persisted, current) => {
+        const p = (persisted ?? {}) as Partial<Ui>;
+        const threads = p.threads ?? current.threads;
+        const { width, ...shown } = restore(threads[""]);
+        return { ...current, ...p, threads, ...shown, panel: { ...current.panel, ...p.panel, width } };
+      },
     },
   ),
 );

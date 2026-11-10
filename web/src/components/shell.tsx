@@ -43,16 +43,23 @@ export function Shell() {
   );
 }
 
-/** The inspector, resizable from its left edge; its width is kept. */
+/** The inspector, resizable from its left edge; its width is kept per thread once a drag ends. */
 function RightPanel({ width }: { width: number }) {
   const setPanel = useUi((s) => s.setPanel);
-  const [dragging, setDragging] = useState(false);
+  const [drag, setDrag] = useState<number | null>(null);
   const start = useRef<{ x: number; width: number } | null>(null);
   const max = () => Math.max(MIN_PANEL, Math.min(window.innerWidth * 0.7, window.innerWidth - 256 - MIN_CHAT));
+  const dragging = drag !== null;
+  const end = () => {
+    if (!start.current) return;
+    start.current = null;
+    if (drag !== null) setPanel({ width: drag });
+    setDrag(null);
+  };
   return (
     <aside
       className="relative flex h-full shrink-0 flex-col border-l bg-background"
-      style={{ width: Math.min(width, max()) }}
+      style={{ width: Math.min(drag ?? width, max()) }}
       aria-label="Inspector"
       data-preview-panel-mode="inline"
     >
@@ -63,18 +70,17 @@ function RightPanel({ width }: { width: number }) {
         className="group absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize"
         onPointerDown={(e) => {
           e.currentTarget.setPointerCapture(e.pointerId);
-          start.current = { x: e.clientX, width };
-          setDragging(true);
+          start.current = { x: e.clientX, width: Math.min(width, max()) };
+          setDrag(start.current.width);
         }}
         onPointerMove={(e) => {
           if (!start.current) return;
           const next = start.current.width + (start.current.x - e.clientX);
-          setPanel({ width: Math.round(Math.max(MIN_PANEL, Math.min(next, max()))) });
+          setDrag(Math.round(Math.max(MIN_PANEL, Math.min(next, max()))));
         }}
-        onPointerUp={() => {
-          start.current = null;
-          setDragging(false);
-        }}
+        onPointerUp={end}
+        onPointerCancel={end}
+        onLostPointerCapture={end}
       >
         <span
           className={cn(

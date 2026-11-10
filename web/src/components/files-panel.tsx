@@ -349,7 +349,8 @@ function FileBrowser({
 /** The Files tab: the machine's head snapshot, browsed and read, never written (§13.11). */
 export function FilesPanel({ machine: m }: { machine: Machine }) {
   const path = useUi((s) => s.files[m.id]);
-  const open = (p: string | undefined) => useUi.setState((s) => ({ files: { ...s.files, [m.id]: p } }));
+  const setFile = useUi((s) => s.setFile);
+  const open = (p: string | undefined) => setFile(m.id, p);
   const [wrap, setWrap] = useState(false);
   const [explorer, setExplorer] = useState(true);
   if (!m.workspace)

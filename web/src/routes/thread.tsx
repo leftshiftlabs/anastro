@@ -41,11 +41,16 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   }, [entries.isSuccess, entries.data, conversation, after]);
   const live = useThreadEvents(threadId, after?.entry, after !== undefined && detail.data?.thread.status !== "archived");
 
-  // Show an attached machine in the inspector when nothing else is.
-  const { inspector, inspect, inspectDiff, panel, setPanel } = useUi();
+  // The panel as this thread left it; then an attached machine in it when it shows none of them.
+  const { inspector, inspect, inspectDiff, panel, setPanel, showThread } = useUi();
   useEffect(() => {
-    if (attached.length > 0 && !attached.some((m) => m.id === inspector.machine)) inspect(inspector.tab, attached[0].id);
-  }, [attached, inspector.machine, inspector.tab, inspect]);
+    showThread(threadId);
+    return () => showThread(undefined);
+  }, [threadId, showThread]);
+  useEffect(() => {
+    const { tab, machine } = useUi.getState().inspector;
+    if (attached.length > 0 && !attached.some((m) => m.id === machine)) inspect(tab, attached[0].id);
+  }, [attached, inspector.machine, inspect]);
 
   // When it started working, for "Working for 12s".
   const status = detail.data?.thread.status;

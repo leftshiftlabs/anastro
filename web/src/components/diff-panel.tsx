@@ -407,7 +407,7 @@ export function DiffPanel({ machine: m }: { machine: Machine }) {
   });
 
   const choose = (s: DiffScope) =>
-    useUi.setState({ diff: s.key === "latest" ? undefined : { machine: m.id, from: s.from, to: s.to } });
+    useUi.getState().setDiff(s.key === "latest" ? undefined : { machine: m.id, from: s.from, to: s.to });
 
   const items: CodeViewDiffItem<undefined>[] = entriesByKey.map(({ fileDiff, key }) => {
     const isCollapsed = collapsedKeys.has(key);

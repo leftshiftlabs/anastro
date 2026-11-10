@@ -1,6 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
 import type { Approval } from "@/api/types";
+import { useUi } from "@/lib/store";
 import { FakeEventSource, fakeApi, machine, renderApp, signedIn, thread } from "@/test/fake-api";
 
 const entries = {
@@ -170,6 +171,26 @@ test("says which machine is resuming, and where", async () => {
   setup("idle", [machine({ state: "starting", generation: 3, node: "cp2" })]);
   renderApp("/projects/p1/threads/t1");
   expect(await screen.findByRole("status")).toHaveTextContent("resuming auth-repro on cp2…");
+});
+
+test("the panel opens on the thread as it was left; a drag keeps its width when it ends", async () => {
+  useUi.setState({ threads: { t1: { tab: "files", machine: "m1", files: { m1: "src/main.rs" }, width: 600 } } });
+  vi.stubGlobal("innerWidth", 1600);
+  setup("idle");
+  renderApp("/projects/p1/threads/t1");
+  expect(await screen.findByRole("tab", { name: "Files" })).toHaveAttribute("aria-selected", "true");
+  const panel = screen.getByRole("complementary", { name: "Inspector" });
+  expect(panel).toHaveStyle({ width: "600px" });
+
+  Element.prototype.setPointerCapture = () => {};
+  const handle = screen.getByRole("separator", { name: "Resize the panel" });
+  fireEvent.pointerDown(handle, { clientX: 1000, pointerId: 1 });
+  fireEvent.pointerMove(handle, { clientX: 900, pointerId: 1 });
+  expect(panel).toHaveStyle({ width: "700px" });
+  expect(useUi.getState().threads.t1.width).toBe(600);
+  fireEvent.pointerUp(handle, { clientX: 900, pointerId: 1 });
+  expect(useUi.getState().threads.t1.width).toBe(700);
+  expect(JSON.parse(localStorage.getItem("anastro.ui")!).state.threads.t1).toMatchObject({ tab: "files", machine: "m1", files: { m1: "src/main.rs" }, width: 700 });
 });
 
 test("queued messages wait under the log, and can be sent now or removed", async () => {
