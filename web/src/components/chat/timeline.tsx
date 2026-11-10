@@ -15,7 +15,7 @@ import {
   WrenchIcon,
   XIcon,
 } from "lucide-react";
-import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type KeyboardEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Approval } from "@/api/types";
 import { bashDetails, type ToolCall } from "@/lib/entries";
 import { type Row, summary, type WorkEntry, failed } from "@/lib/turns";
@@ -350,16 +350,12 @@ function WorkGroup({ row, openDiff }: { row: Extract<Row, { kind: "work" }>; ope
 function WorkEntryRow({ entry, live, openDiff }: { entry: WorkEntry; live: boolean; openDiff?: EntryActions["openDiff"] }) {
   const [open, setOpen] = useState(false);
   if (entry.kind === "thinking") {
+    const label = entry.live ? "Thinking" : open ? "Thought" : firstLine(entry.text) || "Thought";
     return (
       <WorkLogRow
-        onClick={() => setOpen(!open)}
-        aria-expanded={open}
+        {...disclosure(open, setOpen, label)}
         icon={<BrainIcon className={cn("size-4 stroke-2", live ? "text-foreground" : "text-icon-muted")} />}
-        label={
-          <span className={cn("block truncate", entry.live && "live-tool-shine")}>
-            {entry.live ? "Thinking" : open ? "Thought" : firstLine(entry.text) || "Thought"}
-          </span>
-        }
+        label={<span className={cn("block truncate", entry.live && "live-tool-shine")}>{label}</span>}
       >
         {open && (
           <WorkLogDetails>
@@ -380,8 +376,7 @@ function WorkEntryRow({ entry, live, openDiff }: { entry: WorkEntry; live: boole
   const label = command ?? `${call.name.replace(/_/g, " ")}${machine ? ` ${machine}` : ""}`;
   return (
     <WorkLogRow
-      onClick={() => setOpen(!open)}
-      aria-expanded={open}
+      {...disclosure(open, setOpen, bad ? `${label}, tool call failed` : label)}
       icon={<Icon className={cn("size-4 stroke-2", bad ? "text-tool-error-icon" : running && live ? "text-foreground" : "text-icon-muted")} />}
       label={<span className={cn("block truncate", command && "font-mono text-(length:--font-size-code)", running && "live-tool-shine")}>{label}</span>}
       trailing={
@@ -429,6 +424,22 @@ function WorkEntryRow({ entry, live, openDiff }: { entry: WorkEntry; live: boole
       )}
     </WorkLogRow>
   );
+}
+
+/** A work row opens like a button: click, Enter or Space (T3 Code's row toggle). Keys on its own buttons stay theirs. */
+function disclosure(open: boolean, setOpen: (open: boolean) => void, label: string) {
+  return {
+    role: "button" as const,
+    tabIndex: 0,
+    "aria-label": label,
+    "aria-expanded": open,
+    onClick: () => setOpen(!open),
+    onKeyDown: (e: KeyboardEvent<HTMLDivElement>) => {
+      if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+      e.preventDefault();
+      setOpen(!open);
+    },
+  };
 }
 
 function firstLine(text: string): string {
