@@ -37,10 +37,14 @@ import { machineCalls, type TurnChange, turnChanges } from "@/lib/diff-scopes";
 import { bashDetails, type RawEntry, items as toItems, type ToolCall } from "@/lib/entries";
 import { ago } from "@/lib/format";
 import { useProactiveDiff } from "@/lib/proactive-diff";
+import { useDrafts } from "@/lib/drafts";
 import { useUi } from "@/lib/store";
 import { closeTerminals } from "@/lib/terminals";
-import { rows as toRows } from "@/lib/turns";
+import { editDraft, type Row, rows as toRows } from "@/lib/turns";
 import { cn } from "@/lib/utils";
+
+/** A rollback waiting for you to confirm it; `edit`, the message of yours to put back in the composer. */
+type Undo = { entry: number; edit?: Extract<Row, { kind: "user" }> };
 
 const busy = (s: ThreadDetail["thread"]["status"]) => s === "running" || s === "waiting" || s === "starting";
 
@@ -53,6 +57,10 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   const attached = useMemo(() => (machines.data ?? []).filter((m) => m.state !== "destroyed"), [machines.data]);
   const [model, setModel] = useState<string | null>(null);
   const timeline = useRef<TimelineHandle>(null);
+  const [undo, setUndo] = useState<Undo | null>(null);
+  const [undoOpen, setUndoOpen] = useState(false);
+  const setDraft = useUi((s) => s.setDraft);
+  const setFiles = useDrafts((s) => s.setFiles);
 
   // Follow the log from where the first page ended; a new branch starts a new stream.
   const conversation = detail.data?.conversation_id;
@@ -180,6 +188,28 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   const t = d.thread;
   const archived = t.status === "archived";
   const latest = raw.reduce((max, e) => Math.max(max, e.id), 0);
+  /** The entry before one: where editing a message rolls back to. */
+  const before = (entry: number) => raw.reduce((max, e) => (e.id < entry && e.id > max ? e.id : max), 0);
+  const askUndo = (u: Undo) => {
+    setUndo(u);
+    setUndoOpen(true);
+  };
+  // A rollback restores the machines as well as the conversation (§14.7); editing puts the message back in the composer.
+  const confirmUndo = () => {
+    if (!undo) return;
+    const { entry, edit } = undo;
+    rollback.mutate(
+      { entry },
+      {
+        onSuccess: () => {
+          if (!edit) return;
+          const draft = editDraft(edit);
+          setDraft(threadId, draft.text);
+          setFiles(threadId, draft.files);
+        },
+      },
+    );
+  };
   const shown = new Set(rows.flatMap((r) => (r.kind === "approval" ? [r.approval.id] : [])));
   const byName = new Map(attached.map((m) => [m.name, m]));
   const openDiff = (c: ToolCall) => {
@@ -193,10 +223,12 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     ? { openDiff, openTurnDiff }
     : {
         openTurnDiff,
-        rollback: (entry: number) => {
-          if (confirm("Roll the conversation and its machines back to here? Later turns stay as a side branch."))
-            rollback.mutate({ entry });
+        rollback: (entry: number) => askUndo({ entry }),
+        edit: (entry: number) => {
+          const row = rows.find((r) => r.kind === "user" && r.entry === entry);
+          if (row?.kind === "user") askUndo({ entry: before(entry), edit: row });
         },
+        editable: (entry: number) => before(entry) > 0,
         fork: (entry: number) => fork.mutate(entry),
         openDiff,
       };
@@ -304,6 +336,18 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
           />
         )}
       </ChatDropZone>
+      <ConfirmDialog
+        open={undoOpen}
+        onOpenChange={setUndoOpen}
+        title={undo?.edit ? "Edit from here?" : "Roll back to here?"}
+        description={
+          undo?.edit
+            ? "Roll the conversation and its machines back to before this message. Your prompt and attachments return to the composer; the later turns stay as a side branch."
+            : "Roll the conversation and its machines back to here. The later turns stay as a side branch."
+        }
+        action={undo?.edit ? "Roll back and edit" : "Roll back"}
+        onConfirm={confirmUndo}
+      />
     </>
   );
 }

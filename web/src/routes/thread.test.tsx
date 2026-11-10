@@ -1,6 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { Approval } from "@/api/types";
+import { useDrafts } from "@/lib/drafts";
 import { useUi } from "@/lib/store";
 import { FakeEventSource, fakeApi, machine, renderApp, signedIn, thread } from "@/test/fake-api";
 
@@ -159,13 +160,51 @@ test("rolls back to an entry and forks from one", async () => {
   const api = setup("idle");
   const { router } = renderApp("/projects/p1/threads/t1");
   await screen.findByText("The auth test fails ~1 in 10");
+  // Your first message has nothing before it to edit from, so it rolls back to itself.
+  expect(screen.queryByRole("button", { name: "Edit from here" })).not.toBeInTheDocument();
   fireEvent.click(screen.getAllByRole("button", { name: "Roll back to here" })[0]);
+  const dialog = await screen.findByRole("dialog", { name: "Roll back to here?" });
+  expect(dialog).toHaveTextContent("Roll the conversation and its machines back to here.");
+  expect(api.find("POST", "/v1/threads/t1/rollback")).toHaveLength(0);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Roll back" }));
   await waitFor(() => expect(api.find("POST", "/v1/threads/t1/rollback")).toHaveLength(1));
   expect(api.find("POST", "/v1/threads/t1/rollback")[0].body).toEqual({ to_entry: 1 });
 
   fireEvent.click(screen.getAllByRole("button", { name: "Fork from here" })[1]);
   await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1/threads/t2"));
   expect(api.find("POST", "/v1/threads/t1/fork")[0].body).toEqual({ at_entry: 2 });
+});
+
+test("Edit from here rolls back to before your message and puts it back in the composer", async () => {
+  const user = (id: number, content: unknown) => ({ conversation_id: 1, entry: { id, kind: "pi.user", model: [{ role: "user", content }] } });
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/threads/:id": thread(),
+    "POST /v1/threads/:id/rollback": {},
+    "GET /v1/threads/:id/entries": {
+      entries: [
+        user(3, [
+          { type: "text", text: "now the e2e ones" },
+          { type: "text", text: "notes.md\n```\nhi\n```" },
+          { type: "image", data: "/9j/", mimeType: "image/jpeg" },
+        ]),
+        ...entries.entries.slice(1),
+      ],
+      next_before: null,
+    },
+  });
+  renderApp("/projects/p1/threads/t1");
+  await screen.findByText("now the e2e ones");
+  fireEvent.click(screen.getByRole("button", { name: "Edit from here" }));
+  const dialog = await screen.findByRole("dialog", { name: "Edit from here?" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Roll back and edit" }));
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/rollback")).toHaveLength(1));
+  expect(api.find("POST", "/v1/threads/t1/rollback")[0].body).toEqual({ to_entry: 2 });
+  await waitFor(() => expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("now the e2e ones"));
+  expect(useDrafts.getState().files.t1).toEqual([
+    { name: "notes.md", media_type: "text/plain", data: btoa("hi\n") },
+    { name: "image-1.jpeg", media_type: "image/jpeg", data: "/9j/" },
+  ]);
 });
 
 test("says which machine is resuming, and where", async () => {

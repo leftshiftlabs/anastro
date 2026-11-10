@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { Item, ToolCall } from "./entries";
-import { liveThoughtLine, rows, summary, summaryKind, turnFolds, type WorkEntry } from "./turns";
+import { editDraft, liveThoughtLine, rows, summary, summaryKind, turnFolds, type WorkEntry } from "./turns";
 
 const bash = (id: string, command: string, done = true): ToolCall => ({
   callId: id,
@@ -85,4 +85,22 @@ test("a live thought reads as its heading, else its first sentence", () => {
   expect(liveThoughtLine("**Checking the auth flow**\n\nThe token *expires* early.")).toBe("Checking the auth flow");
   expect(liveThoughtLine("The token *expires* in `auth.ts`. Then retry.")).toBe("The token expires in auth.ts.");
   expect(liveThoughtLine("- see [the docs](http://x)")).toBe("see the docs");
+});
+
+test("a message to edit again gets its files and images back as attachments", () => {
+  const draft = editDraft({
+    kind: "user",
+    id: "u",
+    entry: 3,
+    text: "look at these",
+    images: ["data:image/jpeg;base64,/9j/", "not a data url"],
+    files: [{ name: "notes.md", text: "héllo\n" }],
+  });
+  expect(draft).toEqual({
+    text: "look at these",
+    files: [
+      { name: "notes.md", media_type: "text/plain", data: "aMOpbGxvCg==" },
+      { name: "image-1.jpeg", media_type: "image/jpeg", data: "/9j/" },
+    ],
+  });
 });

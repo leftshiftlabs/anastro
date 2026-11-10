@@ -15,6 +15,7 @@ import {
   PauseIcon,
   RotateCcwIcon,
   SquareTerminalIcon,
+  Undo2Icon,
   WrenchIcon,
   XIcon,
 } from "lucide-react";
@@ -49,6 +50,10 @@ import { WorkLogButton, WorkLogDetails, WorkLogList, WorkLogRow, WorkLogScroller
 
 export type EntryActions = {
   rollback?(entry: number): void;
+  /** On your message: roll back to before it and put it back in the composer (T3 Code's "Edit from here"). */
+  edit?(entry: number): void;
+  /** Whether a message of yours can be edited: there's an entry before it to roll back to. */
+  editable?(entry: number): boolean;
   fork?(entry: number): void;
   /** On a side branch: go back to this entry of it (§14.7). */
   restore?(entry: number): void;
@@ -342,7 +347,7 @@ function UserMessage({ row, actions }: { row: Extract<Row, { kind: "user" }>; ac
       <div className="flex items-center gap-2 pe-1 opacity-0 transition-opacity duration-200 group-hover:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100">
         {row.at !== undefined && <Stamp at={row.at} />}
         <div className="flex items-center gap-0.5">
-          <EntryButtons entry={row.entry} actions={actions} />
+          <EntryButtons entry={row.entry} actions={actions} yours />
           <CopyButton text={row.text} />
         </div>
       </div>
@@ -444,13 +449,20 @@ function TurnFoldRow({ fold, expanded, onToggle }: { fold: TurnFold; expanded: b
   );
 }
 
-function EntryButtons({ entry, actions }: { entry: number; actions: EntryActions }) {
+function EntryButtons({ entry, actions, yours }: { entry: number; actions: EntryActions; yours?: boolean }) {
+  const edit = yours && actions.edit && actions.editable?.(entry);
   return (
     <>
-      {actions.rollback && (
-        <IconAction label="Roll back to here" onClick={() => actions.rollback?.(entry)}>
-          <RotateCcwIcon />
+      {edit ? (
+        <IconAction label="Edit from here" onClick={() => actions.edit?.(entry)}>
+          <Undo2Icon />
         </IconAction>
+      ) : (
+        actions.rollback && (
+          <IconAction label="Roll back to here" onClick={() => actions.rollback?.(entry)}>
+            <RotateCcwIcon />
+          </IconAction>
+        )
       )}
       {actions.fork && (
         <IconAction label="Fork from here" onClick={() => actions.fork?.(entry)}>

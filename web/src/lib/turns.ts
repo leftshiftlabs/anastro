@@ -1,6 +1,7 @@
 // The conversation as the timeline draws it (T3 Code's rows): your messages,
 // the agent's answers, and between them its work, consecutive thinking and
 // tool calls grouped so a finished turn folds them into one summary line.
+import type { DraftFile } from "./drafts";
 import { bashDetails, type ApprovalData, type AttachedFile, type Item, type ToolCall } from "./entries";
 import { formatDuration } from "./format";
 
@@ -64,6 +65,22 @@ export function rows(items: Item[], running: boolean): Row[] {
   const last = out[out.length - 1];
   if (running && last?.kind === "work") last.live = true;
   return out;
+}
+
+/** A message of yours as a draft again, for "Edit from here": its text, its images and files as attachments. */
+export function editDraft(row: Extract<Row, { kind: "user" }>): { text: string; files: DraftFile[] } {
+  const images = row.images.flatMap((src, i) => {
+    const m = /^data:([^;,]+);base64,(.*)$/.exec(src);
+    return m ? [{ name: `image-${i + 1}.${m[1].split("/")[1] ?? "png"}`, media_type: m[1], data: m[2] }] : [];
+  });
+  const files = row.files.map((f) => ({ name: f.name, media_type: "text/plain", data: utf8Base64(f.text) }));
+  return { text: row.text, files: [...files, ...images] };
+}
+
+function utf8Base64(text: string): string {
+  let binary = "";
+  for (const b of new TextEncoder().encode(text)) binary += String.fromCharCode(b);
+  return btoa(binary);
 }
 
 const of = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
