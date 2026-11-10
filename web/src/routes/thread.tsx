@@ -184,6 +184,15 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     },
     onError: failed("Forking"),
   });
+  const update = useMutation({
+    mutationFn: (body: { title?: string }) =>
+      call(api.PATCH("/v1/threads/{id}", { params: { path: { id: threadId } }, body })),
+    onSuccess: (d) => {
+      qc.setQueryData(["thread", threadId], d);
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+    },
+    onError: failed("Renaming the thread"),
+  });
   const control = useMutation({
     mutationFn: (op: "abort" | "retry" | "archive"): Promise<unknown> => {
       const params = { params: { path: { id: threadId } } };
@@ -274,6 +283,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
           thread={t}
           onFork={!archived && latest > 0 ? () => fork.mutate(latest) : undefined}
           onArchive={archived ? undefined : () => control.mutate("archive")}
+          onRename={archived ? undefined : (title) => update.mutate({ title })}
         />
         <StatusPill status={t.status} />
         <div className="ml-2 flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto">
@@ -399,17 +409,53 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   );
 }
 
+/** What renaming to `title` does (T3 Code's resolveRenameCommit): blank is refused, unchanged is nothing. */
+export function renameCommit(title: string, original: string): { action: "commit"; title: string } | { action: "reject-empty" } | { action: "noop" } {
+  const trimmed = title.trim();
+  if (trimmed.length === 0) return { action: "reject-empty" };
+  if (trimmed === original) return { action: "noop" };
+  return { action: "commit", title: trimmed };
+}
+
 /**
  * The thread's place, as T3 Code's header breadcrumb: its project, which
  * opens a new thread there; the thread it was forked from, if any; and its
- * title, which opens the thread's actions.
+ * title, which opens the thread's actions, and which a double-click (or
+ * "Rename thread") turns into a field: Enter or leaving it saves, Escape doesn't.
  */
-function Breadcrumb({ thread: t, onFork, onArchive }: { thread: ThreadDetail["thread"]; onFork?(): void; onArchive?(): void }) {
+function Breadcrumb({
+  thread: t,
+  onFork,
+  onArchive,
+  onRename,
+}: {
+  thread: ThreadDetail["thread"];
+  onFork?(): void;
+  onArchive?(): void;
+  onRename?(title: string): void;
+}) {
   const navigate = useNavigate();
   const project = useQuery(projectsQuery).data?.find((p) => p.id === t.project);
   const parent = useQuery({ ...threadQuery(t.forked_from ?? ""), enabled: !!t.forked_from });
   const [archiving, setArchiving] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [renaming, setRenaming] = useState<{ thread: string; title: string } | null>(null);
+  const committed = useRef(false);
   const title = t.title || "Untitled";
+  const startRename = () => {
+    if (!onRename) return;
+    committed.current = false;
+    setMenuOpen(false);
+    setRenaming({ thread: t.id, title: t.title });
+  };
+  const commitRename = (value: string) => {
+    setRenaming(null);
+    const r = renameCommit(value, t.title);
+    if (r.action === "reject-empty") notify("Thread title cannot be empty");
+    else if (r.action === "commit") onRename?.(r.title);
+  };
+  // Another thread, or one you may no longer rename, ends the edit.
+  const editing = renaming?.thread === t.id && onRename ? renaming.title : null;
   const crumb =
     "inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
   // A toast says what was copied, as T3 Code's "Thread ID copied".
@@ -465,45 +511,82 @@ function Breadcrumb({ thread: t, onFork, onArchive }: { thread: ThreadDetail["th
           <span className="text-muted-foreground/60">/</span>
         </>
       )}
-      <Menu>
-        <MenuTrigger
-          render={
-            <button
-              type="button"
-              aria-label={`Thread actions for ${title}`}
-              title={title}
-              className="group/thread-title inline-flex min-w-0 cursor-pointer items-center gap-1 rounded-sm text-left focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-            />
-          }
-        >
-          <h1 className="min-w-0 truncate font-medium">{title}</h1>
-          <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/thread-title:opacity-100 group-focus-visible/thread-title:opacity-100 group-data-popup-open/thread-title:opacity-100" />
-        </MenuTrigger>
-        <MenuPopup align="start">
-          <MenuItem onClick={() => copy(t.id, "Thread ID")}>
-            <HashIcon /> Copy thread ID
-          </MenuItem>
-          <MenuItem onClick={() => copy(window.location.href, "Link")}>
-            <LinkIcon /> Copy link
-          </MenuItem>
-          {onFork && (
-            <>
-              <MenuSeparator />
-              <MenuItem onClick={onFork}>
-                <GitForkIcon /> Fork from latest
-              </MenuItem>
-            </>
-          )}
-          {onArchive && (
-            <>
-              <MenuSeparator />
-              <MenuItem disabled={busy(t.status)} onClick={() => setArchiving(true)}>
-                <ArchiveIcon /> Archive thread
-              </MenuItem>
-            </>
-          )}
-        </MenuPopup>
-      </Menu>
+      {editing !== null ? (
+        <input
+          autoFocus
+          aria-label="Thread title"
+          className="min-w-0 flex-1 rounded-sm bg-transparent text-sm font-medium text-foreground outline-none ring-1 ring-inset ring-ring/50 focus:ring-ring"
+          defaultValue={editing}
+          maxLength={200}
+          onFocus={(e) => e.currentTarget.select()}
+          onBlur={(e) => {
+            if (committed.current) return;
+            commitRename(e.currentTarget.value);
+          }}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (e.key === "Enter") {
+              committed.current = true;
+              commitRename(e.currentTarget.value);
+            } else if (e.key === "Escape") {
+              committed.current = true;
+              setRenaming(null);
+            }
+          }}
+        />
+      ) : (
+        <Menu open={menuOpen} onOpenChange={setMenuOpen}>
+          <MenuTrigger
+            render={
+              <button
+                type="button"
+                aria-label={`Thread actions for ${title}`}
+                title={title}
+                onDoubleClick={(e) => {
+                  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                  startRename();
+                }}
+                className="group/thread-title inline-flex min-w-0 cursor-pointer items-center gap-1 rounded-sm text-left focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              />
+            }
+          >
+            <h1 className="min-w-0 truncate font-medium">{title}</h1>
+            <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/thread-title:opacity-100 group-focus-visible/thread-title:opacity-100 group-data-popup-open/thread-title:opacity-100" />
+          </MenuTrigger>
+          <MenuPopup align="start">
+            <MenuItem onClick={() => copy(t.id, "Thread ID")}>
+              <HashIcon /> Copy thread ID
+            </MenuItem>
+            <MenuItem onClick={() => copy(window.location.href, "Link")}>
+              <LinkIcon /> Copy link
+            </MenuItem>
+            {onRename && (
+              <>
+                <MenuSeparator />
+                <MenuItem onClick={startRename}>
+                  <PencilIcon /> Rename thread
+                </MenuItem>
+              </>
+            )}
+            {onFork && (
+              <>
+                <MenuSeparator />
+                <MenuItem onClick={onFork}>
+                  <GitForkIcon /> Fork from latest
+                </MenuItem>
+              </>
+            )}
+            {onArchive && (
+              <>
+                <MenuSeparator />
+                <MenuItem disabled={busy(t.status)} onClick={() => setArchiving(true)}>
+                  <ArchiveIcon /> Archive thread
+                </MenuItem>
+              </>
+            )}
+          </MenuPopup>
+        </Menu>
+      )}
       {onArchive && (
         <ConfirmDialog
           open={archiving}

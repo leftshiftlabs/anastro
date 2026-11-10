@@ -13,7 +13,7 @@ use anastro_api_types::threads::{
     Approval, ApprovalStatus, Attachment, AttachmentName, Branch, CreateThread, DecideApproval,
     Decision, Fork, Forked, MachineAction, MachineAtEntry, QueuedMessage, Rollback, RolledBack,
     SendMessage, Steer, SteerMode, Submitted, Thread, ThreadAccess, ThreadDetail, ThreadEntries,
-    ThreadEntry, ThreadStatus, ThreadToken,
+    ThreadEntry, ThreadStatus, ThreadToken, UpdateThread,
 };
 use anastro_db::machines as db_machines;
 use anastro_db::threads::{self as db_threads, NewThread};
@@ -37,7 +37,7 @@ use crate::{ApiError, AppState};
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(create_thread, list_threads))
-        .routes(routes!(get_thread))
+        .routes(routes!(get_thread, update_thread))
         .routes(routes!(archive_thread))
         .routes(routes!(send_message))
         .routes(routes!(steer_thread))
@@ -594,6 +594,61 @@ async fn get_thread(
 ) -> Result<Json<ThreadDetail>, ApiError> {
     let (t, ..) = thread_for(&state, &principal, id).await?;
     // Without the sidecar, what Postgres last heard from it.
+    let live = match &state.agents {
+        Some(a) => a.client.thread_state(&id).await.ok(),
+        None => None,
+    };
+    Ok(Json(detail(&t, live)))
+}
+
+/// A thread's title: one line of at most 200 characters, not blank.
+fn title(t: &str) -> Result<&str, ApiError> {
+    let t = t.trim();
+    if t.is_empty() || t.chars().count() > 200 || t.contains(['\n', '\r']) {
+        return Err(unprocessable(
+            "a title is one line of at most 200 characters",
+        ));
+    }
+    Ok(t)
+}
+
+/// Rename a thread.
+#[utoipa::path(
+    patch,
+    path = "/v1/threads/{id}",
+    tag = "threads",
+    operation_id = "update_thread",
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
+    params(("id" = Uuid, Path)),
+    request_body = UpdateThread,
+    responses(
+        (status = 200, body = ThreadDetail),
+        (status = 404, body = Problem),
+        (status = 409, description = "Archived", body = Problem),
+        (status = 422, description = "A blank or overlong title", body = Problem),
+    )
+)]
+async fn update_thread(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpdateThread>,
+) -> Result<Json<ThreadDetail>, ApiError> {
+    let (t, user) = thread_for(&state, &principal, id).await?;
+    let db = db(&state)?;
+    let archived = || ApiError::new(StatusCode::CONFLICT, "the thread is archived");
+    if t.archived_at.is_some() {
+        return Err(archived());
+    }
+    if let Some(new) = &req.title
+        && !db_threads::rename(db, id, title(new)?, user).await?
+    {
+        return Err(archived());
+    }
+    let t = db_threads::get(db, id).await?.expect("still there");
     let live = match &state.agents {
         Some(a) => a.client.thread_state(&id).await.ok(),
         None => None,

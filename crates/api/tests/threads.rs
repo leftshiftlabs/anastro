@@ -940,3 +940,88 @@ async fn queued_messages_are_listed_withdrawn_and_sent_now(pool: PgPool) {
     assert_eq!(api.calls("withdraw"), [json!(12), json!(12)]);
     assert_eq!(api.calls("steer_queued"), [json!(13)]);
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn editors_rename_threads_and_it_is_recorded(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (vic, vic_id) = person(&pool, "vic").await;
+    let p = project(&pool, &[(alice_id, "editor"), (vic_id, "viewer")]).await;
+    let (_, body) = api
+        .call(
+            Method::POST,
+            "/v1/threads",
+            alice.clone(),
+            Some(json!({ "project": p, "title": "Untitled" })),
+        )
+        .await;
+    let id = body["thread"]["id"].as_str().unwrap().to_owned();
+    let path = format!("/v1/threads/{id}");
+
+    let rename = json!({ "title": "  Fix the flaky auth test " });
+    assert_eq!(
+        api.call(Method::PATCH, &path, vic.clone(), Some(rename.clone()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, got) = api
+        .call(Method::PATCH, &path, alice.clone(), Some(rename))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["thread"]["title"], "Fix the flaky auth test");
+    assert_eq!(got["conversation_id"], 1);
+    for bad in [
+        json!(""),
+        json!("   "),
+        json!("two\nlines"),
+        json!("x".repeat(201)),
+    ] {
+        let (status, _) = api
+            .call(
+                Method::PATCH,
+                &path,
+                alice.clone(),
+                Some(json!({ "title": bad })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+    // Nothing to change is fine.
+    let (status, got) = api
+        .call(Method::PATCH, &path, alice.clone(), Some(json!({})))
+        .await;
+    assert_eq!(
+        (status, got["thread"]["title"].clone()),
+        (StatusCode::OK, json!("Fix the flaky auth test"))
+    );
+
+    let (event,): (Value,) = sqlx::query_as(
+        "select payload from core.events where type = 'thread.renamed' and subject = $1",
+    )
+    .bind(format!("thread:{id}"))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(event["by"], json!(alice_id));
+    assert_eq!(event["project"], json!(p));
+    assert_eq!(event["previous"], "Untitled");
+    assert_eq!(event["title"], "Fix the flaky auth test");
+
+    api.call(
+        Method::POST,
+        &format!("/v1/threads/{id}/archive"),
+        alice.clone(),
+        None,
+    )
+    .await;
+    let (status, _) = api
+        .call(
+            Method::PATCH,
+            &path,
+            alice,
+            Some(json!({ "title": "Too late" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}

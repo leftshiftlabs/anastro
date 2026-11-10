@@ -51,6 +51,8 @@ pub enum ThreadCmd {
         #[arg(long)]
         all: bool,
     },
+    /// Give it a new title.
+    Rename { thread: Uuid, title: String },
     /// Send a message: it starts work if the thread is idle, and runs after
     /// the current work otherwise.
     Send { thread: Uuid, message: String },
@@ -380,6 +382,17 @@ pub async fn run(session: &Session, cmd: ThreadCmd) -> anyhow::Result<ExitCode> 
                     _ => break,
                 }
             }
+        }
+        ThreadCmd::Rename { thread, title } => {
+            let d: ThreadDetail = session
+                .call(
+                    None,
+                    Method::PATCH,
+                    &format!("/v1/threads/{thread}"),
+                    Some(&json!({ "title": title })),
+                )
+                .await?;
+            println!("{}", d.thread.title);
         }
         ThreadCmd::Send { thread, message } => {
             let s: Submitted = session

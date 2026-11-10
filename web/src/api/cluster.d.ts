@@ -2529,7 +2529,8 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        patch?: never;
+        /** Rename a thread. */
+        patch: operations["update_thread"];
         trace?: never;
     };
     "/v1/threads/{id}/abort": {
@@ -4669,6 +4670,11 @@ export interface components {
             vaults?: string[] | null;
             /** @description Name or ID; empty to have none. */
             write_vault?: string | null;
+        };
+        /** @description What `PATCH /v1/threads/{id}` changes; what's left out stays as it is. */
+        UpdateThread: {
+            /** @description One line, at most 200 characters. */
+            title?: string | null;
         };
         UsageEntry: {
             /** Format: uuid */
@@ -10507,6 +10513,57 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_thread: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateThread"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadDetail"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Archived */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A blank or overlong title */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

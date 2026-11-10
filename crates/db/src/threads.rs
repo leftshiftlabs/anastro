@@ -188,6 +188,36 @@ pub async fn archive(db: &Db, id: Uuid, by: Uuid) -> Result<bool, sqlx::Error> {
     Ok(done)
 }
 
+/// Rename a thread. False if it's archived (or gone).
+pub async fn rename(db: &Db, id: Uuid, title: &str, by: Uuid) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let row: Option<(String, Uuid, Uuid)> = sqlx::query_as(
+        "update threads.threads t set title = $2 \
+         from threads.threads old join auth.projects p on p.id = old.project_id \
+         where t.id = $1 and old.id = t.id and t.archived_at is null \
+         returning old.title, t.project_id, p.org_id",
+    )
+    .bind(id)
+    .bind(title)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((previous, project, org)) = row else {
+        return Ok(false);
+    };
+    if previous != title {
+        emit_event(
+            &mut *tx,
+            "thread.renamed",
+            &format!("thread:{id}"),
+            serde_json::json!({ "org": org, "project": project, "by": by, "title": title, "previous": previous }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// The model the thread asks the gateway for from now on.
 pub async fn set_model(db: &Db, id: Uuid, model: &str) -> Result<(), sqlx::Error> {
     let mut conn = db.write().await?;

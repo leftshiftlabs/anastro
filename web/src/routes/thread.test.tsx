@@ -413,6 +413,39 @@ test("the title opens the thread's actions: copy, fork from latest, archive", as
   expect(api.find("POST", "/v1/threads/t1/fork")[0].body).toEqual({ at_entry: 4 });
 });
 
+test("double-clicking the title, or Rename thread, renames it: Enter saves, Escape doesn't, blank is refused", async () => {
+  const api = setup("idle", [machine()], {
+    "PATCH /v1/threads/:id": (c: { body: { title: string } }) => thread({ title: c.body.title }),
+  });
+  renderApp("/projects/p1/threads/t1");
+  const title = await screen.findByRole("button", { name: "Thread actions for Fix flaky auth test" });
+  fireEvent.doubleClick(title);
+  let field = await screen.findByRole("textbox", { name: "Thread title" });
+  expect(field).toHaveValue("Fix flaky auth test");
+  fireEvent.change(field, { target: { value: "Not this" } });
+  fireEvent.keyDown(field, { key: "Escape" });
+  expect(screen.queryByRole("textbox", { name: "Thread title" })).not.toBeInTheDocument();
+  expect(api.find("PATCH", "/v1/threads/t1")).toHaveLength(0);
+
+  fireEvent.click(screen.getByRole("button", { name: "Thread actions for Fix flaky auth test" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Rename thread" }));
+  field = await screen.findByRole("textbox", { name: "Thread title" });
+  fireEvent.change(field, { target: { value: "   " } });
+  fireEvent.keyDown(field, { key: "Enter" });
+  const notice = await screen.findByRole("alert");
+  expect(notice).toHaveTextContent("Thread title cannot be empty");
+  fireEvent.click(within(notice).getByRole("button", { name: "Dismiss" }));
+  expect(api.find("PATCH", "/v1/threads/t1")).toHaveLength(0);
+
+  fireEvent.doubleClick(screen.getByRole("button", { name: "Thread actions for Fix flaky auth test" }));
+  field = await screen.findByRole("textbox", { name: "Thread title" });
+  fireEvent.change(field, { target: { value: " Auth flake, found " } });
+  fireEvent.keyDown(field, { key: "Enter" });
+  await waitFor(() => expect(api.find("PATCH", "/v1/threads/t1")).toHaveLength(1));
+  expect(api.find("PATCH", "/v1/threads/t1")[0].body).toEqual({ title: "Auth flake, found" });
+  expect(await screen.findByRole("button", { name: "Thread actions for Auth flake, found" })).toBeInTheDocument();
+});
+
 test("a failed run says why at the top of the chat until dismissed", async () => {
   fakeApi({
     ...signedIn,

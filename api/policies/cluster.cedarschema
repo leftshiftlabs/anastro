@@ -264,6 +264,7 @@ action "abort_thread",
   "take_over_thread",
   "thread_entries",
   "thread_events",
+  "update_thread",
   "withdraw_queued" appliesTo {
   principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
   resource: [Thread],

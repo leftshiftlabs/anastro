@@ -137,6 +137,13 @@ pub struct CreateThread {
     pub access: Option<ThreadAccess>,
 }
 
+/// What `PATCH /v1/threads/{id}` changes; what's left out stays as it is.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct UpdateThread {
+    /// One line, at most 200 characters.
+    pub title: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SendMessage {
     /// May be empty when there are attachments.

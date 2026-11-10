@@ -777,6 +777,10 @@ when { principal is User || principal is ServiceAccount };
 permit (principal, action == Action::"update_op_connection", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_member && principal in resource.org_member };
 
+@id("update_thread:project:editor")
+permit (principal, action == Action::"update_thread", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("version:public")
 permit (principal, action == Action::"version", resource);
 
