@@ -4,6 +4,7 @@ import { CheckIcon, ChevronDownIcon, CornerUpRightIcon, FileIcon, ListPlusIcon, 
 import { type ClipboardEvent, type DragEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, ApiError, call } from "@/api/client";
 import { caretOnEdge, historyEntries, type HistoryPosition, listContinuation, listIndent, stepHistory } from "@/lib/composer";
+import { type DraftFile, draftFiles, useDrafts } from "@/lib/drafts";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
@@ -13,7 +14,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 /** `send` starts work; while the thread works, `steer` joins it, `queue` waits for it, `interrupt` stops it first (§14.6). */
 export type SendMode = "send" | "steer" | "queue" | "interrupt";
 
-export type Attachment = { name: string; media_type: string; data: string; preview?: string };
+export type Attachment = DraftFile;
 
 export type Message = { text: string; attachments: Attachment[]; mode: SendMode; model?: string };
 
@@ -52,7 +53,8 @@ const MAX_BYTES = 5 * 1024 * 1024;
 export function Composer({ draftKey, running, disabledReason, placeholder, model, onModel, onSend, onStop, footer, hero, history }: Props) {
   const text = useUi((s) => s.drafts[draftKey] ?? "");
   const setDraft = useUi((s) => s.setDraft);
-  const [files, setFiles] = useState<Attachment[]>([]);
+  const files = useDrafts(draftFiles(draftKey));
+  const setFiles = useDrafts((s) => s.setFiles);
   const [sending, setSending] = useState(false);
   const [mod, setMod] = useState(false);
   const [error, setError] = useState<string>();
@@ -99,13 +101,13 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
     setSending(true);
     setError(undefined);
     setDraft(draftKey, "");
-    setFiles([]);
+    setFiles(draftKey, []);
     try {
       await onSend(message);
     } catch (e) {
       // Keep what was typed when it didn't go through.
       setDraft(draftKey, message.text);
-      setFiles(message.attachments);
+      setFiles(draftKey, message.attachments);
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setSending(false);
@@ -114,9 +116,10 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
   };
 
   const add = async (list: FileList | File[]) => {
+    const key = draftKey;
     const next: Attachment[] = [];
     for (const f of Array.from(list)) {
-      if (files.length + next.length >= MAX_FILES) {
+      if ((useDrafts.getState().files[key]?.length ?? 0) + next.length >= MAX_FILES) {
         setError(`At most ${MAX_FILES} files a message.`);
         break;
       }
@@ -125,14 +128,9 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
         continue;
       }
       const data = await base64(f);
-      next.push({
-        name: f.name || "pasted",
-        media_type: f.type || "application/octet-stream",
-        data,
-        preview: f.type.startsWith("image/") ? URL.createObjectURL(f) : undefined,
-      });
+      next.push({ name: f.name || "pasted", media_type: f.type || "application/octet-stream", data });
     }
-    setFiles((have) => [...have, ...next]);
+    setFiles(key, (have) => [...have, ...next]);
   };
 
   const replace = (next: string, at = next.length) => {
@@ -195,8 +193,8 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
               <div className="flex flex-wrap gap-1.5 px-3 pt-3">
                 {files.map((f, i) => (
                   <span key={`${f.name}-${i}`} className="group/file relative">
-                    {f.preview ? (
-                      <img src={f.preview} alt={f.name} className="size-14 rounded-lg border border-border/70 object-cover" />
+                    {f.media_type.startsWith("image/") ? (
+                      <img src={`data:${f.media_type};base64,${f.data}`} alt={f.name} className="size-14 rounded-lg border border-border/70 object-cover" />
                     ) : (
                       <span className="flex h-14 max-w-48 items-center gap-2 rounded-lg border border-border/70 bg-background/60 px-2.5 text-xs">
                         <FileIcon className="size-4 shrink-0 text-muted-foreground" />
@@ -206,7 +204,7 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
                     <button
                       type="button"
                       aria-label={`Remove ${f.name}`}
-                      onClick={() => setFiles((have) => have.filter((_, j) => j !== i))}
+                      onClick={() => setFiles(draftKey, (have) => have.filter((_, j) => j !== i))}
                       className="absolute -top-1.5 -right-1.5 flex size-5 items-center justify-center rounded-full border bg-popover text-muted-foreground opacity-0 shadow-sm transition-opacity group-hover/file:opacity-100 hover:text-foreground focus-visible:opacity-100"
                     >
                       <XIcon className="size-3" />
