@@ -8553,6 +8553,38 @@
         ]
       }
     },
+    "/v1/threads/defaults": {
+      "get": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "What a new thread gets unless it asks otherwise: `[threads] default_access`.",
+        "operationId": "thread_defaults",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadDefaults"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
     "/v1/threads/{id}": {
       "get": {
         "tags": [
@@ -8603,7 +8635,7 @@
         "tags": [
           "threads"
         ],
-        "summary": "Rename a thread.",
+        "summary": "Rename a thread, or switch its access mode (§15.3): its next tool call\ngoes by the new mode, and one waiting on an approval still waits.",
         "operationId": "update_thread",
         "parameters": [
           {
@@ -8657,6 +8689,15 @@
           },
           "422": {
             "description": "A blank or overlong title",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
             "content": {
               "application/json": {
                 "schema": {
@@ -14573,6 +14614,19 @@
           "full"
         ]
       },
+      "ThreadDefaults": {
+        "type": "object",
+        "description": "What a new thread gets unless it asks otherwise.",
+        "required": [
+          "access"
+        ],
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/ThreadAccess",
+            "description": "`[threads] default_access`."
+          }
+        }
+      },
       "ThreadDetail": {
         "type": "object",
         "description": "A thread with its live state.",
@@ -14790,6 +14844,17 @@
         "type": "object",
         "description": "What `PATCH /v1/threads/{id}` changes; what's left out stays as it is.",
         "properties": {
+          "access": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ThreadAccess",
+                "description": "The thread's next tool call goes by it; one waiting on an approval\nstill waits for its decision."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "title": {
             "type": [
               "string",

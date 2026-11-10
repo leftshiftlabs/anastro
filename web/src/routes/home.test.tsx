@@ -2,7 +2,7 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { expect, test } from "vitest";
 import { useDrafts } from "@/lib/drafts";
 import { useUi } from "@/lib/store";
-import { fakeApi, renderApp, signedIn } from "@/test/fake-api";
+import { choose, fakeApi, renderApp, signedIn, thread } from "@/test/fake-api";
 
 const docs = { id: "p3", org_id: "o1", name: "docs", created_at: "2026-01-01T00:00:00Z" };
 
@@ -16,6 +16,25 @@ test("with no thread open, it asks you to pick one; with no project, to add one"
   fakeApi({ ...signedIn, "GET /v1/projects": [] });
   renderApp("/");
   expect(await screen.findByText("Add a project to start")).toBeInTheDocument();
+});
+
+test("a new thread shows the cluster's default access, and asks for the mode you pick", async () => {
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/threads/defaults": { access: "full" },
+    "POST /v1/threads": thread({ id: "t9" }),
+    "GET /v1/threads/:id": thread({ id: "t9" }),
+    "GET /v1/threads/:id/entries": { entries: [], next_before: null },
+  });
+  renderApp("/projects/p1");
+  await waitFor(() => expect(screen.getByRole("combobox", { name: "Access mode" })).toHaveTextContent("Full access"));
+  await choose("Access mode", /^Supervised/);
+  expect(screen.getByRole("combobox", { name: "Access mode" })).toHaveTextContent("Supervised");
+  const box = screen.getByRole("textbox", { name: "Message" });
+  fireEvent.change(box, { target: { value: "look but don't touch" } });
+  fireEvent.keyDown(box, { key: "Enter" });
+  await waitFor(() => expect(api.find("POST", "/v1/threads")).toHaveLength(1));
+  expect(api.find("POST", "/v1/threads")[0].body).toMatchObject({ message: "look but don't touch", access: "supervised" });
 });
 
 test("the new thread's headline picks its project, and the draft goes along", async () => {

@@ -53,6 +53,13 @@ pub enum ThreadCmd {
     },
     /// Give it a new title.
     Rename { thread: Uuid, title: String },
+    /// Switch it between supervised and full access: its next tool call
+    /// goes by the new mode.
+    Access {
+        thread: Uuid,
+        #[arg(value_enum)]
+        access: Access,
+    },
     /// Send a message: it starts work if the thread is idle, and runs after
     /// the current work otherwise.
     Send { thread: Uuid, message: String },
@@ -393,6 +400,26 @@ pub async fn run(session: &Session, cmd: ThreadCmd) -> anyhow::Result<ExitCode> 
                 )
                 .await?;
             println!("{}", d.thread.title);
+        }
+        ThreadCmd::Access { thread, access } => {
+            let access = match access {
+                Access::Full => ThreadAccess::Full,
+                Access::Supervised => ThreadAccess::Supervised,
+            };
+            let d: ThreadDetail = session
+                .call(
+                    None,
+                    Method::PATCH,
+                    &format!("/v1/threads/{thread}"),
+                    Some(&json!({ "access": access })),
+                )
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_value(d.thread.access)?
+                    .as_str()
+                    .unwrap_or("")
+            );
         }
         ThreadCmd::Send { thread, message } => {
             let s: Submitted = session

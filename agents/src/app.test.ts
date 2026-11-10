@@ -25,6 +25,7 @@ test("every route is in the OpenAPI document", () => {
     "/threads/{id}/approvals/{approval}",
     "/threads/{id}/rollback",
     "/threads/{id}/fork",
+    "/threads/{id}/access",
     "/threads/{id}/queue/{queued}",
     "/threads/{id}/queue/{queued}/steer",
     "/threads/{id}/entries",

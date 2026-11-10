@@ -1,8 +1,10 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
 import { api, call } from "@/api/client";
+import { threadDefaultsQuery } from "@/api/queries";
 import type { Project } from "@/api/types";
+import { type Access, AccessPicker } from "@/components/chat/access-picker";
 import { ChatDropZone, Composer, type Message } from "@/components/chat/composer";
 import { InlineButton } from "@/components/ui/button";
 import {
@@ -124,6 +126,9 @@ export function NewThread({ project }: { project: Project }) {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const [model, setModel] = useState<string | null>(null);
+  // Until you pick one, the cluster's default, which a new thread gets without asking.
+  const defaults = useQuery(threadDefaultsQuery);
+  const [access, setAccess] = useState<Access | null>(null);
   const start = async (m: Message) => {
     const t = await call(
       api.POST("/v1/threads", {
@@ -132,6 +137,7 @@ export function NewThread({ project }: { project: Project }) {
           title: (m.text.split("\n")[0] || m.attachments[0]?.name || "New thread").slice(0, 80),
           message: m.text,
           ...(m.model ? { model: m.model } : {}),
+          ...(access ? { access } : {}),
           ...(m.attachments.length ? { attachments: m.attachments.map(({ name, media_type, data }) => ({ name, media_type, data })) } : {}),
         },
       }),
@@ -161,6 +167,7 @@ export function NewThread({ project }: { project: Project }) {
             model={model}
             onModel={setModel}
             onSend={start}
+            footer={<AccessPicker access={access ?? defaults.data?.access ?? "supervised"} onAccess={setAccess} />}
           />
         </div>
       </ChatDropZone>

@@ -142,6 +142,16 @@ pub struct CreateThread {
 pub struct UpdateThread {
     /// One line, at most 200 characters.
     pub title: Option<String>,
+    /// The thread's next tool call goes by it; one waiting on an approval
+    /// still waits for its decision.
+    pub access: Option<ThreadAccess>,
+}
+
+/// What a new thread gets unless it asks otherwise.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ThreadDefaults {
+    /// `[threads] default_access`.
+    pub access: ThreadAccess,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

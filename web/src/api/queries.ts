@@ -48,6 +48,13 @@ export const threadsQuery = (project: string) =>
     refetchInterval: 15_000,
   });
 
+/** What a new thread gets unless it asks otherwise: `[threads] default_access`. */
+export const threadDefaultsQuery = queryOptions({
+  queryKey: ["thread-defaults"],
+  queryFn: () => call(api.GET("/v1/threads/defaults")),
+  staleTime: Infinity,
+});
+
 export const threadQuery = (id: string) =>
   queryOptions({
     queryKey: ["thread", id],

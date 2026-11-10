@@ -742,6 +742,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"test_inference_account", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("thread_defaults:authenticated")
+permit (principal, action == Action::"thread_defaults", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("thread_entries:project:viewer")
 permit (principal, action == Action::"thread_entries", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };

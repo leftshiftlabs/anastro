@@ -1,4 +1,5 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { Approval } from "@/api/types";
 import { useDrafts } from "@/lib/drafts";
@@ -444,6 +445,22 @@ test("double-clicking the title, or Rename thread, renames it: Enter saves, Esca
   await waitFor(() => expect(api.find("PATCH", "/v1/threads/t1")).toHaveLength(1));
   expect(api.find("PATCH", "/v1/threads/t1")[0].body).toEqual({ title: "Auth flake, found" });
   expect(await screen.findByRole("button", { name: "Thread actions for Auth flake, found" })).toBeInTheDocument();
+});
+
+test("the composer's access mode switches the thread between supervised and full access; ⌘⇧A opens it", async () => {
+  const api = setup("idle", [machine()], {
+    "PATCH /v1/threads/:id": (c: { body: { access: "full" | "supervised" } }) => thread({ access: c.body.access }),
+  });
+  renderApp("/projects/p1/threads/t1");
+  const trigger = await screen.findByRole("combobox", { name: "Access mode" });
+  expect(trigger).toHaveTextContent("Supervised");
+  fireEvent.keyDown(window, { code: "KeyA", key: "A", metaKey: true, ctrlKey: true, shiftKey: true });
+  const full = await screen.findByRole("option", { name: /Full access/ });
+  expect(full).toHaveTextContent("Allow commands and machine changes without prompts.");
+  await userEvent.setup().click(full);
+  await waitFor(() => expect(api.find("PATCH", "/v1/threads/t1")).toHaveLength(1));
+  expect(api.find("PATCH", "/v1/threads/t1")[0].body).toEqual({ access: "full" });
+  await waitFor(() => expect(screen.getByRole("combobox", { name: "Access mode" })).toHaveTextContent("Full access"));
 });
 
 test("a failed run says why at the top of the chat until dismissed", async () => {

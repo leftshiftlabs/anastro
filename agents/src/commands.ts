@@ -15,6 +15,7 @@ export type Command =
   | { op: "rollback"; thread: string; args: Parameters<Host["rollback"]>[1] }
   | { op: "withdraw"; thread: string; queued: number }
   | { op: "steer_queued"; thread: string; queued: number }
+  | { op: "set_access"; thread: string; access: Parameters<Host["setAccess"]>[1] }
   | { op: "fork"; thread: string; args: Parameters<Host["fork"]>[1] };
 
 const CHANNEL = "anastro_agents";
@@ -38,6 +39,8 @@ export function run(host: Host, c: Command): Promise<unknown> {
       return host.withdraw(c.thread, c.queued);
     case "steer_queued":
       return host.steerQueued(c.thread, c.queued);
+    case "set_access":
+      return host.setAccess(c.thread, c.access);
     case "fork":
       return host.fork(c.thread, c.args);
   }

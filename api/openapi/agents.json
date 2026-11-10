@@ -431,6 +431,21 @@
           "thread_id"
         ]
       },
+      "AgentsSetAccess": {
+        "type": "object",
+        "properties": {
+          "access": {
+            "type": "string",
+            "enum": [
+              "supervised",
+              "full"
+            ]
+          }
+        },
+        "required": [
+          "access"
+        ]
+      },
       "AgentsEntriesPage": {
         "type": "object",
         "properties": {
@@ -1128,6 +1143,88 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/AgentsFork"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsThreadState"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such thread",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicts with the thread's state",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/threads/{id}/access": {
+      "post": {
+        "operationId": "set_access",
+        "summary": "Switch between supervised and full access; the next tool call goes by it",
+        "tags": [
+          "threads"
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentsSetAccess"
               }
             }
           }

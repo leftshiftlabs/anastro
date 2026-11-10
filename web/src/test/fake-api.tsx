@@ -94,7 +94,7 @@ export function renderApp(path: string) {
 }
 
 /** Pick an option of a Base UI select by the select's label. */
-export async function choose(name: string, option: string) {
+export async function choose(name: string, option: string | RegExp) {
   const user = userEvent.setup();
   await user.click(await screen.findByRole("combobox", { name }));
   await user.click(await screen.findByRole("option", { name: option }));

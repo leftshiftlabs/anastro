@@ -12,8 +12,8 @@ use anastro_api_types::Problem;
 use anastro_api_types::threads::{
     Approval, ApprovalStatus, Attachment, AttachmentName, Branch, CreateThread, DecideApproval,
     Decision, Fork, Forked, MachineAction, MachineAtEntry, QueuedMessage, Rollback, RolledBack,
-    SendMessage, Steer, SteerMode, Submitted, Thread, ThreadAccess, ThreadDetail, ThreadEntries,
-    ThreadEntry, ThreadStatus, ThreadToken, UpdateThread,
+    SendMessage, Steer, SteerMode, Submitted, Thread, ThreadAccess, ThreadDefaults, ThreadDetail,
+    ThreadEntries, ThreadEntry, ThreadStatus, ThreadToken, UpdateThread,
 };
 use anastro_db::machines as db_machines;
 use anastro_db::threads::{self as db_threads, NewThread};
@@ -37,6 +37,7 @@ use crate::{ApiError, AppState};
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(create_thread, list_threads))
+        .routes(routes!(thread_defaults))
         .routes(routes!(get_thread, update_thread))
         .routes(routes!(archive_thread))
         .routes(routes!(send_message))
@@ -505,10 +506,7 @@ async fn create_thread(
             project_id: req.project,
             title: req.title.trim(),
             user,
-            access: match access {
-                ThreadAccess::Full => "full",
-                ThreadAccess::Supervised => "supervised",
-            },
+            access: access_name(access),
             model: model.as_deref(),
             forked_from: None,
         },
@@ -612,7 +610,30 @@ fn title(t: &str) -> Result<&str, ApiError> {
     Ok(t)
 }
 
-/// Rename a thread.
+fn access_name(a: ThreadAccess) -> &'static str {
+    match a {
+        ThreadAccess::Full => "full",
+        ThreadAccess::Supervised => "supervised",
+    }
+}
+
+/// What a new thread gets unless it asks otherwise: `[threads] default_access`.
+#[utoipa::path(
+    get,
+    path = "/v1/threads/defaults",
+    tag = "threads",
+    operation_id = "thread_defaults",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    responses((status = 200, body = ThreadDefaults), (status = 503, body = Problem))
+)]
+async fn thread_defaults(State(state): State<AppState>) -> Result<Json<ThreadDefaults>, ApiError> {
+    Ok(Json(ThreadDefaults {
+        access: sidecar(&state)?.default_access,
+    }))
+}
+
+/// Rename a thread, or switch its access mode (§15.3): its next tool call
+/// goes by the new mode, and one waiting on an approval still waits.
 #[utoipa::path(
     patch,
     path = "/v1/threads/{id}",
@@ -629,6 +650,7 @@ fn title(t: &str) -> Result<&str, ApiError> {
         (status = 404, body = Problem),
         (status = 409, description = "Archived", body = Problem),
         (status = 422, description = "A blank or overlong title", body = Problem),
+        (status = 503, body = Problem),
     )
 )]
 async fn update_thread(
@@ -643,16 +665,39 @@ async fn update_thread(
     if t.archived_at.is_some() {
         return Err(archived());
     }
-    if let Some(new) = &req.title
-        && !db_threads::rename(db, id, title(new)?, user).await?
+    let new_title = req.title.as_deref().map(title).transpose()?;
+    let mut live = None;
+    if let Some(access) = req.access {
+        // The sidecar first: the mode is what its tool calls go by.
+        let s = sidecar(&state)?
+            .client
+            .set_access(
+                &id,
+                &agents::SetAccess {
+                    access: match access {
+                        ThreadAccess::Full => agents::SetAccessAccess::Full,
+                        ThreadAccess::Supervised => agents::SetAccessAccess::Supervised,
+                    },
+                },
+            )
+            .await
+            .map_err(from_agents)?;
+        live = Some(s);
+        if !db_threads::set_access(db, id, access_name(access), user).await? {
+            return Err(archived());
+        }
+    }
+    if let Some(new) = new_title
+        && !db_threads::rename(db, id, new, user).await?
     {
         return Err(archived());
     }
     let t = db_threads::get(db, id).await?.expect("still there");
-    let live = match &state.agents {
-        Some(a) => a.client.thread_state(&id).await.ok(),
-        None => None,
-    };
+    if live.is_none()
+        && let Some(a) = &state.agents
+    {
+        live = a.client.thread_state(&id).await.ok();
+    }
     Ok(Json(detail(&t, live)))
 }
 

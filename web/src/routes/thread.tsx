@@ -23,6 +23,7 @@ import { useMachineAction } from "@/api/machines";
 import { entriesQuery, machinesQuery, projectsQuery, threadQuery } from "@/api/queries";
 import { entryId, loadOlder, useThreadEvents } from "@/api/threads";
 import type { Approval, Branch, Machine, QueuedMessage, ThreadDetail } from "@/api/types";
+import { type Access, AccessPicker } from "@/components/chat/access-picker";
 import { ChatDropZone, Composer, type Message } from "@/components/chat/composer";
 import { ThreadFindBar } from "@/components/chat/thread-find-bar";
 import { ApprovalCard, Timeline, type TimelineHandle } from "@/components/chat/timeline";
@@ -185,13 +186,13 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     onError: failed("Forking"),
   });
   const update = useMutation({
-    mutationFn: (body: { title?: string }) =>
+    mutationFn: (body: { title?: string; access?: Access }) =>
       call(api.PATCH("/v1/threads/{id}", { params: { path: { id: threadId } }, body })),
     onSuccess: (d) => {
       qc.setQueryData(["thread", threadId], d);
       void qc.invalidateQueries({ queryKey: ["threads"] });
     },
-    onError: failed("Renaming the thread"),
+    onError: (e: Error, body) => notify(`${body.access ? "Changing the access mode" : "Renaming the thread"}: ${e.message}`),
   });
   const control = useMutation({
     mutationFn: (op: "abort" | "retry" | "archive"): Promise<unknown> => {
@@ -385,11 +386,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
             onStop={() => control.mutate("abort")}
             history={history}
             onPageScroll={(key) => timeline.current?.page(key)}
-            footer={
-              <span className="px-1.5 text-xs text-muted-foreground" title="What the thread may do without asking (§14.4)">
-                {t.access === "full" ? "Full access" : "Supervised"}
-              </span>
-            }
+            footer={<AccessPicker access={t.access} onAccess={(access) => access !== t.access && update.mutate({ access })} />}
           />
         )}
       </ChatDropZone>

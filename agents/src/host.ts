@@ -582,6 +582,15 @@ export class Host {
     return { submission_id: submission.id };
   }
 
+  /** Switch between supervised and full access: the thread's next tool call goes by it. Calls waiting on an approval still wait. */
+  async setAccess(thread: string, access: Access): Promise<ThreadState> {
+    const { session, row } = await this.sessionOf(thread);
+    this.notArchived(row);
+    row.access = access;
+    await this.opts.sql`update pi.threads set access = ${access}, updated_at = now() where thread_id = ${thread}`;
+    return this.refresh(session, thread);
+  }
+
   /** Withdraw a queued message; one that has started is a conflict. */
   async withdraw(thread: string, id: number): Promise<ThreadState> {
     const { session, row } = await this.sessionOf(thread);

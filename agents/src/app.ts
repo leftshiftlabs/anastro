@@ -113,6 +113,8 @@ const Fork = z
   .object({ at_entry: z.number().int(), thread_id: z.string().uuid(), model: z.string().optional() })
   .openapi("AgentsFork");
 
+const SetAccess = z.object({ access: z.enum(["supervised", "full"]) }).openapi("AgentsSetAccess");
+
 const Entry = z
   .object({
     conversation_id: z.number().int(),
@@ -227,6 +229,14 @@ const routes = {
   ),
   rollback: postWith("/threads/{id}/rollback", "rollback", "Roll the log back to an entry (§14.7)", ThreadId, Rollback, RollbackState),
   fork: postWith("/threads/{id}/fork", "fork", "A new thread from this one's log up to an entry (§14.7)", ThreadId, Fork, State),
+  setAccess: postWith(
+    "/threads/{id}/access",
+    "set_access",
+    "Switch between supervised and full access; the next tool call goes by it",
+    ThreadId,
+    SetAccess,
+    State,
+  ),
   withdraw: createRoute({
     method: "delete",
     path: "/threads/{id}/queue/{queued}",
@@ -342,6 +352,10 @@ export function createApp(host?: Host, commands?: Commands) {
       200,
     ),
   );
+  app.openapi(routes.setAccess, async (c) => {
+    const { access } = c.req.valid("json");
+    return c.json(stateOut((await dispatch.dispatch({ op: "set_access", thread: c.req.valid("param").id, access })) as ThreadState), 200);
+  });
   app.openapi(routes.withdraw, async (c) => {
     const { id, queued } = c.req.valid("param");
     return c.json(stateOut((await dispatch.dispatch({ op: "withdraw", thread: id, queued })) as ThreadState), 200);

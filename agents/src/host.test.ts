@@ -240,6 +240,42 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect(await kinds(h, thread)).toEqual(["pi.user", "pi.assistant", "pi.tool-result", "pi.assistant"]);
   });
 
+  it("switches access mode, and the next tool call goes by it", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const box = { id: crypto.randomUUID(), name: "box", project: PROJECT, state: "running", thread };
+    fake.machines.set(box.id, box);
+    const h = host(
+      fake,
+      new Map([
+        [
+          thread,
+          [
+            fauxAssistantMessage(fauxToolCall("bash", { machine: box.id, command: "make" }), { stopReason: "toolUse" }),
+            fauxAssistantMessage(fauxToolCall("bash", { machine: box.id, command: "make install" }), { stopReason: "toolUse" }),
+            fauxAssistantMessage("installed"),
+          ],
+        ],
+      ]),
+    );
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full" });
+    expect((await h.setAccess(thread, "supervised")).status).toBe("idle");
+    const [stored] = await db.sql<{ access: string }[]>`select access from pi.threads where thread_id = ${thread}`;
+    expect(stored!.access).toBe("supervised");
+    await h.submit(thread, { message: "build and install", mode: "queue" });
+    const waiting = await until(async () => {
+      const s = await h.state(thread);
+      return s.status === "waiting" ? s : undefined;
+    }, "an approval");
+    expect(fake.executions).toBe(0);
+    // The call already waiting still waits for its decision; the next one doesn't ask.
+    expect((await h.setAccess(thread, "full")).pending_approvals).toHaveLength(1);
+    await h.decide(thread, waiting.pending_approvals[0]!.id, { decision: "approved", decided_by: "user:alice" });
+    await settled(h, thread);
+    expect(fake.executions).toBe(2);
+    expect((await kinds(h, thread)).filter((k) => k === "anastro.approval")).toHaveLength(1);
+  });
+
   it("rolls back to an entry, keeping the rest as a side branch, and rolls forward", async () => {
     const thread = crypto.randomUUID();
     const h = host(new FakeAnastrod(), new Map([[thread, [fauxAssistantMessage("one"), fauxAssistantMessage("two"), fauxAssistantMessage("three")]]]));

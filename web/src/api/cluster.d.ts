@@ -2515,6 +2515,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/threads/defaults": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** What a new thread gets unless it asks otherwise: `[threads] default_access`. */
+        get: operations["thread_defaults"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/threads/{id}": {
         parameters: {
             query?: never;
@@ -2529,7 +2546,10 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        /** Rename a thread. */
+        /**
+         * Rename a thread, or switch its access mode (§15.3): its next tool call
+         *     goes by the new mode, and one waiting on an approval still waits.
+         */
         patch: operations["update_thread"];
         trace?: never;
     };
@@ -4602,6 +4622,11 @@ export interface components {
         };
         /** @enum {string} */
         ThreadAccess: "supervised" | "full";
+        /** @description What a new thread gets unless it asks otherwise. */
+        ThreadDefaults: {
+            /** @description `[threads] default_access`. */
+            access: components["schemas"]["ThreadAccess"];
+        };
         /** @description A thread with its live state. */
         ThreadDetail: {
             /** @description Branches rollbacks left behind, oldest first (§14.7). */
@@ -4673,6 +4698,7 @@ export interface components {
         };
         /** @description What `PATCH /v1/threads/{id}` changes; what's left out stays as it is. */
         UpdateThread: {
+            access?: components["schemas"]["ThreadAccess"] | null;
             /** @description One line, at most 200 characters. */
             title?: string | null;
         };
@@ -10493,6 +10519,33 @@ export interface operations {
             };
         };
     };
+    thread_defaults: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadDefaults"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     get_thread: {
         parameters: {
             query?: never;
@@ -10564,6 +10617,14 @@ export interface operations {
             };
             /** @description A blank or overlong title */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

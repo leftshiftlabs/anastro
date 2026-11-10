@@ -218,6 +218,37 @@ pub async fn rename(db: &Db, id: Uuid, title: &str, by: Uuid) -> Result<bool, sq
     Ok(true)
 }
 
+/// Switch a thread between `supervised` and `full` access (§15.3). False if
+/// it's archived (or gone).
+pub async fn set_access(db: &Db, id: Uuid, access: &str, by: Uuid) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let row: Option<(String, Uuid, Uuid)> = sqlx::query_as(
+        "update threads.threads t set access = $2 \
+         from threads.threads old join auth.projects p on p.id = old.project_id \
+         where t.id = $1 and old.id = t.id and t.archived_at is null \
+         returning old.access, t.project_id, p.org_id",
+    )
+    .bind(id)
+    .bind(access)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((previous, project, org)) = row else {
+        return Ok(false);
+    };
+    if previous != access {
+        emit_event(
+            &mut *tx,
+            "thread.access_changed",
+            &format!("thread:{id}"),
+            serde_json::json!({ "org": org, "project": project, "by": by, "access": access, "previous": previous }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// The model the thread asks the gateway for from now on.
 pub async fn set_model(db: &Db, id: Uuid, model: &str) -> Result<(), sqlx::Error> {
     let mut conn = db.write().await?;

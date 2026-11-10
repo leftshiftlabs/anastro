@@ -178,6 +178,15 @@ async fn sidecar(fake: Shared) -> String {
             ),
         )
         .route(
+            "/threads/{id}/access",
+            post(
+                |State(f): State<Shared>, Path(id): Path<Uuid>, Json(b): Json<Value>| async move {
+                    record(&f, "set_access", b);
+                    Json(state_of(id, 1, &[]))
+                },
+            ),
+        )
+        .route(
             "/threads/{id}/queue/{queued}/steer",
             post(
                 |State(f): State<Shared>, Path((_, queued)): Path<(Uuid, i64)>| async move {
@@ -1024,4 +1033,75 @@ async fn editors_rename_threads_and_it_is_recorded(pool: PgPool) {
         )
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn editors_switch_a_threads_access_mode(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (vic, vic_id) = person(&pool, "vic").await;
+    let p = project(&pool, &[(alice_id, "editor"), (vic_id, "viewer")]).await;
+
+    let (status, defaults) = api
+        .call(Method::GET, "/v1/threads/defaults", vic.clone(), None)
+        .await;
+    assert_eq!(
+        (status, defaults),
+        (StatusCode::OK, json!({ "access": "supervised" }))
+    );
+    assert_eq!(
+        api.call(Method::GET, "/v1/threads/defaults", Who::Nobody, None)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let (_, body) = api
+        .call(
+            Method::POST,
+            "/v1/threads",
+            alice.clone(),
+            Some(json!({ "project": p })),
+        )
+        .await;
+    let id = body["thread"]["id"].as_str().unwrap().to_owned();
+    let path = format!("/v1/threads/{id}");
+    let full = json!({ "access": "full" });
+    assert_eq!(
+        api.call(Method::PATCH, &path, vic, Some(full.clone()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, got) = api
+        .call(Method::PATCH, &path, alice.clone(), Some(full))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["thread"]["access"], "full");
+    assert_eq!(api.calls("set_access"), [json!({ "access": "full" })]);
+    let (_, got) = api.call(Method::GET, &path, alice.clone(), None).await;
+    assert_eq!(got["thread"]["access"], "full");
+
+    // A bad title changes nothing, the mode included.
+    let (status, _) = api
+        .call(
+            Method::PATCH,
+            &path,
+            alice.clone(),
+            Some(json!({ "access": "supervised", "title": "" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(api.calls("set_access").len(), 1);
+
+    let (event,): (Value,) = sqlx::query_as(
+        "select payload from core.events where type = 'thread.access_changed' and subject = $1",
+    )
+    .bind(format!("thread:{id}"))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(event["by"], json!(alice_id));
+    assert_eq!(event["access"], "full");
+    assert_eq!(event["previous"], "supervised");
 }
