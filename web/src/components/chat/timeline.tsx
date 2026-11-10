@@ -10,6 +10,7 @@ import {
   FileIcon,
   GitCommitHorizontalIcon,
   GitForkIcon,
+  HammerIcon,
   HexagonIcon,
   ListIcon,
   PauseIcon,
@@ -23,7 +24,7 @@ import type { Approval } from "@/api/types";
 import type { TurnChange } from "@/lib/diff-scopes";
 import { type AttachedFile, bashDetails, type ToolCall } from "@/lib/entries";
 import { fullStamp, stamp } from "@/lib/format";
-import { at, type Row, summary, type TurnFold, turnAnswers, turnFolds, type WorkEntry, failed } from "@/lib/turns";
+import { at, type Row, summary, summaryKind, type TurnFold, turnAnswers, turnFolds, type WorkEntry, failed } from "@/lib/turns";
 import { cn } from "@/lib/utils";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -31,7 +32,7 @@ import { ChangedFiles } from "./changed-files";
 import { ExpandedImageDialog, type ExpandedImages } from "./expanded-image-dialog";
 import { Markdown } from "./markdown";
 import { Minimap, type MinimapItem } from "./minimap";
-import { WorkLogButton, WorkLogDetails, WorkLogList, WorkLogRow } from "./work-log";
+import { WorkLogButton, WorkLogDetails, WorkLogList, WorkLogRow, WorkLogScroller } from "./work-log";
 
 export type EntryActions = {
   rollback?(entry: number): void;
@@ -480,17 +481,22 @@ function WorkGroup({ row, openDiff }: { row: Extract<Row, { kind: "work" }>; ope
   const fold = row.entries.length > 1 && !row.live;
   const open = expanded ?? !fold;
   const anyFailed = row.entries.some(failed);
+  const kind = summaryKind(row.entries);
+  const Icon = kind === "reasoning" ? BrainIcon : kind === "mixed" ? HammerIcon : (toolIcons[kind] ?? WrenchIcon);
+  const list = (
+    <WorkLogList>
+      {row.entries.map((e, i) => (
+        <WorkEntryRow key={e.id} entry={e} live={row.live && i === row.entries.length - 1} openDiff={openDiff} />
+      ))}
+    </WorkLogList>
+  );
   return (
     <section aria-label="Activity" className="px-0.5">
       {fold && (
         <WorkLogButton
           aria-expanded={open}
           onClick={() => setExpanded(!open)}
-          icon={(() => {
-            const first = row.entries.find((e) => e.kind === "tool");
-            const Icon = first?.kind === "tool" ? (toolIcons[first.call.name] ?? WrenchIcon) : BrainIcon;
-            return <Icon className="size-4 stroke-2 text-icon-muted" />;
-          })()}
+          icon={<Icon className="size-4 stroke-2 text-icon-muted" />}
           label={
             <span className="flex items-center gap-1.5">
               <span className="truncate">{summary(row.entries)}</span>
@@ -500,15 +506,7 @@ function WorkGroup({ row, openDiff }: { row: Extract<Row, { kind: "work" }>; ope
           trailing={<RowStamp at={at(row.entries[0])} />}
         />
       )}
-      {open && (
-        <div className={cn(fold && "ms-3 border-s border-border/60 ps-2")}>
-          <WorkLogList>
-            {row.entries.map((e, i) => (
-              <WorkEntryRow key={e.id} entry={e} live={row.live && i === row.entries.length - 1} openDiff={openDiff} />
-            ))}
-          </WorkLogList>
-        </div>
-      )}
+      {open && (fold ? <WorkLogScroller>{list}</WorkLogScroller> : list)}
     </section>
   );
 }

@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { Item, ToolCall } from "./entries";
-import { rows, summary, turnFolds, type WorkEntry } from "./turns";
+import { rows, summary, summaryKind, turnFolds, type WorkEntry } from "./turns";
 
 const bash = (id: string, command: string, done = true): ToolCall => ({
   callId: id,
@@ -36,9 +36,22 @@ test("the last group is live while the thread works", () => {
 
 test("a folded group says what it did", () => {
   const tool = (name: string): WorkEntry => ({ kind: "tool", id: name, entry: 0, call: { callId: name, name, args: {} } });
+  const thought: WorkEntry = { kind: "thinking", id: "t", entry: 0, text: "", live: false };
   expect(summary([tool("bash"), tool("bash"), tool("bash")])).toBe("Ran 3 commands");
-  expect(summary([tool("machine_create"), tool("bash")])).toBe("Created a machine, ran a command");
-  expect(summary([{ kind: "thinking", id: "t", entry: 0, text: "", live: false }])).toBe("Thought");
+  expect(summary([thought, tool("machine_create"), tool("bash")])).toBe("Created 1 machine and ran 1 command");
+  // The two that matter most, in order, then the rest.
+  expect(summary([tool("machine_list"), tool("bash"), tool("fs_checkpoint"), tool("web_fetch")])).toBe(
+    "Ran 1 command, made 1 checkpoint, and performed 2 other actions",
+  );
+  expect(summary([tool("machine_list"), tool("machine_list")])).toBe("Listed machines 2 times");
+  expect(summary([thought])).toBe("Thought");
+  expect(summary([thought, thought])).toBe("Thought (×2)");
+  expect([[thought], [tool("bash"), tool("bash")], [tool("bash"), tool("fs_diff")], [tool("web_fetch")]].map(summaryKind)).toEqual([
+    "reasoning",
+    "bash",
+    "mixed",
+    "other",
+  ]);
 });
 
 const turn = (id: number, extra: Partial<Extract<Item, { kind: "assistant" }>> = {}): Item[] => [

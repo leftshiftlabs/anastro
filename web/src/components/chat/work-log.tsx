@@ -1,12 +1,15 @@
 import {
   createContext,
   use,
+  useEffect,
   useLayoutEffect,
   useRef,
+  useState,
   type ComponentProps,
   type ReactNode,
 } from "react";
 import { cn } from "@/lib/utils";
+import { getVirtualizedScrollFadeClassName } from "../ui/scroll-area";
 
 const GroupedRows = createContext(false);
 
@@ -120,6 +123,64 @@ export function WorkLogRow({
   return (
     <div {...rowProps} className={className}>
       <WorkLogLine icon={icon} label={label} trailing={trailing} wrapLabel={wrapLabel} />
+      {children}
+    </div>
+  );
+}
+
+const ROW_PX = 24;
+
+/**
+ * An open group's entries (T3 Code's ExpandedWorkGroupEntries, not
+ * virtualized): at most min(18rem, 50dvh) tall, plus what its open rows add,
+ * fading where it scrolls past an edge. `follow`: it's live, so it keeps to
+ * the newest while you're at the end.
+ */
+export function WorkLogScroller({ follow = false, children }: { follow?: boolean; children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const atEnd = useRef(follow);
+  const [fades, setFades] = useState({ top: false, bottom: false });
+  const [grown, setGrown] = useState(0);
+  const measure = () => {
+    const el = ref.current;
+    if (!el) return;
+    const top = el.scrollTop > 1;
+    const bottom = el.scrollHeight - el.clientHeight - el.scrollTop > 1;
+    setFades((f) => (f.top === top && f.bottom === bottom ? f : { top, bottom }));
+    let extra = 0;
+    for (const row of el.querySelectorAll<HTMLElement>('[aria-expanded="true"]')) extra += Math.max(0, row.offsetHeight - ROW_PX);
+    setGrown(extra);
+  };
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (el && follow && atEnd.current) el.scrollTop = el.scrollHeight;
+    measure();
+  });
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => measure());
+    observer.observe(el);
+    if (el.firstElementChild) observer.observe(el.firstElementChild);
+    return () => observer.disconnect();
+  }, []);
+  return (
+    <div
+      ref={ref}
+      role="region"
+      aria-label="Tool calls"
+      tabIndex={0}
+      onScroll={(event) => {
+        const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
+        atEnd.current = scrollHeight - scrollTop - clientHeight <= LIVE_EDGE_PX;
+        measure();
+      }}
+      style={{ maxHeight: `calc(min(18rem, 50dvh) + ${grown}px)` }}
+      className={cn(
+        "scroll-py-6 overflow-x-hidden overflow-y-auto rounded-md [scrollbar-gutter:stable] focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:outline-none focus-visible:ring-inset",
+        getVirtualizedScrollFadeClassName(fades),
+      )}
+    >
       {children}
     </div>
   );

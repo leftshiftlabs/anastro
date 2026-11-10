@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, test, vi } from "vitest";
 import { machineDiffQuery } from "@/api/queries";
@@ -41,7 +41,7 @@ test("user rows, answers, work rows and folds say when they happened", async () 
     { kind: "text", id: "s", entry: 4, text: "streaming", streaming: true, at: t(5) },
   ]);
   for (const min of [1, 2, 3]) expect(screen.getByText(stamp(t(min)))).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: /Ran a command/ }));
+  fireEvent.click(screen.getByRole("button", { name: /Ran 1 command/ }));
   expect(screen.getAllByText(stamp(t(3)))).toHaveLength(2);
   expect(screen.getByText(stamp(t(4)))).toBeInTheDocument();
   // A streaming answer has no time yet.
@@ -112,6 +112,41 @@ test("a finished turn lists what it changed, and opens the turn's diff", async (
   expect(openTurnDiff).toHaveBeenLastCalledWith(change, "src/session.ts");
   fireEvent.click(screen.getByRole("button", { name: "Open diff" }));
   expect(openTurnDiff).toHaveBeenLastCalledWith(change, "src/auth.ts");
+});
+
+test("an open group scrolls within a capped height that grows with the rows you open", () => {
+  const second = { ...call, callId: "c2", args: { machine: "auth-repro", command: "pnpm lint" } };
+  const resized: (() => void)[] = [];
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(callback: () => void) {
+        resized.push(callback);
+      }
+      observe() {}
+      disconnect() {}
+    },
+  );
+  renderTimeline([
+    {
+      kind: "work",
+      id: "w",
+      entry: 2,
+      live: false,
+      entries: [
+        { kind: "tool", id: "t1", entry: 2, call },
+        { kind: "tool", id: "t2", entry: 2, call: second },
+      ],
+    },
+  ]);
+  fireEvent.click(screen.getByRole("button", { name: /Ran 2 commands/ }));
+  const region = screen.getByRole("region", { name: "Tool calls" });
+  expect(region.style.maxHeight).toMatch(/^calc\(0px \+ min\(18rem, 50dvh\)\)$/);
+  const row = within(region).getByRole("button", { name: "pnpm lint" });
+  vi.spyOn(row, "offsetHeight", "get").mockReturnValue(124);
+  fireEvent.click(row);
+  act(() => resized.forEach((r) => r()));
+  expect(region.style.maxHeight).toMatch(/^calc\(100px \+ min\(18rem, 50dvh\)\)$/);
 });
 
 test("a long message folds until you ask for all of it", () => {

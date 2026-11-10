@@ -66,30 +66,49 @@ export function rows(items: Item[], running: boolean): Row[] {
   return out;
 }
 
-const verbs: Record<string, [string, string]> = {
-  bash: ["Ran", "command"],
-  machine_create: ["Created", "machine"],
-  machine_list: ["Listed", "machines"],
-  fs_diff: ["Diffed", "snapshot"],
-  fs_checkpoint: ["Checkpointed", "machine"],
-};
+const of = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
-/** "Ran 3 commands, created a machine", for a folded group. */
+/** What each of our tools does, as a group's summary counts it, and how much that matters (T3 Code's tool actions). */
+const actions: Record<string, { label(n: number): string; priority: number }> = {
+  bash: { label: (n) => `Ran ${of(n, "command")}`, priority: 0 },
+  machine_create: { label: (n) => `Created ${of(n, "machine")}`, priority: 0 },
+  fs_checkpoint: { label: (n) => `Made ${of(n, "checkpoint")}`, priority: 0 },
+  fs_diff: { label: (n) => `Read ${of(n, "diff")}`, priority: 1 },
+  machine_list: { label: (n) => (n === 1 ? "Listed machines" : `Listed machines ${n} times`), priority: 1 },
+};
+const otherAction = { label: (n: number) => `Used ${of(n, "tool")}`, priority: 2 };
+
+/** A call's action: its tool's, or `other`. */
+const action =(e: Extract<WorkEntry, { kind: "tool" }>) => (e.call.name in actions ? e.call.name : "other");
+
+/** What a group did, for its icon: one action, thinking only, or a mix. */
+export function summaryKind(entries: WorkEntry[]): string {
+  const tools = entries.filter((e) => e.kind === "tool");
+  if (tools.length === 0) return "reasoning";
+  const kinds = new Set(tools.map(action));
+  return kinds.size === 1 ? [...kinds][0] : "mixed";
+}
+
+/**
+ * "Ran 3 commands and created 1 machine", for a group's header (T3 Code's
+ * summarizeToolGroup): the two actions that matter most, in the order they
+ * came, then "performed N other actions"; thoughts count only without calls.
+ */
 export function summary(entries: WorkEntry[]): string {
+  const tools = entries.filter((e) => e.kind === "tool");
+  if (tools.length === 0) return entries.length > 1 ? `Thought (×${entries.length})` : "Thought";
   const counts = new Map<string, number>();
-  let thoughts = 0;
-  for (const e of entries) {
-    if (e.kind === "thinking") thoughts++;
-    else counts.set(e.call.name, (counts.get(e.call.name) ?? 0) + 1);
-  }
-  const parts = [...counts].map(([name, n]) => {
-    const [verb, noun] = verbs[name] ?? ["Called", name.replace(/_/g, " ")];
-    if (n === 1) return `${verb} ${noun === "machines" ? "machines" : /^[aeiou]/.test(noun) ? `an ${noun}` : `a ${noun}`}`;
-    return `${verb} ${n} ${noun.endsWith("s") ? noun : `${noun}s`}`;
-  });
-  if (parts.length === 0) return thoughts > 1 ? `Thought ${thoughts} times` : "Thought";
-  const [first, ...rest] = parts;
-  return [first, ...rest.map((p) => p[0].toLowerCase() + p.slice(1))].join(", ");
+  for (const e of tools) counts.set(action(e), (counts.get(action(e)) ?? 0) + 1);
+  const groups = [...counts].map(([name, n], index) => ({ index, n, ...(actions[name] ?? otherAction) }));
+  const selected = [...groups]
+    .sort((a, b) => a.priority - b.priority || a.index - b.index)
+    .slice(0, 2)
+    .sort((a, b) => a.index - b.index);
+  const labels = selected.map((g) => g.label(g.n));
+  const rest = tools.length - selected.reduce((sum, g) => sum + g.n, 0);
+  if (rest > 0) labels.push(`Performed ${of(rest, "other action")}`);
+  const sentence = labels.map((l, i) => (i === 0 ? l : l[0].toLowerCase() + l.slice(1)));
+  return sentence.length < 3 ? sentence.join(" and ") : `${sentence.slice(0, -1).join(", ")}, and ${sentence.at(-1)}`;
 }
 
 /** When a work entry happened: a thought when its answer started, a call when the model made it. */

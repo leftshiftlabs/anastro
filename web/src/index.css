@@ -349,6 +349,23 @@
   scrollbar-color: var(--app-scrollbar-thumb) transparent;
 }
 
+/* Lists that own their scroll element can't use ScrollArea's viewport fade;
+   the scrollbar lane stays opaque (T3 Code's). */
+@utility virtualized-scroll-fade {
+  -webkit-mask-image: var(--virtualized-scroll-fade-mask), linear-gradient(black, black);
+  mask-image: var(--virtualized-scroll-fade-mask), linear-gradient(black, black);
+  -webkit-mask-position: left, right;
+  mask-position: left, right;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-size:
+    calc(100% - var(--app-scrollbar-width)) 100%,
+    var(--app-scrollbar-width) 100%;
+  mask-size:
+    calc(100% - var(--app-scrollbar-width)) 100%,
+    var(--app-scrollbar-width) 100%;
+}
+
 @layer base {
   * {
     @apply border-border;
