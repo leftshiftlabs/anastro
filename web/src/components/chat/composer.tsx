@@ -1,8 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { CheckIcon, ChevronDownIcon, CornerUpRightIcon, FileIcon, ListPlusIcon, PaperclipIcon, SparklesIcon, XIcon } from "lucide-react";
-import { type ClipboardEvent, type DragEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type ClipboardEvent, type DragEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, ApiError, call } from "@/api/client";
+import { caretOnEdge, historyEntries, type HistoryPosition, stepHistory } from "@/lib/composer";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
@@ -33,6 +34,8 @@ type Props = {
   footer?: ReactNode;
   /** The empty-thread composer sits higher and larger. */
   hero?: boolean;
+  /** Your earlier messages in the thread, oldest first, for ↑ and ↓ to recall. */
+  history?: readonly string[];
 };
 
 const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
@@ -44,7 +47,7 @@ const MAX_BYTES = 5 * 1024 * 1024;
  * thread works, Enter steers it, ⌘Enter queues the message for after it, and
  * ⌥Enter interrupts it first. Files come from the clip, a paste or a drop.
  */
-export function Composer({ draftKey, running, disabledReason, placeholder, model, onModel, onSend, onStop, footer, hero }: Props) {
+export function Composer({ draftKey, running, disabledReason, placeholder, model, onModel, onSend, onStop, footer, hero, history }: Props) {
   const text = useUi((s) => s.drafts[draftKey] ?? "");
   const setDraft = useUi((s) => s.setDraft);
   const [files, setFiles] = useState<Attachment[]>([]);
@@ -53,6 +56,9 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
   const [error, setError] = useState<string>();
   const input = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
+  // A recalled prompt belongs to the thread it was recalled in.
+  const recalled = useRef<{ key: string; position: HistoryPosition } | null>(null);
+  const caret = useRef<number | null>(null);
 
   // Holding ⌘ turns the steer button into the queue one, as in T3 Code.
   useEffect(() => {
@@ -74,6 +80,10 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
     if (!el) return;
     el.style.height = "auto";
     el.style.height = `${el.scrollHeight}px`;
+    if (caret.current !== null) {
+      el.setSelectionRange(caret.current, caret.current);
+      caret.current = null;
+    }
   }, [text]);
 
   useEffect(() => {
@@ -121,6 +131,25 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
       });
     }
     setFiles((have) => [...have, ...next]);
+  };
+
+  const replace = (next: string, at = next.length) => {
+    caret.current = at;
+    setDraft(draftKey, next);
+  };
+
+  /** ↑ and ↓ on the first or last line recall the prompts you sent (T3 Code's prompt history). */
+  const recall = (e: ReactKeyboardEvent<HTMLTextAreaElement>, direction: "backward" | "forward") => {
+    if (e.shiftKey || e.altKey || e.metaKey || e.ctrlKey || e.nativeEvent.isComposing || files.length > 0) return false;
+    const position = recalled.current?.key === draftKey ? recalled.current.position : null;
+    if (position === null && text.length > 0) return false;
+    const el = e.currentTarget;
+    if (!caretOnEdge(el.value, el.selectionStart, el.selectionEnd, direction === "backward" ? "start" : "end")) return false;
+    const step = stepHistory({ direction, entries: historyEntries(history ?? []), position, current: text });
+    if (!step) return false;
+    recalled.current = step.position && { key: draftKey, position: step.position };
+    replace(step.prompt);
+    return true;
   };
 
   const queueing = running && mod;
@@ -182,6 +211,10 @@ export function Composer({ draftKey, running, disabledReason, placeholder, model
                 }
               }}
               onKeyDown={(e) => {
+                if ((e.key === "ArrowUp" || e.key === "ArrowDown") && recall(e, e.key === "ArrowUp" ? "backward" : "forward")) {
+                  e.preventDefault();
+                  return;
+                }
                 if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return;
                 e.preventDefault();
                 if (e.altKey && running) void submit("interrupt");

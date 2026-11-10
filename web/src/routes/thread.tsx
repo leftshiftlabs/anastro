@@ -140,6 +140,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     () => toRows(toItems(raw, live), !!status && busy(status)),
     [raw, live, status],
   );
+  const history = useMemo(() => rows.flatMap((r) => (r.kind === "user" ? [r.text] : [])), [rows]);
   const changes = useMemo(
     () =>
       turnChanges(
@@ -283,6 +284,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
           onModel={setModel}
           onSend={send}
           onStop={() => control.mutate("abort")}
+          history={history}
           footer={
             <span className="px-1.5 text-xs text-muted-foreground" title="What the thread may do without asking (§14.4)">
               {t.access === "full" ? "Full access" : "Supervised"}
