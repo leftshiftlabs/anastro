@@ -1,3 +1,4 @@
+import type { FileDiffMetadata } from "@pierre/diffs";
 import type { FsChange, FsDiff } from "@/api/types";
 
 /**
@@ -81,4 +82,35 @@ export function gitPatch(d: Pick<FsDiff, "changes" | "diff">): string {
     out.push(lines.join("\n"));
   }
   return out.length ? `${out.join("\n")}\n` : "";
+}
+
+/**
+ * A truncated diff's files whose hunks didn't fit under its cap: text files
+ * whose contents changed, with neither a section in `diff` nor dwfsd's line
+ * for a binary or large one. Each can be had alone with the diff's `path`.
+ */
+export function pendingChanges(d: Pick<FsDiff, "changes" | "diff" | "truncated">): FsChange[] {
+  if (!d.truncated) return [];
+  const text = d.diff ?? "";
+  const sections = unifiedSections(text);
+  return d.changes.filter(
+    (c) => c.kind === "file" && c.content && !sections.has(c.path) && !text.includes(`binary or large file ${c.path} `),
+  );
+}
+
+/** A file whose hunks are still to come, for the code view and the tree (T3 Code's pending review file). */
+export function pendingFileDiff(c: FsChange): FileDiffMetadata {
+  return {
+    name: c.path,
+    ...(c.from ? { prevName: c.from } : {}),
+    type: c.change === "added" ? "new" : c.change === "deleted" ? "deleted" : c.change === "renamed" ? "rename-changed" : "change",
+    hunks: [],
+    additionLines: [],
+    deletionLines: [],
+    additionCharacterCount: 0,
+    deletionCharacterCount: 0,
+    splitLineCount: 0,
+    unifiedLineCount: 0,
+    isPartial: true,
+  };
 }

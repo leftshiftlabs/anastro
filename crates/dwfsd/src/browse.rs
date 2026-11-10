@@ -205,8 +205,12 @@ impl Runner {
             .join(view.lineage.to_string());
         let vol = view.vol.clone();
         let (patch, ws) = (req.patch, req.ignore_whitespace);
-        let out =
-            tokio::task::spawn_blocking(move || cached_diff(&vol, &dir, a, b, patch, ws)).await;
+        // One file's is cheap to compute again, and not worth a cache slot.
+        let out = tokio::task::spawn_blocking(move || match req.path {
+            Some(p) => compute(&vol, a, b, patch, ws, Some(&p)).map_err(engine),
+            None => cached_diff(&vol, &dir, a, b, patch, ws),
+        })
+        .await;
         self.release_all(view.leases).await;
         out?
     }
@@ -249,7 +253,7 @@ fn cached_diff(
             Err(e) => tracing::warn!(path = %path.display(), error = e, "dropping a cached diff"),
         }
     }
-    let d = compute(vol, a, b, patch, ws).map_err(engine)?;
+    let d = compute(vol, a, b, patch, ws, None).map_err(engine)?;
     let sealed = vol.seal_private(
         label.as_bytes(),
         &serde_json::to_vec(&d).expect("serializes"),
@@ -300,8 +304,13 @@ pub fn compute(
     b: SnapshotId,
     patch: bool,
     ws: bool,
+    path: Option<&str>,
 ) -> anastro_dwfs_engine::Result<FsDiff> {
-    let changes = vol.diff_paths(&a, &b)?;
+    let mut changes = vol.diff_paths(&a, &b)?;
+    if let Some(p) = path {
+        let p = p.trim_matches('/').as_bytes();
+        changes.retain(|c| c.path == p);
+    }
     let mut out = FsDiff {
         from: a.to_string(),
         to: b.to_string(),

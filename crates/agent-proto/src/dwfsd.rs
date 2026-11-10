@@ -110,6 +110,9 @@ pub struct DiffRequest {
     /// Lines that differ only in whitespace compare equal.
     #[serde(default)]
     pub ignore_whitespace: bool,
+    /// Only the change at this path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// `POST /v1/read`, from `anastro/host/1`'s `POST /v1/fs/read`: a file or

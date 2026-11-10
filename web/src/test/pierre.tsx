@@ -11,10 +11,11 @@ type CodeViewProps = {
   options?: Record<string, unknown>;
   renderHeaderPrefix?(item: Item): ReactNode;
   renderHeaderFilenameSuffix?(item: Item): ReactNode;
+  renderCodeViewFooter?(): ReactNode;
 };
 
-/** Each file as a header (prefix, `data-title`, suffix) and, unless collapsed, its hunks' lines. */
-function CodeView({ items, options, renderHeaderPrefix, renderHeaderFilenameSuffix }: CodeViewProps) {
+/** Each file as a header (prefix, `data-title`, suffix) and, unless collapsed, its hunks' lines; then the footer. */
+function CodeView({ items, options, renderHeaderPrefix, renderHeaderFilenameSuffix, renderCodeViewFooter }: CodeViewProps) {
   return (
     <div data-testid="code-view" data-diff-style={String(options?.diffStyle)} data-overflow={String(options?.overflow)}>
       {items.map((item) =>
@@ -36,6 +37,7 @@ function CodeView({ items, options, renderHeaderPrefix, renderHeaderFilenameSuff
           </pre>
         ),
       )}
+      {renderCodeViewFooter?.()}
     </div>
   );
 }

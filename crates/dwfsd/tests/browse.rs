@@ -74,6 +74,7 @@ async fn diffs_and_reads_on_the_machines_host_and_on_another() {
         machine,
         patch,
         ignore_whitespace: false,
+        path: None,
     };
     // The machine's own host, before either is Portable.
     let d = host.diff(diff(Some(machine), true)).await.unwrap();
@@ -171,6 +172,7 @@ async fn diffs_and_reads_on_the_machines_host_and_on_another() {
             machine: None,
             patch: false,
             ignore_whitespace: false,
+            path: None,
         })
         .await
         .unwrap_err();
@@ -187,6 +189,7 @@ async fn diffs_and_reads_on_the_machines_host_and_on_another() {
         machine: Some(machine),
         patch: true,
         ignore_whitespace,
+        path: None,
     };
     let exact = host.diff(ws(false)).await.unwrap();
     assert!(
@@ -201,4 +204,26 @@ async fn diffs_and_reads_on_the_machines_host_and_on_another() {
     );
     assert_eq!(ignored.changes, exact.changes);
     assert_eq!(host.diff(ws(false)).await.unwrap(), exact, "cached apart");
+
+    // One file's change, and its part of the diff.
+    let one_file = host
+        .diff(DiffRequest {
+            path: Some("b.txt".into()),
+            ..ws(false)
+        })
+        .await
+        .unwrap();
+    assert_eq!(one_file.changes, exact.changes[1..]);
+    assert_eq!(
+        one_file.diff,
+        "--- a/b.txt\n+++ b/b.txt\n@@ -1 +1,2 @@\n new\n+line\n"
+    );
+    let none = host
+        .diff(DiffRequest {
+            path: Some("nope".into()),
+            ..ws(false)
+        })
+        .await
+        .unwrap();
+    assert_eq!((none.changes.len(), none.diff.as_str()), (0, ""));
 }

@@ -183,6 +183,7 @@ async fn machine_diff(
             machine: Some(id),
             patch: q.patch.unwrap_or(true),
             ignore_whitespace: q.ignore_whitespace.unwrap_or(false),
+            path: q.path.clone(),
         })
         .await?;
     Ok(Json(d))

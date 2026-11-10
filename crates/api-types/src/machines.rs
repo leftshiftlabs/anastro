@@ -265,6 +265,10 @@ pub struct DiffQuery {
     /// Compare lines ignoring whitespace, as `git diff -w` (default
     /// false): a file whose lines differ only in whitespace has no hunks.
     pub ignore_whitespace: Option<bool>,
+    /// Only the change at this path (relative to the workspace root), and
+    /// only its part of `diff`: how a file past a truncated diff's cap is
+    /// read.
+    pub path: Option<String>,
 }
 
 /// What changed between two snapshots, computed on a worker host holding

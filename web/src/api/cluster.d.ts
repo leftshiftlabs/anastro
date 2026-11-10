@@ -7566,6 +7566,12 @@ export interface operations {
                  *     false): a file whose lines differ only in whitespace has no hunks.
                  */
                 ignore_whitespace?: boolean;
+                /**
+                 * @description Only the change at this path (relative to the workspace root), and
+                 *     only its part of `diff`: how a file past a truncated diff's cap is
+                 *     read.
+                 */
+                path?: string;
             };
             header?: never;
             path: {

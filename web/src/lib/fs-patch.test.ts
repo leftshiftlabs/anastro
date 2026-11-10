@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 import type { FsChange } from "@/api/types";
 import { getDiffLineStat, getRenderablePatch, resolveFileDiffPath } from "./diff-rendering";
-import { gitPatch, unifiedSections } from "./fs-patch";
+import { gitPatch, pendingChanges, pendingFileDiff, unifiedSections } from "./fs-patch";
 
 const file = (c: Partial<FsChange> & Pick<FsChange, "path" | "change">): FsChange => ({
   kind: "file",
@@ -66,6 +66,14 @@ test("the git-style patch parses into one file per change, with its kind", () =>
   expect(patch.files.find((f) => f.name === "y.txt")?.prevName).toBe("x.txt");
   expect(patch.files.find((f) => f.name === "run.sh")?.mode).toBe("100755");
   expect(getDiffLineStat(patch.files)).toEqual({ additions: 1, deletions: 2 });
+});
+
+test("a truncated diff's pending files: those whose contents changed but that it doesn't describe", () => {
+  const later = [file({ path: "z.txt", change: "modified" }), file({ path: "zz.txt", change: "renamed", from: "old.txt" })];
+  const all = [...changes, ...later];
+  expect(pendingChanges({ changes: all, diff, truncated: false })).toEqual([]);
+  expect(pendingChanges({ changes: all, diff, truncated: true }).map((c) => c.path)).toEqual(["z.txt", "zz.txt"]);
+  expect(pendingFileDiff(later[1])).toMatchObject({ name: "zz.txt", prevName: "old.txt", type: "rename-changed", hunks: [] });
 });
 
 test("nothing changed is no patch", () => {

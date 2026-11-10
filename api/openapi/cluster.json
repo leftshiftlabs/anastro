@@ -4284,6 +4284,15 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "Only the change at this path (relative to the workspace root), and\nonly its part of `diff`: how a file past a truncated diff's cap is\nread.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {

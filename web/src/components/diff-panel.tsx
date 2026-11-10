@@ -1,8 +1,8 @@
 // T3 Code's DiffPanel (MIT; see THIRD_PARTY_NOTICES.md): components/DiffPanel.tsx,
 // DiffPanelShell.tsx, DiffFilePathCopyButton.tsx, chat/DiffStatLabel.tsx and
 // diffs/useCodeViewFileReveal.ts, on a machine's snapshots (§13.11) instead of git.
-import type { CodeViewDiffItem, CodeViewScrollTarget } from "@pierre/diffs";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import type { CodeViewDiffItem, CodeViewScrollTarget, FileDiffMetadata } from "@pierre/diffs";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Check,
   ChevronDown,
@@ -13,18 +13,20 @@ import {
   Columns2Icon,
   Copy,
   FolderTreeIcon,
+  InfoIcon,
   PilcrowIcon,
+  RotateCwIcon,
   Rows3Icon,
   TextWrapIcon,
 } from "lucide-react";
 import { memo, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { entriesQuery, machineDiffQuery, machineHistoryQuery } from "@/api/queries";
-import type { Machine } from "@/api/types";
+import type { FsDiff, Machine } from "@/api/types";
 import { buildFileDiffIdentityKey, fnv1a32, getDiffLineStat, getRenderablePatch, resolveFileDiffPath, DIFF_THEMES } from "@/lib/diff-rendering";
 import { type DiffScope, diffScopes, machineCalls, selectScope } from "@/lib/diff-scopes";
 import { diffFileTreeEntries } from "@/lib/file-tree";
 import { ago, fullStamp, stamp } from "@/lib/format";
-import { gitPatch } from "@/lib/fs-patch";
+import { gitPatch, pendingChanges, pendingFileDiff } from "@/lib/fs-patch";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { DiffFileTree } from "./diff-file-tree";
@@ -192,13 +194,64 @@ function DiffFilePathCopyButton({ filePath }: { filePath: string }) {
   );
 }
 
+/** A file loaded on its own (T3 Code's DiffFileStatus): failed, to retry; or too large to show in full. */
+function DiffFileStatus({ error, truncated, retry }: { error?: boolean; truncated?: boolean; retry: () => void }) {
+  if (!error && !truncated) return null;
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Button
+            size="icon-micro"
+            variant="ghost-muted"
+            aria-label={error ? "Retry loading diff" : "Partial diff preview"}
+            onClick={(event) => {
+              event.stopPropagation();
+              if (error) retry();
+            }}
+          />
+        }
+      >
+        {error ? <RotateCwIcon className="size-3" /> : <InfoIcon className="size-3" />}
+      </TooltipTrigger>
+      <TooltipPopup>{error ? "Retry loading diff" : "This file is too large to show in full."}</TooltipPopup>
+    </Tooltip>
+  );
+}
+
+/** Asks for the next files as it nears the view (T3 Code's DiffFileLoadingBoundary). */
+function DiffFileLoadingBoundary({ load, count }: { load: () => void; count: number }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  useEffect(() => {
+    if (!ref.current) return;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) loadRef.current();
+    }, { rootMargin: "600px" });
+    observer.observe(ref.current);
+    return () => observer.disconnect();
+  }, [count]);
+  return (
+    <div ref={ref} role="status" aria-label="Loading diff…">
+      {Array.from({ length: Math.min(count, 4) }, (_, i) => (
+        <div key={i} aria-hidden className="border-b border-border/40">
+          <DiffFileHeaderSkeleton titleWidth="medium" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function DiffFileCollapseToggle({
   filePath,
   collapsed,
+  unavailable,
   onToggle,
 }: {
   filePath: string;
   collapsed: boolean;
+  unavailable?: boolean;
   onToggle: () => void;
 }) {
   return (
@@ -211,6 +264,7 @@ function DiffFileCollapseToggle({
             className="-ms-0.5"
             aria-label={collapsed ? `Expand ${filePath}` : `Collapse ${filePath}`}
             aria-expanded={!collapsed}
+            disabled={unavailable}
             onClick={(event) => {
               event.stopPropagation();
               onToggle();
@@ -354,6 +408,73 @@ function ScopeMenu({ scope, scopes, onSelect }: { scope?: DiffScope; scopes: Ret
   );
 }
 
+type PendingFile = {
+  path: string;
+  key: string;
+  fileDiff: FileDiffMetadata;
+  loaded: boolean;
+  /** Loaded, or failed. */
+  settled: boolean;
+  /** No hunks to show yet, so it can't be opened. */
+  unavailable: boolean;
+  error: boolean;
+  truncated: boolean;
+  retry: () => void;
+};
+
+const PENDING_BATCH = 4;
+const parsedFiles = new WeakMap<FsDiff, FileDiffMetadata | null>();
+
+function parsedFile(d: FsDiff, path: string): FileDiffMetadata | null {
+  let f = parsedFiles.get(d);
+  if (f === undefined) {
+    const p = getRenderablePatch(gitPatch(d), `diff:${d.from}:${d.to}:${path}`);
+    f = (p?.kind === "files" ? p.files.find((x) => resolveFileDiffPath(x) === path) : undefined) ?? null;
+    parsedFiles.set(d, f);
+  }
+  return f;
+}
+
+/**
+ * A truncated diff's files past its cap, each asked for alone (`path`) the
+ * first few at once, then as the view nears them or one is revealed (T3
+ * Code's useReviewFilePatches).
+ */
+function usePendingFiles(machine: string, d: FsDiff | undefined, ignoreWhitespace: boolean | undefined) {
+  const changes = useMemo(() => (d ? pendingChanges(d) : []), [d]);
+  const scope = d ? `${d.from}..${d.to}:${ignoreWhitespace ? "w" : ""}` : "";
+  const [requested, setRequested] = useState<{ scope: string; paths: ReadonlySet<string> }>({ scope: "", paths: new Set() });
+  const asked = requested.scope === scope ? requested.paths : new Set(changes.slice(0, PENDING_BATCH).map((c) => c.path));
+  const results = useQueries({
+    queries: changes.map((c) => ({
+      ...machineDiffQuery(machine, d?.from ?? "", d?.to, null, { ignoreWhitespace, path: c.path }),
+      enabled: asked.has(c.path),
+    })),
+  });
+  const request = (paths: string[]) => {
+    const add = paths.filter((p) => !asked.has(p));
+    if (add.length) setRequested({ scope, paths: new Set([...asked, ...add]) });
+  };
+  const files = changes.map((c, i): PendingFile => {
+    const r = results[i];
+    const placeholder = pendingFileDiff(c);
+    const file = r.data ? parsedFile(r.data, c.path) : null;
+    return {
+      path: c.path,
+      key: buildFileDiffIdentityKey(placeholder),
+      fileDiff: file ?? placeholder,
+      loaded: !!file,
+      settled: r.isSuccess || r.isError,
+      unavailable: !file,
+      error: r.isError || (r.isSuccess && !file),
+      truncated: !!r.data?.truncated,
+      retry: () => void r.refetch(),
+    };
+  });
+  const loadNext = () => request(changes.filter((c) => !asked.has(c.path)).slice(0, PENDING_BATCH).map((c) => c.path));
+  return { changes, files, request, loadNext };
+}
+
 /**
  * The Diff tab (§15.3 turn diff): a machine's change between two snapshots,
  * picked from the attached thread's turns and calls or the machine's history.
@@ -374,11 +495,14 @@ export function DiffPanel({ machine: m }: { machine: Machine }) {
     ...machineDiffQuery(m.id, scope?.from ?? "", scope?.to, m.head, { ignoreWhitespace: prefs.ignoreWhitespace }),
     enabled: !!scope,
   });
-  const patch = useMemo(
-    () => (diff.data ? getRenderablePatch(gitPatch(diff.data), `diff:${m.id}:${diff.data.from}:${diff.data.to}`) : null),
-    [diff.data, m.id],
-  );
-  const files = patch?.kind === "files" ? patch.files : [];
+  const later = usePendingFiles(m.id, diff.data, prefs.ignoreWhitespace);
+  const patch = useMemo(() => {
+    if (!diff.data) return null;
+    const past = new Set(later.changes.map((c) => c.path));
+    const changes = diff.data.changes.filter((c) => !past.has(c.path));
+    return getRenderablePatch(gitPatch({ changes, diff: diff.data.diff }), `diff:${m.id}:${diff.data.from}:${diff.data.to}`);
+  }, [diff.data, later.changes, m.id]);
+  const files = [...(patch?.kind === "files" ? patch.files : []), ...later.files.map((f) => f.fileDiff)];
   const qc = useQueryClient();
   const refreshing = entries.isFetching || history.isFetching || diff.isFetching;
   // Turns and snapshots taken since, and the head's diff again (T3 Code's refresh, also on focus).
@@ -398,12 +522,15 @@ export function DiffPanel({ machine: m }: { machine: Machine }) {
   const scopeKey = scope ? `${scope.from}..${scope.to ?? "head"}` : "";
 
   const [collapsed, setCollapsed] = useState<{ scope: string; keys: ReadonlySet<string> }>({ scope: "", keys: new Set() });
-  const entriesByKey = files.map((f) => ({ fileDiff: f, key: buildFileDiffIdentityKey(f), path: resolveFileDiffPath(f) }));
+  const entriesByKey: { fileDiff: FileDiffMetadata; key: string; path: string; later?: PendingFile }[] = [
+    ...(patch?.kind === "files" ? patch.files : []).map((f) => ({ fileDiff: f, key: buildFileDiffIdentityKey(f), path: resolveFileDiffPath(f) })),
+    ...later.files.map((f) => ({ fileDiff: f.fileDiff, key: f.key, path: f.path, later: f })),
+  ];
   const collapsedKeys =
     collapsed.scope === scopeKey ? collapsed.keys : new Set<string>(prefs.collapsed ? entriesByKey.map((f) => f.key) : []);
   const setCollapsedKeys = (update: (keys: ReadonlySet<string>) => ReadonlySet<string>) =>
     setCollapsed({ scope: scopeKey, keys: update(collapsedKeys) });
-  const allCollapsed = entriesByKey.length > 0 && entriesByKey.every((f) => collapsedKeys.has(f.key));
+  const allCollapsed = entriesByKey.length > 0 && entriesByKey.every((f) => collapsedKeys.has(f.key) || f.later?.unavailable);
   const toggle = (key: string) =>
     setCollapsedKeys((keys) => {
       const next = new Set(keys);
@@ -416,6 +543,7 @@ export function DiffPanel({ machine: m }: { machine: Machine }) {
   const revealFile = (path: string) => {
     const file = entriesByKey.find((f) => f.path === path);
     if (!file) return false;
+    if (file.later && !file.later.settled) later.request([path]);
     setCollapsedKeys((keys) => {
       const next = new Set(keys);
       next.delete(file.key);
@@ -436,10 +564,14 @@ export function DiffPanel({ machine: m }: { machine: Machine }) {
   const choose = (s: DiffScope) =>
     useUi.getState().setDiff(s.key === "latest" ? undefined : { machine: m.id, from: s.from, to: s.to });
 
-  const items: CodeViewDiffItem<undefined>[] = entriesByKey.map(({ fileDiff, key }) => {
-    const isCollapsed = collapsedKeys.has(key);
-    return { id: key, type: "diff", fileDiff, collapsed: isCollapsed, version: fnv1a32(`${key}:${isCollapsed ? 1 : 0}`) };
-  });
+  // A file past the cap shows once it's loaded or failed; those still to come wait under the last.
+  const items: CodeViewDiffItem<undefined>[] = entriesByKey
+    .filter((f) => !f.later || f.later.settled)
+    .map(({ fileDiff, key, later: l }) => {
+      const isCollapsed = collapsedKeys.has(key) || !!l?.unavailable;
+      return { id: key, type: "diff", fileDiff, collapsed: isCollapsed, version: fnv1a32(`${key}:${isCollapsed ? 1 : 0}:${l?.loaded ? 1 : 0}`) };
+    });
+  const unsettled = later.files.filter((f) => !f.settled).length;
   const stat = getDiffLineStat(files);
   const byKey = new Map(entriesByKey.map((f) => [f.key, f]));
 
@@ -573,8 +705,8 @@ export function DiffPanel({ machine: m }: { machine: Machine }) {
         </Button>
       </div>
     );
-  else if (!patch) body = <Centered>No net changes in this selection.</Centered>;
-  else if (patch.kind === "raw")
+  else if (!patch && later.files.length === 0) body = <Centered>No net changes in this selection.</Centered>;
+  else if (patch?.kind === "raw")
     body = (
       <div className="min-h-0 flex-1 overflow-auto p-2">
         <div className="space-y-2">
@@ -608,7 +740,7 @@ export function DiffPanel({ machine: m }: { machine: Machine }) {
             const headerEl = path.find((n): n is HTMLElement => n instanceof HTMLElement && n.hasAttribute("data-diffs-header"));
             const name = headerEl?.querySelector("[data-title]")?.textContent;
             const headerFile = entriesByKey.find((f) => f.path === name);
-            if (headerFile) toggle(headerFile.key);
+            if (headerFile && !headerFile.later?.unavailable) toggle(headerFile.key);
           }}
         >
           <StyledDiffCodeView
@@ -616,15 +748,24 @@ export function DiffPanel({ machine: m }: { machine: Machine }) {
             viewerRef={reveal.attach}
             className="h-full min-h-0 overflow-auto"
             items={items}
+            renderCodeViewFooter={() => (unsettled > 0 ? <DiffFileLoadingBoundary load={later.loadNext} count={unsettled} /> : null)}
             renderHeaderPrefix={(item) => {
               const f = byKey.get(item.id);
-              return f ? <DiffFileCollapseToggle filePath={f.path} collapsed={item.collapsed === true} onToggle={() => toggle(f.key)} /> : null;
+              return f ? (
+                <DiffFileCollapseToggle
+                  filePath={f.path}
+                  collapsed={item.collapsed === true}
+                  unavailable={f.later?.unavailable}
+                  onToggle={() => toggle(f.key)}
+                />
+              ) : null;
             }}
             renderHeaderFilenameSuffix={(item) => {
               const f = byKey.get(item.id);
               return f ? (
                 <span data-diff-copy-path className="inline-flex">
                   <DiffFilePathCopyButton filePath={f.path} />
+                  {f.later && <DiffFileStatus error={f.later.error} truncated={f.later.truncated} retry={f.later.retry} />}
                 </span>
               ) : null;
             }}
@@ -657,7 +798,7 @@ export function DiffPanel({ machine: m }: { machine: Machine }) {
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col bg-background">
       {header}
-      {diff.data?.truncated && <Notice>This preview exceeds the size limit. Changes shown are incomplete.</Notice>}
+      {diff.data?.truncated && later.files.length === 0 && <Notice>This preview exceeds the size limit. Changes shown are incomplete.</Notice>}
       {body}
     </div>
   );

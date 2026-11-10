@@ -4,7 +4,7 @@ import { beforeEach, expect, test, vi } from "vitest";
 import type { FsDiff, FsEntry, MachineSnapshot } from "@/api/types";
 import { stamp } from "@/lib/format";
 import { useUi } from "@/lib/store";
-import { type Call, fakeApi, machine } from "@/test/fake-api";
+import { type Call, fakeApi, machine, problem } from "@/test/fake-api";
 import { Inspector, useInspectorShortcuts } from "./inspector";
 import { TooltipProvider } from "./ui/tooltip";
 
@@ -410,6 +410,61 @@ test("with the setting, a diff's files start collapsed; the scope menu says when
   const turn2 = await screen.findByRole("menuitemradio", { name: /Turn 2/ });
   expect(turn2).toHaveTextContent(stamp(done));
   expect(screen.getByRole("menuitemradio", { name: /Turn 1/ })).toHaveTextContent(/^Turn 11 call$/);
+});
+
+test("a diff past its size cap loads its other files one by one as they near the view, each retried if it fails", async () => {
+  const names = ["b.ts", "c.ts", "d.ts", "e.ts", "f.ts", "g.ts"];
+  const change = (path: string) => ({ path, change: "modified" as const, kind: "file" as const, content: true, mode_before: 0o644, mode_after: 0o644 });
+  const section = (path: string) => `--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-x\n+${path}\n`;
+  let failC = true;
+  const api = fakeApi({
+    "GET /v1/machines/:id": m,
+    "GET /v1/threads/:id/entries": log,
+    "GET /v1/machines/:id/history": history,
+    "GET /v1/machines/:id/diff": (c: Call) => {
+      const path = c.query.get("path");
+      if (!path) return { from: "s1", to: "s2", changes: ["a.ts", ...names].map(change), diff: section("a.ts"), truncated: true };
+      if (path === "c.ts" && failC) return problem(503, "no host");
+      return { from: "s1", to: "s2", changes: [change(path)], diff: section(path), truncated: false };
+    },
+  });
+  const observers: IntersectionObserverCallback[] = [];
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      constructor(cb: IntersectionObserverCallback) {
+        observers.push(cb);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+  useUi.setState({ tabs: [{ id: "diff", kind: "diff" }], inspector: { tab: "diff", machine: "m1" }, diffPrefs: { layout: "stacked", wrap: false, tree: true } });
+  renderInspector();
+  const shown = () => screen.getAllByTestId("diff-file").map((f) => f.querySelector("[data-title]")?.textContent);
+  const asked = () => api.find("GET", "/v1/machines/m1/diff").flatMap((c) => c.query.get("path") ?? []);
+  await waitFor(() => expect(shown()).toEqual(["a.ts", "b.ts", "c.ts", "d.ts", "e.ts"]));
+  expect(asked()).toEqual(["b.ts", "c.ts", "d.ts", "e.ts"]);
+  expect(api.find("GET", "/v1/machines/m1/diff")[1].query.toString()).toBe("from=s1&to=s2&path=b.ts");
+  expect(screen.queryByText(/exceeds the size limit/)).not.toBeInTheDocument();
+  expect(screen.getByRole("status", { name: "Loading diff…" })).toBeInTheDocument();
+  // Every file is in the tree already.
+  expect(within(screen.getByRole("tree", { name: "Latest turn files" })).getAllByRole("treeitem")).toHaveLength(7);
+
+  act(() => {
+    for (const cb of observers) cb([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
+  });
+  await waitFor(() => expect(shown()).toEqual(["a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts", "g.ts"]));
+  expect(screen.queryByRole("status", { name: "Loading diff…" })).not.toBeInTheDocument();
+
+  // c.ts failed: it can't be opened, and retries.
+  expect(screen.getByRole("button", { name: "Expand c.ts" })).toBeDisabled();
+  failC = false;
+  fireEvent.click(screen.getByRole("button", { name: "Retry loading diff" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Collapse c.ts" })).toBeEnabled());
+  expect(screen.queryByRole("button", { name: "Retry loading diff" })).not.toBeInTheDocument();
 });
 
 test("hiding whitespace changes asks for the diff without them, and is kept", async () => {
