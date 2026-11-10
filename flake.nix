@@ -124,6 +124,7 @@
             pkgs.vde2
             pkgs.cargo-zigbuild
             pkgs.zig
+            pkgs.llvm # llvm-objcopy: the dev cluster's binaries, stripped
             postgresql
           ];
           shellHook = ''

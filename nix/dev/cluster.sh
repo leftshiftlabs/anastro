@@ -54,11 +54,19 @@ build_bin() {
   command -v cargo-zigbuild >/dev/null || die "cargo-zigbuild not found; run inside 'nix develop'"
   (cd "$root" && cargo zigbuild -p anastrod -p anastroctl --target "$target")
   mkdir -p "$dev"
-  # Replaced by rename, never overwritten: the VMs map these over 9p, and an
-  # in-place write leaves them executing stale cached pages (SIGSEGV).
-  local b
+  # Each build under a name of its own, the newest of which the VMs run
+  # (node.nix): over 9p, a name a running process holds isn't looked up
+  # again, so a build written or renamed over the last would run the old
+  # one's pages (SIGSEGV at _start). The one before stays, for a VM still
+  # running it. Without debug info, to keep them small.
+  local b v objcopy=(llvm-objcopy)
+  command -v llvm-objcopy >/dev/null || objcopy=(nix shell --inputs-from "$root" nixpkgs#llvm -c llvm-objcopy)
+  v=$(date +%s)
   for b in anastrod anastroctl; do
-    cp "$root/target/$target/debug/$b" "$dev/.$b.new" && mv -f "$dev/.$b.new" "$dev/$b"
+    "${objcopy[@]}" --strip-debug "$root/target/$target/debug/$b" "$dev/.$b-$v" &&
+      mv -f "$dev/.$b-$v" "$dev/$b-$v"
+    rm -f "$dev/$b"
+    ls -t "$dev/$b"-* | tail -n +3 | xargs rm -f
   done
   if [ -d "$root/web/dist" ]; then
     rm -rf "$dev/ui" && cp -R "$root/web/dist" "$dev/ui"

@@ -15,8 +15,11 @@ in
   services.anastro = {
     package = pkgs.runCommand "anastro-dev" { meta.mainProgram = "anastrod"; } ''
       mkdir -p $out/bin
+      # The newest build cluster.sh shared (it names each by when it was
+      # made): a glob reads the directory afresh, where a name it has seen
+      # may still be the build before.
       for b in anastrod anastroctl; do
-        printf '#!/bin/sh\nexec /anastro-dev/%s "$@"\n' "$b" > "$out/bin/$b"
+        printf '#!/bin/sh\nfor f in /anastro-dev/%s-*; do b=$f; done\nexec "$b" "$@"\n' "$b" > "$out/bin/$b"
         chmod +x "$out/bin/$b"
       done
     '';
