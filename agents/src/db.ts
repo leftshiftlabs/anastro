@@ -27,7 +27,13 @@ export function connect(url: string, options: { max?: number; password?: string 
     },
   };
   const socketDir = /[?&]host=(\/[^&]*)/.exec(url)?.[1];
-  if (socketDir === undefined) return postgres(url, common) as Sql;
+  if (socketDir === undefined) {
+    // postgres.js takes a hot standby for read-write (it checks only
+    // `default_transaction_read_only`, which a standby reports `off`); its
+    // `primary` checks `in_hot_standby`, as libpq's read-write does.
+    const readWrite = /[?&]target_session_attrs=read-write(&|$)/.test(url);
+    return postgres(url, { ...common, ...(readWrite ? { target_session_attrs: "primary" as const } : {}) }) as Sql;
+  }
   const parsed = new URL(url);
   const user = parsed.searchParams.get("user") ?? (decodeURIComponent(parsed.username) || undefined);
   const database = decodeURIComponent(parsed.pathname.replace(/^\//, "")) || undefined;
