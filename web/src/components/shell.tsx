@@ -2,6 +2,7 @@ import { Outlet } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
+import { CommandPalette } from "./command-palette";
 import { Inspector, useInspectorShortcuts } from "./inspector";
 import { Notices, notify } from "./notices";
 import { Sidebar } from "./sidebar";
@@ -60,6 +61,7 @@ export function Shell() {
         {sheet ? <RightPanelSheet open={panel.open} /> : panel.open && <RightPanel width={panel.width} maximized={maximized} />}
         <Notices />
         <StepUpPrompt />
+        <CommandPalette />
       </div>
     </TooltipProvider>
   );

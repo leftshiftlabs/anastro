@@ -16,6 +16,8 @@
   --glass-opacity: 80%;
   --glass-saturation: 1.14;
   --workspace-topbar-height: 52px;
+  --command-shell-inset: 0.5rem;
+  --command-content-inset: 1rem;
   /* Docked sheets sit under dialogs and popovers (50 and up). */
   --z-sheet: 46;
   --chat-content-max-width: 46rem;

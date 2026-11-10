@@ -162,3 +162,15 @@ export function clearFind() {
   CSS.highlights.delete(ACTIVE);
 }
 
+
+// Opening find from elsewhere (the command palette), as T3 Code's threadFindActionBus.
+const openers = new Set<() => void>();
+
+export function requestFind() {
+  for (const open of openers) open();
+}
+
+export function onFindRequest(open: () => void): () => void {
+  openers.add(open);
+  return () => void openers.delete(open);
+}

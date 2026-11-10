@@ -36,7 +36,7 @@ import { Rows } from "@/components/ui/skeleton";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { machineCalls, type TurnChange, turnChanges } from "@/lib/diff-scopes";
 import { bashDetails, type RawEntry, items as toItems, type ToolCall } from "@/lib/entries";
-import { stepFindIndex } from "@/lib/find";
+import { onFindRequest, stepFindIndex } from "@/lib/find";
 import { ago } from "@/lib/format";
 import { useProactiveDiff } from "@/lib/proactive-diff";
 import { useDrafts } from "@/lib/drafts";
@@ -68,14 +68,19 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   const [matches, setMatches] = useState(0);
   // ⌘F finds in the thread rather than the page (T3 Code's chat.find), unless a terminal has the keys.
   useEffect(() => {
+    const open = () => setFind((f) => ({ ...f, open: true, focus: f.focus + 1 }));
     const onKey = (e: KeyboardEvent) => {
       if (e.code !== "KeyF" || !mod(e) || e.shiftKey || e.altKey || e.isComposing) return;
       if (e.target instanceof Element && e.target.closest(".xterm")) return;
       e.preventDefault();
-      setFind((f) => ({ ...f, open: true, focus: f.focus + 1 }));
+      open();
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    const off = onFindRequest(open);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      off();
+    };
   }, []);
 
   // Follow the log from where the first page ended; a new branch starts a new stream.
