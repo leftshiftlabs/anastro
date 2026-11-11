@@ -1,7 +1,7 @@
 // Pierre's diff, file and tree views styled as T3 Code styles them (MIT; see
 // THIRD_PARTY_NOTICES.md): components/diffs/StyledDiffCodeView.tsx,
 // components/files/ReadOnlySourcePreview.tsx, DiffWorkerPoolProvider.tsx and pierre-tree-theme.ts.
-import type { HighlighterTypes } from "@pierre/diffs";
+import type { HighlighterTypes, SelectedLineRange } from "@pierre/diffs";
 import {
   CodeView,
   type CodeViewHandle,
@@ -11,10 +11,12 @@ import {
 } from "@pierre/diffs/react";
 import DiffsWorker from "@pierre/diffs/worker/worker.js?worker";
 import { createFileTreeIconResolver, type FileTreeIcons, getBuiltInSpriteSheet } from "@pierre/trees";
-import { type CSSProperties, type ReactNode, type Ref, useEffect, useInsertionEffect, useRef } from "react";
-import { DIFF_SURFACE_THEME_UNSAFE_CSS, DIFF_THEMES } from "@/lib/diff-rendering";
+import { type CSSProperties, type ReactNode, type Ref, useEffect, useInsertionEffect, useRef, useState } from "react";
+import { codeContext, fenceLanguage } from "@/lib/chat-context";
+import { DIFF_SURFACE_THEME_UNSAFE_CSS, DIFF_THEMES, fnv1a32 } from "@/lib/diff-rendering";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
+import { type LineCommentGroup, useLineComments } from "./line-comments";
 
 /**
  * Highlights' hand-written lexers tokenize large files much faster than
@@ -265,6 +267,7 @@ export function StyledDiffCodeView<LAnnotation = undefined>({ options, viewerRef
 }
 
 const SOURCE_PREVIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
+${SELECTED_LINES_UNSAFE_CSS}
   diffs-container {
     --diffs-bg: var(--code-background, var(--background)) !important;
     --diffs-light-bg: var(--code-background, var(--background)) !important;
@@ -287,11 +290,28 @@ export function ReadOnlySourcePreview(props: {
   /** A line to scroll to and mark (T3 Code's useFileLineReveal); again for a new `request`. */
   line?: number;
   request?: number;
+  /** The draft that comments on its lines go into, if they can be made (T3 Code's file comments). */
+  draftKey?: string;
 }) {
   const theme = useUi((s) => s.theme);
-  const viewer = useRef<CodeViewHandle<undefined, undefined> | null>(null);
+  const viewer = useRef<CodeViewHandle<LineCommentGroup, undefined> | null>(null);
   const pending = useRef<number | null>(null);
   const line = props.line === undefined ? undefined : Math.min(Math.max(1, props.line), props.text.replace(/\n$/, "").split("\n").length);
+  const [selection, setSelection] = useState<{ id: string; range: SelectedLineRange } | null>(null);
+  const comments = useLineComments(props.draftKey, () => setSelection(null));
+  const beginComment = (range: SelectedLineRange | null) => {
+    if (!range || !comments.enabled) return;
+    const start = Math.max(1, Math.min(range.start, range.end));
+    const end = Math.max(range.start, range.end);
+    const code = props.text.split("\n").slice(start - 1, end).join("\n");
+    comments.begin({
+      item: props.name,
+      side: "additions",
+      line: end,
+      rangeLabel: start === end ? `L${start}` : `L${start} to L${end}`,
+      context: codeContext(props.name, start, end, code, fenceLanguage(props.name)),
+    });
+  };
   const flush = () => {
     const v = viewer.current;
     if (pending.current === null || !v?.getInstance() || !v.getItem(props.name)) return;
@@ -307,18 +327,22 @@ export function ReadOnlySourcePreview(props: {
   }, [line, props.request]);
   return (
     <DiffWorkerPool>
-      <CodeView
+      <CodeView<LineCommentGroup>
         key={`${props.name}:${props.text.length}`}
         ref={viewer}
-        selectedLines={line === undefined ? null : { id: props.name, range: { start: line, end: line } }}
+        selectedLines={selection ?? (line === undefined ? null : { id: props.name, range: { start: line, end: line } })}
+        onSelectedLinesChange={setSelection}
         className="file-preview-virtualizer min-h-0 flex-1 overflow-auto [--code-background:var(--background)] outline-none"
         items={[
           {
             id: props.name,
             type: "file",
             file: { name: props.name, contents: props.text, ...(props.cacheKey ? { cacheKey: props.cacheKey } : {}) },
+            annotations: comments.annotations(props.name),
+            version: fnv1a32(comments.signature(props.name)),
           },
         ]}
+        renderAnnotation={(...[annotation]) => comments.render(annotation.metadata)}
         options={{
           disableFileHeader: true,
           overflow: props.wordWrap ? "wrap" : "scroll",
@@ -326,6 +350,10 @@ export function ReadOnlySourcePreview(props: {
           preferredHighlighter: PREFERRED_HIGHLIGHTER,
           themeType: theme,
           unsafeCSS: SOURCE_PREVIEW_UNSAFE_CSS,
+          enableGutterUtility: comments.enabled && !comments.writing,
+          enableLineSelection: comments.enabled && !comments.writing,
+          onGutterUtilityClick: beginComment,
+          onLineSelectionEnd: beginComment,
           onPostRender: () => flushRef.current(),
           itemMetrics: { spacing: 0, paddingTop: 0, paddingBottom: 8 },
           layout: { paddingTop: 0, paddingBottom: 0, gap: 0 },

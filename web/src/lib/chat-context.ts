@@ -7,6 +7,15 @@ export function fence(text: string, language = ""): string {
   return `${marks}${language}\n${text}\n${marks}`;
 }
 
+/** A file's fence language, from its extension or a dotfile's name; `text` without either (T3 Code's inferReviewCommentFenceLanguage). */
+export function fenceLanguage(path: string): string {
+  const name = path.slice(path.lastIndexOf("/") + 1).toLowerCase();
+  const dot = name.lastIndexOf(".");
+  if (dot > 0 && dot < name.length - 1) return name.slice(dot + 1);
+  if (name.startsWith(".") && name.length > 1) return name.slice(1);
+  return "text";
+}
+
 /** Lines from a terminal, a file or a diff as they go into a message: where they're from, then their text fenced. */
 export function codeContext(source: string, start: number, end: number, text: string, language = ""): string {
   const lines = start === end ? `line ${start}` : `lines ${start}-${end}`;

@@ -1,11 +1,15 @@
 import { expect, test } from "vitest";
-import { addToDraft, codeContext, fence, removeFromDraft } from "./chat-context";
+import { addToDraft, codeContext, fence, fenceLanguage, removeFromDraft } from "./chat-context";
 import { useUi } from "./store";
 
 test("a fence is longer than any run of backticks in what it holds", () => {
   expect(fence("x", "ts")).toBe("```ts\nx\n```");
   expect(fence("a ```b``` c")).toBe("````\na ```b``` c\n````");
   expect(codeContext("src/a.ts", 3, 5, "x", "ts")).toBe("src/a.ts lines 3-5:\n```ts\nx\n```\n");
+});
+
+test("a file's lines are fenced in the language its name says", () => {
+  expect(["src/a.ts", "Makefile", ".gitignore", "dir.v2/README.MD"].map(fenceLanguage)).toEqual(["ts", "text", "gitignore", "md"]);
 });
 
 test("context goes into a draft as its own paragraph, and comes out leaving no gap", () => {

@@ -588,6 +588,37 @@ test("a file opens at a line: scrolled to and marked, again when asked again, in
   expect(useUi.getState().filePrefs.markdown).toBe(true);
 });
 
+test("lines picked in a file take a comment, which goes into the thread's draft with the lines", async () => {
+  fakeApi({
+    "GET /v1/machines/:id": m,
+    "GET /v1/machines/:id/files": (c: Call): FsEntry => {
+      const path = c.query.get("path") ?? "";
+      if (!path) return { fs_id: "s2", path, kind: "dir", size: 0, mode: 0o755, mtime: "2026-11-10T00:00:00Z", entries: [] };
+      return { fs_id: "s2", path, kind: "file", size: 8, mode: 0o644, mtime: "2026-11-10T00:00:00Z", content: btoa("a\nb\nc\nd\n") };
+    },
+  });
+  useUi.setState({ thread: "t1", inspector: { tab: "machine" } });
+  renderInspector();
+  act(() => useUi.getState().inspectFile("m1", "src/main.rs"));
+  await screen.findByTestId("source-preview");
+  expect(codeView.options).toMatchObject({ enableGutterUtility: true, enableLineSelection: true });
+
+  // Dragged up the line numbers from 3 to 2.
+  act(() => (codeView.options?.onLineSelectionEnd as (r: unknown) => void)({ start: 3, end: 2 }));
+  const box = await screen.findByRole("textbox", { name: "Comment on lines L2 to L3" });
+  fireEvent.change(box, { target: { value: "Why both?" } });
+  fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+  expect(useUi.getState().drafts.t1).toBe("src/main.rs lines 2-3:\n```rs\nb\nc\n```\nWhy both?\n");
+  expect(screen.getByTestId("annotation")).toHaveAttribute("data-line", "3");
+  expect(screen.getByTestId("annotation")).toHaveTextContent("Why both?");
+
+  // One from the gutter, on a line of its own.
+  act(() => gutterUtility("src/main.rs", { start: 4, end: 4 }));
+  fireEvent.change(await screen.findByRole("textbox", { name: "Comment on lines L4" }), { target: { value: "Last" } });
+  fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+  expect(useUi.getState().drafts.t1).toMatch(/Why both\?\n\nsrc\/main\.rs line 4:\n```rs\nd\n```\nLast\n$/);
+});
+
 test("searching files asks the host about the whole snapshot, not just the folders listed", async () => {
   const api = fakeApi({
     "GET /v1/machines/:id": m,

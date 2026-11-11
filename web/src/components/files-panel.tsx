@@ -398,6 +398,7 @@ function FilePreview({
   request?: number;
 }) {
   const media = mediaOf(path);
+  const thread = useUi((s) => s.thread);
   const file = useQuery(machineFilesQuery(machine, fsId, path, media ? MEDIA_LIMIT : undefined));
   if (file.isPending)
     return (
@@ -442,7 +443,15 @@ function FilePreview({
         // No scripts, no origin: the page as markup and styles only; what it links to doesn't load.
         <iframe title={path} sandbox="" srcDoc={text} className="min-h-0 w-full flex-1 border-0 bg-white" />
       ) : (
-        <ReadOnlySourcePreview name={path} text={text} cacheKey={`${fsId}:${path}`} wordWrap={wrap} line={line} request={request} />
+        <ReadOnlySourcePreview
+          name={path}
+          text={text}
+          cacheKey={`${fsId}:${path}`}
+          wordWrap={wrap}
+          line={line}
+          request={request}
+          draftKey={thread}
+        />
       )}
     </>
   );
