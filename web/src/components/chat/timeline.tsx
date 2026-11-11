@@ -24,7 +24,7 @@ import {
   XIcon,
 } from "lucide-react";
 import { Link } from "@tanstack/react-router";
-import { isNoAccount } from "@/lib/model-errors";
+import { isNoAccount, isNoServingAccount } from "@/lib/model-errors";
 import {
   Fragment,
   type KeyboardEvent,
@@ -943,18 +943,25 @@ function ThoughtPreview({ text, fallback }: { text: string; fallback: string }) 
 /** An answer whose model call failed: why, and where to fix it when it's a missing account. */
 function ModelError({ error }: { error: string }) {
   const noAccount = isNoAccount(error);
+  const noServing = !noAccount && isNoServingAccount(error);
   return (
     <div role="alert" className="mt-1 flex items-start gap-2 rounded-lg border border-destructive/32 bg-destructive/4 px-3 py-2 text-sm">
       <CircleAlertIcon className="mt-0.5 size-4 shrink-0 text-destructive-foreground" />
       <div className="min-w-0 flex-1">
-        <p className="font-medium text-destructive-foreground">{noAccount ? "No model provider is linked" : "The model call failed"}</p>
+        <p className="font-medium text-destructive-foreground">
+          {noAccount ? "No model provider is linked" : noServing ? "No model account can serve this request" : "The model call failed"}
+        </p>
         <p className="text-xs break-words text-muted-foreground">
-          {noAccount ? "This org has no linked model account, so the agent couldn't answer. Link one in Settings → Inference, then retry." : error}
+          {noAccount
+            ? "This org has no linked model account, so the agent couldn't answer. Link one in Settings → Inference, then retry."
+            : noServing
+              ? `None of this org's model accounts can serve this request (${error}). Pick another model, or link an account for this one in Settings → Inference.`
+              : error}
         </p>
       </div>
-      {noAccount && (
+      {(noAccount || noServing) && (
         <Link to="/settings/inference" className="shrink-0 text-xs font-medium text-foreground underline-offset-4 hover:underline">
-          Link an account
+          {noAccount ? "Link an account" : "Model accounts"}
         </Link>
       )}
     </div>

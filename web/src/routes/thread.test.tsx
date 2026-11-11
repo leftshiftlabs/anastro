@@ -697,7 +697,7 @@ test("with no model account linked, the composer says where to link one and won'
   expect(screen.getByRole("button", { name: "Link a model account to send messages." })).toBeDisabled();
 });
 
-test("an answer whose model call found no account says so, and the banner too", async () => {
+const failedOn = (detail: string) =>
   fakeApi({
     ...signedIn,
     "GET /v1/threads/:id": thread({ status: "failed" }, { run_failure: "model_error" }),
@@ -714,7 +714,7 @@ test("an answer whose model call found no account says so, and the banner too", 
                 role: "assistant",
                 content: [],
                 stopReason: "error",
-                errorMessage: '404 {"title":"Not Found","status":404,"detail":"the org has no inference account that takes chat/completions requests"}',
+                errorMessage: `404 {"title":"Not Found","status":404,"detail":"${detail}"}`,
               },
             ],
           },
@@ -722,11 +722,25 @@ test("an answer whose model call found no account says so, and the banner too", 
       ],
     },
   });
+
+test("an answer whose model call found no account says so, and the banner too", async () => {
+  failedOn("the org has no inference accounts linked");
   renderApp("/projects/p1/threads/t1");
   expect(await screen.findByText("No model provider is linked")).toBeInTheDocument();
   expect(screen.queryByText("(empty response)")).not.toBeInTheDocument();
   const alerts = await screen.findAllByRole("alert");
   expect(alerts.some((a) => a.textContent?.includes("No model provider is linked to this org, so the agent can't answer."))).toBe(true);
+});
+
+test("an answer no linked account could serve says that, not that none is linked", async () => {
+  const detail = "none of the org's inference accounts takes chat/completions requests";
+  failedOn(detail);
+  renderApp("/projects/p1/threads/t1");
+  expect(await screen.findByText("No model account can serve this request")).toBeInTheDocument();
+  expect(screen.queryByText("No model provider is linked")).not.toBeInTheDocument();
+  const alerts = await screen.findAllByRole("alert");
+  expect(alerts.some((a) => a.textContent?.includes(`None of this org's model accounts can serve this request (${detail}).`))).toBe(true);
+  expect(alerts.some((a) => a.textContent?.includes("No model provider is linked"))).toBe(false);
 });
 
 test("⌘F finds in the thread: the count, next and previous, Escape to close", async () => {

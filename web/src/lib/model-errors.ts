@@ -16,9 +16,14 @@ export function modelErrorText(message: string): string {
   return message.trim();
 }
 
-/** The gateway found no linked account for the org (§17.1). */
+/** The org has no linked account at all (§17.1). */
 export function isNoAccount(text: string): boolean {
-  return /no inference account|no model accounts? (is|are) linked/i.test(text);
+  return /no inference accounts? (is |are )?linked|no model accounts? (is|are) linked/i.test(text);
+}
+
+/** The org has accounts, but none takes the request (§17.3). */
+export function isNoServingAccount(text: string): boolean {
+  return /none of the org's inference accounts|no inference account that takes/i.test(text);
 }
 
 const reasons: Record<string, string> = {
@@ -33,6 +38,7 @@ const reasons: Record<string, string> = {
 /** A run failure's reason code, with the model's own error when there is one. */
 export function runFailureText(reason: string, error?: string): string {
   if (error && isNoAccount(error)) return "No model provider is linked to this org, so the agent can't answer.";
+  if (error && isNoServingAccount(error)) return `None of this org's model accounts can serve this request (${error}).`;
   const why = reasons[reason] ?? `The last run ended without an answer: ${reason}`;
   return error ? `${why} ${error}` : why;
 }
