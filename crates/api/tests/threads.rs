@@ -1428,9 +1428,14 @@ async fn editors_delete_threads_detaching_or_destroying_their_machines(pool: PgP
     .fetch_one(&pool)
     .await
     .unwrap();
+    let (org,): (Uuid,) = sqlx::query_as("select org_id from auth.projects where id = $1")
+        .bind(p)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(
         event,
-        json!({ "project": p, "title": "Parent", "by": alice_id })
+        json!({ "org": org, "project": p, "title": "Parent", "by": alice_id })
     );
 
     // Or its machines go with it.

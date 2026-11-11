@@ -198,17 +198,19 @@ pub async fn archive(db: &Db, id: Uuid, by: Uuid) -> Result<bool, sqlx::Error> {
 pub async fn delete(db: &Db, id: Uuid, by: Uuid) -> Result<bool, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
-    let row: Option<(Uuid, String)> =
-        sqlx::query_as("delete from threads.threads where id = $1 returning project_id, title")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if let Some((project, title)) = &row {
+    let row: Option<(Uuid, Uuid, String)> = sqlx::query_as(
+        "delete from threads.threads t using auth.projects p \
+         where t.id = $1 and p.id = t.project_id returning p.org_id, t.project_id, t.title",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((org, project, title)) = &row {
         emit_event(
             &mut *tx,
             "thread.deleted",
             &format!("thread:{id}"),
-            serde_json::json!({ "project": project, "title": title, "by": by }),
+            serde_json::json!({ "org": org, "project": project, "title": title, "by": by }),
         )
         .await?;
     }
