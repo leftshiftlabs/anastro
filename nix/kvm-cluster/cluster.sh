@@ -7,8 +7,8 @@
 # (nix/dev/cluster.sh), whose VMs have no /dev/kvm on a Mac.
 #
 # The nodes run the anastrod and anastroctl this script cross-builds (static,
-# musl) and the web UI from web/dist, shared at /anastro-e2e: `deploy` puts
-# new ones there and restarts them. Colima forwards TCP ports to the Mac but
+# musl), the web UI from web/dist and the sidecar's sources, shared at
+# /anastro-e2e: `deploy` puts new ones there and restarts them. Colima forwards TCP ports to the Mac but
 # not UDP, so the Mac's anastroctl reaches each node through the iroh relay
 # it runs, at 127.0.0.1:3350+n; apid's HTTP is at 127.0.0.1:8450+n. This
 # machine's device key is the first admin, and the dev operator key signs the
@@ -18,7 +18,7 @@
 #   cluster.sh down             stop the nodes (their state is kept)
 #   cluster.sh destroy          remove the nodes and their state
 #   cluster.sh status           each node, and apid's health
-#   cluster.sh deploy           rebuild anastrod, anastroctl and the UI, restart every service running them
+#   cluster.sh deploy           rebuild anastrod, anastroctl, the UI and the sidecar, restart every service running them
 #   cluster.sh shell <node> [cmd...]  a root shell (or a command) on a node
 #   cluster.sh crash <node>     kill a node's container (failover testing)
 #   cluster.sh start <node>     start a stopped node again
@@ -75,9 +75,12 @@ build_bin() {
     cp "$cargo_target/$arch-unknown-linux-musl/debug/$b" "$share/bin/.$b.new"
     mv -f "$share/bin/.$b.new" "$share/bin/$b"
   done
-  [ -d "$root/web/dist" ] || (cd "$root/web" && pnpm build)
+  (cd "$root/web" && pnpm build >/dev/null)
   rm -rf "$share/.ui.new" && cp -R "$root/web/dist" "$share/.ui.new"
   rm -rf "$share/ui" && mv "$share/.ui.new" "$share/ui"
+  rm -rf "$share/.agents.new" && mkdir -p "$share/.agents.new"
+  cp -R "$root/agents/package.json" "$root/agents/src" "$share/.agents.new/"
+  rm -rf "$share/agents" && mv "$share/.agents.new" "$share/agents"
 }
 
 # The system's closure in its own volume: what it lacks is copied in, and
@@ -128,23 +131,27 @@ running() { [ "$(docker inspect -f '{{.State.Running}}' "$(container "$1")" 2>/d
 
 # Privileged, with /dev/kvm, its own cgroup tree and /run, as the lane's
 # nodes (nix/kvm-e2e/e2e.sh); its relay and apid published on the Mac's
-# loopback.
+# loopback. Its state is /var/lib, in a volume of its own, so a node on an
+# older system is booted anew on the new one (sync_store has dropped the
+# old one's paths by then).
 boot() {
   local node=$1 system=$2 n c
   n=$(num "$node")
   c=$(container "$node")
   if exists "$node"; then
-    [ "$(docker inspect -f '{{index .Config.Labels "system"}}' "$c")" = "$system" ] ||
-      log "$node runs an older system; 'just kvm-cluster destroy && just kvm-cluster up' boots the new one"
-    running "$node" || docker start "$c" >/dev/null
-    return
+    if [ "$(docker inspect -f '{{index .Config.Labels "system"}}' "$c")" = "$system" ]; then
+      running "$node" || docker start "$c" >/dev/null
+      return
+    fi
+    log "rebooting $node into the new system"
+    docker rm -f "$c" >/dev/null
   fi
   docker run -d --name "$c" --hostname "$node" --label "system=$system" \
     --privileged --cgroupns=private --restart unless-stopped \
     --network "$net" --ip "$(node_ip "$node")" \
     -p "127.0.0.1:$((3350 + n)):3340" -p "127.0.0.1:$((8450 + n)):7443" \
     --tmpfs /run:rw,exec,suid,mode=0755 --tmpfs /tmp:rw,exec,mode=1777 \
-    -v "$volume:/nix" -v "$share:/anastro-e2e:ro" \
+    -v "$volume:/nix" -v "$c-var:/var/lib" -v "$share:/anastro-e2e:ro" \
     --stop-signal SIGRTMIN+3 -e container=docker \
     "$image" "$system/init" >/dev/null
   log "booting $node"
@@ -257,7 +264,7 @@ cmd_deploy() {
     running "$node" || continue
     docker exec "$(container "$node")" sh -c \
       'systemctl restart anastro-machined.service anastro-apid.service
-       systemctl try-restart anastro-schedd.service anastro-keyd.service anastro-dwfsd.service anastro-hostagent.service anastro-relay.service' &&
+       systemctl try-restart anastro-schedd.service anastro-keyd.service anastro-dwfsd.service anastro-hostagent.service anastro-relay.service anastro-agents.service' &&
       log "restarted anastrod on $node"
   done
 }
@@ -275,7 +282,10 @@ down)
   log "stopped"
   ;;
 destroy)
-  for node in "${nodes[@]}"; do docker rm -f "$(container "$node")" >/dev/null 2>&1 || true; done
+  for node in "${nodes[@]}"; do
+    docker rm -f "$(container "$node")" >/dev/null 2>&1 || true
+    docker volume rm "$(container "$node")-var" >/dev/null 2>&1 || true
+  done
   docker network rm "$net" >/dev/null 2>&1 || true
   docker volume rm "$volume" >/dev/null 2>&1 || true
   rm -rf "$state"

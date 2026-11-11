@@ -2,14 +2,26 @@
 # node of nix/kvm-e2e, with the workspaces store on cp1, and like the VM dev
 # cluster's (nix/dev/node.nix), apid's HTTP on every address, the web UI and
 # the first admin from what cluster.sh shares at /anastro-e2e.
-{ pkgs, ... }:
+{ lib, pkgs, ... }:
 
+let
+  agents = pkgs.callPackage ../agents.nix { };
+in
 {
   anastro.container.storeHost = "cp1";
 
   services.anastro = {
     apid.listen = "0.0.0.0:7443";
     apid.uiDir = "/anastro-e2e/ui";
+    # The sidecar's sources as `deploy` shares them, on the image's Bun and
+    # dependencies; the image's own until the first deploy.
+    agentsPackage = pkgs.writeShellScriptBin "anastro-agents" ''
+      [ -f /anastro-e2e/agents/src/main.ts ] || exec ${lib.getExe agents} "$@"
+      d=$(${pkgs.coreutils}/bin/mktemp -d)
+      ${pkgs.coreutils}/bin/cp -R /anastro-e2e/agents/package.json /anastro-e2e/agents/src "$d/"
+      ${pkgs.coreutils}/bin/ln -s ${agents.nodeModules}/node_modules "$d/node_modules"
+      exec ${lib.getExe agents.bun} "$d/src/main.ts" "$@"
+    '';
     # This machine's device key becomes the first admin.
     bootstrapAdminFile = "/anastro-e2e/bootstrap-admin";
   };
