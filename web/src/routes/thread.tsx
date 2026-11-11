@@ -12,6 +12,7 @@ import {
   PanelRightIcon,
   PencilIcon,
   RotateCwIcon,
+  Trash2Icon,
   XIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -31,6 +32,7 @@ import { QueuedMessages, type QueuedMessagesHandle } from "@/components/chat/que
 import { ThreadFindBar } from "@/components/chat/thread-find-bar";
 import { Timeline, type TimelineHandle } from "@/components/chat/timeline";
 import { ConfirmDialog } from "@/components/confirm";
+import { DeleteThreadDialog } from "@/components/delete-thread";
 import { MachineChip, ResumingBanner } from "@/components/machine";
 import { notify } from "@/components/notices";
 import { TerminalDrawerToggle } from "@/components/terminal-drawer";
@@ -639,6 +641,7 @@ function Breadcrumb({
   const project = useQuery(projectsQuery).data?.find((p) => p.id === t.project);
   const parent = useQuery({ ...threadQuery(t.forked_from ?? ""), enabled: !!t.forked_from });
   const [archiving, setArchiving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [renaming, setRenaming] = useState<{ thread: string; title: string } | null>(null);
   const committed = useRef(false);
@@ -785,6 +788,10 @@ function Breadcrumb({
                 </MenuItem>
               </>
             )}
+            {!onArchive && <MenuSeparator />}
+            <MenuItem variant="destructive" onClick={() => setDeleting(true)}>
+              <Trash2Icon /> Delete thread
+            </MenuItem>
           </MenuPopup>
         </Menu>
       )}
@@ -798,6 +805,7 @@ function Breadcrumb({
           onConfirm={onArchive}
         />
       )}
+      <DeleteThreadDialog thread={t} open={deleting} onOpenChange={setDeleting} />
     </nav>
   );
 }

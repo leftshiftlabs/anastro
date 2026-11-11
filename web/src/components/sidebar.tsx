@@ -1,8 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import {
+  ArchiveIcon,
   ChevronRightIcon,
   FolderIcon,
+  HashIcon,
   HexagonIcon,
   LogOutIcon,
   MoonIcon,
@@ -11,6 +13,7 @@ import {
   SettingsIcon,
   SquarePenIcon,
   SunIcon,
+  Trash2Icon,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
@@ -24,10 +27,15 @@ import { isNewThread, mod, NEW_THREAD_SHORTCUT } from "@/lib/shortcuts";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { openCommandPalette } from "./command-palette";
+import { ConfirmDialog } from "./confirm";
+import { DeleteThreadDialog } from "./delete-thread";
+import { notify } from "./notices";
 import { MachineDot } from "./state";
 import { StatusBadge } from "./status-badge";
 import { Button } from "./ui/button";
+import { Menu, MenuItem, MenuPopup, MenuSeparator } from "./ui/menu";
 import { Rows } from "./ui/skeleton";
+import { showCopiedNotice } from "./ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 
 const row =
@@ -157,7 +165,29 @@ function Threads({ project }: { project: Project }) {
   const threads = useQuery(threadsQuery(project.id));
   const { threadId } = useParams({ strict: false }) as { threadId?: string };
   const navigate = useNavigate();
+  const qc = useQueryClient();
   const list = threads.data ?? [];
+  // A row's context menu (T3 Code's thread actions), where it was opened.
+  const [menu, setMenu] = useState<{ thread: Thread; x: number; y: number } | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [archiving, setArchiving] = useState<Thread | null>(null);
+  const [deleting, setDeleting] = useState<Thread | null>(null);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const archive = useMutation({
+    mutationFn: (t: Thread) => call(api.POST("/v1/threads/{id}/archive", { params: { path: { id: t.id } } })),
+    onSuccess: (d) => {
+      qc.setQueryData(["thread", d.thread.id], d);
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+    },
+    onError: (e) => notify(`Failed to archive thread: ${errorMessage(e)}`),
+  });
+  const anchor = menu && {
+    getBoundingClientRect: () => ({ x: menu.x, y: menu.y, left: menu.x, top: menu.y, right: menu.x, bottom: menu.y, width: 0, height: 0, toJSON: () => ({}) }),
+  };
+  const run = (fn: (t: Thread) => void) => () => {
+    setMenuOpen(false);
+    if (menu) fn(menu.thread);
+  };
 
   // j / k move between the project's threads (§15.1), unless you're typing; mod+Shift+[ and ] from anywhere (T3 Code's thread.previous and thread.next).
   useEffect(() => {
@@ -206,6 +236,11 @@ function Threads({ project }: { project: Project }) {
                 e.dataTransfer.setData(MENTION_TYPE, threadMention(t.title || "Untitled", threadUrl(window.location.origin, project.id, t.id)));
                 e.dataTransfer.effectAllowed = "all";
               }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setMenu({ thread: t, x: e.clientX, y: e.clientY });
+                setMenuOpen(true);
+              }}
               className={cn(
                 "group/sidebar-row flex h-9 w-full items-center gap-2 rounded-md ps-9 pe-2.5 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                 active && "bg-sidebar-row-active",
@@ -229,6 +264,43 @@ function Threads({ project }: { project: Project }) {
         );
       })}
       {list.length === 0 && <li className="py-1 ps-9 text-xs text-sidebar-muted-foreground">No threads yet</li>}
+      <Menu open={menuOpen && !!menu} onOpenChange={setMenuOpen}>
+        <MenuPopup anchor={anchor ?? undefined} align="start" side="bottom" sideOffset={2}>
+          <MenuItem
+            onClick={run((t) =>
+              void (navigator.clipboard?.writeText(t.id) ?? Promise.reject(new Error("The clipboard isn't available.")))
+                .then(() => showCopiedNotice("Thread ID copied", t.id))
+                .catch((e: Error) => notify(`Copying the thread ID: ${e.message}`)),
+            )}
+          >
+            <HashIcon /> Copy thread ID
+          </MenuItem>
+          <MenuSeparator />
+          {menu?.thread.status !== "archived" && (
+            <MenuItem disabled={menu?.thread.status === "running" || menu?.thread.status === "waiting"} onClick={run(setArchiving)}>
+              <ArchiveIcon /> Archive thread
+            </MenuItem>
+          )}
+          <MenuItem
+            variant="destructive"
+            onClick={run((t) => {
+              setDeleting(t);
+              setDeleteOpen(true);
+            })}
+          >
+            <Trash2Icon /> Delete thread
+          </MenuItem>
+        </MenuPopup>
+      </Menu>
+      <ConfirmDialog
+        open={!!archiving}
+        onOpenChange={(o) => !o && setArchiving(null)}
+        title="Archive this thread?"
+        description="Its machines are detached and stopped."
+        action="Archive"
+        onConfirm={() => archiving && archive.mutate(archiving)}
+      />
+      {deleting && <DeleteThreadDialog thread={deleting} open={deleteOpen} onOpenChange={setDeleteOpen} />}
     </ul>
   );
 }

@@ -562,6 +562,35 @@ test("the title opens the thread's actions: copy, fork from latest, archive", as
   expect(api.find("POST", "/v1/threads/t1/fork")[0].body).toEqual({ at_entry: 4 });
 });
 
+test("Delete thread asks first, offers to destroy its machines, and goes to the project's next thread", async () => {
+  const api = setup("running", [machine()], {
+    "GET /v1/threads": [thread().thread, thread({ id: "t2", title: "Release notes" }).thread],
+    "DELETE /v1/threads/:id": { id: "t1", detached: [], destroyed: ["m1"] },
+  });
+  const { router } = renderApp("/projects/p1/threads/t1");
+  const title = await screen.findByRole("button", { name: "Thread actions for Fix flaky auth test" });
+
+  // A running thread can't be archived, but can be deleted: that stops it.
+  fireEvent.click(title);
+  expect(await screen.findByRole("menuitem", { name: "Archive thread" })).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Delete thread" }));
+  const dialog = await screen.findByRole("dialog", { name: 'Delete thread "Fix flaky auth test"?' });
+  expect(within(dialog).getByText(/permanently clears conversation history/)).toBeInTheDocument();
+  expect(await within(dialog).findByText(/Its machines \(auth-repro\) are detached and keep running/)).toBeInTheDocument();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(api.find("DELETE", "/v1/threads/t1")).toHaveLength(0);
+
+  fireEvent.click(title);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete thread" }));
+  const again = await screen.findByRole("dialog", { name: 'Delete thread "Fix flaky auth test"?' });
+  fireEvent.click(await within(again).findByRole("switch", { name: "Destroy its machines too" }));
+  fireEvent.click(within(again).getByRole("button", { name: "Delete" }));
+  await waitFor(() => expect(api.find("DELETE", "/v1/threads/t1")).toHaveLength(1));
+  expect(api.find("DELETE", "/v1/threads/t1")[0].query.get("destroy_machines")).toBe("true");
+  await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1/threads/t2"));
+});
+
 test("double-clicking the title, or Rename thread, renames it: Enter saves, Escape doesn't, blank is refused", async () => {
   const api = setup("idle", [machine()], {
     "PATCH /v1/threads/:id": (c: { body: { title: string } }) => thread({ title: c.body.title }),

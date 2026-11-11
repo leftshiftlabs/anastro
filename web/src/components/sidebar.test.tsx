@@ -85,6 +85,39 @@ test("⌘⇧O starts a thread: in the org's one project, or picked in the palett
   await waitFor(() => expect(second.router.state.location.pathname).toBe("/projects/p3"));
 });
 
+test("a thread row's context menu archives or deletes it; deleting the one you're on leaves it", async () => {
+  let list = [thread({ id: "t1", title: "Fix flaky auth test" }).thread, thread({ id: "t2", title: "Release notes" }).thread];
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/threads": () => list,
+    "GET /v1/threads/:id": (_: unknown, p: Record<string, string>) => thread({ id: p.id }),
+    "GET /v1/threads/:id/entries": { entries: [], next_before: null },
+    "GET /v1/machines": [],
+    "POST /v1/threads/:id/archive": thread({ id: "t2", status: "archived" }),
+    "DELETE /v1/threads/:id": (_: unknown, p: Record<string, string>) => {
+      list = list.filter((t) => t.id !== p.id);
+      return { id: p.id, detached: [], destroyed: [] };
+    },
+  });
+  const { router } = renderApp("/projects/p1/threads/t1");
+  const nav = await screen.findByRole("complementary", { name: "Navigation" });
+
+  fireEvent.contextMenu(await within(nav).findByRole("link", { name: /Release notes/ }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Archive thread" }));
+  fireEvent.click(within(await screen.findByRole("dialog", { name: "Archive this thread?" })).getByRole("button", { name: "Archive" }));
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t2/archive")).toHaveLength(1));
+
+  fireEvent.contextMenu(within(nav).getByRole("link", { name: /Fix flaky auth test/ }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete thread" }));
+  const dialog = await screen.findByRole("dialog", { name: 'Delete thread "Fix flaky auth test"?' });
+  expect(within(dialog).queryByRole("switch")).not.toBeInTheDocument();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+  await waitFor(() => expect(api.find("DELETE", "/v1/threads/t1")).toHaveLength(1));
+  expect(api.find("DELETE", "/v1/threads/t1")[0].query.get("destroy_machines")).toBe("false");
+  await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1/threads/t2"));
+  await waitFor(() => expect(within(nav).queryByRole("link", { name: /Fix flaky auth test/ })).not.toBeInTheDocument());
+});
+
 test("creates a project in the current org", async () => {
   const api = fakeApi({
     ...signedIn,
