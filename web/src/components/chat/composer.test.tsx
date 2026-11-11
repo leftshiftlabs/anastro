@@ -53,6 +53,19 @@ test("Shift+Enter continues a list and Tab indents it; Enter still sends", async
   expect(onSend).toHaveBeenCalledWith(expect.objectContaining({ text: "- one\n  -" }));
 });
 
+test("the message box keeps the caret through a send, to type the next one", async () => {
+  let done = () => {};
+  const { input } = composer({ onSend: vi.fn(() => new Promise<void>((r) => (done = r))) });
+  input.focus();
+  type(input, "hello");
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(input).toHaveFocus();
+  expect(input).toHaveAttribute("aria-busy", "true");
+  await act(async () => done());
+  expect(input).toHaveFocus();
+  expect(input).not.toHaveAttribute("aria-busy", "true");
+});
+
 test("while an approval waits, Enter steers even when follow-ups queue", () => {
   useUi.setState({ followUp: "queue" });
   useUi.getState().setDraft("t1", "use pnpm instead");

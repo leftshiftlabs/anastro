@@ -777,7 +777,8 @@ export function Composer({
               aria-label="Message"
               rows={hero ? 3 : 2}
               value={text}
-              disabled={sending}
+              readOnly={sending}
+              aria-busy={sending}
               placeholder={
                 placeholder ??
                 (editing
