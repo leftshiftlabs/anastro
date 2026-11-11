@@ -646,7 +646,8 @@ export function Composer({
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (e.key.toLowerCase() !== "s" || !(isMac ? e.metaKey : e.ctrlKey) || e.shiftKey || e.altKey) return;
-      if (e.target instanceof Element && e.target.closest(".xterm")) return;
+      // A file being edited saves instead.
+      if (e.target instanceof Element && e.target.closest(".xterm, [data-file-editor]")) return;
       // Always the stash's, so the browser's save dialog never opens.
       e.preventDefault();
       e.stopPropagation();

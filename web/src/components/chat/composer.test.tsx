@@ -173,6 +173,19 @@ test("Ctrl+S stashes the draft, and brings it back into another thread", async (
   expect(useDrafts.getState().stash).toEqual([]);
 });
 
+test("Ctrl+S in a file being edited is the file's, not the stash's", () => {
+  useUi.getState().setDraft("t1", "half a thought");
+  composer();
+  const editor = document.createElement("div");
+  editor.setAttribute("data-file-editor", "");
+  const box = editor.appendChild(document.createElement("div"));
+  document.body.appendChild(editor);
+  fireEvent.keyDown(box, { key: "s", ctrlKey: true });
+  expect(useUi.getState().drafts.t1).toBe("half a thought");
+  expect(useDrafts.getState().stash).toEqual([]);
+  editor.remove();
+});
+
 test("a prompt over the limit isn't sent, and says so until it fits", () => {
   useUi.getState().setDraft("t1", "x".repeat(MAX_PROMPT_CHARS + 2));
   const { input, onSend } = composer();

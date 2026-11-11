@@ -1024,7 +1024,7 @@ export function FilesPanel({ machine: m, path, tab }: { machine: Machine; path?:
     if (isDirty(draft) && writable(m)) void saveDraft(m.id, path, { onSaved: saved(qc, m.id) });
   };
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background" onKeyDownCapture={onKeyDownCapture}>
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background" data-file-editor={draft ? "" : undefined} onKeyDownCapture={onKeyDownCapture}>
       <div className={SUBHEADER} data-surface-subheader>
         <ScrollArea radius="none" hideScrollbars scrollFade className="min-w-0 flex-1">
           <div className="flex h-full w-max min-w-full items-center text-xs">
