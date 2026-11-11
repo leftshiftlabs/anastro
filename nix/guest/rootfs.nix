@@ -1,7 +1,9 @@
 # The guest image's root: an erofs image of a few packages' closure, with
 # `/usr/bin` linking their binaries and anastro-guest as init. Read-only:
-# init lays a writable overlay over it (crates/guest/src/init.rs).
+# init lays a writable overlay over it (crates/guest/src/init.rs), whose
+# upper layer is on the machine's disk, so what Nix adds to /nix stays there.
 {
+  lib,
   runCommand,
   buildEnv,
   closureInfo,
@@ -23,8 +25,10 @@
   gzip,
   less,
   ncurses,
+  nix,
   procps,
   which,
+  sqlite,
   xz,
   # What a Nix environment adds (§14.2): each package's `bin` joins `/usr/bin`.
   extraPackages ? [ ],
@@ -51,6 +55,8 @@ let
       less
       # clear, tput and reset, and the terminfo the terminal's TERM names.
       ncurses
+      # Single-user, as root: builds run in the machine (§14.2).
+      nix
       procps
       which
       xz
@@ -74,9 +80,29 @@ let
     	helper = anastro
     	useHttpPath = true
   '';
+  # Root's own store, no daemon or build users. The kernel has the namespaces
+  # the sandbox needs; builds are under /nix/var/nix/builds, on the disk.
+  nixConf = writeText "nix.conf" ''
+    experimental-features = nix-command flakes
+    substituters = https://cache.nixos.org
+    trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
+    build-users-group =
+    sandbox = true
+    max-jobs = auto
+    cores = 0
+    ssl-cert-file = /etc/ssl/certs/ca-certificates.crt
+    nix-path = nixpkgs=flake:nixpkgs
+  '';
+  # The agent's environment (crates/guest/src/agent.rs) has these already;
+  # this is for a login shell started without it.
   profile = writeText "profile" ''
     PS1='\u@\h:\w\$ '
     export GIT_CONFIG_SYSTEM=/etc/gitconfig
+    export NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+    case ":$PATH:" in
+      *:/nix/var/nix/profiles/default/bin:*) ;;
+      *) export PATH="$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$PATH" ;;
+    esac
     for f in /etc/profile.d/*.sh; do
       [ -r "$f" ] && . "$f"
     done
@@ -85,7 +111,10 @@ let
 in
 runCommand "anastro-guest-rootfs.img"
   {
-    nativeBuildInputs = [ erofs-utils ];
+    nativeBuildInputs = [
+      erofs-utils
+      nix
+    ];
     passthru = { inherit env; };
     # The image holds its closure: what it names isn't needed beside it.
     __structuredAttrs = true;
@@ -95,8 +124,14 @@ runCommand "anastro-guest-rootfs.img"
     root=$PWD/root
     mkdir -p $root/nix/store $root/usr/share $root/etc/ssl/certs $root/etc/profile.d \
       $root/proc $root/sys $root/dev $root/run $root/tmp $root/root $root/home \
-      $root/var/tmp $root/mnt $root/workspace $root/.anastro/rw $root/.anastro/root $root/.anastro/old
+      $root/var/tmp $root/mnt $root/workspace $root/.anastro/rw $root/.anastro/root $root/.anastro/old \
+      $root/etc/nix $root/nix/var/nix/gcroots
     xargs -a ${closure}/store-paths cp -a -t $root/nix/store
+    # Nix knows the image's paths as valid, and keeps them from its GC.
+    HOME=$TMPDIR NIX_REMOTE="local?root=$root" nix-store --load-db < ${closure}/registration
+    ${lib.getBin sqlite}/bin/sqlite3 $root/nix/var/nix/db/db.sqlite 'UPDATE ValidPaths SET registrationTime = 1'
+    ln -s ${env} $root/nix/var/nix/gcroots/anastro-guest-env
+    ln -s ${cacert} $root/nix/var/nix/gcroots/cacert
     ln -s ${env}/bin $root/usr/bin
     ln -s ${env}/share/terminfo $root/usr/share/terminfo
     ln -s usr/bin $root/bin
@@ -104,6 +139,7 @@ runCommand "anastro-guest-rootfs.img"
     ln -s ${cacert}/etc/ssl/certs/ca-bundle.crt $root/etc/ssl/certs/ca-certificates.crt
     cp ${profile} $root/etc/profile
     cp ${gitconfig} $root/etc/gitconfig
+    cp ${nixConf} $root/etc/nix/nix.conf
     printf 'root:x:0:0:root:/root:/bin/bash\nnobody:x:65534:65534:nobody:/var/empty:/bin/false\n' > $root/etc/passwd
     printf 'root:x:0:\ntty:x:5:\nnogroup:x:65534:\n' > $root/etc/group
     printf 'ID=anastro-guest\nNAME="Anastro guest"\n' > $root/etc/os-release

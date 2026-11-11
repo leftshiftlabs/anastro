@@ -203,13 +203,17 @@ impl Control for Group {
 /// What every process the agent starts gets, under the request's own.
 fn base_env() -> BTreeMap<&'static str, &'static str> {
     BTreeMap::from([
-        ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        (
+            "PATH",
+            "/root/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin",
+        ),
         ("HOME", "/root"),
         ("USER", "root"),
         ("LOGNAME", "root"),
         ("SHELL", "/bin/bash"),
         ("LANG", "C.UTF-8"),
         ("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt"),
+        ("NIX_SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt"),
     ])
 }
 

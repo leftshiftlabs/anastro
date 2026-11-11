@@ -1,6 +1,6 @@
 //! Boots the guest image under Cloud Hypervisor and checks the agent end to
 //! end: exec, signals with §14.6's SIGINT-then-SIGKILL, terminals, sync, the
-//! workspace, the writable root on the machine's disk, and shutdown. Run in
+//! workspace, the writable root on the machine's disk, Nix, and shutdown. Run in
 //! the KVM test container by `just kvm-test`.
 
 use std::collections::BTreeMap;
@@ -59,6 +59,13 @@ async fn main() -> anyhow::Result<()> {
     let r = vm.exec(cmd("cat /root/persisted")).await?;
     ensure!(r.stdout == "kept\n", "after a reboot: {r:?}");
     println!("ok disk persists across boots");
+    let r = vm
+        .exec(cmd(
+            "nix-store --check-validity $(cat /root/nix-built) && cat $(cat /root/nix-built)",
+        ))
+        .await?;
+    ensure!(r.stdout == "built in /build\n", "after a reboot: {r:?}");
+    println!("ok what nix built persists across boots");
     vm.call(&GuestRequest::Shutdown).await?;
     vm.wait(Duration::from_secs(20)).await?;
 
@@ -108,6 +115,25 @@ async fn checks(vm: &TestVm, workspace: &std::path::Path) -> anyhow::Result<()> 
         .await?;
     ensure!(r.stdout == "1\ntools\n" && r.code == Some(0), "{r:?}");
     println!("ok writable overlay root, git, curl, certificates");
+
+    // The image's own paths are valid in Nix's database, and a build lands
+    // in its sandbox, on the machine's disk. No network here: nothing from a
+    // substituter.
+    let r = vm
+        .exec(cmd(
+            "nix --version && nix-store --check-validity \"$(dirname \"$(readlink /usr/bin)\")\" \
+             && nix build --offline --no-link --impure --print-out-paths --expr 'derivation { name = \"t\"; \
+             system = builtins.currentSystem; builder = \"/bin/sh\"; args = [ \"-c\" \"echo built in $PWD > $out\" ]; }' \
+             | tee /root/nix-built | xargs cat",
+        ))
+        .await?;
+    ensure!(
+        r.stdout.starts_with("nix (Nix) ")
+            && r.stdout.ends_with("\nbuilt in /build\n")
+            && r.code == Some(0),
+        "{r:?}"
+    );
+    println!("ok nix, its database, a build");
 
     // §14.6: SIGINT first...
     let mut c = vm.request(&GuestRequest::Exec(cmd("sleep 1000"))).await?;
