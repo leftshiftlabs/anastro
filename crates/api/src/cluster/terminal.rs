@@ -13,9 +13,12 @@
 //! to the session on the new host from there, the WebSocket staying open.
 //! Keystrokes meanwhile wait for it.
 //!
-//! When the session ends, a machine attached to a thread is checkpointed, and
-//! what the session changed is recorded in the thread's log (§14.5,
-//! [`super::activity`]).
+//! A machine attached to a thread is checkpointed while the session is open
+//! too: once it has had input and then goes quiet (no input or output) for
+//! `terminal_quiet`, at least every ten of those while it stays busy, and when
+//! it ends. What each checkpoint found changed is recorded in the thread's
+//! log (§14.5, [`super::activity`]), so a long session's changes reach the
+//! agent and rollbacks as they happen rather than when it closes.
 
 use anastro_agent_proto::terminal::{Decoder, Frame};
 use anastro_api_types::Problem;
@@ -25,7 +28,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use serde::Deserialize;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::Instant;
 use utoipa::IntoParams;
 use utoipa::openapi::extensions::Extensions;
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -42,6 +47,9 @@ const PATH: &str = "/v1/machines/{id}/terminal";
 
 /// Keystrokes held while the terminal moves; past this, the oldest go.
 const HELD: usize = 64 << 10;
+
+/// `terminal_quiet`'s default.
+const QUIET: Duration = Duration::from_secs(30);
 
 pub fn router() -> OpenApiRouter<AppState> {
     let mut router = OpenApiRouter::new().routes(routes!(terminal));
@@ -130,9 +138,13 @@ async fn terminal(
         Err(e) => return Err(unavailable(&format!("opening the terminal: {e:#}"))),
     };
     anastro_db::machines::touch(db, id).await?;
+    let quiet = app.terminal_quiet.unwrap_or(QUIET);
     let bridge = Bridge {
         app,
         principal,
+        quiet,
+        pending: None,
+        last_io: Instant::now(),
         machine: id,
         host,
         session,
@@ -149,6 +161,12 @@ fn unavailable(detail: &str) -> ApiError {
 struct Bridge {
     app: AppState,
     principal: Principal,
+    /// How long it goes quiet before a checkpoint.
+    quiet: Duration,
+    /// Since when there's been input the last checkpoint doesn't hold.
+    pending: Option<Instant>,
+    /// The last input or output.
+    last_io: Instant,
     machine: Uuid,
     host: Host,
     session: String,
@@ -206,33 +224,16 @@ impl Bridge {
     /// The session is over: checkpoint a thread's machine and tell the
     /// thread if the session changed its files.
     async fn ended(&self) {
-        let Some(db) = self.app.db.as_ref() else {
-            return;
-        };
-        let m = match anastro_db::machines::get(db, self.machine).await {
-            Ok(Some(m)) => m,
-            _ => return,
-        };
-        let Some(thread) = m.thread_id else { return };
-        if m.workspace_id.is_none() || m.state != "running" || m.desired_state != "running" {
-            return;
+        if self.pending.is_some() {
+            checkpoint(self.app.clone(), self.principal.clone(), self.machine).await;
         }
-        let checkpointed = match Host::current(&self.app, self.machine).await {
-            Ok(host) => host.checkpoint(self.machine, None).await,
-            Err(e) => Err(e),
-        };
-        match checkpointed {
-            Ok(c) => {
-                if let Some(change) = Change::of(&c) {
-                    let p = &self.principal;
-                    activity::record(&self.app, p, &m, thread, Action::Terminal, Some(change))
-                        .await;
-                }
-            }
-            Err(e) => {
-                tracing::warn!(machine = %self.machine, error = %e, "checkpoint after a terminal session")
-            }
-        }
+    }
+
+    /// When the input since the last checkpoint should be checkpointed: once
+    /// the terminal goes quiet, or ten quiet periods after it began.
+    fn due(&self) -> Option<Instant> {
+        let since = self.pending?;
+        Some((self.last_io + self.quiet).min(since + self.quiet * 10))
     }
 
     /// Both ways until either side ends.
@@ -249,7 +250,19 @@ impl Bridge {
         let mut frames = Decoder::default();
         let mut buf = vec![0u8; 16 << 10];
         loop {
+            let due = self.due();
             tokio::select! {
+                () = async {
+                    match due {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    // In the background: keystrokes go on meanwhile.
+                    self.pending = None;
+                    let (app, principal) = (self.app.clone(), self.principal.clone());
+                    tokio::spawn(checkpoint(app, principal, self.machine));
+                }
                 msg = socket.recv() => {
                     let bytes = match msg {
                         Some(Ok(Message::Binary(b))) => b.to_vec(),
@@ -264,6 +277,8 @@ impl Bridge {
                         Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                         Some(Ok(Message::Close(_)) | Err(_)) | None => return Ended::Done,
                     };
+                    self.last_io = Instant::now();
+                    self.pending.get_or_insert(self.last_io);
                     if to_host.write_all(&bytes).await.is_err() {
                         // Kept for the next host, if the machine is moving.
                         held.extend_from_slice(&bytes);
@@ -277,6 +292,7 @@ impl Bridge {
                         Err(_) => return Ended::Done,
                         Ok(n) => n,
                     };
+                    self.last_io = Instant::now();
                     if !self.framed {
                         if socket.send(Message::Binary(buf[..n].to_vec().into())).await.is_err() {
                             return Ended::Done;
@@ -329,5 +345,34 @@ impl Bridge {
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
+    }
+}
+
+/// Checkpoint a thread's machine after terminal input and tell the thread if
+/// its files changed. A machine that isn't a running thread's is left alone.
+async fn checkpoint(app: AppState, principal: Principal, machine: Uuid) {
+    let Some(db) = app.db.as_ref() else {
+        return;
+    };
+    let m = match anastro_db::machines::get(db, machine).await {
+        Ok(Some(m)) => m,
+        _ => return,
+    };
+    let Some(thread) = m.thread_id else { return };
+    if m.workspace_id.is_none() || m.state != "running" || m.desired_state != "running" {
+        return;
+    }
+    let checkpointed = match Host::current(&app, machine).await {
+        Ok(host) => host.checkpoint(machine, None).await,
+        Err(e) => Err(e),
+    };
+    match checkpointed {
+        Ok(c) => {
+            if let Some(change) = Change::of(&c) {
+                let terminal = Action::Terminal;
+                activity::record(&app, &principal, &m, thread, terminal, Some(change)).await;
+            }
+        }
+        Err(e) => tracing::warn!(%machine, error = %e, "checkpointing after terminal input"),
     }
 }

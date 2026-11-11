@@ -19,6 +19,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 struct Cluster {
+    state: AppState,
     pool: PgPool,
     db: Db,
     api: Router,
@@ -73,6 +74,7 @@ impl Cluster {
             node_config,
             workspaces,
             steer_grace: Some(Duration::from_millis(200)),
+            terminal_quiet: Some(Duration::from_millis(300)),
             agents: agents.map(|url| anastro_api::cluster::threads::Agents {
                 client: anastro_agents_client::Client::new(url),
                 default_access: anastro_api_types::threads::ThreadAccess::Full,
@@ -81,7 +83,8 @@ impl Cluster {
         };
         Self {
             api: app(state.clone(), ServeOptions { ui_dir: None }),
-            agent: agent::app(state),
+            agent: agent::app(state.clone()),
+            state,
             pool,
             db,
             link,
@@ -2691,40 +2694,54 @@ async fn saves_files_in_the_live_workspace_and_checkpoints(pool: PgPool) {
     );
 }
 
+type ActivityCalls = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+
 /// An agents sidecar that takes activity (§14.5): each is recorded, at 100,
-/// 101, … of conversation 1.
-async fn activity_sidecar() -> (String, Arc<std::sync::Mutex<Vec<(String, Value)>>>) {
+/// 101, … of conversation 1, and a request ID it has seen is admitted once,
+/// as Pi does. While `failing` is set it answers 503.
+async fn activity_sidecar() -> (String, ActivityCalls, Arc<std::sync::atomic::AtomicBool>) {
     use axum::extract::{Path, State};
     use axum::routing::post;
-    type Calls = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
-    let calls: Calls = Arc::default();
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    #[derive(Clone, Default)]
+    struct Fake {
+        calls: ActivityCalls,
+        seen: Arc<std::sync::Mutex<std::collections::HashMap<String, i64>>>,
+        failing: Arc<AtomicBool>,
+        next: Arc<AtomicI64>,
+    }
+    let fake = Fake {
+        next: Arc::new(AtomicI64::new(100)),
+        ..Default::default()
+    };
+    let take = |State(f): State<Fake>, Path(id): Path<String>, axum::Json(b): axum::Json<Value>| async move {
+        if f.failing.load(Ordering::SeqCst) {
+            let down = json!({ "title": "down", "status": 503 });
+            return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(down));
+        }
+        let request = b["request_id"].as_str().unwrap().to_owned();
+        let mut seen = f.seen.lock().unwrap();
+        let at = *seen.entry(request).or_insert_with(|| {
+            f.calls.lock().unwrap().push((id, b));
+            f.next.fetch_add(1, Ordering::SeqCst)
+        });
+        let recorded = json!({ "submission_id": at, "conversation_id": 1, "at": at });
+        (StatusCode::OK, axum::Json(recorded))
+    };
     let app = Router::new()
-        .route(
-            "/threads/{id}/activity",
-            post(
-                |State(calls): State<Calls>,
-                 Path(id): Path<String>,
-                 axum::Json(b): axum::Json<Value>| async move {
-                    static NEXT: std::sync::atomic::AtomicI64 =
-                        std::sync::atomic::AtomicI64::new(100);
-                    calls.lock().unwrap().push((id, b));
-                    let at = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    axum::Json(json!({ "submission_id": at, "conversation_id": 1, "at": at }))
-                },
-            ),
-        )
-        .with_state(calls.clone());
+        .route("/threads/{id}/activity", post(take))
+        .with_state(fake.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await });
-    (format!("http://{addr}"), calls)
+    (format!("http://{addr}"), fake.calls, fake.failing)
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn peoples_actions_on_a_threads_machine_are_in_its_log(pool: PgPool) {
     use data_encoding::BASE64;
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let (url, calls) = activity_sidecar().await;
+    let (url, calls, _) = activity_sidecar().await;
     let c = Cluster::with_agents(pool.clone(), None, true, Some(url)).await;
     let (h1, _h2) = two_hosts(&c).await;
     let m = c.running_on_cp1(&h1, "box").await;
@@ -2856,4 +2873,225 @@ async fn peoples_actions_on_a_threads_machine_are_in_its_log(pool: PgPool) {
         .map(|(_, b)| b["data"]["action"].clone())
         .collect();
     assert_eq!(got, vec![json!("spun_down"), json!("detached")]);
+}
+
+/// A thread's machine with a workspace on cp1, which alice attached to the
+/// thread; the fake sidecar's calls start empty, the attach having taken 100.
+struct Attached {
+    c: Cluster,
+    _hosts: (FakeHost, FakeHost),
+    machine: Value,
+    thread: Uuid,
+    calls: ActivityCalls,
+    failing: Arc<std::sync::atomic::AtomicBool>,
+}
+
+async fn attached_machine(pool: &PgPool) -> Attached {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (url, calls, failing) = activity_sidecar().await;
+    let c = Cluster::with_agents(pool.clone(), None, true, Some(url)).await;
+    let (h1, h2) = two_hosts(&c).await;
+    let machine = c.running_on_cp1(&h1, "box").await;
+    let thread = c.thread().await;
+    let attach = format!("/v1/machines/{}/attach", machine["id"].as_str().unwrap());
+    let (status, _) = c.post(&attach, json!({ "thread": thread })).await;
+    assert_eq!(status, StatusCode::OK);
+    calls.lock().unwrap().clear();
+    Attached {
+        c,
+        _hosts: (h1, h2),
+        machine,
+        thread,
+        calls,
+        failing,
+    }
+}
+
+async fn links_of(pool: &PgPool, thread: Uuid, machine: Uuid) -> Vec<(i64, String)> {
+    sqlx::query_as(
+        "select entry_id, snapshot_id from threads.checkpoint_links \
+         where thread_id = $1 and machine_id = $2 order by entry_id",
+    )
+    .bind(thread)
+    .bind(machine)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !f() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_terminal_tells_the_thread_what_it_changed_while_open_and_at_its_end(pool: PgPool) {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let a = attached_machine(&pool).await;
+    let mid = id_of(&a.machine["id"]);
+    let actions = || {
+        let calls = a.calls.lock().unwrap();
+        calls.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>()
+    };
+
+    let (client, server) = tokio::io::duplex(64 << 10);
+    tokio::spawn(anastro_iroh_transport::serve_http(
+        server,
+        Peer(a.c.alice),
+        a.c.api.clone(),
+    ));
+    let url = format!("ws://anastro/v1/machines/{mid}/terminal?rows=24&cols=80");
+    let (mut ws, _) = tokio_tungstenite::client_async(url, client).await.unwrap();
+    async fn echoed<S>(ws: &mut tokio_tungstenite::WebSocketStream<S>, n: usize)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let mut got = 0;
+        while got < n {
+            if let Message::Binary(b) = ws.next().await.unwrap().unwrap() {
+                got += b.len();
+            }
+        }
+    }
+
+    // Typing, then quiet: checkpointed while the session stays open.
+    ws.send(Message::Binary(b"touch a\n".to_vec().into()))
+        .await
+        .unwrap();
+    echoed(&mut ws, 8).await;
+    until("a checkpoint while the terminal is open", || {
+        !actions().is_empty()
+    })
+    .await;
+    let head = a.c.machine(&a.machine["id"]).await["head"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let first = actions();
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0]["data"]["action"], "terminal");
+    assert_eq!(first[0]["data"]["fs_after"], head.as_str());
+    assert_eq!(
+        first[0]["text"],
+        "alice changed files in machine `box` from a terminal."
+    );
+    assert_eq!(
+        links_of(&pool, a.thread, mid).await,
+        vec![(101, head.clone())]
+    );
+
+    // Quiet with nothing typed since: no more.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(actions().len(), 1);
+
+    // Typing and leaving at once: the session's end tells it.
+    ws.send(Message::Binary(b"touch b\n".to_vec().into()))
+        .await
+        .unwrap();
+    echoed(&mut ws, 8).await;
+    ws.send(Message::Binary(b"exit\n".to_vec().into()))
+        .await
+        .unwrap();
+    while !matches!(ws.next().await, Some(Ok(Message::Close(_))) | None) {}
+    until("an entry at the session's end", || actions().len() == 2).await;
+    let after = a.c.machine(&a.machine["id"]).await["head"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(after, head);
+    assert_eq!(actions()[1]["data"]["fs_before"], head.as_str());
+    assert_eq!(
+        links_of(&pool, a.thread, mid).await.last(),
+        Some(&(102, after))
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(actions().len(), 2, "one entry per change");
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn actions_wait_in_the_outbox_while_the_sidecar_is_down_and_arrive_in_order(pool: PgPool) {
+    use anastro_api::cluster::activity::{Delivered, deliver, deliver_due};
+    use data_encoding::BASE64;
+    use std::sync::atomic::Ordering;
+    let a = attached_machine(&pool).await;
+    let mid = id_of(&a.machine["id"]);
+    let path = format!("/v1/machines/{mid}");
+    let save = |file: &'static str| {
+        let (c, path) = (&a.c, path.clone());
+        async move {
+            let body = json!({ "content": BASE64.encode(file.as_bytes()) });
+            let uri = format!("{path}/files?path={file}");
+            let (status, saved) = c.call(Method::PUT, &uri, Some(c.alice), Some(body)).await;
+            assert_eq!(status, StatusCode::OK, "{saved}");
+            saved["fs_id"].as_str().unwrap().to_owned()
+        }
+    };
+    let queued = || {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (Uuid, i32)>(
+                "select id, attempts from threads.activity_outbox order by created_at, id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let due_now = || {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("update threads.activity_outbox set next_at = now()")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+
+    // The saves happen; their entries wait, the second behind the first.
+    a.failing.store(true, Ordering::SeqCst);
+    save("a.rs").await;
+    let s2 = save("b.rs").await;
+    let waiting = queued().await;
+    assert_eq!(
+        waiting.iter().map(|q| q.1).collect::<Vec<_>>(),
+        vec![1, 0],
+        "the first was tried at once, the second waits behind it"
+    );
+    assert!(a.calls.lock().unwrap().is_empty());
+
+    // Still down: the first backs off, and the second isn't tried past it.
+    due_now().await;
+    assert_eq!(deliver_due(&a.c.state).await.unwrap(), 0);
+    let attempts: Vec<_> = queued().await.into_iter().map(|q| q.1).collect();
+    assert_eq!(attempts, vec![2, 0]);
+
+    // Back: both arrive in order, and the change that's still the head links.
+    a.failing.store(false, Ordering::SeqCst);
+    due_now().await;
+    assert_eq!(deliver_due(&a.c.state).await.unwrap(), 2);
+    let calls = a.calls.lock().unwrap().clone();
+    let paths: Vec<_> = calls
+        .iter()
+        .map(|(_, b)| b["data"]["path"].clone())
+        .collect();
+    assert_eq!(paths, vec![json!("a.rs"), json!("b.rs")]);
+    assert!(queued().await.is_empty());
+    assert_eq!(links_of(&pool, a.thread, mid).await, vec![(102, s2)]);
+
+    // Delivered again, as after an answer lost on the way: still one entry.
+    let again = anastro_db::threads::PendingActivity {
+        id: waiting[1].0,
+        thread_id: a.thread,
+        machine_id: mid,
+        body: json!({ "text": calls[1].1["text"], "data": calls[1].1["data"] }),
+        snapshot_id: None,
+        attempts: 0,
+        created_at: time::OffsetDateTime::now_utc(),
+    };
+    assert_eq!(deliver(&a.c.state, &again).await, Delivered::Done);
+    assert_eq!(a.calls.lock().unwrap().len(), 2);
 }

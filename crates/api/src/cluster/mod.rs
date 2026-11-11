@@ -1,7 +1,7 @@
 //! Cluster API (`anastro/api/1`, `api/openapi/cluster.json`).
 
 mod access;
-mod activity;
+pub mod activity;
 mod auth;
 mod browse;
 mod enrollments;

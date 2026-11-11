@@ -525,6 +525,117 @@ pub async fn link_checkpoint(
     Ok(())
 }
 
+/// A person's action waiting to reach its thread's log (§14.5).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PendingActivity {
+    pub id: Uuid,
+    pub thread_id: Uuid,
+    pub machine_id: Uuid,
+    pub body: serde_json::Value,
+    pub snapshot_id: Option<String>,
+    pub attempts: i32,
+    pub created_at: OffsetDateTime,
+}
+
+/// Queue a person's action for its thread's log; `id` is the sidecar's
+/// request ID. Whether the thread already had actions waiting: then this one
+/// waits behind them, due now, to reach the log in order; otherwise it's
+/// held for a minute, for the caller to deliver it at once.
+pub async fn queue_activity(
+    db: &Db,
+    id: Uuid,
+    thread: Uuid,
+    machine: Uuid,
+    body: &serde_json::Value,
+    snapshot: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let (behind,): (bool,) = sqlx::query_as(
+        "with behind as (select exists (select from threads.activity_outbox where thread_id = $2) as b), \
+              queued as (insert into threads.activity_outbox (id, thread_id, machine_id, body, snapshot_id, next_at) \
+                         select $1, $2, $3, $4, $5, case when b then now() else now() + interval '1 minute' end \
+                           from behind) \
+         select b from behind",
+    )
+    .bind(id)
+    .bind(thread)
+    .bind(machine)
+    .bind(body)
+    .bind(snapshot)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(behind)
+}
+
+/// Take actions due for another try, oldest first, at most `limit`: each is
+/// held for a minute, so another `apid` leaves it while this one tries. One
+/// waits while an older action of its thread does (in flight, or backing
+/// off), so a thread's actions reach its log in order.
+pub async fn due_activity(db: &Db, limit: i64) -> Result<Vec<PendingActivity>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query_as(
+        "update threads.activity_outbox o set next_at = now() + interval '1 minute' \
+           from (select id from threads.activity_outbox d where next_at <= now() \
+                    and not exists (select from threads.activity_outbox e \
+                                     where e.thread_id = d.thread_id and e.next_at > now() \
+                                       and (e.created_at, e.id) < (d.created_at, d.id)) \
+                  order by created_at, id for update skip locked limit $1) due \
+          where o.id = due.id \
+         returning o.id, o.thread_id, o.machine_id, o.body, o.snapshot_id, o.attempts, o.created_at",
+    )
+    .bind(limit)
+    .fetch_all(&mut *conn)
+    .await
+    .map(|mut rows: Vec<PendingActivity>| {
+        rows.sort_by_key(|r| (r.created_at, r.id));
+        rows
+    })
+}
+
+/// Let another try take it now: it waited behind one that failed.
+pub async fn activity_release(db: &Db, id: Uuid) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query("update threads.activity_outbox set next_at = now() where id = $1")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// It's in the log, or it never will be.
+pub async fn activity_done(db: &Db, id: Uuid) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query("delete from threads.activity_outbox where id = $1")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// A try failed: try again after a backoff (2, 4, … seconds, at most five
+/// minutes), unless it has waited a day. Whether it will be tried again.
+pub async fn activity_failed(db: &Db, id: Uuid, error: &str) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let kept = sqlx::query(
+        "update threads.activity_outbox set attempts = attempts + 1, last_error = $2, \
+                next_at = now() + least(power(2, attempts + 1), 300) * interval '1 second' \
+          where id = $1 and created_at > now() - interval '1 day'",
+    )
+    .bind(id)
+    .bind(error)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected()
+        > 0;
+    if !kept {
+        sqlx::query("delete from threads.activity_outbox where id = $1")
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(kept)
+}
+
 /// Link a person's change to a thread's machine (§14.5) at `at`, its place
 /// in the thread's log (an activity entry, or the submission that will place
 /// it), if `snapshot` is still the machine's head and no committing command

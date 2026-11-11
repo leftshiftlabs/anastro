@@ -1093,6 +1093,7 @@ async fn terminal(
             };
             tokio::spawn({
                 let s = s.clone();
+                let host = host.clone();
                 async move {
                     loop {
                         tokio::select! {
@@ -1100,6 +1101,10 @@ async fn terminal(
                             Some(k) = keys.recv() => {
                                 if k == b"exit\n" {
                                     break;
+                                }
+                                // Typing may change files, as a shell's commands do.
+                                if let Some(m) = host.inner.lock().unwrap().mounts.get_mut(&id) {
+                                    m.dirty = true;
                                 }
                                 s.push(STDOUT, k.to_ascii_uppercase()).await;
                             }

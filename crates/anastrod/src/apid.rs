@@ -353,6 +353,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         ..Default::default()
     };
     anastro_api::cluster::integrations::spawn(state.clone());
+    anastro_api::cluster::activity::spawn(state.clone());
     let app = anastro_api::app(
         state.clone(),
         ServeOptions {

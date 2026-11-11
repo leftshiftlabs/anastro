@@ -1427,6 +1427,7 @@ async fn editors_delete_threads_detaching_or_destroying_their_machines(pool: PgP
     for (table, column) in [
         ("threads.tokens", "thread_id"),
         ("threads.checkpoint_links", "thread_id"),
+        ("threads.activity_outbox", "thread_id"),
     ] {
         let (n,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "select count(*) from {table} where {column} = $1"

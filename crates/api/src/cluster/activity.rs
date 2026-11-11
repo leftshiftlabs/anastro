@@ -12,8 +12,12 @@
 //! written only while the change is still the machine's head; once a tool
 //! call has checkpointed after it, that call's own link covers it.
 //!
-//! Recording is best effort: the action has happened, and a sidecar that
-//! can't be reached only costs the entry.
+//! An action is queued in `threads.activity_outbox` before the sidecar is
+//! asked, and delivered at once when nothing of its thread waits ahead of it.
+//! One the sidecar couldn't take stays queued and `apid` tries again, backing
+//! off, in order per thread, for up to a day; the sidecar admits its request
+//! ID once, so a retry after a lost answer makes no second entry. A thread
+//! that's gone or archived drops it.
 
 use anastro_agents_client as agents;
 use anastro_db::machines as db;
@@ -181,9 +185,9 @@ pub(super) async fn record(
     change: Option<Change<'_>>,
 ) {
     let Some(by) = actor(principal) else { return };
-    let Some(sidecar) = app.agents.as_ref() else {
+    if app.agents.is_none() {
         return;
-    };
+    }
     let (path, command, exit_code) = match action {
         Action::Saved { path } => (Some(path), None, None),
         Action::Ran { command, exit_code } => (None, Some(command), exit_code),
@@ -206,39 +210,154 @@ pub(super) async fn record(
     let serde_json::Value::Object(data) = serde_json::to_value(&data).expect("serializes") else {
         unreachable!("a struct serializes to an object")
     };
+    let body = serde_json::json!({ "text": text, "data": data });
+    let Some(db) = app.db.as_ref() else { return };
+    let id = Uuid::now_v7();
+    let snapshot = change.map(|c| c.after);
+    // Queued first, so it isn't lost if the sidecar can't take it now.
+    match anastro_db::threads::queue_activity(db, id, thread, m.id, &body, snapshot).await {
+        Ok(true) => {} // Behind others of the thread: the outbox delivers it after them.
+        Ok(false) => {
+            let pending = anastro_db::threads::PendingActivity {
+                id,
+                thread_id: thread,
+                machine_id: m.id,
+                body,
+                snapshot_id: snapshot.map(str::to_owned),
+                attempts: 0,
+                created_at: time::OffsetDateTime::now_utc(),
+            };
+            deliver(app, &pending).await;
+        }
+        Err(e) => {
+            tracing::warn!(%thread, machine = %m.id, error = %e, "queueing a person's action for the thread")
+        }
+    }
+}
+
+/// How a delivery went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivered {
+    Done,
+    /// It will be tried again.
+    Retry,
+    /// The thread won't take it (gone, or archived), or it waited a day.
+    Dropped,
+}
+
+/// Hand a queued action to the sidecar and link its change (§14.5); on a
+/// failure the outbox keeps it for another try.
+pub async fn deliver(app: &AppState, p: &anastro_db::threads::PendingActivity) -> Delivered {
+    let (Some(db), Some(sidecar)) = (app.db.as_ref(), app.agents.as_ref()) else {
+        return Delivered::Retry;
+    };
+    let field = |k: &str| p.body.get(k).cloned();
+    let (Some(serde_json::Value::String(text)), Some(serde_json::Value::Object(data))) =
+        (field("text"), field("data"))
+    else {
+        anastro_db::threads::activity_done(db, p.id).await.ok();
+        return Delivered::Dropped;
+    };
     let body = agents::Activity {
         text,
         data,
-        request_id: Uuid::new_v4().to_string(),
+        request_id: p.id.to_string(),
     };
+    let (thread, machine) = (p.thread_id, p.machine_id);
     let recorded = match sidecar.client.record_activity(&thread, &body).await {
         Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(%thread, machine = %m.id, error = %e, "recording a person's action in the thread");
-            return;
-        }
-    };
-    let (Some(change), Some(db)) = (change, app.db.as_ref()) else {
-        return;
-    };
-    match anastro_db::threads::link_activity(
-        db,
-        thread,
-        recorded.conversation_id,
-        recorded.at,
-        m.id,
-        change.after,
-    )
-    .await
-    {
-        Ok(true) => {}
-        Ok(false) => {
-            tracing::debug!(%thread, machine = %m.id, "the change is no longer the head: not linked")
+        Err(agents::Error::Status { status, problem }) if matches!(status, 400 | 404 | 409) => {
+            let why = problem.and_then(|p| p.detail).unwrap_or_default();
+            tracing::info!(%thread, %machine, status, why, "the thread won't take a person's action");
+            anastro_db::threads::activity_done(db, p.id).await.ok();
+            return Delivered::Dropped;
         }
         Err(e) => {
-            tracing::warn!(%thread, machine = %m.id, error = %e, "linking a person's change")
+            let attempts = p.attempts + 1;
+            return match anastro_db::threads::activity_failed(db, p.id, &e.to_string()).await {
+                Ok(true) => {
+                    tracing::warn!(%thread, %machine, attempts, error = %e, "a person's action waits for the agents sidecar");
+                    Delivered::Retry
+                }
+                Ok(false) => {
+                    tracing::error!(%thread, %machine, attempts, error = %e, "a person's action never reached its thread");
+                    Delivered::Dropped
+                }
+                Err(db_err) => {
+                    tracing::warn!(%thread, %machine, error = %db_err, "noting a failed delivery");
+                    Delivered::Retry
+                }
+            };
+        }
+    };
+    if let Some(snapshot) = &p.snapshot_id {
+        let linked = anastro_db::threads::link_activity(
+            db,
+            thread,
+            recorded.conversation_id,
+            recorded.at,
+            machine,
+            snapshot,
+        )
+        .await;
+        match linked {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!(%thread, %machine, "the change is no longer the head: not linked")
+            }
+            Err(e) => tracing::warn!(%thread, %machine, error = %e, "linking a person's change"),
         }
     }
+    if let Err(e) = anastro_db::threads::activity_done(db, p.id).await {
+        // Delivered again later: the sidecar admits the request ID once.
+        tracing::warn!(%thread, %machine, error = %e, "clearing a delivered action");
+    }
+    Delivered::Done
+}
+
+/// One pass over the outbox: deliver what's due, oldest first; a thread
+/// whose action failed keeps the rest of its actions waiting behind it.
+pub async fn deliver_due(app: &AppState) -> Result<usize, sqlx::Error> {
+    let Some(db) = app.db.as_ref() else {
+        return Ok(0);
+    };
+    let due = anastro_db::threads::due_activity(db, 50).await?;
+    let mut failed = std::collections::HashSet::new();
+    let mut done = 0;
+    for p in &due {
+        if failed.contains(&p.thread_id) {
+            anastro_db::threads::activity_release(db, p.id).await?;
+            continue;
+        }
+        match deliver(app, p).await {
+            Delivered::Done => done += 1,
+            Delivered::Retry => {
+                failed.insert(p.thread_id);
+            }
+            Delivered::Dropped => {}
+        }
+    }
+    Ok(done)
+}
+
+/// How often `apid` looks for actions due another try.
+const OUTBOX_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Deliver the outbox in the background, for as long as `apid` runs.
+pub fn spawn(app: AppState) {
+    if app.db.is_none() || app.agents.is_none() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(OUTBOX_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            if let Err(e) = deliver_due(&app).await {
+                tracing::warn!(error = %e, "delivering people's actions to their threads");
+            }
+        }
+    });
 }
 
 #[cfg(test)]
