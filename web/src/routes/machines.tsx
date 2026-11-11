@@ -10,6 +10,7 @@ import { MachineActions } from "@/components/machine";
 import { NewMachine } from "@/components/new-machine";
 import { Choice, PageHeader } from "@/components/page";
 import { PlacementNotice } from "@/components/placement";
+import { TerminalDrawerToggle } from "@/components/terminal-drawer";
 import { MachineDot, machineState } from "@/components/state";
 import { Button } from "@/components/ui/button";
 import { Rows } from "@/components/ui/skeleton";
@@ -64,6 +65,7 @@ export function Machines({ search, setSearch }: { search: MachinesSearch; setSea
     <>
       <PageHeader title="Machines" context={project ? project.name : org ? `all of ${org.name}` : undefined}>
         <NewMachine projects={projects} project={project ?? current} />
+        <TerminalDrawerToggle />
       </PageHeader>
       <div className="flex flex-wrap items-center gap-2 border-b px-5 py-2">
         <Choice

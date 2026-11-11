@@ -1,5 +1,6 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
+import { useUi } from "@/lib/store";
 import { choose, fakeApi, machine, renderApp, signedIn, thread } from "@/test/fake-api";
 
 const attached = machine();
@@ -54,6 +55,20 @@ test("lists the org's machines with state, host, resources, thread, owner and cr
   expect(await within(s).findAllByText("frank")).toHaveLength(2);
   // Another org's project isn't this org's.
   expect(screen.queryByTestId("machine-elsewhere")).not.toBeInTheDocument();
+});
+
+test("a machine's Terminal opens the drawer under the page on it", async () => {
+  setup();
+  renderApp("/machines");
+  const toggle = await screen.findByRole("button", { name: "Toggle terminal drawer" });
+  expect(toggle).toBeDisabled();
+  const row = await screen.findByTestId("machine-auth-repro");
+  fireEvent.click(within(row).getByRole("button", { name: /Terminal/ }));
+  expect(useUi.getState()).toMatchObject({ inspector: { machine: "m1" }, drawers: { "": { open: true } } });
+  expect(await screen.findByRole("complementary", { name: "Terminal drawer" })).toBeInTheDocument();
+  await waitFor(() => expect(toggle).toHaveAttribute("aria-pressed", "true"));
+  fireEvent.click(toggle);
+  expect(screen.queryByRole("complementary", { name: "Terminal drawer" })).not.toBeInTheDocument();
 });
 
 test("filters by attachment and creator", async () => {

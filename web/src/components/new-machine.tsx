@@ -262,7 +262,7 @@ function Form({ projects, initial, onClose }: { projects: Project[]; initial?: P
 /** After creating: where it landed, or why it waits (§2.3). */
 function Placing({ machine: created, onClose }: { machine: Machine; onClose(): void }) {
   const m = useQuery(machineQuery(created.id)).data ?? created;
-  const inspect = useUi((s) => s.inspect);
+  const openDrawer = useUi((s) => s.openDrawer);
   const why = m.state === "pending" || m.state === "failed" ? explainPlacement(m.error) : undefined;
   return (
     <>
@@ -295,7 +295,7 @@ function Placing({ machine: created, onClose }: { machine: Machine; onClose(): v
           variant="outline"
           disabled={m.state !== "running"}
           onClick={() => {
-            inspect("term", m.id);
+            openDrawer(m.id);
             onClose();
           }}
         >

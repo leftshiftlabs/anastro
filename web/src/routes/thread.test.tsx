@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { Approval, Question } from "@/api/types";
 import { useDrafts } from "@/lib/drafts";
-import { useUi } from "@/lib/store";
+import { drawerOf, useUi } from "@/lib/store";
 import * as terminals from "@/lib/terminals";
 import { FakeEventSource, fakeApi, machine, problem, renderApp, signedIn, thread } from "@/test/fake-api";
 
@@ -701,7 +701,7 @@ test("a shell block in an answer runs in the running machine's terminal", async 
   await screen.findByRole("button", { name: /auth-repro.*running on cp1/ });
   fireEvent.click(await screen.findByRole("button", { name: "Run in terminal" }));
   expect(run).toHaveBeenCalledWith("t1", "m1", "pnpm test");
-  expect(useUi.getState().inspector).toMatchObject({ tab: "term", machine: "m1" });
+  expect(drawerOf(useUi.getState())).toMatchObject({ open: true, machine: "m1" });
   run.mockRestore();
 });
 

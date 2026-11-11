@@ -33,6 +33,7 @@ import { Timeline, type TimelineHandle } from "@/components/chat/timeline";
 import { ConfirmDialog } from "@/components/confirm";
 import { MachineChip, ResumingBanner } from "@/components/machine";
 import { notify } from "@/components/notices";
+import { TerminalDrawerToggle } from "@/components/terminal-drawer";
 import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
@@ -48,9 +49,9 @@ import { useProactiveDiff } from "@/lib/proactive-diff";
 import { useDrafts } from "@/lib/drafts";
 import type { InteractionMode } from "@/lib/plans";
 import { ALT, MOD, mod, SHIFT } from "@/lib/shortcuts";
-import { useUi } from "@/lib/store";
+import { drawerOf, useUi } from "@/lib/store";
 import { capabilitiesOf, type Traits } from "@/lib/traits";
-import { closeTerminals, runInTerminal } from "@/lib/terminals";
+import { closeTerminals, runInTerminal, terminalMachine } from "@/lib/terminals";
 import { editDraft, type Row, rows as toRows } from "@/lib/turns";
 import { cn } from "@/lib/utils";
 
@@ -129,16 +130,17 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     const shown = useUi.getState().inspector.machine;
     closeTerminals((thread, machine) => thread !== threadId || running.has(machine) || machine === shown);
   }, [machines.data, attached, threadId]);
-  // A shell block in an answer runs in the terminal of the machine shown, or else the first running one (T3 Code's run in terminal).
-  const inspect = useUi((s) => s.inspect);
-  const runOn = (attached.find((m) => m.id === inspector.machine && m.state === "running") ?? attached.find((m) => m.state === "running"))?.id;
+  // A shell block in an answer runs in the drawer's terminal: its machine's, the one shown's, or else the first running one's (T3 Code's run in terminal).
+  const openDrawer = useUi((s) => s.openDrawer);
+  const picked = useUi((s) => drawerOf(s).machine);
+  const runOn = terminalMachine(attached, inspector.machine, picked)?.id;
   const runCommand = useCallback(
     (command: string) => {
       if (!runOn) return;
       runInTerminal(threadId, runOn, command);
-      inspect("term", runOn);
+      openDrawer(runOn);
     },
-    [threadId, runOn, inspect],
+    [threadId, runOn, openDrawer],
   );
 
   // When it started working, for "Working for 12s".
@@ -453,6 +455,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
             <RotateCwIcon /> Retry
           </Button>
         )}
+        <TerminalDrawerToggle />
         <HeaderAction label={panel.open ? "Hide the panel" : "Show the panel"} onClick={() => setPanel({ open: !panel.open })}>
           <PanelRightIcon />
         </HeaderAction>

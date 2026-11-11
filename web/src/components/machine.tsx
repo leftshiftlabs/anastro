@@ -15,7 +15,7 @@ const live = (m: Machine) => m.state !== "destroying" && m.state !== "destroyed"
 /** Spin down or resume, detach, open a terminal, destroy (§15.3). */
 export function MachineActions({ machine: m, size = "xs" }: { machine: Machine; size?: "xs" | "sm" }) {
   const act = useMachineAction();
-  const inspect = useUi((s) => s.inspect);
+  const openDrawer = useUi((s) => s.openDrawer);
   if (!live(m)) return null;
   const running = m.desired_state === "running";
   return (
@@ -29,7 +29,7 @@ export function MachineActions({ machine: m, size = "xs" }: { machine: Machine; 
           <Play className="size-3" /> Resume
         </Button>
       )}
-      <Button variant="outline" size={size} onClick={() => inspect("term", m.id)} disabled={m.state !== "running"}>
+      <Button variant="outline" size={size} onClick={() => openDrawer(m.id)} disabled={m.state !== "running"}>
         <SquareTerminal className="size-3" /> Terminal
       </Button>
       {m.thread && (
