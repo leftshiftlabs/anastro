@@ -100,6 +100,8 @@ export type Shelf = "working" | "snoozed" | "settled";
 /** Local UI state only (§15.1): which org you're in, the inspector, composer drafts. */
 type Ui = {
   org?: string;
+  /** The project you were last in: the sidebar keeps it open on pages outside any project. */
+  lastProject?: string;
   theme: "dark" | "light";
   /** The thread on screen; the panel fields below are its, and are kept in `threads`. */
   thread?: string;
@@ -150,6 +152,7 @@ type Ui = {
   setShelf(shelf: Shelf, open: boolean): void;
   setAutoSettleDays(days: number | null): void;
   setOrg(org: string): void;
+  setLastProject(project: string): void;
   setTheme(theme: "dark" | "light"): void;
   /** Show a thread's panel (none: the panel outside threads) as it was left. */
   showThread(thread?: string): void;
@@ -314,6 +317,7 @@ export const useUi = create<Ui>()(
             favoriteModels: s.favoriteModels.includes(key) ? s.favoriteModels.filter((k) => k !== key) : [...s.favoriteModels, key],
           })),
         setOrg: (org) => set({ org }),
+        setLastProject: (lastProject) => set({ lastProject }),
         setTheme: (theme) => set({ theme }),
         showThread: (thread) =>
           set((s) => {
@@ -429,6 +433,7 @@ export const useUi = create<Ui>()(
       name: "anastro.ui",
       partialize: (s) => ({
         org: s.org,
+        lastProject: s.lastProject,
         theme: s.theme,
         panel: { open: s.panel.open },
         // The scope is kept, not the file the chat last scrolled it to.

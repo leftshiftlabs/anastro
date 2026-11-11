@@ -96,7 +96,14 @@ const maxWidth = () => Math.max(MIN_SIDEBAR, window.innerWidth - MIN_MAIN);
 
 /** Projects, threads and machines on the left (§15.2), in T3 Code's sidebar. */
 export function Sidebar() {
-  const { org, orgs, project, projects } = useCurrent();
+  const { org, orgs, project: routed, projects } = useCurrent();
+  // Machines, Fleet and Settings aren't in a project: the sidebar stays on the one you were last in.
+  const lastProject = useUi((s) => s.lastProject);
+  const setLastProject = useUi((s) => s.setLastProject);
+  useEffect(() => {
+    if (routed && routed.id !== lastProject) setLastProject(routed.id);
+  }, [routed, lastProject, setLastProject]);
+  const project = routed ?? projects.find((p) => p.id === lastProject);
   const navigate = useNavigate();
   const setOrg = useUi((s) => s.setOrg);
   const width = useUi((s) => s.sidebar.width);

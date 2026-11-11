@@ -107,10 +107,20 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     showThread(threadId);
     return () => showThread(undefined);
   }, [threadId, showThread]);
+  // Only when the thread opens, its machines first load, or the one shown was its and no longer is: a machine
+  // you picked from the sidebar stays.
+  const followed = useRef<{ thread?: string; ids: string[] }>({ ids: [] });
+  const attachedIds = attached.map((m) => m.id).join(",");
   useEffect(() => {
+    const ids = attachedIds ? attachedIds.split(",") : [];
+    const before = followed.current;
+    followed.current = { thread: threadId, ids };
     const { machine } = useUi.getState().inspector;
-    if (attached.length > 0 && !attached.some((m) => m.id === machine)) showMachine(attached[0].id);
-  }, [attached, inspector.machine, showMachine]);
+    if (ids.length === 0 || (machine && ids.includes(machine))) return;
+    const fresh = before.thread !== threadId || before.ids.length === 0;
+    const lost = machine !== undefined && before.ids.includes(machine);
+    if (fresh || lost || machine === undefined) showMachine(ids[0]);
+  }, [threadId, attachedIds, showMachine]);
   // A machine's shell lasts while it's attached and running, or in the panel.
   useEffect(() => {
     if (!machines.data) return;
