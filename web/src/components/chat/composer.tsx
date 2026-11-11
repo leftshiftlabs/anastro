@@ -21,6 +21,7 @@ import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { notify } from "../notices";
 import { Spinner } from "../ui/spinner";
+import { DraftContextChips } from "./context-chips";
 import { ModelPicker } from "./model-picker";
 import { StashBadge, StashMenu } from "./stash-menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -469,6 +470,7 @@ export function Composer({
                 ))}
               </div>
             )}
+            <DraftContextChips draftKey={draftKey} />
             <textarea
               ref={input}
               aria-label="Message"

@@ -366,6 +366,26 @@ test("find opens a folded message to show a match in it", () => {
   expect(screen.getByRole("button", { name: "Show less" })).toBeInTheDocument();
 });
 
+test("your message shows the context it carries as chips, each opening to what it holds, and its mentions as files", async () => {
+  useUi.setState({ inspector: { tab: "files", machine: "m1" } });
+  const text = "Why?\n\nsrc/auth.ts lines 3-4:\n```ts\nconst a = 1;\nconst b = 2;\n```\nThese two\n\n> Assistant quote:\n> Use a map.\n\nSee [auth.ts](src/auth.ts) too";
+  renderTimeline([{ kind: "user", id: "u", entry: 1, text, images: [], files: [], at: 1 }]);
+  expect(screen.queryByText(/```/)).not.toBeInTheDocument();
+  expect(screen.getByText(/These two/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Lines, auth.ts L3-4. Show details" }));
+  expect(await screen.findByText("src/auth.ts")).toBeInTheDocument();
+  expect(screen.getByText("Lines 3 to 4")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Assistant quote, Use a map.. Show details" })).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "File src/auth.ts" }));
+  expect(useUi.getState().inspector.tab).toBe("file:m1:src/auth.ts");
+  // Copying it copies what was sent.
+  const writeText = vi.fn(async () => {});
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+  fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+  expect(writeText).toHaveBeenCalledWith(text);
+});
+
 test("text selected in an answer is cited into the thread's draft as a quote; not your own messages'", async () => {
   useUi.setState({ thread: "t1", drafts: { t1: "About this:" } });
   renderTimeline([

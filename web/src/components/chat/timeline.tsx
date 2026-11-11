@@ -48,6 +48,7 @@ import { Button } from "../ui/button";
 import { ANCHORED_COPY_TOAST_TIMEOUT_MS, showCopiedToast } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { ChangedFiles } from "./changed-files";
+import { MessageText } from "./context-chips";
 import { ExpandedImageDialog, type ExpandedImages } from "./expanded-image-dialog";
 import { Markdown } from "./markdown";
 import { Minimap, type MinimapItem } from "./minimap";
@@ -440,7 +441,7 @@ function UserMessageBody({ text }: { text: string }) {
         className={cn("relative whitespace-pre-wrap wrap-anywhere", folded && "max-h-44 overflow-hidden")}
         style={folded ? { WebkitMaskImage: FADE, maskImage: FADE } : undefined}
       >
-        {text}
+        <MessageText text={text} />
       </div>
       {foldable && (
         <div className="mt-1.5 flex items-center justify-end gap-2">

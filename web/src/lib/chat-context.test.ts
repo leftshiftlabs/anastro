@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { addMention, addToDraft, codeContext, fence, fenceLanguage, fileMention, quoteContext, removeFromDraft } from "./chat-context";
+import { addMention, addToDraft, codeContext, fence, fenceLanguage, fileMention, parseContext, quoteContext, removeFromDraft, splitMentions } from "./chat-context";
 import { useUi } from "./store";
 
 test("a fence is longer than any run of backticks in what it holds", () => {
@@ -44,4 +44,33 @@ test("context goes into a draft as its own paragraph, and comes out leaving no g
   expect(useUi.getState().drafts.t1).toBe("Look at these");
   removeFromDraft("t1", "gone");
   expect(useUi.getState().drafts.t1).toBe("Look at these");
+});
+
+test("a message's context blocks are found between its text, as they were written", () => {
+  const terminal = codeContext("Terminal 1", 3, 4, "$ make\nerror");
+  const diff = codeContext("src/a.ts", 10, 10, "@@ -10,1 +10,1 @@\n-a\n+b", "diff");
+  const quote = quoteContext("One.\n\nTwo with ``` ticks.");
+  const tricky = codeContext("x.md", 1, 1, "```js\nhi\n```", "md");
+  const text = `Fix this\n\n${terminal}\n${diff}Rename it\n\n${quote}\n${tricky}`;
+  expect(parseContext(text)).toEqual([
+    { kind: "text", text: "Fix this\n\n" },
+    { kind: "code", raw: terminal.trimEnd(), source: "Terminal 1", start: 3, end: 4, language: "", code: "$ make\nerror" },
+    { kind: "text", text: "\n\n" },
+    { kind: "code", raw: diff.trimEnd(), source: "src/a.ts", start: 10, end: 10, language: "diff", code: "@@ -10,1 +10,1 @@\n-a\n+b" },
+    { kind: "text", text: "\nRename it\n\n" },
+    { kind: "quote", raw: quote.trimEnd(), text: "One.\n\nTwo with ``` ticks." },
+    { kind: "text", text: "\n\n" },
+    { kind: "code", raw: tricky.trimEnd(), source: "x.md", start: 1, end: 1, language: "md", code: "```js\nhi\n```" },
+    { kind: "text", text: "\n" },
+  ]);
+  expect(parseContext("just text\n```\ncode\n```")).toEqual([{ kind: "text", text: "just text\n```\ncode\n```" }]);
+});
+
+test("mentions are links to relative paths; other links stay text", () => {
+  expect(splitMentions("See [my notes.md](my%20notes.md) and [docs](https://x.dev), [\\[x\\].ts](a/[x].ts)")).toEqual([
+    { kind: "text", text: "See " },
+    { kind: "mention", label: "my notes.md", path: "my notes.md" },
+    { kind: "text", text: " and [docs](https://x.dev), " },
+    { kind: "mention", label: "[x].ts", path: "a/[x].ts" },
+  ]);
 });

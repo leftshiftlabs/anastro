@@ -66,3 +66,54 @@ export function removeFromDraft(key: string, block: string) {
   const after = draft.slice(at + block.length).replace(/^\n+/, "");
   ui.setDraft(key, before && after ? `${before}\n\n${after}` : before + after);
 }
+
+/** A message's text, and the context in it, in order. */
+export type ContextSegment =
+  | { kind: "text"; text: string }
+  | { kind: "code"; raw: string; source: string; start: number; end: number; language: string; code: string }
+  | { kind: "quote"; raw: string; text: string };
+
+const CONTEXT_BLOCK = /^(.+) (?:line (\d+)|lines (\d+)-(\d+)):\n(`{3,})([^`\s]*)\n([\s\S]*?)\n\5$|^> Assistant quote:((?:\n>(?: [^\n]*)?)*)$/gm;
+
+/** The context blocks in a message, as `codeContext` and `quoteContext` write them, between its text. */
+export function parseContext(text: string): ContextSegment[] {
+  const out: ContextSegment[] = [];
+  let at = 0;
+  for (const m of text.matchAll(CONTEXT_BLOCK)) {
+    if (m.index > at) out.push({ kind: "text", text: text.slice(at, m.index) });
+    if (m[1] !== undefined) {
+      const start = Number(m[2] ?? m[3]);
+      out.push({ kind: "code", raw: m[0], source: m[1], start, end: Number(m[2] ?? m[4]), language: m[6], code: m[7] });
+    } else {
+      const lines = m[8].split("\n").slice(1).map((l) => l.replace(/^> ?/, ""));
+      out.push({ kind: "quote", raw: m[0], text: lines.join("\n") });
+    }
+    at = m.index + m[0].length;
+  }
+  if (at < text.length) out.push({ kind: "text", text: text.slice(at) });
+  return out;
+}
+
+export type MentionSegment = { kind: "text"; text: string } | { kind: "mention"; label: string; path: string };
+
+const MENTION = /\[((?:\\.|[^\\\]\n])+)\]\(([^()\s]+)\)/g;
+
+/** The mentions of files in text, as `fileMention` writes them: links to a relative path, between the text. */
+export function splitMentions(text: string): MentionSegment[] {
+  const out: MentionSegment[] = [];
+  let at = 0;
+  for (const m of text.matchAll(MENTION)) {
+    if (/^(?:[a-z][a-z\d+.-]*:|#|\/\/)/i.test(m[2])) continue;
+    if (m.index > at) out.push({ kind: "text", text: text.slice(at, m.index) });
+    let path = m[2];
+    try {
+      path = decodeURIComponent(path);
+    } catch {
+      // Kept as written.
+    }
+    out.push({ kind: "mention", label: m[1].replace(/\\(.)/g, "$1"), path });
+    at = m.index + m[0].length;
+  }
+  if (at < text.length) out.push({ kind: "text", text: text.slice(at) });
+  return out;
+}

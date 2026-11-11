@@ -91,6 +91,21 @@ test("a file dragged from the Files tab drops in as a mention", () => {
   expect(screen.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("See [a.ts](src/a.ts) ");
 });
 
+test("context in the draft shows as chips over its text, each taken out by its ×", () => {
+  useUi.setState({ drafts: { t1: "Why?\n\nTerminal 1 lines 3-4:\n```\n$ make\nerror\n```\nAnd\n\n> Assistant quote:\n> Use a map.\n" } });
+  const { input, onSend } = composer();
+  const chips = screen.getByLabelText("Context in this message");
+  expect(within(chips).getAllByRole("button", { name: /Show details/ }).map((b) => b.textContent)).toEqual(["Terminal 1 L3-4", "Use a map."]);
+  fireEvent.click(within(chips).getByRole("button", { name: "Remove Terminal 1 L3-4" }));
+  expect(input.value).toBe("Why?\n\nAnd\n\n> Assistant quote:\n> Use a map.\n");
+  fireEvent.click(within(chips).getByRole("button", { name: "Remove Use a map." }));
+  expect(input.value).toBe("Why?\n\nAnd");
+  expect(screen.queryByLabelText("Context in this message")).toBeNull();
+  // What's sent is the text, context and all.
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(onSend).toHaveBeenCalledWith(expect.objectContaining({ text: "Why?\n\nAnd" }));
+});
+
 test("a long paste goes in as a file, unless pasted as text", async () => {
   const { input } = composer();
   const long = "x".repeat(PASTE_AS_FILE_BYTES);
