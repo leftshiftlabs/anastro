@@ -71,7 +71,7 @@ async fn token(
         if !ctx.opted_in {
             return Ok(none(
                 "the machine's project doesn't let its machines use the gateway \
-                 (`anastroctl project inference <project> --machine-tokens on`)",
+                 (`anastroctl project inference <project> --machine-tokens true`)",
                 30,
             ));
         }

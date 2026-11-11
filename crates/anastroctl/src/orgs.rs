@@ -4,7 +4,7 @@
 //! personal org. Projects are named within it.
 
 use anastro_api_types::orgs::{
-    AuditEvent, Member, Org, Project, ServiceAccount, ServiceAccountToken,
+    AuditEvent, Member, Org, Project, ProjectInference, ServiceAccount, ServiceAccountToken,
 };
 use anastro_iroh_transport::Method;
 use anyhow::{Context as _, bail};
@@ -59,6 +59,15 @@ pub enum ProjectCmd {
         project: String,
         #[command(subcommand)]
         cmd: Option<MembersCmd<ProjectRoleArg>>,
+    },
+    /// Whether agents inside the project's machines may use the inference
+    /// gateway with a machine token (§17.4); set it with `--machine-tokens`.
+    Inference {
+        project: String,
+        /// Owners only; the cluster's `inference.policy.allow_machine_tokens`
+        /// must allow them too.
+        #[arg(long, action = clap::ArgAction::Set)]
+        machine_tokens: Option<bool>,
     },
     /// The GitHub repositories a project uses (§19.1).
     Repos {
@@ -460,6 +469,33 @@ pub async fn project_cmd(
         ProjectCmd::Members { project: p, cmd } => {
             let p = project(session, &org, &p).await?;
             members(session, &format!("/v1/projects/{}/members", p.id), cmd).await?;
+        }
+        ProjectCmd::Inference {
+            project: p,
+            machine_tokens,
+        } => {
+            let p = project(session, &org, &p).await?;
+            let path = format!("/v1/projects/{}/inference", p.id);
+            let got: ProjectInference = match machine_tokens {
+                Some(on) => {
+                    session
+                        .call(
+                            None,
+                            Method::PATCH,
+                            &path,
+                            Some(&json!({ "machine_tokens": on })),
+                        )
+                        .await?
+                }
+                None => session.call(None, Method::GET, &path, None).await?,
+            };
+            let on = if got.machine_tokens { "on" } else { "off" };
+            println!("machine tokens for {}: {on}", p.name);
+            if got.machine_tokens && !got.cluster_allows {
+                println!(
+                    "the cluster doesn't allow them (inference.policy.allow_machine_tokens), so its machines get none"
+                );
+            }
         }
     }
     Ok(())
