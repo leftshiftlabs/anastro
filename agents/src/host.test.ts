@@ -814,6 +814,44 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect(logged.findIndex((e) => e.kind === "anastro.activity-told")).toBeGreaterThan(result);
   });
 
+  it("hands work to sub-agents on another provider's model, and waits for their answers", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    let spawned = "";
+    const h = host(
+      fake,
+      new Map([
+        [
+          thread,
+          [
+            fauxAssistantMessage(fauxToolCall("agent_models", {}), { stopReason: "toolUse" }),
+            fauxAssistantMessage(fauxToolCall("agent_spawn", { task: "Port the parser to Go", model: "gpt-5-codex", machines: "none" }), {
+              stopReason: "toolUse",
+            }),
+            (context) => {
+              const last = JSON.stringify(context.messages.at(-1));
+              spawned = /id ([0-9a-f-]{36})/.exec(last)![1]!;
+              fake.answers.set(spawned, "Ported: 41 tests pass.");
+              return fauxAssistantMessage(fauxToolCall("agent_wait", { ids: [spawned], timeout_secs: 30 }), { stopReason: "toolUse" });
+            },
+            fauxAssistantMessage("done"),
+          ],
+        ],
+      ]),
+    );
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "port it" });
+    await settled(h, thread);
+    const results = (await log(h, thread)).filter((e) => e.kind === "pi.tool-result").map((e) => JSON.stringify(e.model));
+    expect(results[0]).toContain("gpt-5-codex (openai");
+    expect(results[1]).toContain("on gpt-5-codex: running");
+    expect(results[2]).toContain("on gpt-5-codex: done");
+    expect(results[2]).toContain("Ported: 41 tests pass.");
+    const spawn = fake.calls.find((c) => c.method === "POST" && c.path === `/v1/threads/${thread}/subagents`)!;
+    expect(spawn.body).toEqual({ task: "Port the parser to Go", model: "gpt-5-codex", machines: "none" });
+    expect(spawn.headers["idempotency-key"]).toMatch(new RegExp(`^${thread}/\\d+$`));
+    expect(spawn.headers.authorization).toBe(`Bearer token-${thread}`);
+  });
+
   it("gives the model a message's attachments, and keeps them in the log", async () => {
     const thread = crypto.randomUUID();
     let seen: unknown;

@@ -34,7 +34,7 @@ export const text = (t: string, isError = false): ToolExecutionResult => ({ outp
 
 export class ToolError extends Error {}
 
-function headers(info: ThreadInfo, api: ToolExecutionApi) {
+export function headers(info: ThreadInfo, api: ToolExecutionApi) {
   return {
     "idempotency-key": `${info.thread}/${api.taskId}`,
     "x-anastro-thread-entry": `${api.conversationId}/${api.taskId}`,

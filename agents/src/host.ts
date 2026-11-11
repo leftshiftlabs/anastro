@@ -42,6 +42,7 @@ import { listTools, MCP_TOOLS_TTL_MS, mcpTools, toolsKey } from "./mcp";
 import { answer, BadAnswer, pendingQuestions, QuestionConflict, questionTools, QuestionsDoc, type Question, type QuestionsState } from "./questions";
 import { machineTools, MACHINES_PROMPT, type ThreadInfo, type ToolDeps } from "./tools";
 import { pullRequestTools } from "./pulls";
+import { subagentTools, SUBAGENTS_PROMPT } from "./subagents";
 import { todoTools, TodosDoc, type Todos, type TodosState } from "./todos";
 
 export type ThreadStatus = "idle" | "running" | "waiting" | "failed" | "archived";
@@ -317,7 +318,10 @@ export class Host {
     registry.install(questionTools());
     registry.install(todoTools());
     registry.install(pullRequestTools(deps));
-    registry.install(defineExtension({ name: "anastro", sections: [section("anastro", () => MACHINES_PROMPT, { tag: false })] }));
+    registry.install(subagentTools(deps));
+    registry.install(
+      defineExtension({ name: "anastro", sections: [section("anastro", () => `${MACHINES_PROMPT}\n\n${SUBAGENTS_PROMPT}`, { tag: false })] }),
+    );
     // A thread in fast mode asks for priority processing, and a Claude thread for its effort; the gateway puts
     // them as the provider takes them (§17.3).
     registry.install(

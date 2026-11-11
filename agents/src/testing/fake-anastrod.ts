@@ -5,6 +5,7 @@ import type { components } from "../anastrod/cluster";
 
 type McpTool = components["schemas"]["McpTool"];
 type McpCallResult = components["schemas"]["McpCallResult"];
+type Subagent = components["schemas"]["Subagent"];
 
 /** The machine fields the tools read; the fake keeps no more. */
 export type FakeMachine = {
@@ -49,7 +50,41 @@ export class FakeAnastrod {
     content: [{ type: "text", text: `${tool} ${JSON.stringify(args)}` }],
     is_error: false,
   });
+  /** Sub-agents by ID; one is done once `answers` has its answer. */
+  readonly subagents = new Map<string, Subagent>();
+  readonly answers = new Map<string, string>();
+  /** The models `GET /v1/inference/models` lists. */
+  models = [{ id: "claude-opus-4-6", account_kind: "anthropic" }, { id: "gpt-5-codex", account_kind: "openai" }];
   private seq = 0;
+
+  private subagent(parent: string, child: string | undefined, action: string | undefined, request: Request, body: unknown, key: string | undefined): Response {
+    const now = (s: Subagent): Subagent => {
+      const answer = this.answers.get(s.thread.id);
+      if (answer !== undefined && s.status === "running") return { ...s, status: "done", answer };
+      return s;
+    };
+    if (child === undefined) {
+      if (request.method === "GET") return this.json(200, [...this.subagents.values()].filter((s) => s.thread.spawned_by === parent).map(now));
+      const existing = [...this.subagents.values()].find((s) => s.thread.spawned_by === parent && key && s.thread.title.endsWith(`#${key}`));
+      if (existing) return this.json(200, now(existing));
+      const b = body as { task: string; model?: string; title?: string };
+      const id = crypto.randomUUID();
+      const s = {
+        thread: { id, title: `${b.title ?? b.task.split("\n")[0]}#${key ?? id}`, model: b.model ?? "test-model", spawned_by: parent },
+        status: "running",
+        answer: null,
+        failure: null,
+        machines: [],
+        returned: [],
+      } as unknown as Subagent;
+      this.subagents.set(id, s);
+      return this.json(201, s);
+    }
+    const s = this.subagents.get(child);
+    if (s === undefined || s.thread.spawned_by !== parent) return this.json(404, { detail: "no such sub-agent of this thread" });
+    if (action === "cancel") this.subagents.set(child, { ...s, status: "cancelled" });
+    return this.json(200, now(this.subagents.get(child)!));
+  }
 
   client(thread: string, token = `token-${thread}`): Cluster {
     return anastrod({
@@ -73,6 +108,12 @@ export class FakeAnastrod {
       if (parts[4] === "tools") return this.json(200, { tools: this.mcpTools, unavailable: this.mcpUnavailable(parts[2]!) });
       const b = body as { server: string; tool: string; arguments: unknown };
       return this.json(200, this.mcpCall(b.server, b.tool, b.arguments));
+    }
+    if (parts[1] === "inference" && parts[2] === "models") {
+      return this.json(200, { object: "list", data: this.models.map((m) => ({ ...m, object: "model", owned_by: m.account_kind, account: crypto.randomUUID() })) });
+    }
+    if (parts[1] === "threads" && parts[3] === "subagents") {
+      return this.subagent(parts[2]!, parts[4], parts[5], request, body, headers["idempotency-key"]);
     }
     if (parts[1] === "threads" && parts[3] === "pull-requests") {
       const b = body as { url?: string; repo?: string; head?: string; title?: string };
