@@ -5,10 +5,10 @@
 // calls used and how full its context is. Right-click it to choose what shows.
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { FileDiffIcon, GitForkIcon, MessageSquareIcon, MessagesSquareIcon, SlidersHorizontalIcon, SquareMenuIcon } from "lucide-react";
+import { BotIcon, CornerLeftUpIcon, FileDiffIcon, GitForkIcon, MessageSquareIcon, MessagesSquareIcon, SlidersHorizontalIcon, SquareMenuIcon } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
-import { machineDiffQuery, sideChatsQuery, threadQuery, threadsQuery } from "@/api/queries";
-import type { Machine, ThreadDetail, ThreadEntry } from "@/api/types";
+import { machineDiffQuery, sideChatsQuery, subagentsQuery, threadQuery, threadsQuery } from "@/api/queries";
+import type { Machine, Subagent, ThreadDetail, ThreadEntry } from "@/api/types";
 import { callsRange, machineCalls } from "@/lib/diff-scopes";
 import { fmt } from "@/lib/inference";
 import { matches, shortcutLabel } from "@/lib/keybindings";
@@ -17,6 +17,8 @@ import { useUi } from "@/lib/store";
 import { changedFiles, summarizeTurnDiffStats } from "@/lib/turn-diff-tree";
 import { cn } from "@/lib/utils";
 import type { ContextUsage } from "./chat/context-meter";
+import { ProviderIcon } from "./chat/provider-icon";
+import { useProvider } from "./chat/subagents";
 import { DiffStatLabel } from "./diff-panel";
 import { Menu, MenuCheckboxItem, MenuGroup, MenuGroupLabel, MenuItem, MenuPopup, MenuSeparator } from "./ui/menu";
 import { Popover, PopoverPopup, PopoverTrigger } from "./ui/popover";
@@ -69,14 +71,32 @@ function Changes({ entries, machines }: { entries: readonly ThreadEntry[]; machi
   });
 }
 
-/** The thread it was forked from, and the threads forked from it (T3 Code's lineage). */
+/** The thread it was forked from or whose agent started it, its sub-agents, and the threads forked from it (T3 Code's lineage). */
 function Lineage({ thread: t }: { thread: ThreadDetail["thread"] }) {
   const navigate = useNavigate();
   const parent = useQuery({ ...threadQuery(t.forked_from ?? ""), enabled: !!t.forked_from });
+  const agent = useQuery({ ...threadQuery(t.spawned_by ?? ""), enabled: !!t.spawned_by });
   const forks = (useQuery(threadsQuery(t.project)).data ?? []).filter((x) => x.forked_from === t.id);
+  const subs = useQuery(subagentsQuery(t.id)).data ?? [];
   const open = (project: string, id: string) => void navigate({ to: "/projects/$projectId/threads/$threadId", params: { projectId: project, threadId: id } });
   return (
     <>
+      {t.spawned_by && (
+        <button type="button" className={ROW} onClick={() => open(agent.data?.thread.project ?? t.project, t.spawned_by!)}>
+          <CornerLeftUpIcon className={ICON} aria-hidden />
+          <span className="min-w-0 flex-1 truncate">{agent.data?.thread.title || "Parent thread"}</span>
+          <span className="text-xs text-muted-foreground">Parent agent</span>
+        </button>
+      )}
+      {subs.map((s) => (
+        <button key={s.thread.id} type="button" className={ROW} onClick={() => open(s.thread.project, s.thread.id)}>
+          <SubagentMark sub={s} />
+          <span className="min-w-0 flex-1 truncate">{s.thread.title || "Sub-agent"}</span>
+          <span className={cn("text-xs", s.status === "failed" ? "text-destructive-foreground" : "text-muted-foreground")}>
+            Subagent · {lineageStatus(s.status)}
+          </span>
+        </button>
+      ))}
       {t.forked_from && (
         <button type="button" className={ROW} onClick={() => open(parent.data?.thread.project ?? t.project, t.forked_from!)}>
           <MessageSquareIcon className={ICON} aria-hidden />
@@ -92,6 +112,24 @@ function Lineage({ thread: t }: { thread: ThreadDetail["thread"] }) {
         </button>
       ))}
     </>
+  );
+}
+
+/** T3 Code's lineage status labels. */
+function lineageStatus(s: Subagent["status"]): string {
+  return s === "running" ? "Running" : s === "waiting" ? "Waiting" : s === "done" ? "Done" : s === "failed" ? "Failed" : "Stopped";
+}
+
+/** A sub-agent's provider mark, with its status dot. */
+function SubagentMark({ sub }: { sub: Subagent }) {
+  const p = useProvider(sub.thread.model);
+  const dot =
+    sub.status === "running" || sub.status === "waiting" ? "bg-info" : sub.status === "done" ? "bg-success" : sub.status === "failed" ? "bg-destructive" : "bg-muted-foreground/50";
+  return (
+    <span className="relative flex shrink-0">
+      {p.kind ? <ProviderIcon kind={p.kind} label={p.label} className={ICON} /> : <BotIcon className={ICON} aria-hidden />}
+      <span aria-hidden className={cn("absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full", dot)} />
+    </span>
   );
 }
 
@@ -204,7 +242,9 @@ export function ThreadDetails({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const hasLineage = !!t.forked_from || (useQuery(threadsQuery(t.project)).data ?? []).some((x) => x.forked_from === t.id);
+  const subagents = useQuery(subagentsQuery(t.id)).data ?? [];
+  const projectThreads = useQuery(threadsQuery(t.project)).data ?? [];
+  const hasLineage = !!t.forked_from || !!t.spawned_by || subagents.length > 0 || projectThreads.some((x) => x.forked_from === t.id);
   const usage = d.usage;
   const ctx = context && context.used !== null ? context : undefined;
   const pct = ctx?.max ? Math.round(((ctx.used ?? 0) / ctx.max) * 100) : null;

@@ -1371,3 +1371,75 @@ test("a person's action on one of the thread's machines shows in the log as a li
   expect(await screen.findByText("frank saved src/a.ts in box")).toBeInTheDocument();
   expect(screen.queryByText(/<activity>/)).not.toBeInTheDocument();
 });
+
+describe("sub-agents (§14.16)", () => {
+  const A = "0000aaaa-0000-7000-8000-000000000001";
+  const B = "0000bbbb-0000-7000-8000-000000000002";
+  const sub = (id: string, model: string, status: string, more: Record<string, unknown> = {}) => ({
+    thread: { ...thread({ id, title: id === A ? "Port the parser" : "Review the port", model, spawned_by: "t1" }).thread, ...more },
+    status,
+    answer: status === "done" ? "Ported: **41** tests pass." : null,
+    failure: null,
+    machines: [],
+    returned: [],
+  });
+  const spawnCall = (callId: string, task: string) => ({ type: "toolCall", id: callId, name: "agent_spawn", arguments: { task } });
+  const spawnResult = (entry: number, callId: string, id: string) => ({
+    conversation_id: 1,
+    entry: {
+      id: entry,
+      kind: "pi.tool-result",
+      model: [{ role: "toolResult", toolCallId: callId, toolName: "agent_spawn", isError: false, content: [{ type: "text", text: `started x (${id}) on m: running` }] }],
+    },
+  });
+  const parentEntries = {
+    entries: [
+      spawnResult(4, "c2", B),
+      spawnResult(3, "c1", A),
+      { conversation_id: 1, entry: { id: 2, kind: "pi.assistant", model: [{ role: "assistant", content: [spawnCall("c1", "port"), spawnCall("c2", "review")] }] } },
+      { conversation_id: 1, entry: { id: 1, kind: "pi.user", model: [{ role: "user", content: "Port the parser and have it reviewed" }] } },
+    ],
+    next_before: null,
+  };
+
+  test("the parent shows them as rows by provider, grouped, each opening its thread; one waiting on a person says so", async () => {
+    fakeApi({
+      ...signedIn,
+      "GET /v1/threads/:id": (_: unknown, p: Record<string, string>) =>
+        p.id === "t1" ? thread({ status: "running" }) : thread({ id: p.id, spawned_by: "t1", title: p.id === A ? "Port the parser" : "Review the port" }),
+      "GET /v1/threads/:id/entries": parentEntries,
+      "GET /v1/threads/:id/subagents": [sub(A, "gpt-5-codex", "done"), sub(B, "claude-opus-4-6", "waiting", { waiting_on: "approval" })],
+      "GET /v1/machines": [],
+      "GET /v1/inference/models": { object: "list", data: [] },
+    });
+    const { router } = renderApp("/projects/p1/threads/t1");
+    const group = await screen.findByRole("button", { name: /2 subagents/ });
+    expect(group).toHaveTextContent("1 working · 1 done");
+    fireEvent.click(group);
+    const port = await screen.findByRole("button", { name: "Open Port the parser" });
+    expect(port).toHaveTextContent("Ported: 41 tests pass.");
+    expect(port).toHaveTextContent("Completed");
+    expect(screen.getByRole("button", { name: "Open Review the port" })).toHaveTextContent("Waiting");
+    expect(screen.getByRole("alert")).toHaveTextContent("Subagent needs approval:");
+    fireEvent.click(port);
+    await waitFor(() => expect(router.state.location.pathname).toBe(`/projects/p1/threads/${A}`));
+  });
+
+  test("a sub-agent says whose it is, atop its timeline and over its composer, and goes back to its parent", async () => {
+    fakeApi({
+      ...signedIn,
+      "GET /v1/threads/:id": (_: unknown, p: Record<string, string>) =>
+        p.id === "t1" ? thread({ title: "Parent work" }) : thread({ id: A, title: "Port the parser", model: "gpt-5-codex", spawned_by: "t1" }),
+      "GET /v1/threads/:id/entries": { entries: [], next_before: null },
+      "GET /v1/threads/:id/subagents": [sub(A, "gpt-5-codex", "running")],
+      "GET /v1/machines": [],
+      "GET /v1/inference/models": { object: "list", data: [] },
+    });
+    const { router } = renderApp(`/projects/p1/threads/${A}`);
+    expect(await screen.findByText("Subagent of · Parent work")).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Open parent thread: Parent work" })).toBeInTheDocument();
+    expect(await screen.findByText(/^Working /)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Open parent$/ }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1/threads/t1"));
+  });
+});

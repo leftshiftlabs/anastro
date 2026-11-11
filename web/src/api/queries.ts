@@ -68,6 +68,14 @@ export const threadQuery = (id: string) =>
     queryFn: () => call(api.GET("/v1/threads/{id}", { params: { path: { id } } })),
   });
 
+/** A thread's sub-agents (§14.16), oldest first, polled while any is at work. */
+export const subagentsQuery = (thread: string) =>
+  queryOptions({
+    queryKey: ["threads", "subagents", thread],
+    queryFn: () => call(api.GET("/v1/threads/{id}/subagents", { params: { path: { id: thread } } })),
+    refetchInterval: (q) => ((q.state.data ?? []).some((s) => s.status === "running" || s.status === "waiting") ? 3_000 : 30_000),
+  });
+
 /** A thread's side chats (§14.14), newest first; under `threads`, so what refreshes the lists refreshes them. */
 export const sideChatsQuery = (id: string) =>
   queryOptions({

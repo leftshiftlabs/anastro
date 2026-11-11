@@ -7,6 +7,7 @@ export type Project = S["Project"];
 export type Member = S["Member"];
 export type WhoAmI = S["WhoAmI"];
 export type Thread = S["Thread"];
+export type Subagent = S["Subagent"];
 export type ThreadDetail = S["ThreadDetail"];
 export type ThreadMatch = S["ThreadMatch"];
 export type ThreadStatus = S["ThreadStatus"];

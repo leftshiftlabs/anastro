@@ -90,7 +90,9 @@ export function ThreadHeader({
   const navigate = useNavigate();
   const days = useUi((s) => s.autoSettleDays);
   const project = useQuery(projectsQuery).data?.find((p) => p.id === t.project);
-  const parent = useQuery({ ...threadQuery(t.forked_from ?? ""), enabled: !!t.forked_from });
+  // A sub-agent's parent is the thread whose agent started it, a fork's the thread it was forked from.
+  const parentId = t.spawned_by ?? t.forked_from;
+  const parent = useQuery({ ...threadQuery(parentId ?? ""), enabled: !!parentId });
   const parentTitle = parent.data?.thread.title || "Parent thread";
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -141,7 +143,7 @@ export function ThreadHeader({
   }, [t]);
 
   // The parent's title gives way to "..." when the crumbs don't fit, measured again as titles, fonts or the room change.
-  const forked = !!t.forked_from;
+  const forked = !!parentId;
   useEffect(() => {
     const list = container.current?.querySelector("ol");
     if (!list || !forked) return;
@@ -211,7 +213,7 @@ export function ThreadHeader({
               <Separator />
             </>
           )}
-          {t.forked_from && (
+          {parentId && (
             <>
               <Crumb>
                 <Tooltip>
@@ -219,11 +221,11 @@ export function ThreadHeader({
                     render={
                       <button
                         type="button"
-                        aria-label={`Open parent thread: ${parent.data?.thread.title ?? "the thread it was forked from"}`}
+                        aria-label={`Open parent thread: ${parent.data?.thread.title ?? (t.spawned_by ? "the thread that started it" : "the thread it was forked from")}`}
                         onClick={() =>
                           void navigate({
                             to: "/projects/$projectId/threads/$threadId",
-                            params: { projectId: parent.data?.thread.project ?? t.project, threadId: t.forked_from! },
+                            params: { projectId: parent.data?.thread.project ?? t.project, threadId: parentId },
                           })
                         }
                         className={crumbButton}
@@ -239,7 +241,9 @@ export function ThreadHeader({
                       </span>
                     )}
                   </TooltipTrigger>
-                  <TooltipPopup side="top">{parent.data?.thread.title || "The thread this was forked from"}</TooltipPopup>
+                  <TooltipPopup side="top">
+                    {parent.data?.thread.title || (t.spawned_by ? "The thread that started this subagent" : "The thread this was forked from")}
+                  </TooltipPopup>
                 </Tooltip>
               </Crumb>
               <Separator />

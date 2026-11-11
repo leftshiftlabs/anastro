@@ -67,6 +67,7 @@ import { FileCard, FilePreview, FileRow, MediaBlock } from "./user-media";
 import { Minimap, type MinimapItem } from "./minimap";
 import { ProposedPlanCard, TodoList } from "./plan";
 import { AssistantSelectionToolbar, QUOTABLE } from "./selection-toolbar";
+import { SubagentRows } from "./subagents";
 import { WorkLogButton, WorkLogDetails, WorkLogList, WorkLogRow, WorkLogScroller } from "./work-log";
 
 export type EntryActions = {
@@ -441,6 +442,12 @@ function RowView({
       return <TodosUpdated todos={row.todos} />;
     case "activity":
       return <ActivityRow activity={row.activity} at={row.at} />;
+    case "subagents":
+      return (
+        <div className="px-1 py-0.5">
+          <SubagentRows ids={row.ids} />
+        </div>
+      );
     case "note":
       return (
         <div role={row.compaction ? "separator" : undefined} aria-label={row.compaction ? row.text : undefined} className="flex items-center gap-3 py-1 text-xs text-muted-foreground">

@@ -34,7 +34,7 @@ import {
 } from "lucide-react";
 import { type CSSProperties, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { api, call, errorMessage, isStepUp } from "@/api/client";
-import { machinesQuery, threadsQuery, whoamiQuery } from "@/api/queries";
+import { machinesQuery, threadQuery, threadsQuery, whoamiQuery } from "@/api/queries";
 import type { Project, Thread, ThreadMatch } from "@/api/types";
 import { MENTION_TYPE } from "@/lib/chat-context";
 import { threadMention, threadUrl } from "@/lib/composer-menu";
@@ -423,9 +423,22 @@ const SHELVES: { shelf: Shelf; label: string }[] = [
   { shelf: "settled", label: "Settled" },
 ];
 
+/**
+ * The thread on screen as the list has it: a sub-agent isn't listed, so its
+ * nearest listed ancestor stands for it (T3 Code's resolveSidebarRowThreadId).
+ * Sub-agents go at most three deep.
+ */
+function useListedThread(id: string | undefined): string | undefined {
+  const p1 = useQuery({ ...threadQuery(id ?? ""), enabled: !!id }).data?.thread.spawned_by ?? undefined;
+  const p2 = useQuery({ ...threadQuery(p1 ?? ""), enabled: !!p1 }).data?.thread.spawned_by ?? undefined;
+  const p3 = useQuery({ ...threadQuery(p2 ?? ""), enabled: !!p2 }).data?.thread.spawned_by ?? undefined;
+  return p3 ?? p2 ?? p1 ?? id;
+}
+
 function Threads({ project }: { project: Project }) {
   const threads = useQuery(threadsQuery(project.id));
-  const { threadId } = useParams({ strict: false }) as { threadId?: string };
+  const { threadId: routed } = useParams({ strict: false }) as { threadId?: string };
+  const threadId = useListedThread(routed);
   const navigate = useNavigate();
   const qc = useQueryClient();
   const list = useMemo(() => threads.data ?? [], [threads.data]);

@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { SubagentBar, SubagentOf, SubagentsNeedYou } from "@/components/chat/subagents";
 import { useNavigate } from "@tanstack/react-router";
 import { CircleAlertIcon, Link2Icon, PanelRightIcon, RotateCwIcon, XIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -542,6 +543,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
               {...actions}
               before={
                 <>
+                  <SubagentOf thread={t} />
                   {entries.data?.next_before != null && (
                     <div className="mb-4 text-center">
                       <Button size="xs" variant="ghost-muted" onClick={() => void loadOlder(qc, threadId, entries.data!.next_before!)}>
@@ -561,6 +563,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
               }
               after={
                 <div className="mt-4 space-y-3">
+                  <SubagentsNeedYou parent={threadId} />
                   {live?.generation?.retry && (
                     <p className="rounded-xl border border-warning/32 bg-warning-surface px-3 py-2 text-xs text-warning-foreground" role="status">
                       The model call failed, retrying {ago(live.generation.retry.at)}: {live.generation.retry.error}
@@ -571,6 +574,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
             />
           )}
         </div>
+        {t.spawned_by && <SubagentBar thread={t} />}
         {!archived && (
           <Composer
             draftKey={draftKey}

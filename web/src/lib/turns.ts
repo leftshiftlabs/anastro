@@ -39,11 +39,18 @@ export type Row =
   /** What a person did to one of the thread's machines from outside it (§14.5). */
   | { kind: "activity"; id: string; entry: number; activity: ActivityData; at?: number }
   | { kind: "note"; id: string; entry: number; text: string; compaction?: { active?: boolean }; session?: true }
+  /** Sub-agents the agent started (§14.16), consecutive ones together (T3 Code's subagent rows). */
+  | { kind: "subagents"; id: string; entry: number; ids: string[] }
   /** The model or effort changed between answers (T3 Code's model switch row). */
   | { kind: "switch"; id: string; entry: number; from: Config; to: Config };
 
 /** What an answer came from: its model, and the effort asked of it. */
 export type Config = { model: string; effort?: string };
+
+/** The sub-agent an `agent_spawn` call started, as its result names it. */
+export function spawnedId(result: string | undefined): string | undefined {
+  return /\(([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)/.exec(result ?? "")?.[1];
+}
 
 /** Calls the log shows as rows of their own: a question and its answer, a task list, and an older thread's plan. */
 const SHOWN_AS_ROWS = new Set(["user_ask", "todo_update", "plan_propose", "plan_update"]);
@@ -106,9 +113,19 @@ export function rows(items: Item[], running: boolean): Row[] {
             ...(item.error ? { error: item.error } : {}),
           });
         }
-        // A question's call shows as the question and its answer, a plan's as the plan; one refused shows as a call.
-        for (const call of item.tools)
+        // A question's call shows as the question and its answer, a plan's as the plan, a sub-agent's start as the
+        // sub-agent; one refused shows as a call.
+        for (const call of item.tools) {
+          const spawned = call.name === "agent_spawn" && !call.result?.isError ? spawnedId(call.result?.text) : undefined;
+          if (spawned) {
+            flush();
+            const last = out[out.length - 1];
+            if (last?.kind === "subagents") last.ids.push(spawned);
+            else out.push({ kind: "subagents", id: `subagents-${call.callId}`, entry: item.id, ids: [spawned] });
+            continue;
+          }
           if (!SHOWN_AS_ROWS.has(call.name) || (call.name !== "user_ask" && call.result?.isError)) add({ kind: "tool", id: `tool-${call.callId}`, entry: item.id, call });
+        }
         if (item.stopped && work) work.stopped = true;
         break;
       }
@@ -322,6 +339,7 @@ export function turnFolds(rows: Row[], active: boolean): Map<string, TurnFold> {
       i !== terminal &&
       r.kind !== "plan" &&
       r.kind !== "activity" &&
+      r.kind !== "subagents" &&
       !(r.kind === "note" && r.session) &&
       !(i > terminal && r.kind === "work" && r.entries.some(failed)),
   );
