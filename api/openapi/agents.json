@@ -55,6 +55,12 @@
               "$ref": "#/components/schemas/AgentsApproval"
             }
           },
+          "pending_questions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentsQuestion"
+            }
+          },
           "branches": {
             "type": "array",
             "items": {
@@ -76,6 +82,7 @@
           "conversation_id",
           "status",
           "pending_approvals",
+          "pending_questions",
           "branches",
           "queued"
         ]
@@ -127,6 +134,99 @@
           "args",
           "status",
           "requested_at"
+        ]
+      },
+      "AgentsQuestion": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "call_id": {
+            "type": "string"
+          },
+          "questions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentsQuestionItem"
+            }
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "answered",
+              "dismissed"
+            ]
+          },
+          "answers": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "description": "Per question, the option labels picked and the person's own answer"
+          },
+          "requested_at": {
+            "type": "integer",
+            "description": "Milliseconds since the epoch"
+          },
+          "answered_by": {
+            "type": "string"
+          },
+          "answered_at": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "call_id",
+          "questions",
+          "status",
+          "requested_at"
+        ]
+      },
+      "AgentsQuestionItem": {
+        "type": "object",
+        "properties": {
+          "header": {
+            "type": "string",
+            "description": "A short label, e.g. Auth method"
+          },
+          "question": {
+            "type": "string"
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentsQuestionOption"
+            }
+          },
+          "multi_select": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "header",
+          "question",
+          "options",
+          "multi_select"
+        ]
+      },
+      "AgentsQuestionOption": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "label"
         ]
       },
       "AgentsBranch": {
@@ -333,6 +433,31 @@
           "decided_by"
         ]
       },
+      "AgentsAnswerQuestion": {
+        "type": "object",
+        "properties": {
+          "answers": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "description": "Per question, in order: the option labels picked and the person's own answer"
+          },
+          "dismiss": {
+            "type": "boolean",
+            "description": "Answer it with `dismissed` instead"
+          },
+          "answered_by": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "answered_by"
+        ]
+      },
       "AgentsRollbackState": {
         "type": "object",
         "properties": {
@@ -368,6 +493,12 @@
               "$ref": "#/components/schemas/AgentsApproval"
             }
           },
+          "pending_questions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentsQuestion"
+            }
+          },
           "branches": {
             "type": "array",
             "items": {
@@ -392,6 +523,7 @@
           "conversation_id",
           "status",
           "pending_approvals",
+          "pending_questions",
           "branches",
           "queued",
           "previous_conversation_id"
@@ -1017,6 +1149,96 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AgentsApproval"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such thread",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicts with the thread's state",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/threads/{id}/questions/{question}": {
+      "post": {
+        "operationId": "answer",
+        "summary": "Record a person's answers to a pending question, or its dismissal",
+        "tags": [
+          "threads"
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          },
+          {
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "name": "question",
+            "in": "path"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentsAnswerQuestion"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsQuestion"
                 }
               }
             }

@@ -1098,6 +1098,7 @@ async fn rollback_thread(
         },
         run_failure: r.run_failure,
         pending_approvals: r.pending_approvals,
+        pending_questions: r.pending_questions,
         branches: r.branches,
         queued: r.queued,
     };

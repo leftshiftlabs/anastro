@@ -62,6 +62,7 @@ fn state_of(thread: Uuid, conversation: i64, pending: &[Value]) -> Value {
         "conversation_id": conversation,
         "status": if pending.is_empty() { "idle" } else { "waiting" },
         "pending_approvals": pending,
+        "pending_questions": [],
         "branches": [],
         "queued": [],
     })

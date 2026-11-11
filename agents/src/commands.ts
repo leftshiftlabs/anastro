@@ -12,6 +12,7 @@ export type Command =
   | { op: "abort"; thread: string }
   | { op: "archive"; thread: string }
   | { op: "decide"; thread: string; approval: string; args: Parameters<Host["decide"]>[2] }
+  | { op: "answer"; thread: string; question: string; args: Parameters<Host["answer"]>[2] }
   | { op: "rollback"; thread: string; args: Parameters<Host["rollback"]>[1] }
   | { op: "withdraw"; thread: string; queued: number }
   | { op: "steer_queued"; thread: string; queued: number }
@@ -34,6 +35,8 @@ export function run(host: Host, c: Command): Promise<unknown> {
       return host.archive(c.thread);
     case "decide":
       return host.decide(c.thread, c.approval, c.args);
+    case "answer":
+      return host.answer(c.thread, c.question, c.args);
     case "rollback":
       return host.rollback(c.thread, c.args);
     case "withdraw":

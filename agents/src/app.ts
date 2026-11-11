@@ -4,6 +4,7 @@
 import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
 import { streamSSE } from "hono/streaming";
 import type { Approval } from "./approvals";
+import type { Question } from "./questions";
 import { run, type Commands } from "./commands";
 import { HeldElsewhere, HostError, type Host, type HostEvent, type ThreadState } from "./host";
 
@@ -15,6 +16,7 @@ const Problem = z
 
 const ThreadId = z.object({ id: z.string().uuid() });
 const ApprovalPath = z.object({ id: z.string().uuid(), approval: z.string() });
+const QuestionPath = z.object({ id: z.string().uuid(), question: z.string() });
 const QueuedPath = z.object({ id: z.string().uuid(), queued: z.coerce.number().int() });
 
 const Attachment = z
@@ -50,6 +52,33 @@ const ApprovalSchema = z
   })
   .openapi("AgentsApproval");
 
+const QuestionOption = z.object({ label: z.string(), description: z.string().optional() }).openapi("AgentsQuestionOption");
+
+const QuestionItem = z
+  .object({
+    header: z.string().openapi({ description: "A short label, e.g. Auth method" }),
+    question: z.string(),
+    options: z.array(QuestionOption),
+    multi_select: z.boolean(),
+  })
+  .openapi("AgentsQuestionItem");
+
+const QuestionSchema = z
+  .object({
+    id: z.string(),
+    call_id: z.string(),
+    questions: z.array(QuestionItem),
+    status: z.enum(["pending", "answered", "dismissed"]),
+    answers: z
+      .array(z.array(z.string()))
+      .optional()
+      .openapi({ description: "Per question, the option labels picked and the person's own answer" }),
+    requested_at: z.number().int().openapi({ description: "Milliseconds since the epoch" }),
+    answered_by: z.string().optional(),
+    answered_at: z.number().int().optional(),
+  })
+  .openapi("AgentsQuestion");
+
 const Branch = z
   .object({
     conversation_id: z.number().int(),
@@ -65,6 +94,7 @@ const State = z
     status: z.enum(["idle", "running", "waiting", "failed", "archived"]),
     run_failure: z.string().optional().openapi({ description: "Why the last run ended without an answer" }),
     pending_approvals: z.array(ApprovalSchema),
+    pending_questions: z.array(QuestionSchema),
     branches: z.array(Branch).openapi({ description: "Side branches rollbacks left, oldest first" }),
     queued: z.array(QueuedMessage).openapi({ description: "Messages waiting for the current work to finish, oldest first" }),
   })
@@ -101,6 +131,17 @@ const Submitted = z.object({ submission_id: z.number().int() }).openapi("AgentsS
 const Decision = z
   .object({ decision: z.enum(["approved", "denied"]), decided_by: z.string() })
   .openapi("AgentsDecision");
+
+const AnswerQuestion = z
+  .object({
+    answers: z
+      .array(z.array(z.string()))
+      .optional()
+      .openapi({ description: "Per question, in order: the option labels picked and the person's own answer" }),
+    dismiss: z.boolean().optional().openapi({ description: "Answer it with `dismissed` instead" }),
+    answered_by: z.string(),
+  })
+  .openapi("AgentsAnswerQuestion");
 
 const Rollback = z
   .object({
@@ -165,7 +206,7 @@ const body = <T extends z.ZodType>(schema: T) => ({
 });
 
 /** A POST on a thread, with an optional JSON body. */
-function post<P extends typeof ThreadId | typeof ApprovalPath, R extends z.ZodType>(
+function post<P extends typeof ThreadId | typeof ApprovalPath | typeof QuestionPath, R extends z.ZodType>(
   path: string,
   operationId: string,
   summary: string,
@@ -183,7 +224,7 @@ function post<P extends typeof ThreadId | typeof ApprovalPath, R extends z.ZodTy
   });
 }
 
-function postWith<P extends typeof ThreadId | typeof ApprovalPath, B extends z.ZodType, R extends z.ZodType>(
+function postWith<P extends typeof ThreadId | typeof ApprovalPath | typeof QuestionPath, B extends z.ZodType, R extends z.ZodType>(
   path: string,
   operationId: string,
   summary: string,
@@ -238,6 +279,14 @@ const routes = {
     ApprovalPath,
     Decision,
     ApprovalSchema,
+  ),
+  answer: postWith(
+    "/threads/{id}/questions/{question}",
+    "answer",
+    "Record a person's answers to a pending question, or its dismissal",
+    QuestionPath,
+    AnswerQuestion,
+    QuestionSchema,
   ),
   rollback: postWith("/threads/{id}/rollback", "rollback", "Roll the log back to an entry (§14.7)", ThreadId, Rollback, RollbackState),
   fork: postWith("/threads/{id}/fork", "fork", "A new thread from this one's log up to an entry (§14.7)", ThreadId, Fork, State),
@@ -311,7 +360,22 @@ const approvalOut = (a: Approval) => ({
   ...(a.decidedAt !== undefined ? { decided_at: a.decidedAt } : {}),
 });
 
-const stateOut = (s: ThreadState) => ({ ...s, pending_approvals: s.pending_approvals.map(approvalOut) });
+const questionOut = (q: Question) => ({
+  id: q.id,
+  call_id: q.callId,
+  questions: q.questions,
+  status: q.status,
+  ...(q.answers !== undefined ? { answers: q.answers } : {}),
+  requested_at: q.requestedAt,
+  ...(q.answeredBy !== undefined ? { answered_by: q.answeredBy } : {}),
+  ...(q.answeredAt !== undefined ? { answered_at: q.answeredAt } : {}),
+});
+
+const stateOut = (s: ThreadState) => ({
+  ...s,
+  pending_approvals: s.pending_approvals.map(approvalOut),
+  pending_questions: s.pending_questions.map(questionOut),
+});
 
 function problem(status: number, detail: string) {
   const titles: Record<number, string> = { 400: "Bad Request", 404: "Not Found", 409: "Conflict", 503: "Service Unavailable" };
@@ -360,6 +424,11 @@ export function createApp(host?: Host, commands?: Commands) {
     const { id, approval } = c.req.valid("param");
     const r = (await dispatch.dispatch({ op: "decide", thread: id, approval, args: c.req.valid("json") })) as Approval;
     return c.json(approvalOut(r), 200);
+  });
+  app.openapi(routes.answer, async (c) => {
+    const { id, question } = c.req.valid("param");
+    const r = (await dispatch.dispatch({ op: "answer", thread: id, question, args: c.req.valid("json") })) as Question;
+    return c.json(questionOut(r), 200);
   });
   app.openapi(routes.rollback, async (c) => {
     const r = (await dispatch.dispatch({ op: "rollback", thread: c.req.valid("param").id, args: c.req.valid("json") })) as ThreadState & {

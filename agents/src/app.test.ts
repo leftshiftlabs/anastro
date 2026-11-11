@@ -23,6 +23,7 @@ test("every route is in the OpenAPI document", () => {
     "/threads/{id}/abort",
     "/threads/{id}/archive",
     "/threads/{id}/approvals/{approval}",
+    "/threads/{id}/questions/{question}",
     "/threads/{id}/rollback",
     "/threads/{id}/fork",
     "/threads/{id}/access",
@@ -89,7 +90,7 @@ describe.skipIf(DATABASE_URL === undefined)("the internal API", () => {
       access: "full",
     });
     expect(created.status).toBe(200);
-    expect(created.body).toMatchObject({ thread_id: thread, status: "idle", pending_approvals: [], branches: [] });
+    expect(created.body).toMatchObject({ thread_id: thread, status: "idle", pending_approvals: [], pending_questions: [], branches: [] });
 
     const stream = await app.request(`/threads/${thread}/events?after=0`);
     expect(stream.headers.get("content-type")).toContain("text/event-stream");

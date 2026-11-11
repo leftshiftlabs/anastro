@@ -1,4 +1,5 @@
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseStep } from "@earendil-works/pi-ai";
+import type { JsonObject } from "@earendil-works/pi-durable";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { HeldElsewhere, Host, type HostOptions, type ThreadState } from "./host";
 import { providerId } from "./models";
@@ -175,6 +176,110 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
       "pi.assistant",
     ]);
   });
+
+  const QUESTIONS: JsonObject = {
+    questions: [
+      {
+        header: "Database",
+        question: "Which database should the service use?",
+        options: [
+          { label: "Postgres", description: "What the rest of the cluster runs" },
+          { label: "SQLite", description: "A file next to the service" },
+        ],
+      },
+      {
+        header: "Features",
+        question: "Which features should it ship with?",
+        options: [{ label: "Search" }, { label: "Export" }, { label: "Sharing" }],
+        multi_select: true,
+      },
+    ],
+  };
+
+  const asking = (h: Host, thread: string) =>
+    until(async () => {
+      const s = await h.state(thread);
+      return s.status === "waiting" && s.pending_questions.length > 0 ? s : undefined;
+    }, "a question");
+
+  it("asks the person questions and hands their answers to the model, in full access too", async () => {
+    const thread = crypto.randomUUID();
+    const h = host(
+      new FakeAnastrod(),
+      new Map([[thread, [fauxAssistantMessage(fauxToolCall("user_ask", QUESTIONS), { stopReason: "toolUse" }), fauxAssistantMessage("on it")]]]),
+    );
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "build the service" });
+    const waiting = await asking(h, thread);
+    const q = waiting.pending_questions[0]!;
+    expect(q).toMatchObject({ status: "pending", questions: [{ header: "Database", multi_select: false }, { multi_select: true }] });
+    expect(q.questions[0]!.options[0]).toEqual({ label: "Postgres", description: "What the rest of the cluster runs" });
+    const [stored] = await db.sql<{ status: string }[]>`select status from pi.threads where thread_id = ${thread}`;
+    expect(stored!.status).toBe("waiting");
+
+    // Each question needs an answer, and one that takes one answer takes no more.
+    await expect(h.answer(thread, q.id, { answers: [["Postgres"]], answered_by: "user:alice" })).rejects.toMatchObject({ status: 400 });
+    await expect(
+      h.answer(thread, q.id, { answers: [["Postgres", "SQLite"], ["Search"]], answered_by: "user:alice" }),
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(h.answer(thread, q.id, { answers: [["  "], ["Search"]], answered_by: "user:alice" })).rejects.toMatchObject({ status: 400 });
+
+    const answers = [["Postgres"], ["Search", "Only for admins"]];
+    const answered = await h.answer(thread, q.id, { answers, answered_by: "user:alice" });
+    expect(answered).toMatchObject({ status: "answered", answers, answeredBy: "user:alice" });
+    await settled(h, thread);
+    // It's answered once.
+    await expect(h.answer(thread, q.id, { answers, answered_by: "user:alice" })).rejects.toMatchObject({ status: 409 });
+    await expect(h.answer(thread, q.id, { dismiss: true, answered_by: "user:alice" })).rejects.toMatchObject({ status: 409 });
+    await expect(h.answer(thread, "nope", { dismiss: true, answered_by: "user:alice" })).rejects.toMatchObject({ status: 409 });
+
+    expect(await kinds(h, thread)).toEqual([
+      "pi.user",
+      "pi.assistant",
+      "anastro.question",
+      "anastro.question-answer",
+      "pi.tool-result",
+      "pi.assistant",
+    ]);
+    const result = JSON.stringify((await log(h, thread)).find((e) => e.kind === "pi.tool-result"));
+    expect(result).toContain("Database: Which database should the service use?\\nAnswer: Postgres");
+    expect(result).toContain("Answer: Search, Only for admins");
+  });
+
+  it("goes on without answers when the person dismisses the questions", async () => {
+    const thread = crypto.randomUUID();
+    const h = host(
+      new FakeAnastrod(),
+      new Map([[thread, [fauxAssistantMessage(fauxToolCall("user_ask", QUESTIONS), { stopReason: "toolUse" }), fauxAssistantMessage("guessing")]]]),
+    );
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "supervised", message: "build the service" });
+    const q = (await asking(h, thread)).pending_questions[0]!;
+    expect(await h.answer(thread, q.id, { dismiss: true, answered_by: "user:alice" })).toMatchObject({ status: "dismissed" });
+    await settled(h, thread);
+    const result = (await log(h, thread)).find((e) => e.kind === "pi.tool-result")!;
+    expect(JSON.stringify(result)).toContain("dismissed: user:alice closed the questions without answering");
+    expect(JSON.stringify(result)).not.toContain('"isError":true');
+  });
+
+  it("keeps waiting on a question across a sidecar restart", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const script = new Map([[thread, [fauxAssistantMessage(fauxToolCall("user_ask", QUESTIONS), { stopReason: "toolUse" })]]]);
+    const a = host(fake, script);
+    await a.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "build the service" });
+    const q = (await asking(a, thread)).pending_questions[0]!;
+    await a.stop();
+
+    const b = host(fake, new Map([[thread, [fauxAssistantMessage("on it")]]]));
+    b.startRecovery(200);
+    const again = await asking(b, thread);
+    expect(again.pending_questions.map((p) => p.id)).toEqual([q.id]);
+    await b.answer(thread, q.id, { answers: [["SQLite"], ["Export"]], answered_by: "user:bob" });
+    await settled(b, thread);
+    const entries = await kinds(b, thread);
+    expect(entries.filter((k) => k === "anastro.question")).toHaveLength(1);
+    const result = (await log(b, thread)).find((e) => e.kind === "pi.tool-result")!;
+    expect(JSON.stringify(result)).toContain("Answer: SQLite");
+  }, 30_000);
 
   it("offers the thread's MCP tools and calls them through apid, with approval in supervised mode", async () => {
     const thread = crypto.randomUUID();

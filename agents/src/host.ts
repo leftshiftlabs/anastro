@@ -36,6 +36,7 @@ import { claim, LEASE_TTL_MS, orphaned, release, renew } from "./leases";
 import { gatewayProvider, providerId } from "./models";
 import { PostgresStorage, type Fence } from "./storage";
 import { listTools, MCP_TOOLS_TTL_MS, mcpTools, toolsKey } from "./mcp";
+import { answer, BadAnswer, pendingQuestions, QuestionConflict, questionTools, QuestionsDoc, type Question, type QuestionsState } from "./questions";
 import { machineTools, MACHINES_PROMPT, type ThreadInfo, type ToolDeps } from "./tools";
 
 export type ThreadStatus = "idle" | "running" | "waiting" | "failed" | "archived";
@@ -49,6 +50,7 @@ export type ThreadState = {
   status: ThreadStatus;
   run_failure?: string;
   pending_approvals: Approval[];
+  pending_questions: Question[];
   branches: { conversation_id: number; left_at_entry: number }[];
   queued: QueuedMessage[];
 };
@@ -257,6 +259,7 @@ export class Host {
       allowRules: (project) => (this.opts.allowRules ?? ((p) => allowRules(sql, p)))(project),
     };
     registry.install(machineTools(deps));
+    registry.install(questionTools());
     registry.install(defineExtension({ name: "anastro", sections: [section("anastro", () => MACHINES_PROMPT, { tag: false })] }));
     const harness = await Harness.open(
       storage,
@@ -368,9 +371,10 @@ export class Host {
     const conversationId = row.conversation_id as ConversationId;
     const live = (await session.harness.snapshot(LiveDoc, conversationId, context)) as LiveState | undefined;
     const approvals = (await session.harness.snapshot(ApprovalsDoc, conversationId, context)) as ApprovalsState | undefined;
+    const questions = (await session.harness.snapshot(QuestionsDoc, conversationId, context)) as QuestionsState | undefined;
     const inbox = (await session.harness.snapshot(InboxDoc, conversationId, context)) as InboxState | undefined;
     if (live?.run !== undefined) session.lastBusy = Date.now();
-    const state = await this.stateOf(row, live, approvals, inbox);
+    const state = await this.stateOf(row, live, approvals, questions, inbox);
     if (this.statusWrites.get(thread) !== state.status) {
       this.statusWrites.set(thread, state.status);
       row.status = state.status;
@@ -393,15 +397,17 @@ export class Host {
     row: Row,
     live: LiveState | undefined,
     approvals: ApprovalsState | undefined,
+    questions: QuestionsState | undefined,
     inbox: InboxState | undefined,
   ): Promise<ThreadState> {
     const running = new Set((live?.tools ?? []).filter((t) => t.status !== "done").map((t) => t.callId));
-    // An approval whose call no longer runs (a restart interrupted it) isn't waiting for anyone.
+    // An approval or question whose call no longer runs (a restart interrupted it) isn't waiting for anyone.
     const waiting = pending(approvals).filter((a) => running.has(a.callId));
+    const asking = pendingQuestions(questions).filter((q) => running.has(q.callId));
     const status: ThreadStatus =
       row.status === "archived"
         ? "archived"
-        : waiting.length > 0
+        : waiting.length > 0 || asking.length > 0
           ? "waiting"
           : live?.run !== undefined
             ? "running"
@@ -417,6 +423,7 @@ export class Host {
       status,
       ...(live?.runFailure ? { run_failure: live.runFailure.reason } : {}),
       pending_approvals: waiting,
+      pending_questions: asking,
       branches: [...branches],
       queued: await this.queuedOf(row, inbox),
     };
@@ -747,6 +754,27 @@ export class Host {
     }
   }
 
+  /** Answer a pending question, an answer per question, or dismiss it; the call hands them to the model. */
+  async answer(
+    thread: string,
+    question: string,
+    req: { answers?: string[][]; dismiss?: boolean; answered_by: string },
+  ): Promise<Question> {
+    if (!req.dismiss && req.answers === undefined) throw new HostError(400, "answers, or dismiss");
+    const { session, row } = await this.sessionOf(thread);
+    const conversation = await this.conversation(session, row);
+    try {
+      const given = req.dismiss ? "dismissed" : req.answers!;
+      const answered = await answer(conversation, question, given, req.answered_by, this.now(), context);
+      await this.refresh(session, thread);
+      return answered;
+    } catch (error) {
+      if (error instanceof QuestionConflict) throw new HostError(409, error.message);
+      if (error instanceof BadAnswer) throw new HostError(400, error.message);
+      throw error;
+    }
+  }
+
   /**
    * Roll the thread's log back to `to_entry` (§14.7): stop its work, fork its branch (or the side branch
    * `conversation_id` names, to roll forward) at the entry, and make the fork current. The abandoned entries stay
@@ -826,9 +854,10 @@ export class Host {
     const storage = await PostgresStorage.open(this.opts.sql, row.session_id);
     const live = await readDoc<LiveState>(storage, "pi.live", row.conversation_id);
     const approvals = await readDoc<ApprovalsState>(storage, "anastro.approvals", row.conversation_id);
+    const questions = await readDoc<QuestionsState>(storage, "anastro.questions", row.conversation_id);
     const inbox = await readDoc<InboxState>(storage, "pi.inbox", row.conversation_id);
     await storage.close(context);
-    return this.stateOf(row, live, approvals, inbox);
+    return this.stateOf(row, live, approvals, questions, inbox);
   }
 
   /**
