@@ -29,6 +29,7 @@ import { QuestionPanel } from "@/components/chat/question-panel";
 import type { ContextUsage } from "@/components/chat/context-meter";
 import { modelsQuery } from "@/components/chat/model-picker";
 import { QueuedMessages, type QueuedMessagesHandle } from "@/components/chat/queued-messages";
+import { ThreadActivityAnnouncer } from "@/components/chat/thread-activity-announcer";
 import { ThreadFindBar } from "@/components/chat/thread-find-bar";
 import { Timeline, type TimelineHandle } from "@/components/chat/timeline";
 import { ConfirmDialog } from "@/components/confirm";
@@ -464,6 +465,21 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
       </header>
       <ChatDropZone draftKey={draftKey} disabled={archived}>
         <ResumingBanner machines={attached} />
+        <ThreadActivityAnnouncer
+          status={
+            t.status === "failed"
+              ? "failed"
+              : pendingApprovals.length > 0
+                ? "approval"
+                : pendingQuestions.length > 0
+                  ? "input"
+                  : busy(t.status)
+                    ? "working"
+                    : "idle"
+          }
+          request={pendingApprovals[0]?.id ?? pendingQuestions[0]?.id ?? null}
+          stopped={!!rows.findLast((r) => r.kind === "text" || r.kind === "work")?.stopped}
+        />
         <div className="relative flex min-h-0 flex-1 flex-col">
           {t.status === "failed" && d.run_failure && <RunFailureBanner threadId={threadId} failure={d.run_failure} error={lastError} />}
           {find.open && (
