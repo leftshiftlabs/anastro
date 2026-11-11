@@ -272,9 +272,11 @@ with subtest("otlp: a live config change exports metrics and alerts, with a head
     assert int(otel_metric("anastro.postgres.xid_headroom")[1]) > 2_000_000_000
     assert int(otel_metric("anastro.postgres.wal_bytes")[1]) > 0
     assert otel_metric("anastro.postgres.replica_lag_bytes") == (None, None)
-    # Raised before the export was on, so not a record. keyd, which this
-    # unseal gave its keys, may have cleared KeyProviderUnavailable since.
-    assert [a for a in otel_alerts() if a[1] != "KeyProviderUnavailable"] == [], otel_alerts()
+    # Raised before the export was on, so not a record. keyd and secretd,
+    # which this unseal gave their keys, may have cleared theirs since.
+    assert [
+        a for a in otel_alerts() if a[1] not in ("KeyProviderUnavailable", "SecretStoreUnavailable")
+    ] == [], otel_alerts()
     # A collector that's down is logged once, and again once it's back.
     otel.succeed("systemctl stop opentelemetry-collector")
     node1.wait_until_succeeds("journalctl -u anastro-machined | grep -q 'OTLP export failed'", timeout=60)
@@ -283,6 +285,29 @@ with subtest("otlp: a live config change exports metrics and alerts, with a head
     otel.succeed("systemctl start opentelemetry-collector")
     node1.wait_until_succeeds("journalctl -u anastro-machined | grep -q 'OTLP export works again'", timeout=60)
 
+with subtest("secret store: secretd holds the KEK; admins set, reveal and rotate through apid"):
+    node1.wait_until_succeeds("systemctl is-active anastro-secretd.service", timeout=60)
+    node1.succeed(f"printf %s s3cr3t-value | {ctl} secret store set app/token --consumer apid")
+    assert node1.succeed(f"{ctl} secret store get app/token --reveal").strip() == "s3cr3t-value"
+    out = node1.succeed(f"{ctl} secret store rotate app/token")
+    assert out.startswith("app/token  v2 "), out
+    assert len(node1.succeed(f"{ctl} secret store get app/token --reveal").strip()) == 64
+    assert "consumers: apid" in node1.succeed(f"{ctl} secret store ls")
+    # Postgres holds ciphertext; the events name who, never the value.
+    psql_anastro = "runuser -u anastro -- psql -d anastro -tAc"
+    rows = node1.succeed(f"{psql_anastro} \"select encode(ciphertext, 'escape') from secrets.secrets\"")
+    assert "s3cr3t" not in rows, rows
+    events = node1.succeed(f"{psql_anastro} \"select type, payload from core.events where type like 'secret.%' order by id\"")
+    print(events)
+    assert "secret.set" in events and "secret.revealed" in events and "s3cr3t" not in events, events
+    # The KEK is secretd's credential alone: not apid's user's, nor a file under /run/anastro.
+    node1.succeed("test -s /run/credentials/anastro-secretd.service/kek")
+    node1.fail("runuser -u anastro -- cat /run/credentials/anastro-secretd.service/kek")
+    node1.fail("runuser -u anastro -- cat /run/anastro-secrets/secrets/kek")
+    node1.fail("grep -rq \"$(cat /run/anastro-secrets/secrets/kek)\" /run/anastro")
+    node1.succeed(f"{ctl} secret store rm app/token")
+    assert node1.succeed(f"{ctl} secret store ls").strip() == ""
+
 with subtest("backups: on by config; a base backup plus archived WAL restore to a new instance"):
     node1.succeed("sed -i '/^\\[backup\\]/,/^$/d' /var/lib/operator/repo/anastro.toml")
     node1.succeed(f"printf %s {shlex.quote(BACKUPS)} >> /var/lib/operator/repo/anastro.toml")
@@ -290,8 +315,9 @@ with subtest("backups: on by config; a base backup plus archived WAL restore to 
     out = node1.fail(f"{ctl} -C /var/lib/operator/repo apply 2>&1")
     assert "needs secrets this node doesn't have: backup/encryption_key" in out, out
     out = node1.succeed(f"{ctl} -C /var/lib/operator/repo unseal")
-    # The filesystem is off in this cluster, so the DWFS keys stay behind.
-    assert "node1: sent 2 secrets; unsealed" in out, out
+    # The filesystem is off in this cluster, so the DWFS keys stay behind:
+    # the OTLP token, the backup key and the KEK (§8.2).
+    assert "node1: sent 3 secrets; unsealed" in out, out
     out = node1.succeed(f"{ctl} -C /var/lib/operator/repo apply")
     assert "WAL-G: backups on, to store backups, base backups daily 03:15 UTC" in out, out
     out = node1.succeed(f"{ctl} backup now")
