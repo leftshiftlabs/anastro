@@ -5,9 +5,12 @@
 //! A machine reaches the internet and nothing else: not another machine
 //! (isolated ports, and no forwarding back onto the bridge), not the host
 //! (only replies to what the host started), not private ranges (the cluster's
-//! network included), and only from its own MAC and address. Inbound
+//! network included), not any network the host has a route to other than its
+//! default route (the LAN it's plugged into, whatever its addresses, and any
+//! VPN or static route), and only from its own MAC and address. Inbound
 //! traffic reaches machines through `apid` and the host agent, not over IP.
-//! The rules are one nftables table per family, replaced as a whole.
+//! The rules are one nftables table per family, replaced as a whole; the host
+//! agent loads them again when the host's routes change.
 
 use std::net::Ipv4Addr;
 use std::str::FromStr;
@@ -17,14 +20,80 @@ use uuid::Uuid;
 
 const TABLE: &str = "anastro-machines";
 
-/// Never reachable from a machine, whatever the host's routes say.
+/// Never reachable from a machine, whatever the host's routes say: private,
+/// shared (CGNAT), link-local and special-purpose ranges, multicast and the
+/// reserved block (with the broadcast address).
 pub const DEFAULT_DENY: &[&str] = &[
+    "0.0.0.0/8",
     "10.0.0.0/8",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
     "100.64.0.0/10",
     "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.0.0.0/24",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
 ];
+
+/// An IPv4 network as `a.b.c.d/n`, or a bare address as `/32`.
+fn net(s: &str) -> Option<(u32, u8)> {
+    let (addr, prefix) = s.split_once('/').unwrap_or((s, "32"));
+    let addr: Ipv4Addr = addr.parse().ok()?;
+    let prefix: u8 = prefix.parse().ok().filter(|p| *p <= 32)?;
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    Some((u32::from(addr) & mask, prefix))
+}
+
+fn covers((a, p): (u32, u8), (b, q): (u32, u8)) -> bool {
+    let mask = if p == 0 { 0 } else { u32::MAX << (32 - p) };
+    p <= q && (b & mask) == a
+}
+
+/// `nets` without those another one covers, so an nftables set takes them
+/// (it refuses overlapping intervals). What isn't an IPv4 network is dropped.
+pub fn merged(nets: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut all: Vec<(u32, u8)> = nets.into_iter().filter_map(|n| net(&n)).collect();
+    all.sort_by_key(|&(a, p)| (p, a));
+    all.dedup();
+    let mut out: Vec<(u32, u8)> = Vec::new();
+    for n in all {
+        if !out.iter().any(|&o| covers(o, n)) {
+            out.push(n);
+        }
+    }
+    out.sort();
+    out.into_iter()
+        .map(|(a, p)| format!("{}/{p}", Ipv4Addr::from(a)))
+        .collect()
+}
+
+/// The networks the host routes to other than by its default route, from
+/// `ip -j -4 route show table all`: what's on its LAN, a VPN's or a static
+/// route's, in any table (policy routing too). Not the machines' bridge or
+/// taps, nor local, broadcast or multicast routes, nor any wider than a /8.
+pub fn routed(json: &str, bridge: &str) -> Vec<String> {
+    let Ok(serde_json::Value::Array(routes)) = serde_json::from_str(json) else {
+        return Vec::new();
+    };
+    routes
+        .iter()
+        .filter(|r| r["type"].as_str().is_none_or(|t| t == "unicast"))
+        .filter(|r| {
+            let dev = r["dev"].as_str().unwrap_or("");
+            dev != bridge && dev != "lo" && !dev.starts_with("antap")
+        })
+        .filter_map(|r| r["dst"].as_str())
+        // Wider than a /8 is no LAN: a VPN that takes all traffic routes 0/1
+        // and 128/1, the internet, in place of a default route.
+        .filter(|d| *d != "default" && net(d).is_some_and(|(_, p)| p >= 8))
+        .map(str::to_owned)
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cidr {
@@ -131,10 +200,12 @@ impl Network {
         s
     }
 
-    /// Both tables, for `nft -f`.
-    pub fn ruleset(&self, ports: &[Port]) -> String {
+    /// Both tables, for `nft -f`; `routed` is the networks the host routes to
+    /// besides by default ([`routed`]), denied as the fixed ones are.
+    pub fn ruleset(&self, ports: &[Port], routed: &[String]) -> String {
         let br = &self.bridge;
         let cidr = self.cidr;
+        let deny = merged(self.deny.iter().chain(routed).cloned());
         let mut s =
             format!("table inet {TABLE}\ndelete table inet {TABLE}\ntable inet {TABLE} {{\n");
         s += &format!(
@@ -143,10 +214,10 @@ impl Network {
         s += &format!(
             "  chain forward {{\n    type filter hook forward priority -5; policy accept;\n    oifname \"{br}\" ct state established,related accept\n    oifname \"{br}\" drop\n"
         );
-        if !self.deny.is_empty() {
+        if !deny.is_empty() {
             s += &format!(
                 "    iifname \"{br}\" ip daddr {{ {} }} drop\n",
-                self.deny.join(", ")
+                deny.join(", ")
             );
         }
         s += &format!(
@@ -249,7 +320,24 @@ mod linux {
             Ok(())
         }
 
-        pub async fn apply(&self, ports: &[Port]) -> anyhow::Result<()> {
+        /// The networks the host routes to besides by default ([`super::routed`]).
+        pub async fn routes(&self) -> anyhow::Result<Vec<String>> {
+            let out = Command::new("ip")
+                .args(["-j", "-4", "route", "show", "table", "all"])
+                .output()
+                .await?;
+            anyhow::ensure!(
+                out.status.success(),
+                "ip route: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            let mut routes = super::routed(&String::from_utf8_lossy(&out.stdout), &self.bridge);
+            routes.sort();
+            routes.dedup();
+            Ok(routes)
+        }
+
+        pub async fn apply(&self, ports: &[Port], routed: &[String]) -> anyhow::Result<()> {
             use tokio::io::AsyncWriteExt;
             let mut child = Command::new("nft")
                 .args(["-f", "-"])
@@ -257,7 +345,9 @@ mod linux {
                 .stderr(std::process::Stdio::piped())
                 .spawn()?;
             let mut stdin = child.stdin.take().expect("piped");
-            stdin.write_all(self.ruleset(ports).as_bytes()).await?;
+            stdin
+                .write_all(self.ruleset(ports, routed).as_bytes())
+                .await?;
             drop(stdin);
             let out = child.wait_with_output().await?;
             anyhow::ensure!(
@@ -353,12 +443,15 @@ mod tests {
     fn ruleset_isolates_machines() {
         let n = network();
         let port = n.port(1, Uuid::nil(), Some("antap1")).unwrap();
-        let rules = n.ruleset(std::slice::from_ref(&port));
+        // The host's LAN on public addresses, and a VPN's network inside a denied range.
+        let routed = ["203.0.113.0/24".to_owned(), "10.8.0.0/24".to_owned()];
+        let rules = n.ruleset(std::slice::from_ref(&port), &routed);
         for line in [
             "table inet anastro-machines {",
             "iifname \"anbr0\" ct state established,related accept\n    iifname \"anbr0\" drop",
             "oifname \"anbr0\" drop",
-            "iifname \"anbr0\" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } drop",
+            "iifname \"anbr0\" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, \
+             192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4 } drop",
             "ip saddr 10.213.0.0/16 ip saddr != 10.213.0.1 oifname != \"anbr0\" masquerade",
             "type filter hook forward priority 0; policy drop;",
             "iifname \"antap1\" ether saddr 02:00:00:00:00:00 ip saddr 10.213.0.2 accept",
@@ -367,5 +460,38 @@ mod tests {
         ] {
             assert!(rules.contains(line), "missing {line:?} in\n{rules}");
         }
+    }
+
+    #[test]
+    fn overlapping_networks_merge_into_the_wider() {
+        let nets = [
+            "10.0.0.0/8",
+            "10.1.2.0/24",
+            "192.168.1.7",
+            "192.168.1.0/24",
+            "1.2.3.4/32",
+            "bogus",
+        ];
+        assert_eq!(
+            merged(nets.map(str::to_owned)),
+            ["1.2.3.4/32", "10.0.0.0/8", "192.168.1.0/24"]
+        );
+    }
+
+    #[test]
+    fn the_hosts_routes_but_the_default_and_its_own_bridge() {
+        let json = r#"[
+            {"dst":"default","gateway":"203.0.113.1","dev":"eth0"},
+            {"dst":"203.0.113.0/24","dev":"eth0","protocol":"kernel","scope":"link","prefsrc":"203.0.113.9"},
+            {"dst":"10.213.0.0/16","dev":"anbr0","protocol":"kernel","scope":"link"},
+            {"dst":"198.51.100.0/24","dev":"wg0","table":"52"},
+            {"dst":"0.0.0.0/1","dev":"tun0"},
+            {"dst":"128.0.0.0/1","dev":"tun0"},
+            {"type":"local","dst":"203.0.113.9","dev":"eth0","table":"local"},
+            {"type":"broadcast","dst":"203.0.113.255","dev":"eth0","table":"local"},
+            {"dst":"127.0.0.0/8","dev":"lo","table":"local","type":"local"}
+        ]"#;
+        assert_eq!(routed(json, "anbr0"), ["203.0.113.0/24", "198.51.100.0/24"]);
+        assert!(routed("not json", "anbr0").is_empty());
     }
 }

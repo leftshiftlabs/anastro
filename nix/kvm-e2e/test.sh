@@ -207,6 +207,20 @@ if [ "${ANASTRO_E2E_OFFLINE:-0}" != 1 ]; then
   expect 0 "$code" "egress to 1.1.1.1:53 (ANASTRO_E2E_OFFLINE=1 skips it)"
 fi
 
+step "network: nor to the LAN the node is on, whatever its addresses, once the host has a route to it (§2.3)"
+# A LAN on public-looking addresses (TEST-NET-2), with a device on it: a veth
+# into a network namespace. Nothing listens on port 9, so the device refuses
+# at once whoever reaches it; a connection the firewall drops times out.
+on sh -c 'ip netns add lan && ip link add anlan0 type veth peer name lan0 netns lan &&
+  ip addr add 198.51.100.1/24 dev anlan0 && ip link set anlan0 up &&
+  ip -n lan addr add 198.51.100.2/24 dev lan0 && ip -n lan link set lan0 up'
+run on timeout 5 bash -c '</dev/tcp/198.51.100.2/9'
+expect 1 "$code" "the node to the LAN's device (refused: it's there)"
+wait_for 30 "the machines' firewall to take the new route" sh -c "docker exec $c nft list table inet anastro-machines | grep -q '198.51.100.0/24'"
+run ctl bash m1 'timeout 5 bash -c "</dev/tcp/198.51.100.2/9"'
+expect 124 "$code" "a machine to the LAN's device (dropped, not refused)"
+on ip netns del lan
+
 step "a restarted host agent adopts the running VM"
 unit=$(vm_units)
 pid=$(on systemctl show -p MainPID --value "$unit")

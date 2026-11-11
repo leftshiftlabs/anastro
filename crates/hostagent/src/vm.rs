@@ -395,6 +395,9 @@ pub struct Manager {
     machines: Mutex<BTreeMap<Uuid, Arc<Machine>>>,
     /// Firewall updates, one at a time.
     net_lock: tokio::sync::Mutex<()>,
+    /// The host's routed networks the firewall was last loaded with.
+    #[cfg(target_os = "linux")]
+    routed: Mutex<Vec<String>>,
     /// Git credentials and secrets for the machines (§19), once the agent
     /// has a control-plane link.
     secrets: std::sync::OnceLock<Arc<crate::secrets::Delivery>>,
@@ -415,6 +418,8 @@ impl Manager {
             supervisor,
             machines: Mutex::default(),
             net_lock: tokio::sync::Mutex::new(()),
+            #[cfg(target_os = "linux")]
+            routed: Mutex::new(Vec::new()),
             secrets: std::sync::OnceLock::new(),
             dialer: std::sync::OnceLock::new(),
             stopping: AtomicBool::new(false),
@@ -684,11 +689,20 @@ impl Manager {
             let this = self.clone();
             tokio::spawn(async move {
                 let net = this.settings.net.as_ref().expect("checked");
-                if !net.present().await {
+                let reload = if !net.present().await {
                     tracing::warn!("the machines' firewall was gone; loading it again");
-                    if let Err(e) = this.firewall().await {
-                        tracing::error!(error = format!("{e:#}"), "loading the machines' firewall");
+                    true
+                } else {
+                    // A new LAN (DHCP, a cable), VPN or route: machines may not reach it either.
+                    let now = net.routes().await.unwrap_or_default();
+                    let changed = *this.routed.lock().expect("routed") != now;
+                    if changed {
+                        tracing::info!(routed = ?now, "the host's routes changed; loading the machines' firewall again");
                     }
+                    changed
+                };
+                if reload && let Err(e) = this.firewall().await {
+                    tracing::error!(error = format!("{e:#}"), "loading the machines' firewall");
                 }
             });
         }
@@ -1575,9 +1589,13 @@ impl Manager {
                 .collect()
         };
         #[cfg(target_os = "linux")]
-        net.apply(&ports)
-            .await
-            .context("loading the machines' firewall")?;
+        {
+            let routed = net.routes().await.context("reading the host's routes")?;
+            net.apply(&ports, &routed)
+                .await
+                .context("loading the machines' firewall")?;
+            *self.routed.lock().expect("routed") = routed;
+        }
         let _ = ports;
         Ok(())
     }
