@@ -24,7 +24,7 @@ import {
   XIcon,
 } from "lucide-react";
 import { Link } from "@tanstack/react-router";
-import { isNoAccount, isNoServingAccount } from "@/lib/model-errors";
+import { isNoAccount, isNoServingAccount, usageLimit, usageLimitText } from "@/lib/model-errors";
 import {
   Fragment,
   type KeyboardEvent,
@@ -46,7 +46,7 @@ import type { TurnChange } from "@/lib/diff-scopes";
 import { type AttachedFile, bashDetails, type QuestionData, type Steer, type TodosData, type ToolCall } from "@/lib/entries";
 import { progress } from "@/lib/plans";
 import { clearFind, FIND_FOLD, FIND_TEXT, findRanges, foldsHiding, paintFind, scrollToRange } from "@/lib/find";
-import { fullStamp, stamp } from "@/lib/format";
+import { fullStamp, stamp, upcoming } from "@/lib/format";
 import { mcpTool } from "@/lib/mcp";
 import { at, liveThoughtLine, type Row, summary, switchLabel, summaryKind, type TurnFold, turnAnswers, turnFolds, type WorkEntry, failed } from "@/lib/turns";
 import { cn } from "@/lib/utils";
@@ -321,7 +321,7 @@ function RowView({
               <Markdown text={row.text || (row.streaming ? "" : "(empty response)")} streaming={row.streaming} onRun={actions.runInTerminal} />
             )}
           </div>
-          {row.error && <ModelError error={row.error} />}
+          {row.error && <ModelError error={row.error} at={row.at} />}
           {changes?.map((c) => (
             <ChangedFiles
               key={c.machine}
@@ -993,9 +993,22 @@ function ThoughtPreview({ text, fallback }: { text: string; fallback: string }) 
 }
 
 /** An answer whose model call failed: why, and where to fix it when it's a missing account. */
-function ModelError({ error }: { error: string }) {
+function ModelError({ error, at }: { error: string; at?: number }) {
   const noAccount = isNoAccount(error);
   const noServing = !noAccount && isNoServingAccount(error);
+  const limit = usageLimit(error);
+  // A usage limit is a wait, not a failure: one warning line, when to retry (T3 Code's usage limit row).
+  if (limit)
+    return (
+      <div role="alert" className="group/timeline-row mt-1">
+        <WorkLogRow
+          wrapLabel
+          icon={<CircleAlertIcon className="size-4 text-warning-foreground" />}
+          label={<span className="text-sm font-medium text-warning-foreground">{usageLimitText(limit, upcoming)}</span>}
+          trailing={at !== undefined && <Stamp at={at} />}
+        />
+      </div>
+    );
   return (
     <div role="alert" className="mt-1 flex items-start gap-2 rounded-lg border border-destructive/32 bg-destructive/4 px-3 py-2 text-sm">
       <CircleAlertIcon className="mt-0.5 size-4 shrink-0 text-destructive-foreground" />

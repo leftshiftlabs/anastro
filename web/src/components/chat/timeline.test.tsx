@@ -365,6 +365,12 @@ test("read back, it offers to scroll to the end; the composer pages it", () => {
   expect(screen.queryByRole("button", { name: "Scroll to end" })).not.toBeInTheDocument();
 });
 
+test("an answer refused for a usage limit is a warning saying when to retry, not a failure", () => {
+  renderTimeline([{ kind: "text", id: "a", entry: 2, text: "", streaming: false, error: 'limit reached on "work", resets at 2026-11-11T15:00:00Z' }]);
+  expect(screen.getByRole("alert")).toHaveTextContent(/^Usage limit reached\. Retry after .+\(.+\)\.$/);
+  expect(screen.queryByText("The model call failed")).not.toBeInTheDocument();
+});
+
 test("the scroll-to-end pill says what waits at the end", () => {
   const { container } = renderTimeline([{ kind: "user", id: "u", entry: 1, text: "hi", images: [], files: [] }], { endSummary: "2 queued" });
   const scroller = container.querySelector(".overflow-y-auto") as HTMLDivElement;

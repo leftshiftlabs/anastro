@@ -82,6 +82,21 @@ export function stamp(t: number, now = Date.now()): string {
   return `${(date.getFullYear() === today.getFullYear() ? monthDay : monthDayYear).format(date)} ${time}`;
 }
 
+/** A time to come, as T3 Code's formatUpcomingTimestamp: `9:05 AM`, `tomorrow at 9:05 AM`, `11/3 9:05 AM`. */
+export function upcoming(t: number, now = Date.now()): string {
+  const date = new Date(t);
+  const today = new Date(now);
+  const time = clock.format(date);
+  const days = Math.round(
+    (new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime() -
+      new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime()) /
+      86_400_000,
+  );
+  if (days <= 0) return time;
+  if (days === 1) return `tomorrow at ${time}`;
+  return `${(date.getFullYear() === today.getFullYear() ? monthDay : monthDayYear).format(date)} ${time}`;
+}
+
 /** A stamp's tooltip: `9:05 AM, 3rd November 2026`. */
 export function fullStamp(t: number): string {
   const date = new Date(t);
