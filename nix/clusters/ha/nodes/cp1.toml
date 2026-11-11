@@ -1,11 +1,11 @@
 [node]
-name         = "cp1"
-roles        = ["controlplane"]
+name = "cp1"
+roles = ["controlplane"]
 install_disk = "/dev/vda"
 
 [[node.network.interfaces]]
-match     = { mac = "52:54:00:12:01:01" }
-dhcp      = false
+match = { mac = "52:54:00:12:01:01" }
+dhcp = false
 addresses = ["192.168.1.1/24"]
 
 # Its own relay, on its private address (stands in for the tunnel hostname that
@@ -14,4 +14,4 @@ addresses = ["192.168.1.1/24"]
 relay_url = "http://192.168.1.1:3340"
 
 [node.boot]
-secure_boot = true
+secure_boot = false
