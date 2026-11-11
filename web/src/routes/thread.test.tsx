@@ -1425,6 +1425,29 @@ describe("sub-agents (§14.16)", () => {
     await waitFor(() => expect(router.state.location.pathname).toBe(`/projects/p1/threads/${A}`));
   });
 
+  test("the parent decides its sub-agents' approvals itself", async () => {
+    const asks = { id: "a9", call_id: "c9", tool: "bash", summary: "box$ rm -rf build", args: {}, status: "pending" as const, requested_at: 1 };
+    const api = fakeApi({
+      ...signedIn,
+      "GET /v1/threads/:id": (_: unknown, p: Record<string, string>) =>
+        p.id === "t1"
+          ? thread({ status: "running" })
+          : thread({ id: p.id, spawned_by: "t1", title: "Review the port", status: "waiting", waiting_on: "approval" }, { pending_approvals: [asks] }),
+      "GET /v1/threads/:id/entries": parentEntries,
+      "GET /v1/threads/:id/subagents": (_: unknown, p: Record<string, string>) =>
+        p.id === "t1" ? [sub(B, "claude-opus-4-6", "waiting", { waiting_on: "approval" })] : [],
+      "POST /v1/threads/:id/approvals/:approval": { ...asks, status: "approved" },
+      "GET /v1/machines": [],
+      "GET /v1/inference/models": { object: "list", data: [] },
+    });
+    renderApp("/projects/p1/threads/t1");
+    expect(await screen.findByText("Approval needed from Review the port")).toBeInTheDocument();
+    expect(screen.getByText("box$ rm -rf build")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(api.find("POST", `/v1/threads/${B}/approvals/a9`)).toHaveLength(1));
+    expect(api.find("POST", `/v1/threads/${B}/approvals/a9`)[0].body).toEqual({ decision: "approve", remember: false });
+  });
+
   test("a sub-agent says whose it is, atop its timeline and over its composer, and goes back to its parent", async () => {
     fakeApi({
       ...signedIn,

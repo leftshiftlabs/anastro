@@ -29,7 +29,8 @@ function toolName(tool: string) {
  * kind of request, how many wait, and what it would run, with Decline and
  * Approve, and "Always allow in this project" under ⋯.
  */
-export function ApprovalPanel({ pending, decide, deciding }: { pending: Approval[]; decide: Decide; deciding?: boolean }) {
+/** `from`: a sub-agent's title, when its approval is shown in its parent (T3 Code's ChildThreadApprovals). */
+export function ApprovalPanel({ pending, decide, deciding, from }: { pending: Approval[]; decide: Decide; deciding?: boolean; from?: string }) {
   // One that arrives while you type waits for you to pause (T3 Code's typing guard).
   const approval = useTypingGuard(pending)[0];
   if (!approval) return null;
@@ -43,6 +44,7 @@ export function ApprovalPanel({ pending, decide, deciding }: { pending: Approval
           </ComposerBanner.Icon>
           <ComposerBanner.Content>
             <span aria-label={kind.label} role="group" className="flex min-w-0 flex-1 flex-col items-start gap-1">
+              {from && <span className="w-full min-w-0 truncate text-xs font-medium text-foreground">Approval needed from {from}</span>}
               <span className="flex w-full min-w-0 items-center gap-2 text-2xs text-muted-foreground">
                 <span className="shrink-0 font-medium text-warning-foreground">{kind.label}</span>
                 {approval.tool !== "bash" && <span className="min-w-0 truncate">{toolName(approval.tool)}</span>}

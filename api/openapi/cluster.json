@@ -18335,6 +18335,17 @@
           "status": {
             "$ref": "#/components/schemas/ThreadStatus"
           },
+          "subagent_waiting_on": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WaitingOn",
+                "description": "What one of its sub-agents, at any depth, waits on a person for\n(§14.16): the parent's row says so."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "title": {
             "type": "string"
           },

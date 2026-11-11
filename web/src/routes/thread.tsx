@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { SubagentBar, SubagentOf, SubagentsNeedYou } from "@/components/chat/subagents";
+import { SubagentApprovals, SubagentBar, SubagentOf, SubagentsNeedYou } from "@/components/chat/subagents";
 import { useNavigate } from "@tanstack/react-router";
 import { CircleAlertIcon, Link2Icon, PanelRightIcon, RotateCwIcon, XIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -625,6 +625,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
                     queueOp(call(api.PATCH("/v1/threads/{id}/queue/{queued}", { ...queuePath(q), body: { position } })), "Moving it in the queue")
                   }
                 />
+                <SubagentApprovals parent={threadId} />
                 <ApprovalPanel
                   pending={pendingApprovals}
                   deciding={decide.isPending}

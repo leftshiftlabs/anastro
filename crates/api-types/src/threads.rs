@@ -60,6 +60,10 @@ pub struct Thread {
     pub archived_at: Option<OffsetDateTime>,
     /// What a `waiting` thread waits on.
     pub waiting_on: Option<WaitingOn>,
+    /// What one of its sub-agents, at any depth, waits on a person for
+    /// (§14.16): the parent's row says so.
+    #[serde(default)]
+    pub subagent_waiting_on: Option<WaitingOn>,
     /// When it last started or stopped working (its latest reply), or was
     /// created.
     #[serde(with = "time::serde::rfc3339")]

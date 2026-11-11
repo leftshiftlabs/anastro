@@ -5604,6 +5604,7 @@ export interface components {
              */
             spawned_by?: string | null;
             status: components["schemas"]["ThreadStatus"];
+            subagent_waiting_on?: components["schemas"]["WaitingOn"] | null;
             title: string;
             /** @description It has entries newer than the ones you saw. */
             unread: boolean;

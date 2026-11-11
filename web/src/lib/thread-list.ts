@@ -74,6 +74,9 @@ export type RowStatus = {
 
 /** The label a row shows in place of its age (T3 Code's top status). */
 export function rowStatus(t: Thread, now: number): RowStatus | null {
+  // A sub-agent of its waiting on you says so on its row, over its own work (T3 Code's pendingSubagentRequest).
+  if (t.subagent_waiting_on === "approval") return { label: "Approval", tone: "text-warning-foreground" };
+  if (t.subagent_waiting_on === "question") return { label: "Input", tone: "text-indigo-600 dark:text-indigo-300" };
   if (busy(t)) return { label: "Working", tone: "text-info-foreground" };
   if (t.status === "waiting") {
     if (t.waiting_on === "approval") return { label: "Approval", tone: "text-warning-foreground" };

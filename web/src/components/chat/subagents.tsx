@@ -4,14 +4,17 @@
 // in the sub-agent, "Subagent of · {parent}" atop its timeline and a bar over
 // its composer with its model, status and "Open parent"; in the parent, a
 // line when one waits on a person.
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ArrowUpLeftIcon, BotIcon, ChevronRightIcon, MessageCircleIcon, ShieldQuestionIcon } from "lucide-react";
 import { useEffect, useState } from "react";
+import { api, call, errorMessage } from "@/api/client";
 import { subagentsQuery, threadQuery } from "@/api/queries";
-import type { Subagent, Thread } from "@/api/types";
+import type { Approval, Subagent, Thread } from "@/api/types";
 import { formatDuration } from "@/lib/format";
 import { cn } from "@/lib/utils";
+import { notify } from "../notices";
+import { ApprovalPanel } from "./approval-panel";
 import { modelsQuery } from "./model-picker";
 import { ProviderIcon } from "./provider-icon";
 import { Button } from "../ui/button";
@@ -280,3 +283,49 @@ export function SubagentsNeedYou({ parent }: { parent: string }) {
   );
 }
 
+
+/**
+ * Over the parent's composer: each pending approval of its sub-agents, at
+ * any depth, to decide here (T3 Code's ChildThreadApprovals).
+ */
+export function SubagentApprovals({ parent, depth = 1 }: { parent: string; depth?: number }) {
+  const subs = useQuery(subagentsQuery(parent)).data ?? [];
+  return subs
+    .filter((s) => !settled(s.status) && s.thread.id !== parent)
+    .map((s) => (
+      <div key={s.thread.id} className="contents">
+        {s.status === "waiting" && s.thread.waiting_on === "approval" && <ChildApprovals sub={s} />}
+        {/* Sub-agents go at most three deep. */}
+        {depth < 3 && <SubagentApprovals parent={s.thread.id} depth={depth + 1} />}
+      </div>
+    ));
+}
+
+function ChildApprovals({ sub }: { sub: Subagent }) {
+  const qc = useQueryClient();
+  const child = useQuery({ ...threadQuery(sub.thread.id), refetchInterval: 3_000 });
+  const decide = useMutation({
+    mutationFn: (d: { approval: Approval; decision: "approve" | "deny"; remember: boolean }) =>
+      call(
+        api.POST("/v1/threads/{id}/approvals/{approval}", {
+          params: { path: { id: sub.thread.id, approval: d.approval.id } },
+          body: { decision: d.decision, remember: d.remember },
+        }),
+      ),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["thread", sub.thread.id] });
+      void qc.invalidateQueries({ queryKey: ["threads", "subagents"] });
+    },
+    onError: (e) => notify(`Deciding for ${sub.thread.title}: ${errorMessage(e)}`),
+  });
+  const pending = child.data?.pending_approvals ?? [];
+  if (pending.length === 0) return null;
+  return (
+    <ApprovalPanel
+      from={sub.thread.title}
+      pending={pending}
+      deciding={decide.isPending}
+      decide={(approval, decision, remember) => decide.mutate({ approval, decision, remember })}
+    />
+  );
+}

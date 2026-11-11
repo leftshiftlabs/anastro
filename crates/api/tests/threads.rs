@@ -2365,7 +2365,6 @@ async fn a_threads_agent_starts_sub_agents_on_other_models_and_reads_their_answe
             .0,
         StatusCode::FORBIDDEN
     );
-    let _ = other;
 
     // It answers: done, with its answer.
     api.fake
@@ -2413,6 +2412,56 @@ async fn a_threads_agent_starts_sub_agents_on_other_models_and_reads_their_answe
     assert_eq!(status, StatusCode::OK, "{cancelled}");
     assert_eq!(cancelled["status"], "cancelled");
     assert_eq!(api.calls("abort"), [json!(child)]);
+
+    // One of its sub-agents' sub-agents waits on an approval: the parent's row says so.
+    let (_, grandchild) = api
+        .call(
+            Method::POST,
+            &format!("/v1/threads/{child}/subagents"),
+            alice.clone(),
+            Some(json!({ "task": "check the port", "machines": "none" })),
+        )
+        .await;
+    let grandchild: Uuid = grandchild["thread"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let session = Uuid::now_v7();
+    sqlx::query("insert into pi.sessions (id) values ($1)")
+        .bind(session)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into pi.threads (thread_id, session_id, conversation_id, project_id, access, status, waiting_on) \
+         values ($1, $2, 1, $3, 'full', 'waiting', 'approval')",
+    )
+    .bind(grandchild)
+    .bind(session)
+    .bind(p)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (_, listed) = api
+        .call(
+            Method::GET,
+            &format!("/v1/threads?project={p}"),
+            alice.clone(),
+            None,
+        )
+        .await;
+    let row = |id: &str| {
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == id)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(row(&parent)["subagent_waiting_on"], "approval");
+    assert_eq!(row(&other)["subagent_waiting_on"], Value::Null);
 
     // Nothing to do, or too deep: refused.
     let empty = json!({ "task": "  " });

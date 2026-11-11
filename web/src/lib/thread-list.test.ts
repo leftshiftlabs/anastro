@@ -64,6 +64,9 @@ test("rows label what needs you, then what woke, then what's done", () => {
   expect(label({ snoozed_until: ago(1), unread: true })).toBe("Woke");
   expect(label({ unread: true })).toBe("Done");
   expect(label({})).toBeUndefined();
+  // A sub-agent waiting on you, over the parent's own work.
+  expect(label({ status: "running", subagent_waiting_on: "approval" })).toBe("Approval");
+  expect(label({ status: "running", subagent_waiting_on: "question" })).toBe("Input");
 });
 
 test("ages and wake times fit a row", () => {

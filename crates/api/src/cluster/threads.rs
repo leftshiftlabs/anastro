@@ -374,6 +374,11 @@ pub(super) fn thread(t: &db_threads::Thread, live: Option<&str>) -> Thread {
             Some("question") => Some(WaitingOn::Question),
             _ => None,
         },
+        subagent_waiting_on: match t.subagent_waiting_on.as_deref() {
+            Some("approval") => Some(WaitingOn::Approval),
+            Some("question") => Some(WaitingOn::Question),
+            _ => None,
+        },
         last_activity_at: t.last_activity_at,
         latest_entry: t.latest_entry,
         pinned: false,

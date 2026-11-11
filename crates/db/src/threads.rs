@@ -93,12 +93,19 @@ pub struct Thread {
     pub latest_entry: Option<i64>,
     /// A `/clear` waits for the next message (`pi.threads.clear_pending`, §14.13).
     pub clear_pending: Option<bool>,
+    /// What one of its sub-agents, at any depth, waits on a person for (§14.16).
+    pub subagent_waiting_on: Option<String>,
 }
 
 const SELECT: &str = "select t.id, t.project_id, t.title, t.acting_as, t.created_by, t.access, t.model, \
      t.forked_from, t.forked_at_entry, t.side_of, t.spawned_by, t.created_at, t.archived_at, p.status, p.session_id, p.conversation_id, \
      p.effort, p.fast, p.waiting_on, p.clear_pending, greatest(t.created_at, p.updated_at) as last_activity_at, \
-     (select max(e.id) from pi.entries e where e.session_id = p.session_id and e.conversation_id = p.conversation_id) as latest_entry \
+     (select max(e.id) from pi.entries e where e.session_id = p.session_id and e.conversation_id = p.conversation_id) as latest_entry, \
+     (with recursive d (id) as (select c.id from threads.threads c where c.spawned_by = t.id \
+        union all select c.id from threads.threads c join d on c.spawned_by = d.id) \
+      select w.waiting_on from d join pi.threads w on w.thread_id = d.id \
+       where w.status = 'waiting' and w.waiting_on is not null \
+       order by w.waiting_on limit 1) as subagent_waiting_on \
      from threads.threads t left join pi.threads p on p.thread_id = t.id";
 
 pub struct NewThread<'a> {
