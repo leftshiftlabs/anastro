@@ -659,6 +659,30 @@ test("a shell block in an answer runs in the running machine's terminal", async 
   run.mockRestore();
 });
 
+test("⌘⇧E picks the effort and fast mode the model takes, and the next message carries them", async () => {
+  const capabilities = { context_window: 400000, efforts: ["minimal", "low", "medium", "high"], default_effort: "medium", thinking_toggle: false, fast: true };
+  const api = setup("idle", [machine()], {
+    "GET /v1/inference/models": {
+      object: "list",
+      data: [{ object: "model", account: "a1", account_kind: "openai-api-key", owned_by: "work", id: "gpt-5", capabilities }],
+    },
+  });
+  renderApp("/projects/p1/threads/t1");
+  const trigger = await screen.findByRole("button", { name: "Medium" });
+  fireEvent.keyDown(window, { key: "E", code: "KeyE", ctrlKey: true, shiftKey: true });
+  expect(await screen.findByRole("menuitemradio", { name: /Medium.*Default/ })).toBeInTheDocument();
+  expect(screen.queryByRole("menuitemradio", { name: "Extra high" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("menuitemradio", { name: "High" }));
+  await waitFor(() => expect(trigger).toHaveAccessibleName("High"));
+  fireEvent.click(trigger);
+  fireEvent.click((await screen.findAllByRole("menuitemradio", { name: "On" }))[0]);
+  await waitFor(() => expect(trigger).toHaveAccessibleName("High Fast"));
+
+  await userEvent.type(screen.getByRole("textbox", { name: "Message" }), "go{Enter}");
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/messages")).toHaveLength(1));
+  expect(api.find("POST", "/v1/threads/t1/messages")[0].body).toMatchObject({ message: "go", effort: "high", fast: true });
+});
+
 test("with no running machine, shell blocks have nowhere to run", async () => {
   withShellBlock([machine({ state: "stopped" })]);
   renderApp("/projects/p1/threads/t1");

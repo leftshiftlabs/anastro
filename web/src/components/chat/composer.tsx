@@ -17,12 +17,14 @@ import {
 } from "@/lib/composer";
 import { addMention, MENTION_TYPE } from "@/lib/chat-context";
 import { type DraftFile, draftFiles, type StashEntry, useDrafts } from "@/lib/drafts";
+import type { Effort, Traits } from "@/lib/traits";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { notify } from "../notices";
 import { Spinner } from "../ui/spinner";
 import { DraftContextChips } from "./context-chips";
 import { ModelPicker } from "./model-picker";
+import { TraitsPicker } from "./traits-picker";
 import { StashBadge, StashMenu } from "./stash-menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
@@ -31,7 +33,7 @@ export type SendMode = "send" | "steer" | "queue" | "interrupt";
 
 export type Attachment = DraftFile;
 
-export type Message = { text: string; attachments: Attachment[]; mode: SendMode; model?: string };
+export type Message = { text: string; attachments: Attachment[]; mode: SendMode; model?: string; effort?: Effort; fast?: boolean };
 
 type Props = {
   /** Where the draft is kept while you're away (§15.1). */
@@ -44,6 +46,9 @@ type Props = {
   /** The model the next message asks for, and the thread's. */
   model?: string | null;
   onModel?(model: string): void;
+  /** The effort and fast mode the next message asks for (T3 Code's traits). */
+  traits?: Traits;
+  onTraits?(traits: Traits): void;
   onSend(message: Message): Promise<unknown>;
   onStop?(): void;
   /** More controls in the footer, after the model picker. */
@@ -171,6 +176,8 @@ export function Composer({
   placeholder,
   model,
   onModel,
+  traits,
+  onTraits,
   onSend,
   onStop,
   footer,
@@ -259,7 +266,14 @@ export function Composer({
       setLengthError(tooLong);
       return;
     }
-    const message = { text: text.trim(), attachments: files, mode, model: model ?? undefined };
+    const message: Message = {
+      text: text.trim(),
+      attachments: files,
+      mode,
+      model: model ?? undefined,
+      ...(traits?.effort ? { effort: traits.effort } : {}),
+      ...(traits ? { fast: traits.fast } : {}),
+    };
     setSending(true);
     setError(undefined);
     setDraft(draftKey, "");
@@ -550,6 +564,7 @@ export function Composer({
                 <TooltipPopup>Attach files or images</TooltipPopup>
               </Tooltip>
               {onModel && <ModelPicker model={model ?? null} onModel={onModel} />}
+              {traits && onTraits && <TraitsPicker model={model ?? null} traits={traits} onTraits={onTraits} />}
               {footer}
               <div className="ml-auto flex items-center gap-2">
                 {running && !sendable && onStop && !editing ? (

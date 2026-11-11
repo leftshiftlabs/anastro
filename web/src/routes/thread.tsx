@@ -44,6 +44,7 @@ import { useProactiveDiff } from "@/lib/proactive-diff";
 import { useDrafts } from "@/lib/drafts";
 import { ALT, MOD, mod, SHIFT } from "@/lib/shortcuts";
 import { useUi } from "@/lib/store";
+import type { Traits } from "@/lib/traits";
 import { closeTerminals, runInTerminal } from "@/lib/terminals";
 import { editDraft, type Row, rows as toRows } from "@/lib/turns";
 import { cn } from "@/lib/utils";
@@ -61,6 +62,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   const machines = useQuery(machinesQuery({ thread: threadId }));
   const attached = useMemo(() => (machines.data ?? []).filter((m) => m.state !== "destroyed"), [machines.data]);
   const [model, setModel] = useState<string | null>(null);
+  const [traits, setTraits] = useState<Traits | null>(null);
   const timeline = useRef<TimelineHandle>(null);
   const [undo, setUndo] = useState<Undo | null>(null);
   const [undoOpen, setUndoOpen] = useState(false);
@@ -214,6 +216,8 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     const extra = {
       ...(m.attachments.length ? { attachments: m.attachments.map(({ name, media_type, data }) => ({ name, media_type, data })) } : {}),
       ...(m.model && m.model !== detail.data?.thread.model ? { model: m.model } : {}),
+      ...(m.effort && m.effort !== detail.data?.thread.effort ? { effort: m.effort } : {}),
+      ...(m.fast !== undefined && m.fast !== detail.data?.thread.fast ? { fast: m.fast } : {}),
     };
     const out =
       m.mode === "send"
@@ -456,6 +460,8 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
             running={busy(t.status)}
             model={model ?? t.model ?? null}
             onModel={setModel}
+            traits={traits ?? { effort: t.effort ?? null, fast: t.fast }}
+            onTraits={setTraits}
             onSend={send}
             onStop={() => control.mutate("abort")}
             history={history}

@@ -22,6 +22,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { useDrafts } from "@/lib/drafts";
 import { useCurrent } from "@/lib/org";
 import { useUi } from "@/lib/store";
+import type { Traits } from "@/lib/traits";
 
 /** No thread open: T3 Code's NoActiveThreadState. */
 export function Home() {
@@ -126,6 +127,7 @@ export function NewThread({ project }: { project: Project }) {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const [model, setModel] = useState<string | null>(null);
+  const [traits, setTraits] = useState<Traits>({ effort: null, fast: false });
   // Until you pick one, the cluster's default, which a new thread gets without asking.
   const defaults = useQuery(threadDefaultsQuery);
   const [access, setAccess] = useState<Access | null>(null);
@@ -137,6 +139,8 @@ export function NewThread({ project }: { project: Project }) {
           title: (m.text.split("\n")[0] || m.attachments[0]?.name || "New thread").slice(0, 80),
           message: m.text,
           ...(m.model ? { model: m.model } : {}),
+          ...(m.effort ? { effort: m.effort } : {}),
+          ...(m.fast ? { fast: true } : {}),
           ...(access ? { access } : {}),
           ...(m.attachments.length ? { attachments: m.attachments.map(({ name, media_type, data }) => ({ name, media_type, data })) } : {}),
         },
@@ -166,6 +170,8 @@ export function NewThread({ project }: { project: Project }) {
             placeholder="Describe the task. The agent creates machines as it needs them."
             model={model}
             onModel={setModel}
+            traits={traits}
+            onTraits={setTraits}
             onSend={start}
             footer={<AccessPicker access={access ?? defaults.data?.access ?? "supervised"} onAccess={setAccess} />}
           />

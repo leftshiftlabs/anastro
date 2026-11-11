@@ -19,7 +19,7 @@ import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
 import { ProviderIcon } from "./provider-icon";
 
-const modelsQuery = {
+export const modelsQuery = {
   queryKey: ["inference", "models"],
   queryFn: () => call(api.GET("/v1/inference/models")),
   retry: false,
