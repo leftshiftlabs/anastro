@@ -2,7 +2,7 @@
 //! metadata (RFC 9728), authorization server metadata (RFC 8414, then
 //! OpenID Connect discovery), dynamic client registration (RFC 7591), the
 //! authorization code grant with PKCE (S256) and resource indicators
-//! (RFC 8707), and refreshing.
+//! (RFC 8707), refreshing, and revoking (RFC 7009).
 
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,8 @@ pub struct ServerMetadata {
     pub token_endpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes_supported: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -373,13 +375,42 @@ impl McpClient {
         .await
     }
 
-    async fn token(
+    /// Revoke a token (RFC 7009); `hint` is its `token_type_hint`.
+    pub async fn revoke(
+        &self,
+        endpoint: &str,
+        client: &Client,
+        token: &str,
+        hint: &str,
+    ) -> Result<()> {
+        self.reachable(endpoint, "the revocation endpoint")?;
+        let res = self
+            .authenticated(
+                endpoint,
+                client,
+                &[("token", token), ("token_type_hint", hint)],
+            )
+            .send()
+            .await
+            .map_err(|e| OAuthError::Unreachable {
+                what: "the revocation endpoint",
+                detail: detail(e),
+            })?;
+        let status = res.status();
+        if !status.is_success() {
+            let body: Value = res.json().await.unwrap_or_default();
+            return Err(OAuthError::Rejected(error_text(&body, status.as_u16())));
+        }
+        Ok(())
+    }
+
+    /// A form POST to the authorization server, as `client`.
+    fn authenticated(
         &self,
         endpoint: &str,
         client: &Client,
         params: &[(&str, &str)],
-    ) -> Result<Tokens> {
-        self.reachable(endpoint, "the token endpoint")?;
+    ) -> reqwest::RequestBuilder {
         let mut form: Vec<(&str, &str)> = params.to_vec();
         let mut req = self
             .http
@@ -395,8 +426,18 @@ impl McpClient {
             }
             _ => form.push(("client_id", &client.client_id)),
         }
-        let res = req
-            .form(&form)
+        req.form(&form)
+    }
+
+    async fn token(
+        &self,
+        endpoint: &str,
+        client: &Client,
+        params: &[(&str, &str)],
+    ) -> Result<Tokens> {
+        self.reachable(endpoint, "the token endpoint")?;
+        let res = self
+            .authenticated(endpoint, client, params)
             .send()
             .await
             .map_err(|e| OAuthError::Unreachable {
@@ -497,6 +538,7 @@ mod tests {
             authorization_endpoint: "https://as.example/authorize?x=1".into(),
             token_endpoint: "https://as.example/token".into(),
             registration_endpoint: None,
+            revocation_endpoint: None,
             scopes_supported: None,
             code_challenge_methods_supported: None,
         };

@@ -103,6 +103,9 @@ struct Grant {
     access_token: String,
     refresh_token: Option<String>,
     token_endpoint: String,
+    /// Where disconnecting revokes them (RFC 7009), when the server has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revocation_endpoint: Option<String>,
     client: Client,
     resource: String,
 }
@@ -113,6 +116,8 @@ struct Pending {
     verifier: String,
     redirect_uri: String,
     token_endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revocation_endpoint: Option<String>,
     client: Client,
     resource: String,
 }
@@ -953,6 +958,7 @@ async fn connect_mcp_server(
         verifier: pkce.verifier,
         redirect_uri: redirect_uri.clone(),
         token_endpoint: d.server.token_endpoint.clone(),
+        revocation_endpoint: d.server.revocation_endpoint.clone(),
         client: client.clone(),
         resource: d.resource.clone(),
     };
@@ -995,7 +1001,8 @@ async fn connect_mcp_server(
     Ok(res)
 }
 
-/// Disconnect your account: your tokens for the server are deleted.
+/// Disconnect your account: your tokens for the server are deleted, and
+/// revoked at its authorization server when it takes revocations (RFC 7009).
 #[utoipa::path(
     delete,
     path = "/v1/mcp-servers/{id}/connection",
@@ -1013,6 +1020,13 @@ async fn disconnect_mcp_server(
     let (i, db) = integrations(&state)?;
     let user = user_of(&principal)?;
     let s = server_for(db, &principal, id, "org:viewer").await?;
+    let grant = store::connection(db, s.id, user).await?.and_then(|c| {
+        i.open_row::<Grant>(
+            &connection_context(s.id, user),
+            (&c.wrapped_dek, &c.ciphertext),
+        )
+        .ok()
+    });
     if !store::remove_connection(db, s.id, user, s.org_id).await? {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
@@ -1020,7 +1034,40 @@ async fn disconnect_mcp_server(
         ));
     }
     i.mcp.forget(s.id, Some(user));
+    if let Some(g) = grant {
+        i.revoke(&s, g).await;
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+impl Integrations {
+    /// Revoke a grant's tokens, the refresh token first (which ends the
+    /// access tokens issued from it at most servers). Best effort: they're
+    /// already forgotten here.
+    async fn revoke(&self, s: &Server, g: Grant) {
+        let Some(endpoint) = &g.revocation_endpoint else {
+            return;
+        };
+        let tokens = g
+            .refresh_token
+            .iter()
+            .map(|t| (t, "refresh_token"))
+            .chain([(&g.access_token, "access_token")]);
+        for (token, hint) in tokens {
+            let revoked = tokio::time::timeout(
+                Duration::from_secs(10),
+                self.mcp.client.revoke(endpoint, &g.client, token, hint),
+            )
+            .await;
+            match revoked {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(server = %s.id, error = %e, hint, "revoking an MCP token")
+                }
+                Err(_) => tracing::warn!(server = %s.id, hint, "revoking an MCP token timed out"),
+            }
+        }
+    }
 }
 
 /// The server's tools, as you see them.
@@ -1163,6 +1210,7 @@ async fn finish(
         access_token: t.access_token,
         refresh_token: t.refresh_token,
         token_endpoint: pending.token_endpoint,
+        revocation_endpoint: pending.revocation_endpoint,
         client: pending.client,
         resource: pending.resource,
     };

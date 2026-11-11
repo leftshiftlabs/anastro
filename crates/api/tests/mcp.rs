@@ -506,6 +506,17 @@ async fn admins_add_servers_and_users_connect_with_oauth(pool: PgPool) {
         call("echo", json!({ "text": "x" })).await.0,
         StatusCode::CONFLICT
     );
+    // Its tokens are revoked at the authorization server too.
+    {
+        let st = fake.state.lock().unwrap();
+        let hints: Vec<&str> = st.revoked.iter().map(|(_, h)| h.as_str()).collect();
+        assert_eq!(hints, ["refresh_token", "access_token"]);
+        assert!(
+            st.revoked
+                .iter()
+                .all(|(t, _)| !st.access.contains_key(t) && !st.refresh.contains_key(t))
+        );
+    }
 
     assert_eq!(
         c.call(

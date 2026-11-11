@@ -43,6 +43,8 @@ pub struct McpState {
     /// Refuse every refresh (`invalid_grant`).
     pub refuse_refresh: bool,
     pub refreshes: u32,
+    /// Tokens revoked, with their `token_type_hint`.
+    pub revoked: Vec<(String, String)>,
     /// `tools/call`s, by tool name, as `(name, arguments, subject)`.
     pub calls: Vec<(String, Value, Option<String>)>,
     pub lists: u32,
@@ -74,6 +76,7 @@ impl FakeMcp {
             expires_in: 3600,
             refuse_refresh: false,
             refreshes: 0,
+            revoked: Vec::new(),
             calls: Vec::new(),
             lists: 0,
             resources: Vec::new(),
@@ -95,6 +98,7 @@ impl FakeMcp {
             .route("/as/register", post(register))
             .route("/as/authorize", get(authorize))
             .route("/as/token", post(token))
+            .route("/as/revoke", post(revoke))
             .with_state(state.clone());
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         Self { url, state }
@@ -245,6 +249,7 @@ async fn server_metadata(State(s): State<Shared>) -> Json<Value> {
         "authorization_endpoint": format!("{url}/as/authorize"),
         "token_endpoint": format!("{url}/as/token"),
         "registration_endpoint": format!("{url}/as/register"),
+        "revocation_endpoint": format!("{url}/as/revoke"),
         "code_challenge_methods_supported": ["S256"],
         "response_types_supported": ["code"],
     }))
@@ -365,4 +370,15 @@ async fn token(State(s): State<Shared>, Form(f): Form<BTreeMap<String, String>>)
         }
         _ => invalid_grant(),
     }
+}
+
+/// RFC 7009: the token stops working, whichever kind it is; unknown ones too.
+async fn revoke(State(s): State<Shared>, Form(f): Form<BTreeMap<String, String>>) -> StatusCode {
+    let mut st = s.lock().unwrap();
+    let token = f.get("token").cloned().unwrap_or_default();
+    st.access.remove(&token);
+    st.refresh.remove(&token);
+    let hint = f.get("token_type_hint").cloned().unwrap_or_default();
+    st.revoked.push((token, hint));
+    StatusCode::OK
 }
