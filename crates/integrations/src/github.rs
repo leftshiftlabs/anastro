@@ -3,6 +3,8 @@
 //! authorization, and webhook signatures. The base URLs are settings, so
 //! tests run against a recorded fake (§16.3).
 
+pub mod pulls;
+
 use std::time::Duration;
 
 use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Form, Json, Router};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -54,6 +54,36 @@ pub struct GithubState {
     pub revoked: Vec<String>,
     /// Requests with a bad or missing app JWT.
     pub bad_jwts: u32,
+    /// Pull requests by `owner/repo` (lowercase) and number.
+    pub pulls: BTreeMap<(String, u64), FakePull>,
+    /// What tokens did to pull requests, in order.
+    pub acted: Vec<Acted>,
+}
+
+/// A pull request and what GitHub lists of it.
+#[derive(Debug, Clone, Default)]
+pub struct FakePull {
+    pub pr: Value,
+    pub files: Vec<Value>,
+    pub commits: Vec<Value>,
+    pub reviews: Vec<Value>,
+    pub review_comments: Vec<Value>,
+    pub issue_comments: Vec<Value>,
+    pub check_runs: Vec<Value>,
+    pub statuses: Vec<Value>,
+    /// The linked user's viewed state by path (`VIEWED`, `DISMISSED`).
+    pub viewed: BTreeMap<String, String>,
+}
+
+/// A change made to a pull request: by whom (`<slug>[bot]` for an
+/// installation token, the user's login for theirs), and what.
+#[derive(Debug, Clone)]
+pub struct Acted {
+    pub by: String,
+    pub repo: String,
+    pub number: u64,
+    pub action: String,
+    pub body: Value,
 }
 
 #[derive(Clone)]
@@ -75,6 +105,41 @@ impl FakeGithub {
             .route("/repos/{owner}/{repo}", get(user_repo))
             .route("/installation/token", delete(revoke))
             .route("/users/{login}", get(bot))
+            .route("/repos/{owner}/{repo}/pulls", post(create_pull))
+            .route(
+                "/repos/{owner}/{repo}/pulls/{number}",
+                get(get_pull).patch(patch_pull),
+            )
+            .route(
+                "/repos/{owner}/{repo}/pulls/{number}/files",
+                get(pull_files),
+            )
+            .route(
+                "/repos/{owner}/{repo}/pulls/{number}/commits",
+                get(pull_commits),
+            )
+            .route(
+                "/repos/{owner}/{repo}/pulls/{number}/reviews",
+                get(pull_reviews).post(submit_review),
+            )
+            .route(
+                "/repos/{owner}/{repo}/pulls/{number}/comments",
+                get(review_comments),
+            )
+            .route(
+                "/repos/{owner}/{repo}/pulls/{number}/merge",
+                put(merge_pull),
+            )
+            .route(
+                "/repos/{owner}/{repo}/issues/{number}/comments",
+                get(issue_comments),
+            )
+            .route(
+                "/repos/{owner}/{repo}/commits/{sha}/check-runs",
+                get(check_runs),
+            )
+            .route("/repos/{owner}/{repo}/commits/{sha}/status", get(statuses))
+            .route("/graphql", post(graphql))
             .route("/login/oauth/access_token", post(oauth))
             .route("/user", get(user))
             .with_state(state.clone());
@@ -102,6 +167,31 @@ impl FakeGithub {
         for r in repos {
             s.repos.insert(r.to_ascii_lowercase(), id);
         }
+    }
+
+    /// An open pull request on `repo` from `head` into `main`, by `author`,
+    /// with one changed file, a commit, a review, comments and checks.
+    pub fn pull(&self, repo: &str, number: u64, title: &str, head: &str, author: &str) -> String {
+        let repo = repo.to_ascii_lowercase();
+        let url = format!("https://github.com/{repo}/pull/{number}");
+        let pull = fake_pull(&repo, number, title, head, author);
+        self.state
+            .lock()
+            .unwrap()
+            .pulls
+            .insert((repo, number), pull);
+        url
+    }
+
+    pub fn with_pull<T>(&self, repo: &str, number: u64, f: impl FnOnce(&mut FakePull) -> T) -> T {
+        let mut s = self.state.lock().unwrap();
+        f(s.pulls
+            .get_mut(&(repo.to_ascii_lowercase(), number))
+            .expect("a fake pull request"))
+    }
+
+    pub fn acted(&self) -> Vec<Acted> {
+        self.state.lock().unwrap().acted.clone()
     }
 
     pub fn minted(&self) -> Vec<Minted> {
@@ -318,6 +408,17 @@ async fn user_repo(
     Path((owner, repo)): Path<(String, String)>,
     h: HeaderMap,
 ) -> Response {
+    let key = format!("{owner}/{repo}").to_ascii_lowercase();
+    if bearer(&h).starts_with("ghs_") {
+        return match token_actor(&s.lock().unwrap(), &h, &key, false) {
+            Ok(_) => Json(json!({
+                "full_name": key, "allow_merge_commit": false,
+                "allow_squash_merge": true, "allow_rebase_merge": true,
+            }))
+            .into_response(),
+            Err(r) => r,
+        };
+    }
     if bearer(&h) != "ghu_usertoken" {
         return (
             StatusCode::UNAUTHORIZED,
@@ -325,7 +426,6 @@ async fn user_repo(
         )
             .into_response();
     }
-    let key = format!("{owner}/{repo}").to_ascii_lowercase();
     match s.lock().unwrap().user_access.get(&key) {
         Some((pull, push)) => Json(json!({
             "full_name": key, "private": true,
@@ -334,6 +434,447 @@ async fn user_repo(
         .into_response(),
         None => not_found(),
     }
+}
+
+fn fake_pull(repo: &str, number: u64, title: &str, head: &str, author: &str) -> FakePull {
+    let url = format!("https://github.com/{repo}/pull/{number}");
+    let sha = format!("{number:040x}");
+    let actor = |login: &str| json!({ "login": login, "avatar_url": null, "type": "User" });
+    FakePull {
+        pr: json!({
+            "node_id": format!("PR_fake_{}_{number}", repo.replace('/', "_")),
+            "number": number, "html_url": url, "title": title,
+            "body": "Fixes the thing.\n\n- [x] tests", "state": "open", "draft": false, "merged": false,
+            "user": actor(author),
+            "head": { "ref": head, "sha": sha, "repo": { "full_name": repo } },
+            "base": { "ref": "main", "sha": "0".repeat(40), "repo": { "full_name": repo } },
+            "additions": 3, "deletions": 1, "changed_files": 1, "commits": 1,
+            "comments": 1, "review_comments": 1,
+            "mergeable": true, "mergeable_state": "clean", "merged_by": null,
+            "created_at": "2026-01-02T03:04:05Z", "updated_at": "2026-01-02T04:04:05Z",
+            "merged_at": null, "closed_at": null,
+        }),
+        files: vec![json!({
+            "filename": "src/lib.rs", "status": "modified", "additions": 3, "deletions": 1,
+            "patch": "@@ -1,2 +1,4 @@\n-fn a() {}\n+fn a() {\n+    b();\n+}\n fn b() {}",
+        })],
+        commits: vec![json!({
+            "sha": sha, "html_url": format!("https://github.com/{repo}/commit/{sha}"),
+            "commit": { "message": "Fix the thing\n\nLonger.", "author": { "name": author, "date": "2026-01-02T03:00:00Z" } },
+            "author": actor(author),
+        })],
+        reviews: vec![json!({
+            "id": 501, "user": actor("carol-gh"), "body": "Looks close.", "state": "COMMENTED",
+            "submitted_at": "2026-01-02T05:00:00Z", "html_url": format!("{url}#pullrequestreview-501"),
+            "commit_id": sha,
+        })],
+        review_comments: vec![json!({
+            "id": 601, "user": actor("carol-gh"), "body": "Why call b here?",
+            "created_at": "2026-01-02T05:00:00Z", "html_url": format!("{url}#discussion_r601"),
+            "path": "src/lib.rs", "line": 3, "original_line": 3,
+            "diff_hunk": "@@ -1,2 +1,4 @@\n-fn a() {}\n+fn a() {\n+    b();",
+            "in_reply_to_id": null, "pull_request_review_id": 501,
+        })],
+        issue_comments: vec![json!({
+            "id": 701, "user": actor("dave-gh"), "body": "Thanks!",
+            "created_at": "2026-01-02T06:00:00Z", "html_url": format!("{url}#issuecomment-701"),
+        })],
+        check_runs: vec![json!({
+            "name": "test", "status": "completed", "conclusion": "success",
+            "html_url": "https://github.com/checks/1",
+        })],
+        statuses: vec![json!({
+            "context": "lint", "state": "pending", "target_url": null, "description": "Running",
+        })],
+        viewed: BTreeMap::new(),
+    }
+}
+
+type Gs = State<Arc<Mutex<GithubState>>>;
+
+fn forbidden() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({ "message": "Resource not accessible by integration" })),
+    )
+        .into_response()
+}
+
+fn unprocessable(message: &str) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({ "message": message })),
+    )
+        .into_response()
+}
+
+/// Who a token is on `repo`, if it may read it (or, with `write`, change its
+/// pull requests): an installation token minted for it, or the linked user's
+/// token where they have access.
+fn token_actor(
+    s: &GithubState,
+    h: &HeaderMap,
+    repo: &str,
+    write: bool,
+) -> Result<String, Response> {
+    let token = bearer(h);
+    if token == "ghu_usertoken" {
+        return match s.user_access.get(repo) {
+            Some((_, true)) => Ok("alice-gh".into()),
+            Some((true, false)) if !write => Ok("alice-gh".into()),
+            Some(_) => Err(forbidden()),
+            None => Err(not_found()),
+        };
+    }
+    let Some(m) = s.minted.iter().find(|m| m.token == token) else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "message": "Bad credentials" })),
+        )
+            .into_response());
+    };
+    if s.revoked.contains(&m.token) {
+        return Err(forbidden());
+    }
+    let name = repo.split('/').nth(1).unwrap_or("");
+    if s.repos.get(repo) != Some(&m.installation) || !m.repositories.iter().any(|r| r == name) {
+        return Err(not_found());
+    }
+    if write && m.permissions["pull_requests"] != "write" {
+        return Err(forbidden());
+    }
+    Ok(format!("{APP_SLUG}[bot]"))
+}
+
+type PullPath = Path<(String, String, u64)>;
+
+fn pull_key(owner: &str, repo: &str, number: u64) -> (String, u64) {
+    (format!("{owner}/{repo}").to_ascii_lowercase(), number)
+}
+
+fn read_pull(
+    s: &Gs,
+    h: &HeaderMap,
+    (owner, repo, number): (String, String, u64),
+    f: impl FnOnce(&FakePull) -> Value,
+) -> Response {
+    let s = s.lock().unwrap();
+    let key = pull_key(&owner, &repo, number);
+    if let Err(r) = token_actor(&s, h, &key.0, false) {
+        return r;
+    }
+    match s.pulls.get(&key) {
+        Some(pull) => Json(f(pull)).into_response(),
+        None => not_found(),
+    }
+}
+
+/// Change a pull request, recorded as `action` by the token's actor.
+fn act(
+    s: &Gs,
+    h: &HeaderMap,
+    (owner, repo, number): (String, String, u64),
+    action: &str,
+    body: Value,
+    f: impl FnOnce(&mut FakePull, &str) -> Result<Value, Response>,
+) -> Response {
+    let mut s = s.lock().unwrap();
+    let key = pull_key(&owner, &repo, number);
+    let by = match token_actor(&s, h, &key.0, true) {
+        Ok(by) => by,
+        Err(r) => return r,
+    };
+    let Some(pull) = s.pulls.get_mut(&key) else {
+        return not_found();
+    };
+    match f(pull, &by) {
+        Ok(out) => {
+            s.acted.push(Acted {
+                by,
+                repo: key.0,
+                number: key.1,
+                action: action.into(),
+                body,
+            });
+            Json(out).into_response()
+        }
+        Err(r) => r,
+    }
+}
+
+async fn get_pull(State(s): Gs, Path(p): PullPath, h: HeaderMap) -> Response {
+    read_pull(&State(s), &h, p, |pull| pull.pr.clone())
+}
+
+async fn pull_files(State(s): Gs, Path(p): PullPath, h: HeaderMap) -> Response {
+    read_pull(&State(s), &h, p, |pull| json!(pull.files))
+}
+
+async fn pull_commits(State(s): Gs, Path(p): PullPath, h: HeaderMap) -> Response {
+    read_pull(&State(s), &h, p, |pull| json!(pull.commits))
+}
+
+async fn pull_reviews(State(s): Gs, Path(p): PullPath, h: HeaderMap) -> Response {
+    read_pull(&State(s), &h, p, |pull| json!(pull.reviews))
+}
+
+async fn review_comments(State(s): Gs, Path(p): PullPath, h: HeaderMap) -> Response {
+    read_pull(&State(s), &h, p, |pull| json!(pull.review_comments))
+}
+
+async fn issue_comments(State(s): Gs, Path(p): PullPath, h: HeaderMap) -> Response {
+    read_pull(&State(s), &h, p, |pull| json!(pull.issue_comments))
+}
+
+/// What the pull request whose head is `sha` reports for it.
+fn by_sha(
+    s: &Gs,
+    h: &HeaderMap,
+    (owner, repo, sha): (String, String, String),
+    f: impl FnOnce(&FakePull) -> Value,
+) -> Response {
+    let s = s.lock().unwrap();
+    let repo = format!("{owner}/{repo}").to_ascii_lowercase();
+    if let Err(r) = token_actor(&s, h, &repo, false) {
+        return r;
+    }
+    match s
+        .pulls
+        .iter()
+        .find(|((r, _), p)| *r == repo && p.pr["head"]["sha"] == sha.as_str())
+    {
+        Some((_, pull)) => Json(f(pull)).into_response(),
+        None => not_found(),
+    }
+}
+
+async fn check_runs(
+    State(s): Gs,
+    Path(p): Path<(String, String, String)>,
+    h: HeaderMap,
+) -> Response {
+    by_sha(
+        &State(s),
+        &h,
+        p,
+        |pull| json!({ "total_count": pull.check_runs.len(), "check_runs": pull.check_runs }),
+    )
+}
+
+async fn statuses(State(s): Gs, Path(p): Path<(String, String, String)>, h: HeaderMap) -> Response {
+    by_sha(
+        &State(s),
+        &h,
+        p,
+        |pull| json!({ "state": "pending", "statuses": pull.statuses }),
+    )
+}
+
+async fn submit_review(
+    State(s): Gs,
+    Path(p): PullPath,
+    h: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let event = body["event"].as_str().unwrap_or("").to_owned();
+    let text = body["body"].as_str().unwrap_or("").to_owned();
+    act(&State(s), &h, p, "review", body, |pull, by| {
+        let state = match event.as_str() {
+            "APPROVE" => "APPROVED",
+            "REQUEST_CHANGES" => "CHANGES_REQUESTED",
+            "COMMENT" if !text.is_empty() => "COMMENTED",
+            _ => return Err(unprocessable("Unprocessable Entity")),
+        };
+        if pull.pr["user"]["login"] == by && state != "COMMENTED" {
+            return Err(unprocessable(
+                "Review Can not approve your own pull request",
+            ));
+        }
+        let review = json!({
+            "id": 900 + pull.reviews.len(), "user": { "login": by, "type": "User" },
+            "body": text, "state": state, "submitted_at": "2026-01-03T00:00:00Z",
+            "html_url": null, "commit_id": pull.pr["head"]["sha"],
+        });
+        pull.reviews.push(review.clone());
+        Ok(review)
+    })
+}
+
+async fn merge_pull(
+    State(s): Gs,
+    Path(p): PullPath,
+    h: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    act(&State(s), &h, p, "merge", body.clone(), |pull, by| {
+        if pull.pr["state"] != "open" || pull.pr["draft"] == true {
+            return Err((
+                StatusCode::METHOD_NOT_ALLOWED,
+                Json(json!({ "message": "Pull Request is not mergeable" })),
+            )
+                .into_response());
+        }
+        if body["sha"] != pull.pr["head"]["sha"] {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({ "message": "Head branch was modified. Review and try the merge again." })),
+            )
+                .into_response());
+        }
+        pull.pr["state"] = json!("closed");
+        pull.pr["merged"] = json!(true);
+        pull.pr["merged_by"] = json!({ "login": by, "type": "User" });
+        pull.pr["merged_at"] = json!("2026-01-03T00:00:00Z");
+        pull.pr["closed_at"] = json!("2026-01-03T00:00:00Z");
+        Ok(json!({ "merged": true, "message": "Pull Request successfully merged" }))
+    })
+}
+
+async fn patch_pull(
+    State(s): Gs,
+    Path(p): PullPath,
+    h: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let action = if body["state"] == "open" {
+        "reopen"
+    } else {
+        "close"
+    };
+    act(&State(s), &h, p, action, body.clone(), |pull, _| {
+        if pull.pr["merged"] == true {
+            return Err(unprocessable(
+                "Cannot change the state of a merged pull request",
+            ));
+        }
+        if let Some(state) = body["state"].as_str() {
+            pull.pr["state"] = json!(state);
+        }
+        Ok(pull.pr.clone())
+    })
+}
+
+async fn create_pull(
+    State(s): Gs,
+    Path((owner, repo)): Path<(String, String)>,
+    h: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let key = format!("{owner}/{repo}").to_ascii_lowercase();
+    let mut st = s.lock().unwrap();
+    let by = match token_actor(&st, &h, &key, true) {
+        Ok(by) => by,
+        Err(r) => return r,
+    };
+    let number = st
+        .pulls
+        .keys()
+        .filter(|(r, _)| *r == key)
+        .map(|(_, n)| *n)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let mut pull = fake_pull(
+        &key,
+        number,
+        body["title"].as_str().unwrap_or(""),
+        body["head"].as_str().unwrap_or(""),
+        &by,
+    );
+    pull.pr["draft"] = json!(body["draft"] == true);
+    pull.pr["body"] = body["body"].clone();
+    pull.pr["base"]["ref"] = body["base"].clone();
+    let pr = pull.pr.clone();
+    st.pulls.insert((key.clone(), number), pull);
+    st.acted.push(Acted {
+        by,
+        repo: key,
+        number,
+        action: "create".into(),
+        body,
+    });
+    (StatusCode::CREATED, Json(pr)).into_response()
+}
+
+fn graphql_error(message: &str) -> Response {
+    Json(json!({ "data": null, "errors": [{ "message": message }] })).into_response()
+}
+
+/// The few GraphQL requests Anastro makes, told apart by what they ask for.
+async fn graphql(State(s): Gs, h: HeaderMap, Json(body): Json<Value>) -> Response {
+    let query = body["query"].as_str().unwrap_or("");
+    let vars = &body["variables"];
+    let user = bearer(&h) == "ghu_usertoken";
+    let mut st = s.lock().unwrap();
+    let node = st
+        .pulls
+        .iter()
+        .find(|(_, p)| p.pr["node_id"] == vars["id"])
+        .map(|(k, _)| k.clone());
+    if query.contains("markPullRequestReadyForReview") {
+        let Some(key) = node else {
+            return graphql_error("Could not resolve to a node");
+        };
+        let by = match token_actor(&st, &h, &key.0, true) {
+            Ok(by) => by,
+            Err(r) => return r,
+        };
+        st.pulls.get_mut(&key).unwrap().pr["draft"] = json!(false);
+        st.acted.push(Acted {
+            by,
+            repo: key.0,
+            number: key.1,
+            action: "ready".into(),
+            body: vars.clone(),
+        });
+        return Json(json!({ "data": { "markPullRequestReadyForReview": { "pullRequest": { "isDraft": false } } } }))
+            .into_response();
+    }
+    if query.contains("FileAsViewed") {
+        if !user {
+            return graphql_error("Resource not accessible by integration");
+        }
+        let Some(key) = node else {
+            return graphql_error("Could not resolve to a node");
+        };
+        let path = vars["path"].as_str().unwrap_or("").to_owned();
+        let viewed = &mut st.pulls.get_mut(&key).unwrap().viewed;
+        if query.contains("unmarkFileAsViewed") {
+            viewed.remove(&path);
+        } else {
+            viewed.insert(path, "VIEWED".into());
+        }
+        return Json(json!({ "data": { "file": { "clientMutationId": null } } })).into_response();
+    }
+    if query.contains("viewerViewedState") {
+        if !user {
+            return graphql_error("Resource not accessible by integration");
+        }
+        let key = pull_key(
+            vars["owner"].as_str().unwrap_or(""),
+            vars["repo"].as_str().unwrap_or(""),
+            vars["number"].as_u64().unwrap_or(0),
+        );
+        let Some(pull) = st.pulls.get(&key) else {
+            return graphql_error("Could not resolve to a PullRequest");
+        };
+        let nodes: Vec<Value> = pull
+            .files
+            .iter()
+            .map(|f| {
+                let path = f["filename"].as_str().unwrap_or("");
+                let state = pull.viewed.get(path).map_or("UNVIEWED", String::as_str);
+                json!({ "path": path, "viewerViewedState": state })
+            })
+            .collect();
+        return Json(
+            json!({ "data": { "repository": { "pullRequest": { "files": {
+            "nodes": nodes, "pageInfo": { "hasNextPage": false, "endCursor": null },
+        } } } } }),
+        )
+        .into_response();
+    }
+    graphql_error("the fake doesn't know this query")
 }
 
 /// A 1Password Connect server with the recorded vault and items.
