@@ -22,6 +22,15 @@ export function codeContext(source: string, start: number, end: number, text: st
   return `${source} ${lines}:\n${fence(text, language)}\n`;
 }
 
+/** The most of an answer a quote takes (T3 Code's ASSISTANT_CITATION_MAX_TEXT_LENGTH). */
+export const MAX_QUOTE_CHARS = 8_000;
+
+/** Text from an answer as it goes into a message, quoted (T3 Code's assistant quote, as text). */
+export function quoteContext(text: string): string {
+  const lines = text.trim().split("\n").map((l) => (l.trim() ? `> ${l}` : ">"));
+  return `> Assistant quote:\n${lines.join("\n")}\n`;
+}
+
 /** What a dragged file carries for the chat to drop in as a mention (T3 Code's COMPOSER_MENTION_DRAG_TYPE). */
 export const MENTION_TYPE = "application/x-anastro-mention";
 

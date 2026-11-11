@@ -5,6 +5,7 @@ import { createRef, useState } from "react";
 import { expect, test, vi } from "vitest";
 import { machineDiffQuery } from "@/api/queries";
 import { fullStamp, stamp } from "@/lib/format";
+import { useUi } from "@/lib/store";
 import type { Row } from "@/lib/turns";
 import { ToastProvider } from "../ui/toast";
 import { TooltipProvider } from "../ui/tooltip";
@@ -363,4 +364,36 @@ test("find opens a folded message to show a match in it", () => {
   expect(screen.getByRole("button", { name: "Show full message" })).toBeInTheDocument();
   rerender(<FindIn rows={rows} query="line 12" />);
   expect(screen.getByRole("button", { name: "Show less" })).toBeInTheDocument();
+});
+
+test("text selected in an answer is cited into the thread's draft as a quote; not your own messages'", async () => {
+  useUi.setState({ thread: "t1", drafts: { t1: "About this:" } });
+  renderTimeline([
+    { kind: "user", id: "u", entry: 1, text: "my words", images: [], files: [], at: 1 },
+    { kind: "text", id: "a", entry: 2, text: "First line.\n\nSecond line.", streaming: false, at: 2 },
+  ]);
+  const select = (node: Node) => {
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    fireEvent.mouseUp(node, { button: 0, clientX: 40, clientY: 50 });
+  };
+  const cite = () => screen.queryByRole("button", { name: "Cite selection in composer" });
+
+  select(screen.getByText("my words"));
+  await act(() => new Promise((r) => setTimeout(r, 10)));
+  expect(cite()).not.toBeInTheDocument();
+
+  select(screen.getByText("Second line."));
+  fireEvent.click(await screen.findByRole("button", { name: "Cite selection in composer" }));
+  expect(useUi.getState().drafts.t1).toBe("About this:\n\n> Assistant quote:\n> Second line.\n");
+  expect(window.getSelection()!.isCollapsed).toBe(true);
+  expect(cite()).not.toBeInTheDocument();
+
+  // Escape dismisses it.
+  select(screen.getByText("First line."));
+  await screen.findByRole("button", { name: "Cite selection in composer" });
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(cite()).not.toBeInTheDocument();
 });

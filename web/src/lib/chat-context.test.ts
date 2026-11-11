@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { addMention, addToDraft, codeContext, fence, fenceLanguage, fileMention, removeFromDraft } from "./chat-context";
+import { addMention, addToDraft, codeContext, fence, fenceLanguage, fileMention, quoteContext, removeFromDraft } from "./chat-context";
 import { useUi } from "./store";
 
 test("a fence is longer than any run of backticks in what it holds", () => {
@@ -10,6 +10,10 @@ test("a fence is longer than any run of backticks in what it holds", () => {
 
 test("a file's lines are fenced in the language its name says", () => {
   expect(["src/a.ts", "Makefile", ".gitignore", "dir.v2/README.MD"].map(fenceLanguage)).toEqual(["ts", "text", "gitignore", "md"]);
+});
+
+test("a quote keeps its paragraphs inside the blockquote", () => {
+  expect(quoteContext("\nOne.\n\nTwo.\n")).toBe("> Assistant quote:\n> One.\n>\n> Two.\n");
 });
 
 test("a mention links to the path, named for its last part, and goes in the draft's line", () => {

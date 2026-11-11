@@ -26,7 +26,7 @@ function CodeBlock({ language, code, raw }: { language?: string; code: string; r
   const command = run ? runnableCommand(language, raw) : null;
   return (
     <div className="group/code relative my-3 overflow-hidden rounded-lg border border-border/70 bg-secondary dark:bg-input/32">
-      <div data-find-ignore className="flex h-8 items-center justify-between border-b border-border/60 px-3 text-2xs text-muted-foreground">
+      <div data-find-ignore className="flex h-8 items-center justify-between border-b border-border/60 px-3 text-2xs text-muted-foreground select-none">
         <span className="font-mono">{language ?? "text"}</span>
         <span className="flex items-center gap-1">
           {command && run && (

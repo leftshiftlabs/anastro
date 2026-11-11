@@ -51,6 +51,7 @@ import { ChangedFiles } from "./changed-files";
 import { ExpandedImageDialog, type ExpandedImages } from "./expanded-image-dialog";
 import { Markdown } from "./markdown";
 import { Minimap, type MinimapItem } from "./minimap";
+import { AssistantSelectionToolbar, QUOTABLE } from "./selection-toolbar";
 import { WorkLogButton, WorkLogDetails, WorkLogList, WorkLogRow, WorkLogScroller } from "./work-log";
 
 export type EntryActions = {
@@ -239,6 +240,7 @@ export function Timeline({ rows, pending, workingSince, active = false, changes,
           {after}
         </div>
       </div>
+      <AssistantSelectionToolbar viewport={scroller} />
       <Minimap
         items={minimap}
         current={current}
@@ -287,7 +289,7 @@ function RowView({
     case "text":
       return (
         <div className="min-w-0 px-1 py-0.5">
-          <div {...{ [FIND_TEXT]: "" }}>
+          <div {...{ [FIND_TEXT]: "", [QUOTABLE]: "" }}>
             <Markdown text={row.text || (row.streaming ? "" : "(empty response)")} streaming={row.streaming} onRun={actions.runInTerminal} />
           </div>
           {changes?.map((c) => (
