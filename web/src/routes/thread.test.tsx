@@ -193,6 +193,21 @@ test("Enter sends when idle; when busy it steers, ⌘Enter queues and ⌥Enter i
   ]);
 });
 
+test("a message shows as soon as it's sent, a steer waiting to be read; a queued one waits in the queue", async () => {
+  const api = setup("running");
+  renderApp("/projects/p1/threads/t1");
+  const box = await screen.findByPlaceholderText(/Steer the agent/);
+  fireEvent.change(box, { target: { value: "check CI too" } });
+  fireEvent.keyDown(box, { key: "Enter" });
+  expect(await screen.findByText("check CI too")).toBeInTheDocument();
+  expect(screen.getByText("Steer · waiting to be read")).toBeInTheDocument();
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/steer")).toHaveLength(1));
+  fireEvent.change(box, { target: { value: "then deploy" } });
+  fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/steer")).toHaveLength(2));
+  expect(screen.queryByText("then deploy")).not.toBeInTheDocument();
+});
+
 test("with follow-ups set to queue, Enter queues while the thread works and ⌘Enter steers", async () => {
   useUi.setState({ followUp: "queue" });
   const busy = fakeApi({

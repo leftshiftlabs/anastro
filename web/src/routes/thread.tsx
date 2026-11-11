@@ -50,6 +50,7 @@ import { runFailureText } from "@/lib/model-errors";
 import { ago } from "@/lib/format";
 import { useProactiveDiff } from "@/lib/proactive-diff";
 import { promptLink } from "@/lib/prompt-links";
+import { type Sent, sent, unacknowledged, withSent } from "@/lib/optimistic";
 import { useDrafts } from "@/lib/drafts";
 import { ALT, MOD, mod, SHIFT } from "@/lib/shortcuts";
 import { drawerOf, useUi } from "@/lib/store";
@@ -158,6 +159,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   const edit = editing?.thread === threadId ? editing : null;
   const draftKey = edit ? `queued-edit:${threadId}:${edit.q.id}` : threadId;
   const queue = useRef<QueuedMessagesHandle>(null);
+  const [sending, setSending] = useState<Sent[]>([]);
   const beginEdit = (q: QueuedMessage) => {
     const key = `queued-edit:${threadId}:${q.id}`;
     setDraft(key, q.message);
@@ -247,7 +249,15 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
               body: { message: m.text, mode: m.mode === "steer" ? "next_round" : m.mode, request_id, ...extra },
             }),
           );
-    return out.then(refresh);
+    // It shows at once, a steer waiting to be read, until the log has it (T3 Code's optimistic messages).
+    if (m.mode !== "queue") {
+      const after = (entries.data?.entries ?? []).reduce((max, e) => Math.max(max, entryId(e)), 0);
+      setSending((s) => [...s, sent(request_id, after, { text: m.text, attachments: m.attachments, steer: m.mode !== "send" })]);
+    }
+    return out.then(refresh, (e: unknown) => {
+      setSending((s) => s.filter((x) => x.id !== request_id));
+      throw e;
+    });
   };
   const decide = useMutation({
     mutationFn: (d: { approval: Approval; decision: "approve" | "deny"; remember: boolean }) =>
@@ -321,6 +331,11 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     () => toRows(toItems(raw, live), !!status && busy(status)),
     [raw, live, status],
   );
+  const waiting = useMemo(() => unacknowledged(rows, sending), [rows, sending]);
+  useEffect(() => {
+    if (waiting.length < sending.length) setSending(waiting);
+  }, [waiting, sending]);
+  const shown = useMemo(() => withSent(rows, waiting), [rows, waiting]);
   const history = useMemo(() => rows.flatMap((r) => (r.kind === "user" ? [r.text] : [])), [rows]);
   const lastError = useMemo(() => rows.findLast((r) => r.kind === "text")?.error, [rows]);
   const changes = useMemo(
@@ -471,7 +486,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
             <p className="flex-1 p-6 text-muted-foreground">{errorMessage(entries.error)}</p>
           ) : (
             <Timeline
-              rows={rows}
+              rows={shown}
               pending={pendingApprovals}
               asking={pendingQuestions}
               workingSince={status && busy(status) && t.status !== "waiting" ? since.current : undefined}

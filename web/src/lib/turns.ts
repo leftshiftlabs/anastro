@@ -25,6 +25,8 @@ export type Row =
       groupedWithNext?: boolean;
       /** A steer just after another: the label shows once, on the first. */
       continuesSteer?: boolean;
+      /** Sent, and not in the log yet: a steer the agent hasn't read. */
+      pending?: boolean;
     }
   | { kind: "text"; id: string; entry: number; text: string; streaming: boolean; at?: number; stopped?: boolean; error?: string }
   | { kind: "work"; id: string; entry: number; entries: WorkEntry[]; live: boolean; stopped?: boolean }

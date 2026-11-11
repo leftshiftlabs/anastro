@@ -567,7 +567,7 @@ function UserMessage({ row, actions }: { row: Extract<Row, { kind: "user" }>; ac
     <div className="flex shrink-0 items-center gap-2">
       {row.at !== undefined && <Stamp at={row.at} />}
       <div className="flex items-center gap-0.5">
-        <EntryButtons entry={row.entry} actions={actions} yours />
+        {!row.pending && <EntryButtons entry={row.entry} actions={actions} yours />}
         <CopyButton text={row.text} />
         {link && <CopyButton text={link} label="Copy prompt link" icon={<LinkIcon />} />}
       </div>
@@ -575,7 +575,7 @@ function UserMessage({ row, actions }: { row: Extract<Row, { kind: "user" }>; ac
   );
   return (
     <div className="group @container flex flex-col items-end gap-1">
-      {row.steer && !row.continuesSteer && <SteerLabel steer={row.steer} />}
+      {row.steer && !row.continuesSteer && <SteerLabel steer={row.steer} unread={row.pending} />}
       <div className="relative flex max-w-[80%] min-w-0 flex-col items-end gap-1">
         {images.length > 0 && <MediaBlock images={images} corners={mediaCorners} onOpen={(index) => setExpanded({ images, index })} />}
         {fileCardsOnly &&
