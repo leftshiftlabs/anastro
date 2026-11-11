@@ -4950,7 +4950,11 @@ export interface components {
         ThreadEntry: {
             /** Format: int64 */
             conversation_id: number;
-            /** @description Pi Durable's entry record: `id`, `kind`, `data`, `model` (messages). */
+            /**
+             * @description Pi Durable's entry record: `id`, `kind`, `data`, `model` (messages).
+             *     A `pi.user` that steered the running work (§14.6) also has `steer`:
+             *     `steer`, or `promoted` for a queued message sent as one.
+             */
             entry: Record<string, never>;
         };
         /** @description A thread a search found (§15.5): by its title, or by a message. */

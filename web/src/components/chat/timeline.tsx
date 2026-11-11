@@ -17,6 +17,7 @@ import {
   MessageCircleQuestionIcon,
   Minimize2Icon,
   PauseIcon,
+  Redo2Icon,
   RotateCcwIcon,
   SquareTerminalIcon,
   Undo2Icon,
@@ -43,7 +44,7 @@ import remarkGfm from "remark-gfm";
 import type { Approval, Question } from "@/api/types";
 import type { PageKey } from "@/lib/composer";
 import type { TurnChange } from "@/lib/diff-scopes";
-import { type AttachedFile, bashDetails, type QuestionData, type TodosData, type ToolCall } from "@/lib/entries";
+import { type AttachedFile, bashDetails, type QuestionData, type Steer, type TodosData, type ToolCall } from "@/lib/entries";
 import { progress } from "@/lib/plans";
 import { clearFind, FIND_FOLD, FIND_TEXT, findRanges, foldsHiding, paintFind, scrollToRange } from "@/lib/find";
 import { fullStamp, stamp } from "@/lib/format";
@@ -491,6 +492,7 @@ function UserMessage({ row, actions }: { row: Extract<Row, { kind: "user" }>; ac
   const images = row.images.map((src, i) => ({ src, name: `Image ${i + 1}` }));
   return (
     <div className="group flex flex-col items-end gap-1">
+      {row.steer && <SteerLabel steer={row.steer} />}
       {(row.text || images.length > 0 || row.files.length > 0) && (
         <div className="relative max-w-[80%] min-w-0 rounded-2xl bg-message p-3 text-[0.9375rem] leading-relaxed text-message-foreground">
           {images.length > 0 && (
@@ -536,6 +538,25 @@ function UserMessage({ row, actions }: { row: Extract<Row, { kind: "user" }>; ac
         </div>
       </div>
     </div>
+  );
+}
+
+/** Over a message that steered the running work (T3 Code's UserMessageIntentMarker); `unread` until the agent reads it. */
+function SteerLabel({ steer, unread }: { steer: Steer; unread?: boolean }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger render={<div className="me-1 flex items-center justify-end gap-1 text-xs leading-none text-muted-foreground" />}>
+        <Redo2Icon aria-hidden="true" className="size-3" />
+        {unread ? "Steer · waiting to be read" : "Steer"}
+      </TooltipTrigger>
+      <TooltipPopup side="top">
+        {unread
+          ? "Waiting for the agent to read this. It reads steers between steps, after a running command finishes."
+          : steer === "promoted"
+            ? "Originally queued, then promoted to steer the active turn"
+            : "Steered the active turn"}
+      </TooltipPopup>
+    </Tooltip>
   );
 }
 

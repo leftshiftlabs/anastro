@@ -960,6 +960,12 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     const entries = (await log(h, thread)).filter((e) => e.kind === "pi.user" || e.kind === "pi.tool-result" || e.kind === "pi.assistant");
     expect(entries.map((e) => e.kind)).toEqual(["pi.user", "pi.assistant", "pi.tool-result", "pi.user", "pi.assistant"]);
     expect((entries[3]!.model as unknown as { content: unknown }[])[0]!.content).toBe("and test");
+    // The log says which of your messages steered, and that this one was queued first; so do its events.
+    expect(entries.filter((e) => e.kind === "pi.user").map((e) => e.steer)).toEqual([undefined, "promoted"]);
+    await until(
+      async () => (events.some((e) => e.type === "entry" && (e.data as { entry: { steer?: string } }).entry.steer === "promoted") ? true : undefined),
+      "the steer's entry event",
+    );
     await expect(h.steerQueued(thread, b.submission_id)).rejects.toMatchObject({ status: 409 });
   });
 

@@ -536,6 +536,8 @@ pub struct Forked {
 pub struct ThreadEntry {
     pub conversation_id: i64,
     /// Pi Durable's entry record: `id`, `kind`, `data`, `model` (messages).
+    /// A `pi.user` that steered the running work (§14.6) also has `steer`:
+    /// `steer`, or `promoted` for a queued message sent as one.
     #[schema(value_type = Object)]
     pub entry: serde_json::Value,
 }

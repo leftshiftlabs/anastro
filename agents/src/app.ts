@@ -214,7 +214,10 @@ const EditQueued = z
 const Entry = z
   .object({
     conversation_id: z.number().int(),
-    entry: z.record(z.string(), z.unknown()).openapi({ description: "Pi Durable's entry record, as stored" }),
+    entry: z.record(z.string(), z.unknown()).openapi({
+      description:
+        "Pi Durable's entry record, as stored; a `pi.user` that steered the running work also has `steer`: `steer`, or `promoted` for a queued message sent as one",
+    }),
   })
   .openapi("AgentsEntry");
 

@@ -129,3 +129,15 @@ test("a question's answer stands for it, where it was answered", () => {
   expect(out.map((i) => i.kind)).toEqual(["user", "answer"]);
   expect(out[1]).toMatchObject({ question: { answers: [["Postgres"]] } });
 });
+
+test("a message that steered the running work says so, through to its row", () => {
+  const out = rows(
+    items([
+      { id: 1, kind: "pi.user", model: [{ role: "user", content: "build" }] },
+      { id: 2, kind: "pi.user", model: [{ role: "user", content: "and lint" }], steer: "steer" },
+      { id: 3, kind: "pi.user", model: [{ role: "user", content: "and test" }], steer: "promoted" },
+    ]),
+    false,
+  );
+  expect(out.map((r) => r.kind === "user" && r.steer)).toEqual([undefined, "steer", "promoted"]);
+});

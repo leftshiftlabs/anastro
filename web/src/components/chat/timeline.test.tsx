@@ -386,6 +386,17 @@ test("your message shows the context it carries as chips, each opening to what i
   expect(writeText).toHaveBeenCalledWith(text);
 });
 
+test("a message that steered the running work is labelled, saying how", async () => {
+  renderTimeline([
+    { kind: "user", id: "u1", entry: 1, text: "build", images: [], files: [] },
+    { kind: "text", id: "a", entry: 2, text: "on it", streaming: false },
+    { kind: "user", id: "u2", entry: 3, text: "and test", images: [], files: [], steer: "promoted" },
+  ]);
+  expect(screen.getAllByText("Steer")).toHaveLength(1);
+  await userEvent.hover(screen.getByText("Steer"));
+  expect(await screen.findByText("Originally queued, then promoted to steer the active turn")).toBeInTheDocument();
+});
+
 test("your message is markdown: its lists, line breaks and emphasis show as such", () => {
   renderTimeline([{ kind: "user", id: "u", entry: 1, text: "first line\nsecond line\n\n- **one**\n- two", images: [], files: [], at: 1 }]);
   expect(within(screen.getByText("one").closest("ul")!).getAllByRole("listitem").map((li) => li.textContent)).toEqual(["one", "two"]);

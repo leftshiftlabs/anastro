@@ -783,7 +783,7 @@
           "entry": {
             "type": "object",
             "additionalProperties": {},
-            "description": "Pi Durable's entry record, as stored"
+            "description": "Pi Durable's entry record, as stored; a `pi.user` that steered the running work also has `steer`: `steer`, or `promoted` for a queued message sent as one"
           }
         },
         "required": [

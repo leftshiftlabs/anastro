@@ -2,7 +2,7 @@
 // the agent's answers, and between them its work, consecutive thinking and
 // tool calls grouped so a finished turn folds them into one summary line.
 import type { DraftFile } from "./drafts";
-import { bashDetails, type ApprovalData, type AttachedFile, type Item, type PlanData, type QuestionData, type TodosData, type ToolCall } from "./entries";
+import { bashDetails, type ApprovalData, type AttachedFile, type Item, type PlanData, type QuestionData, type Steer, type TodosData, type ToolCall } from "./entries";
 import { formatDuration } from "./format";
 
 export type WorkEntry =
@@ -11,7 +11,7 @@ export type WorkEntry =
 
 /** `at`: when it happened, epoch ms, if the entry says; `stopped`: you stopped it. */
 export type Row =
-  | { kind: "user"; id: string; entry: number; text: string; images: string[]; files: AttachedFile[]; at?: number }
+  | { kind: "user"; id: string; entry: number; text: string; images: string[]; files: AttachedFile[]; at?: number; steer?: Steer }
   | { kind: "text"; id: string; entry: number; text: string; streaming: boolean; at?: number; stopped?: boolean; error?: string }
   | { kind: "work"; id: string; entry: number; entries: WorkEntry[]; live: boolean; stopped?: boolean }
   | { kind: "approval"; id: string; entry: number; approval: ApprovalData }
@@ -42,7 +42,7 @@ export function rows(items: Item[], running: boolean): Row[] {
     switch (item.kind) {
       case "user":
         flush();
-        out.push({ kind: "user", id: `user-${item.id}`, entry: item.id, text: item.text, images: item.images ?? [], files: item.files ?? [], at: item.at });
+        out.push({ kind: "user", id: `user-${item.id}`, entry: item.id, text: item.text, images: item.images ?? [], files: item.files ?? [], at: item.at, ...(item.steer ? { steer: item.steer } : {}) });
         break;
       case "assistant": {
         // By when its request started, which the streamed answer and the logged one share, so one row turns into the other.

@@ -106,6 +106,9 @@ export type EditQueued = {
 
 const MAX_ATTACHMENTS = 10;
 
+/** What a steer's request ID starts with; a queued message sent as one has its submission's ID after it. */
+const STEER = "steer:";
+
 const COLUMNS = "thread_id, session_id, conversation_id, project_id, access, model, effort, fast, context_window, dialect, account, status";
 
 export type HostOptions = {
@@ -381,7 +384,7 @@ export class Host {
           advance: (call) => {
             if (call.kind !== "value") return;
             const thread = session.byConversation.get(conversationId);
-            if (thread !== undefined) this.emitEntries(thread, conversationId, call.value.entries);
+            if (thread !== undefined) this.emitEntries(session, thread, conversationId, call.value.entries);
             changed();
           },
           end: () => {},
@@ -391,23 +394,30 @@ export class Host {
       .then((observation) => {
         session.observed.set(conversationId, () => observation.detach());
         const thread = session.byConversation.get(conversationId);
-        if (thread !== undefined) this.emitEntries(thread, conversationId, observation.value.entries);
+        if (thread !== undefined) this.emitEntries(session, thread, conversationId, observation.value.entries);
         changed();
       })
       .catch(() => session.observed.delete(conversationId));
   }
 
   private lastEntry = new Map<string, number>();
+  /** Each thread's entries go out in order, each batch once it knows which of them are steers. */
+  private emitting = new Map<string, Promise<void>>();
 
-  private emitEntries(thread: string, conversationId: number, entries: readonly EntryRecord[]) {
-    const last = this.lastEntry.get(thread) ?? 0;
-    let newest = last;
-    for (const entry of entries) {
-      if (entry.id <= last) continue;
-      newest = Math.max(newest, entry.id);
-      this.emit(thread, { type: "entry", data: { conversation_id: conversationId, entry } });
-    }
-    this.lastEntry.set(thread, newest);
+  private emitEntries(session: OpenSession, thread: string, conversationId: number, entries: readonly EntryRecord[]) {
+    const emit = async () => {
+      const last = this.lastEntry.get(thread) ?? 0;
+      const fresh = entries.filter((e) => e.id > last);
+      if (fresh.length === 0) return;
+      this.lastEntry.set(thread, Math.max(...fresh.map((e) => e.id as number)));
+      const row = session.threads.get(thread);
+      const steers = row ? await this.steersIn(row, conversationId, fresh).catch(() => new Map()) : new Map();
+      for (const entry of fresh) {
+        const steer = steers.get(entry.id as number);
+        this.emit(thread, { type: "entry", data: { conversation_id: conversationId, entry: steer ? { ...entry, steer } : entry } });
+      }
+    };
+    this.emitting.set(thread, (this.emitting.get(thread) ?? Promise.resolve()).then(emit, emit));
   }
 
   /** Recompute a thread's status, publish it, and store it for apid's lists. */
@@ -674,8 +684,10 @@ export class Host {
     if (req.compact) await this.compacted(session, conversation);
     // Not waited for: a slow MCP server shouldn't hold the message up; the next model request sees what it installs.
     void this.refreshMcp(session).catch(() => undefined);
-    // A follow-up may wait in the inbox: note what its queue entry shows first, under its request ID.
-    const requestId = req.request_id ?? (req.mode === "queue" ? crypto.randomUUID() : undefined);
+    // A follow-up may wait in the inbox: note what its queue entry shows first, under its request ID. A steer's
+    // request ID says it is one, for the log to show (`entries`).
+    const requestId =
+      req.mode === "queue" ? (req.request_id ?? crypto.randomUUID()) : `${STEER}${req.request_id ?? crypto.randomUUID()}`;
     if (req.mode === "queue") {
       const names = (req.attachments ?? []).map((a) => ({ name: a.name, media_type: a.media_type }));
       await this.opts.sql`
@@ -687,7 +699,7 @@ export class Host {
         type: "input",
         content: content(req.message, req.attachments),
         whenBusy: req.mode === "queue" ? "followUp" : "steer",
-        ...(requestId ? { requestId } : {}),
+        requestId,
       },
       context,
     );
@@ -817,7 +829,7 @@ export class Host {
     if (item === undefined) throw new HostError(409, `message ${id} isn't queued any more`);
     const conversation = await this.conversation(session, row);
     const submission = await conversation.submit(
-      { type: "input", content: item.content as UserInput, whenBusy: "steer", requestId: `steer:${id}` },
+      { type: "input", content: item.content as UserInput, whenBusy: "steer", requestId: `${STEER}${id}` },
       context,
     );
     session.lastBusy = Date.now();
@@ -1040,7 +1052,7 @@ export class Host {
   async entries(
     thread: string,
     req: { before?: number; after?: number; limit: number; conversation_id?: number },
-  ): Promise<{ entries: { conversation_id: number; entry: EntryRecord }[]; next_before?: number; next_after?: number }> {
+  ): Promise<{ entries: { conversation_id: number; entry: LogEntry }[]; next_before?: number; next_after?: number }> {
     const row = await this.row(thread);
     const conversationId = req.conversation_id ?? row.conversation_id;
     if (conversationId !== row.conversation_id) {
@@ -1062,13 +1074,32 @@ export class Host {
         undefined,
         context,
       );
-      const entries = page.items.map((entry) => ({ conversation_id: conversationId, entry }));
+      const steers = await this.steersIn(row, conversationId, page.items);
+      const entries = page.items.map((entry) => {
+        const steer = steers.get(entry.id as number);
+        return { conversation_id: conversationId, entry: steer ? { ...entry, steer } : entry };
+      });
       const last = page.items.at(-1);
       if (page.next === undefined || last === undefined) return { entries };
       return ascending ? { entries, next_after: last.id } : { entries, next_before: last.id };
     } finally {
       await storage.close(context);
     }
+  }
+
+  /**
+   * Your messages among `entries` that steered the running work (§14.6), by entry: `steer`, or `promoted` for a
+   * queued one sent as a steer. Their submissions' request IDs say so.
+   */
+  private async steersIn(row: Row, conversationId: number, entries: readonly EntryRecord[]): Promise<Map<number, "steer" | "promoted">> {
+    const ids = entries.flatMap((e) => (e.kind === "pi.user" ? [e.id as number] : []));
+    if (ids.length === 0) return new Map();
+    const placed = await this.opts.sql<{ entry: number; request: string }[]>`
+      select (record::jsonb ->> 'entry')::bigint as entry, request_id::jsonb #>> '{}' as request
+      from pi.submissions
+      where session_id = ${row.session_id} and conversation_id = ${conversationId}
+        and request_id::jsonb #>> '{}' like ${`${STEER}%`} and (record::jsonb ->> 'entry')::bigint in ${this.opts.sql(ids)}`;
+    return new Map(placed.map((p) => [Number(p.entry), /^\d+$/.test(p.request.slice(STEER.length)) ? "promoted" : "steer"]));
   }
 
   // Events
@@ -1142,8 +1173,11 @@ export class Host {
   }
 }
 
+/** An entry as the log shows it: Pi's record, and for one of your messages that steered the running work, how (§14.6). */
+export type LogEntry = EntryRecord & { steer?: "steer" | "promoted" };
+
 export type HostEvent =
-  | { type: "entry"; data: { conversation_id: number; entry: EntryRecord } }
+  | { type: "entry"; data: { conversation_id: number; entry: LogEntry } }
   | { type: "live"; data: { conversation_id: number; live: LiveState } }
   | { type: "queue"; data: { conversation_id: number; queued: QueuedMessage[] } }
   | { type: "status"; data: ThreadState };

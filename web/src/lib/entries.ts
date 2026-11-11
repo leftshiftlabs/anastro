@@ -8,11 +8,16 @@
 import { fmt } from "./inference";
 import { modelErrorText } from "./model-errors";
 
+/** How one of your messages steered the running work: as you sent it, or queued first and sent as a steer (§14.6). */
+export type Steer = "steer" | "promoted";
+
+/** `steer`: on a `pi.user` that steered the running work, how (the sidecar says, §14.6). */
 export type RawEntry = {
   id: number;
   kind: string;
   model?: Message[];
   data?: unknown;
+  steer?: Steer;
 };
 
 type Content =
@@ -89,7 +94,8 @@ export type TodosData = { explanation?: string; steps: { step: string; status: "
 export type AttachedFile = { name: string; text: string };
 
 export type Item =
-  | { kind: "user"; id: number; text: string; images?: string[]; files?: AttachedFile[]; at?: number }
+  /** `steer`: it steered the running work, `promoted` when it was queued first (§14.6). */
+  | { kind: "user"; id: number; text: string; images?: string[]; files?: AttachedFile[]; at?: number; steer?: Steer }
   /** `at`: when its request started; `done`: when it ended; `stopped`: you stopped it. */
   | {
       kind: "assistant";
@@ -210,7 +216,7 @@ export function items(entries: RawEntry[], live?: Live): Item[] {
     }
     switch (e.kind) {
       case "pi.user":
-        out.push({ kind: "user", id: e.id, ...user(m?.content), at: m?.timestamp });
+        out.push({ kind: "user", id: e.id, ...user(m?.content), at: m?.timestamp, ...(e.steer ? { steer: e.steer } : {}) });
         break;
       case "pi.assistant": {
         const done = m?.timestamp !== undefined ? m.timestamp + (m.durationMs ?? 0) : undefined;

@@ -15706,7 +15706,7 @@
           },
           "entry": {
             "type": "object",
-            "description": "Pi Durable's entry record: `id`, `kind`, `data`, `model` (messages)."
+            "description": "Pi Durable's entry record: `id`, `kind`, `data`, `model` (messages).\nA `pi.user` that steered the running work (§14.6) also has `steer`:\n`steer`, or `promoted` for a queued message sent as one."
           }
         }
       },
