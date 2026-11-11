@@ -120,8 +120,8 @@ fn rust_type(extra: &mut BTreeMap<String, String>, owner: &str, field: &str, s: 
 
 fn object(out: &mut String, extra: &mut BTreeMap<String, String>, name: &str, s: &Value) {
     if s.get("enum").is_some() {
-        let ty = rust_type(extra, name, "", s);
-        let _ = writeln!(out, "\npub type {name} = {ty};");
+        // Defined in `extra`, under its own name.
+        rust_type(extra, name, "", s);
         return;
     }
     let required: Vec<&str> = s["required"]

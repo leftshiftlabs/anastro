@@ -3323,6 +3323,9 @@ export interface components {
             access?: components["schemas"]["ThreadAccess"] | null;
             /** @description Files sent with `message`. */
             attachments?: components["schemas"]["Attachment"][];
+            effort?: components["schemas"]["Effort"] | null;
+            /** @description Ask for the model's fast mode, where it has one. */
+            fast?: boolean | null;
             /** @description Start the thread on this message. */
             message?: string | null;
             /** @description The model to ask the inference gateway for; the sidecar's default otherwise. */
@@ -4591,6 +4594,9 @@ export interface components {
         };
         SendMessage: {
             attachments?: components["schemas"]["Attachment"][];
+            effort?: components["schemas"]["Effort"] | null;
+            /** @description Switch the thread's fast mode on or off, the same way. */
+            fast?: boolean | null;
             /** @description May be empty when there are attachments. */
             message: string;
             /**
@@ -4680,6 +4686,9 @@ export interface components {
         };
         Steer: {
             attachments?: components["schemas"]["Attachment"][];
+            effort?: components["schemas"]["Effort"] | null;
+            /** @description Switch the thread's fast mode on or off, the same way. */
+            fast?: boolean | null;
             /** @description May be empty when there are attachments. */
             message: string;
             mode?: components["schemas"]["SteerMode"];
@@ -4721,6 +4730,9 @@ export interface components {
             created_at: string;
             /** Format: uuid */
             created_by: string;
+            effort?: components["schemas"]["Effort"] | null;
+            /** @description It asks for its model's fast mode, where the model has one. */
+            fast: boolean;
             /** Format: int64 */
             forked_at_entry?: number | null;
             /** Format: uuid */

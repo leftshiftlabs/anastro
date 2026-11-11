@@ -950,6 +950,68 @@ async fn messages_carry_attachments_and_switch_the_model(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn messages_carry_the_effort_and_fast_mode_and_the_models_window(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let p = project(&pool, &[(alice_id, "editor")]).await;
+    let (status, body) = api
+        .call(
+            Method::POST,
+            "/v1/threads",
+            alice.clone(),
+            Some(json!({ "project": p, "message": "hi", "model": "claude-opus-5-5", "effort": "high" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let created = &api.calls("create")[0];
+    assert_eq!(created["effort"], "high");
+    assert_eq!(created["context_window"], 1_000_000);
+    assert!(created.get("fast").is_none());
+    let id = body["thread"]["id"].as_str().unwrap().to_owned();
+
+    let (status, _) = api
+        .call(
+            Method::POST,
+            &format!("/v1/threads/{id}/steer"),
+            alice.clone(),
+            Some(json!({ "message": "quicker", "effort": "low", "fast": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = api
+        .call(
+            Method::POST,
+            &format!("/v1/threads/{id}/messages"),
+            alice.clone(),
+            Some(json!({ "message": "on gpt", "model": "gpt-5.1-codex", "effort": "xhigh" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let sent = api.calls("submit");
+    assert_eq!(
+        (&sent[0]["effort"], &sent[0]["fast"]),
+        (&json!("low"), &json!(true))
+    );
+    assert!(
+        sent[0].get("context_window").is_none(),
+        "no model, no window"
+    );
+    assert_eq!(sent[1]["effort"], "xhigh");
+    assert_eq!(sent[1]["context_window"], 400_000);
+
+    let (status, _) = api
+        .call(
+            Method::POST,
+            &format!("/v1/threads/{id}/messages"),
+            alice.clone(),
+            Some(json!({ "message": "x", "effort": "ultra" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(api.calls("submit").len(), 2);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn queued_messages_are_listed_withdrawn_and_sent_now(pool: PgPool) {
     let api = Api::new(pool.clone()).await;
     let (alice, alice_id) = person(&pool, "alice").await;

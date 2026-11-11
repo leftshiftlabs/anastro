@@ -143,6 +143,8 @@ export function thread(over: Partial<ThreadDetail["thread"]> = {}, detail: Parti
       created_by: "u1",
       access: "supervised",
       model: "gpt-5",
+      effort: null,
+      fast: false,
       status: "idle",
       forked_from: null,
       forked_at_entry: null,

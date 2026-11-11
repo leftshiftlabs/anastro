@@ -9,6 +9,7 @@
 
 use anastro_agents_client as agents;
 use anastro_api_types::Problem;
+use anastro_api_types::inference::Effort;
 use anastro_api_types::threads::{
     AnswerQuestion, Approval, ApprovalStatus, Attachment, AttachmentName, Branch, CreateThread,
     DecideApproval, Decision, EditQueued, Fork, Forked, MachineAction, MachineAtEntry, Question,
@@ -201,6 +202,29 @@ fn model_name(model: Option<String>) -> Result<Option<String>, ApiError> {
     Ok(Some(model.to_owned()))
 }
 
+fn agents_effort(e: Effort) -> agents::Effort {
+    match e {
+        Effort::Off => agents::Effort::Off,
+        Effort::Minimal => agents::Effort::Minimal,
+        Effort::Low => agents::Effort::Low,
+        Effort::Medium => agents::Effort::Medium,
+        Effort::High => agents::Effort::High,
+        Effort::Xhigh => agents::Effort::Xhigh,
+        Effort::Max => agents::Effort::Max,
+    }
+}
+
+fn effort(s: &str) -> Option<Effort> {
+    serde_json::from_value(serde_json::Value::String(s.to_owned())).ok()
+}
+
+/// The model's context window, for Pi's compaction, when the gateway knows it.
+fn context_window(model: Option<&str>) -> Option<i64> {
+    model
+        .and_then(anastro_inference::models::context_window)
+        .and_then(|w| i64::try_from(w).ok())
+}
+
 /// The sidecar on this node, and what new threads default to.
 #[derive(Clone)]
 pub struct Agents {
@@ -289,6 +313,8 @@ fn thread(t: &db_threads::Thread, live: Option<&str>) -> Thread {
         created_by: t.created_by,
         access: access(&t.access),
         model: t.model.clone(),
+        effort: t.effort.as_deref().and_then(effort),
+        fast: t.fast.unwrap_or(false),
         status: if t.archived_at.is_some() {
             ThreadStatus::Archived
         } else {
@@ -556,14 +582,21 @@ async fn create_thread(
                 ThreadAccess::Full => agents::CreateThreadAccess::Full,
                 ThreadAccess::Supervised => agents::CreateThreadAccess::Supervised,
             },
+            context_window: context_window(model.as_deref()),
             model,
+            effort: req.effort.map(agents_effort),
+            fast: req.fast,
             message: req.message,
             attachments: attached,
             request_id: Some(format!("create:{}", t.id)),
         })
         .await;
     match created {
-        Ok(s) => Ok((StatusCode::CREATED, Json(detail(&t, Some(s))))),
+        Ok(s) => {
+            // With what the sidecar configured it with.
+            let t = db_threads::get(db, t.id).await?.unwrap_or(t);
+            Ok((StatusCode::CREATED, Json(detail(&t, Some(s)))))
+        }
         Err(e) => {
             db_threads::forget(db, t.id).await?;
             Err(from_agents(e))
@@ -800,6 +833,8 @@ async fn send_message(
         text: req.message,
         attachments: attachments(req.attachments)?,
         model: model_name(req.model)?,
+        effort: req.effort,
+        fast: req.fast,
         request_id: req.request_id,
     };
     submit(&state, id, message, SteerMode::Queue).await
@@ -836,6 +871,8 @@ async fn steer_thread(
         text: req.message,
         attachments: attachments(req.attachments)?,
         model: model_name(req.model)?,
+        effort: req.effort,
+        fast: req.fast,
         request_id: req.request_id,
     };
     submit(&state, id, message, req.mode).await
@@ -846,6 +883,8 @@ struct Message {
     text: String,
     attachments: Option<Vec<agents::Attachment>>,
     model: Option<String>,
+    effort: Option<Effort>,
+    fast: Option<bool>,
     request_id: Option<String>,
 }
 
@@ -867,7 +906,10 @@ async fn submit(
                     SteerMode::Queue => agents::SubmitMode::Queue,
                 },
                 request_id: message.request_id,
+                context_window: context_window(message.model.as_deref()),
                 model: message.model.clone(),
+                effort: message.effort.map(agents_effort),
+                fast: message.fast,
                 attachments: message.attachments,
             },
         )

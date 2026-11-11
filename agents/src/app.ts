@@ -104,12 +104,21 @@ const RollbackState = z
   .object({ ...State.shape, previous_conversation_id: z.number().int() })
   .openapi("AgentsRollbackState");
 
+const Effort = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]).openapi("AgentsEffort");
+
+const settings = {
+  effort: Effort.optional().openapi({ description: "Pi's thinking level for the model's requests" }),
+  fast: z.boolean().optional().openapi({ description: "Ask for the model's fast mode" }),
+  context_window: z.number().int().positive().optional().openapi({ description: "The model's context window, when apid knows it" }),
+};
+
 const CreateThread = z
   .object({
     thread_id: z.string().uuid(),
     project_id: z.string().uuid(),
     access: z.enum(["supervised", "full"]),
     model: z.string().optional(),
+    ...settings,
     message: z.string().optional().openapi({ description: "Start the thread on this message" }),
     attachments: z.array(Attachment).optional(),
     request_id: z.string().optional(),
@@ -122,6 +131,7 @@ const Submit = z
     mode: z.enum(["next_round", "interrupt", "queue"]),
     request_id: z.string().optional().openapi({ description: "Retries with the same ID are admitted once" }),
     model: z.string().optional().openapi({ description: "Switch the thread to this model first" }),
+    ...settings,
     attachments: z.array(Attachment).optional(),
   })
   .openapi("AgentsSubmit");

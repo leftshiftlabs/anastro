@@ -5,6 +5,8 @@ use time::OffsetDateTime;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::inference::Effort;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadAccess {
@@ -38,6 +40,10 @@ pub struct Thread {
     pub created_by: Uuid,
     pub access: ThreadAccess,
     pub model: Option<String>,
+    /// How hard its model thinks; the model's default when unset.
+    pub effort: Option<Effort>,
+    /// It asks for its model's fast mode, where the model has one.
+    pub fast: bool,
     pub status: ThreadStatus,
     pub forked_from: Option<Uuid>,
     pub forked_at_entry: Option<i64>,
@@ -203,6 +209,11 @@ pub struct CreateThread {
     pub attachments: Vec<Attachment>,
     /// The model to ask the inference gateway for; the sidecar's default otherwise.
     pub model: Option<String>,
+    /// How hard the model thinks; its default otherwise. The gateway puts it
+    /// the way the model's provider takes it, or the nearest it takes.
+    pub effort: Option<Effort>,
+    /// Ask for the model's fast mode, where it has one.
+    pub fast: Option<bool>,
     /// Defaults to `[threads] default_access`.
     pub access: Option<ThreadAccess>,
 }
@@ -233,6 +244,10 @@ pub struct SendMessage {
     /// Switch the thread to this model: its next model call, and each one
     /// after, asks for it, the work under way's too.
     pub model: Option<String>,
+    /// Switch the thread to this effort, the same way.
+    pub effort: Option<Effort>,
+    /// Switch the thread's fast mode on or off, the same way.
+    pub fast: Option<bool>,
     /// Retries with the same ID are admitted once.
     pub request_id: Option<String>,
 }
@@ -260,6 +275,10 @@ pub struct Steer {
     /// Switch the thread to this model: its next model call, and each one
     /// after, asks for it.
     pub model: Option<String>,
+    /// Switch the thread to this effort, the same way.
+    pub effort: Option<Effort>,
+    /// Switch the thread's fast mode on or off, the same way.
+    pub fast: Option<bool>,
     pub request_id: Option<String>,
 }
 

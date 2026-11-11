@@ -18,6 +18,10 @@ export function gatewayProvider(options: {
   gateway: string;
   models: readonly string[];
   token: TokenSource;
+  /** The thread's effort: Pi's level goes to the gateway as it is, which puts it the way the model takes it. */
+  effort?: string;
+  /** The model's, when apid knows it. */
+  contextWindow?: number;
 }): Provider {
   const id = providerId(options.thread);
   const models = options.models.map((m): Model<"openai-completions"> => ({
@@ -28,8 +32,10 @@ export function gatewayProvider(options: {
     baseUrl: options.gateway,
     input: ["text", "image"],
     reasoning: true,
+    // Every level reaches the gateway; `off` only when asked for, so a thread that never chose one sends none.
+    thinkingLevelMap: { xhigh: "xhigh", max: "max", ...(options.effort === "off" ? { off: "none" } : {}) },
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 200_000,
+    contextWindow: options.contextWindow ?? 200_000,
     maxTokens: 32_000,
   }));
   return createProvider<"openai-completions">({

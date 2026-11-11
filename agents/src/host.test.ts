@@ -1,5 +1,7 @@
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseStep } from "@earendil-works/pi-ai";
 import type { JsonObject } from "@earendil-works/pi-durable";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { HeldElsewhere, Host, type HostOptions, type ThreadState } from "./host";
 import { providerId } from "./models";
@@ -477,6 +479,50 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect(answers.map((e) => (e.model as unknown as { model: string }[])[0]!.model)).toEqual(["test-model", "big-model"]);
     const [row] = await db.sql<{ model: string }[]>`select model from pi.threads where thread_id = ${thread}`;
     expect(row!.model).toBe("big-model");
+  });
+
+  it("sends a thread's effort and fast mode with its model calls, and keeps them across a rollback", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const server = createServer((req, res) => {
+      let data = "";
+      req.on("data", (c) => (data += c));
+      req.on("end", () => {
+        bodies.push(JSON.parse(data) as Record<string, unknown>);
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(
+          `data: ${JSON.stringify({ id: "c", choices: [{ index: 0, delta: { content: "ok" } }] })}\n\n` +
+            `data: ${JSON.stringify({ id: "c", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 3, completion_tokens: 1 } })}\n\n` +
+            "data: [DONE]\n\n",
+        );
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const thread = crypto.randomUUID();
+      const h = host(new FakeAnastrod(), new Map(), { provider: undefined, gateway: `http://127.0.0.1:${port}/v1/inference` });
+      await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "hi", effort: "high", context_window: 400_000 });
+      await settled(h, thread);
+      await h.submit(thread, { message: "faster", mode: "queue", effort: "off", fast: true });
+      await until(async () => (bodies.length === 2 ? true : undefined), "the second request");
+      await settled(h, thread);
+      expect(bodies[0]).toMatchObject({ model: "test-model", reasoning_effort: "high" });
+      expect(bodies[0]).not.toHaveProperty("service_tier");
+      expect(bodies[1]).toMatchObject({ reasoning_effort: "none", service_tier: "priority" });
+      const [row] = await db.sql<{ effort: string; fast: boolean; context_window: string }[]>`
+        select effort, fast, context_window from pi.threads where thread_id = ${thread}`;
+      expect(row).toMatchObject({ effort: "off", fast: true });
+      expect(Number(row!.context_window)).toBe(400_000);
+
+      const first = (await log(h, thread)).find((e) => e.kind === "pi.user")!;
+      await h.rollback(thread, { to_entry: first.id });
+      await h.submit(thread, { message: "again", mode: "queue" });
+      await until(async () => (bodies.length === 3 ? true : undefined), "a request on the new branch");
+      expect(bodies[2]).toMatchObject({ reasoning_effort: "none", service_tier: "priority" });
+      await settled(h, thread);
+    } finally {
+      server.close();
+    }
   });
 
   it("lists queued messages, withdraws them, and sends one now as a steer", async () => {

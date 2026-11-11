@@ -13,7 +13,9 @@ import { createModels, type MutableModels, type Provider } from "@earendil-works
 import {
   createRegistry,
   defineExtension,
+  GenerationTask,
   Harness,
+  hook,
   InboxDoc,
   LiveDoc,
   section,
@@ -42,6 +44,17 @@ import { machineTools, MACHINES_PROMPT, type ThreadInfo, type ToolDeps } from ".
 export type ThreadStatus = "idle" | "running" | "waiting" | "failed" | "archived";
 export type Access = "supervised" | "full";
 export type SteerMode = "next_round" | "interrupt" | "queue";
+/** Pi's thinking levels (§17.3). */
+export type Effort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+/** What a thread runs with besides its access (§14.6): unset fields stay as they are. */
+export type Settings = {
+  model?: string;
+  effort?: Effort;
+  fast?: boolean;
+  /** The model's context window, when apid knows it: Pi compacts by it. */
+  context_window?: number;
+};
 
 export type ThreadState = {
   thread_id: string;
@@ -63,11 +76,10 @@ export type QueuedMessage = {
   created_at: string;
 };
 
-export type Submit = {
+export type Submit = Settings & {
   message: string;
   mode: SteerMode;
   request_id?: string;
-  model?: string;
   attachments?: Attachment[];
 };
 
@@ -83,6 +95,8 @@ export type EditQueued = {
 };
 
 const MAX_ATTACHMENTS = 10;
+
+const COLUMNS = "thread_id, session_id, conversation_id, project_id, access, model, effort, fast, context_window, status";
 
 export type HostOptions = {
   sql: Sql;
@@ -112,6 +126,9 @@ type Row = {
   project_id: string;
   access: Access;
   model: string | null;
+  effort: Effort | null;
+  fast: boolean;
+  context_window: number | null;
   status: ThreadStatus;
 };
 
@@ -201,8 +218,7 @@ export class Host {
 
   private async row(thread: string): Promise<Row> {
     const rows = await this.opts.sql<Row[]>`
-      select thread_id, session_id, conversation_id, project_id, access, model, status
-      from pi.threads where thread_id = ${thread}`;
+      select ${this.opts.sql.unsafe(COLUMNS)} from pi.threads where thread_id = ${thread}`;
     if (rows[0] === undefined) throw new HostError(404, `no thread ${thread}`);
     return rows[0];
   }
@@ -261,6 +277,22 @@ export class Host {
     registry.install(machineTools(deps));
     registry.install(questionTools());
     registry.install(defineExtension({ name: "anastro", sections: [section("anastro", () => MACHINES_PROMPT, { tag: false })] }));
+    // A thread in fast mode asks for priority processing; the gateway puts it as the provider takes it (§17.3).
+    registry.install(
+      defineExtension({
+        name: "anastro-fast",
+        hooks: [
+          hook(GenerationTask, {
+            beforeProviderRequest: ({ model, payload }, api) => {
+              const thread = session.byConversation.get(api.conversationId);
+              const row = thread === undefined ? undefined : session.threads.get(thread);
+              if (!row?.fast || model.api !== "openai-completions") return undefined;
+              return { payload: { ...(payload as object), service_tier: "priority" } };
+            },
+          }),
+        ],
+      }),
+    );
     const harness = await Harness.open(
       storage,
       {
@@ -277,8 +309,7 @@ export class Host {
     );
     session = new OpenSession(id, harness, models, fence, registry, deps);
     for (const row of await sql<Row[]>`
-      select thread_id, session_id, conversation_id, project_id, access, model, status
-      from pi.threads where session_id = ${id}`) {
+      select ${sql.unsafe(COLUMNS)} from pi.threads where session_id = ${id}`) {
       session.add(row);
       this.register(session, row);
     }
@@ -493,11 +524,10 @@ export class Host {
   // Threads
 
   /** Create a thread in a new session, and start it on `message` if given. Idempotent per thread ID. */
-  async create(req: {
+  async create(req: Settings & {
     thread_id: string;
     project_id: string;
     access: Access;
-    model?: string;
     message?: string;
     attachments?: Attachment[];
     request_id?: string;
@@ -515,14 +545,18 @@ export class Host {
         project_id: req.project_id,
         access: req.access,
         model,
+        effort: req.effort ?? null,
+        fast: req.fast ?? false,
+        context_window: req.context_window ?? null,
         status: "idle",
       };
       session.models.setProvider(this.providerFor(row));
-      const root = await session.harness.root(context, { agent: { model: { provider: providerId(req.thread_id), modelId: model } } });
+      const root = await session.harness.root(context, { agent: this.agentOf(row) });
       row.conversation_id = root.id;
       await this.opts.sql`
-        insert into pi.threads (thread_id, session_id, conversation_id, project_id, access, model)
-        values (${row.thread_id}, ${sessionId}, ${root.id}, ${row.project_id}, ${row.access}, ${model})`;
+        insert into pi.threads (thread_id, session_id, conversation_id, project_id, access, model, effort, fast, context_window)
+        values (${row.thread_id}, ${sessionId}, ${root.id}, ${row.project_id}, ${row.access}, ${model},
+                ${row.effort}, ${row.fast}, ${row.context_window})`;
       session.add(row);
       this.register(session, row);
       await this.refreshMcp(session, true);
@@ -544,18 +578,41 @@ export class Host {
     const models = previous !== undefined && previous !== model ? [model, previous] : [model];
     return (
       this.opts.provider?.(row.thread_id, model) ??
-      gatewayProvider({ thread: row.thread_id, gateway: this.opts.gateway, models, token: (t) => this.opts.token(t, false) })
+      gatewayProvider({
+        thread: row.thread_id,
+        gateway: this.opts.gateway,
+        models,
+        token: (t) => this.opts.token(t, false),
+        ...(row.effort ? { effort: row.effort } : {}),
+        ...(row.context_window ? { contextWindow: row.context_window } : {}),
+      })
     );
   }
 
-  /** Make `model` the thread's from now on: the conversation's next model call asks for it. */
-  private async switchModel(session: OpenSession, row: Row, conversation: Conversation, model: string) {
+  /** What the thread's conversation runs with: its model and effort. */
+  private agentOf(row: Row) {
+    return {
+      model: { provider: providerId(row.thread_id), modelId: row.model ?? this.opts.defaultModel },
+      thinkingLevel: row.effort,
+    };
+  }
+
+  /** Make these the thread's from now on: the conversation's next model call goes by them. */
+  private async configure(session: OpenSession, row: Row, conversation: Conversation, change: Settings) {
     const previous = row.model ?? this.opts.defaultModel;
-    if (model === previous) return;
-    row.model = model;
+    const model = change.model ?? previous;
+    const effort = change.effort ?? row.effort;
+    const fast = change.fast ?? row.fast;
+    // A new model's window is what apid knows of it, if anything.
+    const window = change.context_window ?? (model !== previous ? null : row.context_window);
+    if (model === previous && effort === row.effort && fast === row.fast && window === row.context_window) return;
+    const agentChanged = model !== previous || effort !== row.effort;
+    Object.assign(row, { model, effort, fast, context_window: window });
     session.models.setProvider(this.providerFor(row, previous));
-    await conversation.configure({ model: { provider: providerId(row.thread_id), modelId: model } }, context);
-    await this.opts.sql`update pi.threads set model = ${model}, updated_at = now() where thread_id = ${row.thread_id}`;
+    if (agentChanged) await conversation.configure(this.agentOf(row), context);
+    await this.opts.sql`
+      update pi.threads set model = ${model}, effort = ${effort}, fast = ${fast}, context_window = ${window}, updated_at = now()
+      where thread_id = ${row.thread_id}`;
   }
 
   private async conversation(session: OpenSession, row: Row): Promise<Conversation> {
@@ -577,7 +634,7 @@ export class Host {
     const { session, row } = await this.sessionOf(thread);
     this.notArchived(row);
     const conversation = await this.conversation(session, row);
-    if (req.model !== undefined) await this.switchModel(session, row, conversation, req.model);
+    await this.configure(session, row, conversation, req);
     // Not waited for: a slow MCP server shouldn't hold the message up; the next model request sees what it installs.
     void this.refreshMcp(session).catch(() => undefined);
     // A follow-up may wait in the inbox: note what its queue entry shows first, under its request ID.
@@ -795,9 +852,8 @@ export class Host {
     const visible = await source.entries({ minEntryId: req.to_entry as EntryId, maxEntryId: req.to_entry as EntryId }, 1, undefined, context);
     if (visible.items.length === 0) throw new HostError(400, `entry ${req.to_entry} isn't in that branch`);
     await current.abort(context);
-    // The model is the thread's, whichever branch it is on.
-    const model = { provider: providerId(thread), modelId: row.model ?? this.opts.defaultModel };
-    const fork = await source.fork(req.to_entry as EntryId, { ownership: { kind: "ownerless" }, agent: { model } }, context);
+    // The model and effort are the thread's, whichever branch it is on.
+    const fork = await source.fork(req.to_entry as EntryId, { ownership: { kind: "ownerless" }, agent: this.agentOf(row) }, context);
     const previous = row.conversation_id;
     await this.opts.sql.begin(async (tx) => {
       await tx`update pi.threads set conversation_id = ${fork.id}, updated_at = now() where thread_id = ${thread}`;
@@ -825,15 +881,12 @@ export class Host {
     const model = req.model ?? row.model ?? this.opts.defaultModel;
     const child: Row = { ...row, thread_id: req.thread_id, model, status: "idle", conversation_id: 0 };
     session.models.setProvider(this.providerFor(child));
-    const fork = await source.fork(
-      req.at_entry as EntryId,
-      { ownership: { kind: "ownerless" }, agent: { model: { provider: providerId(req.thread_id), modelId: model } } },
-      context,
-    );
+    const fork = await source.fork(req.at_entry as EntryId, { ownership: { kind: "ownerless" }, agent: this.agentOf(child) }, context);
     child.conversation_id = fork.id;
     await this.opts.sql`
-      insert into pi.threads (thread_id, session_id, conversation_id, project_id, access, model)
-      values (${child.thread_id}, ${row.session_id}, ${fork.id}, ${child.project_id}, ${child.access}, ${model})`;
+      insert into pi.threads (thread_id, session_id, conversation_id, project_id, access, model, effort, fast, context_window)
+      values (${child.thread_id}, ${row.session_id}, ${fork.id}, ${child.project_id}, ${child.access}, ${model},
+              ${child.effort}, ${child.fast}, ${child.context_window})`;
     session.add(child);
     this.register(session, child);
     return this.state(req.thread_id);

@@ -11092,6 +11092,24 @@
             },
             "description": "Files sent with `message`."
           },
+          "effort": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Effort",
+                "description": "How hard the model thinks; its default otherwise. The gateway puts it\nthe way the model's provider takes it, or the nearest it takes."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "fast": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Ask for the model's fast mode, where it has one."
+          },
           "message": {
             "type": [
               "string",
@@ -14632,6 +14650,24 @@
               "$ref": "#/components/schemas/Attachment"
             }
           },
+          "effort": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Effort",
+                "description": "Switch the thread to this effort, the same way."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "fast": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Switch the thread's fast mode on or off, the same way."
+          },
           "message": {
             "type": "string",
             "description": "May be empty when there are attachments."
@@ -14868,6 +14904,24 @@
               "$ref": "#/components/schemas/Attachment"
             }
           },
+          "effort": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Effort",
+                "description": "Switch the thread to this effort, the same way."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "fast": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Switch the thread's fast mode on or off, the same way."
+          },
           "message": {
             "type": "string",
             "description": "May be empty when there are attachments."
@@ -14962,6 +15016,7 @@
           "acting_as",
           "created_by",
           "access",
+          "fast",
           "status",
           "created_at"
         ],
@@ -14988,6 +15043,21 @@
           "created_by": {
             "type": "string",
             "format": "uuid"
+          },
+          "effort": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Effort",
+                "description": "How hard its model thinks; the model's default when unset."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "fast": {
+            "type": "boolean",
+            "description": "It asks for its model's fast mode, where the model has one."
           },
           "forked_at_entry": {
             "type": [
