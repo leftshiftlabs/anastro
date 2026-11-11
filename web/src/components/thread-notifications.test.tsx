@@ -1,9 +1,17 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
-import type { Thread } from "@/api/types";
+import type { Approval, Question, Thread } from "@/api/types";
 import { useUi } from "@/lib/store";
 import { fakeApi, renderApp, signedIn, thread } from "@/test/fake-api";
-import { threadNotice } from "./thread-notifications";
+import { threadNotice, waitingNotice } from "./thread-notifications";
+
+const question: Question = {
+  id: "q1",
+  status: "pending",
+  requested_at: 0,
+  questions: [{ header: "Database", question: "Which one?", multi_select: false, options: [{ label: "Postgres" }, { label: "SQLite" }] }],
+};
+const approval: Approval = { id: "a1", tool: "bash", summary: "box$ git push", args: {}, status: "pending", requested_at: 0 };
 
 class FakeNotification extends EventTarget {
   static permission: NotificationPermission = "granted";
@@ -73,6 +81,28 @@ test("once on, a thread finishing while you're away notifies you, and the notifi
   await act(() => queryClient.invalidateQueries({ queryKey: ["threads"] }));
   await waitFor(() => expect(queryClient.getQueryData(["threads", { project: "p1" }])).toMatchObject([{ status: "waiting" }]));
   expect(FakeNotification.shown).toHaveLength(1);
+  focus.mockRestore();
+});
+
+test("a waiting thread says whether it needs your approval or your answer", async () => {
+  expect(waitingNotice({ pending_approvals: [], pending_questions: [question] })).toBe("Input needed");
+  expect(waitingNotice({ pending_approvals: [approval], pending_questions: [question] })).toBe("Approval needed");
+
+  let status: Thread["status"] = "running";
+  fakeApi({
+    ...signedIn,
+    "GET /v1/threads": (c: { query: URLSearchParams }) => (c.query.get("project") === "p1" ? [thread({ status }).thread] : []),
+    "GET /v1/threads/:id": () => thread({ status }, { pending_questions: status === "waiting" ? [question] : [] }),
+  });
+  useUi.getState().setNotifications(true);
+  const focus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+  const { queryClient } = renderApp("/settings");
+  await waitFor(() => expect(queryClient.getQueryData(["threads", { project: "p1" }])).toBeDefined());
+  status = "waiting";
+  await act(() => queryClient.invalidateQueries({ queryKey: ["threads"] }));
+  await waitFor(() => expect(FakeNotification.shown).toHaveLength(1));
+  expect(FakeNotification.shown[0].title).toBe("Input needed");
+  expect(FakeNotification.shown[0].options).toMatchObject({ body: "Fix flaky auth test", tag: "t1" });
   focus.mockRestore();
 });
 
