@@ -6,7 +6,7 @@ import { lazy, type PointerEvent as ReactPointerEvent, type ReactNode, Suspense,
 import { useMachineAction } from "@/api/machines";
 import { machineQuery, machinesQuery } from "@/api/queries";
 import type { Machine } from "@/api/types";
-import { MOD, mod } from "@/lib/shortcuts";
+import { matches, shortcutLabel } from "@/lib/keybindings";
 import { DRAWER_HEIGHT, drawerOf, useUi } from "@/lib/store";
 import { terminalMachine } from "@/lib/terminals";
 import { MachineDot } from "./state";
@@ -19,7 +19,6 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 // xterm.js is much of the bundle: load it when the drawer opens.
 const Terminal = lazy(() => import("./terminal").then((m) => ({ default: m.Terminal })));
 
-export const TERMINAL_DRAWER_SHORTCUT = `${MOD}J`;
 
 export const MIN_DRAWER_HEIGHT = 180;
 const MAX_DRAWER_HEIGHT_RATIO = 0.75;
@@ -80,7 +79,7 @@ export function TerminalDrawerToggle() {
         </Toggle>
       </TooltipTrigger>
       <TooltipPopup side="bottom">
-        {available ? `Toggle terminal drawer (${TERMINAL_DRAWER_SHORTCUT})` : "Terminal drawer is unavailable"}
+        {available ? `Toggle terminal drawer (${shortcutLabel("terminal.toggle")})` : "Terminal drawer is unavailable"}
       </TooltipPopup>
     </Tooltip>
   );
@@ -157,7 +156,7 @@ export function TerminalDrawer() {
   const drag = useRef<{ pointer: number; y: number; start: number; height: number } | null>(null);
 
   const onKey = useEffectEvent((e: KeyboardEvent) => {
-    if (e.defaultPrevented || e.isComposing || !mod(e) || e.altKey || e.shiftKey || e.code !== "KeyJ") return;
+    if (e.defaultPrevented || !matches("terminal.toggle", e)) return;
     if (!open && !available) return;
     e.preventDefault();
     e.stopPropagation();

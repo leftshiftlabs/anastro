@@ -4,7 +4,8 @@
 import { ChevronDownIcon, LockIcon, LockOpenIcon, type LucideIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { Thread } from "@/api/types";
-import { mod, MOD, SHIFT } from "@/lib/shortcuts";
+import { matches } from "@/lib/keybindings";
+import { MOD, SHIFT } from "@/lib/shortcuts";
 import { Select, SelectItem, SelectPopup, SelectTrigger } from "../ui/select";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
@@ -22,7 +23,7 @@ export function AccessPicker({ access, onAccess }: { access: Access; onAccess(ac
   const [open, setOpen] = useState(false);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.code !== "KeyA" || !mod(e) || !e.shiftKey || e.altKey || e.repeat) return;
+      if (e.repeat || !matches("composer.mode", e)) return;
       if (e.target instanceof Element && e.target.closest(".xterm, [data-command-palette]")) return;
       e.preventDefault();
       setOpen((o) => !o);

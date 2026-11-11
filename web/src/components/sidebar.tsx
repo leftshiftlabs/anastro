@@ -41,7 +41,8 @@ import { threadMention, threadUrl } from "@/lib/composer-menu";
 import { useDrafts } from "@/lib/drafts";
 import { findOccurrences, requestFind } from "@/lib/find";
 import { useCurrent } from "@/lib/org";
-import { isNewThread, mod, NEW_THREAD_SHORTCUT, PIN_SHORTCUT, SETTLE_SHORTCUT, SIDEBAR_SHORTCUT, UNDO_SHORTCUT } from "@/lib/shortcuts";
+import { matches, shortcutLabel } from "@/lib/keybindings";
+import { mod } from "@/lib/shortcuts";
 import { MIN_MAIN, MIN_SIDEBAR, type Shelf, useUi } from "@/lib/store";
 import {
   bulkActionItems,
@@ -103,7 +104,7 @@ export function Sidebar() {
   // A new thread: in the one project, else pick where in the palette (T3 Code's chat.new).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.repeat || !isNewThread(e)) return;
+      if (e.defaultPrevented || e.repeat || !matches("chat.new", e)) return;
       if (e.target instanceof Element && e.target.closest(".xterm, [data-command-palette]")) return;
       if (projects.length === 0) return;
       e.preventDefault();
@@ -148,7 +149,7 @@ export function Sidebar() {
           <TooltipTrigger render={<Button variant="ghost" size="icon-xs" aria-label="Hide the sidebar" onClick={() => setSidebar({ open: false })} />}>
             <PanelLeftCloseIcon />
           </TooltipTrigger>
-          <TooltipPopup>Hide the sidebar ({SIDEBAR_SHORTCUT})</TooltipPopup>
+          <TooltipPopup>Hide the sidebar ({shortcutLabel("sidebar.toggle")})</TooltipPopup>
         </Tooltip>
         {project && (
           <Tooltip>
@@ -164,7 +165,7 @@ export function Sidebar() {
             >
               <SquarePenIcon />
             </TooltipTrigger>
-            <TooltipPopup>New thread ({NEW_THREAD_SHORTCUT})</TooltipPopup>
+            <TooltipPopup>New thread ({shortcutLabel("chat.new")})</TooltipPopup>
           </Tooltip>
         )}
       </div>
@@ -283,7 +284,7 @@ function UndoNotice() {
     <div role="status" className="flex h-6 items-center gap-1 px-2.5 text-2xs text-sidebar-muted-foreground">
       <span className="min-w-0 truncate">{undoSummary(notice)},</span>
       <button type="button" className="inline-flex shrink-0 items-center gap-1 hover:text-foreground" onClick={() => undoLatest()}>
-        <Undo2Icon className="size-3" /> {UNDO_SHORTCUT} to undo
+        <Undo2Icon className="size-3" /> {shortcutLabel("thread.undo")} to undo
       </button>
     </div>
   );
@@ -495,9 +496,9 @@ function Threads({ project }: { project: Project }) {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
       const i = order.findIndex((x) => x.thread.id === threadId);
-      if (mod(e) && e.shiftKey && !e.altKey && (e.code === "BracketLeft" || e.code === "BracketRight")) {
+      if (matches("thread.previous", e) || matches("thread.next", e)) {
         if (e.defaultPrevented || document.querySelector("[data-command-palette]")) return;
-        const previous = e.code === "BracketLeft";
+        const previous = matches("thread.previous", e);
         const next = i < 0 ? order[previous ? order.length - 1 : 0] : order[previous ? i - 1 : i + 1];
         if (!next) return;
         e.preventDefault();
@@ -535,7 +536,7 @@ function Threads({ project }: { project: Project }) {
             now: new Date(),
             days,
             canFind: true,
-            shortcuts: { pin: PIN_SHORTCUT, settle: SETTLE_SHORTCUT },
+            shortcuts: { pin: shortcutLabel("thread.pin"), settle: shortcutLabel("thread.settle") },
           })
         : [];
 

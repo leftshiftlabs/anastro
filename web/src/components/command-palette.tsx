@@ -24,9 +24,8 @@ import { filterGroups, type PaletteGroup, type PaletteItem, type PaletteSubmenu,
 import { requestFind } from "@/lib/find";
 import { ago } from "@/lib/format";
 import { useCurrent } from "@/lib/org";
-import { mod, MOD, NEW_THREAD_SHORTCUT } from "@/lib/shortcuts";
+import { matches, shortcutLabel } from "@/lib/keybindings";
 import { useUi } from "@/lib/store";
-import { PANEL_SHORTCUT } from "./inspector";
 import {
   Command,
   CommandCollection,
@@ -55,7 +54,7 @@ export function CommandPalette() {
   const [view, setView] = useState<string>();
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.code !== "KeyK" || !mod(e) || e.shiftKey || e.altKey || e.isComposing) return;
+      if (!matches("commandPalette.toggle", e)) return;
       if (e.target instanceof Element && e.target.closest(".xterm")) return;
       e.preventDefault();
       e.stopPropagation();
@@ -139,7 +138,7 @@ function Palette({ initial, close }: { initial?: string; close(): void }) {
       ),
       searchTerms: ["new thread", "chat", "create", "draft"],
       icon: <SquarePenIcon className={ICON} />,
-      ...(projects.length === 1 && { shortcut: NEW_THREAD_SHORTCUT }),
+      ...(projects.length === 1 && { shortcut: shortcutLabel("chat.new") }),
       run: newThreadIn(project.id),
     });
   if (projects.length > 0)
@@ -149,7 +148,7 @@ function Palette({ initial, close }: { initial?: string; close(): void }) {
       title: "New thread in...",
       searchTerms: ["new thread", "project", "pick", "choose", "select"],
       icon: <SquarePenIcon className={ICON} />,
-      ...(projects.length > 1 && { shortcut: NEW_THREAD_SHORTCUT }),
+      ...(projects.length > 1 && { shortcut: shortcutLabel("chat.new") }),
       groups: [{ value: "projects", label: "Projects", items: projectItems }],
     });
   if (threadId)
@@ -159,7 +158,7 @@ function Palette({ initial, close }: { initial?: string; close(): void }) {
       title: "Find in current thread",
       searchTerms: ["find", "search", "messages"],
       icon: <TextSearchIcon className={ICON} />,
-      shortcut: `${MOD}F`,
+      shortcut: shortcutLabel("chat.find"),
       run: () => requestFind(),
     });
   actions.push(
@@ -169,7 +168,7 @@ function Palette({ initial, close }: { initial?: string; close(): void }) {
       title: "Toggle right panel",
       searchTerms: ["toggle right panel", "inspector", "diff", "files", "terminal", "machine"],
       icon: <PanelRightIcon className={ICON} />,
-      shortcut: PANEL_SHORTCUT,
+      shortcut: shortcutLabel("rightPanel.toggle"),
       run: togglePanel,
     },
     {

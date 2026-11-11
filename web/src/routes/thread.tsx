@@ -56,7 +56,8 @@ import { useProactiveDiff } from "@/lib/proactive-diff";
 import { promptLink } from "@/lib/prompt-links";
 import { type Sent, sent, unacknowledged, withSent } from "@/lib/optimistic";
 import { useDrafts } from "@/lib/drafts";
-import { ALT, MOD, mod, SHIFT } from "@/lib/shortcuts";
+import { matches as pressed, shortcutLabel } from "@/lib/keybindings";
+import { ALT } from "@/lib/shortcuts";
 import { drawerOf, useUi } from "@/lib/store";
 import { capabilitiesOf, type Traits } from "@/lib/traits";
 import { closeTerminals, runInTerminal, terminalMachine } from "@/lib/terminals";
@@ -92,7 +93,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     const open = (query?: string) =>
       setFind((f) => ({ ...f, open: true, focus: f.focus + 1, ...(query !== undefined && { query, index: 0 }) }));
     const onKey = (e: KeyboardEvent) => {
-      if (e.code !== "KeyF" || !mod(e) || e.shiftKey || e.altKey || e.isComposing) return;
+      if (!pressed("chat.find", e)) return;
       if (e.target instanceof Element && e.target.closest(".xterm")) return;
       e.preventDefault();
       open();
@@ -206,7 +207,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   // T3 Code's thread.steerQueuedMessage: ⌘⇧Enter, unless a terminal has the keys.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Enter" || !mod(e) || !e.shiftKey || e.altKey || e.isComposing) return;
+      if (!pressed("thread.steerQueuedMessage", e)) return;
       if (e.target instanceof Element && e.target.closest(".xterm")) return;
       if (queue.current?.steerNext(e.repeat)) e.preventDefault();
     };
@@ -615,7 +616,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
                   queued={d.queued}
                   editing={edit?.q.id ?? null}
                   canSteer={busy(t.status)}
-                  steerShortcut={`${MOD}${SHIFT}↵`}
+                  steerShortcut={shortcutLabel("thread.steerQueuedMessage")}
                   editShortcut={`${ALT}↑`}
                   onEdit={beginEdit}
                   onCancelEdit={endEdit}

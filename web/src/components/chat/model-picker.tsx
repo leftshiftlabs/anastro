@@ -9,6 +9,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, ApiError, call } from "@/api/client";
 import type { InferenceModel } from "@/api/types";
 import { kindName } from "@/lib/inference";
+import { matches } from "@/lib/keybindings";
 import { mod, MOD, SHIFT } from "@/lib/shortcuts";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
@@ -80,7 +81,7 @@ export function ModelPicker({
   const setOpen = onOpenChange ?? setOwn;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.code !== "KeyM" || !mod(e) || !e.shiftKey || e.altKey || e.repeat) return;
+      if (e.repeat || !matches("modelPicker.toggle", e)) return;
       if (e.target instanceof Element && e.target.closest(".xterm, [data-command-palette]")) return;
       e.preventDefault();
       setOpen(!open);

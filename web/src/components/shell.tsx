@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 import { threadQuery, threadsQuery } from "@/api/queries";
 import type { Thread } from "@/api/types";
 import { useCurrent } from "@/lib/org";
-import { mod, NEW_THREAD_SHORTCUT, SIDEBAR_SHORTCUT } from "@/lib/shortcuts";
+import { matches, shortcutLabel } from "@/lib/keybindings";
 import { useUi } from "@/lib/store";
 import { undoLatest, useThreadSelection } from "@/lib/thread-actions";
 import { settled } from "@/lib/thread-list";
@@ -37,24 +37,25 @@ function useThreadShortcuts() {
   const { change } = useThreadActions();
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || !mod(e) || e.altKey || e.repeat) return;
-      if (!e.shiftKey && e.code === "KeyB") {
+      if (e.defaultPrevented || e.repeat) return;
+      if (matches("sidebar.toggle", e)) {
         e.preventDefault();
         useUi.getState().toggleSidebar();
         return;
       }
-      if (!e.shiftKey && e.code === "KeyZ") {
+      if (matches("thread.undo", e)) {
         if (!editable(e.target) && undoLatest()) e.preventDefault();
         return;
       }
-      if (!e.shiftKey || (e.code !== "KeyP" && e.code !== "KeyS") || (e.target instanceof Element && e.target.closest(".xterm"))) return;
+      const pin = matches("thread.pin", e);
+      if ((!pin && !matches("thread.settle", e)) || (e.target instanceof Element && e.target.closest(".xterm"))) return;
       const current = threadId ? qc.getQueryData(threadQuery(threadId).queryKey)?.thread : undefined;
       const all = current ? (qc.getQueryData(threadsQuery(current.project).queryKey) ?? []) : qc.getQueriesData<Thread[]>({ queryKey: ["threads"] }).flatMap(([, l]) => l ?? []);
       const picked = useThreadSelection.getState().ids;
       const threads = picked.length ? all.filter((t) => picked.includes(t.id)) : all.filter((t) => t.id === threadId);
       if (!threads.length) return;
       e.preventDefault();
-      if (e.code === "KeyP") void change(threads, { pinned: !threads.every((t) => t.pinned) });
+      if (pin) void change(threads, { pinned: !threads.every((t) => t.pinned) });
       else {
         const days = useUi.getState().autoSettleDays;
         void change(threads, { settled: !threads.every((t) => settled(t, Date.now(), days)) });
@@ -77,7 +78,7 @@ function SidebarRail() {
         >
           <PanelLeftIcon />
         </TooltipTrigger>
-        <TooltipPopup side="right">Show the sidebar ({SIDEBAR_SHORTCUT})</TooltipPopup>
+        <TooltipPopup side="right">Show the sidebar ({shortcutLabel("sidebar.toggle")})</TooltipPopup>
       </Tooltip>
       {project && (
         <Tooltip>
@@ -93,7 +94,7 @@ function SidebarRail() {
           >
             <SquarePenIcon />
           </TooltipTrigger>
-          <TooltipPopup side="right">New thread ({NEW_THREAD_SHORTCUT})</TooltipPopup>
+          <TooltipPopup side="right">New thread ({shortcutLabel("chat.new")})</TooltipPopup>
         </Tooltip>
       )}
     </div>

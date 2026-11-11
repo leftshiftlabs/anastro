@@ -5,7 +5,8 @@ import { useQuery } from "@tanstack/react-query";
 import { BrainIcon, ChevronDownIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { capabilitiesOf, EFFORT_LABELS, type Effort, hasTraits, shownEffort, THINKING_ON, type Traits, traitsLabel } from "@/lib/traits";
-import { mod, MOD, SHIFT } from "@/lib/shortcuts";
+import { matches } from "@/lib/keybindings";
+import { MOD, SHIFT } from "@/lib/shortcuts";
 import { Badge } from "../ui/badge";
 import { Menu, MenuGroup, MenuGroupLabel, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -43,7 +44,7 @@ export function TraitsPicker({
   useEffect(() => {
     if (!shown) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.code !== "KeyE" || !mod(e) || !e.shiftKey || e.altKey || e.repeat) return;
+      if (e.repeat || !matches("composer.traits", e)) return;
       if (e.target instanceof Element && e.target.closest(".xterm, [data-command-palette]")) return;
       e.preventDefault();
       setOpen(!open);

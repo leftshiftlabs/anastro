@@ -34,6 +34,7 @@ import { useMachineAction } from "@/api/machines";
 import { threadPullRequestsQuery } from "@/api/pull-requests";
 import { entriesQuery, machineQuery, machinesQuery, membersQuery, projectsQuery, threadQuery } from "@/api/queries";
 import type { Machine } from "@/api/types";
+import { matches, shortcutLabel } from "@/lib/keybindings";
 import { type InspectorTab, type PanelTab, useUi } from "@/lib/store";
 import { useTerminalName } from "@/lib/terminals";
 import { cn } from "@/lib/utils";
@@ -71,7 +72,6 @@ export const INSPECTOR_TABS: { id: InspectorTab; label: string; icon: LucideIcon
   { id: "machine", label: "Machine", icon: Hexagon, key: "M" },
 ];
 
-export const PANEL_SHORTCUT = `${MOD}${ALT}B`;
 // T3 Code's mod+T, mod+W and mod+Shift+T are the browser's in a tab; these take Alt as well.
 export const NEW_TAB_SHORTCUT = `${MOD}${ALT}T`;
 export const CLOSE_TAB_SHORTCUT = `${MOD}${ALT}W`;
@@ -95,15 +95,14 @@ export function typingIn(target: EventTarget | null): boolean {
 export function useInspectorShortcuts() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing || !(e.metaKey || e.ctrlKey)) return;
+      if (e.defaultPrevented || e.isComposing) return;
       if (typingIn(e.composedPath()[0] ?? e.target)) return;
       const ui = useUi.getState();
-      const chord = `${e.altKey ? "Alt+" : ""}${e.shiftKey ? "Shift+" : ""}${e.code}`;
-      if (chord === "Alt+KeyB") ui.togglePanel();
-      else if (chord === "KeyD") ui.toggleTab("diff");
-      else if (chord === "Alt+KeyW" && ui.panel.open && ui.inspector.tab) {
+      if (matches("rightPanel.toggle", e)) ui.togglePanel();
+      else if (matches("diff.toggle", e)) ui.toggleTab("diff");
+      else if (matches("view.close", e) && ui.panel.open && ui.inspector.tab) {
         if (!e.repeat) ui.closeTab(ui.inspector.tab);
-      } else if (chord === "Alt+Shift+KeyT" && ui.closed.length > 0) {
+      } else if (matches("view.reopenClosed", e) && ui.closed.length > 0) {
         if (!e.repeat) ui.reopenClosedTab();
       } else return;
       e.preventDefault();
@@ -133,7 +132,7 @@ export function RightPanelToggle({ className }: { className?: string }) {
           <PanelRightIcon className="size-4" />
         </Toggle>
       </TooltipTrigger>
-      <TooltipPopup side="bottom">Toggle right panel ({PANEL_SHORTCUT})</TooltipPopup>
+      <TooltipPopup side="bottom">Toggle right panel ({shortcutLabel("rightPanel.toggle")})</TooltipPopup>
     </Tooltip>
   );
 }
