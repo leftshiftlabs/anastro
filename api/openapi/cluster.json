@@ -5161,7 +5161,7 @@
         "tags": [
           "mcp"
         ],
-        "summary": "Disconnect your account: your tokens for the server are deleted.",
+        "summary": "Disconnect your account: your tokens for the server are deleted, and\nrevoked at its authorization server when it takes revocations (RFC 7009).",
         "operationId": "disconnect_mcp_server",
         "parameters": [
           {

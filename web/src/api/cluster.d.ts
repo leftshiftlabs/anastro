@@ -1736,7 +1736,10 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** Disconnect your account: your tokens for the server are deleted. */
+        /**
+         * Disconnect your account: your tokens for the server are deleted, and
+         *     revoked at its authorization server when it takes revocations (RFC 7009).
+         */
         delete: operations["disconnect_mcp_server"];
         options?: never;
         head?: never;
