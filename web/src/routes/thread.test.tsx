@@ -1421,6 +1421,12 @@ describe("sub-agents (§14.16)", () => {
     expect(port).toHaveTextContent("Completed");
     expect(screen.getByRole("button", { name: "Open Review the port" })).toHaveTextContent("Waiting");
     expect(screen.getByRole("alert")).toHaveTextContent("Subagent needs approval:");
+    // Its hover card: model, provider, status, and what it answered.
+    await userEvent.hover(port);
+    const card = await screen.findByTestId("subagent-card");
+    expect(card).toHaveTextContent("gpt-5-codex");
+    expect(card).toHaveTextContent("Completed");
+    expect(card).toHaveTextContent("Ported: 41 tests pass.");
     fireEvent.click(port);
     await waitFor(() => expect(router.state.location.pathname).toBe(`/projects/p1/threads/${A}`));
   });

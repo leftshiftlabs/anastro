@@ -6,7 +6,17 @@
 // line when one waits on a person.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { ArrowUpLeftIcon, BotIcon, ChevronRightIcon, MessageCircleIcon, ShieldQuestionIcon } from "lucide-react";
+import {
+  ArrowUpLeftIcon,
+  BotIcon,
+  CheckIcon,
+  ChevronRightIcon,
+  CircleDashedIcon,
+  CircleSlashIcon,
+  CircleXIcon,
+  MessageCircleIcon,
+  ShieldQuestionIcon,
+} from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { subagentsQuery, threadQuery } from "@/api/queries";
@@ -18,6 +28,7 @@ import { ApprovalPanel } from "./approval-panel";
 import { modelsQuery } from "./model-picker";
 import { ProviderIcon } from "./provider-icon";
 import { Button } from "../ui/button";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 export type SubagentStatus = Subagent["status"];
 
@@ -101,23 +112,61 @@ export function SubagentRow({ sub }: { sub: Subagent }) {
   const title = sub.thread.title.replace(/^Subagent:\s*/i, "") || "Sub-agent";
   const second = sub.answer ? plain(sub.answer) : sub.failure ? sub.failure : sub.status === "waiting" ? "Waiting on a person" : statusLabel(sub.status);
   return (
-    <button
-      type="button"
-      aria-label={`Open ${title}`}
-      onClick={() => open(sub.thread)}
-      className="group flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 text-left hover:bg-accent/60"
-    >
-      <Avatar sub={sub} />
-      <span className="min-w-0 flex-1">
-        <span className="block truncate text-xs font-medium text-foreground">{title}</span>
-        <span className="block truncate text-xs text-muted-foreground">{second}</span>
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <button
+            type="button"
+            aria-label={`Open ${title}`}
+            onClick={() => open(sub.thread)}
+            className="group flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 text-left hover:bg-accent/60"
+          />
+        }
+      >
+        <Avatar sub={sub} />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-xs font-medium text-foreground">{title}</span>
+          <span className="block truncate text-xs text-muted-foreground">{second}</span>
+        </span>
+        <span className={cn("shrink-0 text-xs", sub.status === "failed" ? "text-destructive-foreground" : "text-muted-foreground")}>
+          {statusLabel(sub.status)}
+        </span>
+        <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{elapsed}</span>
+        <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+      </TooltipTrigger>
+      <TooltipPopup side="top" align="start" className="max-w-sm">
+        <SubagentCard sub={sub} elapsed={elapsed} />
+      </TooltipPopup>
+    </Tooltip>
+  );
+}
+
+/** A sub-agent's hover card (T3 Code's SubagentTooltipContent). */
+function SubagentCard({ sub, elapsed }: { sub: Subagent; elapsed: string }) {
+  const p = useProvider(sub.thread.model);
+  const Icon = sub.status === "done" ? CheckIcon : sub.status === "failed" ? CircleXIcon : sub.status === "cancelled" ? CircleSlashIcon : CircleDashedIcon;
+  return (
+    <div data-testid="subagent-card" className="flex flex-col gap-1.5 py-0.5 text-xs">
+      <span className="flex items-center gap-1.5">
+        {p.kind ? <ProviderIcon kind={p.kind} label={p.label} className="size-3.5" /> : <BotIcon className="size-3.5" aria-hidden />}
+        <span className="font-medium">{sub.thread.model ?? "Default model"}</span>
+        {sub.thread.effort && <span className="text-muted-foreground">· {sub.thread.effort}</span>}
+        {p.label && p.kind && <span className="text-muted-foreground">· {p.label}</span>}
       </span>
-      <span className={cn("shrink-0 text-xs", sub.status === "failed" ? "text-destructive-foreground" : "text-muted-foreground")}>
-        {statusLabel(sub.status)}
+      <span className="flex items-center gap-1.5">
+        <Icon className={cn("size-3.5", sub.status === "failed" && "text-destructive-foreground", sub.status === "done" && "text-success-foreground")} aria-hidden />
+        <span>{sub.status === "waiting" ? "Waiting on a person" : statusLabel(sub.status)}</span>
+        <span className="text-muted-foreground tabular-nums">· {elapsed}</span>
+        {sub.machines.length > 0 && (
+          <span className="text-muted-foreground">
+            · {sub.machines.length} {sub.machines.length === 1 ? "machine" : "machines"}
+          </span>
+        )}
       </span>
-      <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{elapsed}</span>
-      <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
-    </button>
+      {(sub.answer || sub.failure) && (
+        <span className="line-clamp-6 whitespace-pre-line text-muted-foreground">{sub.answer ? plain(sub.answer) : sub.failure}</span>
+      )}
+    </div>
   );
 }
 
