@@ -14,6 +14,8 @@ import {
   ListIcon,
   ListTodoIcon,
   MessageCircleQuestionIcon,
+  MonitorIcon,
+  PencilIcon,
   Minimize2Icon,
   PauseIcon,
   Redo2Icon,
@@ -43,7 +45,7 @@ import remarkGfm from "remark-gfm";
 import type { Approval, Question } from "@/api/types";
 import type { PageKey } from "@/lib/composer";
 import type { TurnChange } from "@/lib/diff-scopes";
-import { type AttachedFile, bashDetails, type QuestionData, type Steer, type TodosData, type ToolCall } from "@/lib/entries";
+import { type ActivityData, activityLabel, type AttachedFile, bashDetails, type QuestionData, type Steer, type TodosData, type ToolCall } from "@/lib/entries";
 import { progress } from "@/lib/plans";
 import { clearFind, FIND_FOLD, FIND_TEXT, findRanges, foldsHiding, paintFind, scrollToRange } from "@/lib/find";
 import { fullStamp, stamp, upcoming } from "@/lib/format";
@@ -437,6 +439,8 @@ function RowView({
       );
     case "todos":
       return <TodosUpdated todos={row.todos} />;
+    case "activity":
+      return <ActivityRow activity={row.activity} at={row.at} />;
     case "note":
       return (
         <div role={row.compaction ? "separator" : undefined} aria-label={row.compaction ? row.text : undefined} className="flex items-center gap-3 py-1 text-xs text-muted-foreground">
@@ -458,6 +462,37 @@ function RowView({
   }
 }
 
+
+/**
+ * What a person did to one of the thread's machines from outside it (§14.5):
+ * the agent was told too. A change to the files says how to see it.
+ */
+function ActivityRow({ activity, at }: { activity: ActivityData; at?: number }) {
+  const icon =
+    activity.action === "saved" ? (
+      <PencilIcon className="size-4 text-icon-muted" />
+    ) : activity.action === "terminal" || activity.action === "ran" ? (
+      <SquareTerminalIcon className="size-4 text-icon-muted" />
+    ) : (
+      <MonitorIcon className="size-4 text-icon-muted" />
+    );
+  const failed = activity.action === "ran" && activity.exit_code !== undefined && activity.exit_code !== 0;
+  return (
+    <WorkLogRow
+      icon={icon}
+      label={<span>{activityLabel(activity)}</span>}
+      trailing={
+        failed || at !== undefined ? (
+          <span className="text-muted-foreground tabular-nums">
+            {failed && `exit ${activity.exit_code}`}
+            {failed && at !== undefined && " · "}
+            {at !== undefined && stamp(at)}
+          </span>
+        ) : undefined
+      }
+    />
+  );
+}
 
 /** The first question, and how many more there were. */
 function questionPreview(q: QuestionData): string {

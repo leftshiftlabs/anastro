@@ -1342,3 +1342,29 @@ test("the thread details card (mod+Shift+B) shows what the thread changed and it
   fireEvent.click(await screen.findByRole("menuitem", { name: "Reset to default" }));
   expect(await within(card).findByRole("region", { name: "Lineage" })).toBeInTheDocument();
 });
+
+test("a person's action on one of the thread's machines shows in the log as a line of its own", async () => {
+  fakeApi({
+    ...signedIn,
+    "GET /v1/threads/:id": thread({ status: "idle" }),
+    "GET /v1/threads/:id/entries": {
+      entries: [
+        {
+          conversation_id: 1,
+          entry: {
+            id: 2,
+            kind: "anastro.activity",
+            data: { action: "saved", by: { kind: "user", id: "u1", name: "frank" }, machine: { id: "m1", name: "box" }, path: "src/a.ts" },
+            model: [{ role: "user", content: "<activity>frank saved `src/a.ts` in machine `box`.</activity>" }],
+          },
+        },
+        { conversation_id: 1, entry: { id: 1, kind: "pi.user", model: [{ role: "user", content: "Build the service" }] } },
+      ],
+      next_before: null,
+    },
+    "GET /v1/machines": [],
+  });
+  renderApp("/projects/p1/threads/t1");
+  expect(await screen.findByText("frank saved src/a.ts in box")).toBeInTheDocument();
+  expect(screen.queryByText(/<activity>/)).not.toBeInTheDocument();
+});

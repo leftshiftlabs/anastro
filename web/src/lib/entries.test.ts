@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { bashDetails, contextTokens, describe, items, type RawEntry } from "./entries";
+import { activityLabel, bashDetails, contextTokens, describe, items, type ActivityData, type RawEntry } from "./entries";
 import { rows } from "./turns";
 
 const log: RawEntry[] = [
@@ -145,4 +145,25 @@ test("a message that steered the running work says so, through to its row", () =
     false,
   );
   expect(out.map((r) => r.kind === "user" && r.steer)).toEqual([undefined, "steer", "promoted"]);
+});
+
+test("a person's action on a machine is its own row, not a message of yours", () => {
+  const saved: ActivityData = {
+    action: "saved",
+    by: { kind: "user", id: "u1", name: "frank" },
+    machine: { id: "m1", name: "box" },
+    path: "src/a.ts",
+    fs_before: "s1",
+    fs_after: "s2",
+  };
+  const out = items([
+    { id: 1, kind: "pi.user", model: [{ role: "user", content: "hi" }] },
+    { id: 2, kind: "anastro.activity", data: saved, model: [{ role: "user", content: "<activity>frank saved…</activity>", timestamp: 1000 }] },
+  ]);
+  expect(out.map((i) => i.kind)).toEqual(["user", "activity"]);
+  expect(out[1]).toMatchObject({ activity: saved, at: 1000 });
+  expect(rows(out, false).map((r) => r.kind)).toEqual(["user", "activity"]);
+  expect(activityLabel(saved)).toBe("frank saved src/a.ts in box");
+  expect(activityLabel({ ...saved, action: "ran", command: "make fmt" })).toBe("frank ran make fmt in box");
+  expect(activityLabel({ ...saved, action: "spun_down" })).toBe("frank spun down box");
 });

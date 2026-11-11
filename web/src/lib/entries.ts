@@ -4,7 +4,8 @@
 // `anastro.approval-decision` with the approval in `data`, and the agent's
 // questions `anastro.question` and `anastro.question-answer` with the question;
 // its task lists `anastro.todos`, and the plans an older thread's agent
-// proposed `anastro.plan` (§14.11).
+// proposed `anastro.plan` (§14.11); what a person did to one of the thread's
+// machines from outside it is `anastro.activity` (§14.5).
 import { fmt } from "./inference";
 import { modelErrorText } from "./model-errors";
 
@@ -93,6 +94,50 @@ export type PlanData = { id: string; markdown: string; proposedAt: number };
 /** The agent's task list, as `todo_update` set it. */
 export type TodosData = { explanation?: string; steps: { step: string; status: "pending" | "in_progress" | "completed" }[]; updatedAt: number };
 
+/** A person's action on one of the thread's machines from outside it (§14.5), as apid records it. */
+export type ActivityData = {
+  action: "saved" | "terminal" | "ran" | "restored" | "attached" | "detached" | "taken" | "spun_down" | "resumed" | "moved" | "destroyed";
+  by: { kind: "user" | "service_account"; id: string; name: string };
+  machine: { id: string; name: string };
+  path?: string;
+  command?: string;
+  exit_code?: number;
+  /** The files before and after, for a change to them. */
+  fs_before?: string;
+  fs_after?: string;
+};
+
+/** What the log's line for an activity says. */
+export function activityLabel(a: ActivityData): string {
+  const m = a.machine.name;
+  switch (a.action) {
+    case "saved":
+      return `${a.by.name} saved ${a.path ?? "a file"} in ${m}`;
+    case "terminal":
+      return `${a.by.name} changed files in ${m} from a terminal`;
+    case "ran":
+      return `${a.by.name} ran ${a.command ?? "a command"} in ${m}`;
+    case "restored":
+      return `${a.by.name} restored ${m} to an earlier snapshot`;
+    case "attached":
+      return `${a.by.name} attached ${m}`;
+    case "detached":
+      return `${a.by.name} detached ${m}`;
+    case "taken":
+      return `${a.by.name} gave ${m} to another thread`;
+    case "spun_down":
+      return `${a.by.name} spun down ${m}`;
+    case "resumed":
+      return `${a.by.name} resumed ${m}`;
+    case "moved":
+      return `${a.by.name} moved ${m} to another host`;
+    case "destroyed":
+      return `${a.by.name} destroyed ${m}`;
+    default:
+      return `${a.by?.name ?? "Someone"} changed ${m}`;
+  }
+}
+
 /** A text file attached to your message. */
 export type AttachedFile = { name: string; text: string };
 
@@ -122,6 +167,7 @@ export type Item =
   | { kind: "answer"; id: number; question: QuestionData }
   | { kind: "plan"; id: number; plan: PlanData }
   | { kind: "todos"; id: number; todos: TodosData }
+  | { kind: "activity"; id: number; activity: ActivityData; at?: number }
   /** `compaction`: a compaction's summary, or one running now (`active`). */
   | { kind: "note"; id: number; text: string; compaction?: { active?: boolean }; session?: true };
 
@@ -278,6 +324,9 @@ export function items(entries: RawEntry[], live?: Live): Item[] {
         break;
       case "anastro.todos":
         out.push({ kind: "todos", id: e.id, todos: e.data as TodosData });
+        break;
+      case "anastro.activity":
+        out.push({ kind: "activity", id: e.id, activity: e.data as ActivityData, at: m?.timestamp });
         break;
       case "pi.compaction": {
         const item = { kind: "note" as const, id: e.id, text: compacted(context), compaction: {} };
