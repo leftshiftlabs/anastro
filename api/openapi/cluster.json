@@ -7594,7 +7594,7 @@
         "tags": [
           "projects"
         ],
-        "summary": "The project's shared notes (§15.3): one document its members keep.",
+        "summary": "The project's members. Owners and admins of its org also act as its\nowners without being listed.\nThe project's shared notes as Markdown (§15.3), and whether its agents\nmay read them. A thread's agent reads them only when they may.",
         "operationId": "get_project_notes",
         "parameters": [
           {
@@ -7617,6 +7617,113 @@
               }
             }
           },
+          "403": {
+            "description": "A thread's agent, while the project keeps its notes from agents",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:viewer",
+          "thread"
+        ]
+      },
+      "patch": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Let the project's agents read its notes, or not.",
+        "operationId": "update_project_notes",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NotesSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotesSettings"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/notes/live": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "The project's notes, live: a WebSocket speaking the y-websocket protocol\n(binary frames). Editors' edits are kept and shared; a viewer's are\ndropped.",
+        "operationId": "live_project_notes",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching to the WebSocket"
+          },
           "404": {
             "content": {
               "application/json": {
@@ -7633,90 +7740,6 @@
         },
         "x-roles": [
           "project:viewer"
-        ]
-      },
-      "put": {
-        "tags": [
-          "projects"
-        ],
-        "summary": "Save the project's notes over `version`, the one they were edited from.\nA save over notes someone saved since is a 409 of [`NOTES_CHANGED`].",
-        "operationId": "save_project_notes",
-        "parameters": [
-          {
-            "name": "project",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SaveProjectNotes"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProjectNotes"
-                }
-              }
-            }
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Someone saved since `version`",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "413": {
-            "description": "Larger than 1 MiB",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "x-resource": {
-          "kind": "project",
-          "path": "project"
-        },
-        "x-roles": [
-          "project:editor"
         ]
       }
     },
@@ -15937,6 +15960,18 @@
           }
         }
       },
+      "NotesSettings": {
+        "type": "object",
+        "description": "`PATCH /v1/projects/{project}/notes`.",
+        "required": [
+          "agent_access"
+        ],
+        "properties": {
+          "agent_access": {
+            "type": "boolean"
+          }
+        }
+      },
       "OidcFinished": {
         "type": "object",
         "description": "An OIDC sign-in, finished by the browser that started it.",
@@ -16434,15 +16469,22 @@
       },
       "ProjectNotes": {
         "type": "object",
-        "description": "A project's shared notes (§15.3): one rich-text document, TipTap's\n(ProseMirror's) JSON, that its members keep in the Notes tab.",
+        "description": "A project's shared notes (§15.3), as Markdown: what the project's agents\nread when it lets them. People edit them live (`…/notes/live`).",
         "required": [
-          "content",
-          "version"
+          "text",
+          "agent_access"
         ],
         "properties": {
-          "content": {
-            "type": "object",
-            "description": "The document; an empty one before the first save."
+          "agent_access": {
+            "type": "boolean",
+            "description": "The project's agents may read them (off until someone turns it on)."
+          },
+          "can_edit": {
+            "type": "boolean",
+            "description": "The caller may edit them, and decide `agent_access`: a project editor."
+          },
+          "text": {
+            "type": "string"
           },
           "updated_at": {
             "type": [
@@ -16456,12 +16498,7 @@
               "string",
               "null"
             ],
-            "description": "Who saved last, by name."
-          },
-          "version": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Counts saves: 0 before the first."
+            "description": "Who edited last, by name."
           }
         }
       },
@@ -17384,23 +17421,6 @@
               "null"
             ],
             "description": "The SHA-256 (hex) of the contents the edit started from: if the file\nholds anything else now (a command or terminal changed it), the save\nis refused with 409. Without it the file is replaced."
-          }
-        }
-      },
-      "SaveProjectNotes": {
-        "type": "object",
-        "required": [
-          "content",
-          "version"
-        ],
-        "properties": {
-          "content": {
-            "type": "object"
-          },
-          "version": {
-            "type": "integer",
-            "format": "int64",
-            "description": "The version it was edited from; a save over a later one is a 409."
           }
         }
       },

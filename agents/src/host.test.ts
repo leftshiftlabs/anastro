@@ -852,6 +852,36 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect(spawn.headers.authorization).toBe(`Bearer token-${thread}`);
   });
 
+  it("reads the project's notes only once its people let agents", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    fake.notes.text = "# Plan\n\n- [ ] ship it\n";
+    const h = host(
+      fake,
+      new Map([
+        [
+          thread,
+          [
+            fauxAssistantMessage(fauxToolCall("project_notes", {}), { stopReason: "toolUse" }),
+            (context) => {
+              fake.notes.agent_access = true;
+              void context;
+              return fauxAssistantMessage(fauxToolCall("project_notes", {}), { stopReason: "toolUse" });
+            },
+            fauxAssistantMessage("done"),
+          ],
+        ],
+      ]),
+    );
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "what's the plan?" });
+    await settled(h, thread);
+    const results = (await log(h, thread)).filter((e) => e.kind === "pi.tool-result").map((e) => JSON.stringify(e.model));
+    expect(results[0]).toContain("off for agents");
+    expect(results[1]).toContain("last edited by frank");
+    expect(results[1]).toContain("- [ ] ship it");
+    expect(fake.calls.find((c) => c.path === `/v1/projects/${PROJECT}/notes`)!.headers.authorization).toBe(`Bearer token-${thread}`);
+  });
+
   it("gives the model a message's attachments, and keeps them in the log", async () => {
     const thread = crypto.randomUUID();
     let seen: unknown;

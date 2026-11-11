@@ -53,6 +53,8 @@ export class FakeAnastrod {
   /** Sub-agents by ID; one is done once `answers` has its answer. */
   readonly subagents = new Map<string, Subagent>();
   readonly answers = new Map<string, string>();
+  /** The project's notes, and whether agents may read them. */
+  notes = { text: "", agent_access: false };
   /** The models `GET /v1/inference/models` lists. */
   models = [{ id: "claude-opus-4-6", account_kind: "anthropic" }, { id: "gpt-5-codex", account_kind: "openai" }];
   private seq = 0;
@@ -108,6 +110,10 @@ export class FakeAnastrod {
       if (parts[4] === "tools") return this.json(200, { tools: this.mcpTools, unavailable: this.mcpUnavailable(parts[2]!) });
       const b = body as { server: string; tool: string; arguments: unknown };
       return this.json(200, this.mcpCall(b.server, b.tool, b.arguments));
+    }
+    if (parts[1] === "projects" && parts[3] === "notes") {
+      if (!this.notes.agent_access) return this.json(403, { detail: "the project's notes are off for agents" });
+      return this.json(200, { ...this.notes, can_edit: false, updated_by: "frank" });
     }
     if (parts[1] === "inference" && parts[2] === "models") {
       return this.json(200, { object: "list", data: this.models.map((m) => ({ ...m, object: "model", owned_by: m.account_kind, account: crypto.randomUUID() })) });

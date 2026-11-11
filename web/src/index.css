@@ -637,3 +637,30 @@
   pointer-events: none;
   color: var(--color-muted-foreground);
 }
+
+/* Others in the notes (§15.3): their caret, its colour theirs, with their name over it; and what they've selected. */
+.notes-editor .collaboration-carets__caret {
+  position: relative;
+  margin-left: -1px;
+  margin-right: -1px;
+  border-left: 1px solid;
+  border-right: 1px solid;
+  word-break: normal;
+  pointer-events: none;
+}
+.notes-editor .collaboration-carets__label {
+  position: absolute;
+  top: -1.35em;
+  left: -1px;
+  padding: 0.05rem 0.3rem;
+  border-radius: 4px 4px 4px 0;
+  color: white;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  line-height: normal;
+  white-space: nowrap;
+  user-select: none;
+}
+.notes-editor .collaboration-carets__selection {
+  opacity: 0.25;
+}

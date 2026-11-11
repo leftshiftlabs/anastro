@@ -2250,13 +2250,36 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The project's shared notes (§15.3): one document its members keep. */
-        get: operations["get_project_notes"];
         /**
-         * Save the project's notes over `version`, the one they were edited from.
-         *     A save over notes someone saved since is a 409 of [`NOTES_CHANGED`].
+         * The project's members. Owners and admins of its org also act as its
+         *     owners without being listed.
+         *     The project's shared notes as Markdown (§15.3), and whether its agents
+         *     may read them. A thread's agent reads them only when they may.
          */
-        put: operations["save_project_notes"];
+        get: operations["get_project_notes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Let the project's agents read its notes, or not. */
+        patch: operations["update_project_notes"];
+        trace?: never;
+    };
+    "/v1/projects/{project}/notes/live": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The project's notes, live: a WebSocket speaking the y-websocket protocol
+         *     (binary frames). Editors' edits are kept and shared; a viewer's are
+         *     dropped.
+         */
+        get: operations["live_project_notes"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -4781,6 +4804,10 @@ export interface components {
             /** Format: date-time */
             registered_at: string;
         };
+        /** @description `PATCH /v1/projects/{project}/notes`. */
+        NotesSettings: {
+            agent_access: boolean;
+        };
         /** @description An OIDC sign-in, finished by the browser that started it. */
         OidcFinished: {
             name: string;
@@ -4951,21 +4978,19 @@ export interface components {
             org_id: string;
         };
         /**
-         * @description A project's shared notes (§15.3): one rich-text document, TipTap's
-         *     (ProseMirror's) JSON, that its members keep in the Notes tab.
+         * @description A project's shared notes (§15.3), as Markdown: what the project's agents
+         *     read when it lets them. People edit them live (`…/notes/live`).
          */
         ProjectNotes: {
-            /** @description The document; an empty one before the first save. */
-            content: Record<string, never>;
+            /** @description The project's agents may read them (off until someone turns it on). */
+            agent_access: boolean;
+            /** @description The caller may edit them, and decide `agent_access`: a project editor. */
+            can_edit?: boolean;
+            text: string;
             /** Format: date-time */
             updated_at?: string | null;
-            /** @description Who saved last, by name. */
+            /** @description Who edited last, by name. */
             updated_by?: string | null;
-            /**
-             * Format: int64
-             * @description Counts saves: 0 before the first.
-             */
-            version: number;
         };
         /** @description A repository a project uses (§19.1). */
         ProjectRepo: {
@@ -5253,14 +5278,6 @@ export interface components {
              *     is refused with 409. Without it the file is replaced.
              */
             expected_sha256?: string | null;
-        };
-        SaveProjectNotes: {
-            content: Record<string, never>;
-            /**
-             * Format: int64
-             * @description The version it was edited from; a save over a later one is a 409.
-             */
-            version: number;
         };
         /** @enum {string} */
         SaveStatus: "pending_approval" | "queued" | "saved" | "failed" | "rejected";
@@ -11109,6 +11126,15 @@ export interface operations {
                     "application/json": components["schemas"]["ProjectNotes"];
                 };
             };
+            /** @description A thread's agent, while the project keeps its notes from agents */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -11119,7 +11145,7 @@ export interface operations {
             };
         };
     };
-    save_project_notes: {
+    update_project_notes: {
         parameters: {
             query?: never;
             header?: never;
@@ -11130,7 +11156,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["SaveProjectNotes"];
+                "application/json": components["schemas"]["NotesSettings"];
             };
         };
         responses: {
@@ -11139,15 +11165,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ProjectNotes"];
-                };
-            };
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
+                    "application/json": components["schemas"]["NotesSettings"];
                 };
             };
             404: {
@@ -11158,17 +11176,27 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Someone saved since `version` */
-            409: {
+        };
+    };
+    live_project_notes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Switching to the WebSocket */
+            101: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
+                content?: never;
             };
-            /** @description Larger than 1 MiB */
-            413: {
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

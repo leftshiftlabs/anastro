@@ -24,6 +24,8 @@ pub use problem::ApiError;
 #[derive(Clone, Default)]
 pub struct AppState {
     pub db: Option<Db>,
+    /// The project notes this apid's editors have open, live (§15.3).
+    pub notes: Arc<cluster::notes_live::NotesHub>,
     /// The inference gateway's keys and caches (§17); None when inference
     /// isn't enabled.
     pub inference: Option<Arc<Inference>>,

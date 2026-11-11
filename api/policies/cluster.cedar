@@ -323,6 +323,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"get_project_notes", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
+@id("get_project_notes:thread:project:viewer")
+permit (principal is Thread, action == Action::"get_project_notes", resource)
+when { resource has project_viewer && principal in resource.project_viewer };
+
 @id("get_rebalance:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"get_rebalance", resource);
 
@@ -567,6 +571,10 @@ when { resource has project_viewer && principal in resource.project_viewer };
 permit (principal, action == Action::"list_threads", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
+@id("live_project_notes:project:viewer")
+permit (principal, action == Action::"live_project_notes", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
 @id("machine_diff:project:viewer")
 permit (principal, action == Action::"machine_diff", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
@@ -774,10 +782,6 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"save_machine_file", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
-@id("save_project_notes:project:editor")
-permit (principal, action == Action::"save_project_notes", resource)
-when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
-
 @id("search_threads:project:viewer")
 permit (principal, action == Action::"search_threads", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
@@ -940,6 +944,10 @@ when { principal is User || principal is ServiceAccount };
 @id("update_op_connection:org:member")
 permit (principal, action == Action::"update_op_connection", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_member && principal in resource.org_member };
+
+@id("update_project_notes:project:editor")
+permit (principal, action == Action::"update_project_notes", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 @id("update_thread:project:editor")
 permit (principal, action == Action::"update_thread", resource)

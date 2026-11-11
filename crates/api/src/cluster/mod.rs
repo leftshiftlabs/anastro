@@ -12,6 +12,8 @@ pub mod inference;
 pub mod integrations;
 mod machines;
 mod nodes;
+mod notes_doc;
+pub mod notes_live;
 mod oidc;
 mod orgs;
 mod passkeys;
@@ -70,6 +72,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(machines::router())
         .merge(threads::router())
         .merge(subagents::router())
+        .merge(notes_live::router())
         .merge(integrations::router())
 }
 

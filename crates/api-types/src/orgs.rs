@@ -96,28 +96,27 @@ pub struct Project {
     pub created_at: OffsetDateTime,
 }
 
-/// A project's shared notes (§15.3): one rich-text document, TipTap's
-/// (ProseMirror's) JSON, that its members keep in the Notes tab.
+/// A project's shared notes (§15.3), as Markdown: what the project's agents
+/// read when it lets them. People edit them live (`…/notes/live`).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ProjectNotes {
-    /// The document; an empty one before the first save.
-    #[schema(value_type = Object)]
-    pub content: serde_json::Value,
-    /// Counts saves: 0 before the first.
-    pub version: i64,
-    /// Who saved last, by name.
+    pub text: String,
+    /// The project's agents may read them (off until someone turns it on).
+    pub agent_access: bool,
+    /// The caller may edit them, and decide `agent_access`: a project editor.
+    #[serde(default)]
+    pub can_edit: bool,
+    /// Who edited last, by name.
     pub updated_by: Option<String>,
     #[serde(with = "time::serde::rfc3339::option")]
     #[schema(value_type = Option<String>, format = DateTime)]
     pub updated_at: Option<OffsetDateTime>,
 }
 
+/// `PATCH /v1/projects/{project}/notes`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct SaveProjectNotes {
-    #[schema(value_type = Object)]
-    pub content: serde_json::Value,
-    /// The version it was edited from; a save over a later one is a 409.
-    pub version: i64,
+pub struct NotesSettings {
+    pub agent_access: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

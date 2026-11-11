@@ -2463,6 +2463,40 @@ async fn a_threads_agent_starts_sub_agents_on_other_models_and_reads_their_answe
     assert_eq!(row(&parent)["subagent_waiting_on"], "approval");
     assert_eq!(row(&other)["subagent_waiting_on"], Value::Null);
 
+    // The project's notes: off for its agents until a person turns them on.
+    let notes = format!("/v1/projects/{p}/notes");
+    assert_eq!(
+        api.call(Method::GET, &notes, token.clone(), None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, _) = api
+        .call(
+            Method::PATCH,
+            &notes,
+            alice.clone(),
+            Some(json!({ "agent_access": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, read) = api.call(Method::GET, &notes, token.clone(), None).await;
+    assert_eq!(
+        (status, &read["agent_access"]),
+        (StatusCode::OK, &json!(true)),
+        "{read}"
+    );
+    assert_eq!(
+        api.call(
+            Method::PATCH,
+            &notes,
+            token.clone(),
+            Some(json!({ "agent_access": false }))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN,
+        "only people decide"
+    );
+
     // Nothing to do, or too deep: refused.
     let empty = json!({ "task": "  " });
     assert_eq!(

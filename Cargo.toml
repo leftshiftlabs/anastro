@@ -12,6 +12,7 @@ license = "Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+yrs = { version = "0.28", features = ["sync"] }
 anastro-agent-proto = { path = "crates/agent-proto" }
 anastro-agents-client = { path = "crates/agents-client" }
 anastro-api = { path = "crates/api" }

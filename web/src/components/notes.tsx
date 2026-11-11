@@ -1,29 +1,28 @@
 // A project's shared notes (§15.3): one rich-text document for everyone in
-// the project, in the panel's Notes tab, written as in Apple Notes: a title,
-// headings, lists and checklists, saved as you type. Each save is over the
-// version it was edited from; if someone saved meanwhile, you pick whose
-// stays rather than one being lost.
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+// the project, in the panel's Notes tab, written as in Apple Notes (a title,
+// headings, lists and checklists) and edited live: what each person types
+// shows for the others as they type it, with their cursor and name. The
+// document is Yjs (TipTap's collaboration extension), synced with apid over a
+// WebSocket; edits made while it's away sync when it's back. Whether the
+// project's agents may read them is a switch here, off until someone turns it on.
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import Collaboration from "@tiptap/extension-collaboration";
+import CollaborationCaret from "@tiptap/extension-collaboration-caret";
 import { TaskItem, TaskList } from "@tiptap/extension-list";
 import { Placeholder } from "@tiptap/extensions";
-import { EditorContent, type Editor, type JSONContent, useEditor, useEditorState } from "@tiptap/react";
+import { EditorContent, type Editor, useEditor, useEditorState } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import { Bold, Heading1, Heading2, Italic, List, ListChecks, ListOrdered, Pilcrow, Strikethrough, type LucideIcon } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api, ApiError, call, errorMessage } from "@/api/client";
-import { projectNotesQuery, projectsQuery } from "@/api/queries";
-import { ago } from "@/lib/format";
+import { useEffect, useState } from "react";
+import { WebsocketProvider } from "y-websocket";
+import * as Y from "yjs";
+import { api, call, errorMessage } from "@/api/client";
+import { projectNotesQuery, projectsQuery, whoamiQuery } from "@/api/queries";
 import { useUi } from "@/lib/store";
-import { Button } from "./ui/button";
+import { notify } from "./notices";
+import { Switch } from "./ui/switch";
 import { Toggle } from "./ui/toggle";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
-
-/** How long typing pauses before a save. */
-const SAVE_AFTER_MS = 700;
-/** How often others' saves are looked for while you aren't editing. */
-const POLL_MS = 10_000;
-
-const NOTES_CHANGED = "urn:anastro:problem:notes-changed";
 
 /** The project the notes are of: the one on screen, or outside any, the one you were last in (the shell keeps it). */
 export function useNotesProject() {
@@ -38,157 +37,111 @@ export function NotesPane() {
   return <Notes key={project.id} project={project.id} name={project.name} />;
 }
 
-type Status =
-  | { kind: "idle" }
-  | { kind: "saving" }
-  | { kind: "error"; message: string }
-  | { kind: "conflict"; by: string }
-  | { kind: "readonly" };
+/** A person's colour for their cursor, the same wherever they're seen. */
+export function colorOf(name: string): string {
+  let h = 0;
+  for (const c of name) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return `hsl(${h % 360} 70% 45%)`;
+}
+
+type Connection = "connecting" | "connected" | "disconnected";
+
+/** The document and its connection to apid, for as long as the notes are open. */
+function useLive(project: string) {
+  const [live] = useState(() => {
+    const doc = new Y.Doc();
+    const base = `${window.location.origin.replace(/^http/, "ws")}/v1/projects/${project}/notes`;
+    const provider = new WebsocketProvider(base, "live", doc);
+    return { doc, provider };
+  });
+  const [connection, setConnection] = useState<Connection>("connecting");
+  const [synced, setSynced] = useState(false);
+  const [here, setHere] = useState(1);
+  useEffect(() => {
+    const { provider, doc } = live;
+    const onStatus = ({ status }: { status: Connection }) => setConnection(status);
+    const onSync = (s: boolean) => setSynced(s);
+    const onPeers = () => setHere(Math.max(1, provider.awareness.getStates().size));
+    provider.on("status", onStatus);
+    provider.on("sync", onSync);
+    provider.awareness.on("change", onPeers);
+    return () => {
+      provider.off("status", onStatus);
+      provider.off("sync", onSync);
+      provider.awareness.off("change", onPeers);
+      provider.destroy();
+      doc.destroy();
+    };
+  }, [live]);
+  return { ...live, connection, synced, here };
+}
 
 function Notes({ project, name }: { project: string; name: string }) {
   const qc = useQueryClient();
-  const notes = useQuery({ ...projectNotesQuery(project), refetchInterval: POLL_MS });
-  // The version the editor's content was loaded from or last saved as; edits since then aren't saved yet.
-  const base = useRef<number | null>(null);
-  const dirty = useRef(false);
-  const edits = useRef(0);
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const [status, setStatus] = useState<Status>({ kind: "idle" });
-  const editorRef = useRef<Editor | null>(null);
+  const notes = useQuery(projectNotesQuery(project));
+  const me = useQuery(whoamiQuery).data;
+  const { doc, provider, connection, synced, here } = useLive(project);
+  const canEdit = notes.data?.can_edit ?? false;
+  const user = me && "name" in me ? String(me.name) : "Someone";
 
-  const save = useCallback(async () => {
-    const editor = editorRef.current;
-    if (!editor || base.current === null || !dirty.current) return;
-    clearTimeout(timer.current);
-    const at = edits.current;
-    setStatus({ kind: "saving" });
-    try {
-      const saved = await call(
-        api.PUT("/v1/projects/{project}/notes", {
-          params: { path: { project } },
-          body: { content: editor.getJSON() as never, version: base.current },
-        }),
-      );
-      base.current = saved.version;
-      if (edits.current === at) dirty.current = false;
-      qc.setQueryData(projectNotesQuery(project).queryKey, saved);
-      setStatus({ kind: "idle" });
-      // Typed on while it saved: save that too.
-      if (dirty.current) timer.current = setTimeout(() => void save(), SAVE_AFTER_MS);
-    } catch (e) {
-      if (e instanceof ApiError && e.type === NOTES_CHANGED) {
-        const latest = await qc.fetchQuery({ ...projectNotesQuery(project), staleTime: 0 }).catch(() => undefined);
-        setStatus({ kind: "conflict", by: latest?.updated_by ?? "Someone" });
-      } else if (e instanceof ApiError && e.status === 403) {
-        dirty.current = false;
-        editor.setEditable(false);
-        setStatus({ kind: "readonly" });
-      } else {
-        setStatus({ kind: "error", message: errorMessage(e) });
-        timer.current = setTimeout(() => void save(), 5_000);
-      }
-    }
-  }, [project, qc]);
-
-  const editor = useEditor({
-    extensions: [
-      StarterKit.configure({ heading: { levels: [1, 2, 3] } }),
-      TaskList,
-      TaskItem.configure({ nested: true }),
-      Placeholder.configure({ placeholder: "Jot something down…" }),
-    ],
-    editorProps: { attributes: { class: "notes-editor", "aria-label": `${name} notes` } },
-    onUpdate: () => {
-      if (base.current === null) return;
-      dirty.current = true;
-      edits.current += 1;
-      clearTimeout(timer.current);
-      timer.current = setTimeout(() => void save(), SAVE_AFTER_MS);
+  const editor = useEditor(
+    {
+      extensions: [
+        // Undo is the collaboration extension's: your own edits, not everyone's.
+        StarterKit.configure({ heading: { levels: [1, 2, 3] }, undoRedo: false }),
+        TaskList,
+        TaskItem.configure({ nested: true }),
+        Placeholder.configure({ placeholder: "Jot something down…" }),
+        Collaboration.configure({ document: doc }),
+        CollaborationCaret.configure({ provider, user: { name: user, color: colorOf(user) } }),
+      ],
+      editable: false,
+      editorProps: { attributes: { class: "notes-editor", "aria-label": `${name} notes` } },
     },
-  });
-  editorRef.current = editor;
-
-  // Load the notes, and others' saves while you aren't editing; your edits wait for a save or a choice.
-  const data = notes.data;
-  useEffect(() => {
-    if (!editor || !data || dirty.current || data.version === base.current) return;
-    editor.commands.setContent(data.content as JSONContent, { emitUpdate: false });
-    base.current = data.version;
-  }, [editor, data]);
-
-  // Leaving the project or the tab: what's typed is saved.
-  useEffect(
-    () => () => {
-      clearTimeout(timer.current);
-      void save();
-    },
-    [save],
+    [user],
   );
+  // Editable once it has the document, by editors.
+  useEffect(() => {
+    editor?.setEditable(canEdit && synced);
+  }, [editor, canEdit, synced]);
 
-  const keepMine = () => {
-    base.current = notes.data?.version ?? base.current;
-    dirty.current = true;
-    void save();
-  };
-  const takeTheirs = () => {
-    if (!editor || !notes.data) return;
-    dirty.current = false;
-    editor.commands.setContent(notes.data.content as JSONContent, { emitUpdate: false });
-    base.current = notes.data.version;
-    setStatus({ kind: "idle" });
-  };
+  const access = useMutation({
+    mutationFn: (on: boolean) =>
+      call(api.PATCH("/v1/projects/{project}/notes", { params: { path: { project } }, body: { agent_access: on } })),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: projectNotesQuery(project).queryKey }),
+    onError: (e) => notify(`Changing who reads the notes: ${errorMessage(e)}`),
+  });
 
   if (notes.isError) return <p className="p-4 text-sm text-destructive-foreground">{errorMessage(notes.error)}</p>;
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex min-h-9 shrink-0 items-center gap-2 border-b px-3">
-        {editor && status.kind !== "readonly" && <Toolbar editor={editor} />}
-        <span className="ml-auto truncate text-xs text-muted-foreground" aria-live="polite">
-          <SaveState status={status} updatedBy={notes.data?.updated_by} updatedAt={notes.data?.updated_at} loading={notes.isPending} />
+        {editor && canEdit && <Toolbar editor={editor} />}
+        <span className="ml-auto truncate text-xs text-muted-foreground" aria-live="polite" data-testid="notes-connection">
+          {connection === "connected"
+            ? here > 1
+              ? `Live · ${here} here`
+              : "Live"
+            : connection === "connecting"
+              ? "Connecting…"
+              : "Offline: your edits sync when it's back"}
+          {!canEdit && notes.isSuccess && " · read only"}
         </span>
       </div>
-      {status.kind === "conflict" && (
-        <div role="alert" className="flex shrink-0 flex-wrap items-center gap-2 border-b bg-warning/8 px-3 py-2 text-xs">
-          <span className="min-w-0 flex-1">{status.by} saved these notes while you were writing.</span>
-          <Button size="xs" variant="outline" onClick={takeTheirs}>
-            Use theirs
-          </Button>
-          <Button size="xs" onClick={keepMine}>
-            Keep mine
-          </Button>
-        </div>
-      )}
+      <div className="flex shrink-0 items-center gap-2 border-b px-3 py-1.5 text-xs text-muted-foreground">
+        <Switch
+          aria-label="Agents can read these notes"
+          checked={notes.data?.agent_access ?? false}
+          disabled={!canEdit || access.isPending}
+          onCheckedChange={(on) => access.mutate(on)}
+        />
+        <span>Agents can read these notes</span>
+      </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4" onClick={() => editor?.commands.focus()}>
-        {notes.isPending ? null : <EditorContent editor={editor} />}
+        <EditorContent editor={editor} />
       </div>
     </div>
   );
-}
-
-function SaveState({
-  status,
-  updatedBy,
-  updatedAt,
-  loading,
-}: {
-  status: Status;
-  updatedBy?: string | null;
-  updatedAt?: string | null;
-  loading: boolean;
-}) {
-  if (loading) return "Loading…";
-  switch (status.kind) {
-    case "saving":
-      return "Saving…";
-    case "error":
-      return `Not saved: ${status.message}. Trying again…`;
-    case "readonly":
-      return "Read only: editors of the project change them";
-    case "conflict":
-      return "Not saved";
-    case "idle":
-      return updatedAt ? `Saved · ${updatedBy ? `${updatedBy}, ` : ""}${ago(updatedAt)}` : "Shared with the project";
-  }
 }
 
 type Tool = { label: string; icon: LucideIcon; active: (e: Editor) => boolean; run: (e: Editor) => void };

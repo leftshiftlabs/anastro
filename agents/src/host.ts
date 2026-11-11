@@ -42,6 +42,7 @@ import { listTools, MCP_TOOLS_TTL_MS, mcpTools, toolsKey } from "./mcp";
 import { answer, BadAnswer, pendingQuestions, QuestionConflict, questionTools, QuestionsDoc, type Question, type QuestionsState } from "./questions";
 import { machineTools, MACHINES_PROMPT, type ThreadInfo, type ToolDeps } from "./tools";
 import { pullRequestTools } from "./pulls";
+import { notesTools } from "./notes";
 import { subagentTools, SUBAGENTS_PROMPT } from "./subagents";
 import { todoTools, TodosDoc, type Todos, type TodosState } from "./todos";
 
@@ -319,6 +320,7 @@ export class Host {
     registry.install(todoTools());
     registry.install(pullRequestTools(deps));
     registry.install(subagentTools(deps));
+    registry.install(notesTools(deps));
     registry.install(
       defineExtension({ name: "anastro", sections: [section("anastro", () => `${MACHINES_PROMPT}\n\n${SUBAGENTS_PROMPT}`, { tag: false })] }),
     );
