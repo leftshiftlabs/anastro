@@ -1001,7 +1001,7 @@ pub async fn audit_events(db: &Db, f: &AuditFilter) -> Result<Vec<Event>, sqlx::
     sqlx::query_as(
         "select id, type, subject, payload, created_at from core.events \
          where (type = 'audit.request' or split_part(type, '.', 1) in \
-                ('org', 'project', 'service_account', 'device', 'user')) \
+                ('org', 'project', 'service_account', 'device', 'user', 'secret')) \
          and ($1::uuid is null or payload->>'org' = $1::text) \
          and ($2::uuid is null or payload->>'project' = $2::text) \
          and ($3::text is null or subject = $3 or payload->>'by' = $3) \

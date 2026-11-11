@@ -215,7 +215,8 @@
       "$ref": "#/$defs/Secrets",
       "default": {
         "unseal": [],
-        "recipients": []
+        "recipients": [],
+        "store": true
       }
     },
     "observability": {
@@ -1486,6 +1487,11 @@
             "type": "string"
           },
           "default": []
+        },
+        "store": {
+          "description": "The cluster secret store (§8.2): each control-plane node with the KEK\n(`secrets/kek`) runs `secretd`, and `anastroctl secret store` reaches it.",
+          "type": "boolean",
+          "default": true
         }
       },
       "additionalProperties": false

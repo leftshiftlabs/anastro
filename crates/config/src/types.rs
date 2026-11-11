@@ -951,13 +951,27 @@ pub struct Git {
     pub enforce_branch_prefix: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Secrets {
     #[serde(default)]
     pub unseal: Vec<UnsealMethod>,
     #[serde(default)]
     pub recipients: Vec<String>,
+    /// The cluster secret store (§8.2): each control-plane node with the KEK
+    /// (`secrets/kek`) runs `secretd`, and `anastroctl secret store` reaches it.
+    #[serde(default = "yes")]
+    pub store: bool,
+}
+
+impl Default for Secrets {
+    fn default() -> Self {
+        Self {
+            unseal: Vec::new(),
+            recipients: Vec::new(),
+            store: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

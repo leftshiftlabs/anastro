@@ -12,8 +12,8 @@ use age::secrecy::ExposeSecret;
 use anastro_api_types::{SecretValues, SecretsStatus};
 use anastro_config::{
     DWFS_LEASE_SIGNING_KEY, DWFS_ROOT_KEY, INFERENCE, INTEGRATIONS_KEK, ONEPASSWORD_KEK,
-    POSTGRES_HA, RECOVERY_KEY, RECOVERY_PUBLIC_KEY, Repo, required_secrets, valid_secret_path,
-    wanted_secrets,
+    POSTGRES_HA, RECOVERY_KEY, RECOVERY_PUBLIC_KEY, Repo, SECRETS_KEK, required_secrets,
+    valid_secret_path, wanted_secrets,
 };
 use anastro_iroh_transport::Method;
 use anyhow::{Context as _, bail};
@@ -140,8 +140,10 @@ pub fn check_path(path: &str) -> anyhow::Result<()> {
 }
 
 /// Generate the cluster's own Postgres passwords, the DWFS keys (§13.10,
-/// §13.13), the inference keys (32 bytes, §17) and the integration keys
-/// (§19) and the recovery key (§18.3) that the bundle lacks. The
+/// §13.13), the inference keys (32 bytes, §17), the integration keys
+/// (§19), the recovery key (§18.3) and the cluster KEK (§8.2) that the
+/// bundle lacks. The KEK, like the DWFS root key, is kept here alone: lose
+/// the bundle and every secret in the cluster store is lost. The
 /// DWFS root key is bootstrap-class: without it every workspace is lost, so
 /// keep the bundle.
 pub fn init(bundle: &mut Bundle) -> anyhow::Result<Vec<&'static str>> {
@@ -160,7 +162,12 @@ pub fn init(bundle: &mut Bundle) -> anyhow::Result<Vec<&'static str>> {
         bundle.insert(path.into(), data_encoding::BASE64URL_NOPAD.encode(&bytes));
         added.push(path);
     }
-    for path in [DWFS_ROOT_KEY, DWFS_LEASE_SIGNING_KEY, RECOVERY_KEY] {
+    for path in [
+        DWFS_ROOT_KEY,
+        DWFS_LEASE_SIGNING_KEY,
+        RECOVERY_KEY,
+        SECRETS_KEK,
+    ] {
         if bundle.contains_key(path) {
             continue;
         }
@@ -266,7 +273,9 @@ mod tests {
     #[test]
     fn init_makes_a_recovery_key_that_signs() {
         let mut bundle = Bundle::new();
-        assert!(init(&mut bundle).unwrap().contains(&RECOVERY_KEY));
+        let added = init(&mut bundle).unwrap();
+        assert!(added.contains(&RECOVERY_KEY) && added.contains(&SECRETS_KEK));
+        assert_eq!(bundle[SECRETS_KEK].len(), 64, "32 bytes, hex");
         let key = recovery_key(&bundle[RECOVERY_KEY]).unwrap();
         let sig = key.sign(b"m");
         assert!(key.public().verify(b"m", &sig).is_ok());
