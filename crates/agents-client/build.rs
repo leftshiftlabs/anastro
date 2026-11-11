@@ -2,7 +2,7 @@
 //! type per component schema and one method per operation. Covers the subset
 //! of OpenAPI 3.1 that the sidecar's zod schemas produce: objects, string
 //! enums, arrays, refs, free-form objects, optional fields, path and query
-//! parameters, JSON bodies, and event streams.
+//! parameters, JSON bodies, event streams, and answers with no content.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -187,8 +187,11 @@ fn operation(
     }
     let ok = &op["responses"]["200"]["content"];
     let stream = ok.get("text/event-stream").is_some();
+    let empty = op["responses"]["200"].is_null();
     let ret = if stream {
         "reqwest::Response".to_owned()
+    } else if empty {
+        "()".to_owned()
     } else {
         rust_type(extra, &owner, "response", &ok["application/json"]["schema"])
     };
@@ -222,6 +225,8 @@ fn operation(
     }
     if stream {
         out.push_str("        check(req.send().await?).await\n    }\n");
+    } else if empty {
+        out.push_str("        check(req.send().await?).await?;\n        Ok(())\n    }\n");
     } else {
         out.push_str("        Ok(check(req.send().await?).await?.json().await?)\n    }\n");
     }

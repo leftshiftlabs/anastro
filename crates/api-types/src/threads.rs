@@ -450,6 +450,17 @@ pub struct RolledBack {
     pub stopped: Vec<Uuid>,
 }
 
+/// A deleted thread, and what became of the machines attached to it.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DeletedThread {
+    pub id: Uuid,
+    /// Let go and left as they were, in the project: a running one keeps
+    /// running until it's idle (§14.2).
+    pub detached: Vec<Uuid>,
+    /// Destroyed, as `destroy_machines` asked.
+    pub destroyed: Vec<Uuid>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Fork {
     pub at_entry: i64,

@@ -8631,6 +8631,69 @@
           "project:viewer"
         ]
       },
+      "delete": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "Delete a thread (§14.12): its work stops and its tokens are revoked; the\nmachines attached to it are detached and keep running, or with\n`destroy_machines` destroyed; it leaves every list, its log and\ncheckpoint links go, and threads forked from it go on as they were.",
+        "operationId": "delete_thread",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "destroy_machines",
+            "in": "query",
+            "description": "Destroy the machines attached to it rather than detach them.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletedThread"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      },
       "patch": {
         "tags": [
           "threads"
@@ -11418,6 +11481,37 @@
           "approve",
           "deny"
         ]
+      },
+      "DeletedThread": {
+        "type": "object",
+        "description": "A deleted thread, and what became of the machines attached to it.",
+        "required": [
+          "id",
+          "detached",
+          "destroyed"
+        ],
+        "properties": {
+          "destroyed": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Destroyed, as `destroy_machines` asked."
+          },
+          "detached": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Let go and left as they were, in the project: a running one keeps\nrunning until it's idle (§14.2)."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
       },
       "DesiredMachineState": {
         "type": "string",

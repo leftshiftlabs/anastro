@@ -12,7 +12,7 @@ use anastro_api_types::Problem;
 use anastro_api_types::inference::Effort;
 use anastro_api_types::threads::{
     AnswerQuestion, Approval, ApprovalStatus, Attachment, AttachmentName, Branch, CompactThread,
-    CreateThread, DecideApproval, Decision, EditQueued, Fork, Forked, ImplementPlan,
+    CreateThread, DecideApproval, Decision, DeletedThread, EditQueued, Fork, Forked, ImplementPlan,
     InteractionMode, MachineAction, MachineAtEntry, ProposedPlan, Question, QuestionItem,
     QuestionOption, QuestionStatus, QueuedMessage, Rollback, RolledBack, SendMessage, Steer,
     SteerMode, Submitted, Thread, ThreadAccess, ThreadDefaults, ThreadDetail, ThreadEntries,
@@ -41,7 +41,7 @@ pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(create_thread, list_threads))
         .routes(routes!(thread_defaults))
-        .routes(routes!(get_thread, update_thread))
+        .routes(routes!(get_thread, update_thread, delete_thread))
         .routes(routes!(archive_thread))
         .routes(routes!(send_message))
         .routes(routes!(steer_thread))
@@ -876,6 +876,79 @@ async fn archive_thread(
         .await?
         .expect("archived, not deleted");
     Ok(Json(detail(&t, Some(live))))
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct DeleteQuery {
+    /// Destroy the machines attached to it rather than detach them.
+    #[serde(default)]
+    destroy_machines: bool,
+}
+
+/// Delete a thread (§14.12): its work stops and its tokens are revoked; the
+/// machines attached to it are detached and keep running, or with
+/// `destroy_machines` destroyed; it leaves every list, its log and
+/// checkpoint links go, and threads forked from it go on as they were.
+#[utoipa::path(
+    delete,
+    path = "/v1/threads/{id}",
+    tag = "threads",
+    operation_id = "delete_thread",
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
+    params(("id" = Uuid, Path), DeleteQuery),
+    responses(
+        (status = 200, body = DeletedThread),
+        (status = 404, body = Problem),
+        (status = 503, body = Problem),
+    )
+)]
+async fn delete_thread(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Query(q): Query<DeleteQuery>,
+) -> Result<Json<DeletedThread>, ApiError> {
+    let (t, user) = thread_for(&state, &principal, id).await?;
+    let db = db(&state)?;
+    let actor = principal.subject();
+    // The sidecar first: nothing of the thread's runs on its machines once they're let go.
+    sidecar(&state)?
+        .client
+        .delete_thread(&id)
+        .await
+        .map_err(from_agents)?;
+    let attached = db_machines::list(
+        db,
+        &db_machines::Filter {
+            projects: vec![t.project_id],
+            thread: Some(id),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let (mut detached, mut destroyed) = (Vec::new(), Vec::new());
+    for m in attached.iter().filter(|m| m.desired_state != "destroyed") {
+        if q.destroy_machines {
+            if m.desired_state == "running" {
+                machines::final_checkpoint(&state, m, None).await;
+            }
+            db_machines::request(db, m.id, db_machines::Request::Destroy, &actor).await?;
+            destroyed.push(m.id);
+        } else {
+            db_machines::detach(db, m.id, &actor).await?;
+            detached.push(m.id);
+        }
+    }
+    db_threads::delete(db, id, user).await?;
+    Ok(Json(DeletedThread {
+        id,
+        detached,
+        destroyed,
+    }))
 }
 
 /// Send a message. It starts work if the thread is idle, and otherwise

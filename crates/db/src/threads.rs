@@ -193,6 +193,29 @@ pub async fn archive(db: &Db, id: Uuid, by: Uuid) -> Result<bool, sqlx::Error> {
     Ok(done)
 }
 
+/// Delete a thread: its tokens and checkpoint links go with it, and threads
+/// forked from it forget where they came from. The event keeps what it was.
+pub async fn delete(db: &Db, id: Uuid, by: Uuid) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let row: Option<(Uuid, String)> =
+        sqlx::query_as("delete from threads.threads where id = $1 returning project_id, title")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let Some((project, title)) = &row {
+        emit_event(
+            &mut *tx,
+            "thread.deleted",
+            &format!("thread:{id}"),
+            serde_json::json!({ "project": project, "title": title, "by": by }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(row.is_some())
+}
+
 /// Rename a thread. False if it's archived (or gone).
 pub async fn rename(db: &Db, id: Uuid, title: &str, by: Uuid) -> Result<bool, sqlx::Error> {
     let mut conn = db.write().await?;

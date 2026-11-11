@@ -112,6 +112,11 @@ async fn sidecar(fake: Shared) -> String {
                         Json(json!({"title": "Not Found", "status": 404, "detail": "no thread"})),
                     )),
                 }
+            })
+            .delete(|State(f): State<Shared>, Path(id): Path<Uuid>| async move {
+                record(&f, "delete", json!(id));
+                f.lock().unwrap().threads.remove(&id);
+                StatusCode::NO_CONTENT
             }),
         )
         .route(
@@ -1286,6 +1291,167 @@ async fn editors_rename_threads_and_it_is_recorded(pool: PgPool) {
         )
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn editors_delete_threads_detaching_or_destroying_their_machines(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (vic, vic_id) = person(&pool, "vic").await;
+    let p = project(&pool, &[(alice_id, "editor"), (vic_id, "viewer")]).await;
+    let new_thread = |title: &'static str| {
+        let (api, alice) = (&api, alice.clone());
+        async move {
+            let (_, body) = api
+                .call(
+                    Method::POST,
+                    "/v1/threads",
+                    alice,
+                    Some(json!({ "project": p, "title": title })),
+                )
+                .await;
+            body["thread"]["id"]
+                .as_str()
+                .unwrap()
+                .parse::<Uuid>()
+                .unwrap()
+        }
+    };
+    let machine = |thread: Uuid, name: &'static str| {
+        let (api, alice) = (&api, alice.clone());
+        async move {
+            let (status, m) = api
+                .call(
+                    Method::POST,
+                    "/v1/machines",
+                    alice,
+                    Some(json!({ "project": p, "name": name, "thread": thread })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{m}");
+            m["id"].as_str().unwrap().parse::<Uuid>().unwrap()
+        }
+    };
+    let parent = new_thread("Parent").await;
+    let fork = new_thread("Fork").await;
+    sqlx::query("update threads.threads set forked_from = $1, forked_at_entry = 5 where id = $2")
+        .bind(parent)
+        .bind(fork)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (a, b) = (machine(parent, "a").await, machine(parent, "b").await);
+    let s = snapshot(&pool, "s1").await;
+    let mut conn = pool.acquire().await.unwrap();
+    anastro_db::threads::link_checkpoint(&mut conn, parent, 1, 3, a, &s)
+        .await
+        .unwrap();
+    anastro_db::threads::mint_token(&Db::from(pool.clone()), parent)
+        .await
+        .unwrap();
+
+    let path = format!("/v1/threads/{parent}");
+    assert_eq!(
+        api.call(Method::DELETE, &path, vic.clone(), None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, deleted) = api.call(Method::DELETE, &path, alice.clone(), None).await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted["id"], json!(parent));
+    let mut detached: Vec<Uuid> = serde_json::from_value(deleted["detached"].clone()).unwrap();
+    detached.sort();
+    let mut both = vec![a, b];
+    both.sort();
+    assert_eq!(detached, both);
+    assert_eq!(deleted["destroyed"], json!([]));
+    assert_eq!(api.calls("delete"), [json!(parent)]);
+
+    // Gone from every list, with its tokens and links; its machines stay in the project, free.
+    assert_eq!(
+        api.call(Method::GET, &path, alice.clone(), None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        api.call(Method::DELETE, &path, alice.clone(), None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, list) = api
+        .call(
+            Method::GET,
+            &format!("/v1/threads?project={p}&archived=true"),
+            alice.clone(),
+            None,
+        )
+        .await;
+    let ids: Vec<&Value> = list.as_array().unwrap().iter().map(|t| &t["id"]).collect();
+    assert_eq!(ids, [&json!(fork)]);
+    for (table, column) in [
+        ("threads.tokens", "thread_id"),
+        ("threads.checkpoint_links", "thread_id"),
+    ] {
+        let (n,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "select count(*) from {table} where {column} = $1"
+        )))
+        .bind(parent)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(n, 0, "{table}");
+    }
+    let (_, m) = api
+        .call(
+            Method::GET,
+            &format!("/v1/machines/{a}"),
+            alice.clone(),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (m["thread"].clone(), m["desired_state"].clone()),
+        (Value::Null, json!("running"))
+    );
+    // The fork goes on, not knowing where it came from.
+    let (status, got) = api
+        .call(
+            Method::GET,
+            &format!("/v1/threads/{fork}"),
+            alice.clone(),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(got["thread"]["forked_from"], Value::Null);
+    let (event,): (Value,) = sqlx::query_as(
+        "select payload from core.events where type = 'thread.deleted' and subject = $1",
+    )
+    .bind(format!("thread:{parent}"))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        event,
+        json!({ "project": p, "title": "Parent", "by": alice_id })
+    );
+
+    // Or its machines go with it.
+    let c = machine(fork, "c").await;
+    let (status, deleted) = api
+        .call(
+            Method::DELETE,
+            &format!("/v1/threads/{fork}?destroy_machines=true"),
+            alice.clone(),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(
+        (deleted["detached"].clone(), deleted["destroyed"].clone()),
+        (json!([]), json!([c]))
+    );
+    let (_, m) = api
+        .call(Method::GET, &format!("/v1/machines/{c}"), alice, None)
+        .await;
+    assert_eq!(m["desired_state"], "destroyed");
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]

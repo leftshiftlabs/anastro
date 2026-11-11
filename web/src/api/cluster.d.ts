@@ -2543,7 +2543,13 @@ export interface paths {
         get: operations["get_thread"];
         put?: never;
         post?: never;
-        delete?: never;
+        /**
+         * Delete a thread (§14.12): its work stops and its tokens are revoked; the
+         *     machines attached to it are detached and keep running, or with
+         *     `destroy_machines` destroyed; it leaves every list, its log and
+         *     checkpoint links go, and threads forked from it go on as they were.
+         */
+        delete: operations["delete_thread"];
         options?: never;
         head?: never;
         /**
@@ -3422,6 +3428,18 @@ export interface components {
         };
         /** @enum {string} */
         Decision: "approve" | "deny";
+        /** @description A deleted thread, and what became of the machines attached to it. */
+        DeletedThread: {
+            /** @description Destroyed, as `destroy_machines` asked. */
+            destroyed: string[];
+            /**
+             * @description Let go and left as they were, in the project: a running one keeps
+             *     running until it's idle (§14.2).
+             */
+            detached: string[];
+            /** Format: uuid */
+            id: string;
+        };
         /** @enum {string} */
         DesiredMachineState: "running" | "stopped" | "destroyed";
         Device: {
@@ -10814,6 +10832,46 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_thread: {
+        parameters: {
+            query?: {
+                /** @description Destroy the machines attached to it rather than detach them. */
+                destroy_machines?: boolean;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeletedThread"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
