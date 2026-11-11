@@ -444,12 +444,25 @@
             "items": {
               "$ref": "#/components/schemas/AgentsAttachment"
             }
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "Compact the context first; the message waits for the summary"
           }
         },
         "required": [
           "message",
           "mode"
         ]
+      },
+      "AgentsCompact": {
+        "type": "object",
+        "properties": {
+          "instructions": {
+            "type": "string",
+            "description": "What the summary should keep"
+          }
+        }
       },
       "AgentsDecision": {
         "type": "object",
@@ -1017,6 +1030,88 @@
             "in": "path"
           }
         ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsThreadState"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such thread",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicts with the thread's state",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/threads/{id}/compact": {
+      "post": {
+        "operationId": "compact",
+        "summary": "Summarize the older context; placed at once when idle, else at the next turn boundary",
+        "tags": [
+          "threads"
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentsCompact"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "OK",

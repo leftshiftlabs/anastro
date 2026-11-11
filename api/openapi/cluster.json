@@ -8904,6 +8904,73 @@
         ]
       }
     },
+    "/v1/threads/{id}/compact": {
+      "post": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "Compact the thread's context (§14.6): the older entries are summarized\nwhile the thread goes on, and the summary takes their place at once when\nit's idle, else at the next turn boundary. The log keeps them.",
+        "operationId": "compact_thread",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompactThread"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The thread is archived",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
     "/v1/threads/{id}/entries": {
       "get": {
         "tags": [
@@ -10752,6 +10819,19 @@
           "verified",
           "unsigned"
         ]
+      },
+      "CompactThread": {
+        "type": "object",
+        "description": "`POST /v1/threads/{id}/compact` (§14.6).",
+        "properties": {
+          "instructions": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the summary should keep."
+          }
+        }
       },
       "CompleteWebLogin": {
         "type": "object",
@@ -14649,6 +14729,10 @@
             "items": {
               "$ref": "#/components/schemas/Attachment"
             }
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "Compact the thread's context first (§14.6): the message waits for\nthe summary."
           },
           "effort": {
             "oneOf": [

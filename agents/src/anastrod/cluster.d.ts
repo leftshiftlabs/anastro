@@ -2609,6 +2609,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/threads/{id}/compact": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Compact the thread's context (§14.6): the older entries are summarized
+         *     while the thread goes on, and the summary takes their place at once when
+         *     it's idle, else at the next turn boundary. The log keeps them.
+         */
+        post: operations["compact_thread"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/threads/{id}/entries": {
         parameters: {
             query?: never;
@@ -3198,6 +3219,11 @@ export interface components {
         };
         /** @enum {string} */
         CommitSigning: "verified" | "unsigned";
+        /** @description `POST /v1/threads/{id}/compact` (§14.6). */
+        CompactThread: {
+            /** @description What the summary should keep. */
+            instructions?: string | null;
+        };
         CompleteWebLogin: {
             secret: string;
         };
@@ -4594,6 +4620,11 @@ export interface components {
         };
         SendMessage: {
             attachments?: components["schemas"]["Attachment"][];
+            /**
+             * @description Compact the thread's context first (§14.6): the message waits for
+             *     the summary.
+             */
+            compact?: boolean;
             effort?: components["schemas"]["Effort"] | null;
             /** @description Switch the thread's fast mode on or off, the same way. */
             fast?: boolean | null;
@@ -10870,6 +10901,48 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    compact_thread: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CompactThread"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadDetail"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The thread is archived */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

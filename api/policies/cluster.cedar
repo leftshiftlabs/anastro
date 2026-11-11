@@ -73,6 +73,10 @@ permit (principal, action == Action::"cloudflare_access_sign_in", resource);
 @id("cluster_audit:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"cluster_audit", resource);
 
+@id("compact_thread:project:editor")
+permit (principal, action == Action::"compact_thread", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("complete_web_login:public")
 permit (principal, action == Action::"complete_web_login", resource);
 

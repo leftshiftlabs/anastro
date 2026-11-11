@@ -54,6 +54,9 @@ import { cn } from "@/lib/utils";
 /** A rollback waiting for you to confirm it; `edit`, the message of yours to put back in the composer. */
 type Undo = { entry: number; edit?: Extract<Row, { kind: "user" }> };
 
+/** How full the context is when sending offers to compact it first. */
+const NEARLY_FULL = 0.75;
+
 const busy = (s: ThreadDetail["thread"]["status"]) => s === "running" || s === "waiting" || s === "starting";
 
 export function ThreadView({ projectId, threadId }: { projectId: string; threadId: string }) {
@@ -223,7 +226,12 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     };
     const out =
       m.mode === "send"
-        ? call(api.POST("/v1/threads/{id}/messages", { params: { path }, body: { message: m.text, request_id, ...extra } }))
+        ? call(
+            api.POST("/v1/threads/{id}/messages", {
+              params: { path },
+              body: { message: m.text, request_id, ...extra, ...(m.compact ? { compact: true } : {}) },
+            }),
+          )
         : call(
             api.POST("/v1/threads/{id}/steer", {
               params: { path },
@@ -283,6 +291,11 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     },
     onError: (e: Error, body) => notify(`${body.access ? "Changing the access mode" : "Renaming the thread"}: ${e.message}`),
   });
+  const compact = useMutation({
+    mutationFn: () => call(api.POST("/v1/threads/{id}/compact", { params: { path: { id: threadId } }, body: {} })),
+    onSuccess: refresh,
+    onError: failed("Compacting"),
+  });
   const control = useMutation({
     mutationFn: (op: "abort" | "retry" | "archive"): Promise<unknown> => {
       const params = { params: { path: { id: threadId } } };
@@ -322,8 +335,16 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   const t = d.thread;
   const archived = t.status === "archived";
   // The meter shows once there's an answer to measure (T3 Code's context window snapshot).
-  const context: ContextUsage | undefined = raw.some((e) => e.kind === "pi.assistant")
-    ? { used: contextTokens(raw), max: capabilitiesOf(models.data?.data, model ?? t.model)?.context_window ?? null }
+  const usage: ContextUsage = { used: contextTokens(raw), max: capabilitiesOf(models.data?.data, model ?? t.model)?.context_window ?? null };
+  const compacting = !!live?.compactions?.length;
+  const context = raw.some((e) => e.kind === "pi.assistant")
+    ? {
+        usage,
+        onCompact: () => compact.mutate(),
+        compactDisabledReason: compacting ? "Compacting now" : compact.isPending ? "Starting the compaction" : null,
+        // Pi compacts on its own past the window less what it keeps in reserve; this is before that.
+        nearlyFull: !compacting && usage.used !== null && usage.max !== null && usage.used >= NEARLY_FULL * usage.max,
+      }
     : undefined;
   const latest = raw.reduce((max, e) => Math.max(max, e.id), 0);
   /** The entry before one: where editing a message rolls back to. */

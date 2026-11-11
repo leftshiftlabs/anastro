@@ -1,4 +1,4 @@
-import { CheckIcon, CornerUpRightIcon, FileIcon, ListPlusIcon, PaperclipIcon, PlayIcon, XIcon } from "lucide-react";
+import { CheckIcon, CornerUpRightIcon, FileIcon, ListPlusIcon, Minimize2Icon, PaperclipIcon, PlayIcon, XIcon } from "lucide-react";
 import { type ClipboardEvent, type DragEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   caretOnEdge,
@@ -18,6 +18,7 @@ import {
 import { addMention, MENTION_TYPE } from "@/lib/chat-context";
 import { type DraftFile, draftFiles, type StashEntry, useDrafts } from "@/lib/drafts";
 import type { Effort, Traits } from "@/lib/traits";
+import { fmt } from "@/lib/inference";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { notify } from "../notices";
@@ -34,7 +35,16 @@ export type SendMode = "send" | "steer" | "queue" | "interrupt";
 
 export type Attachment = DraftFile;
 
-export type Message = { text: string; attachments: Attachment[]; mode: SendMode; model?: string; effort?: Effort; fast?: boolean };
+/** `compact`: summarize the context before the message (T3 Code's compact and send). */
+export type Message = {
+  text: string;
+  attachments: Attachment[];
+  mode: SendMode;
+  model?: string;
+  effort?: Effort;
+  fast?: boolean;
+  compact?: boolean;
+};
 
 type Props = {
   /** Where the draft is kept while you're away (§15.1). */
@@ -50,8 +60,12 @@ type Props = {
   /** The effort and fast mode the next message asks for (T3 Code's traits). */
   traits?: Traits;
   onTraits?(traits: Traits): void;
-  /** How full the model's context is, for the meter by the send button (T3 Code's context window meter). */
-  context?: ContextUsage;
+  /**
+   * How full the model's context is, for the meter by the send button, and
+   * compacting it (T3 Code's context window meter). `nearlyFull`: sending
+   * compacts first, unless you keep the full history.
+   */
+  context?: { usage: ContextUsage; onCompact?(): void; compactDisabledReason?: string | null; nearlyFull?: boolean };
   onSend(message: Message): Promise<unknown>;
   onStop?(): void;
   /** More controls in the footer, after the model picker. */
@@ -263,6 +277,10 @@ export function Composer({
   if (lengthError !== null && promptLengthError(text) !== lengthError) setLengthError(promptLengthError(text));
 
   const sendable = (text.trim() !== "" || files.length > 0 || (editing?.attachments.length ?? 0) > 0) && !disabledReason;
+  // The thread whose next send keeps the full history.
+  const [keepFull, setKeepFull] = useState<string | null>(null);
+  const compactTokens = context?.nearlyFull && !running && !editing ? context.usage.used : null;
+  const compactsBeforeSend = compactTokens != null && keepFull !== draftKey;
   const submit = async (mode: SendMode) => {
     if (!sendable || sending) return;
     const tooLong = promptLengthError(text);
@@ -277,6 +295,7 @@ export function Composer({
       model: model ?? undefined,
       ...(traits?.effort ? { effort: traits.effort } : {}),
       ...(traits ? { fast: traits.fast } : {}),
+      ...(compactsBeforeSend && mode === "send" ? { compact: true } : {}),
     };
     setSending(true);
     setError(undefined);
@@ -405,7 +424,9 @@ export function Composer({
     : editing
       ? "Update queued message"
       : !running
-        ? "Send message"
+        ? compactsBeforeSend
+          ? "Compact and send"
+          : "Send message"
         : queueing
           ? "Queue message"
           : "Steer message";
@@ -571,7 +592,36 @@ export function Composer({
               {traits && onTraits && <TraitsPicker model={model ?? null} traits={traits} onTraits={onTraits} />}
               {footer}
               <div className="ml-auto flex items-center gap-2">
-                {context && <ContextMeter usage={context} />}
+                {context && (
+                  <ContextMeter usage={context.usage} onCompact={context.onCompact} compactDisabledReason={context.compactDisabledReason} />
+                )}
+                {compactTokens != null && !resume && (
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <button
+                          type="button"
+                          aria-pressed={compactsBeforeSend}
+                          aria-label={`Compact ${fmt(compactTokens)} tokens of history before sending`}
+                          onClick={() => setKeepFull(compactsBeforeSend ? draftKey : null)}
+                          className={cn(
+                            "flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-xs tabular-nums outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset [&_svg]:pointer-events-none [&_svg]:size-3.5",
+                            compactsBeforeSend ? "border-warning/40 text-warning-foreground hover:bg-warning/8" : "border-border text-muted-foreground hover:text-foreground",
+                          )}
+                        />
+                      }
+                    >
+                      <Minimize2Icon aria-hidden="true" />
+                      {compactsBeforeSend ? "Compact" : "Full"}
+                      <span>{fmt(compactTokens)}</span>
+                    </TooltipTrigger>
+                    <TooltipPopup>
+                      {compactsBeforeSend
+                        ? `Next send compacts ${fmt(compactTokens)} tokens first. Click to keep full history`
+                        : `Next send keeps all ${fmt(compactTokens)} tokens. Click to compact first`}
+                    </TooltipPopup>
+                  </Tooltip>
+                )}
                 {running && !sendable && onStop && !editing ? (
                   <Tooltip>
                     <TooltipTrigger
@@ -627,7 +677,9 @@ export function Composer({
                             ? "Update queued message (Enter)"
                             : running
                               ? `Enter to steer, ${isMac ? "⌘" : "Ctrl"}↵ to queue, ${isMac ? "⌥" : "Alt"}↵ to interrupt and steer`
-                              : "Send (Enter)")}
+                              : compactsBeforeSend
+                                ? `Summarize ${fmt(compactTokens!)} tokens of history, then send`
+                                : "Send (Enter)")}
                     </TooltipPopup>
                   </Tooltip>
                 )}

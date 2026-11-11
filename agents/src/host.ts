@@ -81,6 +81,8 @@ export type Submit = Settings & {
   mode: SteerMode;
   request_id?: string;
   attachments?: Attachment[];
+  /** Compact the context first: the message waits for the summary. */
+  compact?: boolean;
 };
 
 /** An edit of a queued message (§14.6); what's left out stays. */
@@ -635,6 +637,7 @@ export class Host {
     this.notArchived(row);
     const conversation = await this.conversation(session, row);
     await this.configure(session, row, conversation, req);
+    if (req.compact) await this.compacted(session, conversation);
     // Not waited for: a slow MCP server shouldn't hold the message up; the next model request sees what it installs.
     void this.refreshMcp(session).catch(() => undefined);
     // A follow-up may wait in the inbox: note what its queue entry shows first, under its request ID.
@@ -657,6 +660,26 @@ export class Host {
     if (req.mode === "interrupt") await this.interruptTools(session, row);
     session.lastBusy = Date.now();
     return { submission_id: submission.id };
+  }
+
+  /**
+   * Compact the thread's context (§14.6): Pi summarizes the older entries while the thread goes on, and places the
+   * summary at once when idle, else at the next turn boundary.
+   */
+  async compact(thread: string, req: { instructions?: string }): Promise<ThreadState> {
+    const { session, row } = await this.sessionOf(thread);
+    this.notArchived(row);
+    await (await this.conversation(session, row)).compact(req.instructions, context);
+    session.lastBusy = Date.now();
+    return this.refresh(session, thread);
+  }
+
+  /** Compact now and wait until the summary is in place (or there was nothing to summarize, or it failed). */
+  private async compacted(session: OpenSession, conversation: Conversation) {
+    const task = await conversation.compact(undefined, context);
+    const { outcome } = (await session.harness.waitForTask(task, context)).state;
+    if (outcome.status !== "completed" || outcome.result.submissionId === undefined) return;
+    await (await session.harness.submission(outcome.result.submissionId, context))?.wait(context);
   }
 
   /** Switch between supervised and full access: the thread's next tool call goes by it. Calls waiting on an approval still wait. */

@@ -17,6 +17,13 @@ use anastro_api_types::threads::{
     Steer, SteerMode, Submitted, Thread, ThreadAccess, ThreadDefaults, ThreadDetail, ThreadEntries,
     ThreadEntry, ThreadStatus, ThreadToken, UpdateThread,
 };
+use anastro_api_types::threads::{
+    Approval, ApprovalStatus, Attachment, AttachmentName, Branch, CompactThread, CreateThread,
+    DecideApproval, Decision, EditQueued, Fork, Forked, MachineAction, MachineAtEntry,
+    QueuedMessage, Rollback, RolledBack, SendMessage, Steer, SteerMode, Submitted, Thread,
+    ThreadAccess, ThreadDefaults, ThreadDetail, ThreadEntries, ThreadEntry, ThreadStatus,
+    ThreadToken, UpdateThread,
+};
 use anastro_db::machines as db_machines;
 use anastro_db::threads::{self as db_threads, NewThread};
 use axum::body::Body;
@@ -51,6 +58,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(rollback_thread))
         .routes(routes!(fork_thread))
         .routes(routes!(abort_thread))
+        .routes(routes!(compact_thread))
         .routes(routes!(retry_thread))
         .routes(routes!(take_over_thread))
         .routes(routes!(thread_entries))
@@ -835,6 +843,7 @@ async fn send_message(
         model: model_name(req.model)?,
         effort: req.effort,
         fast: req.fast,
+        compact: req.compact,
         request_id: req.request_id,
     };
     submit(&state, id, message, SteerMode::Queue).await
@@ -873,6 +882,7 @@ async fn steer_thread(
         model: model_name(req.model)?,
         effort: req.effort,
         fast: req.fast,
+        compact: false,
         request_id: req.request_id,
     };
     submit(&state, id, message, req.mode).await
@@ -885,6 +895,7 @@ struct Message {
     model: Option<String>,
     effort: Option<Effort>,
     fast: Option<bool>,
+    compact: bool,
     request_id: Option<String>,
 }
 
@@ -910,6 +921,7 @@ async fn submit(
                 model: message.model.clone(),
                 effort: message.effort.map(agents_effort),
                 fast: message.fast,
+                compact: message.compact.then_some(true),
                 attachments: message.attachments,
             },
         )
@@ -1364,6 +1376,46 @@ async fn abort_thread(
     let s = sidecar(&state)?
         .client
         .abort(&id)
+        .await
+        .map_err(from_agents)?;
+    Ok(Json(detail(&t, Some(s))))
+}
+
+/// Compact the thread's context (§14.6): the older entries are summarized
+/// while the thread goes on, and the summary takes their place at once when
+/// it's idle, else at the next turn boundary. The log keeps them.
+#[utoipa::path(
+    post,
+    path = "/v1/threads/{id}/compact",
+    tag = "threads",
+    operation_id = "compact_thread",
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
+    params(("id" = Uuid, Path)),
+    request_body = CompactThread,
+    responses(
+        (status = 200, body = ThreadDetail),
+        (status = 404, body = Problem),
+        (status = 409, description = "The thread is archived", body = Problem),
+    )
+)]
+async fn compact_thread(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<CompactThread>,
+) -> Result<Json<ThreadDetail>, ApiError> {
+    let (t, ..) = thread_for(&state, &principal, id).await?;
+    let s = sidecar(&state)?
+        .client
+        .compact(
+            &id,
+            &agents::Compact {
+                instructions: req.instructions,
+            },
+        )
         .await
         .map_err(from_agents)?;
     Ok(Json(detail(&t, Some(s))))

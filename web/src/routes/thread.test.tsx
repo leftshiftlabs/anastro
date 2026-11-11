@@ -703,6 +703,43 @@ test("the context meter shows how full the model's window is from the newest ans
   expect(await screen.findByRole("button", { name: "Context window 40% used" })).toBeInTheDocument();
 });
 
+test("a nearly full context compacts from the meter, or before the next message unless you keep it all", async () => {
+  const answer = {
+    role: "assistant",
+    content: [{ type: "text", text: "Found it" }],
+    usage: { input: 310_000, output: 10_000, cacheRead: 0, cacheWrite: 0 },
+  };
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/threads/:id": thread(),
+    "GET /v1/threads/:id/entries": { ...entries, entries: [{ conversation_id: 1, entry: { id: 5, kind: "pi.assistant", model: [answer] } }, ...entries.entries] },
+    "GET /v1/machines": [],
+    "GET /v1/inference/models": {
+      object: "list",
+      data: [{ object: "model", account: "a1", account_kind: "openai-api-key", owned_by: "work", id: "gpt-5", capabilities: { context_window: 400000, efforts: [] } }],
+    },
+    "POST /v1/threads/:id/compact": thread(),
+    "POST /v1/threads/:id/messages": { submission_id: 2 },
+  });
+  renderApp("/projects/p1/threads/t1");
+  fireEvent.click(await screen.findByRole("button", { name: "Context window 80% used" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Compact context" }));
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/compact")).toHaveLength(1));
+
+  const toggle = screen.getByRole("button", { name: "Compact 320k tokens of history before sending" });
+  expect(toggle).toHaveAttribute("aria-pressed", "true");
+  const box = screen.getByRole("textbox", { name: "Message" });
+  await userEvent.type(box, "go on{Enter}");
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/messages")).toHaveLength(1));
+  expect(api.find("POST", "/v1/threads/t1/messages")[0].body).toMatchObject({ message: "go on", compact: true });
+
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAttribute("aria-pressed", "false");
+  await userEvent.type(box, "keep it all{Enter}");
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/messages")).toHaveLength(2));
+  expect(api.find("POST", "/v1/threads/t1/messages")[1].body).not.toHaveProperty("compact");
+});
+
 test("with no running machine, shell blocks have nowhere to run", async () => {
   withShellBlock([machine({ state: "stopped" })]);
   renderApp("/projects/p1/threads/t1");

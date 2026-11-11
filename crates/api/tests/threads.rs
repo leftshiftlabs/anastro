@@ -114,6 +114,15 @@ async fn sidecar(fake: Shared) -> String {
             }),
         )
         .route(
+            "/threads/{id}/compact",
+            post(
+                |State(f): State<Shared>, Path(id): Path<Uuid>, Json(b): Json<Value>| async move {
+                    record(&f, "compact", b);
+                    Json(state_of(id, 1, &[]))
+                },
+            ),
+        )
+        .route(
             "/threads/{id}/archive",
             post(|State(f): State<Shared>, Path(id): Path<Uuid>| async move {
                 record(&f, "archive", Value::Null);
@@ -1009,6 +1018,51 @@ async fn messages_carry_the_effort_and_fast_mode_and_the_models_window(pool: PgP
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(api.calls("submit").len(), 2);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn editors_compact_a_threads_context(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (bob, bob_id) = person(&pool, "bob").await;
+    let p = project(&pool, &[(alice_id, "editor"), (bob_id, "viewer")]).await;
+    let (_, body) = api
+        .call(
+            Method::POST,
+            "/v1/threads",
+            alice.clone(),
+            Some(json!({ "project": p })),
+        )
+        .await;
+    let id = body["thread"]["id"].as_str().unwrap().to_owned();
+    let compact = format!("/v1/threads/{id}/compact");
+    let (status, _) = api.call(Method::POST, &compact, bob, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "viewers don't");
+    let (status, body) = api
+        .call(
+            Method::POST,
+            &compact,
+            alice.clone(),
+            Some(json!({ "instructions": "keep the test names" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        api.calls("compact"),
+        [json!({ "instructions": "keep the test names" })]
+    );
+
+    // Compact and send: the sidecar compacts before it admits the message.
+    let (status, _) = api
+        .call(
+            Method::POST,
+            &format!("/v1/threads/{id}/messages"),
+            alice,
+            Some(json!({ "message": "go on", "compact": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(api.calls("submit")[0]["compact"], true);
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]

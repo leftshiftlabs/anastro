@@ -525,6 +525,44 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     }
   });
 
+  it("compacts a thread's context on request, and before a message that asks for it", async () => {
+    const thread = crypto.randomUUID();
+    const h = host(
+      new FakeAnastrod(),
+      new Map([
+        [
+          thread,
+          [
+            fauxAssistantMessage("read it"),
+            fauxAssistantMessage("and that"),
+            fauxAssistantMessage("Summary: two long logs were read."),
+            fauxAssistantMessage("and the third"),
+            fauxAssistantMessage("Summary: three logs."),
+            fauxAssistantMessage("after the summary"),
+          ],
+        ],
+      ]),
+    );
+    // Long enough that there's something older than what compaction keeps.
+    const long = (name: string) => `${name}: a line of the log\n`.repeat(4_000);
+    const answers = (n: number) => until(async () => ((await kinds(h, thread)).filter((k) => k === "pi.assistant").length === n ? true : undefined), `${n} answers`);
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: long("one") });
+    await answers(1);
+    await h.submit(thread, { message: long("two"), mode: "queue" });
+    await answers(2);
+    await settled(h, thread);
+
+    await h.compact(thread, { instructions: "Keep the logs' names" });
+    await until(async () => ((await kinds(h, thread)).includes("pi.compaction") ? true : undefined), "a summary");
+    await h.submit(thread, { message: long("three"), mode: "queue" });
+    await answers(3);
+    await settled(h, thread);
+
+    await h.submit(thread, { message: "go on", mode: "queue", compact: true });
+    await settled(h, thread);
+    expect((await kinds(h, thread)).slice(-5)).toEqual(["pi.user", "pi.assistant", "pi.compaction", "pi.user", "pi.assistant"]);
+  }, 30_000);
+
   it("lists queued messages, withdraws them, and sends one now as a steer", async () => {
     const thread = crypto.randomUUID();
     const fake = new FakeAnastrod();

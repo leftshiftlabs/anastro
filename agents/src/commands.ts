@@ -10,6 +10,7 @@ export type Command =
   | { op: "submit"; thread: string; args: Parameters<Host["submit"]>[1] }
   | { op: "retry"; thread: string }
   | { op: "abort"; thread: string }
+  | { op: "compact"; thread: string; args: Parameters<Host["compact"]>[1] }
   | { op: "archive"; thread: string }
   | { op: "decide"; thread: string; approval: string; args: Parameters<Host["decide"]>[2] }
   | { op: "answer"; thread: string; question: string; args: Parameters<Host["answer"]>[2] }
@@ -29,6 +30,8 @@ export function run(host: Host, c: Command): Promise<unknown> {
       return host.submit(c.thread, c.args);
     case "retry":
       return host.retry(c.thread);
+    case "compact":
+      return host.compact(c.thread, c.args);
     case "abort":
       return host.abort(c.thread);
     case "archive":

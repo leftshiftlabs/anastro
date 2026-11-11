@@ -133,6 +133,7 @@ const Submit = z
     model: z.string().optional().openapi({ description: "Switch the thread to this model first" }),
     ...settings,
     attachments: z.array(Attachment).optional(),
+    compact: z.boolean().optional().openapi({ description: "Compact the context first; the message waits for the summary" }),
   })
   .openapi("AgentsSubmit");
 
@@ -163,6 +164,10 @@ const Rollback = z
 const Fork = z
   .object({ at_entry: z.number().int(), thread_id: z.string().uuid(), model: z.string().optional() })
   .openapi("AgentsFork");
+
+const Compact = z
+  .object({ instructions: z.string().optional().openapi({ description: "What the summary should keep" }) })
+  .openapi("AgentsCompact");
 
 const SetAccess = z.object({ access: z.enum(["supervised", "full"]) }).openapi("AgentsSetAccess");
 
@@ -282,6 +287,14 @@ const routes = {
   retry: post("/threads/{id}/retry", "retry", "Continue a run that ended without an answer", ThreadId, Submitted),
   abort: post("/threads/{id}/abort", "abort", "Stop the current work and withdraw queued input", ThreadId, State),
   archive: post("/threads/{id}/archive", "archive", "Stop the thread for good", ThreadId, State),
+  compact: postWith(
+    "/threads/{id}/compact",
+    "compact",
+    "Summarize the older context; placed at once when idle, else at the next turn boundary",
+    ThreadId,
+    Compact,
+    State,
+  ),
   decide: postWith(
     "/threads/{id}/approvals/{approval}",
     "decide",
@@ -426,6 +439,12 @@ export function createApp(host?: Host, commands?: Commands) {
   );
   app.openapi(routes.abort, async (c) =>
     c.json(stateOut((await dispatch.dispatch({ op: "abort", thread: c.req.valid("param").id })) as ThreadState), 200),
+  );
+  app.openapi(routes.compact, async (c) =>
+    c.json(
+      stateOut((await dispatch.dispatch({ op: "compact", thread: c.req.valid("param").id, args: c.req.valid("json") })) as ThreadState),
+      200,
+    ),
   );
   app.openapi(routes.archive, async (c) =>
     c.json(stateOut((await dispatch.dispatch({ op: "archive", thread: c.req.valid("param").id })) as ThreadState), 200),

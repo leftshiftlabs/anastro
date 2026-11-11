@@ -248,8 +248,19 @@ pub struct SendMessage {
     pub effort: Option<Effort>,
     /// Switch the thread's fast mode on or off, the same way.
     pub fast: Option<bool>,
+    /// Compact the thread's context first (§14.6): the message waits for
+    /// the summary.
+    #[serde(default)]
+    pub compact: bool,
     /// Retries with the same ID are admitted once.
     pub request_id: Option<String>,
+}
+
+/// `POST /v1/threads/{id}/compact` (§14.6).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct CompactThread {
+    /// What the summary should keep.
+    pub instructions: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
