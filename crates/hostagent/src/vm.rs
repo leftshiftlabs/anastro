@@ -1157,6 +1157,22 @@ impl Manager {
             .await
             .context("starting cloud-hypervisor")?;
         self.wait_for(api.socket(), &m.vm_unit()).await?;
+        // The socket's file is there once Cloud Hypervisor binds it, a moment
+        // before it listens: until it answers, a call is refused, and a
+        // restore that took that for an answer would boot the machine afresh.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match api.ping().await {
+                Ok(_) => break,
+                Err(e) if tokio::time::Instant::now() > deadline => {
+                    return Err(e.context("cloud-hypervisor didn't answer on its API socket"));
+                }
+                Err(_) if !self.supervisor.running(&m.vm_unit()).await => {
+                    bail!("{} exited before it answered", m.vm_unit());
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
         Ok(api)
     }
 
