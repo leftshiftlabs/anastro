@@ -70,6 +70,10 @@ pub enum GuestRequest {
     /// Flush every filesystem (`syncfs`), for checkpoints (§13.7). Answered by
     /// [`GuestEvent::Done`] once they're flushed.
     Sync,
+    /// Replace a file in the workspace, as a person's editor saves it:
+    /// answered by [`GuestEvent::Written`], or [`GuestEvent::Conflict`] if it
+    /// doesn't hold what `expected_sha256` says.
+    WriteFile(crate::WriteFile),
     /// Power off cleanly: answered by [`GuestEvent::Done`], then the VM exits.
     Shutdown,
 }
@@ -98,6 +102,12 @@ pub enum GuestEvent {
     },
     Exec(crate::ExecEvent),
     Done,
+    Written(crate::FileWritten),
+    /// The file changed since the writer read it: the SHA-256 of what it
+    /// holds now, null if it's gone.
+    Conflict {
+        sha256: Option<String>,
+    },
     Error {
         message: String,
     },

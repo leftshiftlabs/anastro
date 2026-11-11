@@ -28,6 +28,10 @@
 //!   guest flushes, then `dwfsd` seals and commits the workspace (§13.7),
 //!   answering [`Checkpointed`]. 409 for a machine without a workspace or
 //!   mount, or whose lease is fenced.
+//! - `PUT /v1/machines/{id}/files`: a [`WriteFile`]; the guest agent
+//!   replaces the file in `/workspace`, answering [`FileWritten`]. 409 if
+//!   it doesn't hold what `expected_sha256` says. Nothing is checkpointed:
+//!   `apid` asks for that next.
 //! - `POST /v1/fs/diff` and `POST /v1/fs/read`: `Fs.Diff` and reads of a
 //!   snapshot (§13.11), passed to `dwfsd` as they are
 //!   ([`anastro_agent_proto::dwfsd::DiffRequest`], `ReadRequest`), with
@@ -43,14 +47,15 @@ use std::sync::Arc;
 use anastro_agent_proto::dwfsd::{CheckpointMount, DiffRequest, ReadRequest};
 use anastro_agent_proto::guest::{GuestEvent, GuestRequest};
 use anastro_agent_proto::{
-    CheckpointRequest, Checkpointed, ExecAttach, ExecEvent, ExecRequest, ObservedState,
-    SignalRequest, terminal as frames,
+    CheckpointRequest, Checkpointed, ExecAttach, ExecEvent, ExecRequest, FileWritten,
+    ObservedState, SignalRequest, WriteFile, terminal as frames,
 };
 use axum::body::Body;
+use axum::extract::DefaultBodyLimit;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use bytes::Bytes;
 use hyper_util::rt::TokioIo;
@@ -69,6 +74,10 @@ pub fn router(manager: Arc<Manager>) -> Router {
         .route("/v1/machines/{id}/signal", post(signal))
         .route("/v1/machines/{id}/terminal", get(terminal))
         .route("/v1/machines/{id}/checkpoint", post(checkpoint))
+        .route(
+            "/v1/machines/{id}/files",
+            put(write_file).layer(DefaultBodyLimit::max(anastro_agent_proto::guest::MAX_FRAME)),
+        )
         .route("/v1/fs/diff", post(fs_diff))
         .route("/v1/fs/read", post(fs_read))
         .with_state(manager)
@@ -427,6 +436,34 @@ async fn checkpoint(
     Ok(Json(c))
 }
 
+/// How long the guest has to write a file.
+const GUEST_WRITE: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn write_file(
+    State(manager): State<Arc<Manager>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<WriteFile>,
+) -> Result<Json<FileWritten>, Problem> {
+    let m = running(&manager, id)?;
+    let written = guest::write_file(&m.vsock(), &req, GUEST_WRITE)
+        .await
+        .map_err(unreachable)?;
+    m.touch();
+    match written {
+        Ok(w) => {
+            tracing::info!(machine = %id, path = req.path, "file written");
+            Ok(Json(w))
+        }
+        Err(now) => Err(Problem(
+            StatusCode::CONFLICT,
+            match now {
+                Some(_) => format!("{} changed since it was read", req.path),
+                None => format!("{} is gone since it was read", req.path),
+            },
+        )),
+    }
+}
+
 fn dwfsd(manager: &Manager) -> Result<&crate::dwfsd::Dwfsd, Problem> {
     manager
         .dwfsd()
@@ -747,6 +784,52 @@ mod tests {
                 .map(|l| serde_json::from_str(l).unwrap())
                 .collect(),
         )
+    }
+
+    #[tokio::test]
+    async fn writes_files_through_the_guest() {
+        let h = host().await;
+        let id = Uuid::new_v4();
+        let (client, _ep, _router) = serve(h.manager.clone()).await;
+        let put = |content: &str, expected: Option<String>| {
+            let client = client.clone();
+            let body = serde_json::to_vec(&WriteFile {
+                path: "notes.md".into(),
+                content: data_encoding::BASE64.encode(content.as_bytes()),
+                expected_sha256: expected,
+            })
+            .unwrap();
+            async move {
+                let resp = client
+                    .request(Method::PUT, &format!("/v1/machines/{id}/files"), Some(body))
+                    .await
+                    .unwrap();
+                (resp.status(), resp.into_body().to_vec())
+            }
+        };
+        assert_eq!(put("x", None).await.0, StatusCode::NOT_FOUND);
+        let run = [desired(id, 1, DesiredState::Running, spec("box"))];
+        until(&h.manager, &run, |s| s[0].state == ObservedState::Running).await;
+
+        let (status, body) = put("first", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let first: FileWritten = serde_json::from_slice(&body).unwrap();
+        let file = guest::fake::workspace(&h.manager.get(id).unwrap().vsock()).join("notes.md");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
+
+        let (status, body) = put("second", Some(first.sha256.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        let second: FileWritten = serde_json::from_slice(&body).unwrap();
+        assert_ne!(second.sha256, first.sha256);
+        // Saved over a version that's gone: refused, and the file kept.
+        let (status, body) = put("stale", Some(first.sha256)).await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
     }
 
     #[tokio::test]

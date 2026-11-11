@@ -421,9 +421,11 @@ version = "0.1.0"
 dependencies = [
  "anastro-agent-proto",
  "anyhow",
+ "data-encoding",
  "pty-process",
  "rustix",
  "serde_json",
+ "sha2 0.10.9",
  "time",
  "tokio",
  "tokio-vsock",

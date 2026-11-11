@@ -8,6 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anastro_agent_proto::guest::{GuestEvent, GuestRequest, VSOCK_PORT};
+use anastro_agent_proto::{FileWritten, WriteFile};
 use anyhow::{Context, bail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -139,6 +140,31 @@ pub async fn sync(socket: &Path, timeout: Duration) -> anyhow::Result<()> {
     .with_context(|| format!("the guest didn't flush within {timeout:?}"))?
 }
 
+/// Replace a file in the guest's workspace (§13.11): what it wrote, or
+/// `Err` with the SHA-256 of what the file holds if that isn't
+/// `expected_sha256`.
+pub async fn write_file(
+    socket: &Path,
+    req: &WriteFile,
+    timeout: Duration,
+) -> anyhow::Result<Result<FileWritten, Option<String>>> {
+    tokio::time::timeout(timeout, async {
+        let mut stream = connect(socket).await?;
+        send(&mut stream, &GuestRequest::WriteFile(req.clone())).await?;
+        match recv(&mut stream).await? {
+            Some(GuestEvent::Written(w)) => Ok(Ok(w)),
+            Some(GuestEvent::Conflict { sha256 }) => Ok(Err(sha256)),
+            Some(GuestEvent::Error { message }) if message.starts_with("bad request") => {
+                bail!("the guest agent is too old to write files: restart the machine")
+            }
+            Some(GuestEvent::Error { message }) => bail!("{message}"),
+            other => bail!("the guest agent answered a write with {other:?}"),
+        }
+    })
+    .await
+    .with_context(|| format!("the guest didn't write within {timeout:?}"))?
+}
+
 /// Ask the guest to power off; returns once it has taken the request.
 pub async fn shutdown(socket: &Path) -> anyhow::Result<()> {
     let mut stream = tokio::time::timeout(Duration::from_secs(5), connect(socket)).await??;
@@ -212,6 +238,7 @@ pub mod fake {
     /// - `Terminal`: its environment as `K=V` lines, then echoes bytes back,
     ///   upper-cased.
     /// - Attaching, `Close`, `Sync`, `Signal`: as the real one.
+    /// - `WriteFile`: as the real one, in [`workspace`].
     ///
     /// The task's connections go with it, as a VM's do when it stops.
     pub fn serve(
@@ -222,6 +249,7 @@ pub mod fake {
         let listener = UnixListener::bind(socket).expect("bind fake vsock");
         let on_shutdown: Arc<dyn Fn() + Send + Sync> = Arc::new(on_shutdown);
         let sessions = sessions(socket);
+        let workspace = workspace(socket);
         tokio::spawn(async move {
             let mut conns = tokio::task::JoinSet::new();
             loop {
@@ -229,14 +257,25 @@ pub mod fake {
                     return;
                 };
                 while conns.try_join_next().is_some() {}
-                conns.spawn(handle(s, sessions.clone(), on_shutdown.clone()));
+                conns.spawn(handle(
+                    s,
+                    sessions.clone(),
+                    workspace.clone(),
+                    on_shutdown.clone(),
+                ));
             }
         })
+    }
+
+    /// Where the stand-in keeps its `/workspace`: beside its socket.
+    pub fn workspace(socket: &Path) -> std::path::PathBuf {
+        socket.with_file_name("fake-workspace")
     }
 
     async fn handle(
         mut s: UnixStream,
         sessions: Sessions,
+        workspace: std::path::PathBuf,
         on_shutdown: Arc<dyn Fn() + Send + Sync>,
     ) {
         let mut line = Vec::new();
@@ -365,6 +404,17 @@ pub mod fake {
             }
             GuestRequest::Sync => {
                 send(&mut w, &GuestEvent::Done).await.ok();
+            }
+            GuestRequest::WriteFile(req) => {
+                let _ = std::fs::create_dir_all(&workspace);
+                let answer = match anastro_guest::files::write(&workspace, &req) {
+                    Ok(anastro_guest::files::Outcome::Written(done)) => GuestEvent::Written(done),
+                    Ok(anastro_guest::files::Outcome::Conflict(sha256)) => {
+                        GuestEvent::Conflict { sha256 }
+                    }
+                    Err(e) => error(format!("writing {}: {e}", req.path)),
+                };
+                send(&mut w, &answer).await.ok();
             }
         }
     }

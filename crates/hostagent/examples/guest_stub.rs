@@ -151,7 +151,8 @@ fn main() {
         // Like a guest agent from before sessions (§9.6).
         GuestRequest::AttachExec { .. }
         | GuestRequest::AttachTerminal { .. }
-        | GuestRequest::Close { .. } => write(
+        | GuestRequest::Close { .. }
+        | GuestRequest::WriteFile(_) => write(
             &out,
             &GuestEvent::Error {
                 message: "bad request".into(),

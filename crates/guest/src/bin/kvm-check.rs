@@ -1,5 +1,5 @@
 //! Boots the guest image under Cloud Hypervisor and checks the agent end to
-//! end: exec, signals with §14.6's SIGINT-then-SIGKILL, terminals, sync, the
+//! end: exec, signals with §14.6's SIGINT-then-SIGKILL, terminals, sync, writes, the
 //! workspace, the writable root on the machine's disk, Nix, and shutdown. Run in
 //! the KVM test container by `just kvm-test`.
 
@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anastro_guest::agent_proto::ExecRequest;
-use anastro_guest::agent_proto::guest::GuestRequest;
+use anastro_guest::agent_proto::guest::{GuestEvent, GuestRequest};
 use anastro_guest::term::{WinSize, resize_sequence};
 use anastro_guest::testvm::{Conn, TestVm, VmConfig};
 use anyhow::{Context, bail, ensure};
@@ -246,6 +246,35 @@ async fn checks(vm: &TestVm, workspace: &std::path::Path) -> anyhow::Result<()> 
     let host = std::fs::read_to_string(workspace.join("synced.txt"))?;
     ensure!(host == "synced\n", "on the host: {host:?}");
     println!("ok sync; the workspace's writes are on the host");
+
+    let write = |content: &str, expected: Option<String>| {
+        GuestRequest::WriteFile(anastro_guest::agent_proto::WriteFile {
+            path: "sub/saved.txt".into(),
+            content: data_encoding::BASE64.encode(content.as_bytes()),
+            expected_sha256: expected,
+        })
+    };
+    let first = match vm.request(&write("saved\n", None)).await?.recv().await? {
+        Some(GuestEvent::Written(w)) => w,
+        other => bail!("write: {other:?}"),
+    };
+    let r = vm.exec(cmd("cat /workspace/sub/saved.txt")).await?;
+    ensure!(r.stdout == "saved\n", "{r:?}");
+    vm.exec(cmd("echo theirs > /workspace/sub/saved.txt"))
+        .await?;
+    match vm
+        .request(&write("mine\n", Some(first.sha256)))
+        .await?
+        .recv()
+        .await?
+    {
+        Some(GuestEvent::Conflict { sha256: Some(_) }) => {}
+        other => bail!("a stale write: {other:?}"),
+    }
+    vm.call(&GuestRequest::Sync).await?;
+    let host = std::fs::read_to_string(workspace.join("sub/saved.txt"))?;
+    ensure!(host == "theirs\n", "on the host: {host:?}");
+    println!("ok writing a file, and refusing a stale write");
 
     Ok(())
 }

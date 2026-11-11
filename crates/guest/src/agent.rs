@@ -153,6 +153,22 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                 Ok(()) => write_frame(&mut w, &GuestEvent::Done).await,
                 Err(e) => reply_error(&mut w, format!("syncfs: {e}")).await,
             },
+            GuestRequest::WriteFile(req) => {
+                let path = req.path.clone();
+                let out = tokio::task::spawn_blocking(move || {
+                    crate::files::write(Path::new(WORKSPACE), &req)
+                })
+                .await?;
+                match out {
+                    Ok(crate::files::Outcome::Written(done)) => {
+                        write_frame(&mut w, &GuestEvent::Written(done)).await
+                    }
+                    Ok(crate::files::Outcome::Conflict(sha256)) => {
+                        write_frame(&mut w, &GuestEvent::Conflict { sha256 }).await
+                    }
+                    Err(e) => reply_error(&mut w, format!("writing {path}: {e}")).await,
+                }
+            }
             GuestRequest::Shutdown => {
                 let _ = write_frame(&mut w, &GuestEvent::Done).await;
                 let _ = w.shutdown().await;

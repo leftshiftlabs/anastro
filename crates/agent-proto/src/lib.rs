@@ -363,6 +363,29 @@ pub struct Checkpointed {
     pub snapshot: String,
 }
 
+/// `PUT /v1/machines/{id}/files` on `anastro/host/1`: replace a file in the
+/// running machine's workspace (`/workspace` in the guest) through its guest
+/// agent, so the write takes the path a command's does and is in the next
+/// checkpoint (§13.11). Answered by [`FileWritten`]; 409 if the file doesn't
+/// hold what `expected_sha256` says.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WriteFile {
+    /// Relative to the workspace, without `..`.
+    pub path: String,
+    /// Base64.
+    pub content: String,
+    /// The SHA-256 (hex) of what the writer read: the write is refused if
+    /// the file holds anything else. Without it the file is replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileWritten {
+    /// The SHA-256 (hex) of what was written.
+    pub sha256: String,
+}
+
 /// What a terminal opened with a session prints, from the host agent to
 /// `apid` (§9.6): frames of a kind byte, a big-endian `u32` length and the
 /// payload. [`DATA`](terminal::DATA) is the terminal's output;
