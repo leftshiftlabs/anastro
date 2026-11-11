@@ -1,8 +1,12 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup } from "@testing-library/react";
+import { cleanup, configure } from "@testing-library/react";
 import { afterEach, vi } from "vitest";
 import { useDrafts } from "./lib/drafts";
 import { useUi } from "./lib/store";
+
+// The first test in a file waits on its lazy chunks (Pierre, the highlighter),
+// which under a full parallel run can take longer than the default second.
+configure({ asyncUtilTimeout: 5000 });
 
 afterEach(() => {
   cleanup();
