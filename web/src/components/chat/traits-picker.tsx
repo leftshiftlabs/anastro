@@ -18,10 +18,25 @@ export const TRAITS_SHORTCUT = `${MOD}${SHIFT}E`;
  * picker; ⌘⇧E opens it (T3 Code's composer.effort). Only what the model
  * takes is offered, and nothing shows for a model the gateway doesn't know.
  */
-export function TraitsPicker({ model, traits, onTraits }: { model: string | null; traits: Traits; onTraits(traits: Traits): void }) {
+export function TraitsPicker({
+  model,
+  traits,
+  onTraits,
+  open: openProp,
+  onOpenChange,
+}: {
+  model: string | null;
+  traits: Traits;
+  onTraits(traits: Traits): void;
+  /** Open from elsewhere too: the composer's `/effort`. */
+  open?: boolean;
+  onOpenChange?(open: boolean): void;
+}) {
   const models = useQuery(modelsQuery);
   const caps = capabilitiesOf(models.data?.data, model);
-  const [open, setOpen] = useState(false);
+  const [own, setOwn] = useState(false);
+  const open = openProp ?? own;
+  const setOpen = onOpenChange ?? setOwn;
   const shown = hasTraits(caps);
   useEffect(() => {
     if (!shown) return;
@@ -29,11 +44,11 @@ export function TraitsPicker({ model, traits, onTraits }: { model: string | null
       if (e.code !== "KeyE" || !mod(e) || !e.shiftKey || e.altKey || e.repeat) return;
       if (e.target instanceof Element && e.target.closest(".xterm, [data-command-palette]")) return;
       e.preventDefault();
-      setOpen((o) => !o);
+      setOpen(!open);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [shown]);
+  }, [shown, open, setOpen]);
   if (!caps || !shown) return null;
   const label = traitsLabel(caps, traits);
   const effort = shownEffort(caps, traits.effort);

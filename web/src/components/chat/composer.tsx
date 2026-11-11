@@ -1,3 +1,4 @@
+import { useQuery } from "@tanstack/react-query";
 import { CheckIcon, CornerUpRightIcon, FileIcon, ListPlusIcon, Minimize2Icon, PaperclipIcon, PlayIcon, XIcon } from "lucide-react";
 import {
   type ClipboardEvent,
@@ -28,9 +29,9 @@ import {
   timelinePageKey,
 } from "@/lib/composer";
 import { addMention, fileMention, MENTION_TYPE } from "@/lib/chat-context";
-import { detectTrigger, replaceRange, threadMention, threadUrl, type Trigger } from "@/lib/composer-menu";
+import { type Command, detectTrigger, replaceRange, threadMention, threadUrl, type Trigger } from "@/lib/composer-menu";
 import { type DraftFile, draftFiles, type StashEntry, useDrafts } from "@/lib/drafts";
-import type { Effort, Traits } from "@/lib/traits";
+import { capabilitiesOf, type Effort, hasTraits, type Traits } from "@/lib/traits";
 import { fmt } from "@/lib/inference";
 import { type InteractionMode, modeCommand } from "@/lib/plans";
 import { useUi } from "@/lib/store";
@@ -40,7 +41,7 @@ import { Spinner } from "../ui/spinner";
 import { ComposerMenu, type MenuItem, menuOptionId, useMenuItems } from "./composer-menu";
 import { DraftContextChips } from "./context-chips";
 import { ContextMeter, type ContextUsage } from "./context-meter";
-import { ModelPicker } from "./model-picker";
+import { ModelPicker, modelsQuery } from "./model-picker";
 import { TraitsPicker } from "./traits-picker";
 import { PlanFollowUpActions } from "./plan";
 import { StashBadge, StashMenu } from "./stash-menu";
@@ -113,6 +114,8 @@ type Props = {
    * the files of the thread's machine, the panel's when it shows one of them.
    */
   mentions?: { project?: string; thread?: string; machines?: readonly Machine[] };
+  /** `/new`: start another thread in the project. */
+  onNewThread?(): void;
 };
 
 const SIGIL: Record<Trigger["kind"], string> = { mention: "@", command: "/" };
@@ -238,6 +241,7 @@ export function Composer({
   onInteractionMode,
   planFollowUp,
   mentions,
+  onNewThread,
 }: Props) {
   const text = useUi((s) => s.drafts[draftKey] ?? "");
   const setDraft = useUi((s) => s.setDraft);
@@ -277,12 +281,41 @@ export function Composer({
   const searchable = mentions?.machines?.filter((m) => m.workspace && m.head) ?? [];
   const live =
     trigger && trigger.key === draftKey && !sending && text.slice(trigger.start, trigger.end) === SIGIL[trigger.kind] + trigger.query ? trigger : null;
-  const menuTrigger = live?.kind === "mention" && mentions ? live : null;
-  const menu = useMenuItems(menuTrigger, {
-    project: mentions?.project,
-    thread: mentions?.thread,
-    machine: searchable.find((m) => m.id === shownMachine) ?? searchable[0] ?? mentions?.machines?.[0],
-  });
+  const [modelOpen, setModelOpen] = useState(false);
+  const [traitsOpen, setTraitsOpen] = useState(false);
+  const models = useQuery({ ...modelsQuery, enabled: !!traits && !!onTraits });
+  const commands: Command[] = [
+    ...(onModel ? [{ id: "model" as const, description: "Switch response model for this thread" }] : []),
+    ...(traits && onTraits && hasTraits(capabilitiesOf(models.data?.data, model))
+      ? [{ id: "effort" as const, description: "Change how hard the model thinks, and fast mode" }]
+      : []),
+    ...(onInteractionMode && !editing
+      ? [
+          { id: "plan" as const, description: "Switch this thread into plan mode" },
+          { id: "default" as const, description: "Switch this thread back to normal build mode" },
+        ]
+      : []),
+    ...(context?.onCompact && !editing
+      ? [
+          {
+            id: "compact" as const,
+            description: context.compactDisabledReason ?? "Summarize the conversation so far to free up the model's context",
+            disabled: !!context.compactDisabledReason,
+          },
+        ]
+      : []),
+    ...(onNewThread && !editing ? [{ id: "new" as const, description: "Start a new thread in this project" }] : []),
+  ];
+  const menuTrigger = live && (live.kind === "mention" ? !!mentions : commands.length > 0) ? live : null;
+  const menu = useMenuItems(
+    menuTrigger,
+    {
+      project: mentions?.project,
+      thread: mentions?.thread,
+      machine: searchable.find((m) => m.id === shownMachine) ?? searchable[0] ?? mentions?.machines?.[0],
+    },
+    commands,
+  );
   const activeItem = menu.items.find((i) => i.id === highlighted) ?? menu.items[0];
 
   // Holding ⌘ turns the steer button into the queue one, as in T3 Code.
@@ -418,9 +451,26 @@ export function Composer({
     setDraft(draftKey, next);
   };
 
-  /** A mention picked from the menu takes the place of the `@` word, as a markdown link the agent reads. */
+  /**
+   * A mention picked from the menu takes the place of the `@` word, as a
+   * markdown link the agent reads; a command takes its word out and runs.
+   */
   const pick = (item: MenuItem) => {
     if (!menuTrigger) return;
+    if (item.type === "command") {
+      if (item.disabled) return;
+      const next = replaceRange(text, menuTrigger.start, menuTrigger.end, "");
+      setTrigger(null);
+      setHighlighted(null);
+      replace(next.text, next.cursor);
+      if (item.command === "model") return setModelOpen(true);
+      if (item.command === "effort") return setTraitsOpen(true);
+      if (item.command === "plan" || item.command === "default") onInteractionMode?.(item.command === "plan" ? "plan" : "build");
+      else if (item.command === "compact") context?.onCompact?.();
+      else if (item.command === "new") return onNewThread?.();
+      input.current?.focus();
+      return;
+    }
     const mention =
       item.type === "file" ? fileMention(item.path) : threadMention(item.label, threadUrl(window.location.origin, item.thread.project, item.thread.id));
     const next = replaceRange(text, menuTrigger.start, menuTrigger.end, `${mention} `);
@@ -738,8 +788,10 @@ export function Composer({
                 </TooltipTrigger>
                 <TooltipPopup>Attach files or images</TooltipPopup>
               </Tooltip>
-              {onModel && <ModelPicker model={model ?? null} onModel={onModel} />}
-              {traits && onTraits && <TraitsPicker model={model ?? null} traits={traits} onTraits={onTraits} />}
+              {onModel && <ModelPicker model={model ?? null} onModel={onModel} open={modelOpen} onOpenChange={setModelOpen} />}
+              {traits && onTraits && (
+                <TraitsPicker model={model ?? null} traits={traits} onTraits={onTraits} open={traitsOpen} onOpenChange={setTraitsOpen} />
+              )}
               {footer}
               <div className="ml-auto flex items-center gap-2">
                 {context && (

@@ -63,18 +63,31 @@ export function visibleModels(models: InferenceModel[], shown: string, query: st
  * as T3 Code's provider picker: the accounts down the side under the
  * favorites, ⌘⇧M to open it, and ⌘1–9 to pick from what it lists.
  */
-export function ModelPicker({ model, onModel }: { model: string | null; onModel(model: string): void }) {
-  const [open, setOpen] = useState(false);
+export function ModelPicker({
+  model,
+  onModel,
+  open: shown,
+  onOpenChange,
+}: {
+  model: string | null;
+  onModel(model: string): void;
+  /** Open from elsewhere too: the composer's `/model`. */
+  open?: boolean;
+  onOpenChange?(open: boolean): void;
+}) {
+  const [own, setOwn] = useState(false);
+  const open = shown ?? own;
+  const setOpen = onOpenChange ?? setOwn;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.code !== "KeyM" || !mod(e) || !e.shiftKey || e.altKey || e.repeat) return;
       if (e.target instanceof Element && e.target.closest(".xterm, [data-command-palette]")) return;
       e.preventDefault();
-      setOpen((o) => !o);
+      setOpen(!open);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [open, setOpen]);
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <Tooltip>

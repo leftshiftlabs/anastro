@@ -1,6 +1,16 @@
 import { expect, test } from "vitest";
 import type { Thread } from "@/api/types";
-import { detectTrigger, matchThreads, rankFiles, replaceRange, threadMention, threadOfUrl, threadUrl } from "./composer-menu";
+import {
+  type Command,
+  detectTrigger,
+  matchThreads,
+  rankFiles,
+  replaceRange,
+  searchCommands,
+  threadMention,
+  threadOfUrl,
+  threadUrl,
+} from "./composer-menu";
 
 test("the word before the caret opens a menu when it starts with @ or /", () => {
   expect(detectTrigger("see @src/a", 10)).toEqual({ kind: "mention", query: "src/a", start: 4, end: 10 });
@@ -19,7 +29,25 @@ test("the word before the caret opens a menu when it starts with @ or /", () => 
 test("a replacement ending in a space takes the one after it", () => {
   expect(replaceRange("see @a and", 4, 6, "[a](a) ")).toEqual({ text: "see [a](a) and", cursor: 11 });
   expect(replaceRange("see @a", 4, 6, "[a](a) ")).toEqual({ text: "see [a](a) ", cursor: 11 });
-  expect(replaceRange("/model rest", 0, 6, "")).toEqual({ text: " rest", cursor: 0 });
+  // Taking a word out takes its space.
+  expect(replaceRange("/model rest", 0, 6, "")).toEqual({ text: "rest", cursor: 0 });
+});
+
+test("commands match by name, then by what they do; some only at the start", () => {
+  const commands: Command[] = [
+    { id: "model", description: "Switch response model for this thread" },
+    { id: "plan", description: "Switch this thread into plan mode" },
+    { id: "default", description: "Switch this thread back to normal build mode" },
+    { id: "compact", description: "Summarize the conversation" },
+    { id: "new", description: "Start a new thread" },
+  ];
+  const ids = (q: string, atStart = true) => searchCommands(commands, q, atStart).map((c) => c.id);
+  expect(ids("")).toEqual(["model", "plan", "default", "compact", "new"]);
+  expect(ids("", false)).toEqual(["model", "plan", "default"]);
+  expect(ids("p")).toEqual(["plan", "compact", "model"]);
+  expect(ids("build")).toEqual(["default"]);
+  expect(ids("mdl")).toEqual(["model"]);
+  expect(ids("zzz")).toEqual([]);
 });
 
 test("files rank by their name, then their path", () => {

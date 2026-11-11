@@ -6,14 +6,15 @@ import { FolderIcon, MessagesSquareIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { machineFileSearchQuery, machineFilesQuery, threadsQuery } from "@/api/queries";
 import type { Machine, Thread } from "@/api/types";
-import { matchThreads, rankFiles, type Trigger } from "@/lib/composer-menu";
+import { type Command, type CommandId, matchThreads, rankFiles, searchCommands, type Trigger } from "@/lib/composer-menu";
 import { cn } from "@/lib/utils";
 import { FileEntryIcon } from "../pierre";
 import { ComposerBanner } from "./composer-banner";
 
 export type MenuItem =
   | { id: string; type: "file"; path: string; dir: boolean; label: string; description: string }
-  | { id: string; type: "thread"; thread: Thread; label: string; description: string };
+  | { id: string; type: "thread"; thread: Thread; label: string; description: string }
+  | { id: string; type: "command"; command: CommandId; label: string; description: string; disabled?: boolean };
 
 /** What `@` can mention: the project's threads, and the files of the machine searched. */
 export type MentionSources = { project?: string; thread?: string; machine?: Pick<Machine, "id" | "name" | "head"> };
@@ -26,7 +27,11 @@ const dirname = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf("/"
  * Code's useComposerMenuItems): for `@`, threads by title then files, searched
  * across the machine's head snapshot on its host, or its top folder for a bare `@`.
  */
-export function useMenuItems(trigger: Trigger | null, sources: MentionSources | undefined): { items: MenuItem[]; loading: boolean; empty: string } {
+export function useMenuItems(
+  trigger: Trigger | null,
+  sources: MentionSources | undefined,
+  commands: readonly Command[],
+): { items: MenuItem[]; loading: boolean; empty: string } {
   const mention = trigger?.kind === "mention" ? trigger.query.trim() : null;
   // The host's search is by name, so by the last part of a path asked for.
   const name = mention ? basename(mention) : "";
@@ -42,7 +47,14 @@ export function useMenuItems(trigger: Trigger | null, sources: MentionSources | 
   const top = useQuery({ ...machineFilesQuery(m?.id ?? "", fsId, ""), enabled: searching && !name });
   const threads = useQuery({ ...threadsQuery(sources?.project ?? ""), enabled: !!mention && !!sources?.project });
 
-  if (mention === null) return { items: [], loading: false, empty: "No matching command." };
+  if (mention === null) {
+    const items = trigger ? searchCommands(commands, trigger.query, trigger.start === 0) : [];
+    return {
+      items: items.map((c) => ({ id: `command:${c.id}`, type: "command", command: c.id, label: `/${c.id}`, description: c.description, disabled: c.disabled })),
+      loading: false,
+      empty: "No matching command.",
+    };
+  }
   const files = !searching ? [] : name ? (asked === name ? (found.data?.entries ?? []) : []) : (top.data?.entries ?? []);
   const items: MenuItem[] = [
     ...matchThreads(threads.data ?? [], mention, sources?.thread).map((t) => ({
@@ -110,13 +122,14 @@ export function ComposerMenu({
                 id={menuOptionId(listId, item.id)}
                 role="option"
                 aria-selected={item.id === active}
+                aria-disabled={(item.type === "command" && item.disabled) || undefined}
                 data-item-id={item.id}
                 data-highlighted={item.id === active ? "" : undefined}
                 onMouseMove={() => item.id !== active && onHighlight(item.id)}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => onSelect(item)}
                 className={cn(
-                  "flex min-h-7 cursor-default items-center gap-2 rounded-lg px-2 py-1 select-none",
+                  "flex min-h-7 cursor-default items-center gap-2 rounded-lg px-2 py-1 select-none aria-disabled:opacity-64",
                   "data-highlighted:bg-foreground/[0.09] data-highlighted:text-foreground",
                 )}
               >

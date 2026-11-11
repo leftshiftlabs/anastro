@@ -539,6 +539,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
               </>
             }
             mentions={{ project: projectId, thread: threadId, machines: attached }}
+            onNewThread={() => void navigate({ to: "/projects/$projectId", params: { projectId } })}
             interactionMode={mode}
             onInteractionMode={setMode}
             planFollowUp={planReady ? { onImplement: () => implement(false), onImplementInNewThread: () => implement(true) } : undefined}

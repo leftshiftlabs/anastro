@@ -271,3 +271,62 @@ test("@ mentions a thread in the project as a link to it; Escape closes the menu
   fireEvent.keyDown(input, { key: "Enter" });
   expect(onSend).toHaveBeenCalledWith(expect.objectContaining({ text: "@depl" }));
 });
+
+const commandNames = () => within(screen.getByRole("listbox", { name: "Commands" })).getAllByRole("option").map((o) => /^\/[a-z]+/.exec(o.textContent ?? "")?.[0]);
+
+test("/ lists the commands, filtered as you type; Enter or Tab runs one, Escape closes the menu", () => {
+  const onInteractionMode = vi.fn();
+  const onCompact = vi.fn();
+  const onNewThread = vi.fn();
+  const { input, onSend } = composer({
+    interactionMode: "build",
+    onInteractionMode,
+    context: { usage: { used: 1000, max: 10_000 }, onCompact },
+    onNewThread,
+  });
+  type(input, "/");
+  expect(commandNames()).toEqual(["/plan", "/default", "/compact", "/new"]);
+  type(input, "/pl");
+  expect(commandNames()[0]).toBe("/plan");
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(onInteractionMode).toHaveBeenLastCalledWith("plan");
+  expect(input.value).toBe("");
+
+  // The rest of the message stays.
+  type(input, "/def fix it");
+  input.setSelectionRange(4, 4);
+  fireEvent.select(input);
+  fireEvent.keyDown(input, { key: "Tab" });
+  expect(onInteractionMode).toHaveBeenLastCalledWith("build");
+  expect(input.value).toBe("fix it");
+
+  type(input, "/compact");
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(onCompact).toHaveBeenCalledTimes(1);
+  type(input, "/new");
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(onNewThread).toHaveBeenCalledTimes(1);
+
+  // `/compact` and `/new` only start a message; with no match, Enter sends.
+  type(input, "then /comp");
+  expect(screen.getByText("No matching command.")).toBeTruthy();
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(onSend).toHaveBeenCalledWith(expect.objectContaining({ text: "then /comp" }));
+
+  type(input, "/pla");
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(screen.queryByRole("listbox")).toBeNull();
+  expect(onInteractionMode).toHaveBeenCalledTimes(2);
+});
+
+test("a command that can't run now says why, and isn't run", () => {
+  const onCompact = vi.fn();
+  const { input } = composer({ context: { usage: { used: 1000, max: 10_000 }, onCompact, compactDisabledReason: "Compacting now" } });
+  type(input, "/compact");
+  const option = within(screen.getByRole("listbox", { name: "Commands" })).getByRole("option");
+  expect(option).toHaveAttribute("aria-disabled", "true");
+  expect(option.textContent).toBe("/compactCompacting now");
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(onCompact).not.toHaveBeenCalled();
+  expect(input.value).toBe("/compact");
+});

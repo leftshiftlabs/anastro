@@ -1,6 +1,6 @@
-// The composer's `@` menu, after T3 Code's (MIT; see THIRD_PARTY_NOTICES.md):
-// composer-logic's detectComposerTrigger and replaceTextRange, and its path
-// and thread mention matching.
+// The composer's `@` and `/` menus, after T3 Code's (MIT; see THIRD_PARTY_NOTICES.md):
+// composer-logic's detectComposerTrigger and replaceTextRange, its slash
+// command search, and its path and thread mention matching.
 import type { FsDirEntry, Thread } from "@/api/types";
 
 /** `@` mentions a file or a thread; `/` runs a command. */
@@ -37,7 +37,7 @@ export function detectTrigger(text: string, cursor: number): Trigger | null {
  * two (T3 Code's extendReplacementRangeForTrailingSpace).
  */
 export function replaceRange(text: string, start: number, end: number, replacement: string): { text: string; cursor: number } {
-  const until = replacement.endsWith(" ") && text[end] === " " ? end + 1 : end;
+  const until = (replacement === "" || replacement.endsWith(" ")) && text[end] === " " ? end + 1 : end;
   return { text: text.slice(0, start) + replacement + text.slice(until), cursor: start + replacement.length };
 }
 
@@ -61,6 +61,32 @@ function rank<T>(items: readonly T[], score: (item: T) => number | null): T[] {
     .filter((r): r is { item: T; i: number; s: number } => r.s !== null)
     .sort((a, b) => a.s - b.s || a.i - b.i)
     .map((r) => r.item);
+}
+
+/** The composer's `/` commands: T3 Code's `/model`, `/plan` and `/default`, and ours for its effort picker, compacting and a new thread. */
+export type CommandId = "model" | "effort" | "plan" | "default" | "compact" | "new";
+
+export type Command = { id: CommandId; description: string; disabled?: boolean };
+
+/** What only starts a message, as T3 Code's provider commands and `/clear`. */
+const START_ONLY: ReadonlySet<CommandId> = new Set(["compact", "new"]);
+
+/**
+ * The commands for `/query`, best first (T3 Code's searchSlashCommandItems):
+ * by name, letters in order counting, then by what they do. Away from the
+ * message's start, only those that work there.
+ */
+export function searchCommands(commands: readonly Command[], query: string, atStart: boolean): Command[] {
+  const q = query.trim().replace(/^\/+/, "");
+  return rank(
+    commands.filter((c) => atStart || !START_ONLY.has(c.id)),
+    (c) => {
+      const byName = matchScore(c.id, q);
+      if (byName !== null) return byName;
+      const byWhat = matchScore(c.description, q);
+      return byWhat !== null && byWhat < 4 ? 20 + byWhat : null;
+    },
+  );
 }
 
 /** The most files the menu lists (T3 Code's COMPOSER_PATH_SEARCH_LIMIT). */

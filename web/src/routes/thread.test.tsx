@@ -683,6 +683,48 @@ test("⌘⇧E picks the effort and fast mode the model takes, and the next messa
   expect(api.find("POST", "/v1/threads/t1/messages")[0].body).toMatchObject({ message: "go", effort: "high", fast: true });
 });
 
+test("/model opens the model picker, /effort the traits, /compact compacts and /new starts a thread", async () => {
+  const capabilities = { context_window: 400000, efforts: ["low", "medium", "high"], default_effort: "medium", thinking_toggle: false, fast: false };
+  const api = setup("idle", [machine()], {
+    "GET /v1/inference/models": {
+      object: "list",
+      data: [{ object: "model", account: "a1", account_kind: "openai-api-key", owned_by: "work", id: "gpt-5", capabilities }],
+    },
+    "POST /v1/threads/:id/compact": thread(),
+  });
+  const { router } = renderApp("/projects/p1/threads/t1");
+  await screen.findByRole("button", { name: "Medium" });
+  const box = screen.getByRole("textbox", { name: "Message" });
+  await userEvent.type(box, "/");
+  const list = await screen.findByRole("listbox", { name: "Commands" });
+  expect(within(list).getAllByRole("option").map((o) => /^\/[a-z]+/.exec(o.textContent ?? "")?.[0])).toEqual([
+    "/model",
+    "/effort",
+    "/plan",
+    "/default",
+    "/compact",
+    "/new",
+  ]);
+
+  await userEvent.type(box, "mo{Enter}");
+  expect(await screen.findByRole("combobox", { name: "Search models" })).toBeInTheDocument();
+  expect(box).toHaveValue("");
+  await userEvent.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("combobox", { name: "Search models" })).not.toBeInTheDocument());
+
+  await userEvent.type(box, "/eff{Enter}");
+  expect(await screen.findByRole("menuitemradio", { name: /Medium.*Default/ })).toBeInTheDocument();
+  await userEvent.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("menuitemradio", { name: /Medium/ })).not.toBeInTheDocument());
+
+  await userEvent.type(box, "/compact{Enter}");
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/compact")).toHaveLength(1));
+  expect(api.find("POST", "/v1/threads/t1/messages")).toHaveLength(0);
+
+  await userEvent.type(box, "/new{Enter}");
+  await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1"));
+});
+
 test("the context meter shows how full the model's window is from the newest answer", async () => {
   const answer = {
     role: "assistant",
