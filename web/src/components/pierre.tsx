@@ -45,6 +45,42 @@ export function DiffWorkerPool({ children }: { children: ReactNode }) {
   );
 }
 
+/** Lines selected to comment on, tinted with a bar at the gutter's edge. */
+const SELECTED_LINES_UNSAFE_CSS = `
+:is([data-line], [data-line-annotation], [data-no-newline])[data-selected-line] {
+  --diffs-line-bg: light-dark(
+    color-mix(in lab, var(--code-background) 88%, color-mix(in srgb, var(--code-background) 50%, var(--diffs-modified-base))),
+    color-mix(in lab, var(--code-background) 80%, color-mix(in srgb, var(--code-background) 70%, var(--diffs-modified-base)))
+  ) !important;
+}
+
+:is([data-gutter-buffer], [data-column-number])[data-selected-line] {
+  --diffs-line-bg: light-dark(
+    color-mix(in lab, var(--code-background) 91%, color-mix(in srgb, var(--code-background) 35%, var(--diffs-modified-base))),
+    color-mix(in lab, var(--code-background) 85%, color-mix(in srgb, var(--code-background) 60%, var(--diffs-modified-base)))
+  ) !important;
+}
+
+[data-indicators="bars"] :is([data-column-number], [data-gutter-buffer="annotation"])[data-selected-line] {
+  position: relative;
+}
+
+[data-indicators="bars"] :is([data-column-number], [data-gutter-buffer="annotation"])[data-selected-line]::before {
+  position: absolute !important;
+  inset-block: 0 !important;
+  inset-inline-start: 0 !important;
+  display: block !important;
+  width: 4px !important;
+  min-width: 4px !important;
+  max-width: 4px !important;
+  height: auto !important;
+  padding: 0 !important;
+  content: "" !important;
+  background-color: var(--diffs-modified-base) !important;
+  background-image: none !important;
+}
+`;
+
 export const DIFF_VIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
 /* A 1fr track's automatic minimum grows with the currently mounted lines. In split
    wrap mode that shifts width between columns, rewraps rows and makes the virtualizer
@@ -52,6 +88,8 @@ export const DIFF_VIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
 [data-diff-type="split"][data-overflow="wrap"] {
   --diffs-code-grid: var(--diffs-grid-number-column-width) minmax(0, 1fr);
 }
+
+${SELECTED_LINES_UNSAFE_CSS}
 
 /* Translucent find matches keep the syntax colours under them. */
 :host {
@@ -189,21 +227,21 @@ export const DIFF_VIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
 }
 `;
 
-export type StyledDiffCodeViewOptions = Omit<
-  NonNullable<CodeViewProps<undefined, undefined>["options"]>,
+export type StyledDiffCodeViewOptions<LAnnotation = undefined> = Omit<
+  NonNullable<CodeViewProps<LAnnotation, undefined>["options"]>,
   "unsafeCSS" | "itemMetrics" | "layout"
 >;
 
-type StyledDiffCodeViewProps = Omit<ControlledCodeViewProps<undefined, undefined>, "options"> & {
-  readonly options?: StyledDiffCodeViewOptions;
-  readonly viewerRef?: Ref<CodeViewHandle<undefined, undefined>>;
+type StyledDiffCodeViewProps<LAnnotation> = Omit<ControlledCodeViewProps<LAnnotation, undefined>, "options"> & {
+  readonly options?: StyledDiffCodeViewOptions<LAnnotation>;
+  readonly viewerRef?: Ref<CodeViewHandle<LAnnotation, undefined>>;
 };
 
 /** Pierre's multi-file view with T3 Code's surface, header and separator metrics. */
-export function StyledDiffCodeView({ options, viewerRef, className, ...props }: StyledDiffCodeViewProps) {
+export function StyledDiffCodeView<LAnnotation = undefined>({ options, viewerRef, className, ...props }: StyledDiffCodeViewProps<LAnnotation>) {
   return (
     <DiffWorkerPool>
-      <CodeView
+      <CodeView<LAnnotation>
         {...props}
         {...(viewerRef ? { ref: viewerRef } : {})}
         className={`diff-render-surface [--code-background:var(--background)] outline-none ${className ?? ""}`}

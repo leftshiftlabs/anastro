@@ -5,7 +5,7 @@ import type { FsDiff, FsEntry, MachineSnapshot } from "@/api/types";
 import { stamp } from "@/lib/format";
 import { useUi } from "@/lib/store";
 import { type Call, fakeApi, machine, problem } from "@/test/fake-api";
-import { scrolls } from "@/test/pierre";
+import { codeView, gutterUtility, scrolls } from "@/test/pierre";
 import { Inspector, useInspectorShortcuts } from "./inspector";
 import { TooltipProvider } from "./ui/tooltip";
 
@@ -287,6 +287,44 @@ test("the chat opens a call's diff; a file title opens it in Files", async () =>
   expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["Diff", "auth.ts"]);
   expect(await screen.findByTestId("source-preview")).toHaveTextContent("b");
   expect(screen.getByRole("navigation", { name: "File path" })).toHaveTextContent("auth-reproauth.ts");
+});
+
+test("lines picked in the diff's gutter take a comment, which goes into the thread's draft with the lines", async () => {
+  fakeApi({
+    "GET /v1/machines/:id": m,
+    "GET /v1/threads/:id/entries": log,
+    "GET /v1/machines/:id/history": history,
+    "GET /v1/machines/:id/diff": (c: Call) => fsDiff(c.query.get("from")!, c.query.get("to") ?? "s2"),
+  });
+  useUi.setState({ thread: "t1", drafts: { t1: "Please:" }, tabs: [{ id: "diff", kind: "diff" }], inspector: { tab: "diff", machine: "m1" } });
+  renderInspector();
+  await waitFor(() => expect(screen.getAllByTestId("diff-file")).toHaveLength(2));
+  expect(codeView.options).toMatchObject({ enableGutterUtility: true, enableLineSelection: true });
+  const file = codeView.items[0].id;
+
+  // Escape drops a comment unwritten.
+  act(() => gutterUtility(file, { start: 1, side: "deletions", end: 1, endSide: "additions" }));
+  fireEvent.keyDown(await screen.findByRole("textbox", { name: "Comment on lines 1" }), { key: "Escape" });
+  expect(screen.queryByRole("textbox", { name: "Comment on lines 1" })).not.toBeInTheDocument();
+
+  act(() => gutterUtility(file, { start: 1, side: "deletions", end: 1, endSide: "additions" }));
+  const box = await screen.findByRole("textbox", { name: "Comment on lines 1" });
+  expect(codeView.options).toMatchObject({ enableGutterUtility: false });
+  expect(screen.getByRole("button", { name: "Comment" })).toBeDisabled();
+  fireEvent.change(box, { target: { value: "Use c instead " } });
+  fireEvent.keyDown(box, { key: "Enter", metaKey: true });
+  const block = "auth.ts line 1:\n```diff\n@@ -1,1 +1,1 @@\n-a\n+b\n```\nUse c instead\n";
+  expect(useUi.getState().drafts.t1).toBe(`Please:\n\n${block}`);
+  expect(screen.getByTestId("annotation")).toHaveTextContent("Use c instead");
+  expect(codeView.options).toMatchObject({ enableGutterUtility: true });
+
+  // It shows while it's in the draft; deleting it takes it out.
+  fireEvent.click(screen.getByRole("button", { name: "Delete comment" }));
+  expect(useUi.getState().drafts.t1).toBe("Please:");
+  expect(screen.queryByTestId("annotation")).not.toBeInTheDocument();
+
+  act(() => useUi.setState({ thread: undefined }));
+  expect(codeView.options).toMatchObject({ enableGutterUtility: false });
 });
 
 test("Files lists a directory as it's opened; each file opens in a tab of its own", async () => {

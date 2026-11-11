@@ -1,7 +1,7 @@
 // T3 Code's DiffPanel (MIT; see THIRD_PARTY_NOTICES.md): components/DiffPanel.tsx,
 // DiffPanelShell.tsx, DiffFilePathCopyButton.tsx, chat/DiffStatLabel.tsx and
 // diffs/useCodeViewFileReveal.ts, on a machine's snapshots (§13.11) instead of git.
-import type { CodeViewDiffItem, CodeViewScrollTarget, FileDiffMetadata } from "@pierre/diffs";
+import type { CodeViewDiffItem, CodeViewItem, CodeViewScrollTarget, FileDiffMetadata, SelectedLineRange } from "@pierre/diffs";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Check,
@@ -23,6 +23,8 @@ import { memo, type ReactNode, useEffect, useMemo, useRef, useState } from "reac
 import { entriesQuery, machineDiffQuery, machineHistoryQuery } from "@/api/queries";
 import type { FsDiff, Machine } from "@/api/types";
 import { buildFileDiffIdentityKey, fnv1a32, getDiffLineStat, getRenderablePatch, resolveFileDiffPath, DIFF_THEMES } from "@/lib/diff-rendering";
+import { codeContext } from "@/lib/chat-context";
+import { diffSelection } from "@/lib/diff-comments";
 import { type DiffScope, diffScopes, machineCalls, selectScope } from "@/lib/diff-scopes";
 import { diffFileTreeEntries } from "@/lib/file-tree";
 import { ago, fullStamp, stamp } from "@/lib/format";
@@ -30,6 +32,7 @@ import { gitPatch, pendingChanges, pendingFileDiff } from "@/lib/fs-patch";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { DiffFileTree } from "./diff-file-tree";
+import { type LineCommentGroup, selectionSide, useLineComments } from "./line-comments";
 import { PREFERRED_HIGHLIGHTER, StyledDiffCodeView } from "./pierre";
 import { Button } from "./ui/button";
 import {
@@ -484,6 +487,9 @@ export function DiffPanel({ machine: m }: { machine: Machine }) {
   const prefs = useUi((s) => s.diffPrefs);
   const setPrefs = useUi((s) => s.setDiffPrefs);
   const target = useUi((s) => s.diff);
+  const thread = useUi((s) => s.thread);
+  const [selectedLines, setSelectedLines] = useState<{ id: string; range: SelectedLineRange } | null>(null);
+  const comments = useLineComments(thread, () => setSelectedLines(null));
   const entries = useQuery({ ...entriesQuery(m.thread ?? ""), enabled: !!m.thread });
   const history = useQuery({ ...machineHistoryQuery(m.id, m.head), enabled: !!m.workspace });
   const scopes = useMemo(
@@ -565,15 +571,38 @@ export function DiffPanel({ machine: m }: { machine: Machine }) {
     useUi.getState().setDiff(s.key === "latest" ? undefined : { machine: m.id, from: s.from, to: s.to });
 
   // A file past the cap shows once it's loaded or failed; those still to come wait under the last.
-  const items: CodeViewDiffItem<undefined>[] = entriesByKey
+  const items: CodeViewDiffItem<LineCommentGroup>[] = entriesByKey
     .filter((f) => !f.later || f.later.settled)
     .map(({ fileDiff, key, later: l }) => {
       const isCollapsed = collapsedKeys.has(key) || !!l?.unavailable;
-      return { id: key, type: "diff", fileDiff, collapsed: isCollapsed, version: fnv1a32(`${key}:${isCollapsed ? 1 : 0}:${l?.loaded ? 1 : 0}`) };
+      const at = `${scopeKey}:${key}`;
+      return {
+        id: key,
+        type: "diff",
+        fileDiff,
+        collapsed: isCollapsed,
+        annotations: comments.annotations(at),
+        version: fnv1a32(`${key}:${isCollapsed ? 1 : 0}:${l?.loaded ? 1 : 0}:${comments.signature(at)}`),
+      };
     });
   const unsettled = later.files.filter((f) => !f.settled).length;
   const stat = getDiffLineStat(files);
   const byKey = new Map(entriesByKey.map((f) => [f.key, f]));
+
+  // A comment on lines picked in the gutter goes into the thread's draft (T3 Code's AnnotatableCodeView).
+  const beginComment = (range: SelectedLineRange | null, context: { item: CodeViewItem<LineCommentGroup> }) => {
+    const item = context.item;
+    const f = item.type === "diff" ? byKey.get(item.id) : undefined;
+    const lines = f && range ? diffSelection(f.fileDiff, range) : null;
+    if (!f || !range || !lines) return;
+    comments.begin({
+      item: `${scopeKey}:${f.key}`,
+      side: selectionSide(range),
+      line: range.end,
+      rangeLabel: lines.rangeLabel,
+      context: codeContext(f.path, lines.start, lines.end, lines.diff, "diff"),
+    });
+  };
 
   const header = (
     <DiffPanelHeader>
@@ -769,6 +798,9 @@ export function DiffPanel({ machine: m }: { machine: Machine }) {
                 </span>
               ) : null;
             }}
+            selectedLines={selectedLines}
+            onSelectedLinesChange={setSelectedLines}
+            renderAnnotation={(...[annotation]) => comments.render(annotation.metadata)}
             options={{
               diffStyle: prefs.layout === "split" ? "split" : "unified",
               lineDiffType: "none",
@@ -778,6 +810,9 @@ export function DiffPanel({ machine: m }: { machine: Machine }) {
               themeType: theme,
               stickyHeaders: true,
               onPostRender: reveal.flush,
+              enableGutterUtility: comments.enabled && !comments.writing,
+              enableLineSelection: comments.enabled && !comments.writing,
+              onGutterUtilityClick: beginComment,
             }}
           />
         </div>

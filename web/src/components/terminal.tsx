@@ -4,6 +4,7 @@ import { type ITheme, Terminal as XTerm } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { Plus, RotateCw, Square, SquareSplitHorizontal, SquareSplitVertical, TerminalSquare, Trash2 } from "lucide-react";
 import { type MouseEvent as ReactMouseEvent, type ReactNode, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
+import { addToDraft, codeContext } from "@/lib/chat-context";
 import { useUi } from "@/lib/store";
 import {
   activateTerminal,
@@ -129,16 +130,12 @@ export type TerminalSelection = { text: string; lineStart: number; lineEnd: numb
 
 /** A selection as it goes into a message: where it's from, then its text fenced. */
 export function terminalContext(name: string, s: TerminalSelection): string {
-  const lines = s.lineStart === s.lineEnd ? `line ${s.lineStart}` : `lines ${s.lineStart}-${s.lineEnd}`;
-  return `${name} ${lines}:\n\`\`\`\n${s.text}\n\`\`\`\n`;
+  return codeContext(name, s.lineStart, s.lineEnd, s.text);
 }
 
 /** Add a selection to the end of a thread's draft, its own paragraph. */
 export function addToChat(thread: string, name: string, s: TerminalSelection) {
-  const ui = useUi.getState();
-  const draft = ui.drafts[thread] ?? "";
-  const gap = draft === "" ? "" : draft.endsWith("\n\n") ? "" : draft.endsWith("\n") ? "\n" : "\n\n";
-  ui.setDraft(thread, `${draft}${gap}${terminalContext(name, s)}`);
+  addToDraft(thread, terminalContext(name, s));
 }
 
 /** The guest's sequence for what runs in a terminal's foreground: a program's name, or none at the shell's prompt. */

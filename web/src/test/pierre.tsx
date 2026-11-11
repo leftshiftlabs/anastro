@@ -1,9 +1,9 @@
 // Stand-ins for Pierre's views, which draw into shadow roots, workers and
 // canvases jsdom lacks: `vi.mock("@pierre/diffs/react", () => import("@/test/pierre").then((m) => m.diffsReact))`.
 import type { CodeViewItem } from "@pierre/diffs";
-import { type ReactNode, type Ref, useImperativeHandle, useState, useSyncExternalStore } from "react";
+import { Fragment, type ReactNode, type Ref, useImperativeHandle, useState, useSyncExternalStore } from "react";
 
-type Item = CodeViewItem<undefined>;
+type Item = CodeViewItem<unknown>;
 
 type CodeViewProps = {
   items: Item[];
@@ -12,6 +12,7 @@ type CodeViewProps = {
   renderHeaderPrefix?(item: Item): ReactNode;
   renderHeaderFilenameSuffix?(item: Item): ReactNode;
   renderCodeViewFooter?(): ReactNode;
+  renderAnnotation?(annotation: unknown, file: unknown, item: Item): ReactNode;
   selectedLines?: { id: string; range: { start: number; end: number } } | null;
   ref?: Ref<unknown>;
 };
@@ -19,16 +20,33 @@ type CodeViewProps = {
 /** Where every code view was asked to scroll, latest last. */
 export const scrolls: unknown[] = [];
 
+/** The latest code view's options, to call its callbacks as a pointer would. */
+export const codeView: { options?: Record<string, unknown>; items: Item[] } = { items: [] };
+
+/** Press and let go of the gutter's utility over `range` in item `id`, as the latest code view has it. */
+export function gutterUtility(id: string, range: { start: number; end: number; side?: string; endSide?: string }) {
+  const item = codeView.items.find((i) => i.id === id);
+  (codeView.options?.onGutterUtilityClick as (r: unknown, c: unknown) => void)(range, { item });
+}
+
 /**
  * Each file as a header (prefix, `data-title`, suffix) and, unless collapsed,
- * its hunks' lines; then the footer. Its handle records `scrollTo`.
+ * its hunks' lines and annotations; then the footer. Its handle records `scrollTo`.
  */
-function CodeView({ items, options, renderHeaderPrefix, renderHeaderFilenameSuffix, renderCodeViewFooter, selectedLines, ref }: CodeViewProps) {
+function CodeView({ items, options, renderHeaderPrefix, renderHeaderFilenameSuffix, renderCodeViewFooter, renderAnnotation, selectedLines, ref }: CodeViewProps) {
   useImperativeHandle(ref, () => ({
     getInstance: () => ({}),
     getItem: (id: string) => items.find((i) => i.id === id),
     scrollTo: (target: unknown) => scrolls.push(target),
   }));
+  codeView.options = options;
+  codeView.items = items;
+  const annotations = (item: Item) =>
+    item.annotations?.map((a, i) => (
+      <div key={i} data-testid="annotation" data-line={a.lineNumber}>
+        {renderAnnotation?.(a, item.type === "diff" ? item.fileDiff : item.file, item)}
+      </div>
+    ));
   return (
     <div
       data-testid="code-view"
@@ -46,13 +64,19 @@ function CodeView({ items, options, renderHeaderPrefix, renderHeaderFilenameSuff
               {renderHeaderFilenameSuffix?.(item)}
             </div>
             {!item.collapsed && (
-              <pre data-testid="diff-body">{item.fileDiff.additionLines.join("")}</pre>
+              <>
+                <pre data-testid="diff-body">{item.fileDiff.additionLines.join("")}</pre>
+                {annotations(item)}
+              </>
             )}
           </section>
         ) : (
-          <pre key={item.id} data-testid="source-preview" data-name={item.file.name}>
-            {item.file.contents}
-          </pre>
+          <Fragment key={item.id}>
+            <pre data-testid="source-preview" data-name={item.file.name}>
+              {item.file.contents}
+            </pre>
+            {annotations(item)}
+          </Fragment>
         ),
       )}
       {renderCodeViewFooter?.()}
