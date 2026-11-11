@@ -974,6 +974,7 @@ impl Cluster {
                 access: "supervised",
                 model: None,
                 forked_from: None,
+                side_of: None,
             },
         )
         .await
