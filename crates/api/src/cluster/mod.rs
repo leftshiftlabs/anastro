@@ -17,6 +17,7 @@ mod orgs;
 mod passkeys;
 mod save;
 mod sessions;
+mod subagents;
 mod system;
 mod terminal;
 pub mod threads;
@@ -68,6 +69,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(fs::router())
         .merge(machines::router())
         .merge(threads::router())
+        .merge(subagents::router())
         .merge(integrations::router())
 }
 

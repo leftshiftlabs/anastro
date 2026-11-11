@@ -3214,6 +3214,90 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/threads/{id}/subagents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The thread's sub-agents, oldest first, each with where it is and its answer. */
+        get: operations["list_subagents"];
+        put?: never;
+        /**
+         * Start a sub-agent of the thread (§14.16): a thread of its own on `model`
+         *     (any the org serves, the parent's otherwise), given `task` as its first
+         *     message, with copies of the parent's machines (or none), and the
+         *     machines `lend` names lent to it until it's done. From the parent's
+         *     agent, retried with the same `Idempotency-Key`, it starts no second one.
+         */
+        post: operations["spawn_subagent"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/subagents/{child}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * One sub-agent: where it is and its answer; with `wait_secs`, once it
+         *     stops working, or when the wait is up.
+         */
+        get: operations["get_subagent"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/subagents/{child}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stop a sub-agent's work; the machines it was lent go back. A message
+         *     later starts it again.
+         */
+        post: operations["cancel_subagent"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/subagents/{child}/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send a sub-agent a message: it takes it up after what it's doing, or at
+         *     once when it's done, as a follow-up of its task.
+         */
+        post: operations["message_subagent"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/threads/{id}/takeover": {
         parameters: {
             query?: never;
@@ -5328,6 +5412,26 @@ export interface components {
             /** Format: uuid */
             user: string;
         };
+        /** @description `POST /v1/threads/{id}/subagents`: start a sub-agent of the thread. */
+        SpawnSubagent: {
+            effort?: components["schemas"]["Effort"] | null;
+            /**
+             * @description Machines of the parent's to lend it, by ID or name: detached from the
+             *     parent and attached to the sub-agent until it's done or cancelled,
+             *     then given back.
+             */
+            lend?: string[];
+            machines?: components["schemas"]["SubagentMachines"];
+            /**
+             * @description Its model, any the org's inference accounts serve, of any provider;
+             *     the parent's otherwise.
+             */
+            model?: string | null;
+            /** @description What it's asked to do: its first message, in a context of its own. */
+            task: string;
+            /** @description Its title; the task's first line otherwise. */
+            title?: string | null;
+        };
         /**
          * @description Who said what a search found.
          * @enum {string}
@@ -5383,6 +5487,32 @@ export interface components {
         };
         /** @enum {string} */
         SteerMode: "next_round" | "interrupt" | "queue";
+        /** @description A sub-agent as its parent sees it. */
+        Subagent: {
+            /** @description Its latest answer: what it reported when done. */
+            answer?: string | null;
+            /** @description Why its last run ended without an answer, when it failed. */
+            failure?: string | null;
+            /** @description Its machines: the copies it started with and any it made or was lent. */
+            machines: string[];
+            /** @description Machines lent to it that went back to the parent when it finished. */
+            returned?: string[];
+            status: components["schemas"]["SubagentStatus"];
+            thread: components["schemas"]["Thread"];
+        };
+        /**
+         * @description What a sub-agent starts with of its parent's machines (§14.16).
+         * @enum {string}
+         */
+        SubagentMachines: "copy" | "none";
+        SubagentMessage: {
+            message: string;
+        };
+        /**
+         * @description Where a sub-agent is.
+         * @enum {string}
+         */
+        SubagentStatus: "running" | "waiting" | "done" | "failed" | "cancelled";
         SubmitReview: {
             /** @description Markdown; required to comment. */
             body?: string;
@@ -5468,6 +5598,11 @@ export interface components {
              * @description Snoozed until then; once passed, it "woke" until you look at it.
              */
             snoozed_until?: string | null;
+            /**
+             * Format: uuid
+             * @description The thread whose agent started it, as a sub-agent (§14.16).
+             */
+            spawned_by?: string | null;
             status: components["schemas"]["ThreadStatus"];
             title: string;
             /** @description It has entries newer than the ones you saw. */
@@ -13314,6 +13449,240 @@ export interface operations {
             };
             /** @description Too many attachments, or one of a type the model can't take */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_subagents: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Subagent"][];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    spawn_subagent: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description The tool call that starts it */
+                "Idempotency-Key"?: string | null;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpawnSubagent"];
+            };
+        };
+        responses: {
+            /** @description That call started it already */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Subagent"];
+                };
+            };
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Subagent"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Archived, too deep, or too many at work */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_subagent: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Wait this long (at most 50 s) for it to stop working: to be done,
+                 *     fail, be cancelled, or need a person.
+                 */
+                wait_secs?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+                child: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Subagent"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    cancel_subagent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                child: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Subagent"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    message_subagent: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description The tool call that sends it */
+                "Idempotency-Key"?: string | null;
+            };
+            path: {
+                id: string;
+                child: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SubagentMessage"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Subagent"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

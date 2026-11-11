@@ -32,6 +32,10 @@ struct Fake {
     todos: Option<Value>,
     /// Threads a `/clear` waits on.
     cleared: std::collections::HashSet<Uuid>,
+    /// Each thread's latest answer, in its entries.
+    answers: HashMap<Uuid, String>,
+    /// Threads whose work was stopped: their last run ended `aborted`.
+    aborted: std::collections::HashSet<Uuid>,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -106,6 +110,9 @@ async fn sidecar(fake: Shared) -> String {
                             s["todos"] = todos.clone();
                         }
                         s["clear_pending"] = json!(f.cleared.contains(&id));
+                        if f.aborted.contains(&id) {
+                            s["run_failure"] = json!("aborted");
+                        }
                         Ok(Json(s))
                     }
                     None => Err((
@@ -309,8 +316,24 @@ async fn sidecar(fake: Shared) -> String {
         )
         .route(
             "/threads/{id}/entries",
-            get(|| async {
-                Json(json!({ "entries": [{ "conversation_id": 1, "entry": { "id": 3, "kind": "pi.user" } }] }))
+            get(|State(f): State<Shared>, Path(id): Path<Uuid>| async move {
+                let mut entries = vec![json!({ "conversation_id": 1, "entry": { "id": 3, "kind": "pi.user" } })];
+                if let Some(text) = f.lock().unwrap().answers.get(&id) {
+                    let answer = json!({ "id": 4, "kind": "pi.assistant",
+                        "model": [{ "role": "assistant", "content": [{ "type": "text", "text": text }] }] });
+                    entries.insert(0, json!({ "conversation_id": 1, "entry": answer }));
+                }
+                Json(json!({ "entries": entries }))
+            }),
+        )
+        .route(
+            "/threads/{id}/abort",
+            post(|State(f): State<Shared>, Path(id): Path<Uuid>| async move {
+                record(&f, "abort", json!(id));
+                f.lock().unwrap().aborted.insert(id);
+                let mut s = state_of(id, 1, &[]);
+                s["run_failure"] = json!("aborted");
+                Json(s)
             }),
         )
         // As Bun takes up to 128 MiB.
@@ -2224,4 +2247,199 @@ async fn side_chats_are_listed_under_their_thread_and_deleted_with_it(pool: PgPo
         .0,
         StatusCode::NOT_FOUND
     );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_threads_agent_starts_sub_agents_on_other_models_and_reads_their_answers(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let p = project(&pool, &[(alice_id, "editor")]).await;
+    let new_thread = |title: &'static str| {
+        let (api, alice) = (&api, alice.clone());
+        async move {
+            let body = json!({ "project": p, "title": title, "model": "claude-opus-4-6" });
+            let (_, t) = api
+                .call(Method::POST, "/v1/threads", alice, Some(body))
+                .await;
+            let id = t["thread"]["id"].as_str().unwrap().to_owned();
+            let (_, minted) = api
+                .call(
+                    Method::POST,
+                    &format!("/v1/threads/{id}/token"),
+                    Who::Agents,
+                    None,
+                )
+                .await;
+            (id, Who::Token(minted["token"].as_str().unwrap().to_owned()))
+        }
+    };
+    let (parent, token) = new_thread("parent").await;
+    let (other, other_token) = new_thread("other").await;
+    let subagents = format!("/v1/threads/{parent}/subagents");
+
+    // The parent's agent starts one on another provider's model, from its tool call.
+    let spawn = |key: &'static str| {
+        let (api, token, path) = (&api, token.clone(), subagents.clone());
+        async move {
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri(&path)
+                .header("content-type", "application/json")
+                .header("idempotency-key", key);
+            if let Who::Token(t) = &token {
+                req = req.header("authorization", format!("Bearer {t}"));
+            }
+            let body = json!({ "task": "Port the parser to Go\nand run its tests", "model": "gpt-5-codex", "machines": "none" });
+            let res = api
+                .app
+                .clone()
+                .oneshot(req.body(Body::from(body.to_string())).unwrap())
+                .await
+                .unwrap();
+            let status = res.status();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        }
+    };
+    let (status, started) = spawn("parent/7").await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let child = started["thread"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(started["thread"]["spawned_by"], parent.as_str());
+    assert_eq!(started["thread"]["model"], "gpt-5-codex");
+    assert_eq!(started["thread"]["title"], "Port the parser to Go");
+    assert_eq!(started["thread"]["acting_as"], alice_id.to_string());
+    assert_eq!(started["status"], "running");
+    let sent: Vec<_> = api
+        .calls("submit")
+        .into_iter()
+        .filter(|b| b["request_id"] == format!("spawn:{child}"))
+        .collect();
+    assert_eq!(sent.len(), 1, "its task, as its first message");
+    assert_eq!(
+        sent[0]["message"],
+        "Port the parser to Go\nand run its tests"
+    );
+
+    // The same call again starts no second one.
+    let creates = api.calls("create").len();
+    let (status, again) = spawn("parent/7").await;
+    assert_eq!(
+        (status, &again["thread"]["id"]),
+        (StatusCode::OK, &json!(child))
+    );
+    assert_eq!(api.calls("create").len(), creates);
+
+    // Listed under its parent, not among the project's threads.
+    let (_, listed) = api
+        .call(
+            Method::GET,
+            &format!("/v1/threads?project={p}"),
+            alice.clone(),
+            None,
+        )
+        .await;
+    let ids: Vec<_> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(ids.contains(&parent) && !ids.contains(&child), "{ids:?}");
+    let (status, mine) = api.call(Method::GET, &subagents, token.clone(), None).await;
+    assert_eq!(status, StatusCode::OK, "{mine}");
+    assert_eq!(mine.as_array().unwrap().len(), 1);
+    let (_, seen) = api.call(Method::GET, &subagents, alice.clone(), None).await;
+    assert_eq!(seen.as_array().unwrap().len(), 1, "people see them too");
+
+    // Another thread's agent can't reach them.
+    assert_eq!(
+        api.call(Method::GET, &subagents, other_token.clone(), None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let spawn_other = json!({ "task": "x" });
+    assert_eq!(
+        api.call(Method::POST, &subagents, other_token, Some(spawn_other))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let _ = other;
+
+    // It answers: done, with its answer.
+    api.fake
+        .lock()
+        .unwrap()
+        .answers
+        .insert(child.parse().unwrap(), "Ported: 41 tests pass.".into());
+    let one = format!("{subagents}/{child}");
+    let (_, done) = api
+        .call(
+            Method::GET,
+            &format!("{one}?wait_secs=5"),
+            token.clone(),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (&done["status"], &done["answer"]),
+        (&json!("done"), &json!("Ported: 41 tests pass."))
+    );
+
+    // A follow-up from the parent, then a cancel.
+    let (status, _) = api
+        .call(
+            Method::POST,
+            &format!("{one}/messages"),
+            token.clone(),
+            Some(json!({ "message": "now the lexer" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        api.calls("submit")
+            .iter()
+            .any(|b| b["message"] == "now the lexer" && b["sent_by"] == format!("thread:{parent}"))
+    );
+    api.fake
+        .lock()
+        .unwrap()
+        .answers
+        .remove(&child.parse().unwrap());
+    let (status, cancelled) = api
+        .call(Method::POST, &format!("{one}/cancel"), token.clone(), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(api.calls("abort"), [json!(child)]);
+
+    // Nothing to do, or too deep: refused.
+    let empty = json!({ "task": "  " });
+    assert_eq!(
+        api.call(Method::POST, &subagents, token.clone(), Some(empty))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let mut chain = parent.clone();
+    // A sub-agent's sub-agent's sub-agent, and no deeper.
+    for depth in 1..=4 {
+        let (_, t) = api
+            .call(
+                Method::POST,
+                &format!("/v1/threads/{chain}/subagents"),
+                alice.clone(),
+                Some(json!({ "task": "deeper", "machines": "none" })),
+            )
+            .await;
+        if depth < 4 {
+            chain = t["thread"]["id"].as_str().unwrap().to_owned();
+        } else {
+            assert!(
+                t["detail"].as_str().unwrap().contains("at most 3 deep"),
+                "{t}"
+            );
+        }
+    }
 }

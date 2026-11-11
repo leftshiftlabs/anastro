@@ -51,6 +51,9 @@ pub struct Thread {
     /// `forked_at_entry`: listed under it, not in the project's threads.
     #[serde(default)]
     pub side_of: Option<Uuid>,
+    /// The thread whose agent started it, as a sub-agent (§14.16).
+    #[serde(default)]
+    pub spawned_by: Option<Uuid>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339::option")]
@@ -575,4 +578,76 @@ pub struct ThreadToken {
     pub token: String,
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
+}
+
+/// What a sub-agent starts with of its parent's machines (§14.16).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentMachines {
+    /// A stopped copy of each machine attached to the parent, as it is now:
+    /// the sub-agent works on its own files.
+    #[default]
+    Copy,
+    /// None: it makes its own if it needs one.
+    None,
+}
+
+/// `POST /v1/threads/{id}/subagents`: start a sub-agent of the thread.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SpawnSubagent {
+    /// What it's asked to do: its first message, in a context of its own.
+    pub task: String,
+    /// Its title; the task's first line otherwise.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Its model, any the org's inference accounts serve, of any provider;
+    /// the parent's otherwise.
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<Effort>,
+    #[serde(default)]
+    pub machines: SubagentMachines,
+    /// Machines of the parent's to lend it, by ID or name: detached from the
+    /// parent and attached to the sub-agent until it's done or cancelled,
+    /// then given back.
+    #[serde(default)]
+    pub lend: Vec<String>,
+}
+
+/// Where a sub-agent is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentStatus {
+    /// Working on it.
+    Running,
+    /// Waiting on a person: an approval or a question.
+    Waiting,
+    /// It answered and stopped.
+    Done,
+    /// Its last run ended without an answer.
+    Failed,
+    /// Stopped by its parent or a person, or archived.
+    Cancelled,
+}
+
+/// A sub-agent as its parent sees it.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Subagent {
+    pub thread: Thread,
+    pub status: SubagentStatus,
+    /// Its latest answer: what it reported when done.
+    pub answer: Option<String>,
+    /// Why its last run ended without an answer, when it failed.
+    pub failure: Option<String>,
+    /// Its machines: the copies it started with and any it made or was lent.
+    pub machines: Vec<Uuid>,
+    /// Machines lent to it that went back to the parent when it finished.
+    #[serde(default)]
+    pub returned: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SubagentMessage {
+    pub message: String,
 }

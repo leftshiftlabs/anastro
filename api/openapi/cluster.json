@@ -11551,6 +11551,403 @@
         ]
       }
     },
+    "/v1/threads/{id}/subagents": {
+      "get": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "The thread's sub-agents, oldest first, each with where it is and its answer.",
+        "operationId": "list_subagents",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Subagent"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer",
+          "thread"
+        ]
+      },
+      "post": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "Start a sub-agent of the thread (§14.16): a thread of its own on `model`\n(any the org serves, the parent's otherwise), given `task` as its first\nmessage, with copies of the parent's machines (or none), and the\nmachines `lend` names lent to it until it's done. From the parent's\nagent, retried with the same `Idempotency-Key`, it starts no second one.",
+        "operationId": "spawn_subagent",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "The tool call that starts it",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SpawnSubagent"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "That call started it already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Subagent"
+                }
+              }
+            }
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Subagent"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Archived, too deep, or too many at work",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/subagents/{child}": {
+      "get": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "One sub-agent: where it is and its answer; with `wait_secs`, once it\nstops working, or when the wait is up.",
+        "operationId": "get_subagent",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "child",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "wait_secs",
+            "in": "query",
+            "description": "Wait this long (at most 50 s) for it to stop working: to be done,\nfail, be cancelled, or need a person.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Subagent"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/subagents/{child}/cancel": {
+      "post": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "Stop a sub-agent's work; the machines it was lent go back. A message\nlater starts it again.",
+        "operationId": "cancel_subagent",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "child",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Subagent"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/subagents/{child}/messages": {
+      "post": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "Send a sub-agent a message: it takes it up after what it's doing, or at\nonce when it's done, as a follow-up of its task.",
+        "operationId": "message_subagent",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "child",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "The tool call that sends it",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubagentMessage"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Subagent"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
     "/v1/threads/{id}/takeover": {
       "post": {
         "tags": [
@@ -17432,6 +17829,53 @@
           }
         }
       },
+      "SpawnSubagent": {
+        "type": "object",
+        "description": "`POST /v1/threads/{id}/subagents`: start a sub-agent of the thread.",
+        "required": [
+          "task"
+        ],
+        "properties": {
+          "effort": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Effort"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lend": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Machines of the parent's to lend it, by ID or name: detached from the\nparent and attached to the sub-agent until it's done or cancelled,\nthen given back."
+          },
+          "machines": {
+            "$ref": "#/components/schemas/SubagentMachines"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its model, any the org's inference accounts serve, of any provider;\nthe parent's otherwise."
+          },
+          "task": {
+            "type": "string",
+            "description": "What it's asked to do: its first message, in a context of its own."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its title; the task's first line otherwise."
+          }
+        }
+      },
       "SpeakerRole": {
         "type": "string",
         "description": "Who said what a search found.",
@@ -17594,6 +18038,83 @@
           "next_round",
           "interrupt",
           "queue"
+        ]
+      },
+      "Subagent": {
+        "type": "object",
+        "description": "A sub-agent as its parent sees it.",
+        "required": [
+          "thread",
+          "status",
+          "machines"
+        ],
+        "properties": {
+          "answer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its latest answer: what it reported when done."
+          },
+          "failure": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why its last run ended without an answer, when it failed."
+          },
+          "machines": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Its machines: the copies it started with and any it made or was lent."
+          },
+          "returned": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Machines lent to it that went back to the parent when it finished."
+          },
+          "status": {
+            "$ref": "#/components/schemas/SubagentStatus"
+          },
+          "thread": {
+            "$ref": "#/components/schemas/Thread"
+          }
+        }
+      },
+      "SubagentMachines": {
+        "type": "string",
+        "description": "What a sub-agent starts with of its parent's machines (§14.16).",
+        "enum": [
+          "copy",
+          "none"
+        ]
+      },
+      "SubagentMessage": {
+        "type": "object",
+        "required": [
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "SubagentStatus": {
+        "type": "string",
+        "description": "Where a sub-agent is.",
+        "enum": [
+          "running",
+          "waiting",
+          "done",
+          "failed",
+          "cancelled"
         ]
       },
       "SubmitReview": {
@@ -17802,6 +18323,14 @@
             ],
             "format": "date-time",
             "description": "Snoozed until then; once passed, it \"woke\" until you look at it."
+          },
+          "spawned_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The thread whose agent started it, as a sub-agent (§14.16)."
           },
           "status": {
             "$ref": "#/components/schemas/ThreadStatus"

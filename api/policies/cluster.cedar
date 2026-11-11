@@ -63,6 +63,14 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal is Thread, action == Action::"call_thread_mcp_tool", resource)
 when { resource has project_editor && principal in resource.project_editor };
 
+@id("cancel_subagent:project:editor")
+permit (principal, action == Action::"cancel_subagent", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("cancel_subagent:thread:project:editor")
+permit (principal is Thread, action == Action::"cancel_subagent", resource)
+when { resource has project_editor && principal in resource.project_editor };
+
 @id("checkpoint_machine:project:editor")
 permit (principal, action == Action::"checkpoint_machine", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -326,6 +334,14 @@ when { (principal is User || principal is ServiceAccount) && resource has org_ad
 permit (principal, action == Action::"get_service_account", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
+@id("get_subagent:project:viewer")
+permit (principal, action == Action::"get_subagent", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
+@id("get_subagent:thread:project:viewer")
+permit (principal is Thread, action == Action::"get_subagent", resource)
+when { resource has project_viewer && principal in resource.project_viewer };
+
 @id("get_thread:project:viewer")
 permit (principal, action == Action::"get_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
@@ -523,6 +539,14 @@ when { principal is User || principal is ServiceAccount };
 permit (principal, action == Action::"list_side_chats", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
+@id("list_subagents:project:viewer")
+permit (principal, action == Action::"list_subagents", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
+@id("list_subagents:thread:project:viewer")
+permit (principal is Thread, action == Action::"list_subagents", resource)
+when { resource has project_viewer && principal in resource.project_viewer };
+
 @id("list_thread_mcp_tools:project:editor")
 permit (principal, action == Action::"list_thread_mcp_tools", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -581,6 +605,14 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 
 @id("mcp_oauth_callback:public")
 permit (principal, action == Action::"mcp_oauth_callback", resource);
+
+@id("message_subagent:project:editor")
+permit (principal, action == Action::"message_subagent", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("message_subagent:thread:project:editor")
+permit (principal is Thread, action == Action::"message_subagent", resource)
+when { resource has project_editor && principal in resource.project_editor };
 
 @id("mint_thread_token:agents")
 permit (principal in Role::"agents", action == Action::"mint_thread_token", resource);
@@ -779,6 +811,14 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 
 @id("signal_machine:thread:project:editor")
 permit (principal is Thread, action == Action::"signal_machine", resource)
+when { resource has project_editor && principal in resource.project_editor };
+
+@id("spawn_subagent:project:editor")
+permit (principal, action == Action::"spawn_subagent", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("spawn_subagent:thread:project:editor")
+permit (principal is Thread, action == Action::"spawn_subagent", resource)
 when { resource has project_editor && principal in resource.project_editor };
 
 @id("spin_down_machine:project:editor")

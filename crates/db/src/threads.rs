@@ -73,6 +73,8 @@ pub struct Thread {
     pub forked_at_entry: Option<i64>,
     /// The thread it's a side chat of (§14.14).
     pub side_of: Option<Uuid>,
+    /// The thread whose agent started it, as a sub-agent (§14.16).
+    pub spawned_by: Option<Uuid>,
     pub created_at: OffsetDateTime,
     pub archived_at: Option<OffsetDateTime>,
     /// The sidecar's run state (`pi.threads.status`); absent until it has the thread.
@@ -94,7 +96,7 @@ pub struct Thread {
 }
 
 const SELECT: &str = "select t.id, t.project_id, t.title, t.acting_as, t.created_by, t.access, t.model, \
-     t.forked_from, t.forked_at_entry, t.side_of, t.created_at, t.archived_at, p.status, p.session_id, p.conversation_id, \
+     t.forked_from, t.forked_at_entry, t.side_of, t.spawned_by, t.created_at, t.archived_at, p.status, p.session_id, p.conversation_id, \
      p.effort, p.fast, p.waiting_on, p.clear_pending, greatest(t.created_at, p.updated_at) as last_activity_at, \
      (select max(e.id) from pi.entries e where e.session_id = p.session_id and e.conversation_id = p.conversation_id) as latest_entry \
      from threads.threads t left join pi.threads p on p.thread_id = t.id";
@@ -203,7 +205,7 @@ pub async fn list(
         Listed::Archived => " and t.archived_at is not null",
     };
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "{SELECT} where t.project_id = $1{filter} and t.side_of is null order by t.created_at desc limit $2"
+        "{SELECT} where t.project_id = $1{filter} and t.side_of is null and t.spawned_by is null order by t.created_at desc limit $2"
     )))
     .bind(project)
     .bind(limit)
@@ -522,6 +524,112 @@ pub async fn link_checkpoint(
     .bind(snapshot)
     .execute(conn)
     .await?;
+    Ok(())
+}
+
+/// Make `child` a sub-agent of `parent`, started by its tool call `call`
+/// (§14.16). False when that call already started one.
+pub async fn link_subagent(
+    db: &Db,
+    child: Uuid,
+    parent: Uuid,
+    call: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let linked = sqlx::query(
+        "update threads.threads set spawned_by = $2, spawned_call = $3 where id = $1 \
+           and not exists (select from threads.threads where spawned_by = $2 and spawned_call = $3)",
+    )
+    .bind(child)
+    .bind(parent)
+    .bind(call)
+    .execute(&mut *conn)
+    .await?;
+    Ok(linked.rows_affected() > 0)
+}
+
+/// The sub-agent `parent`'s tool call `call` started, if one did.
+pub async fn subagent_by_call(
+    db: &Db,
+    parent: Uuid,
+    call: &str,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_scalar("select id from threads.threads where spawned_by = $1 and spawned_call = $2")
+        .bind(parent)
+        .bind(call)
+        .fetch_optional(&mut *conn)
+        .await
+}
+
+/// `parent`'s sub-agents, oldest first.
+pub async fn subagents(db: &Db, parent: Uuid) -> Result<Vec<Thread>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{SELECT} where t.spawned_by = $1 order by t.created_at, t.id"
+    )))
+    .bind(parent)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// How many sub-agents up `thread` is: 0 for one a person started.
+pub async fn subagent_depth(db: &Db, thread: Uuid) -> Result<i64, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_scalar(
+        "with recursive up(id, parent, depth) as ( \
+             select id, spawned_by, 0 from threads.threads where id = $1 \
+             union all \
+             select t.id, t.spawned_by, up.depth + 1 from threads.threads t join up on t.id = up.parent \
+              where up.depth < 32) \
+         select max(depth)::bigint from up",
+    )
+    .bind(thread)
+    .fetch_one(&mut *conn)
+    .await
+    .map(|d: Option<i64>| d.unwrap_or(0))
+}
+
+/// Record that `lender` lent `machine` to its sub-agent `thread`.
+pub async fn lend_machine(
+    db: &Db,
+    thread: Uuid,
+    machine: Uuid,
+    lender: Uuid,
+) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query(
+        "insert into threads.lent_machines (thread_id, machine_id, lender) values ($1, $2, $3) \
+         on conflict (thread_id, machine_id) do update set lender = excluded.lender, returned_at = null, lent_at = now()",
+    )
+    .bind(thread)
+    .bind(machine)
+    .bind(lender)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The machines `thread` was lent and hasn't given back: `(machine, lender)`.
+pub async fn lent_to(db: &Db, thread: Uuid) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(
+        "select machine_id, lender from threads.lent_machines where thread_id = $1 and returned_at is null \
+         order by lent_at",
+    )
+    .bind(thread)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// `machine`, lent to `thread`, is back with its lender.
+pub async fn lent_returned(db: &Db, thread: Uuid, machine: Uuid) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query("update threads.lent_machines set returned_at = now() where thread_id = $1 and machine_id = $2")
+        .bind(thread)
+        .bind(machine)
+        .execute(&mut *conn)
+        .await?;
     Ok(())
 }
 

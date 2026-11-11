@@ -3095,3 +3095,141 @@ async fn actions_wait_in_the_outbox_while_the_sidecar_is_down_and_arrive_in_orde
     assert_eq!(deliver(&a.c.state, &again).await, Delivered::Done);
     assert_eq!(a.calls.lock().unwrap().len(), 2);
 }
+
+/// An agents sidecar enough for sub-agents (§14.16): threads it's given
+/// exist and are idle; one in `answered` has answered.
+async fn subagent_sidecar() -> (
+    String,
+    Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+) {
+    use axum::extract::{Path, State};
+    use axum::routing::{get, post};
+    type Answered = Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+    let answered: Answered = Arc::default();
+    fn state(thread: &str) -> Value {
+        json!({ "thread_id": thread, "session_id": SESSION, "conversation_id": 1, "status": "idle",
+                "pending_approvals": [], "pending_questions": [], "branches": [], "queued": [] })
+    }
+    let app = Router::new()
+        .route(
+            "/threads",
+            post(|axum::Json(b): axum::Json<Value>| async move {
+                axum::Json(state(b["thread_id"].as_str().unwrap()))
+            }),
+        )
+        .route("/threads/{id}", get(|Path(id): Path<String>| async move { axum::Json(state(&id)) }))
+        .route("/threads/{id}/submit", post(|| async { axum::Json(json!({ "submission_id": 1 })) }))
+        .route(
+            "/threads/{id}/entries",
+            get(|State(a): State<Answered>, Path(id): Path<String>| async move {
+                let entries = if a.lock().unwrap().contains(&id) {
+                    vec![json!({ "conversation_id": 1, "entry": { "id": 4, "kind": "pi.assistant",
+                        "model": [{ "role": "assistant", "content": [{ "type": "text", "text": "done" }] }] } })]
+                } else {
+                    Vec::new()
+                };
+                axum::Json(json!({ "entries": entries }))
+            }),
+        )
+        .with_state(answered.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (format!("http://{addr}"), answered)
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn sub_agents_get_copies_of_the_parents_machines_and_lent_ones_come_back(pool: PgPool) {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (url, answered) = subagent_sidecar().await;
+    let c = Cluster::with_agents(pool.clone(), None, true, Some(url)).await;
+    let (h1, h2) = two_hosts(&c).await;
+    let parent = c.thread().await;
+    let copied = c
+        .create(json!({ "name": "src", "tolerations": [TRUSTED] }))
+        .await;
+    let lent = c
+        .create(json!({ "name": "db", "tolerations": [TRUSTED] }))
+        .await;
+    c.pass().await;
+    for _ in 0..2 {
+        h1.heartbeat().await.unwrap();
+        h2.heartbeat().await.unwrap();
+    }
+    for m in [&copied, &lent] {
+        assert_eq!(c.machine(&m["id"]).await["state"], "running");
+    }
+    for m in [&copied, &lent] {
+        let (status, _) = c
+            .post(
+                &format!("/v1/machines/{}/attach", m["id"].as_str().unwrap()),
+                json!({ "thread": parent }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    // A head to copy from.
+    c.bash_with(&copied["id"], json!({ "cmd": "make" }), &[])
+        .await;
+    let head = c.machine(&copied["id"]).await["head"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (status, sub) = c
+        .post(
+            &format!("/v1/threads/{parent}/subagents"),
+            json!({ "task": "migrate the schema", "model": "gpt-5-codex", "lend": ["db"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{sub}");
+    let child = sub["thread"]["id"].as_str().unwrap().to_owned();
+
+    // A stopped copy of `src` at its head; `db` itself, lent.
+    let (_, mine) = c
+        .call(
+            Method::GET,
+            &format!("/v1/machines?thread={child}"),
+            Some(c.alice),
+            None,
+        )
+        .await;
+    let mine = mine.as_array().unwrap();
+    assert_eq!(mine.len(), 2, "{mine:?}");
+    let copy = mine.iter().find(|m| m["id"] != lent["id"]).unwrap();
+    assert_ne!(copy["id"], copied["id"]);
+    assert_eq!(copy["desired_state"], "stopped");
+    assert_eq!(copy["head"], head.as_str());
+    assert!(mine.iter().any(|m| m["id"] == lent["id"]));
+    assert_eq!(
+        c.machine(&copied["id"]).await["thread"],
+        parent.to_string(),
+        "the original stays"
+    );
+    assert_eq!(c.machine(&lent["id"]).await["thread"], child.as_str());
+
+    // Done: `db` goes back to the parent; the copy stays the sub-agent's.
+    answered.lock().unwrap().insert(child.clone());
+    let (_, done) = c
+        .call(
+            Method::GET,
+            &format!("/v1/threads/{parent}/subagents/{child}"),
+            Some(c.alice),
+            None,
+        )
+        .await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(done["returned"], json!([lent["id"]]));
+    assert_eq!(c.machine(&lent["id"]).await["thread"], parent.to_string());
+    assert_eq!(c.machine(&copy["id"]).await["thread"], child.as_str());
+    // Asked again, nothing more to give back.
+    let (_, again) = c
+        .call(
+            Method::GET,
+            &format!("/v1/threads/{parent}/subagents/{child}"),
+            Some(c.alice),
+            None,
+        )
+        .await;
+    assert_eq!(again["returned"], json!([]));
+}

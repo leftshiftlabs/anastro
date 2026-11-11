@@ -275,14 +275,14 @@ pub struct Agents {
     pub default_access: ThreadAccess,
 }
 
-fn sidecar(state: &AppState) -> Result<&Agents, ApiError> {
+pub(super) fn sidecar(state: &AppState) -> Result<&Agents, ApiError> {
     state
         .agents
         .as_ref()
         .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "threads aren't enabled"))
 }
 
-fn from_agents(e: agents::Error) -> ApiError {
+pub(super) fn from_agents(e: agents::Error) -> ApiError {
     match e {
         agents::Error::Status { status, problem } => {
             let detail = problem
@@ -346,7 +346,7 @@ fn status(s: &str) -> ThreadStatus {
     }
 }
 
-fn thread(t: &db_threads::Thread, live: Option<&str>) -> Thread {
+pub(super) fn thread(t: &db_threads::Thread, live: Option<&str>) -> Thread {
     Thread {
         id: t.id,
         project: t.project_id,
@@ -366,6 +366,7 @@ fn thread(t: &db_threads::Thread, live: Option<&str>) -> Thread {
         forked_from: t.forked_from,
         forked_at_entry: t.forked_at_entry,
         side_of: t.side_of,
+        spawned_by: t.spawned_by,
         created_at: t.created_at,
         archived_at: t.archived_at,
         waiting_on: match t.waiting_on.as_deref() {
@@ -462,7 +463,7 @@ fn question(q: agents::Question) -> Question {
     }
 }
 
-fn live_status(s: agents::ThreadStateStatus) -> &'static str {
+pub(super) fn live_status(s: agents::ThreadStateStatus) -> &'static str {
     match s {
         agents::ThreadStateStatus::Idle => "idle",
         agents::ThreadStateStatus::Running => "running",
@@ -681,7 +682,7 @@ async fn create_thread(
 }
 
 /// Create a thread and hand it to the sidecar, its attachments already checked.
-async fn start(
+pub(super) async fn start(
     state: &AppState,
     user: Uuid,
     req: CreateThread,
@@ -1532,19 +1533,19 @@ async fn settings(
 }
 
 /// A message as checked for the sidecar.
-struct Message {
-    text: String,
-    attachments: Option<Vec<agents::Attachment>>,
-    model: Option<String>,
-    effort: Option<Effort>,
-    fast: Option<bool>,
-    compact: bool,
-    request_id: Option<String>,
+pub(super) struct Message {
+    pub text: String,
+    pub attachments: Option<Vec<agents::Attachment>>,
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+    pub fast: Option<bool>,
+    pub compact: bool,
+    pub request_id: Option<String>,
     /// A steer declines the pending approvals in this name.
-    sent_by: String,
+    pub sent_by: String,
 }
 
-async fn submit(
+pub(super) async fn submit(
     state: &AppState,
     id: Uuid,
     message: Message,
