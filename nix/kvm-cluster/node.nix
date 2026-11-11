@@ -32,15 +32,34 @@ in
 
   # node.worker.vm_disk (repo/nodes): the container has no disk of its own to
   # give machines, so a sparse file, which the host agent formats and mounts.
+  # Big enough for a machine of the default size (a 20 GiB disk) and then
+  # some. One an older system made smaller grows, filesystem and all, as long
+  # as the host agent hasn't mounted it yet.
   systemd.services.anastro-cluster-vm-disk = {
     wantedBy = [ "multi-user.target" ];
     before = [ "anastro-machined.service" ];
+    path = [
+      pkgs.coreutils
+      pkgs.e2fsprogs
+      pkgs.util-linux
+    ];
     serviceConfig = {
       Type = "oneshot";
       RemainAfterExit = true;
     };
     script = ''
-      [ -e /var/lib/anastro-vm-disk.img ] || ${pkgs.coreutils}/bin/truncate -s 20G /var/lib/anastro-vm-disk.img
+      img=/var/lib/anastro-vm-disk.img
+      size=64G
+      if [ ! -e "$img" ]; then
+        truncate -s "$size" "$img"
+      elif [ "$(stat -c %s "$img")" -lt "$(numfmt --from=iec "$size")" ] && [ -z "$(losetup -j "$img")" ]; then
+        truncate -s "$size" "$img"
+        if [ "$(blkid -o value -s TYPE "$img" || true)" = ext4 ]; then
+          e2fsck -f -y "$img" || [ $? -le 1 ]
+          resize2fs "$img"
+        fi
+        echo "grew $img to $size"
+      fi
     '';
   };
 }

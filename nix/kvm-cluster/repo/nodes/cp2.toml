@@ -15,5 +15,5 @@ relay_url = "http://172.31.214.12:3340"
 
 [node.worker]
 max_cpu    = "75%"
-max_memory = "3G"
+max_memory = "4608M"   # a default machine (4 GiB) fits; 3 × 4.5 GiB of Colima's 16
 vm_disk    = "/var/lib/anastro-vm-disk.img"   # a sparse file (node.nix)
