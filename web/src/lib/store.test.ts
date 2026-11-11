@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { useUi } from "./store";
+import { DRAWER_HEIGHT, drawerOf, useUi } from "./store";
 
 test("each thread keeps its panel, and gets it back after a reload", async () => {
   const ui = useUi.getState();
@@ -71,4 +71,31 @@ test("a panel kept before tabs were yours opens with the tab it showed", async (
   localStorage.setItem("anastro.ui", JSON.stringify({ state: { threads: { "": { tab: "diff", machine: "m1", files: {}, width: 540 } } }, version: 0 }));
   await useUi.persist.rehydrate();
   expect(useUi.getState()).toMatchObject({ tabs: [{ id: "diff", kind: "diff" }], inspector: { tab: "diff", machine: "m1" } });
+});
+
+test("each thread keeps its terminal drawer, shown or not, how tall and on which machine, across a reload", async () => {
+  const ui = useUi.getState();
+  ui.showThread("t1");
+  expect(drawerOf(useUi.getState())).toEqual({ open: false, height: DRAWER_HEIGHT });
+  ui.toggleDrawer();
+  ui.setDrawer({ height: 400 });
+  ui.openDrawer("m2");
+  expect(drawerOf(useUi.getState())).toEqual({ open: true, height: 400, machine: "m2" });
+
+  ui.showThread("t2");
+  expect(drawerOf(useUi.getState()).open).toBe(false);
+  // Outside threads, its machine is the one shown.
+  ui.showThread(undefined);
+  ui.openDrawer("m3");
+  expect(useUi.getState().inspector.machine).toBe("m3");
+  expect(drawerOf(useUi.getState())).toEqual({ open: true, height: DRAWER_HEIGHT });
+
+  const stored = localStorage.getItem("anastro.ui")!;
+  useUi.setState({ drawers: {} });
+  localStorage.setItem("anastro.ui", stored);
+  await useUi.persist.rehydrate();
+  useUi.getState().showThread("t1");
+  expect(drawerOf(useUi.getState())).toEqual({ open: true, height: 400, machine: "m2" });
+  useUi.getState().toggleDrawer();
+  expect(drawerOf(useUi.getState()).open).toBe(false);
 });

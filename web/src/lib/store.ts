@@ -68,6 +68,17 @@ export const MIN_TERMINAL_FONT_SIZE = 8;
 export const MAX_TERMINAL_FONT_SIZE = 20;
 export const TERMINAL_FONT_SIZE = 12;
 
+/** The terminal drawer under the chat (T3 Code's): shown, how tall, and the machine you picked for it, if any. */
+export type TerminalDrawer = { open: boolean; height: number; machine?: string };
+
+/** T3 Code's DEFAULT_THREAD_TERMINAL_HEIGHT. */
+export const DRAWER_HEIGHT = 280;
+
+const NO_DRAWER: TerminalDrawer = { open: false, height: DRAWER_HEIGHT };
+
+/** The drawer of the thread on screen (or outside threads). */
+export const drawerOf = (s: Pick<Ui, "drawers" | "thread">): TerminalDrawer => s.drawers[s.thread ?? ""] ?? NO_DRAWER;
+
 /** Local UI state only (§15.1): which org you're in, the inspector, composer drafts. */
 type Ui = {
   org?: string;
@@ -87,6 +98,8 @@ type Ui = {
   filePrefs: FilePrefs;
   /** The terminal's font size in px (T3 Code's, 8 to 20, 12 by default). */
   terminalFontSize: number;
+  /** Each thread's terminal drawer, by thread id, as T3 Code keeps its per thread; `""` is the drawer outside threads. */
+  drawers: Record<string, TerminalDrawer>;
   drafts: Record<string, string>;
   /** The model picker's favorites, as `account/model` (T3 Code's favorite models). */
   favoriteModels: string[];
@@ -129,6 +142,11 @@ type Ui = {
   setDiffPrefs(prefs: Partial<DiffPrefs>): void;
   setFilePrefs(prefs: Partial<FilePrefs>): void;
   setTerminalFontSize(size: number): void;
+  setDrawer(drawer: Partial<TerminalDrawer>): void;
+  /** Show or hide the terminal drawer (T3 Code's mod+J). */
+  toggleDrawer(): void;
+  /** Show the terminal drawer, on `machine` if given; outside threads, that's the machine shown. */
+  openDrawer(machine?: string): void;
   setDraft(key: string, text: string): void;
   toggleFavoriteModel(key: string): void;
   setNotifications(on: boolean): void;
@@ -203,6 +221,7 @@ export const useUi = create<Ui>()(
         diffPrefs: { layout: "stacked", wrap: false, tree: false },
         filePrefs: { wrap: false, explorer: true },
         terminalFontSize: TERMINAL_FONT_SIZE,
+        drawers: {},
         drafts: {},
         favoriteModels: [],
         notifications: false,
@@ -298,6 +317,13 @@ export const useUi = create<Ui>()(
         setDiffPrefs: (prefs) => set((s) => ({ diffPrefs: { ...s.diffPrefs, ...prefs } })),
         setFilePrefs: (prefs) => set((s) => ({ filePrefs: { ...s.filePrefs, ...prefs } })),
         setTerminalFontSize: (size) => set({ terminalFontSize: Math.min(MAX_TERMINAL_FONT_SIZE, Math.max(MIN_TERMINAL_FONT_SIZE, Math.round(size))) }),
+        setDrawer: (drawer) => set((s) => ({ drawers: { ...s.drawers, [s.thread ?? ""]: { ...drawerOf(s), ...drawer } } })),
+        toggleDrawer: () => get().setDrawer({ open: !drawerOf(get()).open }),
+        openDrawer: (machine) => {
+          const ui = get();
+          if (machine && !ui.thread) ui.showMachine(machine);
+          ui.setDrawer(machine && ui.thread ? { open: true, machine } : { open: true });
+        },
         // A width is how you like the panel, not a choice of what it shows.
         // Hiding it restores its width, as T3 Code's toggle does.
         setPanel: (panel) =>
@@ -329,6 +355,7 @@ export const useUi = create<Ui>()(
         diffPrefs: s.diffPrefs,
         filePrefs: s.filePrefs,
         terminalFontSize: s.terminalFontSize,
+        drawers: s.drawers,
         drafts: s.drafts,
         favoriteModels: s.favoriteModels,
         notifications: s.notifications,
