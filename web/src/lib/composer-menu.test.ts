@@ -8,6 +8,7 @@ import {
   replaceRange,
   searchCommands,
   threadMention,
+  threadOfLink,
   threadOfUrl,
   threadUrl,
 } from "./composer-menu";
@@ -76,4 +77,10 @@ test("a thread mention is a markdown link to its page", () => {
   expect(threadMention("Fix [auth]\n now", url)).toBe("[Fix \\[auth\\] now](https://a.dev/projects/p1/threads/t2)");
   expect(threadOfUrl(url)).toEqual({ project: "p1", thread: "t2" });
   expect(threadOfUrl("https://a.dev/projects/p1")).toBeNull();
+});
+
+test("a pasted link to a thread here is that thread", () => {
+  expect(threadOfLink(" https://a.dev/projects/p1/threads/t2?panel=files#x\n", "https://a.dev")).toEqual({ project: "p1", thread: "t2" });
+  expect(threadOfLink("https://b.dev/projects/p1/threads/t2", "https://a.dev")).toBeNull();
+  expect(threadOfLink("see https://a.dev/projects/p1/threads/t2", "https://a.dev")).toBeNull();
 });

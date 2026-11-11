@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckIcon, CornerUpRightIcon, FileIcon, ListPlusIcon, Minimize2Icon, PaperclipIcon, PlayIcon, XIcon } from "lucide-react";
 import {
   type ClipboardEvent,
@@ -12,6 +12,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { threadQuery, threadsQuery } from "@/api/queries";
 import type { Machine } from "@/api/types";
 import {
   caretOnEdge,
@@ -29,7 +30,7 @@ import {
   timelinePageKey,
 } from "@/lib/composer";
 import { addMention, fileMention, MENTION_TYPE } from "@/lib/chat-context";
-import { type Command, detectTrigger, replaceRange, threadMention, threadUrl, type Trigger } from "@/lib/composer-menu";
+import { type Command, detectTrigger, replaceRange, threadMention, threadOfLink, threadUrl, type Trigger } from "@/lib/composer-menu";
 import { type DraftFile, draftFiles, type StashEntry, useDrafts } from "@/lib/drafts";
 import { capabilitiesOf, type Effort, hasTraits, type Traits } from "@/lib/traits";
 import { fmt } from "@/lib/inference";
@@ -281,6 +282,7 @@ export function Composer({
   const searchable = mentions?.machines?.filter((m) => m.workspace && m.head) ?? [];
   const live =
     trigger && trigger.key === draftKey && !sending && text.slice(trigger.start, trigger.end) === SIGIL[trigger.kind] + trigger.query ? trigger : null;
+  const qc = useQueryClient();
   const [modelOpen, setModelOpen] = useState(false);
   const [traitsOpen, setTraitsOpen] = useState(false);
   const models = useQuery({ ...modelsQuery, enabled: !!traits && !!onTraits });
@@ -429,7 +431,11 @@ export function Composer({
     if (refused) setError(refused);
   };
 
-  /** A long paste goes in as a file, unless you paste it as text with ⌘⇧V (T3 Code's pasted-text attachments). */
+  /**
+   * A long paste goes in as a file, unless you paste it as text with ⌘⇧V (T3
+   * Code's pasted-text attachments); a thread's link goes in as a mention of
+   * it, named for its title (T3 Code's pasted thread links).
+   */
   const paste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     const asText = Date.now() <= pasteAsTextUntil.current;
     pasteAsTextUntil.current = 0;
@@ -440,6 +446,19 @@ export function Composer({
     }
     const plain = e.clipboardData.getData("text/plain");
     const el = e.currentTarget;
+    const linked = !asText && threadOfLink(plain, window.location.origin);
+    if (linked) {
+      e.preventDefault();
+      const title =
+        qc.getQueryData(threadsQuery(linked.project).queryKey)?.find((t) => t.id === linked.thread)?.title ??
+        qc.getQueryData(threadQuery(linked.thread).queryKey)?.thread.title ??
+        "Thread";
+      const before = el.value.slice(0, el.selectionStart);
+      const mention = `${before && !/\s$/.test(before) ? " " : ""}${threadMention(title, threadUrl(window.location.origin, linked.project, linked.thread))} `;
+      const next = replaceRange(el.value, el.selectionStart, el.selectionEnd, mention);
+      replace(next.text, next.cursor);
+      return;
+    }
     const tooLong = el.value.length - (el.selectionEnd - el.selectionStart) + plain.length > MAX_PROMPT_CHARS;
     if (asText || !(pasteAsFile(plain) || tooLong)) return;
     e.preventDefault();

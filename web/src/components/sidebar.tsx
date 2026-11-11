@@ -16,6 +16,8 @@ import { useEffect, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { machinesQuery, threadsQuery, whoamiQuery } from "@/api/queries";
 import type { Project, Thread } from "@/api/types";
+import { MENTION_TYPE } from "@/lib/chat-context";
+import { threadMention, threadUrl } from "@/lib/composer-menu";
 import { ago } from "@/lib/format";
 import { useCurrent } from "@/lib/org";
 import { isNewThread, mod, NEW_THREAD_SHORTCUT } from "@/lib/shortcuts";
@@ -199,6 +201,11 @@ function Threads({ project }: { project: Project }) {
             <Link
               to="/projects/$projectId/threads/$threadId"
               params={{ projectId: project.id, threadId: t.id }}
+              // Dragged into a chat, a mention of it (T3 Code's thread drop).
+              onDragStart={(e) => {
+                e.dataTransfer.setData(MENTION_TYPE, threadMention(t.title || "Untitled", threadUrl(window.location.origin, project.id, t.id)));
+                e.dataTransfer.effectAllowed = "all";
+              }}
               className={cn(
                 "group/sidebar-row flex h-9 w-full items-center gap-2 rounded-md ps-9 pe-2.5 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                 active && "bg-sidebar-row-active",

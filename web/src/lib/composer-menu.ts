@@ -136,3 +136,14 @@ export function threadOfUrl(url: string): { project: string; thread: string } | 
   const m = /^https?:\/\/[^/\s]+\/projects\/([^/\s?#]+)\/threads\/([^/\s?#]+)$/.exec(url);
   return m ? { project: m[1], thread: m[2] } : null;
 }
+
+/** The thread a pasted link opens here, if that's all the paste is: a thread's Copy link, say. */
+export function threadOfLink(text: string, origin: string): { project: string; thread: string } | null {
+  let url: URL;
+  try {
+    url = new URL(text.trim());
+  } catch {
+    return null;
+  }
+  return url.origin === origin ? threadOfUrl(url.origin + url.pathname) : null;
+}

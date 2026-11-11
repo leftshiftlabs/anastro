@@ -725,6 +725,42 @@ test("/model opens the model picker, /effort the traits, /compact compacts and /
   await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1"));
 });
 
+test("a thread's link pasted, or the thread dragged from the sidebar, goes in as a mention that opens it", async () => {
+  setup("idle", [machine()], {
+    "GET /v1/threads": [thread().thread, thread({ id: "t2", title: "Release notes" }).thread],
+  });
+  const { router } = renderApp("/projects/p1/threads/t1");
+  const nav = await screen.findByRole("complementary", { name: "Navigation" });
+  const link = await within(nav).findByRole("link", { name: /Release notes/ });
+  const box = screen.getByRole("textbox", { name: "Message" });
+  const url = `${window.location.origin}/projects/p1/threads/t2`;
+
+  fireEvent.change(box, { target: { value: "Like" } });
+  fireEvent.paste(box, { clipboardData: { files: [], getData: () => `${url}?panel=files` } });
+  expect(box).toHaveValue(`Like [Release notes](${url}) `);
+
+  fireEvent.change(box, { target: { value: "" } });
+  const data: Record<string, string> = {};
+  const dataTransfer = {
+    types: [] as string[],
+    setData: (type: string, value: string) => {
+      data[type] = value;
+      dataTransfer.types.push(type);
+    },
+    getData: (type: string) => data[type] ?? "",
+    dropEffect: "none",
+    effectAllowed: "none",
+  };
+  fireEvent.dragStart(link, { dataTransfer });
+  const chat = screen.getByText("The auth test fails ~1 in 10");
+  fireEvent.dragEnter(chat, { dataTransfer });
+  fireEvent.drop(chat, { dataTransfer });
+  expect(box).toHaveValue(`[Release notes](${url}) `);
+
+  fireEvent.click(within(screen.getByLabelText("Context in this message")).getByRole("button", { name: "Thread Release notes" }));
+  await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1/threads/t2"));
+});
+
 test("the context meter shows how full the model's window is from the newest answer", async () => {
   const answer = {
     role: "assistant",
