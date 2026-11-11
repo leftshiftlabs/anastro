@@ -98,7 +98,9 @@ export async function gate(deps: ToolDeps, info: ThreadInfo, api: ToolExecutionA
   if (info.access === "full") return undefined;
   if (allowed(await deps.allowRules(info.project), g.tool, g.subject)) return undefined;
   const decision = await requestApproval(api, context, { tool: g.tool, summary: g.summary, args: g.args });
-  return decision.status === "approved" ? undefined : text(`denied by ${decision.decidedBy ?? "a person"}: ${g.summary}`, true);
+  if (decision.status === "approved") return undefined;
+  const why = decision.reason !== undefined ? `\nThey sent this instead: ${decision.reason}` : "";
+  return text(`denied by ${decision.decidedBy ?? "a person"}: ${g.summary}${why}`, true);
 }
 
 export function machineTools(deps: ToolDeps): Extension {

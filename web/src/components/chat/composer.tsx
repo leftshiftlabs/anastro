@@ -69,6 +69,8 @@ type Props = {
   draftKey: string;
   /** The thread is working: sending steers or queues. */
   running?: boolean;
+  /** An approval is pending: sending declines it and steers the agent, rather than queueing behind it (T3 Code). */
+  approving?: boolean;
   /** Why nothing can be sent now. */
   disabledReason?: string | null;
   placeholder?: string;
@@ -216,6 +218,7 @@ export function ChatDropZone({ draftKey, disabled, children }: { draftKey: strin
 export function Composer({
   draftKey,
   running,
+  approving,
   disabledReason: disabledProp,
   placeholder,
   model,
@@ -315,7 +318,8 @@ export function Composer({
   );
   const activeItem = menu.items.find((i) => i.id === highlighted) ?? menu.items[0];
 
-  const followUp = useUi((s) => s.followUp);
+  const preferred = useUi((s) => s.followUp);
+  const followUp = approving ? "steer" : preferred;
   const otherFollowUp = followUp === "steer" ? "queue" : "steer";
   // Holding ⌘ turns the button into the other follow-up, as in T3 Code.
   useEffect(() => {

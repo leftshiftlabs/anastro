@@ -179,6 +179,51 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     ]);
   });
 
+  it("declines a pending approval when a person steers, with the message as the reason", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const box = { id: crypto.randomUUID(), name: "box", project: PROJECT, state: "running", thread };
+    fake.machines.set(box.id, box);
+    const h = host(
+      fake,
+      new Map([
+        [
+          thread,
+          [
+            fauxAssistantMessage(fauxToolCall("bash", { machine: box.id, command: "rm -rf build" }), { stopReason: "toolUse" }),
+            fauxAssistantMessage("keeping build"),
+          ],
+        ],
+      ]),
+    );
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "supervised", message: "clean up" });
+    const waiting = await until(async () => {
+      const s = await h.state(thread);
+      return s.status === "waiting" ? s : undefined;
+    }, "an approval");
+    await h.submit(thread, { message: "keep build, just clear dist", mode: "next_round", sent_by: "user:alice" });
+    expect((await settled(h, thread)).status).toBe("idle");
+    expect(fake.executions).toBe(0);
+    const entries = await log(h, thread);
+    expect(entries.map((e) => e.kind)).toEqual([
+      "pi.user",
+      "pi.assistant",
+      "anastro.approval",
+      "anastro.approval-decision",
+      "pi.tool-result",
+      "pi.user",
+      "pi.assistant",
+    ]);
+    expect(entries[3]!.data).toEqual({
+      id: waiting.pending_approvals[0]!.id,
+      decision: "denied",
+      by: "user:alice",
+      reason: "keep build, just clear dist",
+    });
+    expect(JSON.stringify(entries[4])).toContain("They sent this instead: keep build, just clear dist");
+    expect(JSON.stringify(entries[5]!.model)).toContain("keep build, just clear dist");
+  });
+
   const QUESTIONS: JsonObject = {
     questions: [
       {

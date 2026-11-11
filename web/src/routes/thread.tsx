@@ -500,6 +500,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
           <Composer
             draftKey={draftKey}
             running={busy(t.status)}
+            approving={pendingApprovals.length > 0}
             model={model ?? t.model ?? null}
             onModel={setModel}
             traits={traits ?? { effort: t.effort ?? null, fast: t.fast }}

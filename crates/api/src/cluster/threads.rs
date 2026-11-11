@@ -980,7 +980,7 @@ async fn send_message(
     Path(id): Path<Uuid>,
     Json(req): Json<SendMessage>,
 ) -> Result<Json<Submitted>, ApiError> {
-    thread_for(&state, &principal, id).await?;
+    let (_, user) = thread_for(&state, &principal, id).await?;
     let message = Message {
         text: req.message,
         attachments: attachments(req.attachments)?,
@@ -989,6 +989,7 @@ async fn send_message(
         fast: req.fast,
         compact: req.compact,
         request_id: req.request_id,
+        sent_by: format!("user:{user}"),
     };
     submit(&state, id, message, SteerMode::Queue).await
 }
@@ -1019,7 +1020,7 @@ async fn steer_thread(
     Path(id): Path<Uuid>,
     Json(req): Json<Steer>,
 ) -> Result<Json<Submitted>, ApiError> {
-    thread_for(&state, &principal, id).await?;
+    let (_, user) = thread_for(&state, &principal, id).await?;
     let message = Message {
         text: req.message,
         attachments: attachments(req.attachments)?,
@@ -1028,6 +1029,7 @@ async fn steer_thread(
         fast: req.fast,
         compact: false,
         request_id: req.request_id,
+        sent_by: format!("user:{user}"),
     };
     submit(&state, id, message, req.mode).await
 }
@@ -1061,6 +1063,8 @@ struct Message {
     fast: Option<bool>,
     compact: bool,
     request_id: Option<String>,
+    /// A steer declines the pending approvals in this name.
+    sent_by: String,
 }
 
 async fn submit(
@@ -1090,6 +1094,7 @@ async fn submit(
                 fast: message.fast,
                 compact: message.compact.then_some(true),
                 attachments: message.attachments,
+                sent_by: Some(message.sent_by),
             },
         )
         .await

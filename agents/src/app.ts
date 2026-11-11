@@ -149,6 +149,10 @@ const Submit = z
     ...settings,
     attachments: z.array(Attachment).optional(),
     compact: z.boolean().optional().openapi({ description: "Compact the context first; the message waits for the summary" }),
+    sent_by: z
+      .string()
+      .optional()
+      .openapi({ description: "Who sent it: a steer declines the pending approvals in their name, with the message as the reason" }),
   })
   .openapi("AgentsSubmit");
 

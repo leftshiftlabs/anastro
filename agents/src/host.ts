@@ -89,6 +89,8 @@ export type Submit = Settings & {
   attachments?: Attachment[];
   /** Compact the context first: the message waits for the summary. */
   compact?: boolean;
+  /** Who sent it: a steer declines the pending approvals in their name. */
+  sent_by?: string;
 };
 
 /** An edit of a queued message (§14.6); what's left out stays. */
@@ -688,8 +690,24 @@ export class Host {
       context,
     );
     if (req.mode === "interrupt") await this.interruptTools(session, row);
+    // A steer redirects a run waiting on approval (T3 Code): the calls waiting are denied, with the message as the
+    // reason, and the run goes on with the message, already in the inbox.
+    if (req.mode !== "queue") await this.declinePending(session, row, conversation, req.message, req.sent_by);
     session.lastBusy = Date.now();
     return { submission_id: submission.id };
+  }
+
+  private async declinePending(session: OpenSession, row: Row, conversation: Conversation, reason: string, by = "a person") {
+    const conversationId = row.conversation_id as ConversationId;
+    const approvals = (await session.harness.snapshot(ApprovalsDoc, conversationId, context)) as ApprovalsState | undefined;
+    for (const a of pending(approvals)) {
+      try {
+        await decide(conversation, a.id, "denied", by, this.now(), context, reason);
+      } catch (error) {
+        // Decided meanwhile.
+        if (!(error instanceof UnknownApproval)) throw error;
+      }
+    }
   }
 
   /**

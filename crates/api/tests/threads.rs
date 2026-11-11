@@ -541,6 +541,11 @@ async fn people_create_and_steer_threads_by_their_project_role(pool: PgPool) {
         .map(|b| b["mode"].clone())
         .collect();
     assert_eq!(modes, [json!("interrupt"), json!("queue")]);
+    // A steer declines what waits on approval in its sender's name.
+    assert_eq!(
+        api.calls("submit")[0]["sent_by"],
+        json!(format!("user:{alice_id}"))
+    );
 
     let (status, archived) = api
         .call(

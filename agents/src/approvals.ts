@@ -23,6 +23,8 @@ export type Approval = {
   requestedAt: number;
   decidedBy?: string;
   decidedAt?: number;
+  /** Why it was denied: the message a person sent instead (§14.6). */
+  reason?: string;
 };
 
 export type ApprovalsState = { items: Record<string, Approval> };
@@ -118,6 +120,7 @@ export async function decide(
   by: string,
   now: number,
   context: Context,
+  reason?: string,
 ): Promise<Approval> {
   return conversation.commit(async (tx) => {
     const doc = await tx.doc(ApprovalsDoc, conversation.id);
@@ -130,9 +133,10 @@ export async function decide(
     item.status = decision;
     item.decidedBy = by;
     item.decidedAt = now;
+    if (reason !== undefined) item.reason = reason;
     await tx.appendEntry(conversation.id, {
       kind: "anastro.approval-decision",
-      data: { id, decision, by } as JsonValue,
+      data: { id, decision, by, ...(reason !== undefined ? { reason } : {}) } as JsonValue,
     });
     return { ...item };
   }, context);

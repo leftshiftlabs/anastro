@@ -52,6 +52,16 @@ test("Shift+Enter continues a list and Tab indents it; Enter still sends", async
   expect(onSend).toHaveBeenCalledWith(expect.objectContaining({ text: "- one\n  -" }));
 });
 
+test("while an approval waits, Enter steers even when follow-ups queue", () => {
+  useUi.setState({ followUp: "queue" });
+  useUi.getState().setDraft("t1", "use pnpm instead");
+  const { input, onSend } = composer({ running: true, approving: true });
+  expect(screen.getByLabelText("Steer message")).toBeTruthy();
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(onSend).toHaveBeenCalledWith(expect.objectContaining({ text: "use pnpm instead", mode: "steer" }));
+  useUi.setState({ followUp: "steer" });
+});
+
 test("a draft keeps its files while you're on another thread", async () => {
   const { input } = composer();
   const file = new File(["hello"], "notes.txt", { type: "text/plain" });
