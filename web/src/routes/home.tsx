@@ -24,34 +24,38 @@ import { notify } from "@/components/notices";
 import { useCurrent } from "@/lib/org";
 import { parsePromptLink } from "@/lib/prompt-links";
 import { useSettings } from "@/lib/settings";
+import { NoProjectsHero } from "./welcome";
 import { useUi } from "@/lib/store";
 import type { Traits } from "@/lib/traits";
 
 /** No thread open: T3 Code's NoActiveThreadState. */
 export function Home() {
   const { projects } = useCurrent();
+  const loaded = useQuery(projectsQuery).isSuccess;
+  const welcomed = useSettings((s) => s.welcomed);
+  const navigate = useNavigate();
+  // The first time, with nothing set up yet, the Welcome page (T3 Code's onboarding).
+  const first = loaded && projects.length === 0 && !welcomed;
+  useEffect(() => {
+    if (first) void navigate({ to: "/welcome", replace: true });
+  }, [first, navigate]);
   return (
     <>
       <header className="flex h-(--workspace-topbar-height) shrink-0 items-center border-b px-4">
         <span className="text-sm font-medium text-foreground md:text-muted-foreground/60">No active thread</span>
       </header>
-      <Empty className="flex-1">
-        <div className="w-full max-w-lg px-8 py-12">
-          <EmptyHeader className="max-w-none">
-            {projects.length === 0 ? (
-              <>
-                <EmptyTitle>Add a project to start</EmptyTitle>
-                <EmptyDescription>Create a project on the left (+) to start a thread.</EmptyDescription>
-              </>
-            ) : (
-              <>
-                <EmptyTitle>Pick a thread to continue</EmptyTitle>
-                <EmptyDescription>Select an existing thread or create a new one to get started.</EmptyDescription>
-              </>
-            )}
-          </EmptyHeader>
-        </div>
-      </Empty>
+      {projects.length === 0 ? (
+        <NoProjectsHero />
+      ) : (
+        <Empty className="flex-1">
+          <div className="w-full max-w-lg px-8 py-12">
+            <EmptyHeader className="max-w-none">
+              <EmptyTitle>Pick a thread to continue</EmptyTitle>
+              <EmptyDescription>Select an existing thread or create a new one to get started.</EmptyDescription>
+            </EmptyHeader>
+          </div>
+        </Empty>
+      )}
     </>
   );
 }

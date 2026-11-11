@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { expect, test } from "vitest";
 import { useDrafts } from "@/lib/drafts";
 import { useUi } from "@/lib/store";
@@ -13,9 +13,26 @@ test("with no thread open, it asks you to pick one; with no project, to add one"
   expect(screen.getByText("No active thread")).toBeInTheDocument();
   view.unmount();
 
-  fakeApi({ ...signedIn, "GET /v1/projects": [] });
-  renderApp("/");
-  expect(await screen.findByText("Add a project to start")).toBeInTheDocument();
+  // The first time, with no project, the Welcome page; after it, the hero's Add project.
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/projects": [],
+    "GET /v1/inference/accounts": [],
+    "GET /v1/orgs/:org/mcp-servers": [],
+    "POST /v1/projects": docs,
+  });
+  const { router } = renderApp("/");
+  expect(await screen.findByRole("heading", { name: "Welcome to Anastro" })).toBeInTheDocument();
+  expect(router.state.location.pathname).toBe("/welcome");
+  expect(await within(screen.getByRole("region", { name: "Models" })).findByRole("link", { name: "Link an account" })).toHaveAttribute("href", "/settings/inference");
+  fireEvent.click(screen.getByRole("button", { name: "Skip for now" }));
+  expect(await screen.findByText("What should we work on?")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Add project" }));
+  const dialog = await screen.findByRole("dialog", { name: "Add project" });
+  fireEvent.change(within(dialog).getByRole("textbox", { name: "Project name" }), { target: { value: "docs" } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Add project" }));
+  await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p3"));
+  expect(api.find("POST", "/v1/projects")[0].body).toEqual({ org: "o1", name: "docs" });
 });
 
 test("a new thread shows the cluster's default access, and asks for the mode you pick", async () => {

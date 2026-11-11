@@ -3,6 +3,7 @@
 // NotificationSettings, its defaults for new threads, KeybindingsSettings,
 // its Diff rows and AboutSettingsPanel.
 import { useQuery } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { ChevronDownIcon, EllipsisIcon, MonitorIcon, MoonIcon, SearchIcon, SunIcon, TriangleAlertIcon, Undo2Icon } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useState } from "react";
 import { versionQuery } from "@/api/queries";
@@ -583,6 +584,16 @@ export function AboutSettings() {
             </span>
           }
           description="The version of Anastro this cluster runs."
+        />
+        <SettingsRow
+          id="welcome"
+          title="Welcome"
+          description="Link an inference account, create a project, and connect MCP servers."
+          control={
+            <Button size="sm" variant="outline" render={<Link to="/welcome" />}>
+              Open
+            </Button>
+          }
         />
       </SettingsSection>
       <SettingsSection title="Legal">

@@ -11,6 +11,7 @@ import { useUi } from "@/lib/store";
 import { undoLatest, useThreadSelection } from "@/lib/thread-actions";
 import { settled } from "@/lib/thread-list";
 import { cn } from "@/lib/utils";
+import { AddProjectHost } from "./add-project";
 import { CommandPalette } from "./command-palette";
 import { FileSearch } from "./file-search";
 import { CustomSnoozeHost } from "./custom-snooze";
@@ -163,6 +164,7 @@ export function Shell() {
           <StepUpPrompt />
           <CommandPalette />
           <FileSearch />
+          <AddProjectHost />
           <CustomSnoozeHost />
           <ThreadNotifications />
         </div>

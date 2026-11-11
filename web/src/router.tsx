@@ -33,6 +33,7 @@ import { AboutSettings, AppearanceSettings, DefaultsSettings, DiffSettings, Keyb
 import { SecretSettings } from "./routes/secrets";
 import { SignIn, SignInFinish } from "./routes/sign-in";
 import { UsageSettings } from "./routes/usage";
+import { Welcome } from "./routes/welcome";
 import { ThreadView } from "./routes/thread";
 
 type Context = { queryClient: QueryClient };
@@ -81,6 +82,7 @@ const appRoute = createRoute({
 });
 
 const homeRoute = createRoute({ getParentRoute: () => appRoute, path: "/", component: Home });
+const welcomeRoute = createRoute({ getParentRoute: () => appRoute, path: "/welcome", component: Welcome });
 // A prompt link: a new thread with the prompt in its composer.
 const newThreadLinkRoute = createRoute({ getParentRoute: () => appRoute, path: "/new", component: NewThreadLink });
 
@@ -181,6 +183,7 @@ const routeTree = rootRoute.addChildren([
   enrollRoute,
   appRoute.addChildren([
     homeRoute,
+    welcomeRoute,
     newThreadLinkRoute,
     projectRoute,
     threadRoute,
