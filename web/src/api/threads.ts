@@ -30,13 +30,13 @@ export async function loadOlder(qc: QueryClient, id: string, before: number) {
   mergeEntries(qc, id, page.entries, page);
 }
 
-type SidecarState = Partial<Pick<ThreadDetail, "conversation_id" | "pending_approvals" | "branches" | "run_failure" | "queued">> & {
+type SidecarState = Partial<Pick<ThreadDetail, "conversation_id" | "pending_approvals" | "pending_questions" | "branches" | "run_failure" | "queued">> & {
   status?: ThreadDetail["thread"]["status"];
 };
 
 /**
  * The thread's live updates (§15.1): new entries into the cached log, its
- * status and approvals into the cached thread, and the live state of the
+ * status, approvals and questions into the cached thread, and the live state of the
  * model's answer and running tools, from `GET /v1/threads/{id}/events`.
  */
 export function useThreadEvents(id: string, after: number | undefined, enabled: boolean): Live | undefined {
@@ -67,6 +67,7 @@ export function useThreadEvents(id: string, after: number | undefined, enabled: 
           thread: { ...d.thread, status: s.status ?? d.thread.status },
           conversation_id: s.conversation_id ?? d.conversation_id,
           pending_approvals: s.pending_approvals ?? d.pending_approvals,
+          pending_questions: s.pending_questions ?? d.pending_questions,
           branches: s.branches ?? d.branches,
           run_failure: s.run_failure ?? null,
           queued: s.queued ?? d.queued,

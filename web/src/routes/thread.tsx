@@ -19,10 +19,11 @@ import { api, call, errorMessage } from "@/api/client";
 import { useMachineAction } from "@/api/machines";
 import { entriesQuery, machinesQuery, projectsQuery, threadQuery } from "@/api/queries";
 import { entryId, loadOlder, useThreadEvents } from "@/api/threads";
-import type { Approval, Branch, Machine, QueuedMessage, ThreadDetail } from "@/api/types";
+import type { Approval, Branch, Machine, Question, QueuedMessage, ThreadDetail } from "@/api/types";
 import { type Access, AccessPicker } from "@/components/chat/access-picker";
 import { ApprovalPanel } from "@/components/chat/approval-panel";
 import { ChatDropZone, Composer, type Message } from "@/components/chat/composer";
+import { QuestionPanel } from "@/components/chat/question-panel";
 import { QueuedMessages, type QueuedMessagesHandle } from "@/components/chat/queued-messages";
 import { ThreadFindBar } from "@/components/chat/thread-find-bar";
 import { Timeline, type TimelineHandle } from "@/components/chat/timeline";
@@ -236,6 +237,17 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     onSuccess: refresh,
     onError: failed("Deciding"),
   });
+  const respond = useMutation({
+    mutationFn: (r: { question: Question; answers: string[][] | "dismiss" }) =>
+      call(
+        api.POST("/v1/threads/{id}/questions/{question}", {
+          params: { path: { id: threadId, question: r.question.id } },
+          body: r.answers === "dismiss" ? { dismiss: true } : { answers: r.answers },
+        }),
+      ),
+    onSuccess: refresh,
+    onError: failed("Answering"),
+  });
   const rollback = useMutation({
     mutationFn: (to: { entry: number; branch?: number }) =>
       call(
@@ -325,6 +337,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     );
   };
   const pendingApprovals = d.pending_approvals.filter((a) => a.status === "pending");
+  const pendingQuestions = d.pending_questions.filter((q) => q.status === "pending");
   const byName = new Map(attached.map((m) => [m.name, m]));
   const openDiff = (c: ToolCall) => {
     const ref = String(c.args.machine ?? "");
@@ -357,7 +370,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
           onArchive={archived ? undefined : () => control.mutate("archive")}
           onRename={archived ? undefined : (title) => update.mutate({ title })}
         />
-        <StatusPill status={t.status} />
+        <StatusPill status={t.status} asking={pendingQuestions.length > 0 && pendingApprovals.length === 0} />
         <div className="ml-2 flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto">
           {attached.map((m) => (
             <MachineChip key={m.id} machine={m} />
@@ -399,6 +412,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
             <Timeline
               rows={rows}
               pending={pendingApprovals}
+              asking={pendingQuestions}
               workingSince={status && busy(status) && t.status !== "waiting" ? since.current : undefined}
               active={busy(t.status) || t.status === "failed"}
               changes={changes}
@@ -480,6 +494,11 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
                   pending={pendingApprovals}
                   deciding={decide.isPending}
                   decide={(approval, decision, remember) => decide.mutate({ approval, decision, remember })}
+                />
+                <QuestionPanel
+                  pending={pendingQuestions}
+                  answering={respond.isPending}
+                  answer={(question, answers) => respond.mutate({ question, answers })}
                 />
               </>
             }
@@ -742,8 +761,8 @@ const pills: Partial<Record<ThreadDetail["thread"]["status"], [string, string]>>
   archived: ["Archived", "text-muted-foreground"],
 };
 
-function StatusPill({ status }: { status: ThreadDetail["thread"]["status"] }) {
-  const pill = pills[status];
+function StatusPill({ status, asking }: { status: ThreadDetail["thread"]["status"]; asking?: boolean }) {
+  const pill = status === "waiting" && asking ? (["Waiting for your answer", "text-info-foreground"] as const) : pills[status];
   if (!pill) return null;
   return (
     <span className={cn("flex shrink-0 items-center gap-1.5 text-xs", pill[1])}>

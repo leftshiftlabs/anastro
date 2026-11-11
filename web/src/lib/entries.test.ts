@@ -89,3 +89,15 @@ test("live state streams the answer and running tool output", () => {
   const last = out.at(-1)!;
   expect(last).toMatchObject({ kind: "assistant", text: "Half an ans", streaming: true });
 });
+
+test("a question's answer stands for it, where it was answered", () => {
+  const questions = [{ header: "Database", question: "Which one?", options: [{ label: "Postgres" }], multi_select: false }];
+  const asked: RawEntry[] = [
+    { id: 1, kind: "anastro.question", data: { id: "q1", status: "pending", questions } },
+    { id: 2, kind: "pi.user", model: [{ role: "user", content: "and quickly" }] },
+  ];
+  expect(items(asked).map((i) => i.kind)).toEqual(["question", "user"]);
+  const out = items([...asked, { id: 3, kind: "anastro.question-answer", data: { id: "q1", status: "answered", questions, answers: [["Postgres"]] } }]);
+  expect(out.map((i) => i.kind)).toEqual(["user", "answer"]);
+  expect(out[1]).toMatchObject({ question: { answers: [["Postgres"]] } });
+});

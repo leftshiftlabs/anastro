@@ -1,7 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import type { Approval } from "@/api/types";
+import type { Approval, Question } from "@/api/types";
 import { useDrafts } from "@/lib/drafts";
 import { useUi } from "@/lib/store";
 import * as terminals from "@/lib/terminals";
@@ -664,4 +664,107 @@ test("with no running machine, shell blocks have nowhere to run", async () => {
   renderApp("/projects/p1/threads/t1");
   expect(await screen.findByRole("button", { name: "Copy code" })).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Run in terminal" })).not.toBeInTheDocument();
+});
+
+const question: Question = {
+  id: "q1",
+  status: "pending",
+  requested_at: 0,
+  questions: [
+    {
+      header: "Database",
+      question: "Which database should the service use?",
+      multi_select: false,
+      options: [
+        { label: "Postgres", description: "What the cluster runs" },
+        { label: "SQLite", description: "A file next to the service" },
+      ],
+    },
+    {
+      header: "Features",
+      question: "Which features should it ship with?",
+      multi_select: true,
+      options: [{ label: "Search" }, { label: "Export" }],
+    },
+  ],
+};
+
+const asked = {
+  entries: [
+    {
+      conversation_id: 1,
+      entry: { id: 2, kind: "anastro.question", data: { id: "q1", status: "pending", questions: question.questions } },
+    },
+    { conversation_id: 1, entry: { id: 1, kind: "pi.user", model: [{ role: "user", content: "Build the service" }] } },
+  ],
+  next_before: null,
+};
+
+function asking(more: Record<string, unknown> = {}) {
+  return fakeApi({
+    ...signedIn,
+    "GET /v1/threads/:id": thread({ status: "waiting" }, { pending_questions: [question] }),
+    "GET /v1/threads/:id/entries": asked,
+    "GET /v1/machines": [],
+    "POST /v1/threads/:id/questions/:question": { ...question, status: "answered" },
+    ...more,
+  });
+}
+
+test("the agent's questions wait on top of the composer: pick with 1-9, move between them, write your own, submit", async () => {
+  const api = asking();
+  renderApp("/projects/p1/threads/t1");
+  expect(await screen.findByText("Waiting for your answer")).toBeInTheDocument();
+  expect(await screen.findByText(/Waiting for your answer: Which database/)).toBeInTheDocument();
+  expect(screen.getByText("Which database should the service use?")).toBeInTheDocument();
+  expect(screen.getByText("What the cluster runs")).toBeInTheDocument();
+  expect(screen.getByText("1/2")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Next question" })).toBeDisabled();
+
+  // A key picks an option, and a question that takes one answer moves on.
+  fireEvent.keyDown(document.body, { key: "1" });
+  expect(await screen.findByText("Which features should it ship with?")).toBeInTheDocument();
+  expect(screen.getByText("Select one or more options.")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Submit answers" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: /Search/ }));
+  fireEvent.click(screen.getByRole("button", { name: /Export/ }));
+  fireEvent.click(screen.getByRole("button", { name: /Export/ }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Your own answer" }), { target: { value: "Sharing, later" } });
+
+  // Back to the first, which keeps its pick, and on again.
+  fireEvent.click(screen.getByRole("button", { name: "Previous" }));
+  expect(screen.getByRole("button", { name: /Postgres/ })).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(screen.getByRole("button", { name: "Next question" }));
+  fireEvent.click(screen.getByRole("button", { name: "Submit answers" }));
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/questions/q1")).toHaveLength(1));
+  expect(api.find("POST", "/v1/threads/t1/questions/q1")[0].body).toEqual({ answers: [["Postgres"], ["Search", "Sharing, later"]] });
+});
+
+test("dismissing the agent's question answers it without answers", async () => {
+  const api = asking();
+  renderApp("/projects/p1/threads/t1");
+  fireEvent.click(await screen.findByRole("button", { name: "Dismiss question without answering" }));
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/questions/q1")).toHaveLength(1));
+  expect(api.find("POST", "/v1/threads/t1/questions/q1")[0].body).toEqual({ dismiss: true });
+});
+
+test("an answered question is one row in the log: the question and the answer, each in full when opened", async () => {
+  const answered = { id: "q1", status: "answered", questions: question.questions, answers: [["SQLite"], ["Search", "Export"]], answeredBy: "user:u1" };
+  asking({
+    "GET /v1/threads/:id": thread({ status: "idle" }),
+    "GET /v1/threads/:id/entries": {
+      ...asked,
+      entries: [{ conversation_id: 1, entry: { id: 3, kind: "anastro.question-answer", data: answered } }, ...asked.entries],
+    },
+  });
+  renderApp("/projects/p1/threads/t1");
+  // The finished turn folds its work, the question with it.
+  fireEvent.click(await screen.findByRole("button", { name: /Worked/ }));
+  expect(await screen.findByText("Which database should the service use? (+1 more)")).toBeInTheDocument();
+  expect(screen.getByText("SQLite · Search, Export")).toBeInTheDocument();
+  expect(screen.queryByText(/Waiting for your answer/)).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Dismiss question without answering" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByText("SQLite · Search, Export"));
+  expect(screen.getByText("Which features should it ship with?")).toBeInTheDocument();
+  expect(screen.getByText("Search, Export")).toBeInTheDocument();
 });

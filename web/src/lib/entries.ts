@@ -1,7 +1,8 @@
 // Pi Durable's log as the conversation shows it (§14.5, §15.3). Entries are Pi's
 // records as stored: `pi.user`, `pi.assistant` and `pi.tool-result` carry their
 // message in `model`; Anastro's approvals are `anastro.approval` and
-// `anastro.approval-decision` with the approval in `data`.
+// `anastro.approval-decision` with the approval in `data`, and the agent's
+// questions `anastro.question` and `anastro.question-answer` with the question.
 
 export type RawEntry = {
   id: number;
@@ -59,6 +60,15 @@ export type ApprovalData = {
   decidedBy?: string;
 };
 
+/** What the agent asked with `user_ask` (§14.6), and, once answered, the answers: per question, what was picked or written. */
+export type QuestionData = {
+  id: string;
+  questions: { header: string; question: string; options: { label: string; description?: string | null }[]; multi_select: boolean }[];
+  status: "pending" | "answered" | "dismissed";
+  answers?: string[][];
+  answeredBy?: string;
+};
+
 /** A text file attached to your message. */
 export type AttachedFile = { name: string; text: string };
 
@@ -78,6 +88,8 @@ export type Item =
     }
   | { kind: "approval"; id: number; approval: ApprovalData }
   | { kind: "decision"; id: number; approval: ApprovalData }
+  | { kind: "question"; id: number; question: QuestionData }
+  | { kind: "answer"; id: number; question: QuestionData }
   | { kind: "note"; id: number; text: string };
 
 /** Live state of the conversation, as the `live` event carries it (Pi's `LiveState`). */
@@ -176,6 +188,17 @@ export function items(entries: RawEntry[], live?: Live): Item[] {
       case "anastro.approval-decision":
         out.push({ kind: "decision", id: e.id, approval: approval(e.data) });
         break;
+      case "anastro.question":
+        out.push({ kind: "question", id: e.id, question: e.data as QuestionData });
+        break;
+      case "anastro.question-answer": {
+        // The answer stands for its question.
+        const q = e.data as QuestionData;
+        const asked = out.findIndex((i) => i.kind === "question" && i.question.id === q.id);
+        if (asked >= 0) out.splice(asked, 1);
+        out.push({ kind: "answer", id: e.id, question: q });
+        break;
+      }
       case "pi.compaction":
         out.push({ kind: "note", id: e.id, text: "Earlier messages were summarized" });
         break;

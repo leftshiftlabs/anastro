@@ -2,7 +2,7 @@
 // the agent's answers, and between them its work, consecutive thinking and
 // tool calls grouped so a finished turn folds them into one summary line.
 import type { DraftFile } from "./drafts";
-import { bashDetails, type ApprovalData, type AttachedFile, type Item, type ToolCall } from "./entries";
+import { bashDetails, type ApprovalData, type AttachedFile, type Item, type QuestionData, type ToolCall } from "./entries";
 import { formatDuration } from "./format";
 
 export type WorkEntry =
@@ -16,6 +16,8 @@ export type Row =
   | { kind: "work"; id: string; entry: number; entries: WorkEntry[]; live: boolean; stopped?: boolean }
   | { kind: "approval"; id: string; entry: number; approval: ApprovalData }
   | { kind: "decision"; id: string; entry: number; approval: ApprovalData }
+  | { kind: "question"; id: string; entry: number; question: QuestionData }
+  | { kind: "answer"; id: string; entry: number; question: QuestionData }
   | { kind: "note"; id: string; entry: number; text: string };
 
 /** `running`: the thread works, so its last work group is live. */
@@ -52,7 +54,8 @@ export function rows(items: Item[], running: boolean): Row[] {
             ...(item.stopped ? { stopped: true } : {}),
           });
         }
-        for (const call of item.tools) add({ kind: "tool", id: `tool-${call.callId}`, entry: item.id, call });
+        // A question's call shows as the question and its answer.
+        for (const call of item.tools) if (call.name !== "user_ask") add({ kind: "tool", id: `tool-${call.callId}`, entry: item.id, call });
         if (item.stopped && work) work.stopped = true;
         break;
       }

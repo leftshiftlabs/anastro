@@ -1,12 +1,13 @@
 // T3 Code's composer banners (MIT; see THIRD_PARTY_NOTICES.md): ComposerBanner's
 // attached surface, rows, count and toggle, for what sits on top of the
-// composer (a pending approval, the queue).
+// composer (a pending approval, a question, the queue).
 import { mergeProps } from "@base-ui/react/merge-props";
 import { useRender } from "@base-ui/react/use-render";
 import { ChevronDownIcon, XIcon } from "lucide-react";
 import type { ComponentProps } from "react";
 import { cn } from "@/lib/utils";
 import { Button } from "../ui/button";
+import { ScrollArea } from "../ui/scroll-area";
 
 type Variant = "default" | "warning";
 
@@ -128,4 +129,18 @@ function Dismiss({ className, children, ...props }: ComponentProps<typeof Button
   );
 }
 
-export const ComposerBanner = { Attachment, Root, Row, Icon, Content, Actions, Count, ToggleIcon, Dismiss };
+/** What a banner holds below its row, scrolling past a height. */
+function Scroll({ className, children, ...props }: ComponentProps<typeof ScrollArea>) {
+  return (
+    <ScrollArea radius="none" scrollFade className={cn("h-auto max-h-[min(24rem,40dvh)]", className)} {...props}>
+      <div className="[[data-has-overflow-y]>&]:pe-2">{children}</div>
+    </ScrollArea>
+  );
+}
+
+/** Lined up with the row's content, past its icon. */
+function Body({ className, ...props }: ComponentProps<"div">) {
+  return <div className={cn("min-w-0 ps-8 sm:ps-7", className)} {...props} />;
+}
+
+export const ComposerBanner = { Attachment, Root, Row, Icon, Content, Actions, Count, ToggleIcon, Dismiss, Scroll, Body };

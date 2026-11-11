@@ -12,6 +12,7 @@ import {
   HammerIcon,
   HexagonIcon,
   ListIcon,
+  MessageCircleQuestionIcon,
   PauseIcon,
   RotateCcwIcon,
   SquareTerminalIcon,
@@ -34,10 +35,10 @@ import {
 } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import type { Approval } from "@/api/types";
+import type { Approval, Question } from "@/api/types";
 import type { PageKey } from "@/lib/composer";
 import type { TurnChange } from "@/lib/diff-scopes";
-import { type AttachedFile, bashDetails, type ToolCall } from "@/lib/entries";
+import { type AttachedFile, bashDetails, type QuestionData, type ToolCall } from "@/lib/entries";
 import { clearFind, FIND_FOLD, FIND_TEXT, findRanges, foldsHiding, paintFind, scrollToRange } from "@/lib/find";
 import { fullStamp, stamp } from "@/lib/format";
 import { mcpTool } from "@/lib/mcp";
@@ -76,6 +77,8 @@ type Props = EntryActions & {
   rows: Row[];
   /** The approvals still waiting; the composer decides them. */
   pending: Approval[];
+  /** The agent's questions still waiting; the composer answers them. */
+  asking?: Question[];
   /** Since when the thread has been working, for "Working for 12s". */
   workingSince?: number;
   /** The last turn is still going (working, waiting or failed), so it doesn't fold. */
@@ -99,7 +102,7 @@ const AT_BOTTOM_PX = 48;
 const PAGE_OVERLAP_PX = 36;
 
 /** The thread's log as T3 Code draws a chat (§15.2), following the newest while you're at the bottom. */
-export function Timeline({ rows, pending, workingSince, active = false, changes, before, after, handle, find, ...actions }: Props) {
+export function Timeline({ rows, pending, asking = [], workingSince, active = false, changes, before, after, handle, find, ...actions }: Props) {
   const scroller = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
   const [showJump, setShowJump] = useState(false);
@@ -193,7 +196,7 @@ export function Timeline({ rows, pending, workingSince, active = false, changes,
     setCurrent(at ?? (minimap.length ? 0 : null));
   };
 
-  const open = new Map(pending.map((a) => [a.id, a]));
+  const open = new Set([...pending.map((a) => a.id), ...asking.map((q) => q.id)]);
   return (
     <div className="relative min-h-0 flex-1">
       <div ref={scroller} onScroll={onScroll} className="h-full overflow-y-auto overscroll-y-contain [scrollbar-gutter:stable]">
@@ -279,7 +282,8 @@ function RowView({
   changes,
 }: {
   row: Row;
-  open: Map<string, Approval>;
+  /** The approvals and questions still waiting, by ID. */
+  open: ReadonlySet<string>;
   actions: EntryActions;
   /** Under a turn's last answer: what the turn changed. */
   changes?: TurnChange[];
@@ -341,6 +345,21 @@ function RowView({
           }
         />
       );
+    case "question":
+      return (
+        <WorkLogRow
+          icon={<MessageCircleQuestionIcon className={cn("size-4", open.has(row.question.id) ? "text-info-foreground" : "text-icon-muted")} />}
+          label={
+            open.has(row.question.id) ? (
+              <span>Waiting for your answer: {questionPreview(row.question)}</span>
+            ) : (
+              <span>{questionPreview(row.question)}</span>
+            )
+          }
+        />
+      );
+    case "answer":
+      return <AnsweredQuestion question={row.question} />;
     case "note":
       return (
         <div className="flex items-center gap-3 py-1 text-xs text-muted-foreground">
@@ -350,6 +369,51 @@ function RowView({
         </div>
       );
   }
+}
+
+/** The first question, and how many more there were. */
+function questionPreview(q: QuestionData): string {
+  const first = q.questions[0]?.question ?? "A question";
+  return q.questions.length > 1 ? `${first} (+${q.questions.length - 1} more)` : first;
+}
+
+/**
+ * An answered question (T3 Code's question-answer row): the question and
+ * what you answered on one line; open, each question with its answer.
+ */
+function AnsweredQuestion({ question: q }: { question: QuestionData }) {
+  const [open, setOpen] = useState(false);
+  const dismissed = q.status === "dismissed";
+  const preview = dismissed ? "Dismissed" : (q.answers ?? []).map((a) => a.join(", ")).join(" · ");
+  return (
+    <WorkLogRow
+      {...disclosure(open, setOpen)}
+      icon={<MessageCircleQuestionIcon className="size-4 text-icon-muted" />}
+      label={
+        <span className="flex min-w-0 items-baseline gap-2">
+          <span className="min-w-0 shrink truncate">{questionPreview(q)}</span>
+          <span className={cn("min-w-0 truncate", dismissed ? "text-muted-foreground" : "text-foreground")}>{preview}</span>
+        </span>
+      }
+      trailing={
+        <ChevronRightIcon className={cn("size-3 shrink-0 text-icon-muted opacity-70 transition-transform duration-200", open && "rotate-90")} />
+      }
+    >
+      {open && (
+        <WorkLogDetails>
+          {q.questions.map((item, i) => (
+            <div key={i} className="space-y-1">
+              <p className="text-sm whitespace-pre-wrap text-muted-foreground">{item.question}</p>
+              <p className="ms-3 text-sm whitespace-pre-wrap text-foreground">
+                {dismissed ? "Dismissed" : (q.answers?.[i] ?? []).join(", ")}
+              </p>
+            </div>
+          ))}
+          {q.answeredBy && <p className="text-xs text-muted-foreground">{dismissed ? "Dismissed" : "Answered"} by {q.answeredBy}</p>}
+        </WorkLogDetails>
+      )}
+    </WorkLogRow>
+  );
 }
 
 /** Your message: a bubble on the right, its actions under it on hover (T3 Code's user row). */
