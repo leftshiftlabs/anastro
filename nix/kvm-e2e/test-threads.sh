@@ -238,11 +238,10 @@ notes append "first from the lane" >/dev/null &
 first=$!
 notes append "second from the lane" >/dev/null
 wait "$first" || fail "the first editor's append"
-run notes show
-expect 0 "$code" "notes show: $err"
+out=$(notes show 2>&1) || fail "notes show: $out"
 contains "first from the lane" "$out" "the notes"
 contains "second from the lane" "$out" "the notes"
-contains "agents may not read them" "$err" "agent access, off by default"
+contains "agents may not read them" "$out" "agent access, off by default"
 wait_for 30 "the edits compacted once both editors left" sh -c "[ \"\$(docker exec $c runuser -u postgres -- psql -d anastro -tAc 'select count(*) from notes.project_note_updates')\" = 0 ]"
 on systemctl restart anastro-apid.service
 wait_for 60 "apid's health" on sh -c "curl -sf http://127.0.0.1:7443/healthz | jq -e '.database == \"ok\"'"
