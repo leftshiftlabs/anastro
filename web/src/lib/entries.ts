@@ -43,6 +43,9 @@ type Message = {
   errorMessage?: string;
   /** An answer's tokens, as the provider reported them (pi-ai's `Usage`). */
   usage?: Usage;
+  /** The model an answer came from, and the effort it was asked for (pi-ai's `thinkingLevel`). */
+  model?: string;
+  thinkingLevel?: string;
 };
 
 type Usage = { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens?: number };
@@ -109,6 +112,9 @@ export type Item =
       stopped?: boolean;
       /** Its model call failed, and why. */
       error?: string;
+      /** The model it came from and the effort asked of it, as the answer records them. */
+      model?: string;
+      effort?: string;
     }
   | { kind: "approval"; id: number; approval: ApprovalData }
   | { kind: "decision"; id: number; approval: ApprovalData }
@@ -232,6 +238,7 @@ export function items(entries: RawEntry[], live?: Live): Item[] {
           done,
           ...(m?.stopReason === "aborted" ? { stopped: true } : {}),
           ...(m?.stopReason === "error" ? { error: modelErrorText(m.errorMessage ?? "") || "The model call failed." } : {}),
+          ...(m?.model ? { model: m.model, ...(m.thinkingLevel ? { effort: m.thinkingLevel } : {}) } : {}),
         });
         break;
       }
@@ -294,6 +301,7 @@ export function items(entries: RawEntry[], live?: Live): Item[] {
       tools: calls(partial.content),
       streaming: true,
       at: partial.timestamp,
+      ...(partial.model ? { model: partial.model, ...(partial.thinkingLevel ? { effort: partial.thinkingLevel } : {}) } : {}),
     };
     // A failed attempt leaves an empty partial: nothing to show until text arrives. Once the answer is in the
     // log (the same request, so the same timestamp) the partial is that answer, until the live state catches up.

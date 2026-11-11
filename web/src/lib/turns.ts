@@ -34,10 +34,23 @@ export type Row =
   | { kind: "answer"; id: string; entry: number; question: QuestionData }
   | { kind: "plan"; id: string; entry: number; plan: PlanData }
   | { kind: "todos"; id: string; entry: number; todos: TodosData }
-  | { kind: "note"; id: string; entry: number; text: string; compaction?: { active?: boolean } };
+  | { kind: "note"; id: string; entry: number; text: string; compaction?: { active?: boolean } }
+  /** The model or effort changed between answers (T3 Code's model switch row). */
+  | { kind: "switch"; id: string; entry: number; from: Config; to: Config };
+
+/** What an answer came from: its model, and the effort asked of it. */
+export type Config = { model: string; effort?: string };
 
 /** Calls the log shows as rows of their own: a question and its answer, a task list, and an older thread's plan. */
 const SHOWN_AS_ROWS = new Set(["user_ask", "todo_update", "plan_propose", "plan_update"]);
+
+/** "gpt-5 high → claude-opus medium", naming only what changed (T3 Code's ModelSwitchRow). */
+export function switchLabel(from: Config, to: Config): string {
+  const model = from.model !== to.model;
+  const effort = from.effort !== to.effort;
+  const describe = (c: Config) => [model ? c.model : null, effort ? (c.effort ?? "no effort") : null].filter(Boolean).join(" ");
+  return `${describe(from)} → ${describe(to)}`;
+}
 
 /** `running`: the thread works, so its last work group is live. */
 export function rows(items: Item[], running: boolean): Row[] {
@@ -52,13 +65,26 @@ export function rows(items: Item[], running: boolean): Row[] {
     work.entries.push(e);
     work.entry = e.entry;
   };
+  // The config of the last answer, and where your message since it is: a switch shows before what asked for it.
+  let config: Config | undefined;
+  let asked: number | undefined;
   for (const item of items) {
     switch (item.kind) {
       case "user":
         flush();
+        asked ??= out.length;
         out.push({ kind: "user", id: `user-${item.id}`, entry: item.id, text: item.text, images: item.images ?? [], files: item.files ?? [], at: item.at, ...(item.steer ? { steer: item.steer } : {}) });
         break;
       case "assistant": {
+        if (item.model) {
+          const to = { model: item.model, ...(item.effort ? { effort: item.effort } : {}) };
+          if (config && (config.model !== to.model || config.effort !== to.effort)) {
+            if (asked === undefined) flush();
+            out.splice(asked ?? out.length, 0, { kind: "switch", id: `switch-${item.at ?? item.id}`, entry: item.id, from: config, to });
+          }
+          config = to;
+          asked = undefined;
+        }
         // By when its request started, which the streamed answer and the logged one share, so one row turns into the other.
         const key = item.at !== undefined ? `at${item.at}` : String(item.id);
         if (item.thinking) add({ kind: "thinking", id: `think-${key}`, entry: item.id, text: item.thinking, live: !!item.streaming && !item.text && item.tools.length === 0, at: item.at });
@@ -270,7 +296,7 @@ export function turnFolds(rows: Row[], active: boolean): Map<string, TurnFold> {
     // A proposed plan is what its turn is for: it stays out of the fold.
     const hidden = turn.filter((r, i) => i !== terminal && r.kind !== "plan" && !(i > terminal && r.kind === "work" && r.entries.some(failed)));
     // Only answers (a failed one and its retries) and notes: no work to tell of.
-    if (!hidden.some((r) => r.kind !== "note" && r.kind !== "text")) continue;
+    if (!hidden.some((r) => r.kind !== "note" && r.kind !== "text" && r.kind !== "switch")) continue;
     const ends = turn.map(end).filter((t) => t !== undefined);
     const elapsed = user.at !== undefined && ends.length > 0 ? Math.max(...ends) - user.at : undefined;
     const duration = elapsed !== undefined && elapsed >= 0 ? formatDuration(elapsed) : undefined;

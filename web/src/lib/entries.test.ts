@@ -130,6 +130,11 @@ test("a question's answer stands for it, where it was answered", () => {
   expect(out[1]).toMatchObject({ question: { answers: [["Postgres"]] } });
 });
 
+test("an answer says which model it came from and the effort asked of it", () => {
+  const out = items([{ id: 1, kind: "pi.assistant", model: [{ role: "assistant", content: "hi", model: "gpt-5", thinkingLevel: "high" }] }]);
+  expect(out[0]).toMatchObject({ model: "gpt-5", effort: "high" });
+});
+
 test("a message that steered the running work says so, through to its row", () => {
   const out = rows(
     items([

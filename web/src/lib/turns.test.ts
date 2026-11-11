@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { Item, ToolCall } from "./entries";
-import { bursts, editDraft, liveThoughtLine, type Row, rows, summary, summaryKind, turnFolds, type WorkEntry } from "./turns";
+import { bursts, editDraft, liveThoughtLine, type Row, rows, summary, summaryKind, switchLabel, turnFolds, type WorkEntry } from "./turns";
 
 const bash = (id: string, command: string, done = true): ToolCall => ({
   callId: id,
@@ -114,6 +114,27 @@ test("a message to edit again gets its files and images back as attachments", ()
       { name: "image-1.jpeg", media_type: "image/jpeg", data: "/9j/" },
     ],
   });
+});
+
+test("a model or effort switch shows before the message that asked for it, naming only what changed", () => {
+  const answer = (id: number, model: string, effort?: string): Item => ({ kind: "assistant", id, text: "ok", thinking: "", tools: [], model, ...(effort ? { effort } : {}) });
+  const out = rows(
+    [
+      { kind: "user", id: 1, text: "a" },
+      answer(2, "gpt-5", "high"),
+      { kind: "user", id: 3, text: "b" },
+      answer(4, "gpt-5", "high"),
+      { kind: "user", id: 5, text: "c" },
+      answer(6, "claude-opus", "high"),
+      { kind: "user", id: 7, text: "d" },
+      answer(8, "claude-opus", "low"),
+    ],
+    false,
+  );
+  expect(out.map((r) => r.kind)).toEqual(["user", "text", "user", "text", "switch", "user", "text", "switch", "user", "text"]);
+  const switches = out.filter((r) => r.kind === "switch");
+  expect(switches.map((r) => switchLabel(r.from, r.to))).toEqual(["gpt-5 → claude-opus", "high → low"]);
+  expect(switchLabel({ model: "a", effort: "high" }, { model: "b" })).toBe("a high → b no effort");
 });
 
 test("back-to-back messages of yours are a burst, and a steer after a steer leaves the label to the first", () => {

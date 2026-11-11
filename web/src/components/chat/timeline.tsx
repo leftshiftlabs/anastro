@@ -48,7 +48,7 @@ import { progress } from "@/lib/plans";
 import { clearFind, FIND_FOLD, FIND_TEXT, findRanges, foldsHiding, paintFind, scrollToRange } from "@/lib/find";
 import { fullStamp, stamp } from "@/lib/format";
 import { mcpTool } from "@/lib/mcp";
-import { at, liveThoughtLine, type Row, summary, summaryKind, type TurnFold, turnAnswers, turnFolds, type WorkEntry, failed } from "@/lib/turns";
+import { at, liveThoughtLine, type Row, summary, switchLabel, summaryKind, type TurnFold, turnAnswers, turnFolds, type WorkEntry, failed } from "@/lib/turns";
 import { cn } from "@/lib/utils";
 import { observeVisibleAnimation } from "@/lib/visibleAnimation";
 import { notify } from "../notices";
@@ -390,8 +390,19 @@ function RowView({
           <span className="h-px flex-1 bg-border" />
         </div>
       );
+    case "switch": {
+      const label = switchLabel(row.from, row.to);
+      return (
+        <div role="separator" aria-label={`Switched ${label}`} className="flex items-center gap-3 py-1 text-xs text-muted-foreground">
+          <span className="h-px flex-1 bg-border" />
+          <span className="shrink-0 tabular-nums">{label}</span>
+          <span className="h-px flex-1 bg-border" />
+        </div>
+      );
+    }
   }
 }
+
 
 /** The first question, and how many more there were. */
 function questionPreview(q: QuestionData): string {
