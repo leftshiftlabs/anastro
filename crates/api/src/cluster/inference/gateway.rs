@@ -314,11 +314,15 @@ async fn choose(
     dialect: Dialect,
     requested: Option<Uuid>,
 ) -> Result<Account, Refused> {
-    let accounts: Vec<Account> = store::list_accounts(db, &[caller.org])
+    let usable: Vec<Account> = store::list_accounts(db, &[caller.org])
         .await?
         .into_iter()
-        .filter(|a| kind_of(a).speaks(dialect))
         .filter(|a| caller.accounts.is_empty() || caller.accounts.contains(&a.id))
+        .collect();
+    let any = !usable.is_empty();
+    let accounts: Vec<Account> = usable
+        .into_iter()
+        .filter(|a| kind_of(a).speaks(dialect))
         .collect();
     let found = match requested {
         Some(id) => accounts.iter().find(|a| a.id == id),
@@ -330,17 +334,79 @@ async fn choose(
             .or_else(|| accounts.first()),
     };
     found.cloned().ok_or_else(|| {
-        let what = if requested.is_some() {
-            "that account isn't one this caller may use for".to_owned()
+        let detail = if requested.is_some() {
+            format!(
+                "that account isn't one this caller may use for {} requests",
+                dialect.as_str()
+            )
+        } else if any {
+            format!(
+                "none of the org's inference accounts takes {} requests",
+                dialect.as_str()
+            )
         } else {
-            "the org has no inference account that takes".to_owned()
+            "the org has no inference accounts linked".to_owned()
         };
-        Refused::new(
-            StatusCode::NOT_FOUND,
-            "no_account",
-            format!("{what} {} requests", dialect.as_str()),
-        )
+        Refused::new(StatusCode::NOT_FOUND, "no_account", detail)
     })
+}
+
+/// Where a thread's model calls go (§17.3): the org account that serves its
+/// model, and the endpoint it takes as it is.
+#[derive(Debug, Clone)]
+pub(crate) struct Serving {
+    pub account: Uuid,
+    pub dialect: Dialect,
+    pub model: String,
+}
+
+/// The account serving `model` in the org: of its accounts, default first,
+/// then oldest, the only one, else the first that lists the model. Without a
+/// model, the first that lists any, with its first.
+pub(crate) async fn serving(
+    inf: &Inference,
+    db: &Db,
+    org: Uuid,
+    model: Option<&str>,
+) -> Result<Option<Serving>, sqlx::Error> {
+    let mut accounts = store::list_accounts(db, &[org]).await?;
+    accounts.sort_by_key(|a| !a.is_default);
+    let serves = |a: &Account, model: &str| Serving {
+        account: a.id,
+        dialect: dialect_of(a),
+        model: model.to_owned(),
+    };
+    if let (Some(model), [only]) = (model, accounts.as_slice()) {
+        return Ok(Some(serves(only, model)));
+    }
+    for a in &accounts {
+        let listed = match models_of(inf, db, a).await {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(account = %a.id, error = %e, "listing models");
+                continue;
+            }
+        };
+        let found = match model {
+            Some(m) => listed.iter().find(|(id, _)| id == m),
+            None => listed.first(),
+        };
+        if let Some((id, _)) = found {
+            return Ok(Some(serves(a, id)));
+        }
+    }
+    Ok(None)
+}
+
+/// The endpoint an account takes as it is: Responses for OpenAI's own API,
+/// Chat Completions for the OpenAI-compatible ones a base URL names.
+fn dialect_of(a: &Account) -> Dialect {
+    match kind_of(a) {
+        AccountKind::CodexOauth => Dialect::Responses,
+        AccountKind::OpenaiApiKey if a.base_url.is_none() => Dialect::Responses,
+        AccountKind::OpenaiApiKey => Dialect::ChatCompletions,
+        AccountKind::AnthropicApiKey => Dialect::Messages,
+    }
 }
 
 /// The upstream response to a request on `account`, with its status checked

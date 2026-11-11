@@ -129,10 +129,16 @@ const RollbackState = z
 
 const Effort = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]).openapi("AgentsEffort");
 
+const Dialect = z.enum(["responses", "chat_completions", "messages"]).openapi("AgentsDialect");
+
 const settings = {
   effort: Effort.optional().openapi({ description: "Pi's thinking level for the model's requests" }),
   fast: z.boolean().optional().openapi({ description: "Ask for the model's fast mode" }),
   context_window: z.number().int().positive().optional().openapi({ description: "The model's context window, when apid knows it" }),
+  dialect: Dialect.optional().openapi({
+    description: "The gateway endpoint the model's account takes (§17.3), when apid knows it; Chat Completions otherwise",
+  }),
+  account: z.string().uuid().optional().openapi({ description: "The org account that serves the model, when apid knows it" }),
 };
 
 const CreateThread = z

@@ -20,6 +20,7 @@ use anastro_api_types::threads::{
 };
 use anastro_db::machines as db_machines;
 use anastro_db::threads::{self as db_threads, NewThread};
+use anastro_inference::Dialect;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{StatusCode, header};
@@ -33,6 +34,7 @@ use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
+use super::inference::Serving;
 use super::{db, machines};
 use crate::auth::{Access, Principal};
 use crate::{ApiError, AppState};
@@ -226,6 +228,34 @@ fn context_window(model: Option<&str>) -> Option<i64> {
     model
         .and_then(anastro_inference::models::context_window)
         .and_then(|w| i64::try_from(w).ok())
+}
+
+/// Where a thread's model calls go (§17.3): the project's org account that
+/// serves `model`, or with no model the org's default and its first model.
+/// None when inference is off or no account does; the gateway then decides.
+async fn serving(state: &AppState, project: Uuid, model: Option<&str>) -> Option<Serving> {
+    let (inf, db) = (state.inference.as_ref()?, state.db.as_ref()?);
+    let found = async {
+        let Some(p) = anastro_db::orgs::get_project(db, project).await? else {
+            return Ok(None);
+        };
+        super::inference::serving(inf, db, p.org_id, model).await
+    };
+    match found.await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(%project, error = %e, "finding the account that serves a thread's model");
+            None
+        }
+    }
+}
+
+fn agents_dialect(d: Dialect) -> agents::Dialect {
+    match d {
+        Dialect::Responses => agents::Dialect::Responses,
+        Dialect::ChatCompletions => agents::Dialect::ChatCompletions,
+        Dialect::Messages => agents::Dialect::Messages,
+    }
 }
 
 /// The sidecar on this node, and what new threads default to.
@@ -624,6 +654,9 @@ async fn start(
     let sidecar = sidecar(state)?;
     let access = req.access.unwrap_or(sidecar.default_access);
     let model = model_name(req.model)?;
+    // Without a model, the org's default account's first.
+    let serves = serving(state, req.project, model.as_deref()).await;
+    let model = model.or_else(|| serves.as_ref().map(|s| s.model.clone()));
     let t = db_threads::create(
         db,
         NewThread {
@@ -646,6 +679,8 @@ async fn start(
                 ThreadAccess::Supervised => agents::CreateThreadAccess::Supervised,
             },
             context_window: context_window(model.as_deref()),
+            dialect: serves.as_ref().map(|s| agents_dialect(s.dialect)),
+            account: serves.map(|s| s.account),
             model,
             effort: req.effort.map(agents_effort),
             fast: req.fast,
@@ -1050,6 +1085,19 @@ async fn submit(
     message: Message,
     mode: SteerMode,
 ) -> Result<Json<Submitted>, ApiError> {
+    // Where its calls go, for the model it switches to or has; a thread
+    // without one takes the org's default.
+    let mut model = message.model;
+    let mut serves = None;
+    if state.inference.is_some()
+        && let Some(t) = db_threads::get(db(state)?, id).await?
+    {
+        let current = model.clone().or(t.model);
+        serves = serving(state, t.project_id, current.as_deref()).await;
+        if current.is_none() {
+            model = serves.as_ref().map(|s| s.model.clone());
+        }
+    }
     let r = sidecar(state)?
         .client
         .submit(
@@ -1062,8 +1110,10 @@ async fn submit(
                     SteerMode::Queue => agents::SubmitMode::Queue,
                 },
                 request_id: message.request_id,
-                context_window: context_window(message.model.as_deref()),
-                model: message.model.clone(),
+                context_window: context_window(model.as_deref()),
+                dialect: serves.as_ref().map(|s| agents_dialect(s.dialect)),
+                account: serves.map(|s| s.account),
+                model: model.clone(),
                 effort: message.effort.map(agents_effort),
                 fast: message.fast,
                 compact: message.compact.then_some(true),
@@ -1074,7 +1124,7 @@ async fn submit(
         .await
         .map_err(from_agents)?;
     // The sidecar has switched; the thread's record follows.
-    if let Some(model) = &message.model {
+    if let Some(model) = &model {
         db_threads::set_model(db(state)?, id, model).await?;
     }
     Ok(Json(Submitted {

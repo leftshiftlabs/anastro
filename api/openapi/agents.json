@@ -419,6 +419,14 @@
             "exclusiveMinimum": 0,
             "description": "The model's context window, when apid knows it"
           },
+          "dialect": {
+            "$ref": "#/components/schemas/AgentsDialect"
+          },
+          "account": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The org account that serves the model, when apid knows it"
+          },
           "interaction_mode": {
             "type": "string",
             "enum": [
@@ -459,6 +467,15 @@
           "max"
         ],
         "description": "Pi's thinking level for the model's requests"
+      },
+      "AgentsDialect": {
+        "type": "string",
+        "enum": [
+          "responses",
+          "chat_completions",
+          "messages"
+        ],
+        "description": "The gateway endpoint the model's account takes (§17.3), when apid knows it; Chat Completions otherwise"
       },
       "AgentsAttachment": {
         "type": "object",
@@ -526,6 +543,14 @@
             "type": "integer",
             "exclusiveMinimum": 0,
             "description": "The model's context window, when apid knows it"
+          },
+          "dialect": {
+            "$ref": "#/components/schemas/AgentsDialect"
+          },
+          "account": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The org account that serves the model, when apid knows it"
           },
           "interaction_mode": {
             "type": "string",

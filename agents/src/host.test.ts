@@ -702,6 +702,105 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     }
   });
 
+  it("calls each model on the dialect its account takes, with the account apid named", async () => {
+    const requests: { path: string; headers: Record<string, string | string[] | undefined>; body: Record<string, unknown> }[] = [];
+    const sse = (events: Record<string, unknown>[]) => events.map((e) => `event: ${String(e.type)}\ndata: ${JSON.stringify(e)}\n\n`).join("");
+    const responses = (n: number) =>
+      sse([
+        { type: "response.created", response: { id: `resp_${n}`, status: "in_progress" } },
+        { type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: `rs_${n}`, summary: [] } },
+        {
+          type: "response.output_item.done",
+          output_index: 0,
+          item: { type: "reasoning", id: `rs_${n}`, summary: [{ type: "summary_text", text: "hmm" }], encrypted_content: `enc-${n}` },
+        },
+        { type: "response.output_item.added", output_index: 1, item: { type: "message", id: `msg_${n}`, role: "assistant", content: [], status: "in_progress" } },
+        { type: "response.output_text.delta", item_id: `msg_${n}`, output_index: 1, content_index: 0, delta: `codex ${n}` },
+        {
+          type: "response.output_item.done",
+          output_index: 1,
+          item: { type: "message", id: `msg_${n}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: `codex ${n}`, annotations: [] }] },
+        },
+        { type: "response.completed", response: { id: `resp_${n}`, status: "completed", usage: { input_tokens: 3, output_tokens: 1, total_tokens: 4 } } },
+      ]);
+    const messages = sse([
+      {
+        type: "message_start",
+        message: { id: "msg_c", type: "message", role: "assistant", model: "claude-test", content: [], stop_reason: null, usage: { input_tokens: 3, output_tokens: 0 } },
+      },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "claude here" } },
+      { type: "content_block_stop", index: 0 },
+      { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } },
+      { type: "message_stop" },
+    ]);
+    const server = createServer((req, res) => {
+      let data = "";
+      req.on("data", (c) => (data += c));
+      req.on("end", () => {
+        const path = new URL(req.url ?? "/", "http://x").pathname;
+        requests.push({ path, headers: req.headers, body: JSON.parse(data) as Record<string, unknown> });
+        const n = requests.filter((r) => r.path === path).length;
+        if (path === "/v1/inference/responses") {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.end(responses(n));
+        } else if (path === "/v1/inference/anthropic/v1/messages") {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.end(messages);
+        } else {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(JSON.stringify({ title: "Not Found", status: 404 }));
+        }
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const thread = crypto.randomUUID();
+      const codex = "00000000-0000-7000-8000-0000000000c0";
+      const claude = "00000000-0000-7000-8000-0000000000a0";
+      const h = host(new FakeAnastrod(), new Map(), { provider: undefined, gateway: `http://127.0.0.1:${port}/v1/inference` });
+      await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "hi", model: "gpt-5.5", dialect: "responses", account: codex });
+      await settled(h, thread);
+      await h.submit(thread, { message: "again", mode: "queue", effort: "high" });
+      await until(async () => (requests.length === 2 ? true : undefined), "the second request");
+      await settled(h, thread);
+      await h.submit(thread, { message: "now claude", mode: "queue", model: "claude-test", dialect: "messages", account: claude, fast: true });
+      await until(async () => (requests.length === 3 ? true : undefined), "the Claude request");
+      const s = await settled(h, thread);
+      expect(s.status).toBe("idle");
+
+      expect(requests.map((r) => r.path)).toEqual(["/v1/inference/responses", "/v1/inference/responses", "/v1/inference/anthropic/v1/messages"]);
+      const [first, second, third] = requests;
+      expect(first!.headers.authorization).toBe(`Bearer token-${thread}`);
+      expect(first!.headers["anastro-account"]).toBe(codex);
+      expect(first!.body).toMatchObject({ model: "gpt-5.5", stream: true, store: false });
+      // No effort chosen: none sent, so the model thinks as it does by default.
+      expect(first!.body).not.toHaveProperty("reasoning");
+      // The system prompt, then the message.
+      const input = first!.body.input as { role?: string; type?: string }[];
+      expect(input[0]!.role).toBe("developer");
+      expect(input.at(-1)).toMatchObject({ role: "user" });
+      // The next turn replays the reasoning item, encrypted content and all, as `store: false` needs.
+      expect(second!.body.reasoning).toMatchObject({ effort: "high" });
+      expect(second!.body.input).toContainEqual(expect.objectContaining({ type: "reasoning", id: "rs_1", encrypted_content: "enc-1" }));
+      expect(third!.headers["x-api-key"]).toBe(`token-${thread}`);
+      expect(third!.headers["anastro-account"]).toBe(claude);
+      expect(third!.body).toMatchObject({ model: "claude-test", stream: true, reasoning_effort: "high", speed: "fast" });
+      expect(third!.body).not.toHaveProperty("service_tier");
+
+      const answers = (await log(h, thread)).filter((e) => e.kind === "pi.assistant");
+      const texts = answers.map((e) => JSON.stringify(e.model));
+      expect(texts[0]).toContain("codex 1");
+      expect(texts[1]).toContain("codex 2");
+      expect(texts[2]).toContain("claude here");
+      const [row] = await db.sql<{ dialect: string; account: string }[]>`select dialect, account from pi.threads where thread_id = ${thread}`;
+      expect(row).toEqual({ dialect: "messages", account: claude });
+    } finally {
+      server.close();
+    }
+  });
+
   it("compacts a thread's context on request, and before a message that asks for it", async () => {
     const thread = crypto.randomUUID();
     const h = host(

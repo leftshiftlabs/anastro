@@ -1439,3 +1439,255 @@ async fn the_sidecars_thread_tokens_reach_the_gateway(pool: PgPool) {
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
+
+type Calls = Arc<Mutex<Vec<(String, Value)>>>;
+
+/// A sidecar that records what apid configures its threads with.
+async fn recording_sidecar() -> (String, Calls) {
+    let calls = Calls::default();
+    let router = Router::new()
+        .route(
+            "/threads",
+            post(|State(c): State<Calls>, Json(b): Json<Value>| async move {
+                c.lock().unwrap().push(("create".into(), b.clone()));
+                Json(json!({ "thread_id": b["thread_id"], "session_id": "00000000-0000-7000-8000-00000000000a",
+                             "conversation_id": 1, "status": "idle", "interaction_mode": "build",
+                             "pending_approvals": [], "pending_questions": [], "branches": [], "queued": [] }))
+            }),
+        )
+        .route(
+            "/threads/{id}/submit",
+            post(|State(c): State<Calls>, Json(b): Json<Value>| async move {
+                c.lock().unwrap().push(("submit".into(), b));
+                Json(json!({ "submission_id": 1 }))
+            }),
+        )
+        .with_state(calls.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (url, calls)
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn threads_call_each_model_on_the_dialect_its_account_takes(pool: PgPool) {
+    let c = Cluster::new(pool.clone(), 1).await;
+    let (url, calls) = recording_sidecar().await;
+    let node = app(
+        AppState {
+            db: Some(pool.clone().into()),
+            inference: Some(c.inference[0].clone()),
+            agents: Some(anastro_api::cluster::threads::Agents {
+                client: anastro_agents_client::Client::new(url),
+                default_access: anastro_api_types::threads::ThreadAccess::Full,
+            }),
+            ..Default::default()
+        },
+        ServeOptions { ui_dir: None },
+    );
+    let call = |path: String, key: EndpointId, body: Value| {
+        let node = node.clone();
+        async move {
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            req.extensions_mut().insert(Peer(key));
+            let res = node.oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
+            )
+        }
+    };
+    let sent = |op: &str| -> Vec<Value> {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(o, _)| o == op)
+            .map(|(_, b)| b.clone())
+            .collect()
+    };
+    let owner = user(&pool, "owner").await;
+    let acme = org(&pool, "acme", &[(&owner, "owner")]).await;
+    let project = Uuid::now_v7();
+    sqlx::query("insert into auth.projects (id, org_id, name) values ($1, $2, 'api')")
+        .bind(project)
+        .bind(acme)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into auth.project_members (project_id, user_id, role) values ($1, $2, 'editor')",
+    )
+    .bind(project)
+    .bind(owner.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let db = Db::from(pool.clone());
+    let detail = |bytes: &Bytes| serde_json::from_slice::<Value>(bytes).unwrap()["detail"].clone();
+
+    // No account yet: nothing to say, and the gateway says there's none.
+    let (status, body) = call(
+        "/v1/threads".into(),
+        owner.key,
+        json!({ "project": project, "title": "early" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let early = body["thread"]["id"].as_str().unwrap().to_owned();
+    let created = &sent("create")[0];
+    assert!(
+        ["model", "dialect", "account"]
+            .iter()
+            .all(|k| created.get(k).is_none()),
+        "{created}"
+    );
+    let (token, _) = anastro_db::threads::mint_token(&db, early.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let chat = json!({ "model": "gpt-5.5", "stream": true,
+                       "messages": [{ "role": "user", "content": "ping" }] });
+    let (status, _, problem) = c
+        .gateway("/v1/inference/chat/completions", &token, &[], chat.clone())
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(detail(&problem), "the org has no inference accounts linked");
+
+    // A Codex account, the only one: threads without a model take its first.
+    {
+        let mut f = c.fake.lock().unwrap();
+        f.access = "access-1".into();
+        f.codex_models = Some(json!({ "models": [
+            { "slug": "gpt-5.5", "display_name": "GPT-5.5", "visibility": "list", "priority": 1 },
+        ] }));
+    }
+    let auth = json!({ "tokens": { "access_token": "access-1", "refresh_token": "refresh-0", "id_token": id_token() } });
+    let (status, body) = c
+        .call(
+            Method::POST,
+            "/v1/inference/accounts",
+            Some(owner.key),
+            Some(json!({ "kind": "codex-oauth", "codex_auth": auth })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let codex = body["account"]["id"].as_str().unwrap().to_owned();
+    // There are accounts now, but none takes Chat Completions.
+    let (status, _, problem) = c
+        .gateway("/v1/inference/chat/completions", &token, &[], chat)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        detail(&problem),
+        "none of the org's inference accounts takes chat/completions requests"
+    );
+
+    let (status, body) = call(
+        "/v1/threads".into(),
+        owner.key,
+        json!({ "project": project, "title": "t", "message": "hi" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["thread"]["model"], "gpt-5.5");
+    let thread = body["thread"]["id"].as_str().unwrap().to_owned();
+    let created = &sent("create")[1];
+    assert_eq!(
+        [
+            &created["model"],
+            &created["dialect"],
+            &created["account"],
+            &created["context_window"]
+        ],
+        [
+            &json!("gpt-5.5"),
+            &json!("responses"),
+            &json!(codex),
+            &json!(272000)
+        ]
+    );
+    // The thread from before there was an account takes the default with its next message.
+    let (status, _) = call(
+        format!("/v1/threads/{early}/messages"),
+        owner.key,
+        json!({ "message": "now?" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let s = &sent("submit")[0];
+    assert_eq!(
+        [&s["model"], &s["dialect"], &s["account"]],
+        [&json!("gpt-5.5"), &json!("responses"), &json!(codex)]
+    );
+
+    // With a Claude key too, the model picks its account.
+    let (status, body) = c
+        .call(
+            Method::POST,
+            "/v1/inference/accounts",
+            Some(owner.key),
+            Some(json!({ "kind": "anthropic-api-key", "api_key": ANTHROPIC_KEY, "base_url": c.base })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let claude = body["account"]["id"].as_str().unwrap().to_owned();
+    for (message, model) in [("same model", None), ("on claude", Some("gpt-test"))] {
+        let (status, _) = call(
+            format!("/v1/threads/{thread}/messages"),
+            owner.key,
+            json!({ "message": message, "model": model }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let submits = sent("submit");
+    assert!(submits[1].get("model").is_none(), "{}", submits[1]);
+    assert_eq!(
+        [&submits[1]["dialect"], &submits[1]["account"]],
+        [&json!("responses"), &json!(codex)]
+    );
+    assert_eq!(
+        [
+            &submits[2]["model"],
+            &submits[2]["dialect"],
+            &submits[2]["account"]
+        ],
+        [&json!("gpt-test"), &json!("messages"), &json!(claude)]
+    );
+
+    // The Messages endpoint takes a thread's token as `x-api-key`, as Anthropic SDKs send it.
+    let (token, _) = anastro_db::threads::mint_token(&db, thread.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let (status, _, body) = c
+        .call_on(
+            0,
+            Method::POST,
+            "/v1/inference/anthropic/v1/messages",
+            None,
+            &[
+                ("x-api-key", token.as_str()),
+                ("anastro-account", claude.as_str()),
+            ],
+            Some(
+                json!({ "model": "gpt-test", "max_tokens": 16, "stream": true,
+                         "messages": [{ "role": "user", "content": "ping" }] }),
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let upstream = c.upstream("/v1/messages");
+    assert_eq!(
+        header(&upstream.last().unwrap().0, "x-api-key"),
+        ANTHROPIC_KEY
+    );
+}
