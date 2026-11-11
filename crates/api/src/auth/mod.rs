@@ -306,6 +306,13 @@ async fn authorize(
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
+        // Anthropic SDKs send a thread's token as `x-api-key` (§17.4).
+        .or_else(|| {
+            req.headers()
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .filter(|v| v.starts_with(anastro_db::threads::TOKEN_PREFIX))
+        })
         .map(|v| v.trim().to_owned());
     let peer = req.extensions().get::<Peer>().map(|p| p.0);
     // A browser's cookie counts only when nothing stronger came with it.
