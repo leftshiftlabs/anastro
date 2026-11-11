@@ -242,6 +242,26 @@ test("attached images open in a gallery, and files download", async () => {
   click.mockRestore();
 });
 
+test("images sit above the bubble, several as one collage; files without words are cards that preview", async () => {
+  const { container } = renderTimeline([
+    { kind: "user", id: "u1", entry: 1, text: "look", images: ["data:image/png;base64,AA", "data:image/png;base64,BB", "data:image/png;base64,CC"], files: [] },
+    { kind: "user", id: "u2", entry: 2, text: "", images: [], files: [{ name: "notes.md", text: "# notes\n" }] },
+  ]);
+  const collage = screen.getByRole("button", { name: "Preview Image 1" }).closest(".grid")!;
+  expect(collage).toHaveClass("grid-cols-[3fr_2fr]");
+  // The collage comes before the bubble with the words, not inside it.
+  const bubble = screen.getByText("look").closest(".bg-message")!;
+  expect(bubble.contains(collage)).toBe(false);
+  expect(collage.compareDocumentPosition(bubble) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(container.querySelector(".bg-message .grid")).toBeNull();
+
+  expect(screen.getByText("MD · 8 B")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Preview notes.md" }));
+  const dialog = await screen.findByRole("dialog");
+  expect(within(dialog).getByText("notes.md")).toBeInTheDocument();
+  expect(await within(dialog).findByText(/# notes/)).toBeInTheDocument();
+});
+
 test("an answer with no text says so, with nothing to copy", () => {
   renderTimeline([
     { kind: "text", id: "a", entry: 2, text: "", streaming: false },

@@ -48,6 +48,13 @@ export function bytes(n: number): string {
   return gib >= 1 ? `${+gib.toFixed(1)} GiB` : `${Math.round(n / 2 ** 20)} MiB`;
 }
 
+/** A file's size as a person reads it: `512 B`, `1.2 KB`, `3.4 MB` (T3 Code's formatBytes). */
+export function fileSize(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${+(n / 1024).toFixed(1)} KB`;
+  return `${+(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
 /** The first characters of an ID or snapshot, as people quote them. */
 export function short(id: string | null | undefined, n = 8): string {
   return id ? id.slice(0, n) : "—";

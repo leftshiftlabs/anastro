@@ -5,9 +5,7 @@ import {
   ChevronRightIcon,
   CircleAlertIcon,
   CopyIcon,
-  DownloadIcon,
   FileDiffIcon,
-  FileIcon,
   GitCommitHorizontalIcon,
   GitForkIcon,
   HammerIcon,
@@ -60,6 +58,7 @@ import { ChangedFiles } from "./changed-files";
 import { MessageText } from "./context-chips";
 import { ExpandedImageDialog, type ExpandedImages } from "./expanded-image-dialog";
 import { Markdown } from "./markdown";
+import { FileCard, FilePreview, FileRow, MediaBlock } from "./user-media";
 import { Minimap, type MinimapItem } from "./minimap";
 import { ProposedPlanCard, TodoList } from "./plan";
 import { AssistantSelectionToolbar, QUOTABLE } from "./selection-toolbar";
@@ -486,10 +485,20 @@ function CompactionLabel({ text, active }: { text: string; active: boolean }) {
   );
 }
 
-/** Your message: a bubble on the right, its actions under it on hover (T3 Code's user row). */
+/**
+ * Your message: a bubble on the right, its actions under it on hover (T3 Code's
+ * user row). Images sit above the bubble as their own shape, or stand alone
+ * without words; files without words are cards; each file opens a preview.
+ */
 function UserMessage({ row, actions }: { row: Extract<Row, { kind: "user" }>; actions: EntryActions }) {
   const [expanded, setExpanded] = useState<ExpandedImages | null>(null);
+  const [preview, setPreview] = useState<AttachedFile | null>(null);
   const images = row.images.map((src, i) => ({ src, name: `Image ${i + 1}` }));
+  const hasText = row.text.trim() !== "";
+  const mediaOnly = !hasText && row.files.length === 0 && images.length > 0;
+  const mediaAboveText = images.length > 0 && !mediaOnly;
+  const fileCardsOnly = !hasText && images.length === 0 && row.files.length > 0;
+  const mediaCorners = cn(row.groupedWithPrevious && "rounded-tr-md", (mediaAboveText || row.groupedWithNext) && "rounded-br-md");
   const messageActions = (
     <div className="flex shrink-0 items-center gap-2">
       {row.at !== undefined && <Stamp at={row.at} />}
@@ -503,51 +512,31 @@ function UserMessage({ row, actions }: { row: Extract<Row, { kind: "user" }>; ac
     <div className="group @container flex flex-col items-end gap-1">
       {row.steer && !row.continuesSteer && <SteerLabel steer={row.steer} />}
       <div className="relative flex max-w-[80%] min-w-0 flex-col items-end gap-1">
-        {(row.text || images.length > 0 || row.files.length > 0) && (
+        {images.length > 0 && <MediaBlock images={images} corners={mediaCorners} onOpen={(index) => setExpanded({ images, index })} />}
+        {fileCardsOnly &&
+          row.files.map((file, i) => <FileCard key={i} file={file} onPreview={() => setPreview(file)} onDownload={download} />)}
+        {!mediaOnly && !fileCardsOnly && (hasText || row.files.length > 0) && (
           <div
             className={cn(
               "relative max-w-full min-w-0 rounded-2xl bg-message p-3 text-[0.9375rem] leading-relaxed text-message-foreground",
-              row.groupedWithPrevious && "rounded-tr-md",
+              (mediaAboveText || row.groupedWithPrevious) && "rounded-tr-md",
               row.groupedWithNext && "rounded-br-md",
             )}
           >
-            {images.length > 0 && (
-              <div className="mb-2 grid max-w-[210px] grid-cols-2 gap-2">
-                {images.map((image, i) => (
-                  <div key={i} className="aspect-[4/3] overflow-hidden rounded-lg border border-border/80 bg-background/70">
-                    <button
-                      type="button"
-                      className="block size-full cursor-zoom-in"
-                      aria-label={`Preview ${image.name}`}
-                      onClick={() => setExpanded({ images, index: i })}
-                    >
-                      <img src={image.src} alt={image.name} className="block size-full object-cover" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
             {row.files.length > 0 && (
-              <div className="mb-2 flex flex-col gap-1">
+              <div className={cn("flex flex-col gap-1", hasText && "mb-2")}>
                 {row.files.map((file, i) => (
-                  <div key={i} className="flex min-w-0 items-center gap-1">
-                    <span className="flex min-w-0 flex-1 items-center gap-2 py-1 text-sm">
-                      <FileIcon className="size-4 shrink-0 text-muted-foreground" />
-                      <span className="min-w-0 flex-1 truncate">{file.name}</span>
-                    </span>
-                    <IconAction label={`Download ${file.name}`} onClick={() => download(file)}>
-                      <DownloadIcon />
-                    </IconAction>
-                  </div>
+                  <FileRow key={i} file={file} onPreview={() => setPreview(file)} onDownload={download} />
                 ))}
               </div>
             )}
-            {row.text && <UserMessageBody text={row.text} />}
+            {hasText && <UserMessageBody text={row.text} />}
           </div>
         )}
         <div className={cn("flex pe-1", row.groupedWithNext && FLOATING_ACTIONS, ACTIONS_REVEAL)}>{messageActions}</div>
       </div>
       {expanded && <ExpandedImageDialog preview={expanded} onClose={() => setExpanded(null)} />}
+      {preview && <FilePreview file={preview} onClose={() => setPreview(null)} />}
     </div>
   );
 }
