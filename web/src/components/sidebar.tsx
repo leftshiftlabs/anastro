@@ -73,6 +73,7 @@ import {
 } from "@/lib/thread-list";
 import { cn } from "@/lib/utils";
 import { openCommandPalette } from "./command-palette";
+import { openAddProject } from "./add-project";
 import { requestCustomSnooze } from "./custom-snooze";
 import { ConfirmDialog } from "./confirm";
 import { notify } from "./notices";
@@ -209,7 +210,7 @@ export function Sidebar() {
           <>
             <div className="relative flex h-7 items-center justify-between px-2.5 text-xs font-medium text-sidebar-muted-foreground">
               <span>Projects</span>
-              {org && <NewProject org={org.id} />}
+              {org && <NewProject />}
             </div>
             <ul className="space-y-0.5">
               {projects.map((p) => (
@@ -1043,47 +1044,15 @@ function Machines({ project }: { project: Project }) {
   );
 }
 
-function NewProject({ org }: { org: string }) {
-  const [name, setName] = useState<string | undefined>();
-  const qc = useQueryClient();
-  const navigate = useNavigate();
-  const create = useMutation({
-    mutationFn: (name: string) => call(api.POST("/v1/projects", { body: { org, name } })),
-    onSuccess: (p) => {
-      setName(undefined);
-      void qc.invalidateQueries({ queryKey: ["projects"] });
-      void navigate({ to: "/projects/$projectId", params: { projectId: p.id } });
-    },
-  });
-  if (name === undefined)
-    return (
-      <Tooltip>
-        <TooltipTrigger render={<Button variant="ghost-muted" size="icon-micro" aria-label="New project" onClick={() => setName("")} />}>
-          <PlusIcon />
-        </TooltipTrigger>
-        <TooltipPopup>New project</TooltipPopup>
-      </Tooltip>
-    );
+/** Opens the add-project dialog (T3 Code's add-project command), as the palette and the empty state do. */
+function NewProject() {
   return (
-    <form
-      className="absolute inset-x-0 top-8 z-10 space-y-1 rounded-lg border bg-popover p-2 shadow-lg"
-      onSubmit={(e) => {
-        e.preventDefault();
-        create.mutate(name.trim());
-      }}
-    >
-      <input
-        autoFocus
-        aria-label="Project name"
-        placeholder="project-name"
-        value={name}
-        onChange={(e) => setName(e.target.value)}
-        onKeyDown={(e) => e.key === "Escape" && setName(undefined)}
-        onBlur={() => !name && setName(undefined)}
-        className="h-8 w-full rounded-md border border-input bg-background px-2 font-mono text-xs text-foreground outline-none focus:border-ring"
-      />
-      {create.isError && <p className="text-xs text-destructive-foreground">{errorMessage(create.error)}</p>}
-    </form>
+    <Tooltip>
+      <TooltipTrigger render={<Button variant="ghost-muted" size="icon-micro" aria-label="New project" onClick={openAddProject} />}>
+        <PlusIcon />
+      </TooltipTrigger>
+      <TooltipPopup>New project</TooltipPopup>
+    </Tooltip>
   );
 }
 

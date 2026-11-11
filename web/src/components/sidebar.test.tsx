@@ -314,3 +314,13 @@ test("⌘B hides the sidebar and brings it back", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Show the sidebar" }));
   expect(await screen.findByRole("complementary", { name: "Navigation" })).toBeInTheDocument();
 });
+
+test("+ by Projects opens the add-project dialog, not a field over the list", async () => {
+  fakeApi(signedIn);
+  renderApp("/");
+  const nav = await screen.findByRole("complementary", { name: "Navigation" });
+  await within(nav).findByRole("link", { name: /api-server/ });
+  fireEvent.click(within(nav).getByRole("button", { name: "New project" }));
+  expect(await screen.findByRole("dialog", { name: "Add project" })).toBeInTheDocument();
+  expect(within(nav).queryByRole("textbox", { name: "Project name" })).not.toBeInTheDocument();
+});
