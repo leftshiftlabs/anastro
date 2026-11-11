@@ -1,5 +1,5 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { beforeEach, expect, test, vi } from "vitest";
+import { expect, test } from "vitest";
 import { useUi } from "@/lib/store";
 import { choose, fakeApi, machine, renderApp, signedIn, thread } from "@/test/fake-api";
 
@@ -15,9 +15,6 @@ const scratch = machine({
 });
 const other = machine({ id: "m3", name: "elsewhere", project: "p2", thread: null, owner: "u9" });
 
-beforeEach(() => {
-  vi.stubGlobal("confirm", () => true);
-});
 
 /** Open the New machine dialog once the org's projects are in. */
 async function openNew() {
@@ -100,6 +97,9 @@ test("spins down, resumes, attaches and destroys", async () => {
   expect(api.find("POST", "/v1/machines/m2/attach")[0].body).toEqual({ thread: "t1", force: false });
 
   fireEvent.click(within(s).getByRole("button", { name: /Destroy/ }));
+  const confirm = await screen.findByRole("dialog", { name: "Destroy scratch?" });
+  expect(api.find("DELETE", "/v1/machines/m2")).toHaveLength(0);
+  fireEvent.click(within(confirm).getByRole("button", { name: "Destroy" }));
   await waitFor(() => expect(api.find("DELETE", "/v1/machines/m2")).toHaveLength(1));
 });
 

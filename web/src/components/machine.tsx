@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { useState } from "react";
 import { ChevronDown, FileDiff, Hexagon, PanelRight, Pause, Play, SquareTerminal, Trash2, Unlink } from "lucide-react";
 import { useMachineAction } from "@/api/machines";
 import { machineHistoryQuery } from "@/api/queries";
@@ -6,6 +7,7 @@ import type { Machine } from "@/api/types";
 import { bytes, duration, ago, short } from "@/lib/format";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
+import { ConfirmDialog } from "./confirm";
 import { MachineDot, machineState, resuming } from "./state";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -17,6 +19,7 @@ const live = (m: Machine) => m.state !== "destroying" && m.state !== "destroyed"
 export function MachineActions({ machine: m, size = "xs" }: { machine: Machine; size?: "xs" | "sm" }) {
   const act = useMachineAction();
   const openDrawer = useUi((s) => s.openDrawer);
+  const [destroying, setDestroying] = useState(false);
   if (!live(m)) return null;
   const running = m.desired_state === "running";
   return (
@@ -41,13 +44,18 @@ export function MachineActions({ machine: m, size = "xs" }: { machine: Machine; 
       <Button
         size={size}
         variant="destructive-outline"
-        onClick={() => {
-          if (confirm(`Destroy ${m.name}? Its files are kept only in its snapshots.`))
-            act.mutate({ kind: "destroy", machine: m });
-        }}
+        onClick={() => setDestroying(true)}
       >
         <Trash2 className="size-3" /> Destroy
       </Button>
+      <ConfirmDialog
+        open={destroying}
+        onOpenChange={setDestroying}
+        title={`Destroy ${m.name}?`}
+        description="Its disk goes with it; its files are kept only in its snapshots."
+        action="Destroy"
+        onConfirm={() => act.mutate({ kind: "destroy", machine: m })}
+      />
     </div>
   );
 }

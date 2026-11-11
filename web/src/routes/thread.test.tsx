@@ -68,7 +68,6 @@ const approval: Approval = {
 beforeEach(() => {
   FakeEventSource.instances = [];
   vi.stubGlobal("EventSource", FakeEventSource);
-  vi.stubGlobal("confirm", () => true);
 });
 
 function setup(status: "idle" | "running" | "waiting" = "waiting", machines = [machine()], more: Record<string, unknown> = {}) {
