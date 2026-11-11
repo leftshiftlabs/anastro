@@ -13,6 +13,7 @@ import {
   Maximize2,
   MessagesSquare,
   Minimize2,
+  NotebookPen,
   PanelRightIcon,
   Plus,
   type LucideIcon,
@@ -40,6 +41,7 @@ import { type InspectorTab, type PanelTab, useUi } from "@/lib/store";
 import { useTerminalName } from "@/lib/terminals";
 import { cn } from "@/lib/utils";
 import { MachineDetails } from "./machine";
+import { NotesPane, useNotesProject } from "./notes";
 import { notify } from "./notices";
 import { closeSideChat, SideChatPane, SideChatTabIcon, sideChatDisabledReason, useSideChatTab, useStartSideChat } from "./side-chat";
 import { Button } from "./ui/button";
@@ -101,6 +103,7 @@ export function useInspectorShortcuts() {
       const ui = useUi.getState();
       if (matches("rightPanel.toggle", e)) ui.togglePanel();
       else if (matches("diff.toggle", e)) ui.toggleTab("diff");
+      else if (matches("notes.toggle", e)) ui.toggleNotes();
       else if (matches("view.close", e) && ui.panel.open && ui.inspector.tab) {
         if (!e.repeat) ui.closeTab(ui.inspector.tab);
       } else if (matches("view.reopenClosed", e) && ui.closed.length > 0) {
@@ -192,11 +195,23 @@ function useSurfaceActions() {
   const side = useStartSideChat(thread);
   const qc = useQueryClient();
   const live = [shown.data, ...(machines.data ?? [])].filter((m): m is Machine => !!m && m.state !== "destroyed");
-  const actions: { id: InspectorTab | "side" | "pr" | "prs"; label: string; icon: LucideIcon; key: string; shortcut?: string; available: boolean; hint: string; open(): void }[] =
-    INSPECTOR_TABS.map((t) => {
+  const project = useNotesProject();
+  const actions: { id: InspectorTab | "side" | "pr" | "prs" | "notes"; label: string; icon: LucideIcon; key: string; shortcut?: string; available: boolean; hint: string; open(): void }[] = [
+    ...INSPECTOR_TABS.map((t) => {
       const m = live.find(SURFACE_NEEDS[t.id].fits);
       return { ...t, available: !!m, hint: SURFACE_NEEDS[t.id].hint, open: () => inspect(t.id, m?.id) };
-    });
+    }),
+    {
+      id: "notes",
+      label: "Notes",
+      icon: NotebookPen,
+      key: "N",
+      shortcut: shortcutLabel("notes.toggle"),
+      available: !!project,
+      hint: "Open a project to see its notes",
+      open: () => useUi.getState().toggleNotes(),
+    },
+  ];
   if (!thread) return actions;
   const reason = sideChatDisabledReason(detail.data, (entries.data?.entries.length ?? 0) > 0);
   // The Pull request tab opens the thread's newest; with none, the list says how to link one.
@@ -244,6 +259,7 @@ function surfaceForKey(actions: SurfaceAction[], e: Pick<KeyboardEvent, "key" | 
 function tabLabel(tab: PanelTab): { title: string; icon: ReactNode; shortcut?: string } {
   if (tab.kind === "side") return { title: "Side chat", icon: <MessagesSquare className="size-3 shrink-0" /> };
   if (tab.kind === "prs") return { title: "Linked pull requests", icon: <Link2 className="size-3 shrink-0" /> };
+  if (tab.kind === "notes") return { title: "Notes", icon: <NotebookPen className="size-3 shrink-0" />, shortcut: shortcutLabel("notes.toggle") };
   if (tab.kind === "pr") return { title: `#${tab.number}`, icon: <GitPullRequestArrow className="size-3 shrink-0" /> };
   if (tab.kind === "file")
     return {
@@ -723,6 +739,8 @@ export function Inspector({ sheet = false }: { sheet?: boolean }) {
           <SideChatPane key={shown.thread} thread={shown.thread} />
         ) : shown?.kind === "pr" || shown?.kind === "prs" ? (
           <PullRequestsPane tab={shown} />
+        ) : shown?.kind === "notes" ? (
+          <NotesPane />
         ) : shown && (shown.kind === "file" || inspector.machine) ? (
           <MachinePane id={shown.kind === "file" ? shown.machine : inspector.machine!} tab={shown} />
         ) : (

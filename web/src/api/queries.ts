@@ -34,6 +34,13 @@ export const projectsQuery = queryOptions({
   queryFn: () => call(api.GET("/v1/projects")),
 });
 
+/** A project's shared notes (§15.3). */
+export const projectNotesQuery = (project: string) =>
+  queryOptions({
+    queryKey: ["projects", project, "notes"],
+    queryFn: () => call(api.GET("/v1/projects/{project}/notes", { params: { path: { project } } })),
+  });
+
 export const membersQuery = (org: string) =>
   queryOptions({
     queryKey: ["orgs", org, "members"],

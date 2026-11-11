@@ -43,4 +43,6 @@ test("a machine picked in the sidebar shows in the panel, and the sidebar keeps 
     await expect(nav.getByRole("searchbox", { name: "Search threads" })).toBeVisible();
     await expect(nav.getByRole("button", { name: /loose/ })).toBeVisible();
   }
+  // Others count the sessions open: these end.
+  sql("update auth.web_sessions set revoked_at = now() where revoked_at is null");
 });

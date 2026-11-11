@@ -9,6 +9,16 @@ import { useUi } from "./store";
  * The org you're working in (§18.8): the one you picked, else your personal
  * org; following the project in the URL when it belongs to another.
  */
+/** Remember the project on screen, for the pages outside any (the shell keeps it, sidebar or not). */
+export function useTrackLastProject() {
+  const { project } = useCurrent();
+  const last = useUi((s) => s.lastProject);
+  const setLastProject = useUi((s) => s.setLastProject);
+  useEffect(() => {
+    if (project && project.id !== last) setLastProject(project.id);
+  }, [project, last, setLastProject]);
+}
+
 export function useCurrent(): { org?: Org; orgs: Org[]; project?: Project; projects: Project[] } {
   const orgs = useQuery(orgsQuery).data ?? [];
   const all = useQuery(projectsQuery).data ?? [];

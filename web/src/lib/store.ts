@@ -16,6 +16,7 @@ export type PanelTab =
   | { id: `file:${string}`; kind: "file"; machine: string; path: string }
   | { id: `side:${string}`; kind: "side"; thread: string }
   | { id: "prs"; kind: "prs" }
+  | { id: "notes"; kind: "notes" }
   | { id: `pr:${string}`; kind: "pr"; repo: string; number: number };
 
 export const fileTab = (machine: string, path: string): PanelTab => ({ id: `file:${machine}:${path}`, kind: "file", machine, path });
@@ -183,6 +184,8 @@ type Ui = {
   fileLine?: { tab: string; line: number; request: number };
   /** Open the thread's Linked pull requests tab. */
   inspectPullRequests(): void;
+  /** Show the project's shared notes (§15.3), or hide the panel when it shows them. */
+  toggleNotes(): void;
   /** Open a pull request in its tab. */
   inspectPullRequest(repo: string, number: number): void;
   /** Turn a file's tab into the Files tab, at its machine's root. */
@@ -392,6 +395,10 @@ export const useUi = create<Ui>()(
           if (line !== undefined) set({ fileLine: { tab: fileTab(machine, path).id, line, request: ++requests } });
         },
         inspectPullRequests: () => update((s) => open(s, { id: "prs", kind: "prs" })),
+        toggleNotes: () =>
+          update((s) =>
+            s.panel.open && s.inspector.tab === "notes" ? { panel: { ...s.panel, open: false } } : open(s, { id: "notes", kind: "notes" }),
+          ),
         inspectPullRequest: (repo, number) => update((s) => open(s, pullRequestTab(repo, number))),
         // In its place, unless the Files tab is open already.
         showRoot: (id) =>

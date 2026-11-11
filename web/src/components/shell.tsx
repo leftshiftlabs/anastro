@@ -4,7 +4,7 @@ import { PanelLeftIcon, SquarePenIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { threadQuery, threadsQuery } from "@/api/queries";
 import type { Thread } from "@/api/types";
-import { useCurrent } from "@/lib/org";
+import { useCurrent, useTrackLastProject } from "@/lib/org";
 import { useApplyAppearance } from "@/lib/appearance";
 import { matches, shortcutLabel } from "@/lib/keybindings";
 import { useWorkspaceFocus, workspaceArea } from "@/lib/workspace-focus";
@@ -148,6 +148,7 @@ export function Shell() {
   useApplyAppearance();
   useWorkspaceFocus();
   useThreadShortcuts();
+  useTrackLastProject();
   const sidebar = useUi((s) => s.sidebar.open);
   const panel = useUi((s) => s.panel);
   const chatWidth = useUi((s) => s.chatWidth);

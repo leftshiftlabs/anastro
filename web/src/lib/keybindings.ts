@@ -33,6 +33,7 @@ export const COMMANDS = [
   { id: "terminal.toggle", label: "Toggle Terminal Drawer", group: "Terminal", keys: ["mod+j"] },
   { id: "rightPanel.toggle", label: "Toggle Right Panel", group: "Panel", keys: ["mod+alt+b"] },
   { id: "diff.toggle", label: "Toggle Diff", group: "Panel", keys: ["mod+d"] },
+  { id: "notes.toggle", label: "Toggle Project Notes", group: "Panel", keys: ["mod+alt+n"] },
   // T3 Code's mod+W and mod+Shift+T are the browser's in a tab; these take Alt as well.
   { id: "view.close", label: "Close Tab", group: "Panel", keys: ["mod+alt+w"] },
   { id: "view.reopenClosed", label: "Reopen Closed Tab", group: "Panel", keys: ["mod+alt+shift+t"] },
