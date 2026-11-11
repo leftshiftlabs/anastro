@@ -9181,6 +9181,83 @@
         ]
       }
     },
+    "/v1/threads/{id}/implement": {
+      "post": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "Implement the thread's latest plan (§14.11): switch the thread to build\nmode and send \"Implement the plan.\" with the plan attached as `plan.md`,\nas a message (it waits for work under way); or, with `new_thread`, start\na thread in the same project, with this one's access and model, in build\nmode, on that message. The new thread has none of this one's history or\nmachines.",
+        "operationId": "implement_plan",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImplementPlan"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The thread that implements it: this one, or the new one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No plan to implement, or archived",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
     "/v1/threads/{id}/mcp/call": {
       "post": {
         "tags": [
@@ -11190,6 +11267,17 @@
             ],
             "description": "Ask for the model's fast mode, where it has one."
           },
+          "interaction_mode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InteractionMode",
+                "description": "`build` by default."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "message": {
             "type": [
               "string",
@@ -12380,6 +12468,30 @@
           "lost"
         ]
       },
+      "ImplementPlan": {
+        "type": "object",
+        "description": "Implement the thread's latest plan (§14.11).",
+        "properties": {
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "More for the agent, after \"Implement the plan.\""
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The model to implement it with; the thread's otherwise."
+          },
+          "new_thread": {
+            "type": "boolean",
+            "description": "In a new thread of the same project, the plan its first message,\nrather than in this one."
+          }
+        }
+      },
       "ImportApp": {
         "type": "object",
         "description": "An app registered by hand.",
@@ -12598,6 +12710,14 @@
             "description": "Install the app here; GitHub returns to the app's setup URL with the\ninstallation and `state`."
           }
         }
+      },
+      "InteractionMode": {
+        "type": "string",
+        "description": "What the agent does with a message (§14.11).",
+        "enum": [
+          "plan",
+          "build"
+        ]
       },
       "Invite": {
         "type": "object",
@@ -14142,6 +14262,29 @@
           }
         }
       },
+      "ProposedPlan": {
+        "type": "object",
+        "description": "A plan the agent proposed in plan mode with `plan_propose` (§14.11).",
+        "required": [
+          "id",
+          "markdown",
+          "proposed_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "markdown": {
+            "type": "string",
+            "description": "The plan, markdown, starting with its `# Title`."
+          },
+          "proposed_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Milliseconds since the epoch."
+          }
+        }
+      },
       "Question": {
         "type": "object",
         "description": "What the agent asks a person with `user_ask` (§14.6): one to four\nquestions, each with options, answered together.",
@@ -14752,6 +14895,17 @@
             ],
             "description": "Switch the thread's fast mode on or off, the same way."
           },
+          "interaction_mode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InteractionMode",
+                "description": "Switch the thread to this mode (§14.11), as `model` switches its model."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "message": {
             "type": "string",
             "description": "May be empty when there are attachments."
@@ -15006,6 +15160,17 @@
             ],
             "description": "Switch the thread's fast mode on or off, the same way."
           },
+          "interaction_mode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InteractionMode",
+                "description": "Switch the thread to this mode (§14.11)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "message": {
             "type": "string",
             "description": "May be empty when there are attachments."
@@ -15101,6 +15266,7 @@
           "created_by",
           "access",
           "fast",
+          "interaction_mode",
           "status",
           "created_at"
         ],
@@ -15160,6 +15326,10 @@
           "id": {
             "type": "string",
             "format": "uuid"
+          },
+          "interaction_mode": {
+            "$ref": "#/components/schemas/InteractionMode",
+            "description": "Plan or build; a message or steer with `interaction_mode` switches it."
           },
           "model": {
             "type": [
@@ -15238,6 +15408,17 @@
             },
             "description": "Questions the agent waits on a person to answer, oldest first (§14.6)."
           },
+          "plan": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProposedPlan",
+                "description": "The latest plan the agent proposed on this branch (§14.11)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "queued": {
             "type": "array",
             "items": {
@@ -15254,6 +15435,17 @@
           },
           "thread": {
             "$ref": "#/components/schemas/Thread"
+          },
+          "todos": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Todos",
+                "description": "The agent's latest task list on this branch."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "usage": {
             "oneOf": [
@@ -15388,6 +15580,57 @@
           "requests": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "TodoStatus": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "in_progress",
+          "completed"
+        ]
+      },
+      "TodoStep": {
+        "type": "object",
+        "required": [
+          "step",
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/TodoStatus"
+          },
+          "step": {
+            "type": "string"
+          }
+        }
+      },
+      "Todos": {
+        "type": "object",
+        "description": "The task list the agent keeps with `plan_update` while it works (§14.11).",
+        "required": [
+          "steps",
+          "updated_at"
+        ],
+        "properties": {
+          "explanation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What changed, as the agent put it."
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TodoStep"
+            }
+          },
+          "updated_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Milliseconds since the epoch."
           }
         }
       },

@@ -7,7 +7,7 @@ import type { Context, JsonValue } from "@earendil-works/chord";
 import { defineExtension, defineTool, type Extension, type JsonObject, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import type { Cluster } from "./anastrod/client";
 import type { components } from "./anastrod/cluster";
-import { gate, text, ToolError, unwrap, type ToolDeps } from "./tools";
+import { gate, refusal, text, ToolError, unwrap, type ToolDeps } from "./tools";
 
 export type McpTool = components["schemas"]["McpTool"];
 type CallResult = components["schemas"]["McpCallResult"];
@@ -71,6 +71,8 @@ export function mcpTools(tools: McpTool[], deps: ToolDeps): Extension {
       execute: async (args: JsonObject, api: ToolExecutionApi, context: Context) => {
         const info = deps.thread(api.conversationId);
         if (info === undefined) return text("this conversation isn't a thread", true);
+        const no = refusal(info, tool.name, { readOnly: (tool.annotations as { readOnlyHint?: unknown } | null | undefined)?.readOnlyHint === true });
+        if (no) return no;
         try {
           const denied = await gate(deps, info, api, context, {
             tool: tool.name,

@@ -323,6 +323,10 @@ permit (principal, action == Action::"github_webhook", resource);
 @id("health:public")
 permit (principal, action == Action::"health", resource);
 
+@id("implement_plan:project:editor")
+permit (principal, action == Action::"implement_plan", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("import_github_app:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"import_github_app", resource);
 

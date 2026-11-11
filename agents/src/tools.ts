@@ -20,8 +20,9 @@ import { bool, int, obj, opt, str } from "@earendil-works/pi-schema";
 import type { Cluster } from "./anastrod/client";
 import type { BashResult, Machine } from "./anastrod/machines";
 import { allowed, requestApproval, type AllowRule } from "./approvals";
+import { planRefusal, type InteractionMode } from "./plans";
 
-export type ThreadInfo = { thread: string; project: string; access: "supervised" | "full" };
+export type ThreadInfo = { thread: string; project: string; access: "supervised" | "full"; mode: InteractionMode };
 
 export type ToolDeps = {
   /** The thread a conversation of this session belongs to. */
@@ -99,6 +100,12 @@ export async function gate(deps: ToolDeps, info: ThreadInfo, api: ToolExecutionA
   if (allowed(await deps.allowRules(info.project), g.tool, g.subject)) return undefined;
   const decision = await requestApproval(api, context, { tool: g.tool, summary: g.summary, args: g.args });
   return decision.status === "approved" ? undefined : text(`denied by ${decision.decidedBy ?? "a person"}: ${g.summary}`, true);
+}
+
+/** An error result when the thread's mode refuses the call (§14.11). */
+export function refusal(info: ThreadInfo, tool: string, opts?: Parameters<typeof planRefusal>[2]) {
+  const why = planRefusal(info.mode, tool, opts);
+  return why === undefined ? undefined : text(why, true);
 }
 
 export function machineTools(deps: ToolDeps): Extension {
@@ -210,6 +217,8 @@ export function machineTools(deps: ToolDeps): Extension {
       description: "Destroy an attached machine. Its snapshots follow the retention rules.",
       parameters: obj({ machine: str({ description: "machine ID or name" }) }),
       execute: run(async (a, info, cluster, api, context) => {
+        const no = refusal(info, "machine_destroy");
+        if (no) return no;
         const id = await resolve(cluster, info, a.machine, context);
         const denied = await gate(deps, info, api, context, {
           tool: "machine_destroy",
@@ -232,6 +241,8 @@ export function machineTools(deps: ToolDeps): Extension {
         selector: str({ description: "host name or capability, e.g. macos" }),
       }),
       execute: run(async (a, info, cluster, api, context) => {
+        const no = refusal(info, "machine_move");
+        if (no) return no;
         const id = await resolve(cluster, info, a.machine, context);
         const m = await unwrap(
           await cluster.POST("/v1/machines/{id}/move", {
@@ -248,13 +259,16 @@ export function machineTools(deps: ToolDeps): Extension {
       name: "bash",
       description:
         "Run a shell command on an attached machine. By default it checkpoints the machine's files afterwards " +
-        "(commit) and returns the exit code, output and the snapshots before and after.",
+        "(commit) and returns the exit code, output and the snapshots before and after. In plan mode it never commits.",
       parameters: obj({
         machine: str({ description: "machine ID or name" }),
         command: str(),
-        commit: opt(bool({ description: "checkpoint afterwards (default true)" })),
+        commit: opt(bool({ description: "checkpoint afterwards (default true; false in plan mode)" })),
       }),
       execute: run(async (a, info, cluster, api, context) => {
+        const no = refusal(info, "bash", a.commit === undefined ? {} : { commit: a.commit });
+        if (no) return no;
+        const commit = a.commit ?? info.mode === "build";
         const id = await resolve(cluster, info, a.machine, context);
         const denied = await gate(deps, info, api, context, {
           tool: "bash",
@@ -271,7 +285,7 @@ export function machineTools(deps: ToolDeps): Extension {
           await again(context, () =>
             cluster.POST("/v1/machines/{id}/bash", {
               params: { path: { id } },
-              body: { cmd: a.command, commit: a.commit ?? true },
+              body: { cmd: a.command, commit },
               headers: headers(info, api),
               signal: context.abortSignal,
             }),
@@ -289,6 +303,8 @@ export function machineTools(deps: ToolDeps): Extension {
       parameters: obj({ machine: str({ description: "machine ID or name" }) }),
       replay: "safe",
       execute: run(async (a, info, cluster, api, context) => {
+        const no = refusal(info, "fs_checkpoint");
+        if (no) return no;
         const id = await resolve(cluster, info, a.machine, context);
         const r = await unwrap(
           await cluster.POST("/v1/machines/{id}/checkpoint", {
@@ -321,6 +337,8 @@ export function machineTools(deps: ToolDeps): Extension {
       description: "Remount an earlier snapshot of an attached machine (on a new branch; the current one is kept).",
       parameters: obj({ machine: str({ description: "machine ID or name" }), fs_id: str() }),
       execute: run(async (a, info, cluster, api, context) => {
+        const no = refusal(info, "fs_restore");
+        if (no) return no;
         const id = await resolve(cluster, info, a.machine, context);
         const denied = await gate(deps, info, api, context, {
           tool: "fs_restore",

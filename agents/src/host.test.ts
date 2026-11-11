@@ -283,6 +283,119 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect(JSON.stringify(result)).toContain("Answer: SQLite");
   }, 30_000);
 
+  const PLAN = "# Fix the flaky test\n\n1. Pin the clock\n2. Run it 100 times";
+
+  it("in plan mode reads without committing, refuses changes, and ends the run on a proposed plan", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const box = { id: crypto.randomUUID(), name: "box", project: PROJECT, state: "running", thread };
+    fake.machines.set(box.id, box);
+    fake.mcpTools = [
+      { name: "mcp__docs__search", server: "docs", tool: "search", input_schema: { type: "object" }, annotations: { readOnlyHint: true } },
+      { name: "mcp__linear__create_issue", server: "linear", tool: "create_issue", input_schema: { type: "object" } },
+    ];
+    const h = host(
+      fake,
+      new Map([
+        [
+          thread,
+          [
+            fauxAssistantMessage(
+              [
+                fauxToolCall("bash", { machine: "box", command: "git log" }),
+                fauxToolCall("bash", { machine: "box", command: "git commit", commit: true }),
+                fauxToolCall("machine_destroy", { machine: "box" }),
+                fauxToolCall("plan_update", { steps: [{ step: "a", status: "pending" }] }),
+                fauxToolCall("mcp__docs__search", {}),
+                fauxToolCall("mcp__linear__create_issue", {}),
+              ],
+              { stopReason: "toolUse" },
+            ),
+            fauxAssistantMessage(fauxToolCall("plan_propose", { plan: PLAN }), { stopReason: "toolUse" }),
+            fauxAssistantMessage("never asked for"),
+          ],
+        ],
+      ]),
+    );
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", interaction_mode: "plan", message: "fix the test" });
+    const s = await settled(h, thread);
+    expect(s.interaction_mode).toBe("plan");
+    expect(s.plan).toMatchObject({ markdown: PLAN });
+    expect(fake.calls.filter((c) => c.path.endsWith("/bash")).map((c) => c.body)).toEqual([{ cmd: "git log", commit: false }]);
+    expect(fake.calls.some((c) => c.method === "DELETE")).toBe(false);
+    expect(fake.calls.filter((c) => c.path.endsWith("/mcp/call")).map((c) => (c.body as { server: string }).server)).toEqual(["docs"]);
+    const results = (await log(h, thread)).filter((e) => e.kind === "pi.tool-result").map((e) => JSON.stringify(e));
+    expect(results.filter((r) => r.includes("plan mode:"))).toHaveLength(4);
+    const kindsNow = await kinds(h, thread);
+    expect(kindsNow.filter((k) => k === "anastro.plan")).toHaveLength(1);
+    expect(kindsNow.at(-1)).toBe("pi.tool-result");
+    expect(kindsNow.filter((k) => k === "pi.assistant")).toHaveLength(2);
+    const [row] = await db.sql<{ mode: string }[]>`select mode from pi.threads where thread_id = ${thread}`;
+    expect(row!.mode).toBe("plan");
+    const system = (await h.entries(thread, { limit: 100 })).entries.filter((e) => e.entry.kind === "pi.system");
+    expect(JSON.stringify(system)).toContain("You are in plan mode");
+  });
+
+  it("switches to build mode with a message, and keeps a task list there", async () => {
+    const thread = crypto.randomUUID();
+    const script = new Map([
+      [
+        thread,
+        [
+          fauxAssistantMessage(fauxToolCall("plan_propose", { plan: PLAN }), { stopReason: "toolUse" }),
+          fauxAssistantMessage(
+            [
+              fauxToolCall("plan_propose", { plan: "# Another" }),
+              fauxToolCall("plan_update", {
+                explanation: "Started",
+                steps: [
+                  { step: "Pin the clock", status: "completed" },
+                  { step: "Run it 100 times", status: "in_progress" },
+                ],
+              }),
+            ],
+            { stopReason: "toolUse" },
+          ),
+          fauxAssistantMessage("done"),
+        ],
+      ],
+    ]);
+    const h = host(new FakeAnastrod(), script);
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", interaction_mode: "plan", message: "plan it" });
+    expect((await settled(h, thread)).plan?.markdown).toBe(PLAN);
+    await h.submit(thread, { message: "Implement the plan.", mode: "queue", interaction_mode: "build" });
+    const s = await until(async () => {
+      const s = await h.state(thread);
+      return s.status === "idle" && s.todos !== undefined ? s : undefined;
+    }, "the build run");
+    expect(s.interaction_mode).toBe("build");
+    expect(s.plan?.markdown).toBe(PLAN);
+    expect(s.todos).toMatchObject({
+      explanation: "Started",
+      steps: [
+        { step: "Pin the clock", status: "completed" },
+        { step: "Run it 100 times", status: "in_progress" },
+      ],
+    });
+    const results = (await log(h, thread)).filter((e) => e.kind === "pi.tool-result").map((e) => JSON.stringify(e));
+    expect(results.some((r) => r.includes("plan_propose is for plan mode"))).toBe(true);
+    expect(results.some((r) => r.includes("Plan updated: 1 of 2 complete."))).toBe(true);
+    expect((await kinds(h, thread)).filter((k) => k === "anastro.todos")).toHaveLength(1);
+    const system = (await h.entries(thread, { limit: 100 })).entries.filter((e) => e.entry.kind === "pi.system");
+    expect(JSON.stringify(system)).toContain("Plan mode is over");
+
+    // A fork before the plan doesn't have it; one after does.
+    const entries = (await log(h, thread)).map((e) => e as unknown as { id: number; kind: string });
+    const first = entries.find((e) => e.kind === "pi.user")!;
+    const before = crypto.randomUUID();
+    expect((await h.fork(thread, { at_entry: first.id, thread_id: before })).plan).toBeUndefined();
+    const planEntry = entries.find((e) => e.kind === "anastro.plan")!;
+    const after = crypto.randomUUID();
+    const forked = await h.fork(thread, { at_entry: planEntry.id, thread_id: after });
+    expect(forked.plan?.markdown).toBe(PLAN);
+    expect(forked.todos).toBeUndefined();
+  });
+
   it("offers the thread's MCP tools and calls them through apid, with approval in supervised mode", async () => {
     const thread = crypto.randomUUID();
     const fake = new FakeAnastrod();
