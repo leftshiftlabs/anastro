@@ -489,6 +489,31 @@ describe("queued messages", () => {
   });
 });
 
+test("a machine chip's menu shows it in the panel, spins it down, and detaches it from the thread", async () => {
+  const api = setup("idle", [machine()], {
+    "POST /v1/machines/:id/spin-down": machine({ desired_state: "stopped" }),
+    "POST /v1/machines/:id/detach": machine({ thread: null }),
+  });
+  renderApp("/projects/p1/threads/t1");
+  const chip = await screen.findByRole("button", { name: /auth-repro.*running on cp1/ });
+
+  fireEvent.click(chip);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Show in panel" }));
+  await waitFor(() => expect(useUi.getState().panel.open).toBe(true));
+  expect(useUi.getState().inspector.machine).toBe("m1");
+
+  fireEvent.click(chip);
+  expect(await screen.findByRole("menuitem", { name: "Open terminal" })).not.toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Spin down" }));
+  await waitFor(() => expect(api.find("POST", "/v1/machines/m1/spin-down")).toHaveLength(1));
+
+  // Detaching leaves it running in the project, so it isn't confirmed.
+  fireEvent.click(chip);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Detach from thread" }));
+  await waitFor(() => expect(api.find("POST", "/v1/machines/m1/detach")).toHaveLength(1));
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
+
 test("the header's breadcrumb leads to the project and the thread this was forked from", async () => {
   fakeApi({
     ...signedIn,

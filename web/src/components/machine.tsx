@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { FileDiff, Hexagon, Pause, Play, SquareTerminal, Trash2, Unlink } from "lucide-react";
+import { ChevronDown, FileDiff, Hexagon, PanelRight, Pause, Play, SquareTerminal, Trash2, Unlink } from "lucide-react";
 import { useMachineAction } from "@/api/machines";
 import { machineHistoryQuery } from "@/api/queries";
 import type { Machine } from "@/api/types";
@@ -9,6 +9,7 @@ import { cn } from "@/lib/utils";
 import { MachineDot, machineState, resuming } from "./state";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "./ui/menu";
 
 const live = (m: Machine) => m.state !== "destroying" && m.state !== "destroyed" && m.desired_state !== "destroyed";
 
@@ -51,24 +52,53 @@ export function MachineActions({ machine: m, size = "xs" }: { machine: Machine; 
   );
 }
 
-/** A machine attached to the thread, in its header (§14.4). */
+/**
+ * A machine attached to the thread, in its header (§14.4), whose menu shows it
+ * in the panel, opens its terminal, spins it down or resumes it, and detaches
+ * it: it keeps running and stays in the project, so that needs no confirming.
+ */
 export function MachineChip({ machine: m }: { machine: Machine }) {
   const { inspector, inspect } = useUi();
+  const act = useMachineAction();
   const selected = inspector.machine === m.id;
+  const running = m.desired_state === "running";
   return (
-    <button
-      type="button"
-      onClick={() => inspect(undefined, m.id)}
-      className={cn(
-        "flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs hover:bg-accent",
-        selected && "border-primary",
-      )}
-    >
-      <Hexagon className="size-3 text-muted-foreground" />
-      <span className="font-medium">{m.name}</span>
-      <span className="text-muted-foreground">· {machineState(m)}</span>
-      <MachineDot state={m.state} />
-    </button>
+    <Menu>
+      <MenuTrigger
+        className={cn(
+          "group/chip flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs hover:bg-accent data-popup-open:bg-accent",
+          selected && "border-primary",
+        )}
+      >
+        <Hexagon className="size-3 text-muted-foreground" />
+        <span className="font-medium">{m.name}</span>
+        <span className="text-muted-foreground">· {machineState(m)}</span>
+        <MachineDot state={m.state} />
+        <ChevronDown className="size-3 text-muted-foreground" />
+      </MenuTrigger>
+      <MenuPopup align="start">
+        <MenuItem onClick={() => inspect("machine", m.id)}>
+          <PanelRight /> Show in panel
+        </MenuItem>
+        <MenuItem disabled={m.state !== "running"} onClick={() => inspect("term", m.id)}>
+          <SquareTerminal /> Open terminal
+        </MenuItem>
+        {live(m) &&
+          (running ? (
+            <MenuItem onClick={() => act.mutate({ kind: "spin-down", machine: m })}>
+              <Pause /> Spin down
+            </MenuItem>
+          ) : (
+            <MenuItem onClick={() => act.mutate({ kind: "resume", machine: m })}>
+              <Play /> Resume
+            </MenuItem>
+          ))}
+        <MenuSeparator />
+        <MenuItem onClick={() => act.mutate({ kind: "detach", machine: m })}>
+          <Unlink /> Detach from thread
+        </MenuItem>
+      </MenuPopup>
+    </Menu>
   );
 }
 
