@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
 import type { FsDiff, FsEntry, MachineSnapshot } from "@/api/types";
+import { MENTION_TYPE } from "@/lib/chat-context";
 import { stamp } from "@/lib/format";
 import { useUi } from "@/lib/store";
 import { type Call, fakeApi, machine, problem } from "@/test/fake-api";
@@ -617,6 +618,42 @@ test("lines picked in a file take a comment, which goes into the thread's draft 
   fireEvent.change(await screen.findByRole("textbox", { name: "Comment on lines L4" }), { target: { value: "Last" } });
   fireEvent.click(screen.getByRole("button", { name: "Comment" }));
   expect(useUi.getState().drafts.t1).toMatch(/Why both\?\n\nsrc\/main\.rs line 4:\n```rs\nd\n```\nLast\n$/);
+});
+
+test("a file in the tree is added to the chat or copied as a mention from its menu, or dragged there", async () => {
+  fakeApi({
+    "GET /v1/machines/:id": m,
+    "GET /v1/machines/:id/files": (c: Call): FsEntry => {
+      const path = c.query.get("path") ?? "";
+      if (path === "") return { fs_id: "s2", path, kind: "dir", size: 0, mode: 0o755, mtime: "2026-11-10T00:00:00Z", entries: [{ name: "src", kind: "dir", size: 0 }, { name: "my notes.md", kind: "file", size: 1 }] };
+      return { fs_id: "s2", path, kind: "dir", size: 0, mode: 0o755, mtime: "2026-11-10T00:00:00Z", entries: [] };
+    },
+  });
+  const writeText = vi.fn(async () => {});
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+  useUi.setState({ thread: "t1", drafts: { t1: "Look at" }, tabs: [{ id: "files", kind: "files" }], inspector: { tab: "files", machine: "m1" } });
+  renderInspector();
+  const tree = await screen.findByRole("tree", { name: "auth-repro files" });
+  const row = await within(tree).findByText("my notes.md");
+
+  fireEvent.contextMenu(row);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Add to chat" }));
+  expect(useUi.getState().drafts.t1).toBe("Look at [my notes.md](my%20notes.md) ");
+  await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+
+  fireEvent.contextMenu(within(tree).getByText("src/"));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Copy mention" }));
+  expect(writeText).toHaveBeenCalledWith("[src](src)");
+
+  // Dragged, it carries the mention, and doesn't open the file.
+  const setData = vi.fn();
+  fireEvent.dragStart(row, { dataTransfer: { setData } });
+  expect(setData).toHaveBeenCalledWith(MENTION_TYPE, "[my notes.md](my%20notes.md)");
+  fireEvent.click(row);
+  expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["Files"]);
+  fireEvent.dragEnd(row);
+  fireEvent.click(row);
+  expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["my notes.md"]);
 });
 
 test("searching files asks the host about the whole snapshot, not just the folders listed", async () => {

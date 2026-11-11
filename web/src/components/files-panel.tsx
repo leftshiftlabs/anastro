@@ -1,6 +1,7 @@
 // T3 Code's file browser and read-only preview (MIT; see THIRD_PARTY_NOTICES.md):
 // components/files/FileBrowserPanel.tsx, FilePreviewPanel.tsx, FileBreadcrumbs.tsx,
 // FileExplorerPane.tsx and fileSurfaceChrome.tsx, over a machine's snapshot (§13.11).
+import type { ContextMenuItem, ContextMenuOpenContext } from "@pierre/trees";
 import { FileTree, useFileTree, useFileTreeSearch, useFileTreeSelector } from "@pierre/trees/react";
 import { useIsFetching, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -19,12 +20,14 @@ import { type ReactNode, useCallback, useEffect, useRef, useState } from "react"
 import { errorMessage } from "@/api/client";
 import { machineFileSearchQuery, machineFilesQuery } from "@/api/queries";
 import type { FsDirEntry, Machine } from "@/api/types";
+import { addMention, fileMention, MENTION_TYPE } from "@/lib/chat-context";
 import { filePreviewDelimiter, parseDelimitedPreview } from "@/lib/delimited";
 import { base64Blob, MEDIA_LIMIT, type Media, mediaOf } from "@/lib/media";
 import { areAllDirectoriesExpanded, buildFileTreePathUpdates, loadedTreePaths, setAllDirectoriesExpanded, withMatches } from "@/lib/file-tree";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { Markdown } from "./chat/markdown";
+import { notify } from "./notices";
 import { FileEntryIcon, PIERRE_TREE_ICONS, PIERRE_TREE_UNSAFE_CSS, pierreTreeStyle, ReadOnlySourcePreview } from "./pierre";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -32,11 +35,16 @@ import { Menu, MenuGroup, MenuItem, MenuPopup, MenuRadioGroup, MenuRadioItem, Me
 import { RefreshIcon } from "./ui/refresh-icon";
 import { ScrollArea } from "./ui/scroll-area";
 import { Spinner } from "./ui/spinner";
+import { showCopiedNotice } from "./ui/toast";
 import { Toggle } from "./ui/toggle";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 
 const SUBHEADER =
   "flex h-10 min-h-10 shrink-0 items-center gap-2 border-b border-border/60 bg-background px-3 in-data-[preview-panel-mode=inline]:mb-3 in-data-[preview-panel-mode=inline]:h-7 in-data-[preview-panel-mode=inline]:min-h-7 in-data-[preview-panel-mode=inline]:border-b-transparent";
+
+const pointAnchor = ({ x, y }: { x: number; y: number }) => ({
+  getBoundingClientRect: () => ({ x, y, left: x, top: y, right: x, bottom: y, width: 0, height: 0, toJSON: () => ({}) }),
+});
 
 /** A file's bytes as text, or `null` for a binary one (a NUL in its first 8 KiB, or not UTF-8). */
 export function decodeText(base64: string): string | null {
@@ -515,8 +523,28 @@ function FileBrowser({
   openRef.current = onOpenFile;
   const loadingRef = useRef(loading);
   const syncing = useRef(false);
+  const thread = useUi((s) => s.thread);
+  const [menu, setMenu] = useState<{ path: string; x: number; y: number; close(): void } | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  // The tree hands its menu the row, not where you clicked; a contextmenu is composed, so the document sees it first.
+  const pointer = useRef<{ x: number; y: number; at: number } | null>(null);
+  useEffect(() => {
+    const capture = (e: MouseEvent) => (pointer.current = { x: e.clientX, y: e.clientY, at: performance.now() });
+    document.addEventListener("contextmenu", capture, true);
+    return () => document.removeEventListener("contextmenu", capture, true);
+  }, []);
+  const openMenu = useRef((item: ContextMenuItem, context: ContextMenuOpenContext) => {
+    const p = pointer.current;
+    const at = p && performance.now() - p.at < 1000 ? p : { x: context.anchorRect.left, y: context.anchorRect.bottom };
+    setMenu({ path: item.path.replace(/\/$/, ""), x: at.x, y: at.y, close: () => context.close() });
+    setMenuOpen(true);
+  });
+  // A row dragged to the chat is a mention there, and opens nothing (T3 Code's fileTreeDragMention).
+  const selection = useRef<readonly string[]>([]);
+  const dragged = useRef<readonly string[]>([]);
 
   const { model } = useFileTree({
+    composition: { contextMenu: { triggerMode: "right-click", onOpen: (item, context) => openMenu.current(item, context) } },
     dragAndDrop: { canDrop: () => false },
     density: "compact",
     fileTreeSearchMode: "hide-non-matches",
@@ -524,7 +552,8 @@ function FileBrowser({
     initialExpansion: "closed",
     icons: PIERRE_TREE_ICONS,
     onSelectionChange: (selected) => {
-      if (syncing.current) return;
+      selection.current = selected;
+      if (syncing.current || dragged.current.length > 0) return;
       const path = selected.at(-1)?.replace(/\/$/, "");
       if (path && kindsRef.current.get(path) === "file") openRef.current(path);
     },
@@ -637,8 +666,63 @@ function FileBrowser({
     });
   });
 
+  // In the capture phase, before the tree selects the row dragged.
+  const panel = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = panel.current;
+    if (!el) return;
+    const start = (e: DragEvent) => {
+      if (!e.dataTransfer) return;
+      const row = e.composedPath().find((n): n is Element => n instanceof Element && n.hasAttribute("data-item-path"));
+      const path = row?.getAttribute("data-item-path");
+      if (!path) return;
+      dragged.current = selection.current.includes(path) ? selection.current : [path];
+      e.dataTransfer.setData(MENTION_TYPE, dragged.current.map(fileMention).join(" "));
+    };
+    const end = () => {
+      for (const p of dragged.current) model.getItem(p)?.deselect();
+      dragged.current = [];
+    };
+    el.addEventListener("dragstart", start, true);
+    el.addEventListener("dragend", end);
+    return () => {
+      el.removeEventListener("dragstart", start, true);
+      el.removeEventListener("dragend", end);
+    };
+  }, [model]);
+
+  const closeMenu = () => {
+    setMenuOpen(false);
+    menu?.close();
+  };
+  const copyMention = (path: string) => {
+    closeMenu();
+    void navigator.clipboard?.writeText(fileMention(path)).then(
+      () => showCopiedNotice("Mention copied", path),
+      () => notify("Couldn't copy the mention."),
+    );
+  };
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-background">
+    <div ref={panel} className="flex min-h-0 flex-1 flex-col bg-background">
+      <Menu open={menuOpen && !!menu} onOpenChange={(open) => (open ? setMenuOpen(true) : closeMenu())}>
+        <MenuPopup anchor={menu ? pointAnchor(menu) : undefined} align="start" side="bottom" sideOffset={2}>
+          {menu && (
+            <>
+              <MenuItem onClick={() => copyMention(menu.path)}>Copy mention</MenuItem>
+              <MenuItem
+                disabled={!thread}
+                onClick={() => {
+                  closeMenu();
+                  if (thread) addMention(thread, fileMention(menu.path));
+                }}
+              >
+                Add to chat
+              </MenuItem>
+            </>
+          )}
+        </MenuPopup>
+      </Menu>
       <div
         className="flex h-10 min-h-10 shrink-0 items-center gap-1 border-b border-border/60 bg-background px-2 in-data-[preview-panel-mode=inline]:mb-1 in-data-[preview-panel-mode=inline]:h-9 in-data-[preview-panel-mode=inline]:min-h-9 in-data-[preview-panel-mode=inline]:border-b-transparent"
         data-surface-subheader

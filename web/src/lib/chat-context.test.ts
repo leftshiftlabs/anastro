@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { addToDraft, codeContext, fence, fenceLanguage, removeFromDraft } from "./chat-context";
+import { addMention, addToDraft, codeContext, fence, fenceLanguage, fileMention, removeFromDraft } from "./chat-context";
 import { useUi } from "./store";
 
 test("a fence is longer than any run of backticks in what it holds", () => {
@@ -10,6 +10,18 @@ test("a fence is longer than any run of backticks in what it holds", () => {
 
 test("a file's lines are fenced in the language its name says", () => {
   expect(["src/a.ts", "Makefile", ".gitignore", "dir.v2/README.MD"].map(fenceLanguage)).toEqual(["ts", "text", "gitignore", "md"]);
+});
+
+test("a mention links to the path, named for its last part, and goes in the draft's line", () => {
+  expect(fileMention("src/[id]/page (1).tsx")).toBe("[page (1).tsx](src/[id]/page%20%281%29.tsx)");
+  expect(fileMention("a/[x].ts")).toBe("[\\[x\\].ts](a/[x].ts)");
+  expect(fileMention("src/")).toBe("[src](src)");
+  addMention("t1", "[a](a)");
+  addMention("t1", "[b](b)");
+  expect(useUi.getState().drafts.t1).toBe("[a](a) [b](b) ");
+  useUi.getState().setDraft("t1", "See");
+  addMention("t1", "[a](a)");
+  expect(useUi.getState().drafts.t1).toBe("See [a](a) ");
 });
 
 test("context goes into a draft as its own paragraph, and comes out leaving no gap", () => {

@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
+import { MENTION_TYPE } from "@/lib/chat-context";
 import { MAX_PROMPT_CHARS, PASTE_AS_FILE_BYTES } from "@/lib/composer";
 import { useDrafts } from "@/lib/drafts";
 import { useUi } from "@/lib/store";
@@ -70,6 +71,24 @@ test("files dropped anywhere on the chat go in the draft", async () => {
   fireEvent.drop(screen.getByText("timeline"), { dataTransfer });
   expect(screen.queryByRole("status")).toBeNull();
   expect(await screen.findByAltText("shot.png")).toBeTruthy();
+});
+
+test("a file dragged from the Files tab drops in as a mention", () => {
+  useUi.setState({ drafts: { t1: "See" } });
+  render(
+    <ChatDropZone draftKey="t1">
+      <p>timeline</p>
+      <Composer draftKey="t1" onSend={vi.fn()} />
+    </ChatDropZone>,
+  );
+  const dataTransfer = { types: [MENTION_TYPE], getData: (t: string) => (t === MENTION_TYPE ? "[a.ts](src/a.ts)" : ""), dropEffect: "none" };
+  fireEvent.dragEnter(screen.getByText("timeline"), { dataTransfer });
+  expect(screen.getByRole("status").textContent).toBe("Drop to mention in chat");
+  fireEvent.dragOver(screen.getByText("timeline"), { dataTransfer });
+  expect(dataTransfer.dropEffect).toBe("move");
+  fireEvent.drop(screen.getByText("timeline"), { dataTransfer });
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(screen.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("See [a.ts](src/a.ts) ");
 });
 
 test("a long paste goes in as a file, unless pasted as text", async () => {

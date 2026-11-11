@@ -22,6 +22,23 @@ export function codeContext(source: string, start: number, end: number, text: st
   return `${source} ${lines}:\n${fence(text, language)}\n`;
 }
 
+/** What a dragged file carries for the chat to drop in as a mention (T3 Code's COMPOSER_MENTION_DRAG_TYPE). */
+export const MENTION_TYPE = "application/x-anastro-mention";
+
+/** A file or folder as a markdown link to its path, named for its last part (T3 Code's serializeComposerFileLink). */
+export function fileMention(path: string): string {
+  const clean = path.replace(/\/+$/, "");
+  const name = clean.slice(clean.lastIndexOf("/") + 1).replace(/[\\[\]]/g, "\\$&");
+  return `[${name}](${clean.replace(/[\s()<>%]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`)})`;
+}
+
+/** Add mentions to the end of a draft, in its line, a space after them for what you type next. */
+export function addMention(key: string, mention: string) {
+  const ui = useUi.getState();
+  const draft = ui.drafts[key] ?? "";
+  ui.setDraft(key, `${draft}${draft === "" || /\s$/.test(draft) ? "" : " "}${mention} `);
+}
+
 /** Add a block to the end of a draft, its own paragraph. */
 export function addToDraft(key: string, block: string) {
   const ui = useUi.getState();

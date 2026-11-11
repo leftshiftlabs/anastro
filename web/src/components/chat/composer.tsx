@@ -15,6 +15,7 @@ import {
   stepHistory,
   timelinePageKey,
 } from "@/lib/composer";
+import { addMention, MENTION_TYPE } from "@/lib/chat-context";
 import { type DraftFile, draftFiles, type StashEntry, useDrafts } from "@/lib/drafts";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
@@ -99,34 +100,43 @@ export async function attachFiles(draftKey: string, list: FileList | File[]): Pr
  * any of it show "Drop files to attach", and dropped go in the draft.
  */
 export function ChatDropZone({ draftKey, disabled, children }: { draftKey: string; disabled?: boolean; children: ReactNode }) {
-  const [over, setOver] = useState(false);
+  const [over, setOver] = useState<"files" | "mention" | false>(false);
   const depth = useRef(0);
-  const files = (e: DragEvent) => !disabled && e.dataTransfer.types.includes("Files");
+  // A file dragged from the Files tab's tree is a mention (T3 Code's composer mention drop).
+  const kind = (e: DragEvent) =>
+    disabled ? null : e.dataTransfer.types.includes(MENTION_TYPE) ? "mention" : e.dataTransfer.types.includes("Files") ? "files" : null;
   return (
     <div
       className="relative flex min-h-0 min-w-0 flex-1 flex-col"
       onDragEnter={(e) => {
-        if (!files(e)) return;
+        const k = kind(e);
+        if (!k) return;
         e.preventDefault();
         depth.current += 1;
-        setOver(true);
+        setOver(k);
       }}
       onDragOver={(e) => {
-        if (!files(e)) return;
+        const k = kind(e);
+        if (!k) return;
         e.preventDefault();
-        e.dataTransfer.dropEffect = "copy";
+        // The tree allows only a move; any other effect cancels the drop.
+        e.dataTransfer.dropEffect = k === "mention" ? "move" : "copy";
       }}
       onDragLeave={(e) => {
-        if (!files(e)) return;
+        if (!kind(e)) return;
         depth.current = Math.max(0, depth.current - 1);
         if (depth.current === 0) setOver(false);
       }}
       onDrop={(e) => {
-        if (!files(e)) return;
+        const k = kind(e);
+        if (!k) return;
         e.preventDefault();
         depth.current = 0;
         setOver(false);
-        if (e.dataTransfer.files.length)
+        if (k === "mention") {
+          const mention = e.dataTransfer.getData(MENTION_TYPE);
+          if (mention) addMention(draftKey, mention);
+        } else if (e.dataTransfer.files.length)
           void attachFiles(draftKey, e.dataTransfer.files).then((refused) => refused && notify(refused));
       }}
     >
@@ -138,7 +148,7 @@ export function ChatDropZone({ draftKey, disabled, children }: { draftKey: strin
             className="flex items-center gap-2 rounded-full border border-primary/25 bg-background/95 px-4 py-2.5 text-sm font-medium text-foreground shadow-lg"
           >
             <PaperclipIcon className="size-4 text-primary" aria-hidden="true" />
-            Drop files to attach
+            {over === "mention" ? "Drop to mention in chat" : "Drop files to attach"}
           </div>
         </div>
       )}

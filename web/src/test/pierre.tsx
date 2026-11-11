@@ -90,7 +90,10 @@ export const diffsReact = { CodeView, WorkerPoolContextProvider: Pass };
 
 export const diffsWorker = { default: class {} };
 
-type TreeOptions = { onSelectionChange?(paths: readonly string[]): void };
+type TreeOptions = {
+  onSelectionChange?(paths: readonly string[]): void;
+  composition?: { contextMenu?: { onOpen?(item: { kind: string; name: string; path: string }, context: unknown): void } };
+};
 
 /** Enough of Pierre's tree model for the panels: paths, expansion, selection, a subscription. */
 export class FakeTree {
@@ -203,9 +206,10 @@ function useFileTreeSearch(model: FakeTree) {
   };
 }
 
-/** The tree's paths as buttons: a directory opens or closes, a file is selected. */
+/** The tree's paths as buttons: a directory opens or closes, a file is selected; a right click opens its menu. */
 function FileTree({ model, "aria-label": label }: { model: FakeTree; "aria-label"?: string }) {
   useVersion(model);
+  const onOpen = model.options.composition?.contextMenu?.onOpen;
   return (
     <div role="tree" aria-label={label}>
       {model.paths.map((p) => (
@@ -213,7 +217,17 @@ function FileTree({ model, "aria-label": label }: { model: FakeTree; "aria-label
           key={p}
           type="button"
           role="treeitem"
+          draggable
           data-item-path={p}
+          onContextMenu={(e) => {
+            if (!onOpen) return;
+            e.preventDefault();
+            const rect = e.currentTarget.getBoundingClientRect();
+            onOpen(
+              { kind: p.endsWith("/") ? "directory" : "file", name: p.replace(/\/$/, "").split("/").at(-1)!, path: p },
+              { anchorElement: e.currentTarget, anchorRect: rect, close() {}, restoreFocus() {} },
+            );
+          }}
           aria-expanded={p.endsWith("/") ? model.expanded.has(p) : undefined}
           aria-selected={model.selected.includes(p)}
           onClick={() => {
