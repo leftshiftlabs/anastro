@@ -963,7 +963,11 @@ async fn write_file(
     if let Some(expected) = &req.expected_sha256
         && inner.files.get(&key).map(|f| sha256_hex(f)).as_ref() != Some(expected)
     {
-        return (StatusCode::CONFLICT, "the file changed since it was read").into_response();
+        return (
+            StatusCode::PRECONDITION_FAILED,
+            "the file changed since it was read",
+        )
+            .into_response();
     }
     let sha256 = sha256_hex(&content);
     inner.files.insert(key, content);

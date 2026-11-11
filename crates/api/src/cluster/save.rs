@@ -32,6 +32,10 @@ use crate::{ApiError, AppState};
 /// guest's frames hold 16 MiB.
 const SAVE_MAX: usize = 8 << 20;
 
+/// The problem type of a save refused because the file changed since
+/// `expected_sha256`: the UI offers to overwrite it or reload.
+pub const FILE_CHANGED: &str = "urn:anastro:problem:file-changed";
+
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(save_file))
@@ -134,7 +138,7 @@ async fn save_file(
 }
 
 /// `PUT /v1/machines/{id}/files` on the host's `anastro/host/1`; its 400
-/// and 409 pass on as they are.
+/// and 409 pass on as they are, and its 412 is a 409 of [`FILE_CHANGED`].
 async fn write(host: &Host, machine: Uuid, req: &WriteFile) -> Result<FileWritten, ApiError> {
     let unavailable = |detail: String| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, detail);
     let body = serde_json::to_vec(req).expect("serializes");
@@ -159,6 +163,10 @@ async fn write(host: &Host, machine: Uuid, req: &WriteFile) -> Result<FileWritte
             .and_then(|p| p.detail)
             .unwrap_or_else(|| String::from_utf8_lossy(&bytes).trim().to_owned());
         return Err(match status {
+            StatusCode::PRECONDITION_FAILED => ApiError {
+                type_: Some(FILE_CHANGED),
+                ..ApiError::new(StatusCode::CONFLICT, detail)
+            },
             StatusCode::BAD_REQUEST | StatusCode::CONFLICT => ApiError::new(status, detail),
             _ => unavailable(format!("saving: {detail}")),
         });

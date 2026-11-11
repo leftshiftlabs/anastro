@@ -366,7 +366,7 @@ pub struct Checkpointed {
 /// `PUT /v1/machines/{id}/files` on `anastro/host/1`: replace a file in the
 /// running machine's workspace (`/workspace` in the guest) through its guest
 /// agent, so the write takes the path a command's does and is in the next
-/// checkpoint (§13.11). Answered by [`FileWritten`]; 409 if the file doesn't
+/// checkpoint (§13.11). Answered by [`FileWritten`]; 412 if the file doesn't
 /// hold what `expected_sha256` says.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WriteFile {

@@ -2641,6 +2641,7 @@ async fn saves_files_in_the_live_workspace_and_checkpoints(pool: PgPool) {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["type"], "urn:anastro:problem:file-changed");
     assert_eq!(
         h1.file(mid, "src/main.rs").as_deref(),
         Some(b"theirs\n".as_slice())

@@ -29,7 +29,7 @@
 //!   answering [`Checkpointed`]. 409 for a machine without a workspace or
 //!   mount, or whose lease is fenced.
 //! - `PUT /v1/machines/{id}/files`: a [`WriteFile`]; the guest agent
-//!   replaces the file in `/workspace`, answering [`FileWritten`]. 409 if
+//!   replaces the file in `/workspace`, answering [`FileWritten`]. 412 if
 //!   it doesn't hold what `expected_sha256` says, 400 if the guest refuses
 //!   the path (a directory, a link out of the workspace). Nothing is
 //!   checkpointed:
@@ -457,11 +457,11 @@ async fn write_file(
             Ok(Json(w))
         }
         guest::Written::Conflict(Some(_)) => Err(Problem(
-            StatusCode::CONFLICT,
+            StatusCode::PRECONDITION_FAILED,
             format!("{} changed since it was read", req.path),
         )),
         guest::Written::Conflict(None) => Err(Problem(
-            StatusCode::CONFLICT,
+            StatusCode::PRECONDITION_FAILED,
             format!("{} is gone since it was read", req.path),
         )),
         guest::Written::Refused(why) => Err(Problem(StatusCode::BAD_REQUEST, why)),
@@ -829,7 +829,7 @@ mod tests {
         let (status, body) = put("stale", Some(first.sha256)).await;
         assert_eq!(
             status,
-            StatusCode::CONFLICT,
+            StatusCode::PRECONDITION_FAILED,
             "{}",
             String::from_utf8_lossy(&body)
         );
