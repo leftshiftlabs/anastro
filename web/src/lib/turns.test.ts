@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { Item, ToolCall } from "./entries";
-import { editDraft, liveThoughtLine, rows, summary, summaryKind, turnFolds, type WorkEntry } from "./turns";
+import { bursts, editDraft, liveThoughtLine, type Row, rows, summary, summaryKind, turnFolds, type WorkEntry } from "./turns";
 
 const bash = (id: string, command: string, done = true): ToolCall => ({
   callId: id,
@@ -114,4 +114,11 @@ test("a message to edit again gets its files and images back as attachments", ()
       { name: "image-1.jpeg", media_type: "image/jpeg", data: "/9j/" },
     ],
   });
+});
+
+test("back-to-back messages of yours are a burst, and a steer after a steer leaves the label to the first", () => {
+  const user = (id: string, steer?: "steer"): Row => ({ kind: "user", id, entry: 0, text: id, images: [], files: [], ...(steer ? { steer } : {}) });
+  const out = bursts([user("a"), { kind: "text", id: "t", entry: 0, text: "ok", streaming: false }, user("b", "steer"), user("c", "steer"), user("d")]);
+  const flags = out.map((r) => (r.kind === "user" ? [!!r.groupedWithPrevious, !!r.groupedWithNext, !!r.continuesSteer] : null));
+  expect(flags).toEqual([[false, false, false], null, [false, true, false], [true, true, true], [true, false, false]]);
 });

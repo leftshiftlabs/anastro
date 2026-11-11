@@ -397,6 +397,18 @@ test("a message that steered the running work is labelled, saying how", async ()
   expect(await screen.findByText("Originally queued, then promoted to steer the active turn")).toBeInTheDocument();
 });
 
+test("back-to-back steers sit together as a burst, labelled once, with tight corners between", () => {
+  const { container } = renderTimeline([
+    { kind: "user", id: "u1", entry: 1, text: "and lint", images: [], files: [], steer: "steer", groupedWithNext: true },
+    { kind: "user", id: "u2", entry: 2, text: "and test", images: [], files: [], steer: "steer", groupedWithPrevious: true, continuesSteer: true },
+  ]);
+  expect(screen.getAllByText("Steer")).toHaveLength(1);
+  const bubbles = [...container.querySelectorAll(".bg-message")];
+  expect(bubbles[0]).toHaveClass("rounded-br-md");
+  expect(bubbles[1]).toHaveClass("rounded-tr-md");
+  expect(screen.getAllByRole("button", { name: "Copy" })).toHaveLength(2);
+});
+
 test("your message is markdown: its lists, line breaks and emphasis show as such", () => {
   renderTimeline([{ kind: "user", id: "u", entry: 1, text: "first line\nsecond line\n\n- **one**\n- two", images: [], files: [], at: 1 }]);
   expect(within(screen.getByText("one").closest("ul")!).getAllByRole("listitem").map((li) => li.textContent)).toEqual(["one", "two"]);

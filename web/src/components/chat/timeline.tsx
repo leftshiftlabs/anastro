@@ -225,7 +225,7 @@ export function Timeline({ rows, pending, asking = [], workingSince, active = fa
                   )}
                   {(foldedIn === undefined || query) && (
                     <li
-                      className="group/row relative"
+                      className={cn("group/row relative", row.kind === "user" && row.groupedWithPrevious && "-mt-3")}
                       hidden={foldedIn !== undefined}
                       data-fold-turn={foldedIn}
                       ref={
@@ -490,56 +490,74 @@ function CompactionLabel({ text, active }: { text: string; active: boolean }) {
 function UserMessage({ row, actions }: { row: Extract<Row, { kind: "user" }>; actions: EntryActions }) {
   const [expanded, setExpanded] = useState<ExpandedImages | null>(null);
   const images = row.images.map((src, i) => ({ src, name: `Image ${i + 1}` }));
-  return (
-    <div className="group flex flex-col items-end gap-1">
-      {row.steer && <SteerLabel steer={row.steer} />}
-      {(row.text || images.length > 0 || row.files.length > 0) && (
-        <div className="relative max-w-[80%] min-w-0 rounded-2xl bg-message p-3 text-[0.9375rem] leading-relaxed text-message-foreground">
-          {images.length > 0 && (
-            <div className="mb-2 grid max-w-[210px] grid-cols-2 gap-2">
-              {images.map((image, i) => (
-                <div key={i} className="aspect-[4/3] overflow-hidden rounded-lg border border-border/80 bg-background/70">
-                  <button
-                    type="button"
-                    className="block size-full cursor-zoom-in"
-                    aria-label={`Preview ${image.name}`}
-                    onClick={() => setExpanded({ images, index: i })}
-                  >
-                    <img src={image.src} alt={image.name} className="block size-full object-cover" />
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-          {row.files.length > 0 && (
-            <div className="mb-2 flex flex-col gap-1">
-              {row.files.map((file, i) => (
-                <div key={i} className="flex min-w-0 items-center gap-1">
-                  <span className="flex min-w-0 flex-1 items-center gap-2 py-1 text-sm">
-                    <FileIcon className="size-4 shrink-0 text-muted-foreground" />
-                    <span className="min-w-0 flex-1 truncate">{file.name}</span>
-                  </span>
-                  <IconAction label={`Download ${file.name}`} onClick={() => download(file)}>
-                    <DownloadIcon />
-                  </IconAction>
-                </div>
-              ))}
-            </div>
-          )}
-          {row.text && <UserMessageBody text={row.text} />}
-        </div>
-      )}
-      {expanded && <ExpandedImageDialog preview={expanded} onClose={() => setExpanded(null)} />}
-      <div className="flex items-center gap-2 pe-1 opacity-0 transition-opacity duration-200 group-hover:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100">
-        {row.at !== undefined && <Stamp at={row.at} />}
-        <div className="flex items-center gap-0.5">
-          <EntryButtons entry={row.entry} actions={actions} yours />
-          <CopyButton text={row.text} />
-        </div>
+  const messageActions = (
+    <div className="flex shrink-0 items-center gap-2">
+      {row.at !== undefined && <Stamp at={row.at} />}
+      <div className="flex items-center gap-0.5">
+        <EntryButtons entry={row.entry} actions={actions} yours />
+        <CopyButton text={row.text} />
       </div>
     </div>
   );
+  return (
+    <div className="group @container flex flex-col items-end gap-1">
+      {row.steer && !row.continuesSteer && <SteerLabel steer={row.steer} />}
+      <div className="relative flex max-w-[80%] min-w-0 flex-col items-end gap-1">
+        {(row.text || images.length > 0 || row.files.length > 0) && (
+          <div
+            className={cn(
+              "relative max-w-full min-w-0 rounded-2xl bg-message p-3 text-[0.9375rem] leading-relaxed text-message-foreground",
+              row.groupedWithPrevious && "rounded-tr-md",
+              row.groupedWithNext && "rounded-br-md",
+            )}
+          >
+            {images.length > 0 && (
+              <div className="mb-2 grid max-w-[210px] grid-cols-2 gap-2">
+                {images.map((image, i) => (
+                  <div key={i} className="aspect-[4/3] overflow-hidden rounded-lg border border-border/80 bg-background/70">
+                    <button
+                      type="button"
+                      className="block size-full cursor-zoom-in"
+                      aria-label={`Preview ${image.name}`}
+                      onClick={() => setExpanded({ images, index: i })}
+                    >
+                      <img src={image.src} alt={image.name} className="block size-full object-cover" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            {row.files.length > 0 && (
+              <div className="mb-2 flex flex-col gap-1">
+                {row.files.map((file, i) => (
+                  <div key={i} className="flex min-w-0 items-center gap-1">
+                    <span className="flex min-w-0 flex-1 items-center gap-2 py-1 text-sm">
+                      <FileIcon className="size-4 shrink-0 text-muted-foreground" />
+                      <span className="min-w-0 flex-1 truncate">{file.name}</span>
+                    </span>
+                    <IconAction label={`Download ${file.name}`} onClick={() => download(file)}>
+                      <DownloadIcon />
+                    </IconAction>
+                  </div>
+                ))}
+              </div>
+            )}
+            {row.text && <UserMessageBody text={row.text} />}
+          </div>
+        )}
+        <div className={cn("flex pe-1", row.groupedWithNext && FLOATING_ACTIONS, ACTIONS_REVEAL)}>{messageActions}</div>
+      </div>
+      {expanded && <ExpandedImageDialog preview={expanded} onClose={() => setExpanded(null)} />}
+    </div>
+  );
 }
+
+/** In a burst the next message is right under this one: where there's room, its actions sit beside it (T3 Code's). */
+const FLOATING_ACTIONS =
+  "pointer-fine:@min-[37rem]:absolute pointer-fine:@min-[37rem]:end-full pointer-fine:@min-[37rem]:top-1/2 pointer-fine:@min-[37rem]:me-2 pointer-fine:@min-[37rem]:w-max pointer-fine:@min-[37rem]:-translate-y-1/2";
+
+const ACTIONS_REVEAL =
+  "items-center opacity-0 transition-opacity duration-200 group-hover:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100";
 
 /** Over a message that steered the running work (T3 Code's UserMessageIntentMarker); `unread` until the agent reads it. */
 function SteerLabel({ steer, unread }: { steer: Steer; unread?: boolean }) {

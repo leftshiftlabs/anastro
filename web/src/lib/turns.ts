@@ -11,7 +11,21 @@ export type WorkEntry =
 
 /** `at`: when it happened, epoch ms, if the entry says; `stopped`: you stopped it. */
 export type Row =
-  | { kind: "user"; id: string; entry: number; text: string; images: string[]; files: AttachedFile[]; at?: number; steer?: Steer }
+  | {
+      kind: "user";
+      id: string;
+      entry: number;
+      text: string;
+      images: string[];
+      files: AttachedFile[];
+      at?: number;
+      steer?: Steer;
+      /** In a burst of your messages: one of yours is just before it, or just after. */
+      groupedWithPrevious?: boolean;
+      groupedWithNext?: boolean;
+      /** A steer just after another: the label shows once, on the first. */
+      continuesSteer?: boolean;
+    }
   | { kind: "text"; id: string; entry: number; text: string; streaming: boolean; at?: number; stopped?: boolean; error?: string }
   | { kind: "work"; id: string; entry: number; entries: WorkEntry[]; live: boolean; stopped?: boolean }
   | { kind: "approval"; id: string; entry: number; approval: ApprovalData }
@@ -76,7 +90,25 @@ export function rows(items: Item[], running: boolean): Row[] {
   flush();
   const last = out[out.length - 1];
   if (running && last?.kind === "work") last.live = true;
-  return out;
+  return bursts(out);
+}
+
+/**
+ * Back-to-back messages of yours as one burst (T3 Code's): each knows its
+ * neighbours, so they sit close with tight corners between, and a steer after
+ * a steer leaves the label to the first.
+ */
+export function bursts(rows: Row[]): Row[] {
+  return rows.map((r, i) => {
+    if (r.kind !== "user") return r;
+    const previous = rows[i - 1];
+    const next = rows[i + 1];
+    const groupedWithPrevious = previous?.kind === "user";
+    const groupedWithNext = next?.kind === "user";
+    const continuesSteer = groupedWithPrevious && !!r.steer && !!previous.steer;
+    if (!groupedWithPrevious && !groupedWithNext) return r;
+    return { ...r, groupedWithPrevious, groupedWithNext, ...(continuesSteer ? { continuesSteer } : {}) };
+  });
 }
 
 /** A message of yours as a draft again, for "Edit from here": its text, its images and files as attachments. */
