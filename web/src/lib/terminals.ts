@@ -208,6 +208,15 @@ function kept<T>(record: Record<string, T>, keep: (thread: string, machine: stri
 }
 
 /**
+ * Of a thread's machines, the running one the drawer's terminals are on: the
+ * one you picked for the drawer, else the one shown, else the first.
+ */
+export function terminalMachine<M extends { id: string; state: string }>(machines: readonly M[], shown?: string, picked?: string): M | undefined {
+  const running = machines.filter((m) => m.state === "running");
+  return running.find((m) => m.id === picked) ?? running.find((m) => m.id === shown) ?? running[0];
+}
+
+/**
  * Run a command in the drawer's terminal you're in of a machine on a thread (a
  * new one if none is open), starting it when the drawer shows it (T3 Code's run in terminal).
  */

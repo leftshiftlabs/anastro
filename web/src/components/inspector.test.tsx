@@ -167,26 +167,22 @@ test("the empty state's letters wait while a menu is open, and greys out what no
   expect(useUi.getState().inspector).toEqual({ tab: "machine", machine: "m1" });
 });
 
-test("mod+D toggles the diff, mod+J the terminal, mod+Alt+B hides and shows the panel; not while typing", () => {
+test("mod+D toggles the diff, mod+Alt+B hides and shows the panel; not while typing; mod+J isn't the panel's", () => {
   useUi.setState({ inspector: { tab: "machine" } });
   renderInspector();
+  fireEvent.keyDown(screen.getByLabelText("elsewhere"), { key: "d", code: "KeyD", metaKey: true });
+  expect(useUi.getState().inspector.tab).toBe("machine");
   fireEvent.keyDown(window, { key: "d", code: "KeyD", metaKey: true });
   expect(useUi.getState().inspector.tab).toBe("diff");
+  fireEvent.keyDown(window, { key: "j", code: "KeyJ", metaKey: true });
   fireEvent.keyDown(window, { key: "j", code: "KeyJ", ctrlKey: true });
-  expect(useUi.getState().inspector.tab).toBe("term");
-  fireEvent.keyDown(screen.getByLabelText("elsewhere"), { key: "d", code: "KeyD", metaKey: true });
-  expect(useUi.getState().inspector.tab).toBe("term");
+  expect(useUi.getState()).toMatchObject({ panel: { open: true }, inspector: { tab: "diff" } });
 
   // Again on the tab it shows: hidden, and back on that tab.
-  fireEvent.keyDown(window, { key: "j", code: "KeyJ", metaKey: true });
-  expect(useUi.getState().panel.open).toBe(false);
-  fireEvent.keyDown(window, { key: "j", code: "KeyJ", metaKey: true });
-  expect(useUi.getState()).toMatchObject({ panel: { open: true }, inspector: { tab: "term" } });
-  fireEvent.keyDown(window, { key: "d", code: "KeyD", metaKey: true });
   fireEvent.keyDown(window, { key: "d", code: "KeyD", metaKey: true });
   expect(useUi.getState()).toMatchObject({ panel: { open: false }, inspector: { tab: "diff" } });
-  fireEvent.keyDown(window, { key: "j", code: "KeyJ", metaKey: true });
-  expect(useUi.getState()).toMatchObject({ panel: { open: true }, inspector: { tab: "term" } });
+  fireEvent.keyDown(window, { key: "d", code: "KeyD", metaKey: true });
+  expect(useUi.getState()).toMatchObject({ panel: { open: true }, inspector: { tab: "diff" } });
 
   fireEvent.keyDown(window, { key: "∫", code: "KeyB", metaKey: true, altKey: true });
   expect(useUi.getState().panel.open).toBe(false);

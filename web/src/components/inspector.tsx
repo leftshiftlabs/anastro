@@ -59,7 +59,7 @@ const SHIFT = mac ? "⇧" : "Shift+";
 export const INSPECTOR_TABS: { id: InspectorTab; label: string; icon: LucideIcon; key: string; shortcut?: string }[] = [
   { id: "diff", label: "Diff", icon: FileDiff, key: "D", shortcut: `${MOD}D` },
   { id: "files", label: "Files", icon: Files, key: "F" },
-  { id: "term", label: "Terminal", icon: TerminalSquare, key: "T", shortcut: `${MOD}J` },
+  { id: "term", label: "Terminal", icon: TerminalSquare, key: "T" },
   { id: "plan", label: "Plan", icon: PencilRuler, key: "P" },
   { id: "machine", label: "Machine", icon: Hexagon, key: "M" },
 ];
@@ -79,10 +79,11 @@ export function typingIn(target: EventTarget | null): boolean {
 }
 
 /**
- * The panel's shortcuts, on the window: mod+D toggles the diff, mod+J the
- * terminal (each hides the panel when it already shows it), mod+Alt+B shows
- * or hides the panel, mod+Alt+W closes the tab shown and mod+Alt+Shift+T
- * reopens the one closed last. Mounted by the shell, so they work with the panel closed.
+ * The panel's shortcuts, on the window: mod+D toggles the diff (hiding the
+ * panel when it already shows it), mod+Alt+B shows or hides the panel,
+ * mod+Alt+W closes the tab shown and mod+Alt+Shift+T reopens the one closed
+ * last. Mounted by the shell, so they work with the panel closed. (mod+J is
+ * the terminal drawer's, as T3 Code's is.)
  */
 export function useInspectorShortcuts() {
   useEffect(() => {
@@ -93,7 +94,6 @@ export function useInspectorShortcuts() {
       const chord = `${e.altKey ? "Alt+" : ""}${e.shiftKey ? "Shift+" : ""}${e.code}`;
       if (chord === "Alt+KeyB") ui.togglePanel();
       else if (chord === "KeyD") ui.toggleTab("diff");
-      else if (chord === "KeyJ") ui.toggleTab("term");
       else if (chord === "Alt+KeyW" && ui.panel.open && ui.inspector.tab) {
         if (!e.repeat) ui.closeTab(ui.inspector.tab);
       } else if (chord === "Alt+Shift+KeyT" && ui.closed.length > 0) {

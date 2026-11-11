@@ -7,6 +7,7 @@ import { Inspector, useInspectorShortcuts } from "./inspector";
 import { Notices, notify } from "./notices";
 import { Sidebar } from "./sidebar";
 import { StepUpPrompt } from "./step-up";
+import { TerminalDrawer } from "./terminal-drawer";
 import { ThreadNotifications } from "./thread-notifications";
 import { Sheet, SheetPopup } from "./ui/sheet";
 import { ToastProvider } from "./ui/toast";
@@ -60,6 +61,7 @@ export function Shell() {
             data-chat-column-maximized-away={maximized}
           >
             <Outlet />
+            <TerminalDrawer />
           </main>
           {sheet ? <RightPanelSheet open={panel.open} /> : panel.open && <RightPanel width={panel.width} maximized={maximized} />}
           <Notices />

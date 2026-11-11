@@ -2,11 +2,12 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { beforeEach, expect, test, vi } from "vitest";
-import { useUi } from "@/lib/store";
+import { drawerOf, useUi } from "@/lib/store";
 import { activateTerminal, closeTerminals, runInTerminal, terminalLayout } from "@/lib/terminals";
 import { fakeApi, machine } from "@/test/fake-api";
 import { Inspector } from "./inspector";
 import { isTerminalClearShortcut, openTerminalLink, Terminal, terminalContext, terminalShortcut, terminalUrl } from "./terminal";
+import { clampDrawerHeight, drawerMaxHeight, MIN_DRAWER_HEIGHT, TerminalDrawer, TerminalDrawerToggle } from "./terminal-drawer";
 import { TooltipProvider } from "./ui/tooltip";
 
 // xterm needs a canvas; the test drives a stand-in with the same surface.
@@ -130,7 +131,7 @@ beforeEach(() => {
   xterm.options = {};
   FakeSocket.all = [];
   vi.stubGlobal("WebSocket", FakeSocket);
-  useUi.setState({ tabs: [{ id: "term", kind: "term" }], inspector: { tab: "term", machine: "m1" } });
+  useUi.setState({ tabs: [{ id: "term", kind: "term" }], inspector: { tab: "term", machine: "m1" }, drawers: {} });
 });
 
 const opened = (ws: FakeSocket) =>
@@ -507,6 +508,109 @@ test("what you select can be added to the thread's draft", async () => {
   expect(term().selection).toBeUndefined();
   expect(terminalContext("vim", { text: "x", lineStart: 3, lineEnd: 3 })).toBe("vim line 3:\n```\nx\n```\n");
   useUi.getState().setDraft("t1", "");
+});
+
+function renderDrawer() {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <TooltipProvider>
+        <TerminalDrawerToggle />
+        <TerminalDrawer />
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
+}
+
+const toggleKey = () => fireEvent.keyDown(window, { key: "j", code: "KeyJ", ...MOD });
+
+test("mod+J or the header's button shows and hides the drawer of the thread's machine; its shells outlast it", async () => {
+  fakeApi({ "GET /v1/machines": [machine()] });
+  useUi.getState().showThread("t1");
+  renderDrawer();
+  const toggle = await screen.findByRole("button", { name: "Toggle terminal drawer" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  expect(screen.queryByRole("complementary", { name: "Terminal drawer" })).not.toBeInTheDocument();
+
+  toggleKey();
+  expect(await screen.findByTestId("terminal-status")).toBeInTheDocument();
+  expect(FakeSocket.last.url).toContain("/v1/machines/m1/terminal");
+  const ws = FakeSocket.last;
+  opened(ws);
+  expect(toggle).toHaveAttribute("aria-pressed", "true");
+
+  // From inside the terminal too, as T3 Code's.
+  fireEvent.keyDown(document.querySelector("[data-terminal-id]")!, { key: "j", code: "KeyJ", ...MOD });
+  expect(screen.queryByRole("complementary", { name: "Terminal drawer" })).not.toBeInTheDocument();
+  expect(ws.readyState).toBe(1);
+  fireEvent.click(toggle);
+  await waitFor(() => expect(document.querySelector("[data-terminal-status]")).toHaveAttribute("data-terminal-status", "open"));
+  expect(FakeSocket.all).toEqual([ws]);
+  act(() => useUi.getState().showThread(undefined));
+});
+
+test("the drawer is resized by dragging its top edge, kept once you let go, within what there's room for", async () => {
+  fakeApi({ "GET /v1/machines": [machine()] });
+  useUi.getState().showThread("t1");
+  useUi.getState().setDrawer({ open: true });
+  renderDrawer();
+  const drawer = await screen.findByRole("complementary", { name: "Terminal drawer" });
+  expect(drawer.style.height).toBe("var(--terminal-drawer-drag-height, 280px)");
+  const edge = screen.getByRole("separator", { name: "Resize the terminal drawer" });
+  edge.setPointerCapture = () => {};
+  edge.hasPointerCapture = () => true;
+  edge.releasePointerCapture = () => {};
+  fireEvent.pointerDown(edge, { button: 0, pointerId: 1, clientY: 500 });
+  fireEvent.pointerMove(edge, { pointerId: 1, clientY: 400 });
+  expect(drawer.style.getPropertyValue("--terminal-drawer-drag-height")).toBe("380px");
+  expect(drawerOf(useUi.getState()).height).toBe(280);
+  fireEvent.pointerUp(edge, { pointerId: 1, clientY: 400 });
+  expect(drawerOf(useUi.getState()).height).toBe(380);
+  expect(drawer.style.height).toBe("var(--terminal-drawer-drag-height, 380px)");
+
+  // No less than 180px; no more than three quarters of the window.
+  fireEvent.pointerDown(edge, { button: 0, pointerId: 2, clientY: 400 });
+  fireEvent.pointerMove(edge, { pointerId: 2, clientY: 900 });
+  fireEvent.pointerUp(edge, { pointerId: 2 });
+  expect(drawerOf(useUi.getState()).height).toBe(MIN_DRAWER_HEIGHT);
+  expect(clampDrawerHeight(5000, drawerMaxHeight(1000))).toBe(750);
+  expect(drawerMaxHeight(1000, 600)).toBe(360);
+  act(() => useUi.getState().showThread(undefined));
+});
+
+test("with several machines, the drawer has a picker; one that's stopped can be resumed", async () => {
+  const api = fakeApi({
+    "GET /v1/machines": [machine(), machine({ id: "m2", name: "docs", state: "stopped", desired_state: "stopped" })],
+    "POST /v1/machines/:id/resume": {},
+  });
+  useUi.getState().showThread("t1");
+  useUi.setState({ inspector: { tab: null, machine: "m2" } });
+  useUi.getState().setDrawer({ open: true });
+  renderDrawer();
+  // The machine shown isn't running: the running one.
+  const pick = await screen.findByRole("button", { name: "Terminal machine: auth-repro" });
+  expect(FakeSocket.last.url).toContain("/v1/machines/m1/terminal");
+  fireEvent.click(pick);
+  fireEvent.click(await screen.findByRole("menuitem", { name: /docs/ }));
+  expect(await screen.findByText("docs is stopped.")).toBeInTheDocument();
+  expect(drawerOf(useUi.getState()).machine).toBe("m2");
+  fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+  await waitFor(() => expect(api.find("POST", "/v1/machines/m2/resume")).toHaveLength(1));
+  act(() => useUi.getState().showThread(undefined));
+});
+
+test("outside threads, the drawer is the machine shown's; with none, mod+J does nothing", async () => {
+  fakeApi({ "GET /v1/machines/:id": machine({ thread: null }) });
+  useUi.setState({ inspector: { tab: null } });
+  renderDrawer();
+  const toggle = screen.getByRole("button", { name: "Toggle terminal drawer" });
+  expect(toggle).toBeDisabled();
+  toggleKey();
+  expect(drawerOf(useUi.getState()).open).toBe(false);
+
+  act(() => useUi.getState().openDrawer("m1"));
+  expect(await screen.findByTestId("terminal-status")).toBeInTheDocument();
+  expect(useUi.getState().inspector.machine).toBe("m1");
 });
 
 test("the font size is Settings → Interface's, and follows it", async () => {
