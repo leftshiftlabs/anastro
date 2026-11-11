@@ -555,6 +555,14 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal is Thread, action == Action::"machine_files", resource)
 when { resource has project_viewer && principal in resource.project_viewer };
 
+@id("machine_grep:project:viewer")
+permit (principal, action == Action::"machine_grep", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
+@id("machine_grep:thread:project:viewer")
+permit (principal is Thread, action == Action::"machine_grep", resource)
+when { resource has project_viewer && principal in resource.project_viewer };
+
 @id("machine_history:project:viewer")
 permit (principal, action == Action::"machine_history", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };

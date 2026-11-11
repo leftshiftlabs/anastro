@@ -370,6 +370,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "object_store",
+ "regex",
  "reqwest",
  "rustix",
  "rustls",

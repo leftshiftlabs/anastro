@@ -1541,6 +1541,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/machines/{id}/files/grep": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The lines of the text files at a snapshot of the machine's workspace
+         *     that contain `q` (T3 Code's project content search), searched on a
+         *     worker host as `files` reads: files up to 1 MiB, at most 500 lines, for
+         *     at most 10 seconds; what tools make (`.git`, `node_modules`, `target`,
+         *     …) left out. `fs_id` defaults to the head.
+         */
+        get: operations["machine_grep"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/machines/{id}/history": {
         parameters: {
             query?: never;
@@ -3902,8 +3925,36 @@ export interface components {
             /** @description `content` is the first `limit` bytes. */
             truncated?: boolean;
         };
+        /**
+         * @description What a content search found, by path (a directory's files before its
+         *     directories): at most 500 lines, of files
+         *     up to 1 MiB; `truncated` if it stopped there, or ran out of time.
+         */
+        FsGrep: {
+            fs_id: string;
+            matches: components["schemas"]["FsMatch"][];
+            truncated?: boolean;
+        };
         /** @enum {string} */
         FsKind: "file" | "dir" | "symlink" | "fifo" | "socket";
+        /**
+         * @description A line that matched: its path from the workspace root, its number from
+         *     1, its text (cut at 1000 characters), and where in it each match is, in
+         *     UTF-16 code units, as JavaScript counts.
+         */
+        FsMatch: {
+            /** Format: int64 */
+            line: number;
+            path: string;
+            ranges: components["schemas"]["FsMatchRange"][];
+            text: string;
+        };
+        FsMatchRange: {
+            /** Format: int32 */
+            end: number;
+            /** Format: int32 */
+            start: number;
+        };
         /** @description DWFS GC and restore state (§13.12, §13.14), on the cluster API. */
         FsStatus: {
             /**
@@ -8859,6 +8910,74 @@ export interface operations {
                 };
             };
             /** @description No such machine, snapshot or file */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No workspace, or a snapshot that isn't Portable yet */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No host could read the snapshot */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    machine_grep: {
+        parameters: {
+            query: {
+                /** @description What to find: 1 to 256 characters, taken as they are (whitespace too). */
+                q: string;
+                /** @description Default: the machine's head. */
+                fs_id?: string;
+                /** @description Match case; default ignoring it. */
+                case_sensitive?: boolean;
+                /** @description Only where it's a whole word. */
+                whole_word?: boolean;
+                /** @description `q` is a regular expression (Rust's `regex` syntax). */
+                regex?: boolean;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FsGrep"];
+                };
+            };
+            /** @description Too short or long, or not a regular expression */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such machine or snapshot */
             404: {
                 headers: {
                     [name: string]: unknown;

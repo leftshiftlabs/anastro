@@ -23,7 +23,8 @@ use anastro_agent_proto::{
 };
 use anastro_api_types::Problem;
 use anastro_api_types::machines::{
-    BashEvent, BashRequest, BashResult, FsDiff, FsEntry, MachineState, OutputStream, SignalMachine,
+    BashEvent, BashRequest, BashResult, FsDiff, FsEntry, FsGrep, MachineState, OutputStream,
+    SignalMachine,
 };
 use anastro_db::Db;
 use anastro_db::machines::{self as db, BashRun, Request, RunResult, StartRun};
@@ -430,6 +431,12 @@ impl Host {
     /// A file or directory at a snapshot, read by the host's `dwfsd`.
     pub async fn read(&self, req: &ReadRequest) -> Result<FsEntry, ApiError> {
         self.post("/v1/fs/read", req, "reading the snapshot").await
+    }
+
+    /// A content search at a snapshot (`req.grep`), by the host's `dwfsd`.
+    pub async fn grep(&self, req: &ReadRequest) -> Result<FsGrep, ApiError> {
+        self.post("/v1/fs/read", req, "searching the snapshot")
+            .await
     }
 
     /// A JSON request on `anastro/host/1`; the host's refusals (400, 403,

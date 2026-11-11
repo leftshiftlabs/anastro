@@ -6,9 +6,9 @@
 //! enough for the read-only leases its `dwfsd` takes; `schedd` leaves it
 //! until it expires.
 
-use anastro_agent_proto::dwfsd::{DiffRequest, ReadRequest};
+use anastro_agent_proto::dwfsd::{DiffRequest, Grep, ReadRequest};
 use anastro_api_types::Problem;
-use anastro_api_types::machines::{DiffQuery, FilesQuery, FsDiff, FsEntry};
+use anastro_api_types::machines::{DiffQuery, FilesQuery, FsDiff, FsEntry, FsGrep, GrepQuery};
 use anastro_db::Db;
 use anastro_db::machines as db;
 use axum::extract::{Path, Query, State};
@@ -35,6 +35,7 @@ pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(machine_diff))
         .routes(routes!(machine_files))
+        .routes(routes!(machine_grep))
 }
 
 fn bad(detail: impl Into<String>) -> ApiError {
@@ -240,7 +241,72 @@ async fn machine_files(
             machine: Some(id),
             limit: q.limit.unwrap_or(READ_DEFAULT).min(READ_MAX),
             search: q.search.clone().filter(|s| !s.is_empty()),
+            grep: None,
         })
         .await?;
     Ok(Json(e))
+}
+
+/// The lines of the text files at a snapshot of the machine's workspace
+/// that contain `q` (T3 Code's project content search), searched on a
+/// worker host as `files` reads: files up to 1 MiB, at most 500 lines, for
+/// at most 10 seconds; what tools make (`.git`, `node_modules`, `target`,
+/// …) left out. `fs_id` defaults to the head.
+#[utoipa::path(
+    get,
+    path = "/v1/machines/{id}/files/grep",
+    tag = "machines",
+    operation_id = "machine_grep",
+    extensions(
+        ("x-roles" = json!(["project:viewer", "thread"])),
+        ("x-resource" = json!({ "kind": "machine", "path": "id" })),
+    ),
+    params(("id" = Uuid, Path), GrepQuery),
+    responses(
+        (status = 200, body = FsGrep),
+        (status = 400, description = "Too short or long, or not a regular expression", body = Problem),
+        (status = 404, description = "No such machine or snapshot", body = Problem),
+        (status = 409, description = "No workspace, or a snapshot that isn't Portable yet", body = Problem),
+        (status = 503, description = "No host could read the snapshot", body = Problem),
+    )
+)]
+async fn machine_grep(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Query(q): Query<GrepQuery>,
+) -> Result<Json<FsGrep>, ApiError> {
+    let n = q.q.chars().count();
+    if !(1..=256).contains(&n) {
+        return Err(bad("search for 1 to 256 characters"));
+    }
+    let db = database(&state)?;
+    let (m, ws) = machine(db, id).await?;
+    let fs_id = match q.fs_id.clone().or_else(|| m.head.clone()) {
+        Some(f) => f,
+        None => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "the machine has no snapshot yet",
+            ));
+        }
+    };
+    let (fs_id, w) = snapshot(db, &principal, ws, &fs_id).await?;
+    let host = reader(&state, &m, &[w]).await?;
+    let g = host
+        .grep(&ReadRequest {
+            fs_id: fs_id.to_string(),
+            path: String::new(),
+            machine: Some(id),
+            limit: 0,
+            search: None,
+            grep: Some(Grep {
+                pattern: q.q,
+                case_sensitive: q.case_sensitive.unwrap_or(false),
+                whole_word: q.whole_word.unwrap_or(false),
+                regex: q.regex.unwrap_or(false),
+            }),
+        })
+        .await?;
+    Ok(Json(g))
 }

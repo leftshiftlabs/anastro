@@ -30,7 +30,9 @@ use anastro_agent_proto::{
     RegisterResponse, Resources, SignalRequest, node_proof_message, terminal as frames,
 };
 use anastro_api::agent::{HostLink, Io};
-use anastro_api_types::machines::{FsDiff, FsDirEntry, FsEntry, FsKind};
+use anastro_api_types::machines::{
+    FsDiff, FsDirEntry, FsEntry, FsGrep, FsKind, FsMatch, FsMatchRange,
+};
 use anastro_guest::session::{
     Attachment, BoxFuture as GuestFuture, Control, End, Item, Kind, STDERR, STDOUT, Session,
     Sessions,
@@ -691,13 +693,27 @@ async fn fs_diff(
 }
 
 /// Every snapshot is an empty root directory; a search of it finds one
-/// file, named for what was searched.
+/// file, named for what was searched, and a content search one line of it.
 async fn fs_read(
     State(host): State<FakeHost>,
     axum::Json(req): axum::Json<ReadRequest>,
 ) -> Response {
     if let Some(refused) = readable(&host, req.machine, &[&req.fs_id]).await {
         return refused;
+    }
+    if let Some(g) = req.grep {
+        let end = g.pattern.encode_utf16().count() as u32;
+        return axum::Json(FsGrep {
+            fs_id: req.fs_id,
+            matches: vec![FsMatch {
+                path: format!("found/{}", g.pattern),
+                line: 1,
+                text: g.pattern,
+                ranges: vec![FsMatchRange { start: 0, end }],
+            }],
+            truncated: false,
+        })
+        .into_response();
     }
     if !req.path.trim_matches('/').is_empty() {
         return (

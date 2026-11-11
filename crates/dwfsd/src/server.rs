@@ -82,8 +82,11 @@ async fn diff(
 async fn read(
     State(r): State<Arc<Runner>>,
     Json(req): Json<ReadRequest>,
-) -> Result<Json<FsEntry>, RunError> {
-    r.read(req).await.map(Json)
+) -> Result<Response, RunError> {
+    if req.grep.is_some() {
+        return r.grep(req).await.map(|g| Json(g).into_response());
+    }
+    r.read(req).await.map(|e: FsEntry| Json(e).into_response())
 }
 
 async fn checkpoint(

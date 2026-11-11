@@ -106,6 +106,7 @@ async fn diffs_and_reads_on_the_machines_host_and_on_another() {
             machine: Some(machine),
             limit: 4,
             search: None,
+            grep: None,
         })
         .await
         .unwrap();
@@ -146,6 +147,7 @@ async fn diffs_and_reads_on_the_machines_host_and_on_another() {
             machine: None,
             limit: 1 << 20,
             search: None,
+            grep: None,
         })
         .await
         .unwrap();
@@ -167,6 +169,7 @@ async fn diffs_and_reads_on_the_machines_host_and_on_another() {
             machine: None,
             limit: 10,
             search: None,
+            grep: None,
         })
         .await
         .unwrap_err();
@@ -251,6 +254,7 @@ async fn diffs_and_reads_on_the_machines_host_and_on_another() {
         machine: Some(machine),
         limit: 10,
         search: Some(q.into()),
+        grep: None,
     };
     let found = |e: anastro_api_types::machines::FsEntry| {
         e.entries
@@ -276,4 +280,51 @@ async fn diffs_and_reads_on_the_machines_host_and_on_another() {
         found(host.read(search("", "src/m")).await.unwrap()),
         [("src/main.rs".into(), FsKind::File)]
     );
+
+    // A content search: the lines of text files, with where each match is.
+    let grep = |pattern: &str, case_sensitive, whole_word, regex| ReadRequest {
+        fs_id: four.clone(),
+        path: String::new(),
+        machine: Some(machine),
+        limit: 0,
+        search: None,
+        grep: Some(anastro_agent_proto::dwfsd::Grep {
+            pattern: pattern.into(),
+            case_sensitive,
+            whole_word,
+            regex,
+        }),
+    };
+    let lines = |g: anastro_api_types::machines::FsGrep| {
+        assert!(!g.truncated);
+        g.matches
+            .into_iter()
+            .map(|m| {
+                let r: Vec<_> = m.ranges.iter().map(|r| (r.start, r.end)).collect();
+                (m.path, m.line, m.text, r)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        lines(host.grep(grep("NE", false, false, false)).await.unwrap()),
+        [
+            ("a.txt".into(), 1, "one".into(), vec![(1, 3)]),
+            ("b.txt".into(), 1, "new".into(), vec![(0, 2)]),
+            ("b.txt".into(), 2, "line".into(), vec![(2, 4)]),
+        ]
+    );
+    assert!(
+        lines(host.grep(grep("NE", true, false, false)).await.unwrap()).is_empty(),
+        "match case"
+    );
+    assert_eq!(
+        lines(host.grep(grep("line", false, true, false)).await.unwrap()),
+        [("b.txt".into(), 2, "line".into(), vec![(0, 4)])]
+    );
+    assert_eq!(
+        lines(host.grep(grep(r"^\s+2", false, false, true)).await.unwrap()),
+        [("a.txt".into(), 2, "  2\t".into(), vec![(0, 3)])]
+    );
+    let e = host.grep(grep("(", false, false, true)).await.unwrap_err();
+    assert_eq!(e.status, StatusCode::BAD_REQUEST);
 }

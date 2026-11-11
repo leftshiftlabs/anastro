@@ -371,6 +371,51 @@ pub struct FsDirEntry {
     pub size: u64,
 }
 
+/// `GET /v1/machines/{id}/files/grep`: the lines of the text files at a
+/// snapshot that contain something (§15.3, T3 Code's project content search).
+#[derive(Debug, Clone, Serialize, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct GrepQuery {
+    /// What to find: 1 to 256 characters, taken as they are (whitespace too).
+    pub q: String,
+    /// Default: the machine's head.
+    pub fs_id: Option<String>,
+    /// Match case; default ignoring it.
+    pub case_sensitive: Option<bool>,
+    /// Only where it's a whole word.
+    pub whole_word: Option<bool>,
+    /// `q` is a regular expression (Rust's `regex` syntax).
+    pub regex: Option<bool>,
+}
+
+/// What a content search found, by path (a directory's files before its
+/// directories): at most 500 lines, of files
+/// up to 1 MiB; `truncated` if it stopped there, or ran out of time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct FsGrep {
+    pub fs_id: String,
+    pub matches: Vec<FsMatch>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// A line that matched: its path from the workspace root, its number from
+/// 1, its text (cut at 1000 characters), and where in it each match is, in
+/// UTF-16 code units, as JavaScript counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct FsMatch {
+    pub path: String,
+    pub line: u64,
+    pub text: String,
+    pub ranges: Vec<FsMatchRange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct FsMatchRange {
+    pub start: u32,
+    pub end: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct MachineQuery {

@@ -14,9 +14,12 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
-use anastro_agent_proto::dwfsd::{DiffRequest, ReadRequest};
-use anastro_api_types::machines::{FsChange, FsChangeKind, FsDiff, FsDirEntry, FsEntry, FsKind};
+use anastro_agent_proto::dwfsd::{DiffRequest, Grep, ReadRequest};
+use anastro_api_types::machines::{
+    FsChange, FsChangeKind, FsDiff, FsDirEntry, FsEntry, FsGrep, FsKind, FsMatch, FsMatchRange,
+};
 use anastro_dwfs_engine::browse::{Change, Item, PathChange, SnapshotTree};
 use anastro_dwfs_engine::crypto::{KeyKind, KeyProvider, UnwrapRequest, VolumeKeys};
 use anastro_dwfs_engine::ids::SnapshotId;
@@ -42,6 +45,25 @@ const ENTRIES_MAX: usize = 10_000;
 const MATCHES_MAX: usize = 200;
 /// A search looks at this many entries at most.
 const SEARCH_VISIT_MAX: usize = 100_000;
+/// A content search reads files up to this size, …
+pub const GREP_FILE_MAX: u64 = 1 << 20;
+/// … this much of them in all, …
+const GREP_READ_MAX: u64 = 256 << 20;
+/// … for this long, and stops at this many lines.
+const GREP_TIME: Duration = Duration::from_secs(10);
+pub const GREP_MATCHES_MAX: usize = 500;
+/// A matched line's text is cut here.
+const GREP_LINE_MAX: usize = 1000;
+/// Directories a content search leaves out: what tools put there, not code
+/// written (T3 Code's leaves out what git ignores).
+const GREP_SKIP: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".venv",
+    "__pycache__",
+    ".direnv",
+];
 /// Cached diffs kept per lineage.
 const CACHE_KEEP: usize = 256;
 const CACHE_VERSION: &str = "v1";
@@ -230,6 +252,162 @@ impl Runner {
         .await;
         self.release_all(view.leases).await;
         out?
+    }
+
+    /// The lines of the text files under `path` that match `req.grep`.
+    pub async fn grep(&self, req: ReadRequest) -> Result<FsGrep, RunError> {
+        let re = matcher(&req.grep.clone().unwrap_or_default())?;
+        let s = parse(&req.fs_id)?;
+        let view = self.view(req.machine, &[s]).await?;
+        let vol = view.vol.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            let t = vol.snapshot_tree(&s).map_err(engine)?;
+            let rel = req.path.trim_matches('/');
+            let (ino, i) = t.lookup(rel.as_bytes()).map_err(engine)?;
+            if i.kind != Kind::Dir {
+                return Err(RunError::new(
+                    StatusCode::BAD_REQUEST,
+                    "a content search is of a directory",
+                ));
+            }
+            let mut g = Grepping {
+                re: &re,
+                out: Vec::new(),
+                read: 0,
+                until: Instant::now() + GREP_TIME,
+                truncated: false,
+            };
+            g.dir(&t, ino, rel, 0).map_err(engine)?;
+            Ok(FsGrep {
+                fs_id: s.to_string(),
+                matches: g.out,
+                truncated: g.truncated,
+            })
+        })
+        .await;
+        self.release_all(view.leases).await;
+        out?
+    }
+}
+
+/// What a content search looks for, as a regular expression.
+pub fn matcher(g: &Grep) -> Result<regex::Regex, RunError> {
+    let n = g.pattern.chars().count();
+    if !(1..=256).contains(&n) {
+        return Err(RunError::new(
+            StatusCode::BAD_REQUEST,
+            "search for 1 to 256 characters",
+        ));
+    }
+    let pattern = if g.regex {
+        g.pattern.clone()
+    } else {
+        regex::escape(&g.pattern)
+    };
+    let pattern = if g.whole_word {
+        format!(r"\b(?:{pattern})\b")
+    } else {
+        pattern
+    };
+    regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!g.case_sensitive)
+        .size_limit(1 << 20)
+        .build()
+        .map_err(|e| {
+            RunError::new(
+                StatusCode::BAD_REQUEST,
+                format!("invalid regular expression: {e}"),
+            )
+        })
+}
+
+struct Grepping<'a> {
+    re: &'a regex::Regex,
+    out: Vec<FsMatch>,
+    read: u64,
+    until: Instant,
+    truncated: bool,
+}
+
+impl Grepping<'_> {
+    /// Search a directory's files, then its directories, in name order.
+    fn dir(
+        &mut self,
+        t: &SnapshotTree<'_>,
+        dir: Ino,
+        below: &str,
+        depth: usize,
+    ) -> anastro_dwfs_engine::Result<()> {
+        let at = |name: &str| {
+            if below.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{below}/{name}")
+            }
+        };
+        let mut dirs = Vec::new();
+        for (name, child, i) in t.list(dir)? {
+            if self.truncated {
+                return Ok(());
+            }
+            let name = text(&name);
+            match i.kind {
+                Kind::Dir if depth < 64 && !GREP_SKIP.contains(&name.as_str()) => {
+                    dirs.push((child, at(&name)));
+                }
+                Kind::File if i.size <= GREP_FILE_MAX => {
+                    if Instant::now() > self.until || self.read + i.size > GREP_READ_MAX {
+                        self.truncated = true;
+                        return Ok(());
+                    }
+                    self.read += i.size;
+                    let data = t.read(child, &i, GREP_FILE_MAX)?;
+                    self.file(&at(&name), &data);
+                }
+                _ => {}
+            }
+        }
+        for (child, path) in dirs {
+            self.dir(t, child, &path, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    fn file(&mut self, path: &str, data: &[u8]) {
+        if data[..data.len().min(8192)].contains(&0) {
+            return;
+        }
+        let text = String::from_utf8_lossy(data);
+        for (n, line) in text.split('\n').enumerate() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let shown: &str = match line.char_indices().nth(GREP_LINE_MAX) {
+                Some((cut, _)) => &line[..cut],
+                None => line,
+            };
+            let units = |b: usize| shown[..b].encode_utf16().count() as u32;
+            let ranges: Vec<FsMatchRange> = self
+                .re
+                .find_iter(line)
+                .filter(|m| m.start() < shown.len() && m.end() > m.start())
+                .map(|m| FsMatchRange {
+                    start: units(m.start()),
+                    end: units(m.end().min(shown.len())),
+                })
+                .collect();
+            if ranges.is_empty() {
+                continue;
+            }
+            if self.out.len() == GREP_MATCHES_MAX {
+                self.truncated = true;
+                return;
+            }
+            self.out.push(FsMatch {
+                path: path.to_owned(),
+                line: n as u64 + 1,
+                text: shown.to_owned(),
+                ranges,
+            });
+        }
     }
 }
 

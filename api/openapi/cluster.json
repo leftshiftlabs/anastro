@@ -4471,6 +4471,130 @@
         ]
       }
     },
+    "/v1/machines/{id}/files/grep": {
+      "get": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "The lines of the text files at a snapshot of the machine's workspace\nthat contain `q` (T3 Code's project content search), searched on a\nworker host as `files` reads: files up to 1 MiB, at most 500 lines, for\nat most 10 seconds; what tools make (`.git`, `node_modules`, `target`,\n…) left out. `fs_id` defaults to the head.",
+        "operationId": "machine_grep",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "What to find: 1 to 256 characters, taken as they are (whitespace too).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "fs_id",
+            "in": "query",
+            "description": "Default: the machine's head.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "case_sensitive",
+            "in": "query",
+            "description": "Match case; default ignoring it.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "whole_word",
+            "in": "query",
+            "description": "Only where it's a whole word.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "regex",
+            "in": "query",
+            "description": "`q` is a regular expression (Rust's `regex` syntax).",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FsGrep"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Too short or long, or not a regular expression",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such machine or snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No workspace, or a snapshot that isn't Portable yet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No host could read the snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer",
+          "thread"
+        ]
+      }
+    },
     "/v1/machines/{id}/history": {
       "get": {
         "tags": [
@@ -13160,6 +13284,28 @@
           }
         }
       },
+      "FsGrep": {
+        "type": "object",
+        "description": "What a content search found, by path (a directory's files before its\ndirectories): at most 500 lines, of files\nup to 1 MiB; `truncated` if it stopped there, or ran out of time.",
+        "required": [
+          "fs_id",
+          "matches"
+        ],
+        "properties": {
+          "fs_id": {
+            "type": "string"
+          },
+          "matches": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FsMatch"
+            }
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        }
+      },
       "FsKind": {
         "type": "string",
         "enum": [
@@ -13169,6 +13315,54 @@
           "fifo",
           "socket"
         ]
+      },
+      "FsMatch": {
+        "type": "object",
+        "description": "A line that matched: its path from the workspace root, its number from\n1, its text (cut at 1000 characters), and where in it each match is, in\nUTF-16 code units, as JavaScript counts.",
+        "required": [
+          "path",
+          "line",
+          "text",
+          "ranges"
+        ],
+        "properties": {
+          "line": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "path": {
+            "type": "string"
+          },
+          "ranges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FsMatchRange"
+            }
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
+      "FsMatchRange": {
+        "type": "object",
+        "required": [
+          "start",
+          "end"
+        ],
+        "properties": {
+          "end": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "start": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
       },
       "FsStatus": {
         "type": "object",

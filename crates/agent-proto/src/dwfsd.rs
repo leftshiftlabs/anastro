@@ -117,7 +117,8 @@ pub struct DiffRequest {
 
 /// `POST /v1/read`, from `anastro/host/1`'s `POST /v1/fs/read`: a file or
 /// directory at a snapshot, the same way. Answered by
-/// `anastro_api_types::machines::FsEntry`.
+/// `anastro_api_types::machines::FsEntry`; with `grep`, by
+/// `anastro_api_types::machines::FsGrep`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadRequest {
     pub fs_id: String,
@@ -130,4 +131,19 @@ pub struct ReadRequest {
     /// At a directory, what's under it matching this, instead of its entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search: Option<String>,
+    /// At a directory, the lines of the text files under it that match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grep: Option<Grep>,
+}
+
+/// A content search, as `GET /v1/machines/{id}/files/grep` takes it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Grep {
+    pub pattern: String,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default)]
+    pub whole_word: bool,
+    #[serde(default)]
+    pub regex: bool,
 }
