@@ -322,6 +322,7 @@ const routes = {
   ),
   abort: post("/threads/{id}/abort", "abort", "Stop the current work and withdraw queued input", ThreadId, State),
   archive: post("/threads/{id}/archive", "archive", "Stop the thread for good", ThreadId, State),
+  unarchive: post("/threads/{id}/unarchive", "unarchive", "Take the thread out of the archive", ThreadId, State),
   delete: createRoute({
     method: "delete",
     path: "/threads/{id}",
@@ -509,6 +510,9 @@ export function createApp(host?: Host, commands?: Commands) {
   );
   app.openapi(routes.archive, async (c) =>
     c.json(stateOut((await dispatch.dispatch({ op: "archive", thread: c.req.valid("param").id })) as ThreadState), 200),
+  );
+  app.openapi(routes.unarchive, async (c) =>
+    c.json(stateOut((await dispatch.dispatch({ op: "unarchive", thread: c.req.valid("param").id })) as ThreadState), 200),
   );
   app.openapi(routes.delete, async (c) => {
     await dispatch.dispatch({ op: "delete", thread: c.req.valid("param").id });

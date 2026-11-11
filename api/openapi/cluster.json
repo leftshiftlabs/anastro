@@ -8406,7 +8406,7 @@
         "tags": [
           "threads"
         ],
-        "summary": "A project's threads, newest first.",
+        "summary": "A project's threads, newest first, each with your state of it (§14.13).",
         "operationId": "list_threads",
         "parameters": [
           {
@@ -8422,6 +8422,15 @@
             "name": "archived",
             "in": "query",
             "description": "Include archived threads.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "archived_only",
+            "in": "query",
+            "description": "Only archived threads.",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -8582,6 +8591,85 @@
         },
         "x-roles": [
           "authenticated"
+        ]
+      }
+    },
+    "/v1/threads/search": {
+      "get": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "Search a project's threads that aren't archived (§15.5): titles, and the\nmessages on each thread's current branch, yours and the agent's. One\nmatch a thread: the title first, else its newest message with the words.\nBounded: the newest few hundred messages that might match are read.",
+        "operationId": "search_threads",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "The words, as they're written; case doesn't matter. 2 to 200 characters.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "At most this many threads (default 50, at most 100).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ThreadMatch"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Too short or too long",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "query": "project"
+        },
+        "x-roles": [
+          "project:viewer"
         ]
       }
     },
@@ -9920,6 +10008,63 @@
         ]
       }
     },
+    "/v1/threads/{id}/state": {
+      "patch": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "Change your own state of a thread (§14.13): pin it, settle it, snooze it,\nmark it seen or unread. Anyone who may see the thread keeps their own;\nno one else's changes.",
+        "operationId": "update_thread_state",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateThreadState"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Thread"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      }
+    },
     "/v1/threads/{id}/steer": {
       "post": {
         "tags": [
@@ -10104,6 +10249,72 @@
         },
         "x-roles": [
           "agents"
+        ]
+      }
+    },
+    "/v1/threads/{id}/unarchive": {
+      "post": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "Take a thread out of the archive (§14.2): it's idle, and its next message\nstarts work again.",
+        "operationId": "unarchive_thread",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not archived",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor"
         ]
       }
     },
@@ -14974,6 +15185,14 @@
           }
         }
       },
+      "SpeakerRole": {
+        "type": "string",
+        "description": "Who said what a search found.",
+        "enum": [
+          "user",
+          "assistant"
+        ]
+      },
       "StartDeviceLogin": {
         "type": "object",
         "required": [
@@ -15196,7 +15415,11 @@
           "access",
           "fast",
           "status",
-          "created_at"
+          "created_at",
+          "last_activity_at",
+          "pinned",
+          "auto_settle",
+          "unread"
         ],
         "properties": {
           "access": {
@@ -15213,6 +15436,10 @@
               "null"
             ],
             "format": "date-time"
+          },
+          "auto_settle": {
+            "type": "boolean",
+            "description": "Off: being inactive never settles it."
           },
           "created_at": {
             "type": "string",
@@ -15255,21 +15482,85 @@
             "type": "string",
             "format": "uuid"
           },
+          "last_activity_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it last started or stopped working (its latest reply), or was\ncreated."
+          },
+          "latest_entry": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The newest entry on its current branch."
+          },
           "model": {
             "type": [
               "string",
               "null"
             ]
           },
+          "pin_order": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Where among your pins, lowest first."
+          },
+          "pinned": {
+            "type": "boolean",
+            "description": "Yours, as the rest down to `unread` (§14.13): pinned to the top of\nyour list."
+          },
           "project": {
             "type": "string",
             "format": "uuid"
+          },
+          "settled_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When you settled it, until its next activity."
+          },
+          "snoozed_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Snoozed until then; once passed, it \"woke\" until you look at it."
           },
           "status": {
             "$ref": "#/components/schemas/ThreadStatus"
           },
           "title": {
             "type": "string"
+          },
+          "unread": {
+            "type": "boolean",
+            "description": "It has entries newer than the ones you saw."
+          },
+          "unsettled_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When you un-settled it, until its next activity: meanwhile it isn't\nsettled for being inactive."
+          },
+          "waiting_on": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WaitingOn",
+                "description": "What a `waiting` thread waits on."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -15416,6 +15707,49 @@
           "entry": {
             "type": "object",
             "description": "Pi Durable's entry record: `id`, `kind`, `data`, `model` (messages)."
+          }
+        }
+      },
+      "ThreadMatch": {
+        "type": "object",
+        "description": "A thread a search found (§15.5): by its title, or by a message.",
+        "required": [
+          "thread",
+          "title"
+        ],
+        "properties": {
+          "entry": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The newest message that has them, if one does."
+          },
+          "excerpt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Some of its text around the words, on one line."
+          },
+          "role": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SpeakerRole"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "thread": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "title": {
+            "type": "boolean",
+            "description": "The title has the words."
           }
         }
       },
@@ -15639,6 +15973,55 @@
           }
         }
       },
+      "UpdateThreadState": {
+        "type": "object",
+        "description": "What `PATCH /v1/threads/{id}/state` changes of your state of a thread\n(§14.13); what's left out stays as it is.",
+        "properties": {
+          "auto_settle": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Let being inactive settle it (the default), or not."
+          },
+          "pin_order": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "pinned": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Pin it (after your other pins, unless `pin_order` says where), or\nunpin it."
+          },
+          "seen": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Seen up to its newest entry, which also ends a passed snooze's\n\"woke\"; or `false`, unread again."
+          },
+          "settled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Settle it, which wakes it; or un-settle it."
+          },
+          "snoozed_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Snooze it until then, which un-settles it; `null` wakes it."
+          }
+        }
+      },
       "UsageEntry": {
         "type": "object",
         "required": [
@@ -15741,6 +16124,13 @@
             "type": "string"
           }
         }
+      },
+      "WaitingOn": {
+        "type": "string",
+        "enum": [
+          "approval",
+          "question"
+        ]
       },
       "WebLogin": {
         "type": "object",

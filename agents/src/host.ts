@@ -192,7 +192,7 @@ class OpenSession {
 export class Host {
   private readonly sessions = new Map<string, Promise<OpenSession>>();
   private readonly listeners = new Map<string, Set<(event: HostEvent) => void>>();
-  private readonly statusWrites = new Map<string, ThreadStatus>();
+  private readonly statusWrites = new Map<string, string>();
   private readonly queues = new Map<string, string>();
   private recoveryTimer: ReturnType<typeof setInterval> | undefined;
   private stopped = false;
@@ -421,11 +421,13 @@ export class Host {
     const todos = (await session.harness.snapshot(TodosDoc, conversationId, context)) as TodosState | undefined;
     if (live?.run !== undefined) session.lastBusy = Date.now();
     const state = await this.stateOf(row, live, approvals, questions, inbox, todos);
-    if (this.statusWrites.get(thread) !== state.status) {
-      this.statusWrites.set(thread, state.status);
+    // What a waiting thread waits on, for apid's lists' labels.
+    const waitingOn = state.status !== "waiting" ? null : state.pending_approvals.length > 0 ? "approval" : "question";
+    if (this.statusWrites.get(thread) !== `${state.status}:${waitingOn}`) {
+      this.statusWrites.set(thread, `${state.status}:${waitingOn}`);
       row.status = state.status;
       await this.opts.sql`
-        update pi.threads set status = ${state.status}, updated_at = now()
+        update pi.threads set status = ${state.status}, waiting_on = ${waitingOn}, updated_at = now()
         where thread_id = ${thread} and status <> 'archived'`;
     }
     const queue = JSON.stringify(state.queued);
@@ -863,6 +865,17 @@ export class Host {
     await (await this.conversation(session, row)).abort(context);
     row.status = "archived";
     await this.opts.sql`update pi.threads set status = 'archived', updated_at = now() where thread_id = ${thread}`;
+    return this.refresh(session, thread);
+  }
+
+  /** Take a thread out of the archive: idle, for its next message. */
+  async unarchive(thread: string): Promise<ThreadState> {
+    const { session, row } = await this.sessionOf(thread);
+    if (row.status === "archived") {
+      row.status = "idle";
+      this.statusWrites.delete(thread);
+      await this.opts.sql`update pi.threads set status = 'idle', updated_at = now() where thread_id = ${thread}`;
+    }
     return this.refresh(session, thread);
   }
 

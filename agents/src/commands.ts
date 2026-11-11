@@ -12,6 +12,7 @@ export type Command =
   | { op: "abort"; thread: string }
   | { op: "compact"; thread: string; args: Parameters<Host["compact"]>[1] }
   | { op: "archive"; thread: string }
+  | { op: "unarchive"; thread: string }
   | { op: "delete"; thread: string }
   | { op: "decide"; thread: string; approval: string; args: Parameters<Host["decide"]>[2] }
   | { op: "answer"; thread: string; question: string; args: Parameters<Host["answer"]>[2] }
@@ -37,6 +38,8 @@ export function run(host: Host, c: Command): Promise<unknown> {
       return host.abort(c.thread);
     case "archive":
       return host.archive(c.thread);
+    case "unarchive":
+      return host.unarchive(c.thread);
     case "delete":
       return host.delete(c.thread);
     case "decide":

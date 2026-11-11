@@ -80,11 +80,20 @@ pub struct Thread {
     /// The sidecar's: its effort and fast mode (`pi.threads`).
     pub effort: Option<String>,
     pub fast: Option<bool>,
+    /// The sidecar's: what a waiting thread waits on, `approval` or `question`.
+    pub waiting_on: Option<String>,
+    /// When its run state last changed (it started or stopped working), or
+    /// when it was created.
+    pub last_activity_at: OffsetDateTime,
+    /// The newest entry on its current branch.
+    pub latest_entry: Option<i64>,
 }
 
 const SELECT: &str = "select t.id, t.project_id, t.title, t.acting_as, t.created_by, t.access, t.model, \
      t.forked_from, t.forked_at_entry, t.created_at, t.archived_at, p.status, p.session_id, p.conversation_id, \
-     p.effort, p.fast from threads.threads t left join pi.threads p on p.thread_id = t.id";
+     p.effort, p.fast, p.waiting_on, greatest(t.created_at, p.updated_at) as last_activity_at, \
+     (select max(e.id) from pi.entries e where e.session_id = p.session_id and e.conversation_id = p.conversation_id) as latest_entry \
+     from threads.threads t left join pi.threads p on p.thread_id = t.id";
 
 pub struct NewThread<'a> {
     pub project_id: Uuid,
@@ -147,19 +156,31 @@ pub async fn get(db: &Db, id: Uuid) -> Result<Option<Thread>, sqlx::Error> {
     fetch(&mut conn, id).await
 }
 
-/// A project's threads, newest first; archived ones only with `archived`.
+/// Which of a project's threads [`list`] lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listed {
+    Active,
+    All,
+    Archived,
+}
+
+/// A project's threads, newest first.
 pub async fn list(
     db: &Db,
     project: Uuid,
-    archived: bool,
+    listed: Listed,
     limit: i64,
 ) -> Result<Vec<Thread>, sqlx::Error> {
     let mut conn = db.read().await?;
+    let filter = match listed {
+        Listed::Active => " and t.archived_at is null",
+        Listed::All => "",
+        Listed::Archived => " and t.archived_at is not null",
+    };
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "{SELECT} where t.project_id = $1 and ($2 or t.archived_at is null) order by t.created_at desc limit $3"
+        "{SELECT} where t.project_id = $1{filter} order by t.created_at desc limit $2"
     )))
     .bind(project)
-    .bind(archived)
     .bind(limit)
     .fetch_all(&mut *conn)
     .await
@@ -214,6 +235,31 @@ pub async fn delete(db: &Db, id: Uuid, by: Uuid) -> Result<bool, sqlx::Error> {
     }
     tx.commit().await?;
     Ok(row.is_some())
+}
+
+/// Take a thread out of the archive. False if it wasn't archived (or is gone).
+pub async fn unarchive(db: &Db, id: Uuid, by: Uuid) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let done = sqlx::query(
+        "update threads.threads set archived_at = null where id = $1 and archived_at is not null",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    if done {
+        emit_event(
+            &mut *tx,
+            "thread.unarchived",
+            &format!("thread:{id}"),
+            serde_json::json!({ "by": by }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(done)
 }
 
 /// Rename a thread. False if it's archived (or gone).
@@ -607,4 +653,193 @@ pub async fn add_allow_rule(
         .await?;
     }
     tx.commit().await
+}
+
+/// A person's own state of a thread (§14.13): their row of
+/// `threads.thread_user_state`, or [`UserState::none`] without one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, sqlx::FromRow)]
+pub struct UserState {
+    pub thread_id: Uuid,
+    pub pinned_at: Option<OffsetDateTime>,
+    pub pin_order: Option<i64>,
+    pub settled_at: Option<OffsetDateTime>,
+    pub unsettled_at: Option<OffsetDateTime>,
+    pub snoozed_until: Option<OffsetDateTime>,
+    pub auto_settle: bool,
+    pub last_seen_entry: Option<i64>,
+}
+
+impl UserState {
+    pub fn none(thread: Uuid) -> Self {
+        Self {
+            thread_id: thread,
+            auto_settle: true,
+            ..Default::default()
+        }
+    }
+}
+
+const USER_STATE: &str = "thread_id, pinned_at, pin_order, settled_at, unsettled_at, snoozed_until, auto_settle, last_seen_entry";
+
+/// `user`'s state of those of `threads` that have one.
+pub async fn user_states(
+    db: &Db,
+    user: Uuid,
+    threads: &[Uuid],
+) -> Result<Vec<UserState>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {USER_STATE} from threads.thread_user_state where user_id = $1 and thread_id = any($2)"
+    )))
+    .bind(user)
+    .bind(threads)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// A change to a person's state of a thread; what's `None` stays as it is.
+#[derive(Debug, Clone, Default)]
+pub struct StateChange {
+    /// Pin it (after their other pins, unless `pin_order` says where), or unpin it.
+    pub pinned: Option<bool>,
+    pub pin_order: Option<i64>,
+    /// Settle it, which wakes it; or un-settle it, which keeps it from
+    /// settling by itself until its next activity.
+    pub settled: Option<bool>,
+    /// Snooze it until then, which un-settles it; `Some(None)` wakes it.
+    pub snoozed_until: Option<Option<OffsetDateTime>>,
+    pub auto_settle: Option<bool>,
+    /// Seen up to its newest entry, which ends a passed snooze's "woke"; or
+    /// unread again.
+    pub seen: Option<bool>,
+}
+
+/// Change `user`'s state of `thread`, and return it.
+pub async fn set_user_state(
+    db: &Db,
+    user: Uuid,
+    thread: Uuid,
+    change: &StateChange,
+) -> Result<UserState, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    sqlx::query(
+        "insert into threads.thread_user_state (user_id, thread_id) values ($1, $2) on conflict do nothing",
+    )
+    .bind(user)
+    .bind(thread)
+    .execute(&mut *tx)
+    .await?;
+    let state = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "update threads.thread_user_state s set \
+           pinned_at = case when $3::boolean is null then s.pinned_at when $3 then coalesce(s.pinned_at, now()) end, \
+           pin_order = case \
+             when $3 = false then null \
+             when $4::bigint is not null then $4 \
+             when $3 and s.pinned_at is null then (select coalesce(max(o.pin_order), 0) + 1 \
+               from threads.thread_user_state o where o.user_id = $1 and o.pinned_at is not null) \
+             else s.pin_order end, \
+           settled_at = case when $5::boolean then now() when not $5 or $6::timestamptz is not null then null \
+             else s.settled_at end, \
+           unsettled_at = case when $5 then null when not $5 then now() else s.unsettled_at end, \
+           snoozed_until = case \
+             when $5 then null \
+             when $7::boolean then $6 \
+             when $9::boolean and s.snoozed_until <= now() then null \
+             else s.snoozed_until end, \
+           auto_settle = coalesce($8::boolean, s.auto_settle), \
+           last_seen_entry = case \
+             when $9 is null then s.last_seen_entry \
+             else coalesce((select max(e.id) from pi.threads p join pi.entries e \
+                 on e.session_id = p.session_id and e.conversation_id = p.conversation_id \
+               where p.thread_id = s.thread_id), 0) - case when $9 then 0 else 1 end end \
+         where s.user_id = $1 and s.thread_id = $2 \
+         returning {USER_STATE}"
+    )))
+    .bind(user)
+    .bind(thread)
+    .bind(change.pinned)
+    .bind(change.pin_order)
+    .bind(change.settled)
+    .bind(change.snoozed_until.flatten())
+    .bind(change.snoozed_until.is_some())
+    .bind(change.auto_settle)
+    .bind(change.seen)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(state)
+}
+
+/// Where a search found its words in a thread: the title, or an entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub thread: Uuid,
+    /// The entry's ID and record; none for the title.
+    pub entry: Option<(i64, String)>,
+}
+
+/// The most entries a search reads.
+pub const SEARCH_ENTRIES: i64 = 400;
+
+/// `q` as an `ilike` pattern (escaped with `\`) for text that contains it.
+fn contains(q: &str) -> String {
+    let q = q
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{q}%")
+}
+
+/// Search a project's threads that aren't archived (§15.5): their titles,
+/// newest thread first, then the messages on their current branches, newest
+/// first. Entries are matched on their stored records, at most
+/// [`SEARCH_ENTRIES`] of them; the caller finds the words in their text.
+pub async fn search(db: &Db, project: Uuid, q: &str) -> Result<Vec<Found>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    let pattern = contains(q);
+    let titles: Vec<(Uuid,)> = sqlx::query_as(
+        "select id from threads.threads where project_id = $1 and archived_at is null \
+         and title ilike $2 escape '\\' order by created_at desc limit 100",
+    )
+    .bind(project)
+    .bind(&pattern)
+    .fetch_all(&mut *conn)
+    .await?;
+    // Each thread's branch, back along the conversations it was forked or
+    // rolled back from, as the sidecar reads its log.
+    let entries: Vec<(Uuid, i64, String)> = sqlx::query_as(
+        "with recursive chain (thread_id, session_id, conversation_id, upper, depth) as ( \
+           select p.thread_id, p.session_id, p.conversation_id, null::bigint, 0 \
+           from threads.threads t join pi.threads p on p.thread_id = t.id \
+           where t.project_id = $1 and t.archived_at is null \
+           union all \
+           select c.thread_id, c.session_id, (r.record::jsonb #>> '{parent,conversationId}')::bigint, \
+                  least(c.upper, (r.record::jsonb #>> '{parent,at}')::bigint), c.depth + 1 \
+           from chain c join pi.conversations r on r.session_id = c.session_id and r.id = c.conversation_id \
+           where r.record::jsonb #> '{parent,conversationId}' is not null and c.depth < 64 \
+         ) \
+         select c.thread_id, e.id, e.record from chain c \
+         join pi.entries e on e.session_id = c.session_id and e.conversation_id = c.conversation_id \
+           and (c.upper is null or e.id <= c.upper) \
+         where e.record ilike $2 escape '\\' \
+           and e.record::jsonb ->> 'kind' in ('pi.user', 'pi.assistant') \
+         order by e.id desc limit $3",
+    )
+    .bind(project)
+    .bind(&pattern)
+    .bind(SEARCH_ENTRIES)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(titles
+        .into_iter()
+        .map(|(thread,)| Found {
+            thread,
+            entry: None,
+        })
+        .chain(entries.into_iter().map(|(thread, id, record)| Found {
+            thread,
+            entry: Some((id, record)),
+        }))
+        .collect())
 }

@@ -142,6 +142,13 @@ async fn sidecar(fake: Shared) -> String {
             }),
         )
         .route(
+            "/threads/{id}/unarchive",
+            post(|State(f): State<Shared>, Path(id): Path<Uuid>| async move {
+                record(&f, "unarchive", Value::Null);
+                Json(state_of(id, 1, &[]))
+            }),
+        )
+        .route(
             "/threads/{id}/approvals/{approval}",
             post(
                 |State(f): State<Shared>,
@@ -1662,4 +1669,343 @@ async fn a_thread_shows_the_agents_task_list(pool: PgPool) {
     assert_eq!(status, StatusCode::OK, "{got}");
     assert_eq!(got["todos"]["steps"][0]["status"], "in_progress");
     assert!(got.get("plan").is_none());
+}
+
+/// What the sidecar would have written of a thread: its place in a new
+/// session, idle since an hour ago, and these entries on its one branch.
+async fn placed(pool: &PgPool, thread: &str, project: Uuid, entries: &[(i64, Value)]) {
+    let session = Uuid::now_v7();
+    sqlx::query("insert into pi.sessions (id) values ($1)")
+        .bind(session)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into pi.threads (thread_id, session_id, conversation_id, project_id, access, updated_at) \
+         values ($1::uuid, $2, 1, $3, 'supervised', now() - interval '1 hour')",
+    )
+    .bind(thread)
+    .bind(session)
+    .bind(project)
+    .execute(pool)
+    .await
+    .unwrap();
+    for (id, record) in entries {
+        add_entry(pool, thread, *id, record.clone()).await;
+    }
+}
+
+async fn add_entry(pool: &PgPool, thread: &str, id: i64, mut record: Value) {
+    record["id"] = json!(id);
+    sqlx::query(
+        "insert into pi.entries (session_id, id, conversation_id, commit_seq, record) \
+         select session_id, $2, conversation_id, $2, $3 from pi.threads where thread_id = $1::uuid",
+    )
+    .bind(thread)
+    .bind(id)
+    .bind(record.to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn said(role: &str, text: &str) -> Value {
+    let kind = if role == "user" {
+        "pi.user"
+    } else {
+        "pi.assistant"
+    };
+    json!({ "kind": kind, "model": [{ "role": role, "content": [{ "type": "text", "text": text }] }] })
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn each_person_pins_settles_snoozes_and_reads_threads_for_themselves(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (vic, vic_id) = person(&pool, "vic").await;
+    let (stranger, _) = person(&pool, "stranger").await;
+    let p = project(&pool, &[(alice_id, "editor"), (vic_id, "viewer")]).await;
+    let mut ids = Vec::new();
+    for title in ["one", "two"] {
+        let (_, body) = api
+            .call(
+                Method::POST,
+                "/v1/threads",
+                alice.clone(),
+                Some(json!({ "project": p, "title": title })),
+            )
+            .await;
+        let id = body["thread"]["id"].as_str().unwrap().to_owned();
+        placed(
+            &pool,
+            &id,
+            p,
+            &[(2, said("user", "hi")), (3, said("assistant", "hello"))],
+        )
+        .await;
+        ids.push(id);
+    }
+    let state = |id: &str| format!("/v1/threads/{id}/state");
+    let patch = async |who: &Who, id: &str, body: Value| {
+        let (status, got) = api
+            .call(Method::PATCH, &state(id), who.clone(), Some(body))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+        got
+    };
+    let mine = async |who: &Who, id: &str| {
+        let (status, list) = api
+            .call(
+                Method::GET,
+                &format!("/v1/threads?project={p}"),
+                who.clone(),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == id)
+            .cloned()
+            .unwrap()
+    };
+
+    // A viewer pins for themselves; pins go after their others.
+    for (i, id) in ids.iter().enumerate() {
+        let got = patch(&vic, id, json!({ "pinned": true })).await;
+        assert_eq!(
+            (got["pinned"].clone(), got["pin_order"].clone()),
+            (json!(true), json!(i + 1))
+        );
+    }
+    assert_eq!(mine(&vic, &ids[0]).await["pinned"], true);
+    assert_eq!(mine(&alice, &ids[0]).await["pinned"], false);
+    let got = patch(&vic, &ids[1], json!({ "pin_order": 0 })).await;
+    assert_eq!(got["pin_order"], 0);
+    let got = patch(&vic, &ids[1], json!({ "pinned": false })).await;
+    assert_eq!(
+        (got["pinned"].clone(), got["pin_order"].clone()),
+        (json!(false), Value::Null)
+    );
+    assert_eq!(
+        api.call(
+            Method::PATCH,
+            &state(&ids[0]),
+            stranger,
+            Some(json!({ "pinned": true }))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Unread once there's an entry newer than the ones you saw; never opened isn't unread.
+    let one = &ids[0];
+    let t = mine(&vic, one).await;
+    assert_eq!(
+        (t["latest_entry"].clone(), t["unread"].clone()),
+        (json!(3), json!(false))
+    );
+    patch(&vic, one, json!({ "seen": true })).await;
+    add_entry(&pool, one, 4, said("assistant", "done")).await;
+    assert_eq!(mine(&vic, one).await["unread"], true);
+    assert_eq!(mine(&alice, one).await["unread"], false);
+    assert_eq!(
+        patch(&vic, one, json!({ "seen": true })).await["unread"],
+        false
+    );
+    assert_eq!(
+        patch(&vic, one, json!({ "seen": false })).await["unread"],
+        true
+    );
+
+    // A settle holds until the thread's next activity; so does an un-settle.
+    let got = patch(&vic, one, json!({ "settled": true })).await;
+    assert!(got["settled_at"].is_string(), "{got}");
+    assert!(mine(&alice, one).await["settled_at"].is_null());
+    let got = patch(&vic, one, json!({ "settled": false, "auto_settle": false })).await;
+    assert!(
+        got["settled_at"].is_null() && got["unsettled_at"].is_string(),
+        "{got}"
+    );
+    assert_eq!(got["auto_settle"], false);
+    patch(&vic, one, json!({ "settled": true })).await;
+    sqlx::query(
+        "update pi.threads set status = 'waiting', waiting_on = 'question', \
+         updated_at = now() + interval '1 minute' where thread_id = $1::uuid",
+    )
+    .bind(one)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let t = mine(&vic, one).await;
+    assert!(t["settled_at"].is_null(), "{t}");
+    assert_eq!(
+        (t["status"].clone(), t["waiting_on"].clone()),
+        (json!("waiting"), json!("question"))
+    );
+
+    // Snoozing un-settles; null wakes; a passed snooze lasts until you look.
+    patch(&vic, one, json!({ "settled": true })).await;
+    let got = patch(
+        &vic,
+        one,
+        json!({ "snoozed_until": "2031-01-02T09:00:00Z" }),
+    )
+    .await;
+    assert_eq!(got["snoozed_until"], "2031-01-02T09:00:00Z");
+    assert!(got["settled_at"].is_null());
+    let got = patch(&vic, one, json!({ "snoozed_until": null })).await;
+    assert!(got["snoozed_until"].is_null());
+    patch(
+        &vic,
+        one,
+        json!({ "snoozed_until": "2021-01-02T09:00:00Z" }),
+    )
+    .await;
+    assert_eq!(
+        mine(&vic, one).await["snoozed_until"],
+        "2021-01-02T09:00:00Z"
+    );
+    let got = patch(&vic, one, json!({ "seen": true })).await;
+    assert!(got["snoozed_until"].is_null());
+
+    // The thread itself, as each person sees it.
+    let (_, got) = api
+        .call(Method::GET, &format!("/v1/threads/{one}"), vic, None)
+        .await;
+    assert_eq!(got["thread"]["pinned"], true);
+    let (_, got) = api
+        .call(Method::GET, &format!("/v1/threads/{one}"), alice, None)
+        .await;
+    assert_eq!(got["thread"]["pinned"], false);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_search_finds_titles_and_messages_with_excerpts(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (vic, vic_id) = person(&pool, "vic").await;
+    let (stranger, _) = person(&pool, "stranger").await;
+    let p = project(&pool, &[(alice_id, "editor"), (vic_id, "viewer")]).await;
+    let mut ids = Vec::new();
+    for title in ["Fix the flaky auth test", "Deploy"] {
+        let (_, body) = api
+            .call(
+                Method::POST,
+                "/v1/threads",
+                alice.clone(),
+                Some(json!({ "project": p, "title": title })),
+            )
+            .await;
+        ids.push(body["thread"]["id"].as_str().unwrap().to_owned());
+    }
+    let long = format!(
+        "{} the TOKEN expired 100% {}",
+        "a ".repeat(40),
+        "b ".repeat(80)
+    );
+    placed(&pool, &ids[0], p, &[(2, said("user", "why is it flaky?"))]).await;
+    let tool = json!({ "kind": "pi.tool-result", "model": [{ "role": "toolResult", "content": [{ "type": "text", "text": "token" }] }] });
+    placed(
+        &pool,
+        &ids[1],
+        p,
+        &[
+            (2, said("user", "ship it; check the token")),
+            (3, said("assistant", &long)),
+            (4, tool),
+        ],
+    )
+    .await;
+    let search = async |who: &Who, q: &str| {
+        api.call(
+            Method::GET,
+            &format!("/v1/threads/search?project={p}&q={q}"),
+            who.clone(),
+            None,
+        )
+        .await
+    };
+
+    // Newest message first; tool output isn't searched.
+    let (status, got) = search(&vic, "token").await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got.as_array().unwrap().len(), 1, "{got}");
+    assert_eq!(got[0]["thread"], json!(ids[1]));
+    assert_eq!(
+        (got[0]["entry"].clone(), got[0]["role"].clone()),
+        (json!(3), json!("assistant"))
+    );
+    let excerpt = got[0]["excerpt"].as_str().unwrap();
+    assert!(
+        excerpt.starts_with('…') && excerpt.ends_with('…'),
+        "{excerpt}"
+    );
+    assert!(excerpt.contains("the TOKEN expired 100%"), "{excerpt}");
+
+    // A title first, with its newest message that has the words too.
+    let (_, got) = search(&vic, "FLAKY").await;
+    assert_eq!(got.as_array().unwrap().len(), 1, "{got}");
+    assert_eq!(
+        (got[0]["title"].clone(), got[0]["entry"].clone()),
+        (json!(true), json!(2))
+    );
+    assert_eq!(got[0]["excerpt"], "why is it flaky?");
+    // Wildcards are what they are.
+    let (_, got) = search(&vic, "100%25").await;
+    assert_eq!(got.as_array().unwrap().len(), 1, "{got}");
+    let (_, got) = search(&vic, "0_").await;
+    assert_eq!(got, json!([]));
+
+    assert_eq!(search(&vic, "x").await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(search(&stranger, "token").await.0, StatusCode::FORBIDDEN);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn editors_take_threads_out_of_the_archive(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (vic, vic_id) = person(&pool, "vic").await;
+    let p = project(&pool, &[(alice_id, "editor"), (vic_id, "viewer")]).await;
+    let (_, body) = api
+        .call(
+            Method::POST,
+            "/v1/threads",
+            alice.clone(),
+            Some(json!({ "project": p })),
+        )
+        .await;
+    let id = body["thread"]["id"].as_str().unwrap().to_owned();
+    let unarchive = format!("/v1/threads/{id}/unarchive");
+    let archived = format!("/v1/threads?project={p}&archived_only=true");
+    assert_eq!(
+        api.call(Method::POST, &unarchive, alice.clone(), None)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    api.call(
+        Method::POST,
+        &format!("/v1/threads/{id}/archive"),
+        alice.clone(),
+        None,
+    )
+    .await;
+    let (_, list) = api.call(Method::GET, &archived, alice.clone(), None).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(
+        api.call(Method::POST, &unarchive, vic, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, got) = api
+        .call(Method::POST, &unarchive, alice.clone(), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["thread"]["status"], "idle");
+    assert!(got["thread"]["archived_at"].is_null());
+    assert_eq!(api.calls("unarchive").len(), 1);
+    let (_, list) = api.call(Method::GET, &archived, alice, None).await;
+    assert_eq!(list, json!([]));
 }

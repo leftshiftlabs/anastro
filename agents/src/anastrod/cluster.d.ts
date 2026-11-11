@@ -2507,7 +2507,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** A project's threads, newest first. */
+        /** A project's threads, newest first, each with your state of it (§14.13). */
         get: operations["list_threads"];
         put?: never;
         /** Start a thread in a project. It has no machines until it (or you) makes or attaches one (§14.1). */
@@ -2527,6 +2527,28 @@ export interface paths {
         };
         /** What a new thread gets unless it asks otherwise: `[threads] default_access`. */
         get: operations["thread_defaults"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Search a project's threads that aren't archived (§15.5): titles, and the
+         *     messages on each thread's current branch, yours and the agent's. One
+         *     match a thread: the title first, else its newest message with the words.
+         *     Bounded: the newest few hundred messages that might match are read.
+         */
+        get: operations["search_threads"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2864,6 +2886,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/threads/{id}/state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Change your own state of a thread (§14.13): pin it, settle it, snooze it,
+         *     mark it seen or unread. Anyone who may see the thread keeps their own;
+         *     no one else's changes.
+         */
+        patch: operations["update_thread_state"];
+        trace?: never;
+    };
     "/v1/threads/{id}/steer": {
         parameters: {
             query?: never;
@@ -2913,6 +2956,26 @@ export interface paths {
          *     sidecar's socket reaches this.
          */
         post: operations["mint_thread_token"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/unarchive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Take a thread out of the archive (§14.2): it's idle, and its next message
+         *     starts work again.
+         */
+        post: operations["unarchive_thread"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4703,6 +4766,11 @@ export interface components {
             /** Format: uuid */
             user: string;
         };
+        /**
+         * @description Who said what a search found.
+         * @enum {string}
+         */
+        SpeakerRole: "user" | "assistant";
         StartDeviceLogin: {
             /** @description The new device's iroh endpoint ID. */
             endpoint_id: string;
@@ -4778,6 +4846,8 @@ export interface components {
             acting_as: string;
             /** Format: date-time */
             archived_at?: string | null;
+            /** @description Off: being inactive never settles it. */
+            auto_settle: boolean;
             /** Format: date-time */
             created_at: string;
             /** Format: uuid */
@@ -4791,11 +4861,51 @@ export interface components {
             forked_from?: string | null;
             /** Format: uuid */
             id: string;
+            /**
+             * Format: date-time
+             * @description When it last started or stopped working (its latest reply), or was
+             *     created.
+             */
+            last_activity_at: string;
+            /**
+             * Format: int64
+             * @description The newest entry on its current branch.
+             */
+            latest_entry?: number | null;
             model?: string | null;
+            /**
+             * Format: int64
+             * @description Where among your pins, lowest first.
+             */
+            pin_order?: number | null;
+            /**
+             * @description Yours, as the rest down to `unread` (§14.13): pinned to the top of
+             *     your list.
+             */
+            pinned: boolean;
             /** Format: uuid */
             project: string;
+            /**
+             * Format: date-time
+             * @description When you settled it, until its next activity.
+             */
+            settled_at?: string | null;
+            /**
+             * Format: date-time
+             * @description Snoozed until then; once passed, it "woke" until you look at it.
+             */
+            snoozed_until?: string | null;
             status: components["schemas"]["ThreadStatus"];
             title: string;
+            /** @description It has entries newer than the ones you saw. */
+            unread: boolean;
+            /**
+             * Format: date-time
+             * @description When you un-settled it, until its next activity: meanwhile it isn't
+             *     settled for being inactive.
+             */
+            unsettled_at?: string | null;
+            waiting_on?: components["schemas"]["WaitingOn"] | null;
         };
         /** @enum {string} */
         ThreadAccess: "supervised" | "full";
@@ -4842,6 +4952,21 @@ export interface components {
             conversation_id: number;
             /** @description Pi Durable's entry record: `id`, `kind`, `data`, `model` (messages). */
             entry: Record<string, never>;
+        };
+        /** @description A thread a search found (§15.5): by its title, or by a message. */
+        ThreadMatch: {
+            /**
+             * Format: int64
+             * @description The newest message that has them, if one does.
+             */
+            entry?: number | null;
+            /** @description Some of its text around the words, on one line. */
+            excerpt?: string | null;
+            role?: components["schemas"]["SpeakerRole"] | null;
+            /** Format: uuid */
+            thread: string;
+            /** @description The title has the words. */
+            title: boolean;
         };
         /** @description `GET /v1/threads/{id}/mcp/tools`. */
         ThreadMcpTools: {
@@ -4913,6 +5038,33 @@ export interface components {
             /** @description One line, at most 200 characters. */
             title?: string | null;
         };
+        /**
+         * @description What `PATCH /v1/threads/{id}/state` changes of your state of a thread
+         *     (§14.13); what's left out stays as it is.
+         */
+        UpdateThreadState: {
+            /** @description Let being inactive settle it (the default), or not. */
+            auto_settle?: boolean | null;
+            /** Format: int64 */
+            pin_order?: number | null;
+            /**
+             * @description Pin it (after your other pins, unless `pin_order` says where), or
+             *     unpin it.
+             */
+            pinned?: boolean | null;
+            /**
+             * @description Seen up to its newest entry, which also ends a passed snooze's
+             *     "woke"; or `false`, unread again.
+             */
+            seen?: boolean | null;
+            /** @description Settle it, which wakes it; or un-settle it. */
+            settled?: boolean | null;
+            /**
+             * Format: date-time
+             * @description Snooze it until then, which un-settles it; `null` wakes it.
+             */
+            snoozed_until?: string | null;
+        };
         UsageEntry: {
             /** Format: uuid */
             account: string;
@@ -4946,6 +5098,8 @@ export interface components {
             git_sha?: string | null;
             version: string;
         };
+        /** @enum {string} */
+        WaitingOn: "approval" | "question";
         WebLogin: {
             /** @description What a signed-in device approves, e.g. `KQ7-4MZ`. */
             code: string;
@@ -10637,6 +10791,8 @@ export interface operations {
                 project: string;
                 /** @description Include archived threads. */
                 archived?: boolean;
+                /** @description Only archived threads. */
+                archived_only?: boolean;
                 /** @description At most this many, newest first (default 100, at most 500). */
                 limit?: number;
             };
@@ -10748,6 +10904,48 @@ export interface operations {
                 };
             };
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    search_threads: {
+        parameters: {
+            query: {
+                project: string;
+                /** @description The words, as they're written; case doesn't matter. 2 to 200 characters. */
+                q: string;
+                /** @description At most this many threads (default 50, at most 100). */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadMatch"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too short or too long */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -11592,6 +11790,39 @@ export interface operations {
             };
         };
     };
+    update_thread_state: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateThreadState"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Thread"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     steer_thread: {
         parameters: {
             query?: never;
@@ -11710,6 +11941,52 @@ export interface operations {
             };
             /** @description No such thread, or archived */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    unarchive_thread: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadDetail"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not archived */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -163,8 +163,8 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect(fake.executions).toBe(0);
     const approval = waiting.pending_approvals[0]!;
     expect(approval).toMatchObject({ tool: "bash", summary: `${box.id}$ rm -rf build`, status: "pending" });
-    const [stored] = await db.sql<{ status: string }[]>`select status from pi.threads where thread_id = ${thread}`;
-    expect(stored!.status).toBe("waiting");
+    const [stored] = await db.sql<{ status: string; waiting_on: string }[]>`select status, waiting_on from pi.threads where thread_id = ${thread}`;
+    expect(stored).toEqual({ status: "waiting", waiting_on: "approval" });
 
     await h.decide(thread, approval.id, { decision: "approved", decided_by: "user:alice" });
     await settled(h, thread);
@@ -177,6 +177,16 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
       "pi.tool-result",
       "pi.assistant",
     ]);
+  });
+
+  it("takes an archived thread out of the archive, idle", async () => {
+    const thread = crypto.randomUUID();
+    const h = host(new FakeAnastrod(), new Map());
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full" });
+    expect((await h.archive(thread)).status).toBe("archived");
+    expect((await h.unarchive(thread)).status).toBe("idle");
+    const [stored] = await db.sql<{ status: string }[]>`select status from pi.threads where thread_id = ${thread}`;
+    expect(stored!.status).toBe("idle");
   });
 
   it("declines a pending approval when a person steers, with the message as the reason", async () => {
@@ -260,8 +270,8 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     const q = waiting.pending_questions[0]!;
     expect(q).toMatchObject({ status: "pending", questions: [{ header: "Database", multi_select: false }, { multi_select: true }] });
     expect(q.questions[0]!.options[0]).toEqual({ label: "Postgres", description: "What the rest of the cluster runs" });
-    const [stored] = await db.sql<{ status: string }[]>`select status from pi.threads where thread_id = ${thread}`;
-    expect(stored!.status).toBe("waiting");
+    const [stored] = await db.sql<{ status: string; waiting_on: string }[]>`select status, waiting_on from pi.threads where thread_id = ${thread}`;
+    expect(stored).toEqual({ status: "waiting", waiting_on: "question" });
 
     // Each question needs an answer, and one that takes one answer takes no more.
     await expect(h.answer(thread, q.id, { answers: [["Postgres"]], answered_by: "user:alice" })).rejects.toMatchObject({ status: 400 });

@@ -52,7 +52,10 @@ pub enum ThreadCmd {
         all: bool,
     },
     /// Give it a new title.
-    Rename { thread: Uuid, title: String },
+    Rename {
+        thread: Uuid,
+        title: String,
+    },
     /// Switch it between supervised and full access: its next tool call
     /// goes by the new mode.
     Access {
@@ -62,7 +65,10 @@ pub enum ThreadCmd {
     },
     /// Send a message: it starts work if the thread is idle, and runs after
     /// the current work otherwise.
-    Send { thread: Uuid, message: String },
+    Send {
+        thread: Uuid,
+        message: String,
+    },
     /// Steer the running work (§14.6).
     Steer {
         thread: Uuid,
@@ -107,11 +113,17 @@ pub enum ThreadCmd {
         remember: bool,
     },
     /// Stop the current work and withdraw what was queued.
-    Abort { thread: Uuid },
+    Abort {
+        thread: Uuid,
+    },
     /// Continue a run that ended without an answer.
-    Retry { thread: Uuid },
+    Retry {
+        thread: Uuid,
+    },
     /// Archive it: its work stops and its tokens are revoked.
-    Archive { thread: Uuid },
+    Archive {
+        thread: Uuid,
+    },
     /// Delete it for good: its work stops, its machines are detached (and
     /// keep running) and its log goes. Threads forked from it stay.
     Delete {
@@ -121,7 +133,37 @@ pub enum ThreadCmd {
         destroy_machines: bool,
     },
     /// Take it over: from now on it acts as you.
-    Takeover { thread: Uuid },
+    Takeover {
+        thread: Uuid,
+    },
+    /// Take it out of the archive.
+    Unarchive {
+        thread: Uuid,
+    },
+    /// Pin it to the top of your list (yours alone, as the rest down to `wake`).
+    Pin {
+        thread: Uuid,
+    },
+    Unpin {
+        thread: Uuid,
+    },
+    /// Settle it: out of your way until its next activity.
+    Settle {
+        thread: Uuid,
+    },
+    Unsettle {
+        thread: Uuid,
+    },
+    /// Snooze it for a while, e.g. `3h` or `2days`.
+    Snooze {
+        thread: Uuid,
+        #[arg(value_parser = humantime::parse_duration)]
+        r#for: Duration,
+    },
+    /// End its snooze now.
+    Wake {
+        thread: Uuid,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -267,6 +309,37 @@ async fn stop(session: &Session, thread: Uuid, op: &str) -> anyhow::Result<()> {
         )
         .await?;
     println!("{}", status(d.thread.status));
+    Ok(())
+}
+
+/// Change your state of the thread, and say what it is now.
+async fn mark(session: &Session, thread: Uuid, change: Value) -> anyhow::Result<()> {
+    let t: Thread = session
+        .call(
+            None,
+            Method::PATCH,
+            &format!("/v1/threads/{thread}/state"),
+            Some(&change),
+        )
+        .await?;
+    let mut said = Vec::new();
+    if t.pinned {
+        said.push("pinned".to_owned());
+    }
+    if t.settled_at.is_some() {
+        said.push("settled".to_owned());
+    }
+    if let Some(until) = t.snoozed_until {
+        said.push(format!("snoozed until {}", until.format(&Rfc3339)?));
+    }
+    println!(
+        "{}",
+        if said.is_empty() {
+            "active".to_owned()
+        } else {
+            said.join(", ")
+        }
+    );
     Ok(())
 }
 
@@ -610,6 +683,25 @@ pub async fn run(session: &Session, cmd: ThreadCmd) -> anyhow::Result<ExitCode> 
                 )
                 .await?;
             println!("acting as {}", t.acting_as);
+        }
+        ThreadCmd::Unarchive { thread } => stop(session, thread, "unarchive").await?,
+        ThreadCmd::Pin { thread } => mark(session, thread, json!({ "pinned": true })).await?,
+        ThreadCmd::Unpin { thread } => mark(session, thread, json!({ "pinned": false })).await?,
+        ThreadCmd::Settle { thread } => mark(session, thread, json!({ "settled": true })).await?,
+        ThreadCmd::Unsettle { thread } => {
+            mark(session, thread, json!({ "settled": false })).await?
+        }
+        ThreadCmd::Snooze { thread, r#for } => {
+            let until = time::OffsetDateTime::now_utc() + r#for;
+            mark(
+                session,
+                thread,
+                json!({ "snoozed_until": until.format(&Rfc3339)? }),
+            )
+            .await?
+        }
+        ThreadCmd::Wake { thread } => {
+            mark(session, thread, json!({ "snoozed_until": null })).await?
         }
     }
     Ok(ExitCode::SUCCESS)

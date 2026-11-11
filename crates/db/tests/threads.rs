@@ -161,8 +161,19 @@ async fn thread_tokens_act_as_the_user_while_they_may_edit(pool: PgPool) {
     assert!(!threads::archive(&db, t.id, owner).await.unwrap());
     assert_eq!(threads::identify_token(&db, &token).await.unwrap(), None);
     assert_eq!(threads::mint_token(&db, t.id).await.unwrap(), None);
-    assert!(threads::list(&db, p, false, 10).await.unwrap().is_empty());
-    assert_eq!(threads::list(&db, p, true, 10).await.unwrap().len(), 1);
+    assert!(
+        threads::list(&db, p, threads::Listed::Active, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        threads::list(&db, p, threads::Listed::All, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]

@@ -666,6 +666,10 @@ when { principal is User || principal is ServiceAccount };
 permit (principal, action == Action::"rollback_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("search_threads:project:viewer")
+permit (principal, action == Action::"search_threads", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
 @id("send_message:project:editor")
 permit (principal, action == Action::"send_message", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -770,6 +774,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"thread_events", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
+@id("unarchive_thread:project:editor")
+permit (principal, action == Action::"unarchive_thread", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("unbind_secret:project:owner")
 permit (principal, action == Action::"unbind_secret", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
@@ -800,6 +808,10 @@ when { (principal is User || principal is ServiceAccount) && resource has org_me
 @id("update_thread:project:editor")
 permit (principal, action == Action::"update_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("update_thread_state:project:viewer")
+permit (principal, action == Action::"update_thread_state", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
 @id("version:public")
 permit (principal, action == Action::"version", resource);

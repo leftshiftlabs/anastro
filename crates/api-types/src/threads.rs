@@ -51,6 +51,107 @@ pub struct Thread {
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339::option")]
     pub archived_at: Option<OffsetDateTime>,
+    /// What a `waiting` thread waits on.
+    pub waiting_on: Option<WaitingOn>,
+    /// When it last started or stopped working (its latest reply), or was
+    /// created.
+    #[serde(with = "time::serde::rfc3339")]
+    pub last_activity_at: OffsetDateTime,
+    /// The newest entry on its current branch.
+    pub latest_entry: Option<i64>,
+    /// Yours, as the rest down to `unread` (§14.13): pinned to the top of
+    /// your list.
+    pub pinned: bool,
+    /// Where among your pins, lowest first.
+    pub pin_order: Option<i64>,
+    /// When you settled it, until its next activity.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub settled_at: Option<OffsetDateTime>,
+    /// When you un-settled it, until its next activity: meanwhile it isn't
+    /// settled for being inactive.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub unsettled_at: Option<OffsetDateTime>,
+    /// Snoozed until then; once passed, it "woke" until you look at it.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub snoozed_until: Option<OffsetDateTime>,
+    /// Off: being inactive never settles it.
+    pub auto_settle: bool,
+    /// It has entries newer than the ones you saw.
+    pub unread: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitingOn {
+    Approval,
+    Question,
+}
+
+/// What `PATCH /v1/threads/{id}/state` changes of your state of a thread
+/// (§14.13); what's left out stays as it is.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct UpdateThreadState {
+    /// Pin it (after your other pins, unless `pin_order` says where), or
+    /// unpin it.
+    pub pinned: Option<bool>,
+    pub pin_order: Option<i64>,
+    /// Settle it, which wakes it; or un-settle it.
+    pub settled: Option<bool>,
+    /// Snooze it until then, which un-settles it; `null` wakes it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option_time"
+    )]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub snoozed_until: Option<Option<OffsetDateTime>>,
+    /// Let being inactive settle it (the default), or not.
+    pub auto_settle: Option<bool>,
+    /// Seen up to its newest entry, which also ends a passed snooze's
+    /// "woke"; or `false`, unread again.
+    pub seen: Option<bool>,
+}
+
+/// A field that may be left out, `null`, or an RFC 3339 time.
+mod double_option_time {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use time::OffsetDateTime;
+
+    pub fn serialize<S: Serializer>(
+        v: &Option<Option<OffsetDateTime>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        time::serde::rfc3339::option::serialize(&v.flatten(), s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<Option<OffsetDateTime>>, D::Error> {
+        #[derive(Deserialize)]
+        struct W(#[serde(with = "time::serde::rfc3339::option")] Option<OffsetDateTime>);
+        Ok(Some(W::deserialize(d)?.0))
+    }
+}
+
+/// Who said what a search found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeakerRole {
+    User,
+    Assistant,
+}
+
+/// A thread a search found (§15.5): by its title, or by a message.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ThreadMatch {
+    pub thread: Uuid,
+    /// The title has the words.
+    pub title: bool,
+    /// The newest message that has them, if one does.
+    pub entry: Option<i64>,
+    pub role: Option<SpeakerRole>,
+    /// Some of its text around the words, on one line.
+    pub excerpt: Option<String>,
 }
 
 /// A thread with its live state.

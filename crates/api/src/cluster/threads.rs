@@ -7,6 +7,8 @@
 //! owner to add allow rules. Threads are steered by people: thread tokens
 //! can't call these.
 
+use std::collections::HashMap;
+
 use anastro_agents_client as agents;
 use anastro_api_types::Problem;
 use anastro_api_types::inference::Effort;
@@ -14,9 +16,10 @@ use anastro_api_types::threads::{
     AnswerQuestion, Approval, ApprovalStatus, Attachment, AttachmentName, Branch, CompactThread,
     CreateThread, DecideApproval, Decision, DeletedThread, EditQueued, Fork, Forked, MachineAction,
     MachineAtEntry, Question, QuestionItem, QuestionOption, QuestionStatus, QueuedMessage,
-    Rollback, RolledBack, SendMessage, Steer, SteerMode, Submitted, Thread, ThreadAccess,
-    ThreadDefaults, ThreadDetail, ThreadEntries, ThreadEntry, ThreadStatus, ThreadToken,
-    ThreadUsage, TodoStatus, TodoStep, Todos, UpdateThread,
+    Rollback, RolledBack, SendMessage, SpeakerRole, Steer, SteerMode, Submitted, Thread,
+    ThreadAccess, ThreadDefaults, ThreadDetail, ThreadEntries, ThreadEntry, ThreadMatch,
+    ThreadStatus, ThreadToken, ThreadUsage, TodoStatus, TodoStep, Todos, UpdateThread,
+    UpdateThreadState, WaitingOn,
 };
 use anastro_db::machines as db_machines;
 use anastro_db::threads::{self as db_threads, NewThread};
@@ -43,8 +46,11 @@ pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(create_thread, list_threads))
         .routes(routes!(thread_defaults))
+        .routes(routes!(search_threads))
         .routes(routes!(get_thread, update_thread, delete_thread))
+        .routes(routes!(update_thread_state))
         .routes(routes!(archive_thread))
+        .routes(routes!(unarchive_thread))
         .routes(routes!(send_message))
         .routes(routes!(steer_thread))
         .routes(routes!(withdraw_queued, edit_queued))
@@ -357,7 +363,51 @@ fn thread(t: &db_threads::Thread, live: Option<&str>) -> Thread {
         forked_at_entry: t.forked_at_entry,
         created_at: t.created_at,
         archived_at: t.archived_at,
+        waiting_on: match t.waiting_on.as_deref() {
+            Some("approval") => Some(WaitingOn::Approval),
+            Some("question") => Some(WaitingOn::Question),
+            _ => None,
+        },
+        last_activity_at: t.last_activity_at,
+        latest_entry: t.latest_entry,
+        pinned: false,
+        pin_order: None,
+        settled_at: None,
+        unsettled_at: None,
+        snoozed_until: None,
+        auto_settle: true,
+        unread: false,
     }
+}
+
+/// The thread as the person with this state of it sees it (§14.13): a
+/// settle or un-settle holds until the thread's next activity.
+fn with_state(t: Thread, s: &db_threads::UserState) -> Thread {
+    let since = |at: Option<OffsetDateTime>| at.filter(|at| *at >= t.last_activity_at);
+    Thread {
+        pinned: s.pinned_at.is_some(),
+        pin_order: s.pin_order.filter(|_| s.pinned_at.is_some()),
+        settled_at: since(s.settled_at),
+        unsettled_at: since(s.unsettled_at),
+        snoozed_until: s.snoozed_until,
+        auto_settle: s.auto_settle,
+        unread: s
+            .last_seen_entry
+            .is_some_and(|seen| t.latest_entry.is_some_and(|l| l > seen)),
+        ..t
+    }
+}
+
+/// `user`'s state of the thread, or the default.
+async fn state_of(
+    state: &AppState,
+    user: Uuid,
+    thread: Uuid,
+) -> Result<db_threads::UserState, ApiError> {
+    Ok(db_threads::user_states(db(state)?, user, &[thread])
+        .await?
+        .pop()
+        .unwrap_or_else(|| db_threads::UserState::none(thread)))
 }
 
 fn approval(a: agents::Approval) -> Approval {
@@ -420,7 +470,16 @@ fn live_status(s: agents::ThreadStateStatus) -> &'static str {
 fn detail(t: &db_threads::Thread, s: Option<agents::ThreadState>) -> ThreadDetail {
     match s {
         Some(s) => ThreadDetail {
-            thread: thread(t, Some(live_status(s.status))),
+            thread: Thread {
+                waiting_on: if !s.pending_approvals.is_empty() {
+                    Some(WaitingOn::Approval)
+                } else if !s.pending_questions.is_empty() {
+                    Some(WaitingOn::Question)
+                } else {
+                    None
+                },
+                ..thread(t, Some(live_status(s.status)))
+            },
             todos: s.todos.map(|d| Todos {
                 explanation: d.explanation,
                 steps: d
@@ -680,11 +739,14 @@ struct ListQuery {
     /// Include archived threads.
     #[serde(default)]
     archived: bool,
+    /// Only archived threads.
+    #[serde(default)]
+    archived_only: bool,
     /// At most this many, newest first (default 100, at most 500).
     limit: Option<i64>,
 }
 
-/// A project's threads, newest first.
+/// A project's threads, newest first, each with your state of it (§14.13).
 #[utoipa::path(
     get,
     path = "/v1/threads",
@@ -702,11 +764,180 @@ async fn list_threads(
     Extension(principal): Extension<Principal>,
     Query(q): Query<ListQuery>,
 ) -> Result<Json<Vec<Thread>>, ApiError> {
-    person(&principal)?;
+    let user = person(&principal)?;
     let db = db(&state)?;
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
-    let list = db_threads::list(db, q.project, q.archived, limit).await?;
-    Ok(Json(list.iter().map(|t| thread(t, None)).collect()))
+    let listed = match (q.archived_only, q.archived) {
+        (true, _) => db_threads::Listed::Archived,
+        (false, true) => db_threads::Listed::All,
+        (false, false) => db_threads::Listed::Active,
+    };
+    let list = db_threads::list(db, q.project, listed, limit).await?;
+    let ids: Vec<Uuid> = list.iter().map(|t| t.id).collect();
+    let states: HashMap<Uuid, db_threads::UserState> = db_threads::user_states(db, user, &ids)
+        .await?
+        .into_iter()
+        .map(|s| (s.thread_id, s))
+        .collect();
+    Ok(Json(
+        list.iter()
+            .map(|t| match states.get(&t.id) {
+                Some(s) => with_state(thread(t, None), s),
+                None => thread(t, None),
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct SearchQuery {
+    project: Uuid,
+    /// The words, as they're written; case doesn't matter. 2 to 200 characters.
+    q: String,
+    /// At most this many threads (default 50, at most 100).
+    limit: Option<usize>,
+}
+
+/// How much of a message an excerpt shows before and after the words.
+const EXCERPT_BEFORE: usize = 40;
+const EXCERPT_AFTER: usize = 100;
+
+/// A message entry's text and who said it: what you wrote, or the agent's
+/// answer without its thinking and tool calls.
+fn spoken(record: &str) -> Option<(SpeakerRole, String)> {
+    let e: serde_json::Value = serde_json::from_str(record).ok()?;
+    let role = match e["kind"].as_str()? {
+        "pi.user" => SpeakerRole::User,
+        "pi.assistant" => SpeakerRole::Assistant,
+        _ => return None,
+    };
+    let mut text = String::new();
+    for m in e["model"].as_array()? {
+        match &m["content"] {
+            serde_json::Value::String(s) => text.push_str(s),
+            serde_json::Value::Array(parts) => {
+                for p in parts.iter().filter(|p| p["type"] == "text") {
+                    text.push_str(p["text"].as_str().unwrap_or(""));
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((role, text))
+}
+
+/// Where `q` first occurs in `text`, ignoring case, as a byte range of `text`.
+fn find_folded(text: &str, q: &str) -> Option<(usize, usize)> {
+    let needle: Vec<char> = q.chars().flat_map(char::to_lowercase).collect();
+    // Each lowercased char, with the byte range of the char it came from.
+    let folded: Vec<(char, usize, usize)> = text
+        .char_indices()
+        .flat_map(|(i, c)| c.to_lowercase().map(move |l| (l, i, i + c.len_utf8())))
+        .collect();
+    if needle.is_empty() || needle.len() > folded.len() {
+        return None;
+    }
+    (0..=folded.len() - needle.len()).find_map(|at| {
+        let window = &folded[at..at + needle.len()];
+        window
+            .iter()
+            .map(|w| w.0)
+            .eq(needle.iter().copied())
+            .then(|| (window[0].1, window[needle.len() - 1].2))
+    })
+}
+
+/// Some of `text` around `q`, on one line, or `None` if it isn't there.
+fn excerpt(text: &str, q: &str) -> Option<String> {
+    let (start, end) = find_folded(text, q)?;
+    let head: Vec<char> = text[..start].chars().collect();
+    let tail: Vec<char> = text[end..].chars().collect();
+    let from = head.len().saturating_sub(EXCERPT_BEFORE);
+    let to = tail.len().min(EXCERPT_AFTER);
+    let mut out = String::new();
+    if from > 0 {
+        out.push('…');
+    }
+    out.extend(&head[from..]);
+    out.push_str(&text[start..end]);
+    out.extend(&tail[..to]);
+    if to < tail.len() {
+        out.push('…');
+    }
+    Some(out.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// Search a project's threads that aren't archived (§15.5): titles, and the
+/// messages on each thread's current branch, yours and the agent's. One
+/// match a thread: the title first, else its newest message with the words.
+/// Bounded: the newest few hundred messages that might match are read.
+#[utoipa::path(
+    get,
+    path = "/v1/threads/search",
+    tag = "threads",
+    operation_id = "search_threads",
+    extensions(
+        ("x-roles" = json!(["project:viewer"])),
+        ("x-resource" = json!({ "kind": "project", "query": "project" })),
+    ),
+    params(SearchQuery),
+    responses(
+        (status = 200, body = Vec<ThreadMatch>),
+        (status = 404, body = Problem),
+        (status = 422, description = "Too short or too long", body = Problem),
+    )
+)]
+async fn search_threads(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Query(q): Query<SearchQuery>,
+) -> Result<Json<Vec<ThreadMatch>>, ApiError> {
+    person(&principal)?;
+    let words = q.q.trim();
+    let n = words.chars().count();
+    if !(2..=200).contains(&n) {
+        return Err(unprocessable("search for 2 to 200 characters"));
+    }
+    let limit = q.limit.unwrap_or(50).clamp(1, 100);
+    let mut out: Vec<ThreadMatch> = Vec::new();
+    let mut at: HashMap<Uuid, usize> = HashMap::new();
+    for found in db_threads::search(db(&state)?, q.project, words).await? {
+        let message = found.entry.as_ref().and_then(|(id, record)| {
+            let (role, text) = spoken(record)?;
+            Some((*id, role, excerpt(&text, words)?))
+        });
+        match (at.get(&found.thread), found.entry.is_none(), message) {
+            (None, true, _) => {
+                at.insert(found.thread, out.len());
+                out.push(ThreadMatch {
+                    thread: found.thread,
+                    title: true,
+                    entry: None,
+                    role: None,
+                    excerpt: None,
+                });
+            }
+            (Some(&i), false, Some((entry, role, text))) if out[i].entry.is_none() => {
+                out[i].entry = Some(entry);
+                out[i].role = Some(role);
+                out[i].excerpt = Some(text);
+            }
+            (None, false, Some((entry, role, text))) => {
+                at.insert(found.thread, out.len());
+                out.push(ThreadMatch {
+                    thread: found.thread,
+                    title: false,
+                    entry: Some(entry),
+                    role: Some(role),
+                    excerpt: Some(text),
+                });
+            }
+            _ => {}
+        }
+    }
+    out.truncate(limit);
+    Ok(Json(out))
 }
 
 /// A thread with its live state: status, pending approvals, side branches.
@@ -727,7 +958,7 @@ async fn get_thread(
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ThreadDetail>, ApiError> {
-    let (t, ..) = thread_for(&state, &principal, id).await?;
+    let (t, user) = thread_for(&state, &principal, id).await?;
     // Without the sidecar, what Postgres last heard from it.
     let live = match &state.agents {
         Some(a) => a.client.thread_state(&id).await.ok(),
@@ -735,14 +966,17 @@ async fn get_thread(
     };
     let (requests, input_tokens, output_tokens, cached_tokens) =
         anastro_db::inference::thread_usage(db(&state)?, id).await?;
+    let mine = state_of(&state, user, id).await?;
+    let d = detail(&t, live);
     Ok(Json(ThreadDetail {
+        thread: with_state(d.thread, &mine),
         usage: Some(ThreadUsage {
             requests,
             input_tokens,
             output_tokens,
             cached_tokens,
         }),
-        ..detail(&t, live)
+        ..d
     }))
 }
 
@@ -848,6 +1082,49 @@ async fn update_thread(
     Ok(Json(detail(&t, live)))
 }
 
+/// Change your own state of a thread (§14.13): pin it, settle it, snooze it,
+/// mark it seen or unread. Anyone who may see the thread keeps their own;
+/// no one else's changes.
+#[utoipa::path(
+    patch,
+    path = "/v1/threads/{id}/state",
+    tag = "threads",
+    operation_id = "update_thread_state",
+    extensions(
+        ("x-roles" = json!(["project:viewer"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
+    params(("id" = Uuid, Path)),
+    request_body = UpdateThreadState,
+    responses((status = 200, body = Thread), (status = 404, body = Problem))
+)]
+async fn update_thread_state(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpdateThreadState>,
+) -> Result<Json<Thread>, ApiError> {
+    let (_, user) = thread_for(&state, &principal, id).await?;
+    let db = db(&state)?;
+    let mine = db_threads::set_user_state(
+        db,
+        user,
+        id,
+        &db_threads::StateChange {
+            pinned: req.pinned,
+            pin_order: req.pin_order,
+            settled: req.settled,
+            snoozed_until: req.snoozed_until,
+            auto_settle: req.auto_settle,
+            seen: req.seen,
+        },
+    )
+    .await?;
+    // Read after the change, so a settle compares with the activity it saw.
+    let t = db_threads::get(db, id).await?.expect("still there");
+    Ok(Json(with_state(thread(&t, None), &mine)))
+}
+
 /// Archive a thread: its work stops and its tokens are revoked (§14.2).
 #[utoipa::path(
     post,
@@ -877,6 +1154,49 @@ async fn archive_thread(
     let t = db_threads::get(db, id)
         .await?
         .expect("archived, not deleted");
+    Ok(Json(detail(&t, Some(live))))
+}
+
+/// Take a thread out of the archive (§14.2): it's idle, and its next message
+/// starts work again.
+#[utoipa::path(
+    post,
+    path = "/v1/threads/{id}/unarchive",
+    tag = "threads",
+    operation_id = "unarchive_thread",
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
+    params(("id" = Uuid, Path)),
+    responses(
+        (status = 200, body = ThreadDetail),
+        (status = 404, body = Problem),
+        (status = 409, description = "Not archived", body = Problem),
+        (status = 503, body = Problem),
+    )
+)]
+async fn unarchive_thread(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ThreadDetail>, ApiError> {
+    let (t, user) = thread_for(&state, &principal, id).await?;
+    if t.archived_at.is_none() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "the thread isn't archived",
+        ));
+    }
+    let db = db(&state)?;
+    // The sidecar first: until it's idle there, the thread stays archived here.
+    let live = sidecar(&state)?
+        .client
+        .unarchive(&id)
+        .await
+        .map_err(from_agents)?;
+    db_threads::unarchive(db, id, user).await?;
+    let t = db_threads::get(db, id).await?.expect("still there");
     Ok(Json(detail(&t, Some(live))))
 }
 
