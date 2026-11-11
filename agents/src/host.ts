@@ -818,11 +818,12 @@ export class Host {
     }
   }
 
-  /** Continue a run that ended without an answer (`/retry`). */
-  async retry(thread: string): Promise<{ submission_id: number }> {
+  /** Continue a run that ended without an answer (`/retry`), first taking what apid configures it with now. */
+  async retry(thread: string, settings: Settings = {}): Promise<{ submission_id: number }> {
     const { session, row } = await this.sessionOf(thread);
     this.notArchived(row);
     const conversation = await this.conversation(session, row);
+    await this.configure(session, row, conversation, settings);
     try {
       const submission = await conversation.submit({ type: "continue" }, context);
       return { submission_id: submission.id };

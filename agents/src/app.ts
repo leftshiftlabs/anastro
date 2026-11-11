@@ -152,6 +152,15 @@ const Submit = z
   })
   .openapi("AgentsSubmit");
 
+const Retry = z
+  .object({
+    model: z.string().optional().openapi({ description: "Switch the thread to this model first" }),
+    context_window: settings.context_window,
+    dialect: settings.dialect,
+    account: settings.account,
+  })
+  .openapi("AgentsRetry");
+
 const Submitted = z.object({ submission_id: z.number().int() }).openapi("AgentsSubmitted");
 
 const Decision = z
@@ -299,7 +308,14 @@ const routes = {
     responses: { 200: json(State, "The thread's state"), ...errors },
   }),
   submit: postWith("/threads/{id}/submit", "submit", "Send or steer with a message (§14.6)", ThreadId, Submit, Submitted),
-  retry: post("/threads/{id}/retry", "retry", "Continue a run that ended without an answer", ThreadId, Submitted),
+  retry: postWith(
+    "/threads/{id}/retry",
+    "retry",
+    "Continue a run that ended without an answer, with the thread's current settings",
+    ThreadId,
+    Retry,
+    Submitted,
+  ),
   abort: post("/threads/{id}/abort", "abort", "Stop the current work and withdraw queued input", ThreadId, State),
   archive: post("/threads/{id}/archive", "archive", "Stop the thread for good", ThreadId, State),
   delete: createRoute({
@@ -471,7 +487,12 @@ export function createApp(host?: Host, commands?: Commands) {
     return c.json(r, 200);
   });
   app.openapi(routes.retry, async (c) =>
-    c.json((await dispatch.dispatch({ op: "retry", thread: c.req.valid("param").id })) as { submission_id: number }, 200),
+    c.json(
+      (await dispatch.dispatch({ op: "retry", thread: c.req.valid("param").id, args: c.req.valid("json") })) as {
+        submission_id: number;
+      },
+      200,
+    ),
   );
   app.openapi(routes.abort, async (c) =>
     c.json(stateOut((await dispatch.dispatch({ op: "abort", thread: c.req.valid("param").id })) as ThreadState), 200),

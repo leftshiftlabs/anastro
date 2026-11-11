@@ -525,6 +525,28 @@
           "mode"
         ]
       },
+      "AgentsRetry": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "type": "string",
+            "description": "Switch the thread to this model first"
+          },
+          "context_window": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "description": "The model's context window, when apid knows it"
+          },
+          "dialect": {
+            "$ref": "#/components/schemas/AgentsDialect"
+          },
+          "account": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The org account that serves the model, when apid knows it"
+          }
+        }
+      },
       "AgentsCompact": {
         "type": "object",
         "properties": {
@@ -1079,7 +1101,7 @@
     "/threads/{id}/retry": {
       "post": {
         "operationId": "retry",
-        "summary": "Continue a run that ended without an answer",
+        "summary": "Continue a run that ended without an answer, with the thread's current settings",
         "tags": [
           "threads"
         ],
@@ -1094,6 +1116,16 @@
             "in": "path"
           }
         ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentsRetry"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "OK",

@@ -1462,6 +1462,13 @@ async fn recording_sidecar() -> (String, Calls) {
                 Json(json!({ "submission_id": 1 }))
             }),
         )
+        .route(
+            "/threads/{id}/retry",
+            post(|State(c): State<Calls>, Json(b): Json<Value>| async move {
+                c.lock().unwrap().push(("retry".into(), b));
+                Json(json!({ "submission_id": 2 }))
+            }),
+        )
         .with_state(calls.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1542,6 +1549,14 @@ async fn threads_call_each_model_on_the_dialect_its_account_takes(pool: PgPool) 
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let early = body["thread"]["id"].as_str().unwrap().to_owned();
+    let (status, body) = call(
+        "/v1/threads".into(),
+        owner.key,
+        json!({ "project": project, "title": "failed early" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let failed = body["thread"]["id"].as_str().unwrap().to_owned();
     let created = &sent("create")[0];
     assert!(
         ["model", "dialect", "account"]
@@ -1599,7 +1614,7 @@ async fn threads_call_each_model_on_the_dialect_its_account_takes(pool: PgPool) 
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["thread"]["model"], "gpt-5.5");
     let thread = body["thread"]["id"].as_str().unwrap().to_owned();
-    let created = &sent("create")[1];
+    let created = &sent("create")[2];
     assert_eq!(
         [
             &created["model"],
@@ -1627,6 +1642,29 @@ async fn threads_call_each_model_on_the_dialect_its_account_takes(pool: PgPool) 
         [&s["model"], &s["dialect"], &s["account"]],
         [&json!("gpt-5.5"), &json!("responses"), &json!(codex)]
     );
+    // So does Retry, for one whose run failed before there was.
+    let (status, body) = call(format!("/v1/threads/{failed}/retry"), owner.key, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let r = &sent("retry")[0];
+    assert_eq!(
+        [
+            &r["model"],
+            &r["dialect"],
+            &r["account"],
+            &r["context_window"]
+        ],
+        [
+            &json!("gpt-5.5"),
+            &json!("responses"),
+            &json!(codex),
+            &json!(272000)
+        ]
+    );
+    let t = anastro_db::threads::get(&db, failed.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(t.model.as_deref(), Some("gpt-5.5"));
 
     // With a Claude key too, the model picks its account.
     let (status, body) = c
@@ -1661,6 +1699,15 @@ async fn threads_call_each_model_on_the_dialect_its_account_takes(pool: PgPool) 
             &submits[2]["account"]
         ],
         [&json!("gpt-test"), &json!("messages"), &json!(claude)]
+    );
+    // Retry keeps the thread's model and calls it on its account's dialect.
+    let (status, body) = call(format!("/v1/threads/{thread}/retry"), owner.key, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let r = &sent("retry")[1];
+    assert!(r.get("model").is_none(), "{r}");
+    assert_eq!(
+        [&r["dialect"], &r["account"]],
+        [&json!("messages"), &json!(claude)]
     );
 
     // The Messages endpoint takes a thread's token as `x-api-key`, as Anthropic SDKs send it.

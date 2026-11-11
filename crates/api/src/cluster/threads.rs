@@ -1032,6 +1032,26 @@ async fn steer_thread(
     submit(&state, id, message, req.mode).await
 }
 
+/// The model a thread switches to (or, without one, the org's default it
+/// takes), and where its calls go for the model it switches to or has.
+async fn settings(
+    state: &AppState,
+    id: Uuid,
+    mut model: Option<String>,
+) -> Result<(Option<String>, Option<Serving>), ApiError> {
+    let mut serves = None;
+    if state.inference.is_some()
+        && let Some(t) = db_threads::get(db(state)?, id).await?
+    {
+        let current = model.clone().or(t.model);
+        serves = serving(state, t.project_id, current.as_deref()).await;
+        if current.is_none() {
+            model = serves.as_ref().map(|s| s.model.clone());
+        }
+    }
+    Ok((model, serves))
+}
+
 /// A message as checked for the sidecar.
 struct Message {
     text: String,
@@ -1049,19 +1069,7 @@ async fn submit(
     message: Message,
     mode: SteerMode,
 ) -> Result<Json<Submitted>, ApiError> {
-    // Where its calls go, for the model it switches to or has; a thread
-    // without one takes the org's default.
-    let mut model = message.model;
-    let mut serves = None;
-    if state.inference.is_some()
-        && let Some(t) = db_threads::get(db(state)?, id).await?
-    {
-        let current = model.clone().or(t.model);
-        serves = serving(state, t.project_id, current.as_deref()).await;
-        if current.is_none() {
-            model = serves.as_ref().map(|s| s.model.clone());
-        }
-    }
+    let (model, serves) = settings(state, id, message.model).await?;
     let r = sidecar(state)?
         .client
         .submit(
@@ -1600,11 +1608,25 @@ async fn retry_thread(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Submitted>, ApiError> {
     thread_for(&state, &principal, id).await?;
+    // With what a message would configure it with: a thread that failed for
+    // its account or dialect takes the current ones.
+    let (model, serves) = settings(&state, id, None).await?;
     let r = sidecar(&state)?
         .client
-        .retry(&id)
+        .retry(
+            &id,
+            &agents::Retry {
+                context_window: context_window(model.as_deref()),
+                dialect: serves.as_ref().map(|s| agents_dialect(s.dialect)),
+                account: serves.map(|s| s.account),
+                model: model.clone(),
+            },
+        )
         .await
         .map_err(from_agents)?;
+    if let Some(model) = &model {
+        db_threads::set_model(db(&state)?, id, model).await?;
+    }
     Ok(Json(Submitted {
         submission_id: r.submission_id,
     }))

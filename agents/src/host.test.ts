@@ -734,6 +734,55 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     }
   });
 
+  it("retries a failed run with the dialect and account apid names now", async () => {
+    const paths: { path: string; account: string | string[] | undefined }[] = [];
+    const sse = (events: Record<string, unknown>[]) => events.map((e) => `event: ${String(e.type)}\ndata: ${JSON.stringify(e)}\n\n`).join("");
+    const answer = sse([
+      { type: "response.created", response: { id: "resp_1", status: "in_progress" } },
+      { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", content: [], status: "in_progress" } },
+      { type: "response.output_text.delta", item_id: "msg_1", output_index: 0, content_index: 0, delta: "fixed" },
+      {
+        type: "response.output_item.done",
+        output_index: 0,
+        item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "fixed", annotations: [] }] },
+      },
+      { type: "response.completed", response: { id: "resp_1", status: "completed", usage: { input_tokens: 3, output_tokens: 1, total_tokens: 4 } } },
+    ]);
+    const server = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        const path = new URL(req.url ?? "/", "http://x").pathname;
+        paths.push({ path, account: req.headers["anastro-account"] });
+        if (path === "/v1/inference/responses") {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.end(answer);
+        } else {
+          res.writeHead(404, { "content-type": "application/problem+json" });
+          res.end(JSON.stringify({ title: "Not Found", status: 404, detail: "none of the org's inference accounts takes chat/completions requests" }));
+        }
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const thread = crypto.randomUUID();
+      const codex = "00000000-0000-7000-8000-0000000000c0";
+      const h = host(new FakeAnastrod(), new Map(), { provider: undefined, gateway: `http://127.0.0.1:${port}/v1/inference` });
+      // Created before apid knew the model's account: Chat Completions, which the org's account doesn't take.
+      await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "hi", model: "gpt-5.5" });
+      expect((await settled(h, thread)).status).toBe("failed");
+      expect(paths.at(-1)!.path).toBe("/v1/inference/chat/completions");
+
+      await h.retry(thread, { dialect: "responses", account: codex });
+      expect((await settled(h, thread)).status).toBe("idle");
+      expect(paths.at(-1)).toEqual({ path: "/v1/inference/responses", account: codex });
+      const [row] = await db.sql<{ dialect: string; account: string }[]>`select dialect, account from pi.threads where thread_id = ${thread}`;
+      expect(row).toEqual({ dialect: "responses", account: codex });
+    } finally {
+      server.close();
+    }
+  });
+
   it("compacts a thread's context on request, and before a message that asks for it", async () => {
     const thread = crypto.randomUUID();
     const h = host(
