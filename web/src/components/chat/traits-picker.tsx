@@ -6,7 +6,9 @@ import { BrainIcon, ChevronDownIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { capabilitiesOf, EFFORT_LABELS, type Effort, hasTraits, shownEffort, THINKING_ON, type Traits, traitsLabel } from "@/lib/traits";
 import { matches } from "@/lib/keybindings";
+import { useSettings } from "@/lib/settings";
 import { MOD, SHIFT } from "@/lib/shortcuts";
+import { EffortGlyph, effortGlyph } from "../effort-glyph";
 import { Badge } from "../ui/badge";
 import { Menu, MenuGroup, MenuGroupLabel, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -41,6 +43,7 @@ export function TraitsPicker({
   const open = openProp ?? own;
   const setOpen = onOpenChange ?? setOwn;
   const shown = hasTraits(caps);
+  const bars = useSettings((s) => s.effortDisplay) === "bars";
   useEffect(() => {
     if (!shown) return;
     const onKey = (e: KeyboardEvent) => {
@@ -55,6 +58,7 @@ export function TraitsPicker({
   if (!caps || !shown) return null;
   const label = traitsLabel(caps, traits);
   const effort = shownEffort(caps, traits.effort);
+  const glyph = bars && !caps.thinking_toggle && !traits.fast ? effortGlyph(caps.efforts, effort) : null;
   return (
     <Menu open={open} onOpenChange={setOpen}>
       <Tooltip>
@@ -72,7 +76,7 @@ export function TraitsPicker({
           }
         >
           <BrainIcon className="size-3.5 shrink-0" />
-          <span className="min-w-0 truncate">{label}</span>
+          {glyph ? <EffortGlyph {...glyph} /> : <span className="min-w-0 truncate">{label}</span>}
           <ChevronDownIcon className="size-3 shrink-0 opacity-70" />
         </TooltipTrigger>
         <TooltipPopup side="top">

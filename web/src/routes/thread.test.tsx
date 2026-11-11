@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { Approval, Question } from "@/api/types";
 import { useDrafts } from "@/lib/drafts";
+import { useSettings } from "@/lib/settings";
 import { drawerOf, useUi } from "@/lib/store";
 import * as terminals from "@/lib/terminals";
 import { FakeEventSource, fakeApi, machine, problem, renderApp, signedIn, thread } from "@/test/fake-api";
@@ -400,7 +401,8 @@ test("on a narrow screen the panel slides over the chat, and closes with Escape"
   expect(await screen.findByRole("complementary", { name: "Inspector" })).toBeInTheDocument();
 });
 
-describe("a run that ends with changes opens the Diff tab", () => {
+describe("a run that ends with changes opens the Diff tab, once Settings → Diff says to", () => {
+  beforeEach(() => useSettings.setState({ proactiveDiff: true }));
   const change = (path: string) => ({ path, change: "modified", kind: "file", content: true });
   async function run(files: number, during?: () => void) {
     const api = setup("running", [machine()], {

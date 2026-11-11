@@ -23,6 +23,7 @@ import { useDrafts } from "@/lib/drafts";
 import { notify } from "@/components/notices";
 import { useCurrent } from "@/lib/org";
 import { parsePromptLink } from "@/lib/prompt-links";
+import { useSettings } from "@/lib/settings";
 import { useUi } from "@/lib/store";
 import type { Traits } from "@/lib/traits";
 
@@ -163,11 +164,12 @@ function ProjectPicker({ project }: { project: Project }) {
 export function NewThread({ project }: { project: Project }) {
   const qc = useQueryClient();
   const navigate = useNavigate();
-  const [model, setModel] = useState<string | null>(null);
+  // Settings → Defaults, until you pick otherwise (T3 Code's default model and mode for new threads).
+  const [model, setModel] = useState<string | null>(() => useSettings.getState().defaultModel);
   const [traits, setTraits] = useState<Traits>({ effort: null, fast: false });
   // Until you pick one, the cluster's default, which a new thread gets without asking.
   const defaults = useQuery(threadDefaultsQuery);
-  const [access, setAccess] = useState<Access | null>(null);
+  const [access, setAccess] = useState<Access | null>(() => useSettings.getState().defaultAccess);
   const start = async (m: Message) => {
     const t = await call(
       api.POST("/v1/threads", {

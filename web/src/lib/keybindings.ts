@@ -124,7 +124,8 @@ export function shortcutOf(e: Pick<KeyboardEvent, "code" | "key" | "metaKey" | "
 
 /** Whether a key press is one of the command's shortcuts (and not a composing one). */
 export function matches(command: Command, e: KeyboardEvent): boolean {
-  if (e.isComposing) return false;
+  // A key being recorded in Settings → Keybindings is only that.
+  if (e.isComposing || (e.target instanceof Element && e.target.closest("[data-keybinding-capture]"))) return false;
   const s = shortcutOf(e);
   return s !== null && keysOf(command).includes(s);
 }

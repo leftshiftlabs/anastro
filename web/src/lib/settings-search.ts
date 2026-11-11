@@ -1,0 +1,111 @@
+// Settings search, as T3 Code's settingsSearch.ts (MIT; see THIRD_PARTY_NOTICES.md):
+// every setting by its title, its page and words for it; a result opens its
+// page at its row.
+
+export type SettingsPath =
+  | "/settings"
+  | "/settings/devices"
+  | "/settings/tokens"
+  | "/settings/appearance"
+  | "/settings/interface"
+  | "/settings/notifications"
+  | "/settings/defaults"
+  | "/settings/keybindings"
+  | "/settings/diff"
+  | "/settings/threads"
+  | "/settings/archived"
+  | "/settings/usage"
+  | "/settings/about"
+  | "/settings/members"
+  | "/settings/inference"
+  | "/settings/mcp"
+  | "/settings/secrets";
+
+export const SETTINGS_SECTION_LABELS: Record<SettingsPath, string> = {
+  "/settings": "Account",
+  "/settings/devices": "Devices & sessions",
+  "/settings/tokens": "API tokens",
+  "/settings/appearance": "Appearance",
+  "/settings/interface": "Interface",
+  "/settings/notifications": "Notifications",
+  "/settings/defaults": "Defaults",
+  "/settings/keybindings": "Keybindings",
+  "/settings/diff": "Diff",
+  "/settings/threads": "Threads",
+  "/settings/archived": "Archived threads",
+  "/settings/usage": "Usage",
+  "/settings/about": "About",
+  "/settings/members": "Members",
+  "/settings/inference": "Inference",
+  "/settings/mcp": "MCP servers",
+  "/settings/secrets": "Secrets",
+};
+
+export type SettingsSearchItem = { id: string; title: string; to: SettingsPath; terms?: string[] };
+
+export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
+  { id: "passkeys", title: "Passkeys", to: "/settings", terms: ["sign in", "webauthn", "security key"] },
+  { id: "identities", title: "Sign-in identities", to: "/settings", terms: ["oidc", "google", "github", "login"] },
+  { id: "approve-device", title: "Approve a device or browser", to: "/settings/devices", terms: ["code", "pair"] },
+  { id: "devices", title: "Devices", to: "/settings/devices", terms: ["anastroctl", "laptop"] },
+  { id: "sessions", title: "Browser sessions", to: "/settings/devices", terms: ["sign out", "browser"] },
+  { id: "api-tokens", title: "API tokens", to: "/settings/tokens", terms: ["token", "automation", "ci"] },
+  { id: "theme", title: "Theme", to: "/settings/appearance", terms: ["appearance", "dark", "light", "system", "mode", "color scheme"] },
+  { id: "contrast", title: "Contrast", to: "/settings/appearance", terms: ["accessibility", "borders", "text"] },
+  { id: "effort-display", title: "Effort display", to: "/settings/appearance", terms: ["reasoning", "bars", "thinking"] },
+  { id: "thread-details-items", title: "Thread details", to: "/settings/appearance", terms: ["card", "lineage", "usage", "context window", "changes"] },
+  { id: "interface-font", title: "Interface font", to: "/settings/appearance", terms: ["typography", "font family", "sans"] },
+  { id: "prompt-font", title: "Prompt font", to: "/settings/appearance", terms: ["typography", "composer", "font family"] },
+  { id: "code-font", title: "Code font", to: "/settings/appearance", terms: ["typography", "monospace", "font family", "diff"] },
+  { id: "terminal-font", title: "Terminal font", to: "/settings/appearance", terms: ["typography", "monospace", "font family", "xterm"] },
+  { id: "timestamp-format", title: "Timestamp format", to: "/settings/interface", terms: ["time", "clock", "12 hour", "24 hour"] },
+  { id: "chat-width", title: "Chat width", to: "/settings/interface", terms: ["wide", "full", "comfortable"] },
+  { id: "tool-calls", title: "Tool calls in chat", to: "/settings/interface", terms: ["work log", "hide"] },
+  { id: "word-wrap", title: "Wrap code lines", to: "/settings/interface", terms: ["word wrap", "code blocks"] },
+  { id: "math", title: "Render math", to: "/settings/interface", terms: ["latex", "katex"] },
+  { id: "send-shortcut", title: "Send shortcut", to: "/settings/interface", terms: ["enter", "composer"] },
+  { id: "follow-up", title: "Follow-up behavior", to: "/settings/interface", terms: ["steer", "queue"] },
+  { id: "diff-file-state", title: "Default diff file state", to: "/settings/interface", terms: ["collapsed", "expanded"] },
+  { id: "terminal-font-size", title: "Terminal font size", to: "/settings/interface", terms: ["xterm", "text size"] },
+  { id: "thread-notifications", title: "Thread notifications", to: "/settings/notifications", terms: ["desktop", "sound", "alert", "finished", "approval"] },
+  { id: "in-app-notifications", title: "In-app notifications", to: "/settings/notifications", terms: ["toast"] },
+  { id: "title-badge", title: "Tab title badge", to: "/settings/notifications", terms: ["count", "waiting", "favicon"] },
+  { id: "default-model", title: "Default model", to: "/settings/defaults", terms: ["new thread", "model"] },
+  { id: "default-access", title: "Default access mode", to: "/settings/defaults", terms: ["supervised", "full access", "permissions", "runtime mode"] },
+  { id: "keybindings", title: "Keybindings", to: "/settings/keybindings", terms: ["shortcuts", "keyboard", "hotkeys"] },
+  { id: "diff-layout", title: "Default diff layout", to: "/settings/diff", terms: ["split", "stacked", "unified"] },
+  { id: "diff-whitespace", title: "Hide whitespace changes", to: "/settings/diff", terms: ["whitespace", "ignore"] },
+  { id: "hide-test-files", title: "Hide test files", to: "/settings/diff", terms: ["tests", "fixtures", "mocks"] },
+  { id: "proactive-diff", title: "Open the diff when a turn changes files", to: "/settings/diff", terms: ["proactive", "panel", "automatically"] },
+  { id: "auto-settle", title: "Auto-settle inactive threads", to: "/settings/threads", terms: ["settle", "idle", "days"] },
+  { id: "archived-threads", title: "Archived threads", to: "/settings/archived", terms: ["unarchive", "restore"] },
+  { id: "usage", title: "Usage", to: "/settings/usage", terms: ["tokens", "requests", "cost", "spend"] },
+  { id: "app-version", title: "Version", to: "/settings/about", terms: ["about", "build"] },
+  { id: "open-source-licenses", title: "Open-source licenses", to: "/settings/about", terms: ["notices", "third party", "legal"] },
+  { id: "welcome", title: "Welcome", to: "/settings/about", terms: ["getting started", "onboarding"] },
+  { id: "members", title: "Members", to: "/settings/members", terms: ["invite", "roles", "people"] },
+  { id: "inference", title: "Inference accounts", to: "/settings/inference", terms: ["openai", "anthropic", "codex", "api key", "models"] },
+  { id: "mcp", title: "MCP servers", to: "/settings/mcp", terms: ["tools", "integrations"] },
+  { id: "secrets", title: "Secrets", to: "/settings/secrets", terms: ["bindings", "approvals", "vault", "1password"] },
+];
+
+const normalize = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
+
+/** The settings matching every word of `query`, best first (T3 Code's searchSettings). */
+export function searchSettings(query: string, items: readonly SettingsSearchItem[] = SETTINGS_SEARCH_ITEMS): SettingsSearchItem[] {
+  const q = normalize(query);
+  if (!q) return [];
+  const tokens = q.split(" ");
+  return items
+    .flatMap((item, index) => {
+      const title = normalize(item.title);
+      const fields = [title, normalize(SETTINGS_SECTION_LABELS[item.to]), ...(item.terms ?? []).map(normalize)];
+      if (!tokens.every((t) => fields.some((f) => f.includes(t)))) return [];
+      const phrase = fields.some((f) => f.includes(q));
+      const rank =
+        title === q ? 5 : title.startsWith(q) ? 4 : title.includes(q) ? 3 : tokens.every((t) => title.includes(t)) ? 2 : phrase ? 1 : 0;
+      return [{ item, index, rank }];
+    })
+    .sort((a, b) => b.rank - a.rank || a.index - b.index)
+    .map(({ item }) => item);
+}

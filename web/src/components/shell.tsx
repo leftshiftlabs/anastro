@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 import { threadQuery, threadsQuery } from "@/api/queries";
 import type { Thread } from "@/api/types";
 import { useCurrent } from "@/lib/org";
+import { useApplyAppearance } from "@/lib/appearance";
 import { matches, shortcutLabel } from "@/lib/keybindings";
 import { useUi } from "@/lib/store";
 import { undoLatest, useThreadSelection } from "@/lib/thread-actions";
@@ -136,6 +137,7 @@ function useMediaQuery(query: string) {
 export function Shell() {
   useAuthError();
   useInspectorShortcuts();
+  useApplyAppearance();
   useThreadShortcuts();
   const sidebar = useUi((s) => s.sidebar.open);
   const panel = useUi((s) => s.panel);

@@ -172,7 +172,8 @@ class Session {
   ) {
     this.host.className = "h-full w-full";
     parent.appendChild(this.host);
-    const mono = getComputedStyle(document.documentElement).getPropertyValue("--font-mono").trim();
+    const root = getComputedStyle(document.documentElement);
+    const mono = (root.getPropertyValue("--font-terminal") || root.getPropertyValue("--font-mono")).trim();
     this.term = new XTerm({
       fontFamily: mono || "ui-monospace, monospace",
       fontSize: useUi.getState().terminalFontSize,

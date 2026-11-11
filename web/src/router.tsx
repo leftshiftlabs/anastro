@@ -29,7 +29,10 @@ import {
   ThreadSettings,
   TokenSettings,
 } from "./routes/settings";
+import { AboutSettings, AppearanceSettings, DefaultsSettings, DiffSettings, KeybindingSettings, NotificationSettings } from "./routes/preferences";
+import { SecretSettings } from "./routes/secrets";
 import { SignIn, SignInFinish } from "./routes/sign-in";
+import { UsageSettings } from "./routes/usage";
 import { ThreadView } from "./routes/thread";
 
 type Context = { queryClient: QueryClient };
@@ -132,6 +135,14 @@ const settingsPages = [
   createRoute({ getParentRoute: () => settingsRoute, path: "/archived", component: ArchivedThreadSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/members", component: MemberSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/inference", component: InferenceSettings }),
+  createRoute({ getParentRoute: () => settingsRoute, path: "/appearance", component: AppearanceSettings }),
+  createRoute({ getParentRoute: () => settingsRoute, path: "/notifications", component: NotificationSettings }),
+  createRoute({ getParentRoute: () => settingsRoute, path: "/defaults", component: DefaultsSettings }),
+  createRoute({ getParentRoute: () => settingsRoute, path: "/keybindings", component: KeybindingSettings }),
+  createRoute({ getParentRoute: () => settingsRoute, path: "/diff", component: DiffSettings }),
+  createRoute({ getParentRoute: () => settingsRoute, path: "/usage", component: UsageSettings }),
+  createRoute({ getParentRoute: () => settingsRoute, path: "/about", component: AboutSettings }),
+  createRoute({ getParentRoute: () => settingsRoute, path: "/secrets", component: SecretSettings }),
   // Where an MCP server's authorization comes back to (§19.9), with how it went.
   createRoute({
     getParentRoute: () => settingsRoute,

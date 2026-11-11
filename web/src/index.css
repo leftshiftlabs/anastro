@@ -66,16 +66,16 @@
   --color-info: var(--info);
   --color-destructive-foreground: var(--destructive-foreground);
   --color-ring: var(--ring);
-  --color-input: var(--input);
-  --color-border: var(--border);
+  --color-input: var(--contrast-input);
+  --color-border: var(--contrast-border);
   --color-destructive: var(--destructive);
   --color-accent-foreground: var(--accent-foreground);
   --color-accent: var(--accent);
-  --color-muted-foreground: var(--muted-foreground);
+  --color-muted-foreground: var(--contrast-muted-foreground);
   --color-muted: var(--muted);
-  --color-placeholder: var(--muted-foreground);
-  --color-secondary-label: var(--muted-foreground);
-  --color-icon-muted: var(--muted-foreground);
+  --color-placeholder: var(--contrast-muted-foreground);
+  --color-secondary-label: var(--contrast-muted-foreground);
+  --color-icon-muted: var(--contrast-muted-foreground);
   --color-secondary-foreground: var(--secondary-foreground);
   --color-secondary: var(--secondary);
   --color-primary-foreground: var(--primary-foreground);
@@ -85,21 +85,21 @@
   --color-card-foreground: var(--card-foreground);
   --color-card: var(--card);
   --color-code: var(--code-background);
-  --color-foreground: var(--foreground);
+  --color-foreground: var(--contrast-foreground);
   --color-background: var(--background);
   --color-message: var(--message-surface);
-  --color-message-foreground: var(--foreground);
+  --color-message-foreground: var(--contrast-foreground);
   --color-message-action: var(--message-action);
   --color-message-action-foreground: var(--message-action-foreground);
   --color-message-action-hover: var(--message-action-hover);
   --color-sidebar: var(--sidebar);
-  --color-sidebar-foreground: var(--foreground);
-  --color-sidebar-muted-foreground: var(--muted-foreground);
+  --color-sidebar-foreground: var(--contrast-foreground);
+  --color-sidebar-muted-foreground: var(--contrast-muted-foreground);
   --color-sidebar-control-surface: var(--sidebar-control-surface);
   --color-sidebar-row-hover: var(--sidebar-row-hover);
   --color-sidebar-row-active: var(--sidebar-row-active);
   --color-sidebar-row-selected: var(--sidebar-row-selected);
-  --color-sidebar-border: var(--border);
+  --color-sidebar-border: var(--contrast-border);
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
@@ -228,14 +228,43 @@
   }
 }
 
-/* What T3 Code's primitives name through its contrast setting, which this app
-   doesn't have. */
+/* T3 Code's contrast setting (Settings → Appearance): below 100% text and
+   borders fade toward the background, above it they move toward black or
+   white; lib/appearance.ts sets the percentages. */
 :root {
-  --contrast-foreground: var(--foreground);
-  --contrast-muted-foreground: var(--muted-foreground);
-  --contrast-secondary-label: var(--muted-foreground);
-  --contrast-border: var(--border);
-  --contrast-input: var(--input);
+  --appearance-contrast-base: 100%;
+  --appearance-contrast-boost: 0%;
+  --appearance-contrast-border-boost: 0%;
+  --appearance-contrast-target: black;
+
+  @variant dark {
+    --appearance-contrast-target: white;
+  }
+}
+
+:root,
+.dark {
+  --contrast-foreground: color-mix(
+    in oklab,
+    color-mix(in oklab, var(--foreground) var(--appearance-contrast-base), var(--background)),
+    var(--appearance-contrast-target) var(--appearance-contrast-boost)
+  );
+  --contrast-muted-foreground: color-mix(
+    in oklab,
+    color-mix(in oklab, var(--muted-foreground) var(--appearance-contrast-base), var(--background)),
+    var(--appearance-contrast-target) var(--appearance-contrast-boost)
+  );
+  --contrast-secondary-label: var(--contrast-muted-foreground);
+  --contrast-border: color-mix(
+    in srgb,
+    color-mix(in srgb, var(--border) var(--appearance-contrast-base), transparent),
+    var(--foreground) var(--appearance-contrast-border-boost)
+  );
+  --contrast-input: color-mix(
+    in srgb,
+    color-mix(in srgb, var(--input) var(--appearance-contrast-base), transparent),
+    var(--foreground) var(--appearance-contrast-border-boost)
+  );
 }
 
 /* Modified files get a muted blue so added and deleted files lead. */
@@ -499,4 +528,9 @@
 }
 [data-chat-width="full"] {
   --chat-content-max-width: 100%;
+}
+
+/* A setting a search result opened at, for a moment (T3 Code's settings target highlight). */
+[data-settings-target] {
+  animation: citation-source-flash 1.6s ease-out;
 }

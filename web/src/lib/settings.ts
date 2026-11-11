@@ -70,10 +70,21 @@ export const DEFAULT_SETTINGS: Settings = {
   welcomed: false,
 };
 
+/** The light or dark you chose before the appearance setting, which picks the system's otherwise. */
+function chosenBefore(): AppearanceMode {
+  try {
+    const theme = JSON.parse(localStorage.getItem("anastro.ui") ?? "{}")?.state?.theme;
+    return theme === "light" || theme === "dark" ? theme : "system";
+  } catch {
+    return "system";
+  }
+}
+
 export const useSettings = create<Settings & { update(patch: Partial<Settings>): void }>()(
   persist(
     (set) => ({
       ...DEFAULT_SETTINGS,
+      appearance: typeof localStorage === "undefined" ? "system" : chosenBefore(),
       update: (patch) => set(patch),
     }),
     {

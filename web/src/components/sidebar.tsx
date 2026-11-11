@@ -42,6 +42,7 @@ import { useDrafts } from "@/lib/drafts";
 import { findOccurrences, requestFind } from "@/lib/find";
 import { useCurrent } from "@/lib/org";
 import { matches, shortcutLabel } from "@/lib/keybindings";
+import { updateSettings } from "@/lib/settings";
 import { mod } from "@/lib/shortcuts";
 import { MIN_MAIN, MIN_SIDEBAR, type Shelf, useUi } from "@/lib/store";
 import {
@@ -1083,7 +1084,7 @@ function NewProject({ org }: { org: string }) {
 }
 
 function ThemeToggle() {
-  const { theme, setTheme } = useUi();
+  const theme = useUi((s) => s.theme);
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
   }, [theme]);
@@ -1095,7 +1096,7 @@ function ThemeToggle() {
             variant="ghost"
             size="icon-xs"
             aria-label={theme === "dark" ? "Light mode" : "Dark mode"}
-            onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+            onClick={() => updateSettings({ appearance: theme === "dark" ? "light" : "dark" })}
           />
         }
       >

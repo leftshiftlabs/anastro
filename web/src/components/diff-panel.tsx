@@ -14,6 +14,7 @@ import {
   Copy,
   FolderTreeIcon,
   InfoIcon,
+  FlaskConicalOffIcon,
   PilcrowIcon,
   RotateCwIcon,
   Rows3Icon,
@@ -29,6 +30,7 @@ import { type DiffScope, diffScopes, machineCalls, selectScope } from "@/lib/dif
 import { diffFileTreeEntries } from "@/lib/file-tree";
 import { ago, fullStamp, stamp } from "@/lib/format";
 import { gitPatch, pendingChanges, pendingFileDiff } from "@/lib/fs-patch";
+import { isTestFile, updateSettings, useSettings } from "@/lib/settings";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { DiffFileTree } from "./diff-file-tree";
@@ -508,7 +510,6 @@ export function DiffPanel({ machine: m }: { machine: Machine }) {
     const changes = diff.data.changes.filter((c) => !past.has(c.path));
     return getRenderablePatch(gitPatch({ changes, diff: diff.data.diff }), `diff:${m.id}:${diff.data.from}:${diff.data.to}`);
   }, [diff.data, later.changes, m.id]);
-  const files = [...(patch?.kind === "files" ? patch.files : []), ...later.files.map((f) => f.fileDiff)];
   const qc = useQueryClient();
   const refreshing = entries.isFetching || history.isFetching || diff.isFetching;
   // Turns and snapshots taken since, and the head's diff again (T3 Code's refresh, also on focus).
@@ -528,10 +529,15 @@ export function DiffPanel({ machine: m }: { machine: Machine }) {
   const scopeKey = scope ? `${scope.from}..${scope.to ?? "head"}` : "";
 
   const [collapsed, setCollapsed] = useState<{ scope: string; keys: ReadonlySet<string> }>({ scope: "", keys: new Set() });
-  const entriesByKey: { fileDiff: FileDiffMetadata; key: string; path: string; later?: PendingFile }[] = [
+  const allFiles: { fileDiff: FileDiffMetadata; key: string; path: string; later?: PendingFile }[] = [
     ...(patch?.kind === "files" ? patch.files : []).map((f) => ({ fileDiff: f, key: buildFileDiffIdentityKey(f), path: resolveFileDiffPath(f) })),
     ...later.files.map((f) => ({ fileDiff: f.fileDiff, key: f.key, path: f.path, later: f })),
   ];
+  // T3 Code's hide test files: tests and their fixtures left out, unless you ask for one.
+  const hideTests = useSettings((s) => s.hideTestFiles);
+  const testFiles = allFiles.filter((f) => isTestFile(f.path)).length;
+  const entriesByKey = hideTests ? allFiles.filter((f) => !isTestFile(f.path) || f.path === target?.path) : allFiles;
+  const files = entriesByKey.map((f) => f.fileDiff);
   const collapsedKeys =
     collapsed.scope === scopeKey ? collapsed.keys : new Set<string>(prefs.collapsed ? entriesByKey.map((f) => f.key) : []);
   const setCollapsedKeys = (update: (keys: ReadonlySet<string>) => ReadonlySet<string>) =>
@@ -698,6 +704,26 @@ export function DiffPanel({ machine: m }: { machine: Machine }) {
           </TooltipTrigger>
           <TooltipPopup side="top">{prefs.ignoreWhitespace ? "Show whitespace changes" : "Hide whitespace changes"}</TooltipPopup>
         </Tooltip>
+        {testFiles > 0 && (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Toggle
+                  aria-label="Hide test files"
+                  variant="ghost"
+                  size="sm"
+                  pressed={hideTests}
+                  onPressedChange={(pressed) => updateSettings({ hideTestFiles: Boolean(pressed) })}
+                />
+              }
+            >
+              <FlaskConicalOffIcon className="size-3.5" />
+            </TooltipTrigger>
+            <TooltipPopup side="top">
+              {hideTests ? `Show ${testFiles} hidden test ${testFiles === 1 ? "file" : "files"}` : "Hide test files"}
+            </TooltipPopup>
+          </Tooltip>
+        )}
         {files.length > 0 && (
           <Tooltip>
             <TooltipTrigger

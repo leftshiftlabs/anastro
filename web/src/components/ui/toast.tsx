@@ -26,6 +26,11 @@ export function showCopiedNotice(title: string, description?: string) {
   toastManager.add({ type: "success", title, description });
 }
 
+/** A toast at the top right (T3 Code's in-app notifications). */
+export function showToast(title: string, description?: string) {
+  toastManager.add({ type: "info", title, description });
+}
+
 function Toasts() {
   const { toasts } = Toast.useToastManager();
   return (

@@ -6,6 +6,7 @@ import { machineDiffQuery } from "@/api/queries";
 import { entryId } from "@/api/threads";
 import type { FsDiff, Machine, ThreadDetail, ThreadEntry } from "@/api/types";
 import { diffScopes, machineCalls } from "./diff-scopes";
+import { useSettings } from "./settings";
 import { useUi } from "./store";
 
 type Status = ThreadDetail["thread"]["status"];
@@ -38,7 +39,7 @@ export function useProactiveDiff(thread: string, status: Status | undefined, ent
       run.current ??= { thread, after, actions: useUi.getState().actions };
       return;
     }
-    const started = run.current;
+    const started = useSettings.getState().proactiveDiff ? run.current : null;
     run.current = null;
     if (!started || status !== "idle" || !entries) return;
     const ui = useUi.getState();

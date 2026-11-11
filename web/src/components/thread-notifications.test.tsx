@@ -1,9 +1,11 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, test, vi } from "vitest";
 import type { Approval, Question, Thread } from "@/api/types";
+import { useSettings } from "@/lib/settings";
 import { useUi } from "@/lib/store";
 import { fakeApi, renderApp, signedIn, thread } from "@/test/fake-api";
-import { threadNotice, waitingNotice } from "./thread-notifications";
+import { badgedTitle, threadNotice, waitingNotice } from "./thread-notifications";
 
 const question: Question = {
   id: "q1",
@@ -106,23 +108,35 @@ test("a waiting thread says whether it needs your approval or your answer", asyn
   focus.mockRestore();
 });
 
-test("off until you turn them on in Settings, which asks the browser first", async () => {
+test("off until you choose them in Settings → Notifications, which asks the browser first", async () => {
   setup();
   FakeNotification.permission = "default";
   FakeNotification.requestPermission.mockImplementationOnce(async () => (FakeNotification.permission = "granted"));
-  renderApp("/settings");
-  const toggle = await screen.findByRole("switch", { name: "Desktop notifications" });
-  expect(toggle).not.toBeChecked();
-  fireEvent.click(toggle);
-  await waitFor(() => expect(useUi.getState().notifications).toBe(true));
+  renderApp("/settings/notifications");
+  const select = await screen.findByRole("combobox", { name: "Thread notifications" });
+  expect(select).toHaveTextContent("Off");
+  fireEvent.click(select);
+  await userEvent.setup().click(await screen.findByRole("option", { name: "Notifications with sound" }));
+  await waitFor(() => expect(useSettings.getState().notificationMode).toBe("notifications-and-sound"));
   expect(FakeNotification.requestPermission).toHaveBeenCalled();
-  await waitFor(() => expect(toggle).toBeChecked());
 });
 
-test("a browser that blocks them says so", async () => {
+test("a browser that blocks them says so, and the mode stays as it was", async () => {
   setup();
   FakeNotification.permission = "denied";
-  renderApp("/settings");
-  expect(await screen.findByText(/The browser blocks notifications from this site/)).toBeInTheDocument();
-  expect(screen.getByRole("switch", { name: "Desktop notifications" })).toHaveAttribute("aria-disabled", "true");
+  FakeNotification.requestPermission.mockImplementationOnce(async () => "denied");
+  renderApp("/settings/notifications");
+  fireEvent.click(await screen.findByRole("combobox", { name: "Thread notifications" }));
+  await userEvent.setup().click(await screen.findByRole("option", { name: "Notifications only" }));
+  expect(await screen.findByText(/Allow notifications in your browser's site settings/)).toBeInTheDocument();
+  expect(useSettings.getState().notificationMode).toBe("off");
+});
+
+test("the tab's title counts the threads waiting on you", async () => {
+  const set = setup();
+  set("waiting");
+  document.title = "Anastro";
+  renderApp("/");
+  await waitFor(() => expect(document.title).toBe("(1) Anastro"));
+  expect(badgedTitle("(3) Anastro", 0)).toBe("Anastro");
 });

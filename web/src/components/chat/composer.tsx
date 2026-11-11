@@ -807,7 +807,7 @@ export function Composer({
                 else if (action === "background") void submit("send", { background: true });
                 else void submit(running ? followUp : "send", { thenNew: action === "send-and-new" });
               }}
-              className="block max-h-52 min-h-[calc(2lh+--spacing(2))] w-full resize-none overflow-y-auto bg-transparent px-4 pt-3.5 pb-1 text-(length:--font-size-prompt) leading-relaxed text-foreground outline-none placeholder:text-placeholder"
+              className="block max-h-52 min-h-[calc(2lh+--spacing(2))] w-full resize-none overflow-y-auto bg-transparent px-4 pt-3.5 pb-1 text-(length:--font-size-prompt) [font-family:var(--font-prompt,var(--font-sans))] leading-relaxed text-foreground outline-none placeholder:text-placeholder"
             />
             {lengthError && (
               <p role="alert" className="px-4 pb-2 text-xs text-destructive-foreground">
