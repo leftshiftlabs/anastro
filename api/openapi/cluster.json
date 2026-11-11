@@ -15688,6 +15688,7 @@
           "number",
           "url",
           "title",
+          "body",
           "state",
           "draft",
           "head_branch",
@@ -17572,7 +17573,8 @@
         "required": [
           "kind",
           "id",
-          "at"
+          "at",
+          "body"
         ],
         "properties": {
           "at": {

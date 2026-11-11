@@ -14,10 +14,15 @@ export type InspectorTab = "diff" | "files" | "term" | "machine";
 export type PanelTab =
   | { id: InspectorTab; kind: InspectorTab }
   | { id: `file:${string}`; kind: "file"; machine: string; path: string }
-  | { id: `side:${string}`; kind: "side"; thread: string };
+  | { id: `side:${string}`; kind: "side"; thread: string }
+  | { id: "prs"; kind: "prs" }
+  | { id: `pr:${string}`; kind: "pr"; repo: string; number: number };
 
 export const fileTab = (machine: string, path: string): PanelTab => ({ id: `file:${machine}:${path}`, kind: "file", machine, path });
 export const sideChatTab = (thread: string): PanelTab => ({ id: `side:${thread}`, kind: "side", thread });
+
+/** A pull request's tab (T3 Code's Pull request tab), one per pull request. */
+export const pullRequestTab = (repo: string, number: number): PanelTab => ({ id: `pr:${repo}#${number}`, kind: "pr", repo, number });
 
 const MAX_CLOSED = 20;
 
@@ -173,6 +178,10 @@ type Ui = {
   inspectFile(machine: string, path: string, line?: number): void;
   /** The line a file's tab was last asked to show; `request` bumps with each ask, so the same line shows again. */
   fileLine?: { tab: string; line: number; request: number };
+  /** Open the thread's Linked pull requests tab. */
+  inspectPullRequests(): void;
+  /** Open a pull request in its tab. */
+  inspectPullRequest(repo: string, number: number): void;
   /** Turn a file's tab into the Files tab, at its machine's root. */
   showRoot(id: string): void;
   /** Open a side chat of the thread shown in its own tab (T3 Code's openSideChat). */
@@ -378,6 +387,8 @@ export const useUi = create<Ui>()(
           update((s) => open({ ...s, tabs: s.tabs.filter((t) => t.kind !== "files") }, fileTab(machine, path)));
           if (line !== undefined) set({ fileLine: { tab: fileTab(machine, path).id, line, request: ++requests } });
         },
+        inspectPullRequests: () => update((s) => open(s, { id: "prs", kind: "prs" })),
+        inspectPullRequest: (repo, number) => update((s) => open(s, pullRequestTab(repo, number))),
         // In its place, unless the Files tab is open already.
         showRoot: (id) =>
           update((s) => {

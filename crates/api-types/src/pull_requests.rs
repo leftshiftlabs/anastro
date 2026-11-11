@@ -185,7 +185,6 @@ pub struct TimelineItem {
     #[serde(with = "time::serde::rfc3339")]
     pub at: OffsetDateTime,
     /// Markdown; a commit's message.
-    #[serde(default)]
     pub body: String,
     /// A review's verdict: `approved`, `changes_requested`, `commented`, `dismissed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,7 +235,6 @@ pub struct PullRequestDetail {
     pub url: String,
     pub title: String,
     /// Markdown.
-    #[serde(default)]
     pub body: String,
     pub state: PullRequestState,
     pub draft: bool,

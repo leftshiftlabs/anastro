@@ -4824,7 +4824,7 @@ export interface components {
             author?: components["schemas"]["PullRequestActor"] | null;
             base_branch: string;
             /** @description Markdown. */
-            body?: string;
+            body: string;
             /** Format: int64 */
             changed_files: number;
             checks: components["schemas"]["PullRequestCheck"][];
@@ -5463,7 +5463,7 @@ export interface components {
             at: string;
             author?: components["schemas"]["PullRequestActor"] | null;
             /** @description Markdown; a commit's message. */
-            body?: string;
+            body: string;
             diff_hunk?: string | null;
             /** @description GitHub's ID (a commit's SHA). */
             id: string;

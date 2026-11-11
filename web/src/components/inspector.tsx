@@ -7,7 +7,9 @@ import {
   FileDiff,
   FileIcon,
   Files,
+  GitPullRequestArrow,
   Hexagon,
+  Link2,
   Maximize2,
   MessagesSquare,
   Minimize2,
@@ -29,6 +31,7 @@ import {
   useState,
 } from "react";
 import { useMachineAction } from "@/api/machines";
+import { threadPullRequestsQuery } from "@/api/pull-requests";
 import { entriesQuery, machineQuery, machinesQuery, membersQuery, projectsQuery, threadQuery } from "@/api/queries";
 import type { Machine } from "@/api/types";
 import { type InspectorTab, type PanelTab, useUi } from "@/lib/store";
@@ -51,6 +54,10 @@ const Terminal = lazy(() => import("./terminal").then((m) => ({ default: m.Termi
 const DiffPanel = lazy(() => import("./diff-panel").then((m) => ({ default: m.DiffPanel })));
 const FilesPanel = lazy(() => import("./files-panel").then((m) => ({ default: m.FilesPanel })));
 const FileEntryIcon = lazy(() => import("./pierre").then((m) => ({ default: m.FileEntryIcon })));
+const PullRequestPanel = lazy(() => import("./pull-requests/pull-request-panel").then((m) => ({ default: m.PullRequestPanel })));
+const ThreadPullRequestsPanel = lazy(() =>
+  import("./pull-requests/thread-pull-requests").then((m) => ({ default: m.ThreadPullRequestsPanel })),
+);
 
 const mac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 const MOD = mac ? "⌘" : "Ctrl+";
@@ -183,16 +190,37 @@ function useSurfaceActions() {
   const detail = useQuery({ ...threadQuery(thread ?? ""), enabled: !!thread });
   const entries = useQuery({ ...entriesQuery(thread ?? ""), enabled: !!thread });
   const side = useStartSideChat(thread);
+  const qc = useQueryClient();
   const live = [shown.data, ...(machines.data ?? [])].filter((m): m is Machine => !!m && m.state !== "destroyed");
-  const actions: { id: InspectorTab | "side"; label: string; icon: LucideIcon; key: string; shortcut?: string; available: boolean; hint: string; open(): void }[] =
+  const actions: { id: InspectorTab | "side" | "pr" | "prs"; label: string; icon: LucideIcon; key: string; shortcut?: string; available: boolean; hint: string; open(): void }[] =
     INSPECTOR_TABS.map((t) => {
       const m = live.find(SURFACE_NEEDS[t.id].fits);
       return { ...t, available: !!m, hint: SURFACE_NEEDS[t.id].hint, open: () => inspect(t.id, m?.id) };
     });
   if (!thread) return actions;
   const reason = sideChatDisabledReason(detail.data, (entries.data?.entries.length ?? 0) > 0);
+  // The Pull request tab opens the thread's newest; with none, the list says how to link one.
+  const openPullRequest = () =>
+    void qc.fetchQuery(threadPullRequestsQuery(thread)).then(
+      (l) => {
+        const pr = l.pull_requests[0];
+        if (pr) useUi.getState().inspectPullRequest(pr.repo, pr.number);
+        else useUi.getState().inspectPullRequests();
+      },
+      () => useUi.getState().inspectPullRequests(),
+    );
   return [
     ...actions,
+    { id: "pr", label: "Pull request", icon: GitPullRequestArrow, key: "P", available: true, hint: "", open: openPullRequest },
+    {
+      id: "prs",
+      label: "Linked pull requests",
+      icon: Link2,
+      key: "L",
+      available: true,
+      hint: "",
+      open: () => useUi.getState().inspectPullRequests(),
+    },
     {
       id: "side",
       label: "Side chat",
@@ -215,6 +243,8 @@ function surfaceForKey(actions: SurfaceAction[], e: Pick<KeyboardEvent, "key" | 
 /** A tab's title, icon and shortcut: a file's is its name and the file tree's icon for it. */
 function tabLabel(tab: PanelTab): { title: string; icon: ReactNode; shortcut?: string } {
   if (tab.kind === "side") return { title: "Side chat", icon: <MessagesSquare className="size-3 shrink-0" /> };
+  if (tab.kind === "prs") return { title: "Linked pull requests", icon: <Link2 className="size-3 shrink-0" /> };
+  if (tab.kind === "pr") return { title: `#${tab.number}`, icon: <GitPullRequestArrow className="size-3 shrink-0" /> };
   if (tab.kind === "file")
     return {
       title: tab.path.slice(tab.path.lastIndexOf("/") + 1),
@@ -686,6 +716,8 @@ export function Inspector({ sheet = false }: { sheet?: boolean }) {
       <div className="flex min-h-0 flex-1 flex-col" data-right-panel-surface-content>
         {shown?.kind === "side" ? (
           <SideChatPane key={shown.thread} thread={shown.thread} />
+        ) : shown?.kind === "pr" || shown?.kind === "prs" ? (
+          <PullRequestsPane tab={shown} />
         ) : shown && (shown.kind === "file" || inspector.machine) ? (
           <MachinePane id={shown.kind === "file" ? shown.machine : inspector.machine!} tab={shown} />
         ) : (
@@ -693,6 +725,21 @@ export function Inspector({ sheet = false }: { sheet?: boolean }) {
         )}
       </div>
     </div>
+  );
+}
+
+/** The Pull request tabs, about the thread on screen. */
+function PullRequestsPane({ tab }: { tab: Extract<PanelTab, { kind: "pr" | "prs" }> }) {
+  const thread = useUi((s) => s.thread);
+  if (!thread) return <Empty>Open a thread to see its pull requests.</Empty>;
+  return (
+    <Suspense fallback={<Loading />}>
+      {tab.kind === "pr" ? (
+        <PullRequestPanel key={tab.id} thread={thread} repo={tab.repo} number={tab.number} />
+      ) : (
+        <ThreadPullRequestsPanel thread={thread} />
+      )}
+    </Suspense>
   );
 }
 
