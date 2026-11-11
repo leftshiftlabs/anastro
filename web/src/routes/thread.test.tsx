@@ -195,7 +195,13 @@ test("Enter sends when idle; when busy it steers, ⌘Enter queues and ⌥Enter i
 
 test("with follow-ups set to queue, Enter queues while the thread works and ⌘Enter steers", async () => {
   useUi.setState({ followUp: "queue" });
-  const busy = setup("running");
+  const busy = fakeApi({
+    ...signedIn,
+    "GET /v1/threads/:id": thread({ status: "running" }),
+    "GET /v1/threads/:id/entries": entries,
+    "GET /v1/machines": [],
+    "POST /v1/threads/:id/steer": { submission_id: 1 },
+  });
   renderApp("/projects/p1/threads/t1");
   const box = await screen.findByPlaceholderText(/Queue a message for after this run/);
   fireEvent.change(box, { target: { value: "then deploy" } });
@@ -208,6 +214,18 @@ test("with follow-ups set to queue, Enter queues while the thread works and ⌘E
     { message: "then deploy", mode: "queue" },
     { message: "also check CI", mode: "next_round" },
   ]);
+});
+
+test("while an approval waits, Enter steers whatever the follow-up setting, declining it to redirect the agent", async () => {
+  useUi.setState({ followUp: "queue" });
+  const busy = setup("waiting");
+  renderApp("/projects/p1/threads/t1");
+  const box = await screen.findByPlaceholderText(/Steer the agent/);
+  fireEvent.change(box, { target: { value: "use the staging DB instead" } });
+  fireEvent.keyDown(box, { key: "Enter" });
+  await waitFor(() => expect(busy.find("POST", "/v1/threads/t1/steer")).toHaveLength(1));
+  expect(busy.find("POST", "/v1/threads/t1/steer")[0].body).toMatchObject({ message: "use the staging DB instead", mode: "next_round" });
+  useUi.setState({ followUp: "steer" });
 });
 
 test("rolls back to an entry and forks from one", async () => {
