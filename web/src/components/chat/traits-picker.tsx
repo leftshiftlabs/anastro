@@ -12,6 +12,8 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { modelsQuery } from "./model-picker";
 
 export const TRAITS_SHORTCUT = `${MOD}${SHIFT}E`;
+/** The composer's effort steps (T3 Code's composer.increaseEffort and decreaseEffort). */
+export const EFFORT_STEP_SHORTCUTS = `${MOD}${SHIFT}. and ${MOD}${SHIFT},`;
 
 /**
  * How hard the model thinks and whether it runs fast, next to the model
@@ -73,7 +75,7 @@ export function TraitsPicker({
           <ChevronDownIcon className="size-3 shrink-0 opacity-70" />
         </TooltipTrigger>
         <TooltipPopup side="top">
-          {label} ({TRAITS_SHORTCUT})
+          {label} ({TRAITS_SHORTCUT}{caps.efforts.length > 1 ? `; ${EFFORT_STEP_SHORTCUTS} step the effort` : ""})
         </TooltipPopup>
       </Tooltip>
       <MenuPopup side="top" align="start">

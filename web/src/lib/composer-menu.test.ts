@@ -3,6 +3,9 @@ import type { Thread } from "@/api/types";
 import {
   type Command,
   detectTrigger,
+  machineMention,
+  machineOfLink,
+  matchMachines,
   matchThreads,
   rankFiles,
   replaceRange,
@@ -80,4 +83,13 @@ test("a pasted link to a thread here is that thread", () => {
   expect(threadOfLink(" https://a.dev/projects/p1/threads/t2?panel=files#x\n", "https://a.dev")).toEqual({ project: "p1", thread: "t2" });
   expect(threadOfLink("https://b.dev/projects/p1/threads/t2", "https://a.dev")).toBeNull();
   expect(threadOfLink("see https://a.dev/projects/p1/threads/t2", "https://a.dev")).toBeNull();
+});
+
+test("machines match by name, only for a query; their mention reads back as the name", () => {
+  const machines = [{ name: "auth-repro" }, { name: "bench" }, { name: "repro-2" }];
+  expect(matchMachines(machines, "")).toEqual([]);
+  expect(matchMachines(machines, "repro").map((m) => m.name)).toEqual(["repro-2", "auth-repro"]);
+  expect(machineMention("box [2]")).toBe("[box \\[2\\]](machine:box%20%5B2%5D)");
+  expect(machineOfLink("machine:box%20%5B2%5D")).toBe("box [2]");
+  expect(machineOfLink("https://x.dev")).toBeNull();
 });

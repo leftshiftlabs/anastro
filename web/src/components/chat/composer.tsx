@@ -33,9 +33,9 @@ import {
   timelinePageKey,
 } from "@/lib/composer";
 import { addMention, fileMention, MENTION_TYPE } from "@/lib/chat-context";
-import { type Command, detectTrigger, replaceRange, threadMention, threadOfLink, threadUrl, type Trigger } from "@/lib/composer-menu";
+import { type Command, detectTrigger, machineMention, replaceRange, threadMention, threadOfLink, threadUrl, type Trigger } from "@/lib/composer-menu";
 import { type DraftFile, draftFiles, type StashEntry, useDrafts } from "@/lib/drafts";
-import { capabilitiesOf, type Effort, hasTraits, type Traits } from "@/lib/traits";
+import { capabilitiesOf, type Effort, hasTraits, stepEffort, type Traits } from "@/lib/traits";
 import { compressImage } from "@/lib/image-compression";
 import { fmt } from "@/lib/inference";
 import { useUi } from "@/lib/store";
@@ -322,6 +322,7 @@ export function Composer({
       project: mentions?.project,
       thread: mentions?.thread,
       machine: searchable.find((m) => m.id === shownMachine) ?? searchable[0] ?? mentions?.machines?.[0],
+      machines: mentions?.machines,
     },
     commands,
   );
@@ -484,7 +485,11 @@ export function Composer({
       return;
     }
     const mention =
-      item.type === "file" ? fileMention(item.path) : threadMention(item.label, threadUrl(window.location.origin, item.thread.project, item.thread.id));
+      item.type === "file"
+        ? fileMention(item.path)
+        : item.type === "machine"
+          ? machineMention(item.machine.name)
+          : threadMention(item.label, threadUrl(window.location.origin, item.thread.project, item.thread.id));
     const next = replaceRange(text, menuTrigger.start, menuTrigger.end, `${mention} `);
     setTrigger(null);
     setHighlighted(null);
@@ -597,6 +602,27 @@ export function Composer({
     const paste = (e: ClipboardEvent) => onStrayPaste.current(e);
     window.addEventListener("paste", paste);
     return () => window.removeEventListener("paste", paste);
+  }, []);
+
+  /** ⌘⇧. and ⌘⇧, step the effort up and down (T3 Code's composer.increaseEffort and decreaseEffort). */
+  const effortKey = (e: KeyboardEvent) => {
+    if (!traits || !onTraits || e.repeat) return false;
+    const effort = stepEffort(capabilitiesOf(models.data?.data, model), traits.effort, e.code === "Period" ? 1 : -1);
+    if (effort) onTraits({ ...traits, effort });
+    return true;
+  };
+  const onEffortKey = useRef(effortKey);
+  useLayoutEffect(() => {
+    onEffortKey.current = effortKey;
+  });
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if ((e.code !== "Period" && e.code !== "Comma") || !(isMac ? e.metaKey : e.ctrlKey) || !e.shiftKey || e.altKey) return;
+      if (e.target instanceof Element && e.target.closest(".xterm")) return;
+      if (onEffortKey.current(e)) e.preventDefault();
+    };
+    window.addEventListener("keydown", key, true);
+    return () => window.removeEventListener("keydown", key, true);
   }, []);
 
   const onStashKey = useRef(stashKey);

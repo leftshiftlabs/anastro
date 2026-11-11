@@ -49,6 +49,13 @@ export function shownEffort(caps: Capabilities | undefined, chosen: Effort | nul
   return caps.default_effort ?? null;
 }
 
+/** The effort one step up or down the model's (T3 Code's stepReasoningEffort); none past either end, or without efforts to step through. */
+export function stepEffort(caps: Capabilities | undefined, chosen: Effort | null, step: 1 | -1): Effort | null {
+  if (!caps || caps.efforts.length < 2) return null;
+  const at = caps.efforts.indexOf(shownEffort(caps, chosen) ?? caps.efforts[0]);
+  return caps.efforts[at + step] ?? null;
+}
+
 /** Whether the picker has anything to offer for the model. */
 export function hasTraits(caps: Capabilities | undefined): boolean {
   return !!caps && (caps.efforts.length > 1 || caps.fast);

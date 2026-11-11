@@ -239,20 +239,21 @@ test("@ mentions a file on the thread's machine, searched on its host: ↑↓ mo
   const api = mentionApi();
   const { input, onSend } = composer({ mentions });
   type(input, "See @");
-  const top = await screen.findByRole("listbox", { name: "Files and threads" });
+  const top = await screen.findByRole("listbox", { name: "Files, threads and machines" });
   expect(await within(top).findAllByRole("option")).toHaveLength(2);
   expect(within(top).getAllByRole("option").map((o) => o.textContent)).toEqual(["README.md", "src"]);
 
   type(input, "See @auth");
-  // Threads by title, this one left out, then the files.
+  // Threads by title, this one left out, the thread's machines, then the files.
   await screen.findByText("auth.ts");
-  const list = screen.getByRole("listbox", { name: "Files and threads" });
-  expect(within(list).getAllByRole("option").map((o) => o.textContent)).toEqual(["Auth flake, againThread", "auth.mddocs", "auth.tssrc"]);
+  const list = screen.getByRole("listbox", { name: "Files, threads and machines" });
+  expect(within(list).getAllByRole("option").map((o) => o.textContent)).toEqual(["Auth flake, againThread", "auth-reproMachine", "auth.mddocs", "auth.tssrc"]);
   expect(api.calls.some((c) => c.query.get("search") === "auth" && c.query.get("fs_id") === "fs1")).toBe(true);
   expect(within(list).getAllByRole("option")[0]).toHaveAttribute("aria-selected", "true");
   fireEvent.keyDown(input, { key: "ArrowDown" });
   fireEvent.keyDown(input, { key: "ArrowDown" });
-  expect(input.getAttribute("aria-activedescendant")).toBe(within(list).getAllByRole("option")[2].id);
+  fireEvent.keyDown(input, { key: "ArrowDown" });
+  expect(input.getAttribute("aria-activedescendant")).toBe(within(list).getAllByRole("option")[3].id);
   fireEvent.keyDown(input, { key: "Enter" });
   expect(input.value).toBe("See [auth.ts](src/auth.ts) ");
   expect(onSend).not.toHaveBeenCalled();
@@ -365,4 +366,34 @@ test("attachments preview: images full size, text files highlighted; past the fi
   fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
   fireEvent.click(screen.getByRole("button", { name: "Preview notes.md" }));
   expect(await screen.findByText(/# hi/)).toBeInTheDocument();
+});
+
+test("@ mentions one of the thread's machines by name, as a chip the agent reads as its name", async () => {
+  mentionApi();
+  const { input } = composer({ mentions });
+  type(input, "On @repro");
+  fireEvent.click((await screen.findByText("auth-repro")).closest("[role=option]")!);
+  expect(input.value).toBe("On [auth-repro](machine:auth-repro) ");
+  const chips = screen.getByLabelText("Context in this message");
+  expect(within(chips).getByRole("button", { name: "Machine, auth-repro" })).toBeTruthy();
+  // Bare @ stays a file picker.
+  type(input, "@");
+  expect(await screen.findByText("README.md")).toBeTruthy();
+  expect(screen.queryByText("Machine")).toBeNull();
+});
+
+test("⌘⇧. and ⌘⇧, step the effort through the model's", async () => {
+  fakeApi({
+    "GET /v1/inference/models": {
+      data: [{ id: "gpt-5", account: "a1", account_kind: "openai", owned_by: "openai", capabilities: { efforts: ["low", "medium", "high"], default_effort: "medium" } }],
+    },
+  });
+  const onTraits = vi.fn();
+  composer({ model: "gpt-5", onModel: () => {}, traits: { effort: null, fast: false }, onTraits });
+  await screen.findByRole("button", { name: "Medium" });
+  const mac = /Mac|iPhone|iPad/.test(navigator.platform);
+  fireEvent.keyDown(window, { code: "Period", key: ">", shiftKey: true, metaKey: mac, ctrlKey: !mac });
+  expect(onTraits).toHaveBeenLastCalledWith({ effort: "high", fast: false });
+  fireEvent.keyDown(window, { code: "Comma", key: "<", shiftKey: true, metaKey: mac, ctrlKey: !mac });
+  expect(onTraits).toHaveBeenLastCalledWith({ effort: "low", fast: false });
 });

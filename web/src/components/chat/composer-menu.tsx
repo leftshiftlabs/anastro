@@ -2,11 +2,11 @@
 // ComposerCommandMenu and useComposerMenuItems, the list over the composer
 // that `@` and `/` open, and what goes in it.
 import { useQuery } from "@tanstack/react-query";
-import { FolderIcon, MessagesSquareIcon } from "lucide-react";
+import { FolderIcon, MessagesSquareIcon, ServerIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { machineFileSearchQuery, machineFilesQuery, threadsQuery } from "@/api/queries";
 import type { Machine, Thread } from "@/api/types";
-import { type Command, type CommandId, matchThreads, rankFiles, searchCommands, type Trigger } from "@/lib/composer-menu";
+import { type Command, type CommandId, matchMachines, matchThreads, rankFiles, searchCommands, type Trigger } from "@/lib/composer-menu";
 import { cn } from "@/lib/utils";
 import { FileEntryIcon } from "../pierre";
 import { ComposerBanner } from "./composer-banner";
@@ -14,10 +14,16 @@ import { ComposerBanner } from "./composer-banner";
 export type MenuItem =
   | { id: string; type: "file"; path: string; dir: boolean; label: string; description: string }
   | { id: string; type: "thread"; thread: Thread; label: string; description: string }
+  | { id: string; type: "machine"; machine: Pick<Machine, "id" | "name">; label: string; description: string }
   | { id: string; type: "command"; command: CommandId; label: string; description: string; disabled?: boolean };
 
-/** What `@` can mention: the project's threads, and the files of the machine searched. */
-export type MentionSources = { project?: string; thread?: string; machine?: Pick<Machine, "id" | "name" | "head"> };
+/** What `@` can mention: the project's threads, the thread's machines, and the files of the machine searched. */
+export type MentionSources = {
+  project?: string;
+  thread?: string;
+  machine?: Pick<Machine, "id" | "name" | "head">;
+  machines?: readonly Pick<Machine, "id" | "name">[];
+};
 
 const basename = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 const dirname = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf("/")));
@@ -64,6 +70,13 @@ export function useMenuItems(
       label: t.title,
       description: "Thread",
     })),
+    ...matchMachines(sources?.machines ?? [], mention).map((m) => ({
+      id: `machine:${m.id}`,
+      type: "machine" as const,
+      machine: m,
+      label: m.name,
+      description: "Machine",
+    })),
     ...rankFiles(name ? files.filter((e) => e.name.toLowerCase().includes(mention.toLowerCase())) : files, name).map((e) => ({
       id: `file:${e.name}`,
       type: "file" as const,
@@ -77,7 +90,7 @@ export function useMenuItems(
   return { items, loading, empty: !m ? "No machine to search: mention threads by name." : !m.head ? `${m.name} has no snapshot to search yet.` : "No matching files or folders." };
 }
 
-const LABEL: Record<Trigger["kind"], string> = { mention: "Files and threads", command: "Commands" };
+const LABEL: Record<Trigger["kind"], string> = { mention: "Files, threads and machines", command: "Commands" };
 
 /** The option's id, for the composer's `aria-activedescendant`. */
 export const menuOptionId = (listId: string, itemId: string) => `${listId}-${encodeURIComponent(itemId)}`;
@@ -136,6 +149,7 @@ export function ComposerMenu({
                 {item.type === "file" &&
                   (item.dir ? <FolderIcon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" /> : <FileEntryIcon path={item.path} />)}
                 {item.type === "thread" && <MessagesSquareIcon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />}
+                {item.type === "machine" && <ServerIcon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />}
                 <span className="flex min-w-0 flex-1 items-center gap-2">
                   <span className="max-w-[45%] min-w-0 shrink-0 truncate text-xs font-medium">{item.label}</span>
                   <span className="min-w-0 flex-1 truncate text-left text-xs text-muted-foreground">{item.description}</span>

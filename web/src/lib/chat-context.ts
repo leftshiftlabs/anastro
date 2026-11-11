@@ -1,4 +1,4 @@
-import { threadOfUrl } from "./composer-menu";
+import { machineOfLink, threadOfUrl } from "./composer-menu";
 import { useUi } from "./store";
 
 /** `text` fenced, the fence longer than any run of backticks in it so the block holds it whole (T3 Code's formatReviewCommentFence). */
@@ -136,7 +136,8 @@ export function fileLinkTarget(href: string): { path: string; line?: number } | 
 export type MentionSegment =
   | { kind: "text"; text: string }
   | { kind: "mention"; raw: string; label: string; path: string }
-  | { kind: "thread"; raw: string; label: string; project: string; thread: string };
+  | { kind: "thread"; raw: string; label: string; project: string; thread: string }
+  | { kind: "machine"; raw: string; label: string; machine: string };
 
 const MENTION = /\[((?:\\.|[^\\\]\n])+)\]\(([^()\s]+)\)/g;
 
@@ -149,6 +150,13 @@ export function splitMentions(text: string): MentionSegment[] {
   let at = 0;
   for (const m of text.matchAll(MENTION)) {
     const thread = threadOfUrl(m[2]);
+    const machine = machineOfLink(m[2]);
+    if (machine) {
+      if (m.index > at) out.push({ kind: "text", text: text.slice(at, m.index) });
+      at = m.index + m[0].length;
+      out.push({ kind: "machine", raw: m[0], label: m[1].replace(/\\(.)/g, "$1"), machine });
+      continue;
+    }
     if (!thread && /^(?:[a-z][a-z\d+.-]*:|#|\/\/)/i.test(m[2])) continue;
     if (m.index > at) out.push({ kind: "text", text: text.slice(at, m.index) });
     at = m.index + m[0].length;

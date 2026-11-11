@@ -105,6 +105,14 @@ test("a link to a thread's page is a mention of the thread", () => {
   ]);
 });
 
+test("a link to machine: is a mention of the machine, by its name", () => {
+  expect(splitMentions("On [box 2](machine:box%202) now")).toEqual([
+    { kind: "text", text: "On " },
+    { kind: "machine", raw: "[box 2](machine:box%202)", label: "box 2", machine: "box 2" },
+    { kind: "text", text: " now" },
+  ]);
+});
+
 test("a mention comes out of a draft with a space beside it", () => {
   useUi.setState({ drafts: { t: "See [a.ts](a.ts) and [b.ts](b.ts)" } });
   removeMention("t", "[a.ts](a.ts)");

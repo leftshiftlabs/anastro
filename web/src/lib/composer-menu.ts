@@ -122,6 +122,30 @@ export function matchThreads(threads: readonly Thread[], query: string, exclude?
   ).slice(0, MENTION_THREAD_LIMIT);
 }
 
+/**
+ * The thread's machines for `@query`, by name (T3 Code's matchComposerEnvironmentItems):
+ * like threads, only for a query, so bare `@` stays a file picker.
+ */
+export function matchMachines<M extends { name: string }>(machines: readonly M[], query: string): M[] {
+  const q = query.trim();
+  if (!q) return [];
+  return rank(machines, (m) => matchScore(m.name, q));
+}
+
+/** A machine as a link the agent reads, `machine:` and its name, as its tools take it. */
+export const machineMention = (name: string) => `[${name.replace(/[\\[\]]/g, "\\$&")}](machine:${encodeURIComponent(name)})`;
+
+/** The machine a `machine:` link names. */
+export function machineOfLink(href: string): string | null {
+  const m = /^machine:(.+)$/.exec(href);
+  if (!m) return null;
+  try {
+    return decodeURIComponent(m[1]);
+  } catch {
+    return m[1];
+  }
+}
+
 /** Where a thread opens in the UI. */
 export const threadUrl = (origin: string, project: string, thread: string) => `${origin}/projects/${project}/threads/${thread}`;
 

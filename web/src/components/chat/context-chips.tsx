@@ -8,7 +8,7 @@ import { useUi } from "@/lib/store";
 import { Button } from "../ui/button";
 import { Popover, PopoverClose, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
 import { Markdown } from "./markdown";
-import { chip, MentionChip, ThreadChip } from "./markdown-links";
+import { chip, MachineMentionChip, MentionChip, ThreadChip } from "./markdown-links";
 
 type Block = Exclude<ContextSegment, { kind: "text" }>;
 
@@ -97,6 +97,7 @@ function GoToSource({ entry }: { entry: number }) {
 type Mention = Exclude<MentionSegment, { kind: "text" }>;
 
 function MentionSegmentChip({ mention: m, after }: { mention: Mention; after?: ReactNode }) {
+  if (m.kind === "machine") return <MachineMentionChip label={m.label} machine={m.machine} after={after} />;
   return m.kind === "thread" ? (
     <ThreadChip label={m.label} project={m.project} thread={m.thread} after={after} />
   ) : (
@@ -143,7 +144,7 @@ export function DraftContextChips({ draftKey }: { draftKey: string }) {
   return (
     <div className="flex flex-wrap gap-1.5 px-3 pt-3 text-sm" aria-label="Context in this message">
       {chips.map((c, i) =>
-        c.kind === "mention" || c.kind === "thread" ? (
+        c.kind === "mention" || c.kind === "thread" || c.kind === "machine" ? (
           <MentionSegmentChip key={`${i}:${c.raw}`} mention={c} after={<RemoveButton label={c.label} onClick={() => removeMention(draftKey, c.raw)} />} />
         ) : (
           <BlockChip key={`${i}:${c.raw.length}`} block={c} after={<RemoveButton label={contextLabel(c)} onClick={() => removeFromDraft(draftKey, c.raw)} />} />

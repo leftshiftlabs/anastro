@@ -4,10 +4,12 @@
 // Files tab, at the line it cites.
 import { useRouter } from "@tanstack/react-router";
 import { cva } from "class-variance-authority";
-import { CopyIcon, FileIcon, MessagesSquareIcon } from "lucide-react";
-import { type ReactNode, useRef, useState } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
+import { CopyIcon, FileIcon, MessagesSquareIcon, ServerIcon } from "lucide-react";
+import { type ReactNode, use, useRef, useState } from "react";
+import { machinesQuery } from "@/api/queries";
 import { fileLinkTarget } from "@/lib/chat-context";
-import { threadOfUrl } from "@/lib/composer-menu";
+import { machineOfLink, threadOfUrl } from "@/lib/composer-menu";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { notify } from "../notices";
@@ -26,6 +28,7 @@ export const chip = cva(
         terminal: "[--context-chip-accent:oklch(0.62_0.134_163)]",
         "review-comment": "[--context-chip-accent:oklch(0.62_0.16_292)]",
         citation: "[--context-chip-accent:oklch(0.62_0.16_259)]",
+        machine: "[--context-chip-accent:oklch(0.62_0.09_320)]",
       },
     },
   },
@@ -78,6 +81,40 @@ export function ThreadChip({ label, project, thread, after }: { label: string; p
         <MessagesSquareIcon aria-hidden="true" />
         <span className="block min-w-0 truncate leading-tight">{label}</span>
       </button>
+      {after}
+    </span>
+  );
+}
+
+/**
+ * A machine mentioned (T3 Code's EnvironmentContextChip): its name, opening
+ * it in the panel when it's one of the thread's.
+ */
+export function MachineMentionChip({ label, machine, after }: { label: string; machine: string; after?: ReactNode }) {
+  const client = use(QueryClientContext);
+  const thread = useUi((s) => s.thread);
+  const known = () => (thread ? client?.getQueryData(machinesQuery({ thread }).queryKey) : undefined)?.find((m) => m.name === machine || m.id === machine);
+  return (
+    <span className={chip({ kind: "machine" })}>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <button
+              type="button"
+              className="inline-flex min-w-0 cursor-pointer items-center gap-[0.33em]"
+              aria-label={`Machine, ${label}`}
+              onClick={() => {
+                const m = known();
+                if (m) useUi.getState().inspect("machine", m.id);
+              }}
+            />
+          }
+        >
+          <ServerIcon aria-hidden="true" />
+          <span className="block min-w-0 truncate leading-tight">{label}</span>
+        </TooltipTrigger>
+        <TooltipPopup side="top">Machine {machine}</TooltipPopup>
+      </Tooltip>
       {after}
     </span>
   );
@@ -159,6 +196,8 @@ export function inAppThread(href: string): { project: string; thread: string } |
 /** A link in markdown: a thread here as its chip, a file as its chip, anything else in a new tab. */
 export function MarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
   const label = textOf(children);
+  const machine = href ? machineOfLink(href) : null;
+  if (machine) return <MachineMentionChip label={label || machine} machine={machine} />;
   const thread = href ? inAppThread(href) : null;
   if (thread) return <ThreadChip label={label || "Thread"} project={thread.project} thread={thread.thread} />;
   const file = href ? fileLinkTarget(href) : null;
