@@ -108,6 +108,10 @@ fn setup() -> anyhow::Result<()> {
         let _ = symlink(target, link);
     }
 
+    if let Err(e) = register_image() {
+        log(format!("init: registering the image's store paths: {e:#}"));
+    }
+
     if let Some(name) = cmdline.get("anastro.hostname") {
         rustix::system::sethostname(name.as_bytes())?;
         let _ = fs::write("/etc/hostname", format!("{name}\n"));
@@ -215,6 +219,37 @@ fn overlay_root(cmdline: &HashMap<String, String>) -> anyhow::Result<()> {
     std::env::set_current_dir("/")?;
     unmount("/.anastro/old", UnmountFlags::DETACH).context("detaching the old root")?;
     Ok(())
+}
+
+/// Nix's database is on the machine's disk once Nix has written to it, so on
+/// the first boot of another image (an update, another environment) it lacks
+/// the new image's paths and still has the old one's. Registers the new ones
+/// and drops the paths that are gone. The image's own copy of its
+/// registration in `/nix/var/nix` says which image the database last took.
+fn register_image() -> anyhow::Result<()> {
+    const IMAGE: &str = "/etc/nix/registration";
+    const LOADED: &str = "/nix/var/nix/registration";
+    let image = match fs::read(IMAGE) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).context(IMAGE),
+    };
+    if fs::read(LOADED).is_ok_and(|loaded| loaded == image) {
+        return Ok(());
+    }
+    log("init: registering the image's store paths with Nix");
+    let status = std::process::Command::new("nix-store")
+        .arg("--load-db")
+        .stdin(fs::File::open(IMAGE)?)
+        .status()
+        .context("running nix-store --load-db")?;
+    anyhow::ensure!(status.success(), "nix-store --load-db: {status}");
+    let status = std::process::Command::new("nix-store")
+        .arg("--verify")
+        .status()
+        .context("running nix-store --verify")?;
+    anyhow::ensure!(status.success(), "nix-store --verify: {status}");
+    fs::write(LOADED, image).context(LOADED)
 }
 
 /// The ext2/3/4 superblock's magic, 0xEF53 at byte 1080.

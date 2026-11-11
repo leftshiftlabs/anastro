@@ -15,6 +15,9 @@ use anyhow::{Context, bail, ensure};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{sleep, timeout};
 
+/// A store path the image doesn't have.
+const GONE: &str = "/nix/store/00000000000000000000000000000000-gone";
+
 fn cmd(command: &str) -> ExecRequest {
     ExecRequest {
         command: command.into(),
@@ -66,6 +69,14 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     ensure!(r.stdout == "built in /build\n", "after a reboot: {r:?}");
     println!("ok what nix built persists across boots");
+    let r = vm
+        .exec(cmd(&format!(
+            "nix-store --check-validity {GONE} 2>/dev/null && echo still; \
+             cmp /etc/nix/registration /nix/var/nix/registration && echo taken"
+        )))
+        .await?;
+    ensure!(r.stdout == "taken\n", "after a reboot: {r:?}");
+    println!("ok another image's paths are dropped from nix's database");
     vm.call(&GuestRequest::Shutdown).await?;
     vm.wait(Duration::from_secs(20)).await?;
 
@@ -145,6 +156,16 @@ async fn checks(vm: &TestVm, workspace: &std::path::Path) -> anyhow::Result<()> 
         "{r:?}"
     );
     println!("ok nix, its database, a build");
+
+    // As if the disk's database had last taken another image, with a path
+    // that image had and this one hasn't.
+    let r = vm
+        .exec(cmd(&format!(
+            "printf '{GONE}\\nsha256:0prs0ri6g9mcblzndrg2p70xdy7cnqz95pdml7l8xf38fbzqv6j9\\n1\\n\\n0\\n' \
+             | nix-store --load-db && nix-store --check-validity {GONE} && echo other > /nix/var/nix/registration"
+        )))
+        .await?;
+    ensure!(r.code == Some(0), "{r:?}");
 
     // §14.6: SIGINT first...
     let mut c = vm.request(&GuestRequest::Exec(cmd("sleep 1000"))).await?;
