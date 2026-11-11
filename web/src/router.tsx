@@ -20,7 +20,15 @@ import { Fleet } from "./routes/ops";
 import { InferenceSettings } from "./routes/inference";
 import { McpSettings, type McpSearch } from "./routes/mcp";
 import { MemberSettings } from "./routes/members";
-import { AccountSettings, DeviceSettings, InterfaceSettings, SettingsLayout, TokenSettings } from "./routes/settings";
+import {
+  AccountSettings,
+  ArchivedThreadSettings,
+  DeviceSettings,
+  InterfaceSettings,
+  SettingsLayout,
+  ThreadSettings,
+  TokenSettings,
+} from "./routes/settings";
 import { SignIn, SignInFinish } from "./routes/sign-in";
 import { ThreadView } from "./routes/thread";
 
@@ -118,6 +126,8 @@ const settingsPages = [
   createRoute({ getParentRoute: () => settingsRoute, path: "/devices", component: DeviceSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/tokens", component: TokenSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/interface", component: InterfaceSettings }),
+  createRoute({ getParentRoute: () => settingsRoute, path: "/threads", component: ThreadSettings }),
+  createRoute({ getParentRoute: () => settingsRoute, path: "/archived", component: ArchivedThreadSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/members", component: MemberSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/inference", component: InferenceSettings }),
   // Where an MCP server's authorization comes back to (§19.9), with how it went.

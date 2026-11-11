@@ -1,6 +1,21 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Outlet } from "@tanstack/react-router";
-import { Bot, KeyRound, Laptop, MonitorSmartphone, Plug, Plus, ShieldCheck, SlidersHorizontal, UserRound, Users } from "lucide-react";
+import {
+  Archive,
+  ArchiveX,
+  Bot,
+  KeyRound,
+  Laptop,
+  ListChecks,
+  MonitorSmartphone,
+  Plug,
+  Plus,
+  ShieldCheck,
+  SlidersHorizontal,
+  Trash2,
+  UserRound,
+  Users,
+} from "lucide-react";
 import { type ComponentType, useState } from "react";
 import { api, call, errorMessage, isStepUp } from "@/api/client";
 import {
@@ -11,9 +26,11 @@ import {
   passkeysQuery,
   projectsQuery,
   sessionsQuery,
+  threadsQuery,
 } from "@/api/queries";
-import type { Passkey } from "@/api/types";
+import type { Passkey, Project, Thread } from "@/api/types";
 import { Confirm } from "@/components/confirm";
+import { DeleteThreadDialog } from "@/components/delete-thread";
 import { notify } from "@/components/notices";
 import { Choice, CodeBox, CopyButton, PageBody, PageHeader } from "@/components/page";
 import { Field, SettingsEmpty, SettingsLoading, SettingsRow, SettingsSection } from "@/components/settings-layout";
@@ -22,11 +39,13 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogFooter, DialogHeader, DialogPanel, DialogPopup, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { providerLabel, registerPasskey, startOidc } from "@/lib/auth";
 import { browserName } from "@/lib/browser";
 import { ago } from "@/lib/format";
 import { useCurrent } from "@/lib/org";
 import { MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE, useUi } from "@/lib/store";
+import { AUTO_SETTLE_DAYS, MAX_AUTO_SETTLE_DAYS, MIN_AUTO_SETTLE_DAYS } from "@/lib/thread-list";
 import { cn } from "@/lib/utils";
 import { cancelled, passkeysSupported } from "@/lib/webauthn";
 
@@ -36,7 +55,16 @@ export const report = (what: string) => (e: Error) => {
 };
 
 type Page = {
-  to: "/settings" | "/settings/devices" | "/settings/tokens" | "/settings/interface" | "/settings/members" | "/settings/inference" | "/settings/mcp";
+  to:
+    | "/settings"
+    | "/settings/devices"
+    | "/settings/tokens"
+    | "/settings/interface"
+    | "/settings/threads"
+    | "/settings/archived"
+    | "/settings/members"
+    | "/settings/inference"
+    | "/settings/mcp";
   title: string;
   icon: ComponentType<{ className?: string }>;
 };
@@ -46,6 +74,8 @@ const personal: Page[] = [
   { to: "/settings/devices", title: "Devices & sessions", icon: MonitorSmartphone },
   { to: "/settings/tokens", title: "API tokens", icon: KeyRound },
   { to: "/settings/interface", title: "Interface", icon: SlidersHorizontal },
+  { to: "/settings/threads", title: "Threads", icon: ListChecks },
+  { to: "/settings/archived", title: "Archived threads", icon: Archive },
 ];
 
 const organization: Page[] = [
@@ -234,6 +264,144 @@ export function InterfaceSettings() {
         />
       </SettingsSection>
     </SettingsPage>
+  );
+}
+
+/** Settings → Threads: when idle threads settle on their own (T3 Code's auto-settle), kept in this browser. */
+export function ThreadSettings() {
+  const days = useUi((s) => s.autoSettleDays);
+  const set = useUi((s) => s.setAutoSettleDays);
+  const [typed, setTyped] = useState<string | null>(null);
+  const commit = () => {
+    const n = Math.round(Number(typed));
+    if (typed !== null && typed.trim() && Number.isFinite(n)) set(Math.min(MAX_AUTO_SETTLE_DAYS, Math.max(MIN_AUTO_SETTLE_DAYS, n)));
+    setTyped(null);
+  };
+  return (
+    <SettingsPage title="Threads">
+      <SettingsSection title="Auto-settle">
+        <SettingsRow
+          title="Auto-settle inactive threads"
+          description="Sidebar threads with no activity for this long settle automatically. Pinned threads, and threads set to never auto-settle, stay."
+          control={
+            <Switch aria-label="Auto-settle inactive threads" checked={days !== null} onCheckedChange={(on) => set(on ? AUTO_SETTLE_DAYS : null)} />
+          }
+        />
+        {days !== null && (
+          <SettingsRow
+            title="Days before auto-settle"
+            description="Any new activity un-settles a thread automatically."
+            control={
+              <Input
+                aria-label="Days before auto-settle"
+                type="number"
+                min={MIN_AUTO_SETTLE_DAYS}
+                max={MAX_AUTO_SETTLE_DAYS}
+                className="w-20"
+                value={typed ?? String(days)}
+                onChange={(e) => setTyped(e.target.value)}
+                onBlur={commit}
+                onKeyDown={(e) => e.key === "Enter" && commit()}
+              />
+            }
+          />
+        )}
+      </SettingsSection>
+    </SettingsPage>
+  );
+}
+
+/** Settings → Archived threads (T3 Code's ArchivedThreadsPanel): each project's, to unarchive or delete. */
+export function ArchivedThreadSettings() {
+  const projects = useCurrent().projects;
+  return (
+    <SettingsPage title="Archived threads">
+      {projects.length === 0 ? (
+        <SettingsSection title="Archive">
+          <SettingsEmpty>No archived threads.</SettingsEmpty>
+        </SettingsSection>
+      ) : (
+        projects.map((p) => <ArchivedThreads key={p.id} project={p} />)
+      )}
+    </SettingsPage>
+  );
+}
+
+function ArchivedThreads({ project }: { project: Project }) {
+  const qc = useQueryClient();
+  const archived = useQuery({
+    queryKey: ["threads", { project: project.id, archived: true }],
+    queryFn: () => call(api.GET("/v1/threads", { params: { query: { project: project.id, archived_only: true } } })),
+  });
+  const [deleting, setDeleting] = useState<Thread | null>(null);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const unarchive = useMutation({
+    mutationFn: (t: Thread) => call(api.POST("/v1/threads/{id}/unarchive", { params: { path: { id: t.id } } })),
+    onSuccess: (d) => {
+      qc.setQueryData(["thread", d.thread.id], d);
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+      void qc.invalidateQueries({ queryKey: threadsQuery(project.id).queryKey });
+    },
+    onError: report("Failed to unarchive the thread"),
+  });
+  const list = [...(archived.data ?? [])].sort((a, b) => (b.archived_at ?? b.created_at).localeCompare(a.archived_at ?? a.created_at));
+  return (
+    <SettingsSection title={project.name}>
+      {archived.isPending ? (
+        <SettingsLoading rows={1} />
+      ) : archived.isError ? (
+        <SettingsEmpty>{errorMessage(archived.error)}</SettingsEmpty>
+      ) : list.length === 0 ? (
+        <SettingsEmpty>No archived threads.</SettingsEmpty>
+      ) : (
+        list.map((t) => (
+          <SettingsRow
+            key={t.id}
+            title={t.title || "Untitled"}
+            description={`Archived ${ago(t.archived_at ?? t.created_at)} · Created ${ago(t.created_at)}`}
+            control={
+              <div className="flex shrink-0 items-center gap-2">
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        variant="outline"
+                        size="icon-sm"
+                        aria-label={`Unarchive ${t.title || "Untitled"}`}
+                        disabled={unarchive.isPending && unarchive.variables?.id === t.id}
+                        onClick={() => unarchive.mutate(t)}
+                      />
+                    }
+                  >
+                    <ArchiveX className="size-3.5" />
+                  </TooltipTrigger>
+                  <TooltipPopup>Unarchive</TooltipPopup>
+                </Tooltip>
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        variant="destructive-outline"
+                        size="icon-sm"
+                        aria-label={`Delete ${t.title || "Untitled"}`}
+                        onClick={() => {
+                          setDeleting(t);
+                          setDeleteOpen(true);
+                        }}
+                      />
+                    }
+                  >
+                    <Trash2 className="size-3.5" />
+                  </TooltipTrigger>
+                  <TooltipPopup>Delete</TooltipPopup>
+                </Tooltip>
+              </div>
+            }
+          />
+        ))
+      )}
+      {deleting && <DeleteThreadDialog thread={deleting} open={deleteOpen} onOpenChange={setDeleteOpen} />}
+    </SettingsSection>
   );
 }
 

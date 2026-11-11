@@ -1,7 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { expect, test, vi } from "vitest";
 import { useUi } from "@/lib/store";
-import { choose, fakeApi, renderApp, signedIn } from "@/test/fake-api";
+import { choose, fakeApi, renderApp, signedIn, thread } from "@/test/fake-api";
 
 const methods = { passkeys: true, oidc: [{ name: "google" }] };
 
@@ -45,6 +45,38 @@ test("Interface: a diff's files can start collapsed", async () => {
   expect(useUi.getState().diffPrefs.collapsed).toBe(true);
   await choose("Default diff file state", "Expanded");
   expect(useUi.getState().diffPrefs.collapsed).toBe(false);
+});
+
+test("Threads: idle threads auto-settle after the days set, or never", async () => {
+  fakeApi({ ...signedIn });
+  renderApp("/settings/threads");
+  const days = await screen.findByRole("spinbutton", { name: "Days before auto-settle" });
+  expect(days).toHaveValue(7);
+  fireEvent.change(days, { target: { value: "200" } });
+  fireEvent.blur(days);
+  expect(useUi.getState().autoSettleDays).toBe(90);
+  fireEvent.click(screen.getByRole("switch", { name: "Auto-settle inactive threads" }));
+  expect(useUi.getState().autoSettleDays).toBeNull();
+  expect(screen.queryByRole("spinbutton", { name: "Days before auto-settle" })).not.toBeInTheDocument();
+});
+
+test("Archived threads: each project's, unarchived or deleted", async () => {
+  let archived = [thread({ id: "t9", title: "Old work", status: "archived", archived_at: "2026-02-01T00:00:00Z" }).thread];
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/threads": (c: { query: URLSearchParams }) => (c.query.get("archived_only") === "true" ? archived : []),
+    "POST /v1/threads/:id/unarchive": () => {
+      archived = [];
+      return thread({ id: "t9", title: "Old work" });
+    },
+  });
+  renderApp("/settings/archived");
+  const section = await screen.findByRole("region", { name: "api-server" });
+  expect(await within(section).findByText("Old work")).toBeInTheDocument();
+  expect(within(section).getByRole("button", { name: "Delete Old work" })).toBeInTheDocument();
+  fireEvent.click(within(section).getByRole("button", { name: "Unarchive Old work" }));
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t9/unarchive")).toHaveLength(1));
+  expect(await within(section).findByText("No archived threads.")).toBeInTheDocument();
 });
 
 test("Interface: the terminal's font size", async () => {
