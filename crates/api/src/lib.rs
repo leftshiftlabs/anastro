@@ -56,6 +56,9 @@ pub struct AppState {
     pub node_name: Option<String>,
     /// `[auth]`: session lifetimes, step-up, passkeys and OIDC (§18.2).
     pub auth: Arc<auth::web::WebAuth>,
+    /// `secretd` on this node, which serves the cluster secret store (§8.2);
+    /// None where it doesn't run.
+    pub secrets: Option<anastro_secretd::client::Client>,
     /// The node config's `cluster.operator_keys`, admitted to the host
     /// operations a rollout drains nodes with (§4.4, §9.6).
     pub operators: Option<tokio::sync::watch::Receiver<anastro_iroh_transport::EndpointSet>>,

@@ -17,6 +17,7 @@ anastro-integrations.workspace = true
 anastro-dwfs-control.workspace = true
 anastro-iroh-transport.workspace = true
 anastro-objstore.workspace = true
+anastro-secretd.workspace = true
 anyhow.workspace = true
 cedar-policy.workspace = true
 data-encoding = "2"

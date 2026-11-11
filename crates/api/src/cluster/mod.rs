@@ -18,6 +18,7 @@ mod oidc;
 mod orgs;
 mod passkeys;
 mod save;
+mod secret_store;
 mod sessions;
 mod subagents;
 mod system;
@@ -49,6 +50,7 @@ use crate::{ApiError, AppState};
         (name = "threads", description = "Threads: conversations run by the agents sidecar (§14)"),
         (name = "integrations", description = "The GitHub App, repositories and git settings (§19.1, §19.2)"),
         (name = "secrets", description = "Secrets from 1Password: connections, bindings, approvals, saves (§19.4–§19.7)"),
+        (name = "cluster-secrets", description = "The cluster's own secret store, served by secretd (§8.2, §8.3)"),
         (name = "mcp", description = "Remote MCP servers, users' connections to them, and threads' MCP tools (§19.9)"),
     ),
     components(schemas(anastro_api_types::Problem))
@@ -74,6 +76,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(subagents::router())
         .merge(notes_live::router())
         .merge(integrations::router())
+        .merge(secret_store::router())
 }
 
 pub(crate) fn db(state: &AppState) -> Result<&Db, ApiError> {

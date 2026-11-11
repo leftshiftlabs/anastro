@@ -1804,6 +1804,287 @@
         ]
       }
     },
+    "/v1/cluster/secrets": {
+      "get": {
+        "tags": [
+          "cluster-secrets"
+        ],
+        "summary": "The store's secrets: paths, versions, consumers and when they were set\nand rotated. Never values.",
+        "operationId": "list_cluster_secrets",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/StoredSecret"
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No secret store on this node",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      },
+      "put": {
+        "tags": [
+          "cluster-secrets"
+        ],
+        "summary": "Set a secret: a new one, or a new version of one. The version before is\nkept for consumers that haven't reloaded.",
+        "operationId": "set_cluster_secret",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetSecret"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoredSecret"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "An invalid path, value or consumer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No secret store on this node",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      },
+      "delete": {
+        "tags": [
+          "cluster-secrets"
+        ],
+        "summary": "Remove a secret, every version of it.",
+        "operationId": "remove_cluster_secret",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "404": {
+            "description": "No such secret",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No secret store on this node",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
+    "/v1/cluster/secrets/rekey": {
+      "post": {
+        "tags": [
+          "cluster-secrets"
+        ],
+        "summary": "Re-wrap every data key the previous KEK wrapped with this node's KEK\n(§8.3), once `anastroctl unseal` has given the node both. Safe to run\non every node at once; done when `remaining` is 0.",
+        "operationId": "rekey_cluster_secrets",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RekeyStatus"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No secret store on this node",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
+    "/v1/cluster/secrets/reveal": {
+      "post": {
+        "tags": [
+          "cluster-secrets"
+        ],
+        "summary": "A secret's value. Needs a device key, or a passkey or OIDC sign-in\nwithin `[auth] step_up` (§18.2); recorded as `secret.revealed` before\nit's sent.",
+        "operationId": "reveal_cluster_secret",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevealSecret"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretValue"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed, or a fresh sign-in is needed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such secret, or version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No secret store on this node, or its KEK doesn't open it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
+    "/v1/cluster/secrets/rotate": {
+      "post": {
+        "tags": [
+          "cluster-secrets"
+        ],
+        "summary": "A new version of a secret: the value given, or 32 random bytes (hex)\nthat `secretd` generates and no one sees unless it's revealed.",
+        "operationId": "rotate_cluster_secret",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RotateSecret"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoredSecret"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such secret",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No secret store on this node",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
     "/v1/fs/gc": {
       "post": {
         "tags": [
@@ -17426,6 +17707,33 @@
           }
         }
       },
+      "RekeyStatus": {
+        "type": "object",
+        "description": "Which KEKs wrap the store's data keys, after a rekey pass (§8.3).",
+        "required": [
+          "kek",
+          "rewrapped",
+          "remaining"
+        ],
+        "properties": {
+          "kek": {
+            "type": "string",
+            "description": "The KEK `secretd` wraps with, by ID (8 bytes derived from it, hex)."
+          },
+          "remaining": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Versions still under another KEK: the previous one when `secretd`\ndoesn't hold it, or one it never held. Done when this is 0.",
+            "minimum": 0
+          },
+          "rewrapped": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Versions this pass re-wrapped from the previous KEK.",
+            "minimum": 0
+          }
+        }
+      },
       "RenameOrg": {
         "type": "object",
         "required": [
@@ -17469,6 +17777,25 @@
           "fs_id": {
             "type": "string",
             "description": "A snapshot in the machine's history."
+          }
+        }
+      },
+      "RevealSecret": {
+        "type": "object",
+        "description": "Which secret to reveal: its newest version, or the one before.",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
           }
         }
       },
@@ -17531,6 +17858,24 @@
           },
           "thread": {
             "$ref": "#/components/schemas/ThreadDetail"
+          }
+        }
+      },
+      "RotateSecret": {
+        "type": "object",
+        "description": "A new version of a secret: the value given, or one `secretd` generates\n(32 random bytes, hex), which no one sees unless it's revealed.",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "value": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -17808,6 +18153,27 @@
           }
         }
       },
+      "SecretValue": {
+        "type": "object",
+        "description": "A secret's value, revealed: audited as `secret.revealed` (§18.7).",
+        "required": [
+          "path",
+          "version",
+          "value"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
       "SendMessage": {
         "type": "object",
         "required": [
@@ -17952,6 +18318,32 @@
         "properties": {
           "role": {
             "$ref": "#/components/schemas/ProjectRole"
+          }
+        }
+      },
+      "SetSecret": {
+        "type": "object",
+        "description": "A secret's value: a new secret, or a new version of one.",
+        "required": [
+          "path",
+          "value"
+        ],
+        "properties": {
+          "consumers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Replaces the consumers it had; left out, they're kept."
+          },
+          "path": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
           }
         }
       },
@@ -18195,6 +18587,44 @@
           "interrupt",
           "queue"
         ]
+      },
+      "StoredSecret": {
+        "type": "object",
+        "description": "A secret in the cluster store, never its value.",
+        "required": [
+          "path",
+          "version",
+          "consumers",
+          "created_at",
+          "rotated_at"
+        ],
+        "properties": {
+          "consumers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The services that read it (§8.6), as whoever set it named them."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "path": {
+            "type": "string",
+            "description": "Hierarchical, e.g. `storage/backups/access_key_id`."
+          },
+          "rotated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the newest version was written."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Its newest version; each write is a new one, and the one before is\nkept for consumers that haven't reloaded."
+          }
+        }
       },
       "Subagent": {
         "type": "object",
@@ -19560,6 +19990,10 @@
     {
       "name": "secrets",
       "description": "Secrets from 1Password: connections, bindings, approvals, saves (§19.4–§19.7)"
+    },
+    {
+      "name": "cluster-secrets",
+      "description": "The cluster's own secret store, served by secretd (§8.2, §8.3)"
     },
     {
       "name": "mcp",

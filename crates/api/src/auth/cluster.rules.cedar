@@ -24,7 +24,8 @@ forbid (
     Action::"remove_passkey",
     Action::"unlink_oidc_identity",
     Action::"create_invite",
-    Action::"create_recovery_link"
+    Action::"create_recovery_link",
+    Action::"reveal_cluster_secret"
   ],
   resource
 )

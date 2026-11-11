@@ -13,6 +13,7 @@ mod node;
 mod notes;
 mod orgs;
 mod remote;
+mod secret_store;
 mod secrets;
 mod storage;
 mod terminal;
@@ -110,7 +111,8 @@ enum Cmd {
         /// The ticket the node prints on its console.
         ticket: String,
     },
-    /// The secrets bundle, secrets.age in the config repo (§8).
+    /// The secrets bundle, secrets.age in the config repo (§8.2), and the
+    /// cluster secret store (`secret store`).
     Secret {
         #[command(subcommand)]
         cmd: SecretCmd,
@@ -716,6 +718,12 @@ enum SecretCmd {
     Ls,
     /// Remove a secret.
     Rm { path: String },
+    /// The cluster secret store in Postgres (§8.3), through secretd. The
+    /// commands above edit the bundle.
+    Store {
+        #[command(subcommand)]
+        cmd: secret_store::StoreCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -821,12 +829,20 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             println!("{}", secrets::identity_recipient(&identity_path)?);
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Secret {
+            cmd: SecretCmd::Store { cmd },
+        } => {
+            let session = open(cli.as_operator).await?;
+            let result = secret_store::run(&session, cmd).await;
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
         Cmd::Secret { cmd } => {
             let repo = Repo::load(&cli.dir)?;
             let id = secrets::identity(&identity_path)?;
             let mut bundle = secrets::load(&repo, &id)?;
             match cmd {
-                SecretCmd::Identity => unreachable!(),
+                SecretCmd::Identity | SecretCmd::Store { .. } => unreachable!(),
                 SecretCmd::Init => {
                     let added = secrets::init(&mut bundle)?;
                     if added.is_empty() {

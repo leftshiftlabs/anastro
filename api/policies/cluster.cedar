@@ -427,6 +427,9 @@ permit (principal in Role::"cluster:admin", action == Action::"list_all_orgs", r
 permit (principal, action == Action::"list_api_tokens", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("list_cluster_secrets:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"list_cluster_secrets", resource);
+
 @id("list_devices:authenticated")
 permit (principal, action == Action::"list_devices", resource)
 when { principal is User || principal is ServiceAccount };
@@ -686,6 +689,12 @@ permit (principal in Role::"cluster:operator", action == Action::"rebalance_host
 permit (principal, action == Action::"regenerate_thread_title", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("rekey_cluster_secrets:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"rekey_cluster_secrets", resource);
+
+@id("remove_cluster_secret:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"remove_cluster_secret", resource);
+
 @id("remove_inference_account:authenticated")
 permit (principal, action == Action::"remove_inference_account", resource)
 when { principal is User || principal is ServiceAccount };
@@ -742,6 +751,9 @@ when { resource has project_editor && principal in resource.project_editor };
 permit (principal, action == Action::"retry_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("reveal_cluster_secret:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"reveal_cluster_secret", resource);
+
 @id("revoke_api_token:authenticated")
 permit (principal, action == Action::"revoke_api_token", resource)
 when { principal is User || principal is ServiceAccount };
@@ -782,6 +794,9 @@ when { principal is User || principal is ServiceAccount };
 permit (principal, action == Action::"rollback_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("rotate_cluster_secret:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"rotate_cluster_secret", resource);
+
 @id("save_machine_file:project:editor")
 permit (principal, action == Action::"save_machine_file", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -793,6 +808,9 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("send_message:project:editor")
 permit (principal, action == Action::"send_message", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("set_cluster_secret:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"set_cluster_secret", resource);
 
 @id("set_default_inference_account:authenticated")
 permit (principal, action == Action::"set_default_inference_account", resource)
@@ -1003,7 +1021,8 @@ forbid (
     Action::"remove_passkey",
     Action::"unlink_oidc_identity",
     Action::"create_invite",
-    Action::"create_recovery_link"
+    Action::"create_recovery_link",
+    Action::"reveal_cluster_secret"
   ],
   resource
 )

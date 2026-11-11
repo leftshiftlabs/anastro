@@ -181,6 +181,10 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_OPD_SOCKET")]
     opd_socket: Option<PathBuf>,
 
+    /// `secretd`'s socket (§8.2); with it, the cluster secret store is on.
+    #[arg(long, env = "ANASTRO_SECRETD_SOCKET")]
+    secretd_socket: Option<PathBuf>,
+
     /// `https://<api.public_hostname>`, where GitHub sends webhooks and
     /// redirects (§19.1).
     #[arg(long, env = "ANASTRO_PUBLIC_URL")]
@@ -345,6 +349,10 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         steer_grace: args.steer_grace,
         integrations: integrations(&args)?,
         node_name: args.node_name.clone(),
+        secrets: args
+            .secretd_socket
+            .clone()
+            .map(anastro_secretd::client::Client::new),
         auth: Arc::new(match &args.auth_config {
             Some(path) => anastro_api::auth::web::WebAuth::load(path)
                 .with_context(|| format!("reading {}", path.display()))?,
