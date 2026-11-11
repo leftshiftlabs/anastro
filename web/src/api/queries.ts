@@ -41,6 +41,12 @@ export const projectNotesQuery = (project: string) =>
     queryFn: () => call(api.GET("/v1/projects/{project}/notes", { params: { path: { project } } })),
   });
 
+export const projectInferenceQuery = (project: string) =>
+  queryOptions({
+    queryKey: ["projects", project, "inference"],
+    queryFn: () => call(api.GET("/v1/projects/{project}/inference", { params: { path: { project } } })),
+  });
+
 export const membersQuery = (org: string) =>
   queryOptions({
     queryKey: ["orgs", org, "members"],

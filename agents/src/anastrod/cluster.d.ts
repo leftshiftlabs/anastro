@@ -2210,6 +2210,32 @@ export interface paths {
         patch: operations["rename_project"];
         trace?: never;
     };
+    "/v1/projects/{project}/inference": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Whether agents inside the project's machines may use the inference
+         *     gateway (§17.4), and whether the cluster allows it at all.
+         */
+        get: operations["get_project_inference"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Let agents inside the project's machines use the inference gateway with a
+         *     machine token, or not. On, a machine gets one at its next start or
+         *     within minutes; off, they stop working at their next request. Machine
+         *     tokens also need the cluster's `inference.policy.allow_machine_tokens`.
+         */
+        patch: operations["update_project_inference"];
+        trace?: never;
+    };
     "/v1/projects/{project}/members": {
         parameters: {
             query?: never;
@@ -4976,6 +5002,30 @@ export interface components {
             name: string;
             /** Format: uuid */
             org_id: string;
+        };
+        /**
+         * @description Whether agents inside the project's machines may call the inference
+         *     gateway with a machine token (§17.4): `OPENAI_API_KEY` and
+         *     `ANTHROPIC_API_KEY` in their environment, and the base URLs beside them.
+         */
+        ProjectInference: {
+            /** @description The caller may change `machine_tokens`: a project owner. */
+            can_edit?: boolean;
+            /**
+             * @description The cluster allows machine tokens at all
+             *     (`inference.policy.allow_machine_tokens`); without it the project's
+             *     setting does nothing.
+             */
+            cluster_allows: boolean;
+            /**
+             * @description The project lets its machines have machine tokens (off until an
+             *     owner turns it on).
+             */
+            machine_tokens: boolean;
+        };
+        /** @description `PATCH /v1/projects/{project}/inference`. */
+        ProjectInferenceSettings: {
+            machine_tokens: boolean;
         };
         /**
          * @description A project's shared notes (§15.3), as Markdown: what the project's agents
@@ -11003,6 +11053,68 @@ export interface operations {
             };
             /** @description The org has a project by that name */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_project_inference: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectInference"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_project_inference: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProjectInferenceSettings"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectInference"];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
