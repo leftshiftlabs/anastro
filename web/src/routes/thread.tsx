@@ -538,6 +538,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
                 <AccessPicker access={t.access} onAccess={(access) => access !== t.access && update.mutate({ access })} />
               </>
             }
+            mentions={{ project: projectId, thread: threadId, machines: attached }}
             interactionMode={mode}
             onInteractionMode={setMode}
             planFollowUp={planReady ? { onImplement: () => implement(false), onImplementInNewThread: () => implement(true) } : undefined}

@@ -1,3 +1,4 @@
+import { threadOfUrl } from "./composer-menu";
 import { useUi } from "./store";
 
 /** `text` fenced, the fence longer than any run of backticks in it so the block holds it whole (T3 Code's formatReviewCommentFence). */
@@ -48,6 +49,17 @@ export function addMention(key: string, mention: string) {
   ui.setDraft(key, `${draft}${draft === "" || /\s$/.test(draft) ? "" : " "}${mention} `);
 }
 
+/** Take a mention back out of a draft, and a space beside it. */
+export function removeMention(key: string, mention: string) {
+  const ui = useUi.getState();
+  const draft = ui.drafts[key] ?? "";
+  const at = draft.indexOf(mention);
+  if (at < 0) return;
+  const end = at + mention.length;
+  const [start, until] = draft[end] === " " ? [at, end + 1] : draft[at - 1] === " " ? [at - 1, end] : [at, end];
+  ui.setDraft(key, draft.slice(0, start) + draft.slice(until));
+}
+
 /** Add a block to the end of a draft, its own paragraph. */
 export function addToDraft(key: string, block: string) {
   const ui = useUi.getState();
@@ -94,25 +106,36 @@ export function parseContext(text: string): ContextSegment[] {
   return out;
 }
 
-export type MentionSegment = { kind: "text"; text: string } | { kind: "mention"; label: string; path: string };
+export type MentionSegment =
+  | { kind: "text"; text: string }
+  | { kind: "mention"; raw: string; label: string; path: string }
+  | { kind: "thread"; raw: string; label: string; project: string; thread: string };
 
 const MENTION = /\[((?:\\.|[^\\\]\n])+)\]\(([^()\s]+)\)/g;
 
-/** The mentions of files in text, as `fileMention` writes them: links to a relative path, between the text. */
+/**
+ * The mentions in text, between it: of files as `fileMention` writes them,
+ * links to a relative path, and of threads as `threadMention` does.
+ */
 export function splitMentions(text: string): MentionSegment[] {
   const out: MentionSegment[] = [];
   let at = 0;
   for (const m of text.matchAll(MENTION)) {
-    if (/^(?:[a-z][a-z\d+.-]*:|#|\/\/)/i.test(m[2])) continue;
+    const thread = threadOfUrl(m[2]);
+    if (!thread && /^(?:[a-z][a-z\d+.-]*:|#|\/\/)/i.test(m[2])) continue;
     if (m.index > at) out.push({ kind: "text", text: text.slice(at, m.index) });
+    at = m.index + m[0].length;
+    if (thread) {
+      out.push({ kind: "thread", raw: m[0], label: m[1].replace(/\\(.)/g, "$1"), ...thread });
+      continue;
+    }
     let path = m[2];
     try {
       path = decodeURIComponent(path);
     } catch {
       // Kept as written.
     }
-    out.push({ kind: "mention", label: m[1].replace(/\\(.)/g, "$1"), path });
-    at = m.index + m[0].length;
+    out.push({ kind: "mention", raw: m[0], label: m[1].replace(/\\(.)/g, "$1"), path });
   }
   if (at < text.length) out.push({ kind: "text", text: text.slice(at) });
   return out;

@@ -1,5 +1,17 @@
 import { CheckIcon, CornerUpRightIcon, FileIcon, ListPlusIcon, Minimize2Icon, PaperclipIcon, PlayIcon, XIcon } from "lucide-react";
-import { type ClipboardEvent, type DragEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import type { Machine } from "@/api/types";
 import {
   caretOnEdge,
   historyEntries,
@@ -15,7 +27,8 @@ import {
   stepHistory,
   timelinePageKey,
 } from "@/lib/composer";
-import { addMention, MENTION_TYPE } from "@/lib/chat-context";
+import { addMention, fileMention, MENTION_TYPE } from "@/lib/chat-context";
+import { detectTrigger, replaceRange, threadMention, threadUrl, type Trigger } from "@/lib/composer-menu";
 import { type DraftFile, draftFiles, type StashEntry, useDrafts } from "@/lib/drafts";
 import type { Effort, Traits } from "@/lib/traits";
 import { fmt } from "@/lib/inference";
@@ -24,6 +37,7 @@ import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { notify } from "../notices";
 import { Spinner } from "../ui/spinner";
+import { ComposerMenu, type MenuItem, menuOptionId, useMenuItems } from "./composer-menu";
 import { DraftContextChips } from "./context-chips";
 import { ContextMeter, type ContextUsage } from "./context-meter";
 import { ModelPicker } from "./model-picker";
@@ -94,7 +108,14 @@ type Props = {
   onInteractionMode?(mode: InteractionMode): void;
   /** A plan waits for you: with nothing typed the send button implements it, with feedback it refines it (T3 Code's). */
   planFollowUp?: { onImplement(): Promise<unknown>; onImplementInNewThread(): Promise<unknown> };
+  /**
+   * What `@` mentions (T3 Code's composer mentions): the project's threads, and
+   * the files of the thread's machine, the panel's when it shows one of them.
+   */
+  mentions?: { project?: string; thread?: string; machines?: readonly Machine[] };
 };
+
+const SIGIL: Record<Trigger["kind"], string> = { mention: "@", command: "/" };
 
 const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 const MAX_FILES = 10;
@@ -216,6 +237,7 @@ export function Composer({
   interactionMode,
   onInteractionMode,
   planFollowUp,
+  mentions,
 }: Props) {
   const text = useUi((s) => s.drafts[draftKey] ?? "");
   const setDraft = useUi((s) => s.setDraft);
@@ -238,6 +260,30 @@ export function Composer({
   const closeStash = useCallback(() => setStashOpen(false), []);
   const [pulse, setPulse] = useState({ key: 0, on: false });
   const pulseTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+
+  // The `@` or `/` word at the caret opens the menu, until Escape closes it for that word (T3 Code's composer trigger).
+  const [trigger, setTrigger] = useState<(Trigger & { key: string }) | null>(null);
+  const dismissed = useRef<Trigger | null>(null);
+  const [highlighted, setHighlighted] = useState<string | null>(null);
+  const listId = useId();
+  const track = (value: string, start: number, end: number) => {
+    const next = start === end ? detectTrigger(value, start) : null;
+    const d = dismissed.current;
+    if (next && d && next.kind === d.kind && next.start === d.start) return setTrigger(null);
+    dismissed.current = null;
+    setTrigger(next && { ...next, key: draftKey });
+  };
+  const shownMachine = useUi((s) => s.inspector.machine);
+  const searchable = mentions?.machines?.filter((m) => m.workspace && m.head) ?? [];
+  const live =
+    trigger && trigger.key === draftKey && !sending && text.slice(trigger.start, trigger.end) === SIGIL[trigger.kind] + trigger.query ? trigger : null;
+  const menuTrigger = live?.kind === "mention" && mentions ? live : null;
+  const menu = useMenuItems(menuTrigger, {
+    project: mentions?.project,
+    thread: mentions?.thread,
+    machine: searchable.find((m) => m.id === shownMachine) ?? searchable[0] ?? mentions?.machines?.[0],
+  });
+  const activeItem = menu.items.find((i) => i.id === highlighted) ?? menu.items[0];
 
   // Holding ⌘ turns the steer button into the queue one, as in T3 Code.
   useEffect(() => {
@@ -372,6 +418,41 @@ export function Composer({
     setDraft(draftKey, next);
   };
 
+  /** A mention picked from the menu takes the place of the `@` word, as a markdown link the agent reads. */
+  const pick = (item: MenuItem) => {
+    if (!menuTrigger) return;
+    const mention =
+      item.type === "file" ? fileMention(item.path) : threadMention(item.label, threadUrl(window.location.origin, item.thread.project, item.thread.id));
+    const next = replaceRange(text, menuTrigger.start, menuTrigger.end, `${mention} `);
+    setTrigger(null);
+    setHighlighted(null);
+    replace(next.text, next.cursor);
+    input.current?.focus();
+  };
+
+  /** The menu's keys: ↑ and ↓ move, Enter or Tab picks, Escape closes it (T3 Code's). */
+  const menuKey = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    if (!menuTrigger || e.nativeEvent.isComposing) return false;
+    if (e.key === "Escape") {
+      e.stopPropagation();
+      dismissed.current = menuTrigger;
+      setTrigger(null);
+      return true;
+    }
+    if (e.shiftKey || e.altKey || e.metaKey || e.ctrlKey) return false;
+    if ((e.key === "ArrowDown" || e.key === "ArrowUp") && menu.items.length > 0) {
+      const at = activeItem ? menu.items.indexOf(activeItem) : 0;
+      const n = menu.items.length;
+      setHighlighted(menu.items[(at + (e.key === "ArrowDown" ? 1 : -1) + n) % n].id);
+      return true;
+    }
+    if ((e.key === "Enter" || e.key === "Tab") && activeItem) {
+      pick(activeItem);
+      return true;
+    }
+    return false;
+  };
+
   /** ↑ and ↓ on the first or last line recall the prompts you sent (T3 Code's prompt history). */
   const recall = (e: ReactKeyboardEvent<HTMLTextAreaElement>, direction: "backward" | "forward") => {
     if (e.shiftKey || e.altKey || e.metaKey || e.ctrlKey || e.nativeEvent.isComposing || files.length > 0) return false;
@@ -483,6 +564,18 @@ export function Composer({
       )}
       {banners && <div className="mx-auto w-full max-w-(--chat-content-max-width)">{banners}</div>}
       <div className="group/composer-surface relative isolate mx-auto w-full max-w-(--chat-content-max-width) before:pointer-events-none before:absolute before:inset-0 before:z-0 before:rounded-2xl before:bg-card/(--glass-opacity) before:backdrop-blur-(--glass-blur) dark:before:bg-[color-mix(in_srgb,var(--color-neutral-950)_97%,var(--color-white))]/(--glass-opacity)">
+        {menuTrigger && !stashOpen && (
+          <ComposerMenu
+            listId={listId}
+            kind={menuTrigger.kind}
+            items={menu.items}
+            loading={menu.loading}
+            empty={menu.empty}
+            active={activeItem?.id ?? null}
+            onHighlight={setHighlighted}
+            onSelect={pick}
+          />
+        )}
         {stashOpen && (
           <StashMenu
             entries={stash}
@@ -557,9 +650,20 @@ export function Composer({
                       ? "Add feedback to refine the plan, or leave this blank to implement it"
                       : "Ask anything…")
               }
-              onChange={(e) => setDraft(draftKey, e.target.value)}
+              aria-autocomplete="list"
+              aria-controls={menuTrigger && !stashOpen && menu.items.length > 0 ? listId : undefined}
+              aria-activedescendant={menuTrigger && !stashOpen && activeItem ? menuOptionId(listId, activeItem.id) : undefined}
+              onChange={(e) => {
+                setDraft(draftKey, e.target.value);
+                track(e.target.value, e.target.selectionStart, e.target.selectionEnd);
+              }}
+              onSelect={(e) => track(e.currentTarget.value, e.currentTarget.selectionStart, e.currentTarget.selectionEnd)}
               onPaste={paste}
               onKeyDown={(e) => {
+                if (!stashOpen && menuKey(e)) {
+                  e.preventDefault();
+                  return;
+                }
                 // T3 Code's thread.editQueuedMessage: ⌥↑ at the very start.
                 if (
                   e.key === "ArrowUp" &&

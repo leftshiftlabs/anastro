@@ -1,15 +1,24 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render as renderInto, screen, within } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { beforeEach, expect, test, vi } from "vitest";
 import { MENTION_TYPE } from "@/lib/chat-context";
 import { MAX_PROMPT_CHARS, PASTE_AS_FILE_BYTES } from "@/lib/composer";
 import { useDrafts } from "@/lib/drafts";
 import { useUi } from "@/lib/store";
+import { fakeApi, machine, thread } from "@/test/fake-api";
 import { ChatDropZone, Composer } from "./composer";
 
 beforeEach(() => {
   useUi.setState({ drafts: {} });
   useDrafts.setState({ files: {}, stash: [] });
 });
+
+const render = (ui: ReactNode) =>
+  renderInto(ui, { wrapper: ({ children }) => <QueryClientProvider client={new QueryClient()}>{children}</QueryClientProvider> });
+
+/** Type into the composer, the caret after what's typed. */
+const type = (input: HTMLTextAreaElement, value: string) => fireEvent.change(input, { target: { value, selectionStart: value.length, selectionEnd: value.length } });
 
 function composer(props: Partial<Parameters<typeof Composer>[0]> = {}) {
   const onSend = vi.fn(async () => {});
@@ -183,4 +192,82 @@ test("↑ leaves a draft of yours alone", () => {
   input.setSelectionRange(0, 0);
   fireEvent.keyDown(input, { key: "ArrowUp" });
   expect(input.value).toBe("my draft");
+});
+
+function mentionApi() {
+  const dir = (entries: { name: string; kind: "file" | "dir" }[]) => ({
+    fs_id: "fs1",
+    kind: "dir",
+    mode: 0o755,
+    mtime: "2026-01-01T00:00:00Z",
+    path: "",
+    size: 0,
+    entries: entries.map((e) => ({ ...e, size: 1 })),
+  });
+  return fakeApi({
+    "GET /v1/threads": [
+      thread({ id: "t1", title: "Fix flaky auth test" }).thread,
+      thread({ id: "t2", title: "Auth flake, again" }).thread,
+      thread({ id: "t3", title: "Deploy" }).thread,
+    ],
+    "GET /v1/machines/:id/files": (c: { query: URLSearchParams }) =>
+      c.query.get("search")
+        ? dir([
+            { name: "docs/auth.md", kind: "file" },
+            { name: "src/auth.ts", kind: "file" },
+          ])
+        : dir([
+            { name: "README.md", kind: "file" },
+            { name: "src", kind: "dir" },
+          ]),
+  });
+}
+
+const mentions = { project: "p1", thread: "t1", machines: [machine({ head: "fs1", workspace: "w1" })] };
+
+test("@ mentions a file on the thread's machine, searched on its host: ↑↓ move, Enter picks", async () => {
+  const api = mentionApi();
+  const { input, onSend } = composer({ mentions });
+  type(input, "See @");
+  const top = await screen.findByRole("listbox", { name: "Files and threads" });
+  expect(await within(top).findAllByRole("option")).toHaveLength(2);
+  expect(within(top).getAllByRole("option").map((o) => o.textContent)).toEqual(["README.md", "src"]);
+
+  type(input, "See @auth");
+  // Threads by title, this one left out, then the files.
+  await screen.findByText("auth.ts");
+  const list = screen.getByRole("listbox", { name: "Files and threads" });
+  expect(within(list).getAllByRole("option").map((o) => o.textContent)).toEqual(["Auth flake, againThread", "auth.mddocs", "auth.tssrc"]);
+  expect(api.calls.some((c) => c.query.get("search") === "auth" && c.query.get("fs_id") === "fs1")).toBe(true);
+  expect(within(list).getAllByRole("option")[0]).toHaveAttribute("aria-selected", "true");
+  fireEvent.keyDown(input, { key: "ArrowDown" });
+  fireEvent.keyDown(input, { key: "ArrowDown" });
+  expect(input.getAttribute("aria-activedescendant")).toBe(within(list).getAllByRole("option")[2].id);
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(input.value).toBe("See [auth.ts](src/auth.ts) ");
+  expect(onSend).not.toHaveBeenCalled();
+  expect(screen.queryByRole("listbox")).toBeNull();
+  // It shows in the chips, where its × takes it out.
+  const chips = screen.getByLabelText("Context in this message");
+  expect(within(chips).getByRole("button", { name: "File src/auth.ts" })).toBeTruthy();
+  fireEvent.click(within(chips).getByRole("button", { name: "Remove auth.ts" }));
+  expect(input.value).toBe("See ");
+});
+
+test("@ mentions a thread in the project as a link to it; Escape closes the menu for that word", async () => {
+  mentionApi();
+  const { input, onSend } = composer({ mentions });
+  type(input, "Like @flake");
+  fireEvent.click((await screen.findByText("Auth flake, again")).closest("[role=option]")!);
+  expect(input.value).toBe(`Like [Auth flake, again](${window.location.origin}/projects/p1/threads/t2) `);
+  expect(within(screen.getByLabelText("Context in this message")).getByRole("button", { name: "Thread Auth flake, again" })).toBeTruthy();
+
+  type(input, "@dep");
+  await screen.findByText("Deploy");
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(screen.queryByRole("listbox")).toBeNull();
+  type(input, "@depl");
+  expect(screen.queryByRole("listbox")).toBeNull();
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(onSend).toHaveBeenCalledWith(expect.objectContaining({ text: "@depl" }));
 });

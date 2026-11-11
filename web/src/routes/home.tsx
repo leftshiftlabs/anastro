@@ -183,6 +183,7 @@ export function NewThread({ project }: { project: Project }) {
                 <AccessPicker access={access ?? defaults.data?.access ?? "supervised"} onAccess={setAccess} />
               </>
             }
+            mentions={{ project: project.id }}
             interactionMode={mode}
             onInteractionMode={setMode}
           />

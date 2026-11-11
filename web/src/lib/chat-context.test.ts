@@ -1,5 +1,17 @@
 import { expect, test } from "vitest";
-import { addMention, addToDraft, codeContext, fence, fenceLanguage, fileMention, parseContext, quoteContext, removeFromDraft, splitMentions } from "./chat-context";
+import {
+  addMention,
+  addToDraft,
+  codeContext,
+  fence,
+  fenceLanguage,
+  fileMention,
+  parseContext,
+  quoteContext,
+  removeFromDraft,
+  removeMention,
+  splitMentions,
+} from "./chat-context";
 import { useUi } from "./store";
 
 test("a fence is longer than any run of backticks in what it holds", () => {
@@ -69,8 +81,24 @@ test("a message's context blocks are found between its text, as they were writte
 test("mentions are links to relative paths; other links stay text", () => {
   expect(splitMentions("See [my notes.md](my%20notes.md) and [docs](https://x.dev), [\\[x\\].ts](a/[x].ts)")).toEqual([
     { kind: "text", text: "See " },
-    { kind: "mention", label: "my notes.md", path: "my notes.md" },
+    { kind: "mention", raw: "[my notes.md](my%20notes.md)", label: "my notes.md", path: "my notes.md" },
     { kind: "text", text: " and [docs](https://x.dev), " },
-    { kind: "mention", label: "[x].ts", path: "a/[x].ts" },
+    { kind: "mention", raw: "[\\[x\\].ts](a/[x].ts)", label: "[x].ts", path: "a/[x].ts" },
   ]);
+});
+
+test("a link to a thread's page is a mention of the thread", () => {
+  expect(splitMentions("Like [Fix \\[auth\\]](https://a.dev/projects/p1/threads/t2) did")).toEqual([
+    { kind: "text", text: "Like " },
+    { kind: "thread", raw: "[Fix \\[auth\\]](https://a.dev/projects/p1/threads/t2)", label: "Fix [auth]", project: "p1", thread: "t2" },
+    { kind: "text", text: " did" },
+  ]);
+});
+
+test("a mention comes out of a draft with a space beside it", () => {
+  useUi.setState({ drafts: { t: "See [a.ts](a.ts) and [b.ts](b.ts)" } });
+  removeMention("t", "[a.ts](a.ts)");
+  expect(useUi.getState().drafts.t).toBe("See and [b.ts](b.ts)");
+  removeMention("t", "[b.ts](b.ts)");
+  expect(useUi.getState().drafts.t).toBe("See and");
 });
