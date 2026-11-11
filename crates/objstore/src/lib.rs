@@ -272,12 +272,36 @@ fn local(path: &str) -> anyhow::Result<LocalFileSystem> {
     Ok(LocalFileSystem::new_with_prefix(path)?)
 }
 
+/// `secret:a/b` from `dir`: `<dir>/a/b` in the node's secrets, or `<dir>/a.b`
+/// in a unit's systemd credentials (§8.6), whose names are flat. Paths have
+/// no `.`, so the two can't be confused.
 pub(crate) fn read_secret(
     dir: &Path,
     secret: &anastro_config::SecretRef,
 ) -> anyhow::Result<String> {
-    let path = dir.join(secret.path());
+    let tree = dir.join(secret.path());
+    let path = if tree.exists() {
+        tree
+    } else {
+        dir.join(secret.path().replace('/', "."))
+    };
     std::fs::read_to_string(&path)
         .map(|s| s.trim_end().to_owned())
         .with_context(|| format!("{secret}: reading {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn secrets_read_from_a_tree_or_a_units_credentials() {
+        let dir = std::env::temp_dir().join(format!("anastro-objstore-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::write(dir.join("a/b"), "tree\n").unwrap();
+        std::fs::write(dir.join("c.d"), "flat").unwrap();
+        let read = |r: &str| super::read_secret(&dir, &r.parse().unwrap());
+        assert_eq!(read("secret:a/b").unwrap(), "tree");
+        assert_eq!(read("secret:c/d").unwrap(), "flat");
+        assert!(read("secret:e/f").is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
 }

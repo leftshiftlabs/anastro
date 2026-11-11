@@ -137,32 +137,106 @@ pub struct File {
     pub unit: Option<&'static str>,
 }
 
+/// Secrets a unit gets as systemd credentials (§8.6). As the unit starts,
+/// systemd (as root) copies each from the node's tmpfs, which only root
+/// reads, into the unit's own credentials directory (`$CREDENTIALS_DIRECTORY`,
+/// `%d`), so no copy is rendered under `run_dir` for other services to
+/// read. The drop-in names a digest of the values, so changing one restarts
+/// the unit; it's root's alone, as the digest is of secrets.
+struct Credentials {
+    unit: &'static str,
+    conf: String,
+    digest: sha2::Sha256,
+}
+
+impl Credentials {
+    fn new(unit: &'static str) -> Self {
+        Self {
+            unit,
+            conf: String::new(),
+            digest: sha2::Digest::new(),
+        }
+    }
+
+    /// Secret `path` as credential `id`; with `var`, an environment
+    /// variable naming its file.
+    fn add(
+        &mut self,
+        layout: &Layout,
+        id: &str,
+        path: &str,
+        var: Option<&str>,
+    ) -> anyhow::Result<()> {
+        use sha2::Digest;
+        let file = layout.secrets_dir.join(path);
+        let value = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+        for part in [id.as_bytes(), b"\0", &value, b"\0"] {
+            self.digest.update(part);
+        }
+        self.conf
+            .push_str(&format!("LoadCredential={id}:{}\n", file.display()));
+        if let Some(var) = var {
+            self.env(var, &format!("%d/{id}"));
+        }
+        Ok(())
+    }
+
+    fn env(&mut self, var: &str, value: &str) {
+        self.conf
+            .push_str(&format!("Environment=\"{var}={value}\"\n"));
+    }
+
+    /// Any other `[Service]` line.
+    fn line(&mut self, line: &str) {
+        self.conf.push_str(line);
+        self.conf.push('\n');
+    }
+
+    /// The unit's drop-in `name`.
+    fn file(self, layout: &Layout, name: &str) -> File {
+        use sha2::Digest;
+        let digest = self.digest.finalize();
+        File {
+            path: layout.unit_dir.join(format!("{}.d/{name}", self.unit)),
+            content: format!(
+                "# Rendered by machined. Credentials digest: {}\n[Service]\n{}",
+                data_encoding::HEXLOWER.encode(&digest[..16]),
+                self.conf
+            ),
+            mode: 0o600,
+            group: None,
+            unit: Some(self.unit),
+        }
+    }
+}
+
+/// A unit's credentials drop-in, beside the drop-ins `machined` renders
+/// for other reasons.
+const CREDENTIALS_CONF: &str = "50-anastro-credentials.conf";
+
 /// The workspaces store for `apid` (credentials and presigned PUTs for
 /// runners, uploads checked) or `schedd` (GC, §13.12): `dwfs.json`, and the
-/// store's root credentials under `dwfs-secrets/` at their secret paths, for
-/// that service's group only (§12.3).
+/// store's root credentials as that unit's credentials (§12.3), named for
+/// their paths with `.` for `/`, as `anastro_objstore` reads them.
 fn dwfs_store(
     cfg: &Config,
-    secrets: &Path,
+    layout: &Layout,
     dir: &Path,
     unit: &'static str,
     files: &mut Vec<File>,
     env: &mut Vec<(&'static str, String)>,
+    creds: &mut Credentials,
 ) -> anyhow::Result<()> {
     let Some(dwfs) = dwfs_control::config::DwfsConfig::from_config(cfg) else {
         return Ok(());
     };
     for secret in dwfs.secrets() {
-        let path = secrets.join(secret.path());
-        let content = std::fs::read_to_string(&path)
-            .with_context(|| format!("{secret}: reading {}", path.display()))?;
-        files.push(File {
-            path: dir.join("dwfs-secrets").join(secret.path()),
-            content: content.trim_end().to_owned(),
-            mode: 0o640,
-            group: Some("anastro"),
-            unit: Some(unit),
-        });
+        creds.add(
+            layout,
+            &secret.path().replace('/', "."),
+            secret.path(),
+            None,
+        )?;
     }
     files.push(File {
         path: dir.join("dwfs.json"),
@@ -175,10 +249,7 @@ fn dwfs_store(
         "ANASTRO_DWFS_CONFIG",
         dir.join("dwfs.json").display().to_string(),
     ));
-    env.push((
-        "ANASTRO_DWFS_SECRETS",
-        dir.join("dwfs-secrets").display().to_string(),
-    ));
+    creds.env("ANASTRO_DWFS_SECRETS", "%d");
     Ok(())
 }
 
@@ -275,6 +346,7 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
     let mut files = Vec::new();
     let mut services = Vec::new();
     let mut apid_env = vec![("ANASTRO_NODE_NAME", node.name.clone())];
+    let mut apid_creds = Credentials::new(APID);
     let major = super::pg_upgrade::active(layout);
     let prefix = super::pg_upgrade::prefix(layout);
     let bin = |major: u32| {
@@ -382,18 +454,13 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
             group: Some("patroni"),
             unit: Some(PATRONI),
         });
-        files.push(File {
-            path: run("apid/db-password"),
-            content: secret("postgres/anastro")?,
-            mode: 0o640,
-            group: Some("anastro"),
-            unit: Some(APID),
-        });
+        apid_creds.add(
+            layout,
+            "db-password",
+            "postgres/anastro",
+            Some("ANASTRO_DATABASE_PASSWORD_FILE"),
+        )?;
         apid_env.push(("ANASTRO_DATABASE_URL", ha_dsn(&peers)));
-        apid_env.push((
-            "ANASTRO_DATABASE_PASSWORD_FILE",
-            run("apid/db-password").to_string_lossy().into_owned(),
-        ));
         services.push(("etcd".into(), ETCD.into()));
         services.push(("postgres".into(), PATRONI.into()));
         if other.is_some() {
@@ -440,26 +507,19 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
 
     // The gateway's keys (§17), and its settings; apid restarts when they change.
     if cfg.inference.enabled {
-        for (path, file, var) in [
+        for (path, id, var) in [
             (
                 "inference/kek",
-                "apid/inference-kek",
+                "inference-kek",
                 "ANASTRO_INFERENCE_KEK_FILE",
             ),
             (
                 "tokens/signing_key",
-                "apid/token-signing-key",
+                "token-signing-key",
                 "ANASTRO_TOKEN_KEY_FILE",
             ),
         ] {
-            files.push(File {
-                path: run(file),
-                content: secret(path)?,
-                mode: 0o640,
-                group: Some("anastro"),
-                unit: Some(APID),
-            });
-            apid_env.push((var, run(file).to_string_lossy().into_owned()));
+            apid_creds.add(layout, id, path, Some(var))?;
         }
         apid_env.push((
             "ANASTRO_INFERENCE_PERSONAL_MAX",
@@ -478,28 +538,24 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
     }
     // dwfs/1 (§13.10): the lease-signing key, lease timing, and a local store.
     if cfg.filesystem.enabled {
-        files.push(File {
-            path: run("apid/dwfs-lease-key"),
-            content: secret(anastro_config::DWFS_LEASE_SIGNING_KEY)?,
-            mode: 0o640,
-            group: Some("anastro"),
-            unit: Some(APID),
-        });
-        apid_env.push((
-            "ANASTRO_DWFS_LEASE_KEY_FILE",
-            run("apid/dwfs-lease-key").to_string_lossy().into_owned(),
-        ));
+        apid_creds.add(
+            layout,
+            "dwfs-lease-key",
+            anastro_config::DWFS_LEASE_SIGNING_KEY,
+            Some("ANASTRO_DWFS_LEASE_KEY_FILE"),
+        )?;
         let leases = &cfg.filesystem.leases;
         apid_env.push(("ANASTRO_DWFS_LEASE_TTL", leases.ttl.clone()));
         apid_env.push(("ANASTRO_DWFS_LEASE_RENEW_EVERY", leases.renew_every.clone()));
         apid_env.push(("ANASTRO_DWFS_LEASE_PAUSE_AFTER", leases.pause_after.clone()));
         dwfs_store(
             cfg,
-            &layout.secrets_dir,
+            layout,
             &run("apid"),
             APID,
             &mut files,
             &mut apid_env,
+            &mut apid_creds,
         )?;
     }
     // §19: integration credentials sealed with integrations/kek, a wanted
@@ -510,17 +566,12 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
     let opd =
         integrations_on && integrations.onepassword.enabled && has(anastro_config::ONEPASSWORD_KEK);
     if integrations_on {
-        files.push(File {
-            path: run("apid/integrations-kek"),
-            content: secret(anastro_config::INTEGRATIONS_KEK)?,
-            mode: 0o640,
-            group: Some("anastro"),
-            unit: Some(APID),
-        });
-        apid_env.push((
-            "ANASTRO_INTEGRATIONS_KEK_FILE",
-            run("apid/integrations-kek").to_string_lossy().into_owned(),
-        ));
+        apid_creds.add(
+            layout,
+            "integrations-kek",
+            anastro_config::INTEGRATIONS_KEK,
+            Some("ANASTRO_INTEGRATIONS_KEK_FILE"),
+        )?;
         apid_env.push(("ANASTRO_GITHUB", integrations.github.enabled.to_string()));
         apid_env.push((
             "ANASTRO_GITHUB_REQUIRE_USER_ACCESS",
@@ -585,19 +636,16 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         if let Some((_, url)) = apid_env.iter().find(|(k, _)| *k == "ANASTRO_DATABASE_URL") {
             env.push(("ANASTRO_DATABASE_URL", url.clone()));
         }
+        let mut creds = Credentials::new(AGENTS);
         if ha {
-            files.push(File {
-                path: run("agents/db-password"),
-                content: secret("postgres/anastro")?,
-                mode: 0o640,
-                group: Some("anastro-agents"),
-                unit: Some(AGENTS),
-            });
-            env.push((
-                "ANASTRO_DATABASE_PASSWORD_FILE",
-                run("agents/db-password").to_string_lossy().into_owned(),
-            ));
+            creds.add(
+                layout,
+                "db-password",
+                "postgres/anastro",
+                Some("ANASTRO_DATABASE_PASSWORD_FILE"),
+            )?;
         }
+        files.push(creds.file(layout, CREDENTIALS_CONF));
         files.push(File {
             path: run("agents/agents.env"),
             content: env_file(&env),
@@ -630,93 +678,70 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         group: Some("anastro"),
         unit: Some(APID),
     });
+    // Rendered even with nothing in it, so none of an older plan's stays.
+    files.push(apid_creds.file(layout, CREDENTIALS_CONF));
     services.push(("apid".into(), APID.into()));
 
     // §13.13: the built-in key provider, given its keys as systemd
     // credentials, which only it can read. Without them it doesn't run, and
     // the node raises KeyProviderUnavailable.
     if keyd_wanted(cfg) && keyd_missing(cfg, layout).is_empty() {
-        let secret = |p: &str| layout.secrets_dir.join(p).display().to_string();
-        let mut conf = format!(
-            "[Service]\nLoadCredential=root-key:{}\nLoadCredential=lease-key:{}\nEnvironment=ANASTRO_KEYD_ROOT_KEY_FILE=%d/root-key\nEnvironment=ANASTRO_KEYD_LEASE_KEY_FILE=%d/lease-key\n",
-            secret(anastro_config::DWFS_ROOT_KEY),
-            secret(anastro_config::DWFS_LEASE_SIGNING_KEY),
-        );
-        match ha.then(|| ha_dsn(&cluster)) {
-            Some(dsn) => conf.push_str(&format!(
-                "LoadCredential=db-password:{}\nEnvironment=ANASTRO_DATABASE_PASSWORD_FILE=%d/db-password\nEnvironment=\"ANASTRO_DATABASE_URL={dsn}\"\nIPAddressAllow={}\n",
-                secret("postgres/anastro"),
-                cidr.context("HA mode needs network.private.cidr")?,
-            )),
-            None => conf.push_str(
-                "Environment=\"ANASTRO_DATABASE_URL=postgres:///anastro?host=/run/postgresql&user=anastro\"\n",
-            ),
-        }
-        files.push(File {
-            path: layout.unit_dir.join(format!("{KEYD}.d/50-anastro.conf")),
-            content: conf,
-            mode: 0o644,
-            group: None,
-            unit: Some(KEYD),
-        });
+        let mut creds = Credentials::new(KEYD);
+        creds.add(
+            layout,
+            "root-key",
+            anastro_config::DWFS_ROOT_KEY,
+            Some("ANASTRO_KEYD_ROOT_KEY_FILE"),
+        )?;
+        creds.add(
+            layout,
+            "lease-key",
+            anastro_config::DWFS_LEASE_SIGNING_KEY,
+            Some("ANASTRO_KEYD_LEASE_KEY_FILE"),
+        )?;
+        database(&mut creds, layout, ha.then(|| ha_dsn(&cluster)), cidr)?;
+        files.push(creds.file(layout, "50-anastro.conf"));
         services.push(("keyd".into(), KEYD.into()));
     }
     // §8.2: secretd gets the KEK (and, during a rekey, the one before) as
     // credentials only it can read, and no network but the database's.
     if secretd {
-        let secret = |p: &str| layout.secrets_dir.join(p).display().to_string();
-        let mut conf = format!(
-            "[Service]\nLoadCredential=kek:{}\nEnvironment=ANASTRO_SECRETD_KEK_FILE=%d/kek\n",
-            secret(anastro_config::SECRETS_KEK),
-        );
+        let mut creds = Credentials::new(SECRETD);
+        creds.add(
+            layout,
+            "kek",
+            anastro_config::SECRETS_KEK,
+            Some("ANASTRO_SECRETD_KEK_FILE"),
+        )?;
         if has(anastro_config::SECRETS_PREVIOUS_KEK) {
-            conf.push_str(&format!(
-                "LoadCredential=previous-kek:{}\nEnvironment=ANASTRO_SECRETD_PREVIOUS_KEK_FILE=%d/previous-kek\n",
-                secret(anastro_config::SECRETS_PREVIOUS_KEK),
-            ));
+            creds.add(
+                layout,
+                "previous-kek",
+                anastro_config::SECRETS_PREVIOUS_KEK,
+                Some("ANASTRO_SECRETD_PREVIOUS_KEK_FILE"),
+            )?;
         }
-        match ha.then(|| ha_dsn(&cluster)) {
-            Some(dsn) => conf.push_str(&format!(
-                "LoadCredential=db-password:{}\nEnvironment=ANASTRO_DATABASE_PASSWORD_FILE=%d/db-password\nEnvironment=\"ANASTRO_DATABASE_URL={dsn}\"\nIPAddressAllow={}\n",
-                secret("postgres/anastro"),
-                cidr.context("HA mode needs network.private.cidr")?,
-            )),
-            None => conf.push_str(
-                "Environment=\"ANASTRO_DATABASE_URL=postgres:///anastro?host=/run/postgresql&user=anastro\"\n",
-            ),
-        }
-        files.push(File {
-            path: layout.unit_dir.join(format!("{SECRETD}.d/50-anastro.conf")),
-            content: conf,
-            mode: 0o644,
-            group: None,
-            unit: Some(SECRETD),
-        });
+        database(&mut creds, layout, ha.then(|| ha_dsn(&cluster)), cidr)?;
+        files.push(creds.file(layout, "50-anastro.conf"));
         services.push(("secretd".into(), SECRETD.into()));
     }
     // §19.4: opd gets its key as a credential only it can read, and no
     // network but 1Password's (or the Connect server's).
     if opd {
-        let mut conf = format!(
-            "[Service]\nLoadCredential=key:{}\nEnvironment=ANASTRO_OPD_KEY_FILE=%d/key\n",
-            layout
-                .secrets_dir
-                .join(anastro_config::ONEPASSWORD_KEK)
-                .display()
-        );
+        let mut creds = Credentials::new(OPD);
+        creds.add(
+            layout,
+            "key",
+            anastro_config::ONEPASSWORD_KEK,
+            Some("ANASTRO_OPD_KEY_FILE"),
+        )?;
         if !integrations.onepassword.connect_url.is_empty() {
-            conf.push_str(&format!(
-                "Environment=\"ANASTRO_OPD_CONNECT_URL={}\"\n",
-                integrations.onepassword.connect_url
-            ));
+            creds.env(
+                "ANASTRO_OPD_CONNECT_URL",
+                &integrations.onepassword.connect_url,
+            );
         }
-        files.push(File {
-            path: layout.unit_dir.join(format!("{OPD}.d/50-anastro.conf")),
-            content: conf,
-            mode: 0o644,
-            group: None,
-            unit: Some(OPD),
-        });
+        files.push(creds.file(layout, "50-anastro.conf"));
         services.push(("opd".into(), OPD.into()));
     }
     // schedd reaches the database as apid does.
@@ -741,29 +766,27 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         .into(),
     ));
     schedd_env.push(("ANASTRO_DRAIN_REBALANCE", drain.rebalance.to_string()));
+    let mut schedd_creds = Credentials::new(SCHEDD);
     if cfg.filesystem.enabled {
         dwfs_store(
             cfg,
-            &layout.secrets_dir,
+            layout,
             &run("schedd"),
             SCHEDD,
             &mut files,
             &mut schedd_env,
+            &mut schedd_creds,
         )?;
     }
     if ha {
-        files.push(File {
-            path: run("schedd/db-password"),
-            content: secret("postgres/anastro")?,
-            mode: 0o640,
-            group: Some("anastro"),
-            unit: Some(SCHEDD),
-        });
-        schedd_env.push((
-            "ANASTRO_DATABASE_PASSWORD_FILE",
-            run("schedd/db-password").to_string_lossy().into_owned(),
-        ));
+        schedd_creds.add(
+            layout,
+            "db-password",
+            "postgres/anastro",
+            Some("ANASTRO_DATABASE_PASSWORD_FILE"),
+        )?;
     }
+    files.push(schedd_creds.file(layout, CREDENTIALS_CONF));
     files.push(File {
         path: run("schedd/schedd.env"),
         content: env_file(&schedd_env),
@@ -850,6 +873,37 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         },
         walg_prefix: prefix,
     })
+}
+
+/// How `keyd` and `secretd` reach the database: as `apid` does, with the
+/// password as a credential under Patroni, whose network the unit may then
+/// reach.
+fn database(
+    creds: &mut Credentials,
+    layout: &Layout,
+    ha_dsn: Option<String>,
+    cidr: Option<&str>,
+) -> anyhow::Result<()> {
+    match ha_dsn {
+        Some(dsn) => {
+            creds.add(
+                layout,
+                "db-password",
+                "postgres/anastro",
+                Some("ANASTRO_DATABASE_PASSWORD_FILE"),
+            )?;
+            creds.env("ANASTRO_DATABASE_URL", &dsn);
+            creds.line(&format!(
+                "IPAddressAllow={}",
+                cidr.context("HA mode needs network.private.cidr")?
+            ));
+        }
+        None => creds.env(
+            "ANASTRO_DATABASE_URL",
+            "postgres:///anastro?host=/run/postgresql&user=anastro",
+        ),
+    }
+    Ok(())
 }
 
 /// The config has the filesystem on with the built-in key provider (§2.1).
@@ -1693,6 +1747,54 @@ mod tests {
             .unwrap_or_else(|| panic!("no {name}"))
     }
 
+    /// The unit's credentials drop-in (§8.6).
+    fn creds<'a>(plan: &'a Plan, unit: &str) -> &'a str {
+        let f = file(plan, &format!("{unit}.d/{CREDENTIALS_CONF}"));
+        assert_eq!((f.mode, f.group), (0o600, None), "root's alone");
+        &f.content
+    }
+
+    #[test]
+    fn secrets_go_to_units_as_credentials() {
+        let dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(dir.join("postgres")).unwrap();
+        for s in ["superuser", "replication", "rewind", "restapi", "anastro"] {
+            std::fs::write(dir.join("postgres").join(s), "pw").unwrap();
+        }
+        let extra = "[pidurable]\nenabled = true";
+        let cfg = cfg(r#""cp1", "cp2", "cp3""#, "cp2", extra);
+        let plan = plan(&cfg, &layout(&dir)).unwrap();
+        // No service gets a copy rendered for its group to read.
+        assert!(
+            plan.files.iter().all(|f| !f.path.ends_with("db-password")),
+            "{:?}",
+            plan.files.iter().map(|f| &f.path).collect::<Vec<_>>()
+        );
+        for unit in [APID, SCHEDD, AGENTS] {
+            let conf = creds(&plan, unit);
+            assert!(
+                conf.contains(&format!(
+                    "LoadCredential=db-password:{}/postgres/anastro\n",
+                    dir.display()
+                )),
+                "{unit}: {conf}"
+            );
+            assert!(
+                conf.contains("Environment=\"ANASTRO_DATABASE_PASSWORD_FILE=%d/db-password\"\n")
+            );
+        }
+        assert!(!file(&plan, "apid/apid.env").content.contains("PASSWORD"));
+        // A changed value changes the drop-in, so the unit restarts.
+        std::fs::write(dir.join("postgres/anastro"), "pw2").unwrap();
+        let after = super::plan(&cfg, &layout(&dir)).unwrap();
+        assert_ne!(creds(&plan, APID), creds(&after, APID));
+        assert!(!creds(&after, APID).contains("pw2"));
+        // Single mode: peer auth, no password, and still a drop-in.
+        let single = super::plan(&super::tests::cfg(r#""cp1""#, "cp1", ""), &layout(&dir)).unwrap();
+        assert!(!creds(&single, APID).contains("LoadCredential"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn ha_node() {
         let dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
@@ -1761,21 +1863,22 @@ mod tests {
         std::fs::write(dir.join("tokens/signing_key"), "sig\n").unwrap();
         let extra = "[inference]\nenabled = true\ntoken_ttl = { personal_max = \"12h\" }";
         let with = plan(&cfg(r#""cp1""#, "cp1", extra), &layout(&dir)).unwrap();
-        let kek = file(&with, "apid/inference-kek");
-        assert_eq!((kek.content.as_str(), kek.group), ("kek", Some("anastro")));
+        let conf = creds(&with, APID);
+        assert!(
+            conf.contains(&format!(
+                "LoadCredential=inference-kek:{}/inference/kek\n",
+                dir.display()
+            )),
+            "{conf}"
+        );
+        assert!(conf.contains("Environment=\"ANASTRO_TOKEN_KEY_FILE=%d/token-signing-key\"\n"));
         let env = &file(&with, "apid.env").content;
-        assert!(env.contains("ANASTRO_TOKEN_KEY_FILE="), "{env}");
         assert!(
             env.contains("ANASTRO_INFERENCE_PERSONAL_MAX=\"43200\""),
             "{env}"
         );
         let without = plan(&cfg(r#""cp1""#, "cp1", ""), &layout(&dir)).unwrap();
-        assert!(
-            without
-                .files
-                .iter()
-                .all(|f| !f.path.ends_with("apid/inference-kek"))
-        );
+        assert!(!creds(&without, APID).contains("inference-kek"));
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -1793,8 +1896,10 @@ mod tests {
             std::fs::write(dir.join(p).join("kek"), format!("{p}-kek\n")).unwrap();
         }
         let with = plan(&cfg(r#""cp1""#, "cp1", extra), &layout(&dir)).unwrap();
-        let kek = file(&with, "apid/integrations-kek");
-        assert_eq!(kek.content, "integrations-kek");
+        assert!(
+            creds(&with, APID)
+                .contains("Environment=\"ANASTRO_INTEGRATIONS_KEK_FILE=%d/integrations-kek\"\n")
+        );
         let env = &file(&with, "apid.env").content;
         for want in [
             "ANASTRO_GITHUB=\"true\"",
@@ -1885,7 +1990,7 @@ mod tests {
             )),
             "{conf}"
         );
-        assert!(conf.contains("Environment=ANASTRO_DATABASE_PASSWORD_FILE=%d/db-password\n"));
+        assert!(conf.contains("Environment=\"ANASTRO_DATABASE_PASSWORD_FILE=%d/db-password\"\n"));
         assert!(conf.contains("10.0.0.3:5432/anastro?target_session_attrs=read-write"));
         assert!(conf.contains("IPAddressAllow=10.0.0.0/24\n"));
         std::fs::remove_dir_all(dir).ok();
@@ -1925,14 +2030,16 @@ mod tests {
             )),
             "{conf}"
         );
-        assert!(conf.contains("Environment=ANASTRO_SECRETD_KEK_FILE=%d/kek\n"));
+        assert!(conf.contains("Environment=\"ANASTRO_SECRETD_KEK_FILE=%d/kek\"\n"));
         assert!(!conf.contains("previous-kek"));
         assert!(conf.contains("IPAddressAllow=10.0.0.0/24\n"));
         // During a rekey it gets the KEK before too.
         std::fs::write(dir.join("secrets/kek_previous"), "00").unwrap();
         let plan = super::plan(&cfg, &layout(&dir)).unwrap();
         let conf = &file(&plan, "anastro-secretd.service.d/50-anastro.conf").content;
-        assert!(conf.contains("Environment=ANASTRO_SECRETD_PREVIOUS_KEK_FILE=%d/previous-kek\n"));
+        assert!(
+            conf.contains("Environment=\"ANASTRO_SECRETD_PREVIOUS_KEK_FILE=%d/previous-kek\"\n")
+        );
         // `[secrets] store = false` turns it off.
         let mut off = cfg.clone();
         off.secrets.store = false;
@@ -2062,12 +2169,11 @@ mod tests {
             store = "workspaces"
         "#;
         let plan = plan(&cfg(r#""cp2""#, "cp2", extra), &layout(&dir)).unwrap();
-        assert_eq!(file(&plan, "dwfs-lease-key").content, "ab".repeat(32));
-        let env = &file(&plan, "apid.env").content;
         assert!(
-            env.contains("ANASTRO_DWFS_LEASE_KEY_FILE=\"/run/anastro/apid/dwfs-lease-key\""),
-            "{env}"
+            creds(&plan, APID)
+                .contains("Environment=\"ANASTRO_DWFS_LEASE_KEY_FILE=%d/dwfs-lease-key\"\n")
         );
+        let env = &file(&plan, "apid.env").content;
         assert!(env.contains("ANASTRO_DWFS_LEASE_TTL=\"60s\""), "{env}");
         assert!(
             env.contains("ANASTRO_DWFS_CONFIG=\"/run/anastro/apid/dwfs.json\""),
@@ -2085,7 +2191,7 @@ mod tests {
                 .contains("ANASTRO_DWFS_CONFIG=\"/run/anastro/schedd/dwfs.json\"")
         );
 
-        // An S3 store's root credentials go to apid and schedd, at their paths.
+        // An S3 store's root credentials go to apid and schedd as theirs.
         let s3 = r#"
             [storage.workspaces]
             provider = "s3"
@@ -2102,13 +2208,22 @@ mod tests {
             std::fs::write(dir.join("storage/workspaces").join(k), format!("{k}-v\n")).unwrap();
         }
         let plan = super::plan(&cfg(r#""cp2""#, "cp2", s3), &layout(&dir)).unwrap();
-        for svc in ["apid", "schedd"] {
-            let f = file(
-                &plan,
-                &format!("{svc}/dwfs-secrets/storage/workspaces/secret_access_key"),
+        for unit in [APID, SCHEDD] {
+            let conf = creds(&plan, unit);
+            assert!(
+                conf.contains(&format!(
+                    "LoadCredential=storage.workspaces.secret_access_key:{}/storage/workspaces/secret_access_key\n",
+                    dir.display()
+                )),
+                "{conf}"
             );
-            assert_eq!((f.content.as_str(), f.mode), ("secret_access_key-v", 0o640));
+            assert!(conf.contains("Environment=\"ANASTRO_DWFS_SECRETS=%d\"\n"));
         }
+        assert!(
+            plan.files
+                .iter()
+                .all(|f| !f.path.to_string_lossy().contains("dwfs-secrets"))
+        );
         // Without the secret the node can't plan its services: it's sealed.
         std::fs::remove_file(dir.join("dwfs/lease_signing_key")).unwrap();
         assert!(super::plan(&cfg(r#""cp2""#, "cp2", extra), &layout(&dir)).is_err());
