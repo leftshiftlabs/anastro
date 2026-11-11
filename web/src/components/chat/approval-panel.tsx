@@ -4,6 +4,7 @@
 import { EllipsisIcon, ShieldIcon } from "lucide-react";
 import type { Approval } from "@/api/types";
 import { mcpTool } from "@/lib/mcp";
+import { useTypingGuard } from "@/lib/typing-guard";
 import { Button } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { ComposerBanner } from "./composer-banner";
@@ -29,7 +30,8 @@ function toolName(tool: string) {
  * Approve, and "Always allow in this project" under ⋯.
  */
 export function ApprovalPanel({ pending, decide, deciding }: { pending: Approval[]; decide: Decide; deciding?: boolean }) {
-  const approval = pending[0];
+  // One that arrives while you type waits for you to pause (T3 Code's typing guard).
+  const approval = useTypingGuard(pending)[0];
   if (!approval) return null;
   const kind = approvalKind(approval.tool);
   return (

@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckIcon, CornerUpRightIcon, FileIcon, ListPlusIcon, Minimize2Icon, PaperclipIcon, PlayIcon, XIcon } from "lucide-react";
 import {
-  type ClipboardEvent,
+  type ClipboardEvent as ReactClipboardEvent,
   type DragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
@@ -38,6 +38,7 @@ import { type DraftFile, draftFiles, type StashEntry, useDrafts } from "@/lib/dr
 import { capabilitiesOf, type Effort, hasTraits, type Traits } from "@/lib/traits";
 import { fmt } from "@/lib/inference";
 import { useUi } from "@/lib/store";
+import { reportComposer } from "@/lib/typing-guard";
 import { cn } from "@/lib/utils";
 import { notify } from "../notices";
 import { Spinner } from "../ui/spinner";
@@ -398,6 +399,7 @@ export function Composer({
     };
     setSending(true);
     setError(undefined);
+    reportComposer({ type: "send" });
     setDraft(draftKey, "");
     setFiles(draftKey, []);
     try {
@@ -424,7 +426,7 @@ export function Composer({
    * Code's pasted-text attachments); a thread's link goes in as a mention of
    * it, named for its title (T3 Code's pasted thread links).
    */
-  const paste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+  const paste = (e: ReactClipboardEvent<HTMLTextAreaElement>) => {
     const asText = Date.now() <= pasteAsTextUntil.current;
     pasteAsTextUntil.current = 0;
     if (e.clipboardData.files.length) {
@@ -564,6 +566,35 @@ export function Composer({
     setFiles(draftKey, (have) => [...have, ...entry.files.slice(0, room)]);
     input.current?.focus();
   };
+  /**
+   * A paste with nothing to take it (focus on the timeline, say) goes to the
+   * composer (T3 Code's paste to focus composer): files attach, text goes at
+   * the end, a long one as a file.
+   */
+  const strayPaste = (e: ClipboardEvent) => {
+    const el = input.current;
+    const target = e.target instanceof Element ? e.target : null;
+    if (!el || el.disabled || e.defaultPrevented || !e.clipboardData) return;
+    if (target?.closest("input, textarea, select, [contenteditable], .xterm, [role=dialog]")) return;
+    const pasted = e.clipboardData.files;
+    const plain = e.clipboardData.getData("text/plain");
+    if (pasted.length === 0 && !plain) return;
+    e.preventDefault();
+    el.focus();
+    if (pasted.length) void add(pasted);
+    else if (pasteAsFile(plain)) void add([new File([plain], pastedTextName(files.map((f) => f.name)), { type: "text/plain" })]);
+    else replace(text + plain);
+  };
+  const onStrayPaste = useRef(strayPaste);
+  useLayoutEffect(() => {
+    onStrayPaste.current = strayPaste;
+  });
+  useEffect(() => {
+    const paste = (e: ClipboardEvent) => onStrayPaste.current(e);
+    window.addEventListener("paste", paste);
+    return () => window.removeEventListener("paste", paste);
+  }, []);
+
   const onStashKey = useRef(stashKey);
   useLayoutEffect(() => {
     onStashKey.current = stashKey;
@@ -714,7 +745,10 @@ export function Composer({
               aria-autocomplete="list"
               aria-controls={menuTrigger && !stashOpen && menu.items.length > 0 ? listId : undefined}
               aria-activedescendant={menuTrigger && !stashOpen && activeItem ? menuOptionId(listId, activeItem.id) : undefined}
+              onFocus={() => reportComposer({ type: "focus" })}
+              onBlur={() => reportComposer({ type: "blur" })}
               onChange={(e) => {
+                reportComposer({ type: "type", now: Date.now() });
                 setDraft(draftKey, e.target.value);
                 track(e.target.value, e.target.selectionStart, e.target.selectionEnd);
               }}

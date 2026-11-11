@@ -5,6 +5,7 @@ import { CheckIcon, MessageCircleQuestionIcon } from "lucide-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import type { Question } from "@/api/types";
 import { answersFor, type Draft, resolve, toggle, writeCustom } from "@/lib/questions";
+import { useTypingGuard } from "@/lib/typing-guard";
 import { cn } from "@/lib/utils";
 import { Button } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
@@ -25,7 +26,8 @@ const ADVANCE_MS = 200;
  * Submit; the × dismisses them, and the agent goes on without.
  */
 export function QuestionPanel({ pending, answer, answering = false }: { pending: Question[]; answer: Answer; answering?: boolean }) {
-  const question = pending[0];
+  // One that arrives while you type waits for you to pause (T3 Code's typing guard).
+  const question = useTypingGuard(pending)[0];
   if (!question) return null;
   return <QuestionCard key={question.id} question={question} answer={answer} answering={answering} />;
 }

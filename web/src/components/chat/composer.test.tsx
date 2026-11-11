@@ -334,3 +334,21 @@ test("a command that can't run now says why, and isn't run", () => {
   expect(onCompact).not.toHaveBeenCalled();
   expect(input.value).toBe("/compact");
 });
+
+test("a paste with nothing to take it goes to the composer: text at the end, files attached; not one into a field", async () => {
+  useUi.getState().setDraft("t1", "see");
+  const { input } = composer();
+  input.blur();
+  fireEvent.paste(document.body, { clipboardData: { files: [], getData: () => " this" } });
+  expect(input.value).toBe("see this");
+  expect(document.activeElement).toBe(input);
+  const file = new File(["hello"], "notes.txt", { type: "text/plain" });
+  fireEvent.paste(document.body, { clipboardData: { files: [file], getData: () => "" } });
+  expect(await screen.findByText("notes.txt")).toBeTruthy();
+
+  const other = document.createElement("input");
+  document.body.append(other);
+  fireEvent.paste(other, { clipboardData: { files: [], getData: () => "elsewhere" } });
+  expect(input.value).toBe("see this");
+  other.remove();
+});
