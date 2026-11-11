@@ -84,6 +84,37 @@ export function isPasteAsText(e: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKe
   return e.key.toLowerCase() === "v" && e.shiftKey && !e.altKey && (mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey);
 }
 
+/** What sends (T3 Code's sendShortcut): Enter; ⌘Enter once the prompt has several lines; or always ⌘Enter. */
+export type SendKey = "enter" | "mod-enter-multiline" | "mod-enter";
+
+/** Whether this prompt needs ⌘ (Ctrl elsewhere) with Enter to send, Enter alone breaking the line (T3 Code's composerRequiresModifier). */
+export function requiresModifier(sendKey: SendKey, prompt: string): boolean {
+  return sendKey === "mod-enter" || (sendKey === "mod-enter-multiline" && /[\r\n]/.test(prompt));
+}
+
+/**
+ * What Enter does in the composer (T3 Code's resolveComposerSendAction):
+ * `send`, the thread's follow-up while it works; `alternate`, ⌘Enter's other
+ * follow-up; `interrupt`, ⌥Enter's; `background`, a new thread started
+ * without leaving its draft (⌘Enter there, or ⌘⌥Enter); `send-and-new`,
+ * ⌘⌥Enter in a thread, then a new thread's draft. None: a new line, or not Enter.
+ */
+export function enterAction(
+  e: Pick<KeyboardEvent, "key" | "shiftKey" | "altKey" | "metaKey" | "ctrlKey" | "isComposing">,
+  o: { sendKey: SendKey; prompt: string; running?: boolean; draft?: boolean; editing?: boolean },
+): "send" | "alternate" | "interrupt" | "background" | "send-and-new" | null {
+  if (e.key !== "Enter" || e.shiftKey || e.isComposing) return null;
+  const mod = e.metaKey || e.ctrlKey;
+  const needsMod = requiresModifier(o.sendKey, o.prompt);
+  if (o.editing) return needsMod && !mod ? null : "send";
+  if (mod && e.altKey) return o.draft ? "background" : "send-and-new";
+  if (e.altKey && o.running) return "interrupt";
+  if (mod && o.running) return "alternate";
+  if (mod && o.draft && !needsMod) return "background";
+  if (needsMod && !mod) return null;
+  return "send";
+}
+
 export type PageKey = "PageUp" | "PageDown";
 
 /**

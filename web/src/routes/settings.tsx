@@ -42,6 +42,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { providerLabel, registerPasskey, startOidc } from "@/lib/auth";
 import { browserName } from "@/lib/browser";
+import type { SendKey } from "@/lib/composer";
 import { ago } from "@/lib/format";
 import { useCurrent } from "@/lib/org";
 import { MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE, useUi } from "@/lib/store";
@@ -212,9 +213,28 @@ export function InterfaceSettings() {
   const collapsed = useUi((s) => !!s.diffPrefs.collapsed);
   const terminalFontSize = useUi((s) => s.terminalFontSize);
   const followUp = useUi((s) => s.followUp);
+  const sendKey = useUi((s) => s.sendKey);
   const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
   return (
     <SettingsPage title="Interface">
+      <SettingsSection title="Composer">
+        <SettingsRow
+          title="Send shortcut"
+          description={`What sends a message. Shift + Enter always adds a new line; ${mod} + ${mod === "⌘" ? "⌥" : "Alt"} + Enter sends and starts a new thread.`}
+          control={
+            <Choice
+              label="Send shortcut"
+              value={sendKey}
+              options={[
+                ["enter", "Enter"],
+                ["mod-enter-multiline", `${mod} + Enter when multiline`],
+                ["mod-enter", `${mod} + Enter`],
+              ]}
+              onChange={(v) => useUi.getState().setSendKey(v as SendKey)}
+            />
+          }
+        />
+      </SettingsSection>
       <SettingsSection title="Follow-ups">
         <SettingsRow
           title="Follow-up behavior"

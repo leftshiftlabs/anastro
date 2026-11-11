@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import {
   caretOnEdge,
+  enterAction,
   historyEntries,
   isPasteAsText,
   listContinuation,
@@ -120,5 +121,33 @@ describe("lists", () => {
     expect(apply("a\n- two", listIndent("a\n- two", 7, 7))).toBe("a\n  - two");
     expect(listIndent("plain", 2, 2)).toBeNull();
     expect(listIndent("- one", 0, 3)).toBeNull();
+  });
+});
+
+describe("enterAction", () => {
+  const key = (k: Partial<KeyboardEvent> = {}) => ({ key: "Enter", shiftKey: false, altKey: false, metaKey: false, ctrlKey: false, isComposing: false, ...k });
+  test("Enter sends; Shift+Enter, composing or other keys don't", () => {
+    expect(enterAction(key(), { sendKey: "enter", prompt: "hi" })).toBe("send");
+    expect(enterAction(key({ shiftKey: true }), { sendKey: "enter", prompt: "hi" })).toBeNull();
+    expect(enterAction(key({ isComposing: true }), { sendKey: "enter", prompt: "hi" })).toBeNull();
+    expect(enterAction(key({ key: "a" }), { sendKey: "enter", prompt: "hi" })).toBeNull();
+  });
+  test("the send shortcut can ask for ⌘ always, or once the prompt has several lines", () => {
+    expect(enterAction(key(), { sendKey: "mod-enter", prompt: "hi" })).toBeNull();
+    expect(enterAction(key({ metaKey: true }), { sendKey: "mod-enter", prompt: "hi" })).toBe("send");
+    expect(enterAction(key(), { sendKey: "mod-enter-multiline", prompt: "hi" })).toBe("send");
+    expect(enterAction(key(), { sendKey: "mod-enter-multiline", prompt: "a\nb" })).toBeNull();
+    expect(enterAction(key({ ctrlKey: true }), { sendKey: "mod-enter-multiline", prompt: "a\nb" })).toBe("send");
+  });
+  test("while it works, ⌘Enter is the other follow-up and ⌥Enter interrupts", () => {
+    expect(enterAction(key({ metaKey: true }), { sendKey: "enter", prompt: "x", running: true })).toBe("alternate");
+    expect(enterAction(key({ altKey: true }), { sendKey: "enter", prompt: "x", running: true })).toBe("interrupt");
+  });
+  test("⌘⌥Enter sends and starts a new thread; on a new thread's draft, it and ⌘Enter start it in the background", () => {
+    expect(enterAction(key({ metaKey: true, altKey: true }), { sendKey: "enter", prompt: "x" })).toBe("send-and-new");
+    expect(enterAction(key({ metaKey: true, altKey: true }), { sendKey: "enter", prompt: "x", draft: true })).toBe("background");
+    expect(enterAction(key({ metaKey: true }), { sendKey: "enter", prompt: "x", draft: true })).toBe("background");
+    // Where ⌘Enter is what sends, it sends.
+    expect(enterAction(key({ metaKey: true }), { sendKey: "mod-enter", prompt: "x", draft: true })).toBe("send");
   });
 });

@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import type { SendKey } from "./composer";
 
 export type InspectorTab = "diff" | "files" | "term" | "machine";
 
@@ -114,6 +115,8 @@ type Ui = {
   notifications: boolean;
   /** What Enter does while the thread works; ⌘Enter does the other (T3 Code's follow-up behavior, §14.6). */
   followUp: "steer" | "queue";
+  /** What sends from the composer (T3 Code's send shortcut). */
+  sendKey: SendKey;
   /** Code blocks wrap their lines to start with (T3 Code's wordWrap). */
   wordWrap: boolean;
   /** `$…$` and `$$…$$` in answers typeset as math (T3 Code's mathRenderingEnabled); off, they stay as written. */
@@ -174,6 +177,7 @@ type Ui = {
   toggleFavoriteModel(key: string): void;
   setNotifications(on: boolean): void;
   setFollowUp(followUp: "steer" | "queue"): void;
+  setSendKey(sendKey: SendKey): void;
   setWordWrap(wordWrap: boolean): void;
   setMath(math: boolean): void;
   setPanel(panel: Partial<Ui["panel"]>): void;
@@ -265,6 +269,8 @@ export const useUi = create<Ui>()(
         setAutoSettleDays: (autoSettleDays) => set({ autoSettleDays }),
         followUp: "steer",
         setFollowUp: (followUp) => set({ followUp }),
+        sendKey: "enter",
+        setSendKey: (sendKey) => set({ sendKey }),
         wordWrap: false,
         setWordWrap: (wordWrap) => set({ wordWrap }),
         math: false,
@@ -406,6 +412,7 @@ export const useUi = create<Ui>()(
         sidebar: s.sidebar,
         shelves: s.shelves,
         autoSettleDays: s.autoSettleDays,
+        sendKey: s.sendKey,
         wordWrap: s.wordWrap,
         math: s.math,
       }),

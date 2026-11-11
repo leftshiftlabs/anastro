@@ -184,7 +184,9 @@ export function NewThread({ project }: { project: Project }) {
       }),
     );
     void qc.invalidateQueries({ queryKey: ["threads"] });
-    await navigate({ to: "/projects/$projectId/threads/$threadId", params: { projectId: project.id, threadId: t.thread.id } });
+    // In the background, the draft stays for the next one (T3 Code's background send).
+    if (m.background) notify(`Started “${t.thread.title || "New thread"}” in the background.`);
+    else await navigate({ to: "/projects/$projectId/threads/$threadId", params: { projectId: project.id, threadId: t.thread.id } });
   };
   return (
     <>

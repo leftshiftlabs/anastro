@@ -55,6 +55,18 @@ test("the new thread's headline picks its project, and the draft goes along", as
   expect(useDrafts.getState().files).toEqual({ "new:p3": [{ name: "notes.md", media_type: "text/markdown", data: "aGk=" }] });
 });
 
+test("⌘Enter on a new thread's draft starts it in the background, the draft ready for the next", async () => {
+  const api = fakeApi({ ...signedIn, "POST /v1/threads": thread({ id: "t9", title: "First" }) });
+  const { router } = renderApp("/projects/p1");
+  const box = await screen.findByRole("textbox", { name: "Message" });
+  fireEvent.change(box, { target: { value: "first" } });
+  fireEvent.keyDown(box, { key: "Enter", metaKey: true });
+  await waitFor(() => expect(api.find("POST", "/v1/threads")).toHaveLength(1));
+  expect(await screen.findByText(/Started “First” in the background/)).toBeInTheDocument();
+  expect(router.state.location.pathname).toBe("/projects/p1");
+  expect(box).toHaveValue("");
+});
+
 test("a prompt link opens a new thread in its project with the prompt in the composer", async () => {
   fakeApi({ ...signedIn, "GET /v1/projects": [...signedIn["GET /v1/projects"], docs] });
   useUi.getState().setDraft("new:p3", "my notes");

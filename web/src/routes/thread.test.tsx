@@ -193,6 +193,28 @@ test("Enter sends when idle; when busy it steers, ⌘Enter queues and ⌥Enter i
   ]);
 });
 
+test("⌘⌥Enter sends and opens a new thread's draft", async () => {
+  const api = setup("idle");
+  const { router } = renderApp("/projects/p1/threads/t1");
+  const box = await screen.findByRole("textbox", { name: "Message" });
+  fireEvent.change(box, { target: { value: "wrap up" } });
+  fireEvent.keyDown(box, { key: "Enter", metaKey: true, altKey: true });
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/messages")).toHaveLength(1));
+  await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1"));
+});
+
+test("with ⌘Enter to send, Enter breaks the line", async () => {
+  useUi.getState().setSendKey("mod-enter");
+  const api = setup("idle");
+  renderApp("/projects/p1/threads/t1");
+  const box = await screen.findByRole("textbox", { name: "Message" });
+  fireEvent.change(box, { target: { value: "one more" } });
+  fireEvent.keyDown(box, { key: "Enter" });
+  expect(api.find("POST", "/v1/threads/t1/messages")).toHaveLength(0);
+  fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/messages")).toHaveLength(1));
+});
+
 test("a message shows as soon as it's sent, a steer waiting to be read; a queued one waits in the queue", async () => {
   const api = setup("running");
   renderApp("/projects/p1/threads/t1");

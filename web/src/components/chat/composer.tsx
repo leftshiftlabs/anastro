@@ -17,6 +17,7 @@ import { threadQuery, threadsQuery } from "@/api/queries";
 import type { Machine } from "@/api/types";
 import {
   caretOnEdge,
+  enterAction,
   historyEntries,
   type HistoryPosition,
   isPasteAsText,
@@ -27,6 +28,7 @@ import {
   pastedTextName,
   type PageKey,
   promptLengthError,
+  requiresModifier,
   stepHistory,
   timelinePageKey,
 } from "@/lib/composer";
@@ -62,6 +64,8 @@ export type Message = {
   effort?: Effort;
   fast?: boolean;
   compact?: boolean;
+  /** Start the new thread without leaving its draft (T3 Code's background send). */
+  background?: boolean;
 };
 
 type Props = {
@@ -320,6 +324,7 @@ export function Composer({
 
   const preferred = useUi((s) => s.followUp);
   const followUp = approving ? "steer" : preferred;
+  const sendKey = useUi((s) => s.sendKey);
   const otherFollowUp = followUp === "steer" ? "queue" : "steer";
   // Holding ⌘ turns the button into the other follow-up, as in T3 Code.
   useEffect(() => {
@@ -373,7 +378,8 @@ export function Composer({
   const [keepFull, setKeepFull] = useState<string | null>(null);
   const compactTokens = context?.nearlyFull && !running && !editing ? context.usage.used : null;
   const compactsBeforeSend = compactTokens != null && keepFull !== draftKey;
-  const submit = async (mode: SendMode) => {
+  /** `background`: a new thread starts without leaving its draft; `thenNew`: once sent, a new thread's draft. */
+  const submit = async (mode: SendMode, opts: { background?: boolean; thenNew?: boolean } = {}) => {
     if (!sendable || sending) return;
     const tooLong = promptLengthError(text);
     if (tooLong) {
@@ -388,6 +394,7 @@ export function Composer({
       ...(traits?.effort ? { effort: traits.effort } : {}),
       ...(traits ? { fast: traits.fast } : {}),
       ...(compactsBeforeSend && mode === "send" ? { compact: true } : {}),
+      ...(opts.background ? { background: true } : {}),
     };
     setSending(true);
     setError(undefined);
@@ -395,6 +402,7 @@ export function Composer({
     setFiles(draftKey, []);
     try {
       await onSend(message);
+      if (opts.thenNew) onNewThread?.();
     } catch (e) {
       // Keep what was typed when it didn't go through.
       setDraft(draftKey, message.text);
@@ -745,12 +753,15 @@ export function Composer({
                   onPageScroll(page);
                   return;
                 }
-                if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (e.keyCode === 229) return;
+                const action = enterAction(e.nativeEvent, { sendKey, prompt: text, running, draft: hero, editing: !!editing });
+                if (!action) return;
                 e.preventDefault();
                 if (editing) void submit("queue");
-                else if (e.altKey && running) void submit("interrupt");
-                else if ((e.metaKey || e.ctrlKey) && running) void submit(otherFollowUp);
-                else void submit(running ? followUp : "send");
+                else if (action === "interrupt") void submit("interrupt");
+                else if (action === "alternate") void submit(otherFollowUp);
+                else if (action === "background") void submit("send", { background: true });
+                else void submit(running ? followUp : "send", { thenNew: action === "send-and-new" });
               }}
               className="block max-h-52 min-h-[calc(2lh+--spacing(2))] w-full resize-none overflow-y-auto bg-transparent px-4 pt-3.5 pb-1 text-(length:--font-size-prompt) leading-relaxed text-foreground outline-none placeholder:text-placeholder"
             />
@@ -878,7 +889,7 @@ export function Composer({
                               ? `Enter to ${followUp}, ${isMac ? "⌘" : "Ctrl"}↵ to ${otherFollowUp}, ${isMac ? "⌥" : "Alt"}↵ to interrupt and steer`
                               : compactsBeforeSend
                                 ? `Summarize ${fmt(compactTokens!)} tokens of history, then send`
-                                : "Send (Enter)")}
+                                : `Send (${requiresModifier(sendKey, text) ? `${isMac ? "⌘" : "Ctrl+"}Enter` : "Enter"})`)}
                     </TooltipPopup>
                   </Tooltip>
                 )}
