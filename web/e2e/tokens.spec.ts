@@ -1,9 +1,10 @@
 import { expect, test } from "@playwright/test";
-import { sql } from "./stack";
+import { sql, welcomed } from "./stack";
 
 test("make an API token in Settings, call the API with it, and revoke it", async ({ page, request }) => {
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
+  await welcomed(page.context());
 
   // Signed in by a device's code (what `anastroctl sessions approve` does).
   await page.goto("/");
@@ -17,11 +18,15 @@ test("make an API token in Settings, call the API with it, and revoke it", async
 
   const nav = page.getByRole("complementary", { name: "Navigation" });
   await nav.getByRole("link", { name: "Settings" }).click();
+  await page.getByRole("link", { name: "API tokens" }).click();
   await expect(page.getByText("No API tokens.")).toBeVisible();
-  await page.getByRole("textbox", { name: "Token name" }).fill("ci");
-  await page.getByRole("combobox", { name: "Expires in" }).selectOption("7");
-  await page.getByRole("checkbox", { name: "Read-only" }).check();
-  await page.getByRole("button", { name: "Create token" }).click();
+  await page.getByRole("button", { name: "New token" }).click();
+  const make = page.getByRole("dialog");
+  await make.getByRole("textbox", { name: "Token name" }).fill("ci");
+  await make.getByRole("combobox", { name: "Expires in" }).click();
+  await page.getByRole("option", { name: "7 days" }).click();
+  await make.getByRole("switch", { name: "Read-only" }).click();
+  await make.getByRole("button", { name: "Create token" }).click();
   const token = (await page.getByTestId("new-token").textContent())!.trim();
   expect(token).toMatch(/^anastro_at_[0-9a-f]{96}$/);
   await expect(page.getByTestId("token-ci")).toContainText(token.slice(0, 19));
@@ -43,6 +48,7 @@ test("make an API token in Settings, call the API with it, and revoke it", async
   await expect(page.getByTestId("new-token")).toHaveCount(0);
 
   await page.getByTestId("token-ci").getByRole("button", { name: "Revoke" }).click();
+  await page.getByRole("dialog", { name: "Revoke ci?" }).getByRole("button", { name: "Revoke" }).click();
   await expect(page.getByText("No API tokens.")).toBeVisible();
   expect((await request.get("/v1/auth/whoami", { headers: bearer })).status()).toBe(401);
 

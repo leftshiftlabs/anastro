@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { PORT, sql } from "./stack";
+import { PORT, sql, welcomed } from "./stack";
 
 // Passkeys are for a hostname, so this runs at localhost rather than 127.0.0.1.
 const UI = `http://localhost:${PORT}`;
@@ -7,6 +7,7 @@ const UI = `http://localhost:${PORT}`;
 test("register a passkey, confirm it's you with it, sign in with it, and invite someone", async ({ page, browser }) => {
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
+  await welcomed(page.context());
 
   // A platform authenticator that holds discoverable credentials and verifies the user.
   const cdp = await page.context().newCDPSession(page);
@@ -33,7 +34,7 @@ test("register a passkey, confirm it's you with it, sign in with it, and invite 
   );
   await expect(page).toHaveURL(`${UI}/`, { timeout: 10_000 });
 
-  // A passkey, from Settings.
+  // A passkey, from Settings → Account.
   const nav = page.getByRole("complementary", { name: "Navigation" });
   await nav.getByRole("link", { name: "Settings" }).click();
   await page.getByRole("textbox", { name: "Passkey name" }).fill("Virtual key");
@@ -51,6 +52,7 @@ test("register a passkey, confirm it's you with it, sign in with it, and invite 
     })
   ).json();
   sql("update auth.web_sessions set auth_at = now() - interval '10 minutes' where revoked_at is null");
+  await page.getByRole("link", { name: "Devices & sessions" }).click();
   await page.getByRole("textbox", { name: "Code" }).fill(login.code);
   await page.getByRole("button", { name: "Approve browser" }).click();
   const dialog = page.getByRole("dialog");
@@ -78,12 +80,17 @@ test("register a passkey, confirm it's you with it, sign in with it, and invite 
   await page.reload();
   await nav.getByRole("combobox", { name: "Org" }).selectOption({ label: "acme" });
   await nav.getByRole("link", { name: "Settings" }).click();
-  await page.getByRole("textbox", { name: "Email" }).fill("dana@example.com");
+  await page.getByRole("link", { name: "Members" }).click();
   await page.getByRole("button", { name: "Invite", exact: true }).click();
-  const link = (await page.getByTestId("invite-link").textContent())!;
+  const invite = page.getByRole("dialog");
+  await invite.getByRole("textbox", { name: "Email" }).fill("dana@example.com");
+  await invite.getByRole("button", { name: "Create invite" }).click();
+  const link = (await invite.getByTestId("invite-link").textContent())!.trim();
   expect(link).toMatch(new RegExp(`^${UI}/enroll#anastro_en_`));
+  await page.keyboard.press("Escape");
 
   const other = await browser.newContext();
+  await welcomed(other);
   const dana = await other.newPage();
   const cdp2 = await other.newCDPSession(dana);
   await cdp2.send("WebAuthn.enable");

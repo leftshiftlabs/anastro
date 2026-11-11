@@ -21,7 +21,7 @@ test("sign in, make a project, a thread and a machine", async ({ page }) => {
     `update auth.web_logins set approved_by = (select id from auth.users where name = 'admin'), ` +
       `approved_via = 'e2e', approved_at = now() where code = '${code.replace("-", "")}'`,
   );
-  // A first sign-in shows the Welcome page (§15.3); with no project yet it's skipped.
+  // A first sign-in, with no project yet, shows the Welcome page (§15.3).
   await expect(page).toHaveURL(/\/welcome$/, { timeout: 10_000 });
   await page.getByRole("button", { name: "Skip for now" }).click();
   await expect(page).toHaveURL(/\/$/);

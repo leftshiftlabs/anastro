@@ -7,6 +7,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { BrowserContext } from "@playwright/test";
 
 const root = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
 export const PORT = Number(process.env.E2E_APID_PORT ?? 7543);
@@ -20,6 +21,16 @@ const anastrod =
   process.env.ANASTROD ?? join(process.env.CARGO_TARGET_DIR ?? join(root, "target"), "debug/anastrod");
 // Any valid ed25519 public key: the first admin's device, which never connects (§18.3).
 const ADMIN_DEVICE = "5866666666666666666666666666666666666666666666666666666666666666";
+
+/**
+ * A browser that has seen the Welcome page a first sign-in shows (§15.3), a
+ * setting kept in it: for the tests that aren't about it.
+ */
+export async function welcomed(context: BrowserContext) {
+  await context.addInitScript(() =>
+    localStorage.setItem("anastro.settings", JSON.stringify({ state: { welcomed: true }, version: 0 })),
+  );
+}
 
 /** `psql` against the scratch database: the test stands in for the approving device with it. */
 export function sql(query: string): string {
