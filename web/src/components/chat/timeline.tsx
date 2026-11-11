@@ -12,6 +12,7 @@ import {
   HammerIcon,
   HexagonIcon,
   ListIcon,
+  ListTodoIcon,
   MessageCircleQuestionIcon,
   Minimize2Icon,
   PauseIcon,
@@ -39,7 +40,8 @@ import remarkGfm from "remark-gfm";
 import type { Approval, Question } from "@/api/types";
 import type { PageKey } from "@/lib/composer";
 import type { TurnChange } from "@/lib/diff-scopes";
-import { type AttachedFile, bashDetails, type QuestionData, type ToolCall } from "@/lib/entries";
+import { type AttachedFile, bashDetails, type QuestionData, type TodosData, type ToolCall } from "@/lib/entries";
+import { progress } from "@/lib/plans";
 import { clearFind, FIND_FOLD, FIND_TEXT, findRanges, foldsHiding, paintFind, scrollToRange } from "@/lib/find";
 import { fullStamp, stamp } from "@/lib/format";
 import { mcpTool } from "@/lib/mcp";
@@ -55,6 +57,7 @@ import { MessageText } from "./context-chips";
 import { ExpandedImageDialog, type ExpandedImages } from "./expanded-image-dialog";
 import { Markdown } from "./markdown";
 import { Minimap, type MinimapItem } from "./minimap";
+import { ProposedPlanCard, TodoList } from "./plan";
 import { AssistantSelectionToolbar, QUOTABLE } from "./selection-toolbar";
 import { WorkLogButton, WorkLogDetails, WorkLogList, WorkLogRow, WorkLogScroller } from "./work-log";
 
@@ -362,6 +365,14 @@ function RowView({
       );
     case "answer":
       return <AnsweredQuestion question={row.question} />;
+    case "plan":
+      return (
+        <div className="min-w-0 px-1 py-0.5" {...{ [FIND_TEXT]: "" }}>
+          <ProposedPlanCard plan={row.plan} />
+        </div>
+      );
+    case "todos":
+      return <TodosUpdated todos={row.todos} />;
     case "note":
       return (
         <div role={row.compaction ? "separator" : undefined} aria-label={row.compaction ? row.text : undefined} className="flex items-center gap-3 py-1 text-xs text-muted-foreground">
@@ -412,6 +423,35 @@ function AnsweredQuestion({ question: q }: { question: QuestionData }) {
             </div>
           ))}
           {q.answeredBy && <p className="text-xs text-muted-foreground">{dismissed ? "Dismissed" : "Answered"} by {q.answeredBy}</p>}
+        </WorkLogDetails>
+      )}
+    </WorkLogRow>
+  );
+}
+
+/** The agent's task list changed (T3 Code's "Plan updated" row): how far along it is; open, the steps. */
+function TodosUpdated({ todos }: { todos: TodosData }) {
+  const [open, setOpen] = useState(false);
+  const p = progress(todos.steps);
+  return (
+    <WorkLogRow
+      {...disclosure(open, setOpen)}
+      icon={<ListTodoIcon className="size-4 text-icon-muted" />}
+      label={
+        <span className="flex min-w-0 items-baseline gap-2">
+          <span className="shrink-0">Plan updated</span>
+          <span className="min-w-0 truncate text-muted-foreground">
+            {p.done} of {p.total} complete{todos.explanation ? ` · ${todos.explanation}` : ""}
+          </span>
+        </span>
+      }
+      trailing={
+        <ChevronRightIcon className={cn("size-3 shrink-0 text-icon-muted opacity-70 transition-transform duration-200", open && "rotate-90")} />
+      }
+    >
+      {open && (
+        <WorkLogDetails>
+          <TodoList steps={todos.steps} />
         </WorkLogDetails>
       )}
     </WorkLogRow>

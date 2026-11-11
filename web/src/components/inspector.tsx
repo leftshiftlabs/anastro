@@ -1,7 +1,21 @@
 // The right panel's tab strip and empty state follow T3 Code's RightPanelTabs
 // and PanelLayoutControls (MIT; see THIRD_PARTY_NOTICES.md).
 import { useQuery } from "@tanstack/react-query";
-import { ChevronLeft, ChevronRight, FileDiff, FileIcon, Files, Hexagon, Maximize2, Minimize2, PanelRightIcon, Plus, type LucideIcon, TerminalSquare } from "lucide-react";
+import {
+  ChevronLeft,
+  ChevronRight,
+  FileDiff,
+  FileIcon,
+  Files,
+  Hexagon,
+  Maximize2,
+  Minimize2,
+  PanelRightIcon,
+  PencilRuler,
+  Plus,
+  type LucideIcon,
+  TerminalSquare,
+} from "lucide-react";
 import {
   type DragEvent as ReactDragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -15,11 +29,12 @@ import {
   useState,
 } from "react";
 import { useMachineAction } from "@/api/machines";
-import { machineQuery, machinesQuery, membersQuery, projectsQuery } from "@/api/queries";
+import { machineQuery, machinesQuery, membersQuery, projectsQuery, threadQuery } from "@/api/queries";
 import type { Machine } from "@/api/types";
 import { type InspectorTab, type PanelTab, useUi } from "@/lib/store";
 import { useTerminalName } from "@/lib/terminals";
 import { cn } from "@/lib/utils";
+import { PlanPanel } from "./chat/plan";
 import { MachineDetails } from "./machine";
 import { Button } from "./ui/button";
 import { Kbd } from "./ui/kbd";
@@ -45,6 +60,7 @@ export const INSPECTOR_TABS: { id: InspectorTab; label: string; icon: LucideIcon
   { id: "diff", label: "Diff", icon: FileDiff, key: "D", shortcut: `${MOD}D` },
   { id: "files", label: "Files", icon: Files, key: "F" },
   { id: "term", label: "Terminal", icon: TerminalSquare, key: "T", shortcut: `${MOD}J` },
+  { id: "plan", label: "Plan", icon: PencilRuler, key: "P" },
   { id: "machine", label: "Machine", icon: Hexagon, key: "M" },
 ];
 
@@ -151,6 +167,8 @@ const SURFACE_NEEDS: Record<InspectorTab, { fits: (m: Machine) => boolean; hint:
   diff: { fits: (m) => !!m.workspace, hint: "Available for a machine with a workspace." },
   files: { fits: (m) => !!m.workspace, hint: "Available for a machine with a workspace." },
   term: { fits: (m) => m.state === "running", hint: "Available when a machine is running." },
+  // The thread's, not a machine's.
+  plan: { fits: () => true, hint: "Available in a thread." },
   machine: { fits: () => true, hint: "Available when the thread has a machine." },
 };
 
@@ -163,6 +181,7 @@ function useSurfaceActions() {
   const shown = useQuery({ ...machineQuery(selected ?? ""), enabled: !!selected });
   const live = [shown.data, ...(machines.data ?? [])].filter((m): m is Machine => !!m && m.state !== "destroyed");
   return INSPECTOR_TABS.map((t) => {
+    if (t.id === "plan") return { ...t, available: !!thread, open: () => inspect("plan") };
     const m = live.find(SURFACE_NEEDS[t.id].fits);
     return { ...t, available: !!m, open: () => inspect(t.id, m?.id) };
   });
@@ -640,7 +659,9 @@ export function Inspector({ sheet = false }: { sheet?: boolean }) {
         <RightPanelToggle />
       </div>
       <div className="flex min-h-0 flex-1 flex-col" data-right-panel-surface-content>
-        {shown && (shown.kind === "file" || inspector.machine) ? (
+        {shown?.kind === "plan" ? (
+          <PlanTab />
+        ) : shown && (shown.kind === "file" || inspector.machine) ? (
           <MachinePane id={shown.kind === "file" ? shown.machine : inspector.machine!} tab={shown} />
         ) : (
           <RightPanelEmptyState />
@@ -672,6 +693,15 @@ function MachinePane({ id, tab }: { id: string; tab: PanelTab }) {
       )}
     </Suspense>
   );
+}
+
+/** The thread's latest plan and its task list (§14.11). */
+function PlanTab() {
+  const thread = useUi((s) => s.thread);
+  const detail = useQuery({ ...threadQuery(thread ?? ""), enabled: !!thread });
+  if (!thread) return <Empty>Plans belong to a thread.</Empty>;
+  if (!detail.data) return detail.isError ? <Empty>{detail.error.message}</Empty> : <Loading />;
+  return <PlanPanel plan={detail.data.plan ?? undefined} todos={detail.data.todos ?? undefined} />;
 }
 
 function MachineTab({ machine: m }: { machine: Machine }) {

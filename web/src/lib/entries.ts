@@ -2,7 +2,8 @@
 // records as stored: `pi.user`, `pi.assistant` and `pi.tool-result` carry their
 // message in `model`; Anastro's approvals are `anastro.approval` and
 // `anastro.approval-decision` with the approval in `data`, and the agent's
-// questions `anastro.question` and `anastro.question-answer` with the question.
+// questions `anastro.question` and `anastro.question-answer` with the question;
+// its plans `anastro.plan` and task lists `anastro.todos` (§14.11).
 import { fmt } from "./inference";
 
 export type RawEntry = {
@@ -74,6 +75,12 @@ export type QuestionData = {
   answeredBy?: string;
 };
 
+/** A plan the agent proposed with `plan_propose` (§14.11). */
+export type PlanData = { id: string; markdown: string; proposedAt: number };
+
+/** The agent's task list, as `plan_update` set it. */
+export type TodosData = { explanation?: string; steps: { step: string; status: "pending" | "in_progress" | "completed" }[]; updatedAt: number };
+
 /** A text file attached to your message. */
 export type AttachedFile = { name: string; text: string };
 
@@ -95,6 +102,8 @@ export type Item =
   | { kind: "decision"; id: number; approval: ApprovalData }
   | { kind: "question"; id: number; question: QuestionData }
   | { kind: "answer"; id: number; question: QuestionData }
+  | { kind: "plan"; id: number; plan: PlanData }
+  | { kind: "todos"; id: number; todos: TodosData }
   /** `compaction`: a compaction's summary, or one running now (`active`). */
   | { kind: "note"; id: number; text: string; compaction?: { active?: boolean } };
 
@@ -237,6 +246,12 @@ export function items(entries: RawEntry[], live?: Live): Item[] {
         out.push({ kind: "answer", id: e.id, question: q });
         break;
       }
+      case "anastro.plan":
+        out.push({ kind: "plan", id: e.id, plan: e.data as PlanData });
+        break;
+      case "anastro.todos":
+        out.push({ kind: "todos", id: e.id, todos: e.data as TodosData });
+        break;
       case "pi.compaction": {
         const item = { kind: "note" as const, id: e.id, text: compacted(context), compaction: {} };
         summary = { item, before: context };

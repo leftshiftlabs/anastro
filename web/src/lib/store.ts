@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
-export type InspectorTab = "diff" | "files" | "term" | "machine";
+export type InspectorTab = "diff" | "files" | "term" | "plan" | "machine";
 
 /**
  * A tab you opened in the panel (T3 Code's right panel surfaces): one of

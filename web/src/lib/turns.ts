@@ -2,7 +2,7 @@
 // the agent's answers, and between them its work, consecutive thinking and
 // tool calls grouped so a finished turn folds them into one summary line.
 import type { DraftFile } from "./drafts";
-import { bashDetails, type ApprovalData, type AttachedFile, type Item, type QuestionData, type ToolCall } from "./entries";
+import { bashDetails, type ApprovalData, type AttachedFile, type Item, type PlanData, type QuestionData, type TodosData, type ToolCall } from "./entries";
 import { formatDuration } from "./format";
 
 export type WorkEntry =
@@ -18,7 +18,12 @@ export type Row =
   | { kind: "decision"; id: string; entry: number; approval: ApprovalData }
   | { kind: "question"; id: string; entry: number; question: QuestionData }
   | { kind: "answer"; id: string; entry: number; question: QuestionData }
+  | { kind: "plan"; id: string; entry: number; plan: PlanData }
+  | { kind: "todos"; id: string; entry: number; todos: TodosData }
   | { kind: "note"; id: string; entry: number; text: string; compaction?: { active?: boolean } };
+
+/** Calls the log shows as rows of their own: a question and its answer, a plan, a task list. */
+const SHOWN_AS_ROWS = new Set(["user_ask", "plan_propose", "plan_update"]);
 
 /** `running`: the thread works, so its last work group is live. */
 export function rows(items: Item[], running: boolean): Row[] {
@@ -54,8 +59,9 @@ export function rows(items: Item[], running: boolean): Row[] {
             ...(item.stopped ? { stopped: true } : {}),
           });
         }
-        // A question's call shows as the question and its answer.
-        for (const call of item.tools) if (call.name !== "user_ask") add({ kind: "tool", id: `tool-${call.callId}`, entry: item.id, call });
+        // A question's call shows as the question and its answer, a plan's as the plan; one refused shows as a call.
+        for (const call of item.tools)
+          if (!SHOWN_AS_ROWS.has(call.name) || (call.name !== "user_ask" && call.result?.isError)) add({ kind: "tool", id: `tool-${call.callId}`, entry: item.id, call });
         if (item.stopped && work) work.stopped = true;
         break;
       }
@@ -226,7 +232,8 @@ export function turnAnswers(rows: Row[], active: boolean): Map<string, Extract<R
 export function turnFolds(rows: Row[], active: boolean): Map<string, TurnFold> {
   const out = new Map<string, TurnFold>();
   for (const { user, turn, terminal } of finishedTurns(rows, active)) {
-    const hidden = turn.filter((r, i) => i !== terminal && !(i > terminal && r.kind === "work" && r.entries.some(failed)));
+    // A proposed plan is what its turn is for: it stays out of the fold.
+    const hidden = turn.filter((r, i) => i !== terminal && r.kind !== "plan" && !(i > terminal && r.kind === "work" && r.entries.some(failed)));
     if (!hidden.some((r) => r.kind !== "note")) continue;
     const ends = turn.map(end).filter((t) => t !== undefined);
     const elapsed = user.at !== undefined && ends.length > 0 ? Math.max(...ends) - user.at : undefined;

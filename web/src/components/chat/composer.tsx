@@ -19,6 +19,7 @@ import { addMention, MENTION_TYPE } from "@/lib/chat-context";
 import { type DraftFile, draftFiles, type StashEntry, useDrafts } from "@/lib/drafts";
 import type { Effort, Traits } from "@/lib/traits";
 import { fmt } from "@/lib/inference";
+import { type InteractionMode, modeCommand } from "@/lib/plans";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { notify } from "../notices";
@@ -27,6 +28,7 @@ import { DraftContextChips } from "./context-chips";
 import { ContextMeter, type ContextUsage } from "./context-meter";
 import { ModelPicker } from "./model-picker";
 import { TraitsPicker } from "./traits-picker";
+import { PlanFollowUpActions } from "./plan";
 import { StashBadge, StashMenu } from "./stash-menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
@@ -87,6 +89,11 @@ type Props = {
   history?: readonly string[];
   /** PageUp or PageDown that the composer leaves to the timeline. */
   onPageScroll?(key: PageKey): void;
+  /** Plan or build for the next message (§14.11): Shift+Tab switches it, and so does `/plan` or `/default` sent alone. */
+  interactionMode?: InteractionMode;
+  onInteractionMode?(mode: InteractionMode): void;
+  /** A plan waits for you: with nothing typed the send button implements it, with feedback it refines it (T3 Code's). */
+  planFollowUp?: { onImplement(): Promise<unknown>; onImplementInNewThread(): Promise<unknown> };
 };
 
 const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
@@ -206,6 +213,9 @@ export function Composer({
   hero,
   history,
   onPageScroll,
+  interactionMode,
+  onInteractionMode,
+  planFollowUp,
 }: Props) {
   const text = useUi((s) => s.drafts[draftKey] ?? "");
   const setDraft = useUi((s) => s.setDraft);
@@ -281,38 +291,59 @@ export function Composer({
   const [keepFull, setKeepFull] = useState<string | null>(null);
   const compactTokens = context?.nearlyFull && !running && !editing ? context.usage.used : null;
   const compactsBeforeSend = compactTokens != null && keepFull !== draftKey;
-  const submit = async (mode: SendMode) => {
-    if (!sendable || sending) return;
-    const tooLong = promptLengthError(text);
-    if (tooLong) {
-      setLengthError(tooLong);
-      return;
-    }
-    const message: Message = {
-      text: text.trim(),
-      attachments: files,
-      mode,
-      model: model ?? undefined,
-      ...(traits?.effort ? { effort: traits.effort } : {}),
-      ...(traits ? { fast: traits.fast } : {}),
-      ...(compactsBeforeSend && mode === "send" ? { compact: true } : {}),
-    };
+  const implementing = planFollowUp && !running && !editing && !disabledReason ? planFollowUp : undefined;
+  /** An action of the send button's other than sending: busy while it runs, its failure shown. */
+  const act = async (fn: () => Promise<unknown>) => {
+    if (sending) return;
     setSending(true);
     setError(undefined);
-    setDraft(draftKey, "");
-    setFiles(draftKey, []);
     try {
-      await onSend(message);
+      await fn();
     } catch (e) {
-      // Keep what was typed when it didn't go through.
-      setDraft(draftKey, message.text);
-      setFiles(draftKey, message.attachments);
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setSending(false);
-      input.current?.focus();
     }
   };
+  const submit = async (mode: SendMode) => {
+  const command = onInteractionMode && !editing && files.length === 0 ? modeCommand(text) : null;
+  if (command) {
+    onInteractionMode!(command);
+    setDraft(draftKey, "");
+    return;
+  }
+  if (!sendable && implementing) return void act(implementing.onImplement);
+  if (!sendable || sending) return;
+  const tooLong = promptLengthError(text);
+  if (tooLong) {
+    setLengthError(tooLong);
+    return;
+  }
+  const message: Message = {
+    text: text.trim(),
+    attachments: files,
+    mode,
+    model: model ?? undefined,
+    ...(traits?.effort ? { effort: traits.effort } : {}),
+    ...(traits ? { fast: traits.fast } : {}),
+    ...(compactsBeforeSend && mode === "send" ? { compact: true } : {}),
+  };
+  setSending(true);
+  setError(undefined);
+  setDraft(draftKey, "");
+  setFiles(draftKey, []);
+  try {
+    await onSend(message);
+  } catch (e) {
+    // Keep what was typed when it didn't go through.
+    setDraft(draftKey, message.text);
+    setFiles(draftKey, message.attachments);
+    setError(e instanceof Error ? e.message : String(e));
+  } finally {
+    setSending(false);
+    input.current?.focus();
+  }
+};
 
   const add = async (list: FileList | File[]) => {
     const refused = await attachFiles(draftKey, list);
@@ -516,7 +547,16 @@ export function Composer({
               rows={hero ? 3 : 2}
               value={text}
               disabled={sending}
-              placeholder={placeholder ?? (editing ? "Edit the queued message…" : running ? "Steer the agent, or ⌘↵ to queue…" : "Ask anything…")}
+              placeholder={
+                placeholder ??
+                (editing
+                  ? "Edit the queued message…"
+                  : running
+                    ? "Steer the agent, or ⌘↵ to queue…"
+                    : implementing
+                      ? "Add feedback to refine the plan, or leave this blank to implement it"
+                      : "Ask anything…")
+              }
               onChange={(e) => setDraft(draftKey, e.target.value)}
               onPaste={paste}
               onKeyDown={(e) => {
@@ -536,6 +576,12 @@ export function Composer({
                 }
                 if ((e.key === "ArrowUp" || e.key === "ArrowDown") && recall(e, e.key === "ArrowUp" ? "backward" : "forward")) {
                   e.preventDefault();
+                  return;
+                }
+                // T3 Code's interaction mode toggle.
+                if (e.key === "Tab" && e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && onInteractionMode) {
+                  e.preventDefault();
+                  onInteractionMode(interactionMode === "plan" ? "build" : "plan");
                   return;
                 }
                 if (listEdit(e)) {
@@ -622,7 +668,15 @@ export function Composer({
                     </TooltipPopup>
                   </Tooltip>
                 )}
-                {running && !sendable && onStop && !editing ? (
+                {implementing ? (
+                  <PlanFollowUpActions
+                    refine={sendable}
+                    busy={sending}
+                    onSubmit={() => void submit("send")}
+                    onImplementInNewThread={() => void act(implementing.onImplementInNewThread)}
+                    onRefine={() => input.current?.focus()}
+                  />
+                ) : running && !sendable && onStop && !editing ? (
                   <Tooltip>
                     <TooltipTrigger
                       render={

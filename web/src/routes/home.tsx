@@ -6,6 +6,8 @@ import { threadDefaultsQuery } from "@/api/queries";
 import type { Project } from "@/api/types";
 import { type Access, AccessPicker } from "@/components/chat/access-picker";
 import { ChatDropZone, Composer, type Message } from "@/components/chat/composer";
+import { InteractionModeToggle } from "@/components/chat/plan";
+import type { InteractionMode } from "@/lib/plans";
 import { InlineButton } from "@/components/ui/button";
 import {
   Combobox,
@@ -131,6 +133,7 @@ export function NewThread({ project }: { project: Project }) {
   // Until you pick one, the cluster's default, which a new thread gets without asking.
   const defaults = useQuery(threadDefaultsQuery);
   const [access, setAccess] = useState<Access | null>(null);
+  const [mode, setMode] = useState<InteractionMode>("build");
   const start = async (m: Message) => {
     const t = await call(
       api.POST("/v1/threads", {
@@ -142,6 +145,7 @@ export function NewThread({ project }: { project: Project }) {
           ...(m.effort ? { effort: m.effort } : {}),
           ...(m.fast ? { fast: true } : {}),
           ...(access ? { access } : {}),
+          interaction_mode: mode,
           ...(m.attachments.length ? { attachments: m.attachments.map(({ name, media_type, data }) => ({ name, media_type, data })) } : {}),
         },
       }),
@@ -173,7 +177,14 @@ export function NewThread({ project }: { project: Project }) {
             traits={traits}
             onTraits={setTraits}
             onSend={start}
-            footer={<AccessPicker access={access ?? defaults.data?.access ?? "supervised"} onAccess={setAccess} />}
+            footer={
+              <>
+                <InteractionModeToggle mode={mode} onMode={setMode} />
+                <AccessPicker access={access ?? defaults.data?.access ?? "supervised"} onAccess={setAccess} />
+              </>
+            }
+            interactionMode={mode}
+            onInteractionMode={setMode}
           />
         </div>
       </ChatDropZone>

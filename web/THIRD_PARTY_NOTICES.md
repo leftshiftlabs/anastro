@@ -3,7 +3,7 @@
 The UI's look, tokens and several components (`src/components/ui/*`, the chat
 timeline, composer and right panel: its tabs, diff, file browser and terminal;
 the command palette, thread find, model and traits pickers, context window
-meter and thread notifications)
+meter, thread notifications and plan mode)
 are adapted from T3 Code (https://github.com/pingdotgg/t3code), under the MIT
 License:
 
