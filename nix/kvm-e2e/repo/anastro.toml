@@ -78,5 +78,10 @@ default_access = "full"
 [inference]
 enabled = true
 
+# test-threads.sh: agents inside a machine reach the gateway once its project
+# lets them (§17.4).
+[inference.policy]
+allow_machine_tokens = true
+
 [secrets]
 recipients = ["age1cjkhn83rug0h5xlfddrlrlrfrx3uctufrkw9u8y9klq5mh28sqfq06sg6w"]   # nix/dev/age.key

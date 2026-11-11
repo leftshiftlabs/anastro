@@ -6,7 +6,9 @@
 # entry too; steering interrupts a running
 # command or joins after it (§14.6); a rollback restores the machine's files
 # and a fork gets a copy of the machine as it was (§14.7); restarting the
-# sidecar or apid mid-command never runs it again (§14.10). The model's
+# sidecar or apid mid-command never runs it again (§14.10); agents in a
+# machine reach the gateway with its machine token once the project lets
+# them, and nothing else of apid's (§17.4). The model's
 # script is each message: one tool call (`<tool> <json>`) or `say <text>` a
 # line (fake-model.ts).
 #
@@ -231,6 +233,29 @@ contains "e2e sub-agent ($sub)" "$(log "$thread")" "agent_wait's report"
 contains "ported-by-the-sub-agent" "$(log "$thread")" "the sub-agent's answer, in the parent"
 subcopy=$(sql "select id from machines.machines where thread_id = '$sub' and destroyed_at is null")
 ctl machine destroy "$subcopy" >/dev/null
+
+step "agents in a machine reach the gateway once the project lets them, with a token that works only from inside it (§17.4)"
+status_of() { ctl bash tm --no-commit "curl -s -o /dev/null -w '%{http_code}' $* http://127.0.0.1:7446/v1/inference/models"; }
+run ctl bash tm --no-commit 'echo "[${OPENAI_API_KEY:-none}]"'
+expect "[none]" "$out" "OPENAI_API_KEY before the project lets its machines have one"
+run status_of
+expect 401 "$out" "the gateway from inside the machine, without a token"
+run ctl bash tm --no-commit "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7446/v1/projects"
+expect 404 "$out" "the rest of apid's API from inside the machine"
+ctl --org e2e project inference "$project" --machine-tokens true
+models() { ctl bash tm --no-commit 'curl -sf "$OPENAI_BASE_URL/models" -H "Authorization: Bearer $OPENAI_API_KEY"' | grep -qF '"id":"e2e"'; }
+wait_for 120 "the machine's token" models
+run ctl bash tm --no-commit 'echo "$OPENAI_BASE_URL $ANTHROPIC_BASE_URL $OPENAI_API_KEY $ANTHROPIC_API_KEY"'
+expect "http://127.0.0.1:7446/v1/inference http://127.0.0.1:7446/v1/inference/anthropic [secret:machine-token] [secret:machine-token]" "$out" "the machine's environment, its token scrubbed from output"
+run ctl bash tm --no-commit 'curl -sf "$OPENAI_BASE_URL/chat/completions" -H "Authorization: Bearer $OPENAI_API_KEY" -H "content-type: application/json" -d "{\"model\":\"e2e\",\"messages\":[{\"role\":\"user\",\"content\":\"say from-the-machine\"}]}"'
+contains from-the-machine "$out" "a model call from inside the machine"
+expect "machine:$tm" "$(sql "select distinct principal from inference.usage where machine_id = '$tm'")" "the call's usage, as the machine"
+# In base32, which output scrubbing doesn't know: outside the machine it's no use.
+token=$(ctl bash tm --no-commit 'printf %s "$OPENAI_API_KEY" | base32 -w0' | on base32 -d)
+expect 401 "$(on curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" http://127.0.0.1:7443/v1/inference/models)" "the machine's token on apid's own listener"
+ctl --org e2e project inference "$project" --machine-tokens false
+run status_of -H "'Authorization: Bearer $token'"
+expect 403 "$out" "the machine's token once the project turns them off"
 
 step "the threads' machines go"
 for m in tm "$copy"; do
