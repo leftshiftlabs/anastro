@@ -522,6 +522,27 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
             "ANASTRO_GITHUB_REQUIRE_USER_ACCESS",
             integrations.github.require_user_access.to_string(),
         ));
+        if integrations.mcp.allow_private {
+            apid_env.push(("ANASTRO_MCP_ALLOW_PRIVATE", "true".into()));
+        } else {
+            // The cluster's networks, which MCP servers mustn't point at
+            // though they may be public: the private network and this node's.
+            let nets: Vec<&str> = cfg
+                .network
+                .private
+                .iter()
+                .map(|p| p.cidr.as_str())
+                .chain(
+                    node.network
+                        .interfaces
+                        .iter()
+                        .flat_map(|i| i.addresses.iter().map(String::as_str)),
+                )
+                .collect();
+            if !nets.is_empty() {
+                apid_env.push(("ANASTRO_MCP_CLUSTER_NETWORKS", nets.join(",")));
+            }
+        }
         if let Some(host) = &cfg.api.public_hostname {
             apid_env.push(("ANASTRO_PUBLIC_URL", format!("https://{host}")));
         }
@@ -1713,9 +1734,17 @@ mod tests {
             "ANASTRO_GITHUB=\"true\"",
             "ANASTRO_PUBLIC_URL=\"https://a.example.com\"",
             "ANASTRO_OPD_SOCKET=\"/run/anastro-opd/opd.sock\"",
+            // MCP servers mustn't be on the cluster's networks.
+            "ANASTRO_MCP_CLUSTER_NETWORKS=\"10.0.0.0/24,10.0.0.2/24\"",
         ] {
             assert!(env.contains(want), "{want}: {env}");
         }
+        assert!(!env.contains("ANASTRO_MCP_ALLOW_PRIVATE"), "{env}");
+        let open = format!("{extra}\n[integrations.mcp]\nallow_private = true");
+        let open = plan(&cfg(r#""cp1""#, "cp1", &open), &layout(&dir)).unwrap();
+        let env = &file(&open, "apid.env").content;
+        assert!(env.contains("ANASTRO_MCP_ALLOW_PRIVATE=\"true\""), "{env}");
+        assert!(!env.contains("ANASTRO_MCP_CLUSTER_NETWORKS"), "{env}");
         let conf = &file(&with, "anastro-opd.service.d/50-anastro.conf").content;
         assert!(
             conf.contains("onepassword/kek") && conf.contains("op.example.com"),

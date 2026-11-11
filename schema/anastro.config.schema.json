@@ -199,6 +199,9 @@
         "onepassword": {
           "enabled": false,
           "connect_url": ""
+        },
+        "mcp": {
+          "allow_private": false
         }
       }
     },
@@ -1398,6 +1401,12 @@
             "enabled": false,
             "connect_url": ""
           }
+        },
+        "mcp": {
+          "$ref": "#/$defs/McpIntegration",
+          "default": {
+            "allow_private": false
+          }
         }
       },
       "additionalProperties": false
@@ -1433,6 +1442,18 @@
             "string",
             "null"
           ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "McpIntegration": {
+      "description": "`[integrations.mcp]` (§19.9).",
+      "type": "object",
+      "properties": {
+        "allow_private": {
+          "description": "Let MCP servers, and the authorization servers they name, be at\nloopback, link-local, private and CGNAT addresses and the cluster's\nown networks, which `apid` otherwise refuses. For dev clusters.",
+          "type": "boolean",
+          "default": false
         }
       },
       "additionalProperties": false

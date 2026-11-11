@@ -163,6 +163,14 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_GITHUB_REQUIRE_USER_ACCESS", default_value_t = false, action = clap::ArgAction::Set)]
     github_require_user_access: bool,
 
+    /// `[integrations.mcp] allow_private`: MCP servers may be at internal addresses.
+    #[arg(long, env = "ANASTRO_MCP_ALLOW_PRIVATE", default_value_t = false, action = clap::ArgAction::Set)]
+    mcp_allow_private: bool,
+
+    /// The cluster's networks, which MCP servers mustn't be at though public.
+    #[arg(long, env = "ANASTRO_MCP_CLUSTER_NETWORKS", value_delimiter = ',')]
+    mcp_cluster_networks: Vec<String>,
+
     /// GitHub's API and web URLs (a fake GitHub in development).
     #[arg(long, env = "ANASTRO_GITHUB_API_URL", default_value = anastro_integrations::github::API_URL)]
     github_api_url: String,
@@ -234,7 +242,21 @@ fn integrations(
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let kek = anastro_integrations::seal::Kek::parse(&text, PURPOSE).context("integrations/kek")?;
-    let mut i = Integrations::new(kek).with_public_url(args.public_url.clone());
+    use anastro_integrations::mcp::reach::Reach;
+    let reach = if args.mcp_allow_private {
+        Reach::anywhere()
+    } else {
+        let nets = args
+            .mcp_cluster_networks
+            .iter()
+            .map(|n| n.parse().map_err(anyhow::Error::msg))
+            .collect::<anyhow::Result<_>>()
+            .context("ANASTRO_MCP_CLUSTER_NETWORKS")?;
+        Reach::public(nets)
+    };
+    let mut i = Integrations::new(kek)
+        .with_public_url(args.public_url.clone())
+        .with_mcp_reach(reach);
     if args.github {
         i = i.with_github(
             anastro_integrations::github::Github::new(&args.github_api_url, &args.github_web_url),

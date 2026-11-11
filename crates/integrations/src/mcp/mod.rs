@@ -8,12 +8,16 @@
 #[cfg(feature = "fake")]
 pub mod fake;
 pub mod oauth;
+pub mod reach;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, WWW_AUTHENTICATE};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use reach::{Blocked, Reach};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 const SESSION_HEADER: &str = "mcp-session-id";
@@ -68,34 +72,38 @@ fn empty_schema() -> Value {
     json!({ "type": "object" })
 }
 
-/// An HTTP client for MCP servers and their authorization servers.
+/// An HTTP client for MCP servers and their authorization servers, which
+/// reaches only what `reach` allows.
 #[derive(Clone)]
 pub struct McpClient {
     pub(crate) http: reqwest::Client,
-}
-
-impl Default for McpClient {
-    fn default() -> Self {
-        Self::new()
-    }
+    pub(crate) reach: Arc<Reach>,
 }
 
 impl McpClient {
-    pub fn new() -> Self {
+    pub fn new(reach: Reach) -> Self {
+        let reach = Arc::new(reach);
         Self {
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(120))
-                .redirect(reqwest::redirect::Policy::limited(3))
+                .redirect(reach.redirects(3))
+                .dns_resolver(reach.resolver())
+                // A proxy would resolve names where they aren't checked.
+                .no_proxy()
                 .user_agent(concat!("anastro/", env!("CARGO_PKG_VERSION")))
                 .build()
                 .expect("http client builds"),
+            reach,
         }
     }
 
     /// Initialize a session with the server at `url`, sending `auth` (a
     /// header name and value) with every request.
     pub async fn connect(&self, url: &str, auth: Option<(&str, &str)>) -> Result<Session> {
+        self.reach
+            .check_url(url)
+            .map_err(|e| McpError::Unreachable(e.to_string()))?;
         let auth = auth
             .map(|(name, value)| {
                 Ok::<_, McpError>((
@@ -288,9 +296,13 @@ impl Session {
     }
 }
 
-/// An error's text without its URL, which may carry a query string.
+/// An error's text without its URL, which may carry a query string; or
+/// why the address was refused.
 fn without_url(e: reqwest::Error) -> String {
-    e.without_url().to_string()
+    match Blocked::of(&e) {
+        Some(b) => b.to_string(),
+        None => e.without_url().to_string(),
+    }
 }
 
 fn unauthorized(headers: &HeaderMap) -> McpError {

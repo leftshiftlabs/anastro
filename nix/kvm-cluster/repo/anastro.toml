@@ -54,6 +54,11 @@ default_access = "full"
 [inference]
 enabled = true
 
+# MCP servers on the Mac or the containers' network, for trying them out:
+# apid refuses internal addresses otherwise (§19.9).
+[integrations.mcp]
+allow_private = true
+
 # Each node runs a relay, which is how the Mac reaches them: Colima forwards
 # TCP ports but not UDP (cluster.sh).
 [iroh]

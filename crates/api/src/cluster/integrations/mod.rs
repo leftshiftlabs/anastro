@@ -19,6 +19,7 @@ use std::time::Duration;
 use anastro_db::Db;
 use anastro_db::integrations::{self as store, SealedRow};
 use anastro_integrations::github::{AppKey, Github, GithubError};
+use anastro_integrations::mcp::reach::Reach;
 use anastro_integrations::opd::{OpError, OpdClient};
 use anastro_integrations::seal::{Kek, Sealed};
 use axum::http::StatusCode;
@@ -98,13 +99,20 @@ impl Integrations {
             opd: None,
             public_url: None,
             app: Mutex::default(),
-            mcp: mcp::Mcp::new(false),
+            mcp: mcp::Mcp::new(false, Reach::public(Vec::new())),
         }
     }
 
-    /// Take `http://` MCP servers, for tests and local development.
+    /// Take `http://` MCP servers at any address, for tests and local development.
     pub fn with_mcp_http(mut self) -> Self {
-        self.mcp = mcp::Mcp::new(true);
+        self.mcp = mcp::Mcp::new(true, Reach::anywhere());
+        self
+    }
+
+    /// What MCP servers and their authorization servers may be at (§19.9):
+    /// public addresses outside the cluster's networks, unless `[integrations.mcp] allow_private`.
+    pub fn with_mcp_reach(mut self, reach: Reach) -> Self {
+        self.mcp = mcp::Mcp::new(false, reach);
         self
     }
 

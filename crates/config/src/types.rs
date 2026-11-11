@@ -905,6 +905,19 @@ pub struct Integrations {
     pub github: GithubIntegration,
     #[serde(default)]
     pub onepassword: OnePasswordIntegration,
+    #[serde(default)]
+    pub mcp: McpIntegration,
+}
+
+/// `[integrations.mcp]` (§19.9).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpIntegration {
+    /// Let MCP servers, and the authorization servers they name, be at
+    /// loopback, link-local, private and CGNAT addresses and the cluster's
+    /// own networks, which `apid` otherwise refuses. For dev clusters.
+    #[serde(default)]
+    pub allow_private: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

@@ -17,6 +17,7 @@ use anastro_db::Db;
 use anastro_db::integrations::SealedRow;
 use anastro_db::mcp::{self as store, Connection, Server};
 use anastro_integrations::mcp::oauth::{self, Client, Discovery, OAuthError};
+use anastro_integrations::mcp::reach::Reach;
 use anastro_integrations::mcp::{McpClient, McpError, ServerInfo, Tool};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -66,9 +67,9 @@ pub struct Mcp {
 }
 
 impl Mcp {
-    pub fn new(allow_http: bool) -> Self {
+    pub fn new(allow_http: bool, reach: Reach) -> Self {
         Self {
-            client: McpClient::new(),
+            client: McpClient::new(reach),
             allow_http,
             tools: Mutex::default(),
         }

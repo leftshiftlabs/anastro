@@ -178,6 +178,9 @@ require_user_access = false
 enabled     = true
 connect_url = ""                        # optional 1Password Connect server instead of the op CLI
 
+[integrations.mcp]
+allow_private = false                   # MCP servers at internal addresses (dev clusters only)
+
 [secrets]
 unseal     = ["tpm2", "quorum"]  # see §8.4
 recipients = [                   # who can decrypt the operator bundle (secrets.age)

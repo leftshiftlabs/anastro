@@ -3,6 +3,7 @@
 
 use anastro_integrations::mcp::fake::{Auth, FakeMcp};
 use anastro_integrations::mcp::oauth::{self, OAuthError};
+use anastro_integrations::mcp::reach::Reach;
 use anastro_integrations::mcp::{McpClient, McpError};
 use serde_json::json;
 
@@ -14,7 +15,7 @@ fn tls() {
 async fn lists_and_calls_tools_without_auth() {
     let fake = FakeMcp::start(Auth::None).await;
     tls();
-    let client = McpClient::new();
+    let client = McpClient::new(Reach::anywhere());
     let mut s = client.connect(&fake.mcp_url(), None).await.unwrap();
     assert_eq!(s.info.name.as_deref(), Some("fake-mcp"));
     assert_eq!(s.info.protocol_version, "2025-06-18");
@@ -33,7 +34,7 @@ async fn lists_and_calls_tools_without_auth() {
 async fn header_auth() {
     let fake = FakeMcp::start(Auth::Header("Bearer k1".into())).await;
     tls();
-    let client = McpClient::new();
+    let client = McpClient::new(Reach::anywhere());
     assert!(matches!(
         client.connect(&fake.mcp_url(), None).await.err(),
         Some(McpError::Unauthorized {
@@ -52,7 +53,7 @@ async fn header_auth() {
 async fn oauth_discovery_registration_code_and_refresh() {
     let fake = FakeMcp::start(Auth::OAuth).await;
     tls();
-    let client = McpClient::new();
+    let client = McpClient::new(Reach::anywhere());
     let Err(McpError::Unauthorized {
         resource_metadata,
         scope,
@@ -174,4 +175,36 @@ async fn oauth_discovery_registration_code_and_refresh() {
             .await,
         Err(OAuthError::Rejected(e)) if e.contains("invalid_grant")
     ));
+}
+
+#[tokio::test]
+async fn refuses_internal_servers_and_the_urls_they_advertise() {
+    let fake = FakeMcp::start(Auth::None).await;
+    tls();
+    let client = McpClient::new(Reach::public(Vec::new()));
+    let Err(McpError::Unreachable(why)) = client.connect(&fake.mcp_url(), None).await else {
+        panic!("connected to {}", fake.mcp_url());
+    };
+    assert!(why.contains("internal address"), "{why}");
+    let named = fake.mcp_url().replace("127.0.0.1", "localhost");
+    let Err(McpError::Unreachable(why)) = client.connect(&named, None).await else {
+        panic!("connected to {named}");
+    };
+    assert!(
+        why.contains("localhost resolves to an internal address"),
+        "{why}"
+    );
+    // The metadata a server points at is checked before it's fetched.
+    let err = client
+        .discover(
+            "https://1.1.1.1/mcp",
+            Some("http://169.254.169.254/latest/meta-data"),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, OAuthError::Unreachable { detail, .. } if detail.contains("internal address")),
+        "{err}"
+    );
 }

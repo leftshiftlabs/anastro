@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::McpClient;
+use super::reach::Blocked;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OAuthError {
@@ -128,12 +129,31 @@ fn well_known(url: &Url, name: &str) -> Vec<String> {
     out
 }
 
+/// A request's error without its URL, or why the address was refused.
+fn detail(e: reqwest::Error) -> String {
+    match Blocked::of(&e) {
+        Some(b) => b.to_string(),
+        None => e.without_url().to_string(),
+    }
+}
+
 fn parse(url: &str) -> Result<Url> {
     Url::parse(url).map_err(|_| OAuthError::Discovery(format!("not a URL: {url}")))
 }
 
 impl McpClient {
+    /// Refuse an endpoint at an address `apid` may not reach.
+    fn reachable(&self, url: &str, what: &'static str) -> Result<()> {
+        self.reach
+            .check_url(url)
+            .map_err(|e| OAuthError::Unreachable {
+                what,
+                detail: e.to_string(),
+            })
+    }
+
     async fn get_json(&self, url: &str, what: &'static str) -> Result<Option<Value>> {
+        self.reachable(url, what)?;
         let res = self
             .http
             .get(url)
@@ -142,7 +162,7 @@ impl McpClient {
             .await
             .map_err(|e| OAuthError::Unreachable {
                 what,
-                detail: e.without_url().to_string(),
+                detail: detail(e),
             })?;
         if !res.status().is_success() {
             return Ok(None);
@@ -263,6 +283,7 @@ impl McpClient {
                 "the authorization server takes no registrations: give a client ID".into(),
             ));
         };
+        self.reachable(endpoint, "the registration endpoint")?;
         let res = self
             .http
             .post(endpoint)
@@ -277,7 +298,7 @@ impl McpClient {
             .await
             .map_err(|e| OAuthError::Unreachable {
                 what: "the registration endpoint",
-                detail: e.without_url().to_string(),
+                detail: detail(e),
             })?;
         let status = res.status();
         let body: Value = res.json().await.unwrap_or_default();
@@ -358,6 +379,7 @@ impl McpClient {
         client: &Client,
         params: &[(&str, &str)],
     ) -> Result<Tokens> {
+        self.reachable(endpoint, "the token endpoint")?;
         let mut form: Vec<(&str, &str)> = params.to_vec();
         let mut req = self
             .http
@@ -379,7 +401,7 @@ impl McpClient {
             .await
             .map_err(|e| OAuthError::Unreachable {
                 what: "the token endpoint",
-                detail: e.without_url().to_string(),
+                detail: detail(e),
             })?;
         let status = res.status();
         let body: Value = res.json().await.unwrap_or_default();
