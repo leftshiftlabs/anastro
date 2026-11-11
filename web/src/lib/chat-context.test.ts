@@ -5,6 +5,7 @@ import {
   codeContext,
   fence,
   fenceLanguage,
+  fileLinkTarget,
   fileMention,
   parseContext,
   quoteContext,
@@ -101,4 +102,13 @@ test("a mention comes out of a draft with a space beside it", () => {
   expect(useUi.getState().drafts.t).toBe("See and [b.ts](b.ts)");
   removeMention("t", "[b.ts](b.ts)");
   expect(useUi.getState().drafts.t).toBe("See and");
+});
+
+test("a link to a path is a file, with the line it cites", () => {
+  expect(fileLinkTarget("src/a.ts")).toEqual({ path: "src/a.ts" });
+  expect(fileLinkTarget("src/a.ts:12")).toEqual({ path: "src/a.ts", line: 12 });
+  expect(fileLinkTarget("/work/src/a.ts:12:3")).toEqual({ path: "/work/src/a.ts", line: 12 });
+  expect(fileLinkTarget("src/a.ts#L7-L9")).toEqual({ path: "src/a.ts", line: 7 });
+  expect(fileLinkTarget("my%20notes.md")).toEqual({ path: "my notes.md" });
+  for (const href of ["https://x.dev/a.ts", "#heading", "//cdn/x.js", "mailto:a@b.c"]) expect(fileLinkTarget(href)).toBeNull();
 });

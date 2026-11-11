@@ -571,7 +571,7 @@ function UserMessageBody({ text }: { text: string }) {
       <div
         ref={body}
         {...{ [FIND_TEXT]: "", ...(folded ? { [FIND_FOLD]: "" } : {}) }}
-        className={cn("relative whitespace-pre-wrap wrap-anywhere", folded && "max-h-44 overflow-hidden")}
+        className={cn("relative wrap-anywhere", folded && "max-h-44 overflow-hidden")}
         style={folded ? { WebkitMaskImage: FADE, maskImage: FADE } : undefined}
       >
         <MessageText text={text} />

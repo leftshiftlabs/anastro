@@ -106,6 +106,25 @@ export function parseContext(text: string): ContextSegment[] {
   return out;
 }
 
+/**
+ * The file a link points at, and the line it cites, if it's to a path rather
+ * than a URL (T3 Code's markdown file links): `src/a.ts`, `src/a.ts:12`,
+ * `src/a.ts:12:3` or `src/a.ts#L12`, encoded as `fileMention` writes it.
+ */
+export function fileLinkTarget(href: string): { path: string; line?: number } | null {
+  if (!href || /^(?:[a-z][a-z\d+.-]*:|#|\/\/|\?)/i.test(href)) return null;
+  let raw = href;
+  try {
+    raw = decodeURIComponent(href);
+  } catch {
+    // Kept as written.
+  }
+  const m = /^(.*?)(?:#L(\d+)(?:C\d+)?(?:-L?\d+(?:C\d+)?)?|:(\d+)(?::\d+)?(?:-\d+)?)$/.exec(raw);
+  const path = (m ? m[1] : raw).replace(/\/+$/, "") || "/";
+  const line = m ? Number(m[2] ?? m[3]) : undefined;
+  return line ? { path, line } : { path };
+}
+
 export type MentionSegment =
   | { kind: "text"; text: string }
   | { kind: "mention"; raw: string; label: string; path: string }

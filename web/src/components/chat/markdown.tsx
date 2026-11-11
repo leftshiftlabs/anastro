@@ -1,8 +1,10 @@
 import { CheckIcon, CopyIcon, PlayIcon } from "lucide-react";
 import { createContext, lazy, memo, Suspense, use, useState } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
+import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 import { cn } from "@/lib/utils";
+import { MarkdownLink } from "./markdown-links";
 
 /** Where a shell block's command runs, if anywhere. */
 const RunContext = createContext<((command: string) => void) | undefined>(undefined);
@@ -91,11 +93,7 @@ const components: Components = {
       </code>
     );
   },
-  a: ({ href, children }) => (
-    <a href={href} target="_blank" rel="noreferrer" className="text-primary underline-offset-4 hover:underline">
-      {children}
-    </a>
-  ),
+  a: ({ href, children }) => <MarkdownLink href={href}>{children}</MarkdownLink>,
   table: ({ children }) => (
     <div className="my-3 overflow-x-auto rounded-lg border">
       <table className="w-full border-collapse text-sm">{children}</table>
@@ -105,8 +103,25 @@ const components: Components = {
   td: ({ children }) => <td className="border-b border-border/60 px-3 py-1.5 align-top">{children}</td>,
 };
 
-/** The agent's answers, as markdown (T3 Code's ChatMarkdown, without its extras); `onRun` runs a shell block's command, once it's finished. */
-export const Markdown = memo(function Markdown({ text, streaming, onRun }: { text: string; streaming?: boolean; onRun?(command: string): void }) {
+const PLUGINS = [remarkGfm];
+const BREAKING_PLUGINS = [remarkGfm, remarkBreaks];
+
+/**
+ * The agent's answers, as markdown (T3 Code's ChatMarkdown); `onRun` runs a
+ * shell block's command, once it's finished. `lineBreaks`: a single newline
+ * breaks the line, as in your messages.
+ */
+export const Markdown = memo(function Markdown({
+  text,
+  streaming,
+  onRun,
+  lineBreaks,
+}: {
+  text: string;
+  streaming?: boolean;
+  onRun?(command: string): void;
+  lineBreaks?: boolean;
+}) {
   return (
     <div
       className={cn(
@@ -120,7 +135,7 @@ export const Markdown = memo(function Markdown({ text, streaming, onRun }: { tex
       )}
     >
       <RunContext value={streaming ? undefined : onRun}>
-        <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+        <ReactMarkdown remarkPlugins={lineBreaks ? BREAKING_PLUGINS : PLUGINS} components={components}>
           {text}
         </ReactMarkdown>
       </RunContext>

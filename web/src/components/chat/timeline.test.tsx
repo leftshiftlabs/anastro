@@ -196,7 +196,7 @@ test("a long message folds until you ask for all of it", () => {
     { kind: "user", id: "u1", entry: 1, text: long, images: [], files: [] },
     { kind: "user", id: "u2", entry: 2, text: "short", images: [], files: [] },
   ]);
-  const body = screen.getByText(/line 12/);
+  const body = screen.getByText(/line 12/).closest("[data-find-text]");
   expect(body).toHaveClass("max-h-44", "overflow-hidden");
   const toggle = screen.getByRole("button", { name: "Show full message" });
   expect(screen.getAllByRole("button", { name: /Show full message|Show less/ })).toHaveLength(1);
@@ -377,13 +377,39 @@ test("your message shows the context it carries as chips, each opening to what i
   expect(screen.getByText("Lines 3 to 4")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Assistant quote, Use a map.. Show details" })).toBeInTheDocument();
 
-  fireEvent.click(screen.getByRole("button", { name: "File src/auth.ts" }));
+  fireEvent.click(screen.getByRole("button", { name: "Open src/auth.ts" }));
   expect(useUi.getState().inspector.tab).toBe("file:m1:src/auth.ts");
   // Copying it copies what was sent.
   const writeText = vi.fn(async () => {});
   vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
   fireEvent.click(screen.getByRole("button", { name: "Copy" }));
   expect(writeText).toHaveBeenCalledWith(text);
+});
+
+test("your message is markdown: its lists, line breaks and emphasis show as such", () => {
+  renderTimeline([{ kind: "user", id: "u", entry: 1, text: "first line\nsecond line\n\n- **one**\n- two", images: [], files: [], at: 1 }]);
+  expect(within(screen.getByText("one").closest("ul")!).getAllByRole("listitem").map((li) => li.textContent)).toEqual(["one", "two"]);
+  expect(screen.getByText("one").tagName).toBe("STRONG");
+  expect(screen.getByText(/first line/).querySelector("br")).not.toBeNull();
+});
+
+test("links in answers: a thread here opens in place, a file opens at its line, its menu copies the path", async () => {
+  useUi.setState({ inspector: { tab: "files", machine: "m1" } });
+  renderTimeline([
+    { kind: "text", id: "a", entry: 2, text: "See [Fix auth](/projects/p1/threads/t2), [src/a.ts:12](src/a.ts:12) and [docs](https://x.dev).", streaming: false, at: 2 },
+  ]);
+  expect(screen.getByRole("button", { name: "Thread Fix auth" })).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "docs" })).toHaveAttribute("target", "_blank");
+  const file = screen.getByRole("button", { name: "Open src/a.ts:12" });
+  expect(file).toHaveTextContent("a.ts:12");
+  fireEvent.click(file);
+  expect(useUi.getState().inspector.tab).toBe("file:m1:src/a.ts");
+  expect(useUi.getState().fileLine?.line).toBe(12);
+  const writeText = vi.fn(async () => {});
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+  fireEvent.contextMenu(file);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+  expect(writeText).toHaveBeenCalledWith("src/a.ts");
 });
 
 test("text selected in an answer is cited into the thread's draft as a quote; not your own messages'", async () => {

@@ -1,31 +1,13 @@
 // T3 Code's context chips (MIT; see THIRD_PARTY_NOTICES.md): components/ContextChip.tsx,
 // contextChipParts.tsx and chat/MessagesTimeline.tsx's user message context, over the
 // context a message carries as text (lib/chat-context.ts).
-import { useRouter } from "@tanstack/react-router";
-import { cva } from "class-variance-authority";
-import { MessageCircleIcon, MessagesSquareIcon, QuoteIcon, SquareTerminalIcon, XIcon } from "lucide-react";
+import { MessageCircleIcon, QuoteIcon, SquareTerminalIcon, XIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { type ContextSegment, fence, type MentionSegment, parseContext, removeFromDraft, removeMention, splitMentions } from "@/lib/chat-context";
 import { useUi } from "@/lib/store";
-import { FileEntryIcon } from "../pierre";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { Markdown } from "./markdown";
-
-const chip = cva(
-  "inline-flex h-[1.41em] max-w-full items-center gap-[0.33em] rounded-[0.5em] border px-[0.5em] align-middle font-medium text-[0.86em] leading-none whitespace-nowrap [&_svg]:block [&_svg]:size-[1.17em] [&_svg]:shrink-0 [button&]:cursor-pointer [button&]:transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-foreground [--context-chip-border:color-mix(in_oklab,var(--context-chip-accent)_34%,var(--contrast-border))] [--context-chip-foreground:color-mix(in_oklab,var(--context-chip-accent)_22%,var(--contrast-foreground))] border-(--context-chip-border) bg-(--context-chip-accent)/11 text-(--context-chip-foreground) [button&]:hover:bg-(--context-chip-accent)/17",
-  {
-    variants: {
-      kind: {
-        mention: "[--context-chip-accent:oklch(0.62_0.11_215)]",
-        thread: "[--context-chip-accent:oklch(0.62_0.12_60)]",
-        terminal: "[--context-chip-accent:oklch(0.62_0.134_163)]",
-        "review-comment": "[--context-chip-accent:oklch(0.62_0.16_292)]",
-        citation: "[--context-chip-accent:oklch(0.62_0.16_259)]",
-      },
-    },
-  },
-);
+import { chip, MentionChip, ThreadChip } from "./markdown-links";
 
 type Block = Exclude<ContextSegment, { kind: "text" }>;
 
@@ -81,56 +63,6 @@ function BlockChip({ block, after }: { block: Block; after?: ReactNode }) {
   );
 }
 
-/** A file mentioned, as a chip naming it; it opens the file on the machine shown, if any. */
-function MentionChip({ label, path, after }: { label: string; path: string; after?: ReactNode }) {
-  const machine = useUi((s) => s.inspector.machine);
-  const open = () => machine && useUi.getState().inspectFile(machine, path);
-  const body = (
-    <>
-      <FileEntryIcon path={path} className="size-[1.17em]" />
-      <span className="block min-w-0 truncate leading-tight">{label}</span>
-    </>
-  );
-  return (
-    <Tooltip>
-      {after ? (
-        <span className={chip({ kind: "mention" })}>
-          <TooltipTrigger
-            render={<button type="button" className="inline-flex min-w-0 cursor-pointer items-center gap-[0.33em]" aria-label={`File ${path}`} onClick={open} />}
-          >
-            {body}
-          </TooltipTrigger>
-          {after}
-        </span>
-      ) : (
-        <TooltipTrigger render={<button type="button" className={chip({ kind: "mention" })} aria-label={`File ${path}`} onClick={open} />}>
-          {body}
-        </TooltipTrigger>
-      )}
-      <TooltipPopup side="top">{path}</TooltipPopup>
-    </Tooltip>
-  );
-}
-
-/** A thread mentioned, as a chip naming it that opens it. */
-function ThreadChip({ label, project, thread, after }: { label: string; project: string; thread: string; after?: ReactNode }) {
-  const router = useRouter({ warn: false });
-  return (
-    <span className={chip({ kind: "thread" })}>
-      <button
-        type="button"
-        className="inline-flex min-w-0 cursor-pointer items-center gap-[0.33em]"
-        aria-label={`Thread ${label}`}
-        onClick={() => void router?.navigate({ to: "/projects/$projectId/threads/$threadId", params: { projectId: project, threadId: thread } })}
-      >
-        <MessagesSquareIcon aria-hidden="true" />
-        <span className="block min-w-0 truncate leading-tight">{label}</span>
-      </button>
-      {after}
-    </span>
-  );
-}
-
 type Mention = Exclude<MentionSegment, { kind: "text" }>;
 
 function MentionSegmentChip({ mention: m, after }: { mention: Mention; after?: ReactNode }) {
@@ -139,10 +71,6 @@ function MentionSegmentChip({ mention: m, after }: { mention: Mention; after?: R
   ) : (
     <MentionChip label={m.label} path={m.path} after={after} />
   );
-}
-
-function TextWithMentions({ text }: { text: string }) {
-  return splitMentions(text).map((s, i) => (s.kind === "text" ? s.text : <MentionSegmentChip key={i} mention={s} />));
 }
 
 function RemoveButton({ label, onClick }: { label: string; onClick(): void }) {
@@ -158,9 +86,20 @@ function RemoveButton({ label, onClick }: { label: string; onClick(): void }) {
   );
 }
 
-/** Your message's text, its context and mentions as chips (T3 Code's user message body). */
+/**
+ * Your message as markdown, its line breaks kept and its mentions as chips
+ * (T3 Code's UserMessageBody), with its context blocks as chips between.
+ */
 export function MessageText({ text }: { text: string }) {
-  return parseContext(text).map((s, i) => (s.kind === "text" ? <TextWithMentions key={i} text={s.text} /> : <BlockChip key={i} block={s} />));
+  return parseContext(text).map((s, i) =>
+    s.kind === "text" ? (
+      s.text.trim() && <Markdown key={i} text={s.text} lineBreaks />
+    ) : (
+      <div key={i} className="my-1.5">
+        <BlockChip block={s} />
+      </div>
+    ),
+  );
 }
 
 /** The context and mentions in a draft, as chips above the composer's text, each to look at or take out. */
