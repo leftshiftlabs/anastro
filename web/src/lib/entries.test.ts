@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { bashDetails, describe, items, type RawEntry } from "./entries";
+import { bashDetails, contextTokens, describe, items, type RawEntry } from "./entries";
 
 const log: RawEntry[] = [
   { id: 3, kind: "pi.tool-result", model: [{ role: "toolResult", toolCallId: "c1", toolName: "bash", isError: false, content: [{ type: "text", text: "ok\n[exit 0]" }], details: { exit_code: 0, fs_before: "snapA", fs_after: "snapB" } }] },
@@ -75,6 +75,23 @@ test("your attachments come back as files with their text, and images", () => {
     files: [{ name: "notes.md", text: "use ```js\n" }],
     images: ["data:image/jpeg;base64,AAAA"],
   });
+});
+
+test("a compaction shows the context before it and after, and the meter measures from the newest answer", () => {
+  const answer = (id: number, input: number, output: number): RawEntry => ({
+    id,
+    kind: "pi.assistant",
+    model: [{ role: "assistant", content: [{ type: "text", text: "ok" }], usage: { input, output, cacheRead: 0, cacheWrite: 0 } }],
+  });
+  const before = [answer(1, 180_000, 2_000), { id: 2, kind: "pi.compaction", data: { reason: "manual" } }];
+  expect(contextTokens(before)).toBeNull();
+  expect(items(before)[1]).toMatchObject({ kind: "note", text: "Context compacted · 182k → ? tokens", compaction: {} });
+  const after = [...before, answer(3, 24_000, 500)];
+  expect(items(after)[1]).toMatchObject({ text: "Context compacted · 182k → 24k tokens" });
+  expect(contextTokens(after)).toBe(24_500);
+
+  const running = items([answer(1, 10, 1)], { compactions: [{ trigger: "manual" }] });
+  expect(running.at(-1)).toMatchObject({ kind: "note", text: "Compacting context…", compaction: { active: true } });
 });
 
 test("live state streams the answer and running tool output", () => {

@@ -24,6 +24,8 @@ import { type Access, AccessPicker } from "@/components/chat/access-picker";
 import { ApprovalPanel } from "@/components/chat/approval-panel";
 import { ChatDropZone, Composer, type Message } from "@/components/chat/composer";
 import { QuestionPanel } from "@/components/chat/question-panel";
+import type { ContextUsage } from "@/components/chat/context-meter";
+import { modelsQuery } from "@/components/chat/model-picker";
 import { QueuedMessages, type QueuedMessagesHandle } from "@/components/chat/queued-messages";
 import { ThreadFindBar } from "@/components/chat/thread-find-bar";
 import { Timeline, type TimelineHandle } from "@/components/chat/timeline";
@@ -37,14 +39,14 @@ import { Rows } from "@/components/ui/skeleton";
 import { showCopiedNotice } from "@/components/ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { machineCalls, type TurnChange, turnChanges } from "@/lib/diff-scopes";
-import { bashDetails, type RawEntry, items as toItems, type ToolCall } from "@/lib/entries";
+import { bashDetails, contextTokens, type RawEntry, items as toItems, type ToolCall } from "@/lib/entries";
 import { onFindRequest, stepFindIndex } from "@/lib/find";
 import { ago } from "@/lib/format";
 import { useProactiveDiff } from "@/lib/proactive-diff";
 import { useDrafts } from "@/lib/drafts";
 import { ALT, MOD, mod, SHIFT } from "@/lib/shortcuts";
 import { useUi } from "@/lib/store";
-import type { Traits } from "@/lib/traits";
+import { capabilitiesOf, type Traits } from "@/lib/traits";
 import { closeTerminals, runInTerminal } from "@/lib/terminals";
 import { editDraft, type Row, rows as toRows } from "@/lib/turns";
 import { cn } from "@/lib/utils";
@@ -307,6 +309,8 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     [rows, attached, entries.data],
   );
 
+  const models = useQuery(modelsQuery);
+
   if (detail.isPending)
     return (
       <div className="p-4">
@@ -317,6 +321,10 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   const d = detail.data;
   const t = d.thread;
   const archived = t.status === "archived";
+  // The meter shows once there's an answer to measure (T3 Code's context window snapshot).
+  const context: ContextUsage | undefined = raw.some((e) => e.kind === "pi.assistant")
+    ? { used: contextTokens(raw), max: capabilitiesOf(models.data?.data, model ?? t.model)?.context_window ?? null }
+    : undefined;
   const latest = raw.reduce((max, e) => Math.max(max, e.id), 0);
   /** The entry before one: where editing a message rolls back to. */
   const before = (entry: number) => raw.reduce((max, e) => (e.id < entry && e.id > max ? e.id : max), 0);
@@ -462,6 +470,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
             onModel={setModel}
             traits={traits ?? { effort: t.effort ?? null, fast: t.fast }}
             onTraits={setTraits}
+            context={context}
             onSend={send}
             onStop={() => control.mutate("abort")}
             history={history}

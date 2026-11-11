@@ -683,6 +683,26 @@ test("⌘⇧E picks the effort and fast mode the model takes, and the next messa
   expect(api.find("POST", "/v1/threads/t1/messages")[0].body).toMatchObject({ message: "go", effort: "high", fast: true });
 });
 
+test("the context meter shows how full the model's window is from the newest answer", async () => {
+  const answer = {
+    role: "assistant",
+    content: [{ type: "text", text: "Found it" }],
+    usage: { input: 150_000, output: 10_000, cacheRead: 0, cacheWrite: 0, totalTokens: 160_000 },
+  };
+  fakeApi({
+    ...signedIn,
+    "GET /v1/threads/:id": thread(),
+    "GET /v1/threads/:id/entries": { ...entries, entries: [{ conversation_id: 1, entry: { id: 5, kind: "pi.assistant", model: [answer] } }, ...entries.entries] },
+    "GET /v1/machines": [],
+    "GET /v1/inference/models": {
+      object: "list",
+      data: [{ object: "model", account: "a1", account_kind: "openai-api-key", owned_by: "work", id: "gpt-5", capabilities: { context_window: 400000, efforts: [] } }],
+    },
+  });
+  renderApp("/projects/p1/threads/t1");
+  expect(await screen.findByRole("button", { name: "Context window 40% used" })).toBeInTheDocument();
+});
+
 test("with no running machine, shell blocks have nowhere to run", async () => {
   withShellBlock([machine({ state: "stopped" })]);
   renderApp("/projects/p1/threads/t1");

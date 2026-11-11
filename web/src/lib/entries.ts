@@ -3,6 +3,7 @@
 // message in `model`; Anastro's approvals are `anastro.approval` and
 // `anastro.approval-decision` with the approval in `data`, and the agent's
 // questions `anastro.question` and `anastro.question-answer` with the question.
+import { fmt } from "./inference";
 
 export type RawEntry = {
   id: number;
@@ -30,7 +31,11 @@ type Message = {
   durationMs?: number;
   /** Why an answer ended: `aborted` when you stopped it. */
   stopReason?: string;
+  /** An answer's tokens, as the provider reported them (pi-ai's `Usage`). */
+  usage?: Usage;
 };
+
+type Usage = { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens?: number };
 
 /** What a committing `bash` returns (§14.3). */
 export type BashDetails = {
@@ -90,7 +95,8 @@ export type Item =
   | { kind: "decision"; id: number; approval: ApprovalData }
   | { kind: "question"; id: number; question: QuestionData }
   | { kind: "answer"; id: number; question: QuestionData }
-  | { kind: "note"; id: number; text: string };
+  /** `compaction`: a compaction's summary, or one running now (`active`). */
+  | { kind: "note"; id: number; text: string; compaction?: { active?: boolean } };
 
 /** Live state of the conversation, as the `live` event carries it (Pi's `LiveState`). */
 export type Live = {
@@ -98,7 +104,28 @@ export type Live = {
   generation?: { message?: Message; retry?: { at: number; error: string } };
   tools?: { callId: string; name: string; status: string; output?: string }[];
   runFailure?: { reason: string; detail?: string };
+  /** Compactions running now (Pi's `CompactionStatus`). */
+  compactions?: { trigger: string }[];
 };
+
+/** What a request with this answer held: everything it read and wrote (pi-ai's `calculateContextTokens`). */
+function contextOf(u: Usage | undefined): number {
+  if (!u) return 0;
+  return u.totalTokens || u.input + u.output + u.cacheRead + u.cacheWrite;
+}
+
+/** What the next request starts from: the context the newest answer measured, or none since a compaction. */
+export function contextTokens(entries: RawEntry[]): number | null {
+  let used: number | null = null;
+  for (const e of [...entries].sort((a, b) => a.id - b.id)) {
+    if (e.kind === "pi.compaction") used = null;
+    else if (e.kind === "pi.assistant" && contextOf(e.model?.[0]?.usage) > 0) used = contextOf(e.model?.[0]?.usage);
+  }
+  return used;
+}
+
+const compacted = (before?: number, after?: number) =>
+  before || after ? `Context compacted · ${before ? fmt(before) : "?"} → ${after ? fmt(after) : "?"} tokens` : "Context compacted";
 
 function text(content: Message["content"] | undefined): string {
   if (content === undefined) return "";
@@ -153,8 +180,19 @@ function approval(data: unknown): ApprovalData {
 export function items(entries: RawEntry[], live?: Live): Item[] {
   const out: Item[] = [];
   const byCall = new Map<string, ToolCall>();
+  // A compaction shows the context before it and what the next request read after it (T3 Code's before → after).
+  let context = 0;
+  let summary: { item: Extract<Item, { kind: "note" }>; before: number } | undefined;
   for (const e of [...entries].sort((a, b) => a.id - b.id)) {
     const m = e.model?.[0];
+    if (e.kind === "pi.assistant" && contextOf(m?.usage) > 0) {
+      if (summary) {
+        const u = m!.usage!;
+        summary.item.text = compacted(summary.before, u.input + u.cacheRead + u.cacheWrite);
+        summary = undefined;
+      }
+      context = contextOf(m?.usage);
+    }
     switch (e.kind) {
       case "pi.user":
         out.push({ kind: "user", id: e.id, ...user(m?.content), at: m?.timestamp });
@@ -199,9 +237,13 @@ export function items(entries: RawEntry[], live?: Live): Item[] {
         out.push({ kind: "answer", id: e.id, question: q });
         break;
       }
-      case "pi.compaction":
-        out.push({ kind: "note", id: e.id, text: "Earlier messages were summarized" });
+      case "pi.compaction": {
+        const item = { kind: "note" as const, id: e.id, text: compacted(context), compaction: {} };
+        summary = { item, before: context };
+        context = 0;
+        out.push(item);
         break;
+      }
       case "pi.reset":
         out.push({ kind: "note", id: e.id, text: "New context" });
         break;
@@ -213,6 +255,7 @@ export function items(entries: RawEntry[], live?: Live): Item[] {
     const call = byCall.get(t.callId);
     if (call && !call.result) call.live = { status: t.status, output: t.output };
   }
+  if (live?.compactions?.length) out.push({ kind: "note", id: Number.MAX_SAFE_INTEGER - 1, text: "Compacting context…", compaction: { active: true } });
   const partial = live?.generation?.message;
   if (live?.run !== undefined && partial) {
     const streaming = {

@@ -13,6 +13,7 @@ import {
   HexagonIcon,
   ListIcon,
   MessageCircleQuestionIcon,
+  Minimize2Icon,
   PauseIcon,
   RotateCcwIcon,
   SquareTerminalIcon,
@@ -44,6 +45,7 @@ import { fullStamp, stamp } from "@/lib/format";
 import { mcpTool } from "@/lib/mcp";
 import { at, liveThoughtLine, type Row, summary, summaryKind, type TurnFold, turnAnswers, turnFolds, type WorkEntry, failed } from "@/lib/turns";
 import { cn } from "@/lib/utils";
+import { observeVisibleAnimation } from "@/lib/visibleAnimation";
 import { notify } from "../notices";
 import { Button } from "../ui/button";
 import { ANCHORED_COPY_TOAST_TIMEOUT_MS, showCopiedToast } from "../ui/toast";
@@ -362,9 +364,9 @@ function RowView({
       return <AnsweredQuestion question={row.question} />;
     case "note":
       return (
-        <div className="flex items-center gap-3 py-1 text-xs text-muted-foreground">
+        <div role={row.compaction ? "separator" : undefined} aria-label={row.compaction ? row.text : undefined} className="flex items-center gap-3 py-1 text-xs text-muted-foreground">
           <span className="h-px flex-1 bg-border" />
-          {row.text}
+          {row.compaction ? <CompactionLabel text={row.text} active={!!row.compaction.active} /> : row.text}
           <span className="h-px flex-1 bg-border" />
         </div>
       );
@@ -413,6 +415,27 @@ function AnsweredQuestion({ question: q }: { question: QuestionData }) {
         </WorkLogDetails>
       )}
     </WorkLogRow>
+  );
+}
+/** T3 Code's context compaction row: shimmering while the summary is made. */
+function CompactionLabel({ text, active }: { text: string; active: boolean }) {
+  const label = (
+    <span className="flex items-center gap-1.5">
+      <Minimize2Icon aria-hidden="true" className="size-3" />
+      {text}
+    </span>
+  );
+  return (
+    <span ref={active ? observeVisibleAnimation : undefined} className="relative shrink-0 overflow-hidden">
+      {label}
+      {active && (
+        <span aria-hidden className="live-activity-focus pointer-events-none absolute inset-y-0 select-none">
+          <span className="live-activity-focus-counter block">
+            <span className="live-activity-focus-aligned block text-foreground">{label}</span>
+          </span>
+        </span>
+      )}
+    </span>
   );
 }
 

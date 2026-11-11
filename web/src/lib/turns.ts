@@ -18,7 +18,7 @@ export type Row =
   | { kind: "decision"; id: string; entry: number; approval: ApprovalData }
   | { kind: "question"; id: string; entry: number; question: QuestionData }
   | { kind: "answer"; id: string; entry: number; question: QuestionData }
-  | { kind: "note"; id: string; entry: number; text: string };
+  | { kind: "note"; id: string; entry: number; text: string; compaction?: { active?: boolean } };
 
 /** `running`: the thread works, so its last work group is live. */
 export function rows(items: Item[], running: boolean): Row[] {

@@ -23,6 +23,7 @@ import { cn } from "@/lib/utils";
 import { notify } from "../notices";
 import { Spinner } from "../ui/spinner";
 import { DraftContextChips } from "./context-chips";
+import { ContextMeter, type ContextUsage } from "./context-meter";
 import { ModelPicker } from "./model-picker";
 import { TraitsPicker } from "./traits-picker";
 import { StashBadge, StashMenu } from "./stash-menu";
@@ -49,6 +50,8 @@ type Props = {
   /** The effort and fast mode the next message asks for (T3 Code's traits). */
   traits?: Traits;
   onTraits?(traits: Traits): void;
+  /** How full the model's context is, for the meter by the send button (T3 Code's context window meter). */
+  context?: ContextUsage;
   onSend(message: Message): Promise<unknown>;
   onStop?(): void;
   /** More controls in the footer, after the model picker. */
@@ -178,6 +181,7 @@ export function Composer({
   onModel,
   traits,
   onTraits,
+  context,
   onSend,
   onStop,
   footer,
@@ -567,6 +571,7 @@ export function Composer({
               {traits && onTraits && <TraitsPicker model={model ?? null} traits={traits} onTraits={onTraits} />}
               {footer}
               <div className="ml-auto flex items-center gap-2">
+                {context && <ContextMeter usage={context} />}
                 {running && !sendable && onStop && !editing ? (
                   <Tooltip>
                     <TooltipTrigger
