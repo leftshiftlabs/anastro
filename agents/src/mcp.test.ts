@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { listTools, toOutput, toolsKey } from "./mcp";
+import { listTools, toOutput, toolsKey, unavailablePrompt } from "./mcp";
 import { FakeAnastrod } from "./testing/fake-anastrod";
 
 describe("MCP tools", () => {
@@ -29,11 +29,18 @@ describe("MCP tools", () => {
       { name: "mcp__b__x", server: "b", tool: "x", input_schema: { type: "object" } },
       { name: "mcp__a__y", server: "a", tool: "y", input_schema: { type: "object" } },
     ];
-    const tools = await listTools([
+    fake.mcpUnavailable = (thread) =>
+      thread === "t2" ? [{ server: "linear", reason: "linear needs your authorization: connect it in Settings → MCP servers" }] : [];
+    const list = await listTools([
       { thread: "t1", cluster: fake.client("t1") },
       { thread: "t2", cluster: fake.client("t2") },
     ]);
-    expect(tools.map((t) => t.name)).toEqual(["mcp__a__y", "mcp__b__x"]);
-    expect(toolsKey(tools)).not.toEqual(toolsKey([]));
+    expect(list.tools.map((t) => t.name)).toEqual(["mcp__a__y", "mcp__b__x"]);
+    expect([...list.unavailable.keys()]).toEqual(["t2"]);
+    expect(toolsKey(list)).not.toEqual(toolsKey({ tools: list.tools, unavailable: new Map() }));
+    expect(unavailablePrompt(list.unavailable.get("t1"))).toBeUndefined();
+    expect(unavailablePrompt(list.unavailable.get("t2"))).toContain(
+      "- linear: linear needs your authorization: connect it in Settings → MCP servers",
+    );
   });
 });

@@ -2,14 +2,19 @@
 // lists a thread's tools and calls them as the thread's acting-as user, with
 // credentials the sidecar never sees. Here each becomes a Pi tool named
 // `mcp__<server>__<tool>` with the server's schema, gated like the machine
-// tools in supervised threads, and not replayed after a crash.
+// tools in supervised threads, and not replayed after a crash. The servers a
+// thread can't use now (its user hasn't connected them, say) are named in the
+// system prompt, so the agent can tell the user to connect them.
 import type { Context, JsonValue } from "@earendil-works/chord";
-import { defineExtension, defineTool, type Extension, type JsonObject, type ToolExecutionApi } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, section, type Extension, type JsonObject, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import type { Cluster } from "./anastrod/client";
 import type { components } from "./anastrod/cluster";
 import { gate, text, ToolError, unwrap, type ToolDeps } from "./tools";
 
 export type McpTool = components["schemas"]["McpTool"];
+export type McpUnavailable = components["schemas"]["McpUnavailable"];
+/** A session's MCP tools, and by thread the servers it can't use now. */
+export type McpTools = { tools: McpTool[]; unavailable: Map<string, McpUnavailable[]> };
 type CallResult = components["schemas"]["McpCallResult"];
 type Content = ReturnType<typeof text>["output"];
 
@@ -18,27 +23,45 @@ export const MCP_EXTENSION = "anastro-mcp";
 /** How long a session's tool list is kept before asking apid again. */
 export const MCP_TOOLS_TTL_MS = 60_000;
 
-/** The tools each of a session's threads can use, as one list: the same server's tools have the same name. */
-export async function listTools(clusters: { thread: string; cluster: Cluster }[], timeoutMs = 5_000): Promise<McpTool[]> {
+/**
+ * The tools each of a session's threads can use, as one list: the same server's tools have the same name. And the
+ * servers each thread can't use now.
+ */
+export async function listTools(clusters: { thread: string; cluster: Cluster }[], timeoutMs = 5_000): Promise<McpTools> {
   const lists = await Promise.all(
     clusters.map(async ({ thread, cluster }) => {
       const signal = AbortSignal.timeout(timeoutMs);
       try {
         const res = await cluster.GET("/v1/threads/{id}/mcp/tools", { params: { path: { id: thread } }, signal });
-        return res.data?.tools ?? [];
+        return { thread, tools: res.data?.tools ?? [], unavailable: res.data?.unavailable ?? [] };
       } catch {
-        return [];
+        return { thread, tools: [], unavailable: [] };
       }
     }),
   );
   const byName = new Map<string, McpTool>();
-  for (const tool of lists.flat()) if (!byName.has(tool.name)) byName.set(tool.name, tool);
-  return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+  for (const tool of lists.flatMap((l) => l.tools)) if (!byName.has(tool.name)) byName.set(tool.name, tool);
+  const unavailable = new Map(lists.filter((l) => l.unavailable.length > 0).map((l) => [l.thread, l.unavailable]));
+  return { tools: [...byName.values()].sort((a, b) => a.name.localeCompare(b.name)), unavailable };
 }
 
-/** A key that changes when the tools do. */
-export function toolsKey(tools: McpTool[]): string {
-  return JSON.stringify(tools.map((t) => [t.name, t.description ?? null, t.input_schema]));
+/** A key that changes when the tools, or the servers a thread can't use, do. */
+export function toolsKey(list: McpTools): string {
+  return JSON.stringify([
+    list.tools.map((t) => [t.name, t.description ?? null, t.input_schema]),
+    [...list.unavailable].sort(([a], [b]) => a.localeCompare(b)),
+  ]);
+}
+
+/** The system prompt's line on the MCP servers a thread can't use, if any. */
+export function unavailablePrompt(unavailable: McpUnavailable[] | undefined): string | undefined {
+  if (unavailable === undefined || unavailable.length === 0) return undefined;
+  const lines = unavailable.map((u) => `- ${u.server}${u.reason ? `: ${u.reason}` : ""}`);
+  return [
+    "These MCP servers of the project aren't available to you now, so their tools aren't offered:",
+    ...lines,
+    "When a task needs one, tell the user to connect it in Settings → MCP servers; you can't connect it yourself.",
+  ].join("\n");
 }
 
 function summary(tool: McpTool, args: JsonObject): string {
@@ -62,7 +85,7 @@ export function toOutput(result: CallResult): Content {
   return out;
 }
 
-export function mcpTools(tools: McpTool[], deps: ToolDeps): Extension {
+export function mcpTools({ tools, unavailable }: McpTools, deps: ToolDeps): Extension {
   const defined = tools.map((tool) =>
     defineTool({
       name: tool.name,
@@ -98,5 +121,8 @@ export function mcpTools(tools: McpTool[], deps: ToolDeps): Extension {
       },
     }),
   );
-  return defineExtension({ name: MCP_EXTENSION, tools: defined as never });
+  const servers = section(MCP_EXTENSION, (input) => unavailablePrompt(unavailable.get(deps.thread(input.conversationId)?.thread ?? "")), {
+    tag: false,
+  });
+  return defineExtension({ name: MCP_EXTENSION, tools: defined as never, sections: [servers] });
 }

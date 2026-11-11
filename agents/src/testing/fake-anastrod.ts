@@ -43,6 +43,8 @@ export class FakeAnastrod {
   });
   /** MCP tools every thread gets (§19.9), and what a call answers. */
   mcpTools: McpTool[] = [];
+  /** The servers a thread can't use. */
+  mcpUnavailable: (thread: string) => { server: string; reason: string }[] = () => [];
   mcpCall: (server: string, tool: string, args: unknown) => McpCallResult = (_s, tool, args) => ({
     content: [{ type: "text", text: `${tool} ${JSON.stringify(args)}` }],
     is_error: false,
@@ -68,7 +70,7 @@ export class FakeAnastrod {
     this.calls.push({ method: request.method, path: url.pathname + url.search, body, headers });
     const parts = url.pathname.split("/").filter(Boolean); // v1 machines {id} {action}
     if (parts[1] === "threads" && parts[3] === "mcp") {
-      if (parts[4] === "tools") return this.json(200, { tools: this.mcpTools, unavailable: [] });
+      if (parts[4] === "tools") return this.json(200, { tools: this.mcpTools, unavailable: this.mcpUnavailable(parts[2]!) });
       const b = body as { server: string; tool: string; arguments: unknown };
       return this.json(200, this.mcpCall(b.server, b.tool, b.arguments));
     }

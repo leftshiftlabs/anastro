@@ -421,6 +421,31 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect(JSON.stringify(result)).toContain('"server":"linear"');
   });
 
+  it("tells the agent which MCP servers its user hasn't connected", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    fake.mcpUnavailable = () => [{ server: "linear", reason: "linear needs your authorization: connect it in Settings → MCP servers" }];
+    let prompt = "";
+    const h = host(
+      fake,
+      new Map([
+        [
+          thread,
+          [
+            (context) => {
+              prompt = JSON.stringify(context.messages);
+              return fauxAssistantMessage("connect linear first");
+            },
+          ],
+        ],
+      ]),
+    );
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "file it in linear" });
+    await settled(h, thread);
+    expect(prompt).toContain("- linear: linear needs your authorization: connect it in Settings → MCP servers");
+    expect(prompt).toContain("tell the user to connect it in Settings → MCP servers");
+  });
+
   it("lets an always-allow rule for an MCP tool skip the approval", async () => {
     const thread = crypto.randomUUID();
     const fake = new FakeAnastrod();

@@ -350,11 +350,11 @@ export class Host {
     if (!force && Date.now() - session.mcpAt < MCP_TOOLS_TTL_MS) return;
     session.mcpAt = Date.now();
     const threads = [...session.threads.values()].filter((r) => r.status !== "archived");
-    const tools = await listTools(threads.map((r) => ({ thread: r.thread_id, cluster: this.opts.cluster(r.thread_id) })));
-    const key = toolsKey(tools);
+    const list = await listTools(threads.map((r) => ({ thread: r.thread_id, cluster: this.opts.cluster(r.thread_id) })));
+    const key = toolsKey(list);
     if (key === session.mcpKey) return;
     session.mcpKey = key;
-    session.registry.install(mcpTools(tools, session.deps));
+    session.registry.install(mcpTools(list, session.deps));
   }
 
   /** A thread's model provider, and a watch that keeps its status current. */
