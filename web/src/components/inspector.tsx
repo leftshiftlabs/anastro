@@ -35,6 +35,7 @@ import { threadPullRequestsQuery } from "@/api/pull-requests";
 import { entriesQuery, machineQuery, machinesQuery, membersQuery, projectsQuery, threadQuery } from "@/api/queries";
 import type { Machine } from "@/api/types";
 import { matches, shortcutLabel } from "@/lib/keybindings";
+import { draftKey, isDirty, useFileDrafts } from "@/lib/file-drafts";
 import { type InspectorTab, type PanelTab, useUi } from "@/lib/store";
 import { useTerminalName } from "@/lib/terminals";
 import { cn } from "@/lib/utils";
@@ -277,6 +278,8 @@ function PanelTabView(props: {
   const side = useSideChatTab(props.tab.kind === "side" ? props.tab.thread : undefined);
   const title = props.tab.kind === "side" ? side.title || label.title : (terminal ?? label.title);
   const icon = props.tab.kind === "side" ? <SideChatTabIcon state={side.state} /> : label.icon;
+  // T3 Code's pending marker: the file has edits not saved yet.
+  const unsaved = useFileDrafts((s) => props.tab.kind === "file" && isDirty(s.drafts[draftKey(props.tab.machine, props.tab.path)]));
   return (
     <div
       data-active-tab={props.active}
@@ -306,6 +309,7 @@ function PanelTabView(props: {
     >
       <PanelTabCloseButton label={`Close ${title}`} onClick={props.onClose}>
         {icon}
+        {unsaved && <span data-testid="unsaved" className="absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full bg-current" aria-hidden />}
       </PanelTabCloseButton>
       <Tooltip>
         <TooltipTrigger
@@ -321,9 +325,11 @@ function PanelTabView(props: {
           }
         >
           <span className="truncate">{title}</span>
+          {unsaved && <span className="sr-only">, unsaved</span>}
         </TooltipTrigger>
         <TooltipPopup>
           {title}
+          {unsaved ? " (unsaved)" : ""}
           {shortcut ? ` (${shortcut})` : ""}
         </TooltipPopup>
       </Tooltip>

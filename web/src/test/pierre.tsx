@@ -13,6 +13,7 @@ type CodeViewProps = {
   renderHeaderFilenameSuffix?(item: Item): ReactNode;
   renderCodeViewFooter?(): ReactNode;
   renderAnnotation?(annotation: unknown, file: unknown, item: Item): ReactNode;
+  onItemEditChange?(event: { file: { name: string; contents: string } }, item: Item): void;
   selectedLines?: { id: string; range: { start: number; end: number } } | null;
   ref?: Ref<unknown>;
 };
@@ -33,7 +34,17 @@ export function gutterUtility(id: string, range: { start: number; end: number; s
  * Each file as a header (prefix, `data-title`, suffix) and, unless collapsed,
  * its hunks' lines and annotations; then the footer. Its handle records `scrollTo`.
  */
-function CodeView({ items, options, renderHeaderPrefix, renderHeaderFilenameSuffix, renderCodeViewFooter, renderAnnotation, selectedLines, ref }: CodeViewProps) {
+function CodeView({
+  items,
+  options,
+  renderHeaderPrefix,
+  renderHeaderFilenameSuffix,
+  renderCodeViewFooter,
+  renderAnnotation,
+  onItemEditChange,
+  selectedLines,
+  ref,
+}: CodeViewProps) {
   useImperativeHandle(ref, () => ({
     getInstance: () => ({}),
     getItem: (id: string) => items.find((i) => i.id === id),
@@ -72,9 +83,18 @@ function CodeView({ items, options, renderHeaderPrefix, renderHeaderFilenameSuff
           </section>
         ) : (
           <Fragment key={item.id}>
-            <pre data-testid="source-preview" data-name={item.file.name}>
-              {item.file.contents}
-            </pre>
+            {item.edit ? (
+              // An item in edit mode: its text, changed as typed.
+              <textarea
+                aria-label={`Edit ${item.file.name}`}
+                defaultValue={item.file.contents}
+                onChange={(e) => onItemEditChange?.({ file: { ...item.file, contents: e.target.value } }, item)}
+              />
+            ) : (
+              <pre data-testid="source-preview" data-name={item.file.name}>
+                {item.file.contents}
+              </pre>
+            )}
             {annotations(item)}
           </Fragment>
         ),
@@ -86,7 +106,9 @@ function CodeView({ items, options, renderHeaderPrefix, renderHeaderFilenameSuff
 
 const Pass = ({ children }: { children?: ReactNode }) => <>{children}</>;
 
-export const diffsReact = { CodeView, WorkerPoolContextProvider: Pass };
+export const diffsReact = { CodeView, WorkerPoolContextProvider: Pass, EditProvider: Pass };
+
+export const diffsEdit = { Editor: class {} };
 
 export const diffsWorker = { default: class {} };
 

@@ -37,3 +37,15 @@ export function useMachineAction() {
     onError: (e, a) => notify(`${a.kind} ${a.machine.name}: ${errorMessage(e)}`),
   });
 }
+
+/** Save a file in the running machine's workspace and checkpoint it (§13.11); 409 if it no longer holds `expected` (a SHA-256). */
+export const saveMachineFile = (id: string, path: string, content: string, expected?: string) =>
+  call(
+    api.PUT("/v1/machines/{id}/files", {
+      params: { path: { id }, query: { path } },
+      body: { content, ...(expected ? { expected_sha256: expected } : {}) },
+    }),
+  );
+
+/** Checkpoint the machine, so its head has what commands and terminals changed since the last one. */
+export const checkpointMachine = (id: string) => call(api.POST("/v1/machines/{id}/checkpoint", { params: { path: { id } } }));

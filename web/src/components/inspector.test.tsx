@@ -1,8 +1,9 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
 import type { FsDiff, FsEntry, MachineSnapshot } from "@/api/types";
 import { MENTION_TYPE } from "@/lib/chat-context";
+import { useFileDrafts } from "@/lib/file-drafts";
 import { stamp } from "@/lib/format";
 import { useUi } from "@/lib/store";
 import { type Call, fakeApi, machine, problem } from "@/test/fake-api";
@@ -12,6 +13,7 @@ import { TooltipProvider } from "./ui/tooltip";
 
 vi.mock("@pierre/diffs/react", () => import("@/test/pierre").then((m) => m.diffsReact));
 vi.mock("@pierre/diffs/worker/worker.js?worker", () => import("@/test/pierre").then((m) => m.diffsWorker));
+vi.mock("@pierre/diffs/edit", () => import("@/test/pierre").then((m) => m.diffsEdit));
 vi.mock("@pierre/trees/react", () => import("@/test/pierre").then((m) => m.treesReact));
 
 function Harness() {
@@ -835,6 +837,175 @@ test("hiding whitespace changes asks for the diff without them, and is kept", as
   expect(screen.getByRole("button", { name: "Show whitespace changes" })).toHaveAttribute("aria-pressed", "true");
   expect(useUi.getState().diffPrefs.ignoreWhitespace).toBe(true);
   expect(JSON.parse(localStorage.getItem("anastro.ui")!).state.diffPrefs.ignoreWhitespace).toBe(true);
+});
+
+const sha256 = async (text: string) =>
+  Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))), (b) => b.toString(16).padStart(2, "0")).join("");
+const textFile = (path: string, text: string, fsId = "s2"): FsEntry => ({
+  fs_id: fsId,
+  path,
+  kind: "file",
+  size: text.length,
+  mode: 0o644,
+  mtime: "2026-11-10T00:00:00Z",
+  content: btoa(text),
+});
+const root: FsEntry = { fs_id: "s2", path: "", kind: "dir", size: 0, mode: 0o755, mtime: "2026-11-10T00:00:00Z", entries: [] };
+
+/** A running machine whose files hold "a\n" at s2; a save `put` answers moves its head to s3, holding what was saved. */
+function savingMachine(put: (c: Call) => unknown) {
+  let saved: string | undefined;
+  return {
+    "GET /v1/machines/:id": () => machine({ head: saved === undefined ? "s2" : "s3", workspace: "w1" }),
+    "GET /v1/machines/:id/files": (c: Call) => {
+      const path = c.query.get("path");
+      if (!path) return root;
+      return c.query.get("fs_id") === "s3" ? textFile(path, saved!, "s3") : textFile(path, "a\n");
+    },
+    "PUT /v1/machines/:id/files": (c: Call) => {
+      const answer = put(c);
+      if (!(answer instanceof Response)) saved = atob((c.body as { content: string }).content);
+      return answer;
+    },
+  };
+}
+
+test("a file is edited and saved to the running machine with mod+S; its tab marks it unsaved until then", async () => {
+  useFileDrafts.setState({ drafts: {} });
+  const api = fakeApi({
+    "GET /v1/threads/:id": { thread: { id: "t1", status: "waiting" } },
+    ...savingMachine((c) => ({ path: c.query.get("path"), sha256: "saved", fs_id: "s3" })),
+  });
+  useUi.setState({ thread: "t1", inspector: { tab: "machine" } });
+  renderInspector();
+  act(() => useUi.getState().inspectFile("m1", "src/main.rs"));
+  await screen.findByTestId("source-preview");
+  const writeText = vi.fn(async () => {});
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+  fireEvent.click(screen.getByRole("button", { name: "Copy contents" }));
+  expect(writeText).toHaveBeenCalledWith("a\n");
+
+  fireEvent.click(screen.getByRole("button", { name: "Edit file" }));
+  const box = await screen.findByRole("textbox", { name: "Edit src/main.rs" });
+  expect(screen.queryByTestId("unsaved")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /^Save/ })).toBeDisabled();
+  fireEvent.change(box, { target: { value: "b\n" } });
+  expect(screen.getByTestId("unsaved")).toBeInTheDocument();
+  expect(screen.getByRole("tab", { name: "main.rs, unsaved" })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Copy contents" }));
+  expect(writeText).toHaveBeenLastCalledWith("b\n");
+
+  // Switching away keeps the edit.
+  act(() => useUi.getState().inspectFile("m1", "other.txt"));
+  await waitFor(() => expect(screen.queryByRole("textbox", { name: "Edit src/main.rs" })).not.toBeInTheDocument());
+  act(() => useUi.getState().activateTab("file:m1:src/main.rs"));
+  const again = await screen.findByRole("textbox", { name: "Edit src/main.rs" });
+  expect(again).toHaveValue("b\n");
+
+  fireEvent.keyDown(again, { key: "s", metaKey: true, ctrlKey: true });
+  await waitFor(() => expect(api.find("PUT", "/v1/machines/m1/files")).toHaveLength(1));
+  const [put] = api.find("PUT", "/v1/machines/m1/files");
+  expect(put.query.get("path")).toBe("src/main.rs");
+  expect(put.body).toEqual({ content: btoa("b\n"), expected_sha256: await sha256("a\n") });
+  await waitFor(() => expect(screen.queryByTestId("unsaved")).not.toBeInTheDocument());
+  expect(useFileDrafts.getState().drafts["m1:src/main.rs"]).toMatchObject({ base: "b\n", sha256: "saved", fsId: "s3" });
+
+  fireEvent.click(screen.getByRole("button", { name: "Stop editing" }));
+  expect(await screen.findByTestId("source-preview")).toBeInTheDocument();
+});
+
+test("a save the machine refuses as changed offers to overwrite it; the agent at work is said", async () => {
+  useFileDrafts.setState({ drafts: {} });
+  const api = fakeApi({
+    "GET /v1/threads/:id": { thread: { id: "t1", status: "running" } },
+    ...savingMachine((c) =>
+      (c.body as { expected_sha256?: string }).expected_sha256
+        ? new Response(JSON.stringify({ type: "urn:anastro:problem:file-changed", status: 409, detail: "src/main.rs changed since it was read" }), {
+            status: 409,
+            headers: { "content-type": "application/problem+json" },
+          })
+        : { path: "src/main.rs", sha256: "mine", fs_id: "s3" },
+    ),
+  });
+  useUi.setState({ thread: "t1", inspector: { tab: "machine" } });
+  renderInspector();
+  act(() => useUi.getState().inspectFile("m1", "src/main.rs"));
+  fireEvent.click(await screen.findByRole("button", { name: "Edit file" }));
+  fireEvent.change(await screen.findByRole("textbox", { name: "Edit src/main.rs" }), { target: { value: "mine\n" } });
+  expect(await screen.findByText("The agent is working on auth-repro and may change this file too.")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: /^Save/ }));
+  expect(await screen.findByText(/src\/main\.rs changed in auth-repro since you began editing/)).toBeInTheDocument();
+  expect(screen.getByTestId("unsaved")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Overwrite" }));
+  await waitFor(() => expect(api.find("PUT", "/v1/machines/m1/files")).toHaveLength(2));
+  expect(api.find("PUT", "/v1/machines/m1/files")[1].body).toEqual({ content: btoa("mine\n") });
+  await waitFor(() => expect(screen.queryByTestId("unsaved")).not.toBeInTheDocument());
+  expect(screen.queryByRole("button", { name: "Overwrite" })).not.toBeInTheDocument();
+
+});
+
+test("a change in the machine replaces an untouched edit, and is said over one with edits; Reload checkpoints and takes it", async () => {
+  useFileDrafts.setState({ drafts: {} });
+  let head = "s2";
+  const bodies: Record<string, string> = { s2: "a\n", s4: "theirs\n", s5: "fresh\n", s6: "other\n" };
+  const api = fakeApi({
+    "GET /v1/machines/:id": () => machine({ head, workspace: "w1" }),
+    "GET /v1/threads/:id": { thread: { id: "t1", status: "waiting" } },
+    "GET /v1/machines/:id/files": (c: Call) => (c.query.get("path") ? textFile(c.query.get("path")!, bodies[c.query.get("fs_id")!], c.query.get("fs_id")!) : root),
+    "POST /v1/machines/:id/checkpoint": () => {
+      head = "s5";
+      return { fs_id: "s5", fs_before: "s4" };
+    },
+  });
+  const refetch = () =>
+    act(() => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+    });
+  useUi.setState({ thread: "t1", inspector: { tab: "machine" } });
+  renderInspector();
+  act(() => useUi.getState().inspectFile("m1", "src/main.rs"));
+  fireEvent.click(await screen.findByRole("button", { name: "Edit file" }));
+  expect(await screen.findByRole("textbox", { name: "Edit src/main.rs" })).toHaveValue("a\n");
+
+  head = "s4";
+  refetch();
+  await waitFor(() => expect(screen.getByRole("textbox", { name: "Edit src/main.rs" })).toHaveValue("theirs\n"));
+  expect(screen.queryByText(/since you began editing/)).not.toBeInTheDocument();
+
+  fireEvent.change(screen.getByRole("textbox", { name: "Edit src/main.rs" }), { target: { value: "mine\n" } });
+  head = "s6";
+  refetch();
+  expect(await screen.findByText(/src\/main\.rs changed in auth-repro since you began editing; saving asks/)).toBeInTheDocument();
+  expect(screen.getByRole("textbox", { name: "Edit src/main.rs" })).toHaveValue("mine\n");
+  head = "s4";
+  fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+  await waitFor(() => expect(screen.getByRole("textbox", { name: "Edit src/main.rs" })).toHaveValue("fresh\n"));
+  expect(api.find("POST", "/v1/machines/m1/checkpoint")).toHaveLength(1);
+  expect(screen.queryByTestId("unsaved")).not.toBeInTheDocument();
+  focusManager.setFocused(undefined);
+});
+
+test("a stopped machine's file is edited but not saved: the edit stays, and Resume is at hand", async () => {
+  useFileDrafts.setState({ drafts: {} });
+  const api = fakeApi({
+    "GET /v1/machines/:id": machine({ head: "s2", workspace: "w1", state: "stopped", desired_state: "stopped" }),
+    "GET /v1/threads/:id": { thread: { id: "t1", status: "waiting" } },
+    "GET /v1/machines/:id/files": (c: Call) => (c.query.get("path") ? textFile(c.query.get("path")!, "a\n") : root),
+    "POST /v1/machines/:id/resume": machine({ head: "s2", workspace: "w1", desired_state: "running", state: "pending" }),
+  });
+  useUi.setState({ thread: "t1", inspector: { tab: "machine" } });
+  renderInspector();
+  act(() => useUi.getState().inspectFile("m1", "src/main.rs"));
+  fireEvent.click(await screen.findByRole("button", { name: "Edit file" }));
+  fireEvent.change(await screen.findByRole("textbox", { name: "Edit src/main.rs" }), { target: { value: "later\n" } });
+  expect(screen.getByText("auth-repro is stopped: resume it to save. Your edits are kept until then.")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /^Save/ })).toBeDisabled();
+  fireEvent.keyDown(screen.getByRole("textbox", { name: "Edit src/main.rs" }), { key: "s", metaKey: true, ctrlKey: true });
+  fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+  await waitFor(() => expect(api.find("POST", "/v1/machines/m1/resume")).toHaveLength(1));
+  expect(api.find("PUT", "/v1/machines/m1/files")).toHaveLength(0);
+  expect(screen.getByTestId("unsaved")).toBeInTheDocument();
 });
 
 test("a machine without a workspace has nothing to diff", async () => {

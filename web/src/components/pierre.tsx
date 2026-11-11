@@ -266,7 +266,7 @@ export function StyledDiffCodeView<LAnnotation = undefined>({ options, viewerRef
   );
 }
 
-const SOURCE_PREVIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
+export const SOURCE_PREVIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
 ${SELECTED_LINES_UNSAFE_CSS}
   diffs-container {
     --diffs-bg: var(--code-background, var(--background)) !important;

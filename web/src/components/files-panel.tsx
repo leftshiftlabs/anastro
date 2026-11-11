@@ -3,23 +3,30 @@
 // FileExplorerPane.tsx and fileSurfaceChrome.tsx, over a machine's snapshot (§13.11).
 import type { ContextMenuItem, ContextMenuOpenContext } from "@pierre/trees";
 import { FileTree, useFileTree, useFileTreeSearch, useFileTreeSelector } from "@pierre/trees/react";
-import { useIsFetching, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useIsFetching, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeftIcon,
   ChevronRightIcon,
   ChevronsDownUp,
   ChevronsUpDown,
   Code2,
+  CopyIcon,
   Eye,
   FolderIcon,
   FolderTree,
+  PencilIcon,
+  SaveIcon,
   Table2,
   WrapTextIcon,
+  XIcon,
 } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { type KeyboardEvent as ReactKeyboardEvent, type ReactNode, Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage } from "@/api/client";
-import { machineFileSearchQuery, machineFilesQuery } from "@/api/queries";
+import { checkpointMachine, useMachineAction } from "@/api/machines";
+import { machineFileSearchQuery, machineFilesQuery, threadQuery } from "@/api/queries";
 import type { FsDirEntry, Machine } from "@/api/types";
+import { base64Bytes, draftKey, draftOf, type FileDraft, isDirty, saveDraft, sha256Hex, useFileDrafts } from "@/lib/file-drafts";
+import { mod as isMod, MOD } from "@/lib/shortcuts";
 import { addMention, fileMention, MENTION_TYPE } from "@/lib/chat-context";
 import { filePreviewDelimiter, parseDelimitedPreview } from "@/lib/delimited";
 import { base64Blob, MEDIA_LIMIT, type Media, mediaOf } from "@/lib/media";
@@ -804,9 +811,177 @@ function FileBrowser({
   );
 }
 
+const SourceEditor = lazy(() => import("./source-editor"));
+
+/** Whether the machine takes a save now: it runs, and isn't going down. */
+const writable = (m: Machine) => m.state === "running" && m.desired_state === "running";
+
+function SurfaceButton(props: { label: string; disabled?: boolean; onPress: () => void; children: ReactNode }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={<Button type="button" variant="ghost" size="icon-xs" aria-label={props.label} disabled={props.disabled} onClick={props.onPress} />}
+      >
+        {props.children}
+      </TooltipTrigger>
+      <TooltipPopup>{props.label}</TooltipPopup>
+    </Tooltip>
+  );
+}
+
+/**
+ * A draft of the file at a snapshot, if it's text read whole; replacing one
+ * that was at `older` snapshots, which a head not caught up yet may still show.
+ */
+async function startDraft(qc: QueryClient, machine: string, fsId: string, path: string, older: string[] = []) {
+  const f = await qc.fetchQuery(machineFilesQuery(machine, fsId, path));
+  const text = f.kind === "file" && !f.truncated ? (f.content ? decodeText(f.content) : "") : null;
+  const draft = text === null ? undefined : await draftOf(f.content ?? "", text, f.fs_id);
+  useFileDrafts.getState().setDraft(draftKey(machine, path), draft && { ...draft, older: older.filter((s) => s !== f.fs_id) });
+}
+
+/** After a save, the machine's head is the save: at once, so the edit isn't taken for a change made in the machine. */
+const saved = (qc: QueryClient, machine: string) => (fsId?: string) => {
+  if (fsId) qc.setQueryData<Machine>(["machine", machine], (old) => old && { ...old, head: fsId });
+  void qc.invalidateQueries({ queryKey: ["machine", machine], exact: true });
+};
+
+/** Copy contents, and edit, save and stop editing (T3 Code's FilePreviewPanel actions), for a text file read whole. */
+function FileActions({ machine: m, fsId, path }: { machine: Machine; fsId: string; path: string }) {
+  const qc = useQueryClient();
+  const media = !!mediaOf(path);
+  const file = useQuery({ ...machineFilesQuery(m.id, fsId, path), enabled: !media });
+  const draft = useFileDrafts((s) => s.drafts[draftKey(m.id, path)]);
+  if (media) return null;
+  const f = file.data;
+  const text = f?.kind === "file" ? (f.content ? decodeText(f.content) : "") : null;
+  const copy = () =>
+    void navigator.clipboard?.writeText(draft?.text ?? text ?? "").then(
+      () => showCopiedNotice("Contents copied", path),
+      () => notify("Couldn't copy the contents."),
+    );
+  const dirty = isDirty(draft);
+  return (
+    <>
+      {(draft || text !== null) && (
+        <SurfaceButton label="Copy contents" onPress={copy}>
+          <CopyIcon className="size-3.5" />
+        </SurfaceButton>
+      )}
+      {draft ? (
+        <>
+          <SurfaceButton
+            label={draft.saving ? "Saving…" : `Save (${MOD}S)`}
+            disabled={!dirty || !!draft.saving || !writable(m)}
+            onPress={() => void saveDraft(m.id, path, { onSaved: saved(qc, m.id) })}
+          >
+            {draft.saving ? <Spinner /> : <SaveIcon className="size-3.5" />}
+          </SurfaceButton>
+          <SurfaceButton label={dirty ? "Discard changes" : "Stop editing"} onPress={() => useFileDrafts.getState().setDraft(draftKey(m.id, path), undefined)}>
+            <XIcon className="size-3.5" />
+          </SurfaceButton>
+        </>
+      ) : (
+        f?.kind === "file" &&
+        !f.truncated &&
+        text !== null && (
+          <SurfaceButton label="Edit file" onPress={() => void startDraft(qc, m.id, fsId, path).catch((e) => notify(`Couldn't edit ${path}: ${errorMessage(e)}`))}>
+            <PencilIcon className="size-3.5" />
+          </SurfaceButton>
+        )
+      )}
+    </>
+  );
+}
+
+/**
+ * A file being edited (T3 Code's EditableFileSurface): saved to the running
+ * machine's workspace, not a snapshot, with what stands in the way said
+ * above it (T3 Code's read-only notice): the machine isn't running, the file
+ * changed in it since the edit began, or the agent is working there.
+ */
+function FileEditing({ machine: m, path, draft, wrap }: { machine: Machine; path: string; draft: FileDraft; wrap: boolean }) {
+  const qc = useQueryClient();
+  const act = useMachineAction();
+  const key = draftKey(m.id, path);
+  const dirty = isDirty(draft);
+  const thread = useQuery({ ...threadQuery(m.thread ?? ""), enabled: !!m.thread });
+  const working = thread.data?.thread.status === "running" || thread.data?.thread.status === "starting";
+  // A newer head than the edit began at: has the file changed in it?
+  const moved = !!m.head && m.head !== draft.fsId && !draft.older?.includes(m.head);
+  const atHead = useQuery({ ...machineFilesQuery(m.id, m.head ?? "", path), enabled: moved });
+  const [theirs, setTheirs] = useState<{ fsId: string; sha256: string }>();
+  useEffect(() => {
+    const f = atHead.data;
+    if (!f || f.kind !== "file") return;
+    let live = true;
+    void sha256Hex(base64Bytes(f.content ?? "")).then((sha256) => live && setTheirs({ fsId: f.fs_id, sha256 }));
+    return () => {
+      live = false;
+    };
+  }, [atHead.data]);
+  const changed = moved && !!theirs && theirs.fsId === m.head && theirs.sha256 !== draft.sha256;
+  // Nothing typed yet: what's there now replaces it, as T3 Code's external changes do.
+  const older = [...(draft.older ?? []), draft.fsId, ...(m.head ? [m.head] : [])];
+  useEffect(() => {
+    if (changed && !dirty && !draft.saving && m.head) void startDraft(qc, m.id, m.head, path, [...(draft.older ?? []), draft.fsId]);
+  }, [changed, dirty, draft.saving, draft.older, draft.fsId, m.head, m.id, path, qc]);
+  const reload = async () => {
+    try {
+      // What commands and terminals changed since the last checkpoint is in the next.
+      const head = writable(m) ? (await checkpointMachine(m.id)).fs_id : (m.head ?? draft.fsId);
+      saved(qc, m.id)(head);
+      await startDraft(qc, m.id, head, path, older);
+    } catch (e) {
+      notify(`Couldn't reload ${path}: ${errorMessage(e)}`);
+    }
+  };
+  const notice = (children: ReactNode, actions?: ReactNode) => (
+    <FileSurfaceNotice>
+      <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <span>{children}</span>
+        {actions}
+      </span>
+    </FileSurfaceNotice>
+  );
+  const small = (label: string, onClick: () => void) => (
+    <Button type="button" size="micro" variant="outline" onClick={onClick}>
+      {label}
+    </Button>
+  );
+  return (
+    <>
+      {!writable(m) &&
+        notice(
+          `${m.name} is ${m.state}: resume it to save. Your edits are kept until then.`,
+          m.desired_state !== "running" && m.state !== "destroyed" && small("Resume", () => act.mutate({ kind: "resume", machine: m })),
+        )}
+      {draft.conflict
+        ? notice(`${path} changed in ${m.name} since you began editing: overwrite it with yours, or reload to take what's there.`, (
+            <>
+              {small("Overwrite", () => void saveDraft(m.id, path, { overwrite: true, onSaved: saved(qc, m.id) }))}
+              {small("Reload", () => void reload())}
+            </>
+          ))
+        : changed && dirty && notice(`${path} changed in ${m.name} since you began editing; saving asks before overwriting it.`, small("Reload", () => void reload()))}
+      {working && notice(`The agent is working on ${m.name} and may change this file too.`)}
+      <Suspense
+        fallback={
+          <div className="flex min-h-0 flex-1 items-center justify-center text-muted-foreground">
+            <Spinner size="lg" />
+          </div>
+        }
+      >
+        <SourceEditor key={draft.opened} name={path} text={draft.text} wordWrap={wrap} onChange={(t) => useFileDrafts.getState().edit(key, t)} />
+      </Suspense>
+    </>
+  );
+}
+
 /**
  * The Files tab, or a file's (`tab`, at `path`): the machine's head snapshot,
- * browsed and read, never written (§13.11). A file picked opens in its own tab.
+ * browsed and read (§13.11). A file picked opens in its own tab, where it can
+ * be edited and saved to the running machine.
  */
 export function FilesPanel({ machine: m, path, tab }: { machine: Machine; path?: string; tab?: string }) {
   const open = (p: string | undefined) => {
@@ -820,8 +995,11 @@ export function FilesPanel({ machine: m, path, tab }: { machine: Machine; path?:
   // A line asked for shows in the source, until you switch to rendered (T3 Code's revealHandled).
   const [shownRendered, setShownRendered] = useState<number>();
   const revealing = !!fileLine && fileLine.request !== shownRendered;
-  const mode = path ? renderedMode(path) : null;
+  const draft = useFileDrafts((s) => (path ? s.drafts[draftKey(m.id, path)] : undefined));
+  const qc = useQueryClient();
+  const mode = path && !draft ? renderedMode(path) : null;
   const rendered =
+    !draft &&
     !revealing &&
     (mode === "markdown" ? !!filePrefs.markdown : mode === "table" ? filePrefs.table !== false : mode === "html" && filePrefs.html !== false);
   const setWrap = (v: boolean) => useUi.getState().setFilePrefs({ wrap: v });
@@ -838,8 +1016,15 @@ export function FilesPanel({ machine: m, path, tab }: { machine: Machine; path?:
     setCrumb({ file: path, dir });
     setExplorer(true);
   };
+  // mod+S saves what's edited here (T3 Code saves as you type; here it's asked for).
+  const onKeyDownCapture = (e: ReactKeyboardEvent) => {
+    if (!draft || !path || !isMod(e) || e.shiftKey || e.altKey || e.key.toLowerCase() !== "s") return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (isDirty(draft) && writable(m)) void saveDraft(m.id, path, { onSaved: saved(qc, m.id) });
+  };
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background">
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background" onKeyDownCapture={onKeyDownCapture}>
       <div className={SUBHEADER} data-surface-subheader>
         <ScrollArea radius="none" hideScrollbars scrollFade className="min-w-0 flex-1">
           <div className="flex h-full w-max min-w-full items-center text-xs">
@@ -855,6 +1040,7 @@ export function FilesPanel({ machine: m, path, tab }: { machine: Machine; path?:
             {rendered ? <Code2 className="size-3.5" /> : mode === "table" ? <Table2 className="size-3.5" /> : <Eye className="size-3.5" />}
           </SurfaceAction>
         )}
+        {path && <FileActions machine={m} fsId={m.head} path={path} />}
         {path && !rendered && (
           <SurfaceAction label={wrap ? "Disable word wrap" : "Enable word wrap"} pressed={wrap} onPress={() => setWrap(!wrap)}>
             <WrapTextIcon className="size-3.5" />
@@ -869,16 +1055,20 @@ export function FilesPanel({ machine: m, path, tab }: { machine: Machine; path?:
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {path && (
           <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-            <FilePreview
-              key={`${m.head}:${path}`}
-              machine={m.id}
-              fsId={m.head}
-              path={path}
-              wrap={wrap}
-              rendered={rendered}
-              line={fileLine?.line}
-              request={fileLine?.request}
-            />
+            {draft ? (
+              <FileEditing machine={m} path={path} draft={draft} wrap={wrap} />
+            ) : (
+              <FilePreview
+                key={`${m.head}:${path}`}
+                machine={m.id}
+                fsId={m.head}
+                path={path}
+                wrap={wrap}
+                rendered={rendered}
+                line={fileLine?.line}
+                request={fileLine?.request}
+              />
+            )}
           </div>
         )}
         {showExplorer && (
