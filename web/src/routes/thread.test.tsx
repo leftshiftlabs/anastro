@@ -1281,6 +1281,44 @@ describe("side chats", () => {
   });
 });
 
+test("mod+P finds a file on the thread's machine and opens it; mod+Shift+F searches in files and opens a match at its line", async () => {
+  const api = setup("idle", [machine({ head: "fs_9" })], {
+    "GET /v1/machines/:id/files": (c: { query: URLSearchParams }) => ({
+      fs_id: "fs_9",
+      path: "",
+      kind: "dir",
+      size: 0,
+      mode: 0o755,
+      mtime: "2026-11-10T00:00:00Z",
+      entries: c.query.get("search") ? [{ name: "src/auth/session.ts", kind: "file", size: 10 }, { name: "src/auth", kind: "dir", size: 0 }] : [],
+    }),
+    "GET /v1/machines/:id/files/grep": {
+      fs_id: "fs_9",
+      matches: [{ path: "src/auth/session.ts", line: 12, text: "const token = refresh();", ranges: [{ start: 6, end: 11 }] }],
+      truncated: false,
+    },
+  });
+  renderApp("/projects/p1/threads/t1");
+  await screen.findByText("The auth test fails ~1 in 10");
+  await screen.findByRole("button", { name: /auth-repro/ });
+  fireEvent.keyDown(window, { code: "KeyP", key: "p", metaKey: true, ctrlKey: true });
+  const picker = await screen.findByRole("dialog", { name: "File picker" });
+  await userEvent.setup().type(within(picker).getByRole("combobox"), "sess");
+  fireEvent.click(await within(picker).findByRole("option", { name: /session\.ts/ }));
+  expect(api.find("GET", "/v1/machines/m1/files").at(-1)?.query.get("search")).toBe("sess");
+  await waitFor(() => expect(useUi.getState().inspector.tab).toBe("file:m1:src/auth/session.ts"));
+
+  fireEvent.keyDown(window, { code: "KeyF", key: "F", metaKey: true, ctrlKey: true, shiftKey: true });
+  const search = await screen.findByRole("dialog", { name: "Search in files" });
+  fireEvent.click(within(search).getByRole("button", { name: "Match case" }));
+  fireEvent.change(within(search).getByRole("textbox", { name: "Search file contents on auth-repro" }), { target: { value: "token" } });
+  expect(await within(search).findByText("1 results in 1 files")).toBeInTheDocument();
+  const sent = api.find("GET", "/v1/machines/m1/files/grep")[0].query;
+  expect([sent.get("q"), sent.get("fs_id"), sent.get("case_sensitive"), sent.get("regex")]).toEqual(["token", "fs_9", "true", "false"]);
+  fireEvent.click(within(search).getByRole("option", { name: /const token/ }));
+  await waitFor(() => expect(useUi.getState().fileLine).toMatchObject({ tab: "file:m1:src/auth/session.ts", line: 12 }));
+});
+
 test("the thread details card (mod+Shift+B) shows what the thread changed and its forks; a right-click chooses what shows", async () => {
   setup("idle", [machine()], {
     "GET /v1/threads": [thread().thread, thread({ id: "t3", title: "A fork of it", forked_from: "t1" }).thread],

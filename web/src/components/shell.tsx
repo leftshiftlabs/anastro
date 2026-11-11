@@ -11,6 +11,7 @@ import { undoLatest, useThreadSelection } from "@/lib/thread-actions";
 import { settled } from "@/lib/thread-list";
 import { cn } from "@/lib/utils";
 import { CommandPalette } from "./command-palette";
+import { FileSearch } from "./file-search";
 import { CustomSnoozeHost } from "./custom-snooze";
 import { Inspector, useInspectorShortcuts } from "./inspector";
 import { Notices, notify } from "./notices";
@@ -159,6 +160,7 @@ export function Shell() {
           <Notices />
           <StepUpPrompt />
           <CommandPalette />
+          <FileSearch />
           <CustomSnoozeHost />
           <ThreadNotifications />
         </div>

@@ -23,6 +23,7 @@ export type MachineSnapshot = S["MachineSnapshot"];
 export type FsDiff = S["FsDiff"];
 export type FsChange = S["FsChange"];
 export type FsEntry = S["FsEntry"];
+export type FsMatch = S["FsMatch"];
 export type FsDirEntry = S["FsDirEntry"];
 export type WebLogin = S["WebLogin"];
 export type WebSession = S["WebSession"];
