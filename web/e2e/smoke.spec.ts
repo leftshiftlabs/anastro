@@ -21,63 +21,86 @@ test("sign in, make a project, a thread and a machine", async ({ page }) => {
     `update auth.web_logins set approved_by = (select id from auth.users where name = 'admin'), ` +
       `approved_via = 'e2e', approved_at = now() where code = '${code.replace("-", "")}'`,
   );
-  await expect(page).toHaveURL(/\/$/, { timeout: 10_000 });
+  // A first sign-in shows the Welcome page (§15.3); with no project yet it's skipped.
+  await expect(page).toHaveURL(/\/welcome$/, { timeout: 10_000 });
+  await page.getByRole("button", { name: "Skip for now" }).click();
+  await expect(page).toHaveURL(/\/$/);
   await expect(page.getByRole("button", { name: /Sign out/ })).toBeVisible();
   await expect(page.getByText("apid ok · db ok")).toBeVisible();
 
   // A project in the personal org.
   const nav = page.getByRole("complementary", { name: "Navigation" });
   await nav.getByRole("button", { name: /New project/ }).click();
-  await nav.getByRole("textbox", { name: "Project name" }).fill("smoke");
-  await nav.getByRole("textbox", { name: "Project name" }).press("Enter");
+  const add = page.getByRole("dialog", { name: "Add project" });
+  await add.getByRole("textbox", { name: "Project name" }).fill("smoke");
+  await add.getByRole("textbox", { name: "Project name" }).press("Enter");
   await expect(page).toHaveURL(/\/projects\/[0-9a-f-]+$/);
   await expect(page.getByRole("heading", { name: /New thread/ })).toBeVisible();
 
-  // A thread: the message reaches Pi's log and comes back over the event stream.
-  const box = page.getByRole("textbox", { name: "Message" });
-  await box.fill("Say hello");
-  await box.press("ControlOrMeta+Enter");
-  await expect(page).toHaveURL(/\/threads\/[0-9a-f-]+$/);
+  // A thread: the message reaches Pi's log and comes back over the event stream. No inference account is
+  // linked here, so the composer won't send; the API takes it, as the UI's session.
+  const project = /\/projects\/([0-9a-f-]+)$/.exec(page.url())![1];
+  const created = await page.evaluate(async (project) => {
+    const res = await fetch("/v1/threads", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ project, title: "Say hello", message: "Say hello" }),
+    });
+    return { status: res.status, body: await res.json() };
+  }, project);
+  expect(created.status, JSON.stringify(created.body)).toBeLessThan(300);
+  await page.goto(`/projects/${project}/threads/${created.body.id ?? created.body.thread?.id}`);
   await expect(page.getByRole("heading", { name: "Say hello" })).toBeVisible();
-  await expect(page.getByRole("main").getByRole("listitem").getByText("Say hello", { exact: true })).toBeVisible();
-  // No inference account is linked here: the model call fails, and is retried.
+  await expect(page.getByRole("main").getByRole("listitem").getByText("Say hello", { exact: true }).first()).toBeVisible();
   await expect(page.getByText(/The model call failed, retrying|The last run ended without an answer/)).toBeVisible({
     timeout: 30_000,
   });
   await expect(nav.getByRole("link", { name: /Say hello/ })).toBeVisible();
 
   // A machine outside the thread. No host runs here, so it waits for one.
-  await nav.getByRole("link", { name: /Machines/ }).click();
-  await expect(page).toHaveURL(/\/machines\?project=/);
+  await nav.getByRole("link", { name: "Machines", exact: true }).click();
+  await expect(page).toHaveURL(/\/machines/);
   await page.getByRole("button", { name: /New machine/ }).click();
-  await page.getByRole("textbox", { name: "Machine name" }).fill("scratch");
-  await page.getByRole("button", { name: "Create" }).click();
+  const form = page.getByRole("dialog", { name: "New machine" });
+  await form.getByRole("textbox", { name: "Name" }).fill("scratch");
+  await form.getByRole("button", { name: /Create machine/ }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Done" }).click();
   const row = page.getByTestId("machine-scratch");
-  await expect(row).toContainText("starting…");
+  await expect(row).toContainText(/starting|pending/);
   await expect(row).toContainText("admin");
 
   // Hand it to the thread; the thread's header shows its chip.
   await row.getByRole("button", { name: "Attach…" }).click();
-  await row.getByRole("combobox").selectOption({ label: "Say hello" });
+  await page.getByRole("combobox", { name: "Attach scratch to a thread" }).click();
+  await page.getByRole("option", { name: "Say hello" }).click();
   await expect(row.getByRole("link")).toBeVisible();
   await row.getByRole("link").click();
   await expect(page.getByRole("button", { name: /scratch.*starting/ })).toBeVisible();
   await expect(page.getByText("starting scratch…")).toBeVisible();
+  // Attaching it from outside the thread is a line in the thread's log, for the agent too (§14.5).
+  const timeline = page.getByRole("main");
+  await expect(timeline.getByText("admin attached scratch")).toBeVisible();
 
-  // Detach it, and destroy it from the inspector.
-  const inspector = page.getByRole("complementary", { name: "Inspector" });
-  await expect(inspector.getByText("scratch", { exact: true })).toBeVisible();
-  await inspector.getByRole("button", { name: /Detach/ }).click();
+  // Detach it from its chip's menu: a line in the log too. Then destroy it from Machines.
+  await page.getByRole("button", { name: /scratch.*starting/ }).click();
+  await page.getByRole("menuitem", { name: "Detach from thread" }).click();
   await expect(page.getByRole("button", { name: /scratch.*starting/ })).toBeHidden();
-  page.once("dialog", (d) => void d.accept());
-  await inspector.getByRole("button", { name: /Destroy/ }).click();
-  await expect(inspector.getByRole("button", { name: /Destroy/ })).toBeHidden();
+  await expect(timeline.getByText("admin detached scratch")).toBeVisible();
+  if (process.env.E2E_SCREENSHOT) await page.screenshot({ path: process.env.E2E_SCREENSHOT });
+  await nav.locator('a[href="/machines"]').click();
+  await row.getByRole("button", { name: /Destroy/ }).click();
+  await page.getByRole("dialog", { name: "Destroy scratch?" }).getByRole("button", { name: "Destroy" }).click();
+  await expect(row.getByRole("button", { name: /Destroy/ })).toBeHidden();
 
   // Settings list this browser's session; signing out ends it.
   await nav.getByRole("link", { name: "Settings" }).click();
+  await page.getByRole("link", { name: "Devices & sessions" }).click();
   await expect(page.getByText("this browser")).toBeVisible();
+  // Other specs' sessions may be open in the same database: this one ends.
+  const open = () => Number(sql("select count(*) from auth.web_sessions where revoked_at is null"));
+  const before = open();
   await nav.getByRole("button", { name: /Sign out/ }).click();
   await expect(page).toHaveURL(/\/sign-in$/);
-  expect(sql("select count(*) from auth.web_sessions where revoked_at is null")).toBe("0");
+  expect(open()).toBe(before - 1);
   expect(errors).toEqual([]);
 });

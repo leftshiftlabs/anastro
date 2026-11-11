@@ -2,7 +2,8 @@
 # The KVM end-to-end lane's thread checks (§14, §16.3), after test.sh's: a
 # thread whose model is the lane's fake one (fake-model.ts, linked as the
 # org's inference account) makes a real machine and runs bash in it, each
-# committing call linked to its entry (§14.5); steering interrupts a running
+# committing call linked to its entry (§14.5), and a person's command in it an
+# entry too; steering interrupts a running
 # command or joins after it (§14.6); a rollback restores the machine's files
 # and a fork gets a copy of the machine as it was (§14.7); restarting the
 # sidecar or apid mid-command never runs it again (§14.10). The model's
@@ -104,6 +105,16 @@ expect "$two" "$(machine_field tm head)" "tm's head"
 step "each committing call linked its snapshot to its entry, in the head CAS's transaction (§14.5)"
 links=$(sql "select snapshot_id from threads.checkpoint_links where thread_id = '$thread' order by entry_id")
 expect "$(printf '%s\n%s' "$one" "$two")" "$links" "the thread's links"
+
+step "a person's committing command in the thread's machine is an entry in its log, linked to its snapshot (§14.5)"
+ctl bash tm 'echo by-hand > /workspace/h' >/dev/null
+told() { log "$thread" | grep -F activity | grep -qF 'ran `echo by-hand > /workspace/h` in machine `tm` (exit code 0), changing its files.'; }
+wait_for 30 "the activity entry" told
+hand=$(machine_field tm head)
+[ "$hand" != "$two" ] || fail "the command's checkpoint didn't move tm's head"
+links=$(sql "select snapshot_id from threads.checkpoint_links where thread_id = '$thread' order by entry_id")
+expect "$(printf '%s\n%s\n%s' "$one" "$two" "$hand")" "$links" "the thread's links, with the person's change"
+expect 0 "$(sql "select count(*) from threads.activity_outbox")" "actions waiting in the outbox"
 
 step "the model calls went through the inference gateway, as the thread (§17.3)"
 calls=$(sql "select count(*) from inference.usage where thread_id = '$thread' and outcome = 'ok'")

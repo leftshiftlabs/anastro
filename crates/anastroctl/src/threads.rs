@@ -247,6 +247,16 @@ fn text_of(content: &Value) -> String {
 fn describe(entry: &Value) -> Vec<(String, String)> {
     let kind = entry["kind"].as_str().unwrap_or("?");
     let messages = entry["model"].as_array().cloned().unwrap_or_default();
+    // A person's action on a machine (§14.5), as the agent was told it; the
+    // entry that told it repeats it.
+    match kind {
+        "anastro.activity" => {
+            let told = entry["data"]["text"].as_str().unwrap_or("");
+            return vec![("activity".into(), line(told))];
+        }
+        "anastro.activity-told" => return Vec::new(),
+        _ => {}
+    }
     if messages.is_empty() {
         let data = entry.get("data").map_or(String::new(), Value::to_string);
         return vec![(kind.to_owned(), data)];
@@ -811,6 +821,18 @@ mod tests {
         let result = json!({ "kind": "pi.tool-result", "model": [{ "role": "toolResult", "toolName": "bash",
             "isError": true, "content": [{ "type": "text", "text": "no\n" }] }] });
         assert_eq!(describe(&result), [("result!".into(), "bash: no".into())]);
+        let activity = json!({ "kind": "anastro.activity",
+            "data": { "action": "saved", "text": "frank saved `a.rs` in machine `box`." } });
+        assert_eq!(
+            describe(&activity),
+            [(
+                "activity".into(),
+                "frank saved `a.rs` in machine `box`.".into()
+            )]
+        );
+        let told = json!({ "kind": "anastro.activity-told", "data": {},
+            "model": [{ "role": "user", "content": "<activity>frank saved `a.rs` in machine `box`.</activity>" }] });
+        assert!(describe(&told).is_empty());
         let other = json!({ "kind": "anastro.approval", "data": { "id": "a1" } });
         assert_eq!(
             describe(&other),

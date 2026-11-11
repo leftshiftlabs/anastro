@@ -764,17 +764,20 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect((await h.activity(thread, { text, data, request_id: "r1" })).submission_id).toBe(first.submission_id);
     expect((await h.state(thread)).status).toBe("idle");
     const logged = await log(h, thread);
-    expect(logged.map((e) => e.kind)).toEqual(["pi.user", "pi.assistant", "anastro.activity"]);
-    expect(logged[2]!.data).toEqual(data);
+    expect(logged.map((e) => e.kind)).toEqual(["pi.user", "pi.assistant", "anastro.activity", "anastro.activity-told"]);
+    expect(logged[2]!.data).toMatchObject({ ...data, text });
+    expect(typeof (logged[2]!.data as { at: unknown }).at).toBe("number");
+    expect(logged[2]!.model).toBeUndefined();
     expect(first.at).toBe(logged[2]!.id);
     expect(first.conversation_id).toBe((await h.state(thread)).conversation_id);
 
     await h.submit(thread, { message: "carry on", mode: "queue" });
-    await until(async () => ((await kinds(h, thread)).length === 5 ? true : undefined), "the next answer");
+    await until(async () => ((await kinds(h, thread)).length === 6 ? true : undefined), "the next answer");
     expect(seen).toContain(`<activity>${text}</activity>`);
+    expect(seen.split(text).length).toBe(2);
   });
 
-  it("holds a person's action back until the running work reaches a turn boundary", async () => {
+  it("shows a person's action at once while the thread works, and tells the agent at the turn's end", async () => {
     const thread = crypto.randomUUID();
     const fake = new FakeAnastrod();
     const box = { id: crypto.randomUUID(), name: "box", project: PROJECT, state: "running", thread };
@@ -799,14 +802,16 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "go" });
     await running;
     const recorded = await h.activity(thread, { text: "frank ran ls in machine box.", data: { action: "ran" }, request_id: "r2" });
-    expect(recorded.at).toBe(recorded.submission_id);
-    expect(await kinds(h, thread)).not.toContain("anastro.activity");
+    // The log shows it at once, where the change happened; the agent is told at the turn's end.
+    const now = await log(h, thread);
+    expect(now.find((e) => e.kind === "anastro.activity")?.id).toBe(recorded.at);
+    expect(now.map((e) => e.kind)).not.toContain("anastro.activity-told");
     finish();
     await settled(h, thread);
     const logged = await log(h, thread);
-    const activity = logged.findIndex((e) => e.kind === "anastro.activity");
-    expect(activity).toBeGreaterThan(logged.findIndex((e) => e.kind === "pi.tool-result"));
-    expect(logged[activity]!.id).toBeGreaterThan(recorded.at);
+    const result = logged.findIndex((e) => e.kind === "pi.tool-result");
+    expect(logged.findIndex((e) => e.kind === "anastro.activity")).toBeLessThan(result);
+    expect(logged.findIndex((e) => e.kind === "anastro.activity-told")).toBeGreaterThan(result);
   });
 
   it("gives the model a message's attachments, and keeps them in the log", async () => {

@@ -123,9 +123,14 @@ const MAX_ATTACHMENTS = 10;
 /** What a steer's request ID starts with; a queued message sent as one has its submission's ID after it. */
 const STEER = "steer:";
 
-/** The entry kind of a person's action on a thread's machine, and what its submission's request ID starts with. */
+/**
+ * The entry kinds of a person's action on a thread's machine: what the log shows, and what the agent is told; and
+ * what their submissions' request IDs start with.
+ */
 export const ACTIVITY = "anastro.activity";
+export const ACTIVITY_TOLD = "anastro.activity-told";
 const ACTIVITY_REQUEST = "activity:";
+const ACTIVITY_TOLD_REQUEST = "activity-told:";
 
 const COLUMNS = "thread_id, session_id, conversation_id, project_id, access, model, effort, fast, context_window, dialect, account, status, clear_pending";
 
@@ -738,34 +743,45 @@ export class Host {
   }
 
   /**
-   * Record what a person did to one of the thread's machines from outside it (§14.3, §14.5): an `anastro.activity`
-   * entry, with `text` as a user message so the agent sees it at its next turn. Nothing runs because of it: when idle
-   * the entry is placed at once, and while the thread works it waits for the next turn boundary, as a steer does.
-   * `at` is the change's place in the session's one ordered space (§14.5), where apid links its snapshot: the entry
-   * when it was placed at once, else the submission, whose ID was minted at the moment of the change, before any
-   * tool call that follows it. Retries with the same `request_id` are admitted once.
+   * Record what a person did to one of the thread's machines from outside it (§14.3, §14.5), as two entries. The
+   * `anastro.activity` entry, `data` with `text` and `at` (ms), is what the log shows: a write of data alone changes nothing the
+   * model sees, so Pi places it at once, even mid-run, at the moment of the change. `anastro.activity-told` carries
+   * `text` as a user message, so the agent reads it at its next turn: placed at once when idle, else at the next turn
+   * boundary, as a steer is; the log doesn't show it. Nothing runs because of either.
+   *
+   * `at` is the change's place in the session's one ordered space, where apid links its snapshot: the activity entry,
+   * or, the rare time it waits (behind a queued reset), its submission, whose ID was minted at the change. Retries
+   * with the same `request_id` are admitted once.
    */
   async activity(thread: string, req: Activity): Promise<{ submission_id: number; conversation_id: number; at: number }> {
     const { session, row } = await this.sessionOf(thread);
     this.notArchived(row);
     const conversation = await this.conversation(session, row);
-    const submission = await conversation.submit(
+    const shown = await conversation.submit(
       {
         type: "write",
-        entry: {
-          kind: ACTIVITY,
-          data: req.data as unknown as JsonValue,
-          model: [{ role: "user", content: `<activity>${req.text}</activity>`, timestamp: this.now() }],
-        },
+        entry: { kind: ACTIVITY, data: { ...req.data, text: req.text, at: this.now() } as unknown as JsonValue },
         requestId: `${ACTIVITY_REQUEST}${req.request_id}`,
       },
       context,
     );
-    const placed = await submission.status(context);
+    const placed = await shown.status(context);
+    await conversation.submit(
+      {
+        type: "write",
+        entry: {
+          kind: ACTIVITY_TOLD,
+          data: { request_id: req.request_id },
+          model: [{ role: "user", content: `<activity>${req.text}</activity>`, timestamp: this.now() }],
+        },
+        requestId: `${ACTIVITY_TOLD_REQUEST}${req.request_id}`,
+      },
+      context,
+    );
     return {
-      submission_id: submission.id,
+      submission_id: shown.id,
       conversation_id: row.conversation_id,
-      at: placed.status === "done" ? (placed.entry as number) : submission.id,
+      at: placed.status === "done" ? (placed.entry as number) : shown.id,
     };
   }
 

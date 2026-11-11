@@ -158,10 +158,12 @@ test("a person's action on a machine is its own row, not a message of yours", ()
   };
   const out = items([
     { id: 1, kind: "pi.user", model: [{ role: "user", content: "hi" }] },
-    { id: 2, kind: "anastro.activity", data: saved, model: [{ role: "user", content: "<activity>frank saved…</activity>", timestamp: 1000 }] },
+    { id: 2, kind: "anastro.activity", data: { ...saved, at: 1000 } },
+    { id: 3, kind: "anastro.activity-told", data: {}, model: [{ role: "user", content: "<activity>frank saved…</activity>" }] },
   ]);
   expect(out.map((i) => i.kind)).toEqual(["user", "activity"]);
   expect(out[1]).toMatchObject({ activity: saved, at: 1000 });
+  expect(out).toHaveLength(2);
   expect(rows(out, false).map((r) => r.kind)).toEqual(["user", "activity"]);
   expect(activityLabel(saved)).toBe("frank saved src/a.ts in box");
   expect(activityLabel({ ...saved, action: "ran", command: "make fmt" })).toBe("frank ran make fmt in box");

@@ -2,15 +2,16 @@
 //! (§14.3, §14.5): a file saved from the Files tab, a terminal session or a
 //! command that changed files, a restore, and attaching, detaching,
 //! spinning down, resuming, moving and destroying. Each is an
-//! `anastro.activity` entry the agent reads at its next turn, as a user
-//! message it's told isn't a request; nothing runs because of it.
+//! `anastro.activity` entry, which the log shows at once, even while the
+//! thread works, and an `anastro.activity-told` the agent reads at its next
+//! turn, as a user message it's told isn't a request; nothing runs because of
+//! either.
 //!
-//! A change to the files is linked to the entry's place in the log, so
-//! rollbacks and `machines_at` see it: the entry itself when the thread was
-//! idle, else the submission that places it at the next turn boundary, whose
-//! ID was minted at the change, before the tool calls after it. The link is
-//! written only while the change is still the machine's head; once a tool
-//! call has checkpointed after it, that call's own link covers it.
+//! A change to the files is linked to the activity entry, at the moment of
+//! the change in the log, so rollbacks and `machines_at` see it. The link is
+//! written only while the change is still the machine's head and no
+//! committing command runs in it; otherwise a tool call's own link, ordered
+//! after, covers it.
 //!
 //! An action is queued in `threads.activity_outbox` before the sidecar is
 //! asked, and delivered at once when nothing of its thread waits ahead of it.

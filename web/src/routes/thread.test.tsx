@@ -1355,8 +1355,11 @@ test("a person's action on one of the thread's machines shows in the log as a li
             id: 2,
             kind: "anastro.activity",
             data: { action: "saved", by: { kind: "user", id: "u1", name: "frank" }, machine: { id: "m1", name: "box" }, path: "src/a.ts" },
-            model: [{ role: "user", content: "<activity>frank saved `src/a.ts` in machine `box`.</activity>" }],
           },
+        },
+        {
+          conversation_id: 1,
+          entry: { id: 3, kind: "anastro.activity-told", data: {}, model: [{ role: "user", content: "<activity>frank saved `src/a.ts` in machine `box`.</activity>" }] },
         },
         { conversation_id: 1, entry: { id: 1, kind: "pi.user", model: [{ role: "user", content: "Build the service" }] } },
       ],

@@ -5,7 +5,8 @@
 // questions `anastro.question` and `anastro.question-answer` with the question;
 // its task lists `anastro.todos`, and the plans an older thread's agent
 // proposed `anastro.plan` (§14.11); what a person did to one of the thread's
-// machines from outside it is `anastro.activity` (§14.5).
+// machines from outside it is `anastro.activity` (§14.5), and what the agent was
+// told of it `anastro.activity-told`, which the log doesn't show.
 import { fmt } from "./inference";
 import { modelErrorText } from "./model-errors";
 
@@ -105,6 +106,9 @@ export type ActivityData = {
   /** The files before and after, for a change to them. */
   fs_before?: string;
   fs_after?: string;
+  /** What the agent was told, and when it happened (epoch ms). */
+  text?: string;
+  at?: number;
 };
 
 /** What the log's line for an activity says. */
@@ -326,7 +330,7 @@ export function items(entries: RawEntry[], live?: Live): Item[] {
         out.push({ kind: "todos", id: e.id, todos: e.data as TodosData });
         break;
       case "anastro.activity":
-        out.push({ kind: "activity", id: e.id, activity: e.data as ActivityData, at: m?.timestamp });
+        out.push({ kind: "activity", id: e.id, activity: e.data as ActivityData, at: (e.data as ActivityData).at });
         break;
       case "pi.compaction": {
         const item = { kind: "note" as const, id: e.id, text: compacted(context), compaction: {} };
