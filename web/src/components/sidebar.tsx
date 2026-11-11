@@ -33,7 +33,7 @@ import {
   XIcon,
 } from "lucide-react";
 import { type CSSProperties, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { api, call, errorMessage } from "@/api/client";
+import { api, call, errorMessage, isStepUp } from "@/api/client";
 import { machinesQuery, threadsQuery, whoamiQuery } from "@/api/queries";
 import type { Project, Thread, ThreadMatch } from "@/api/types";
 import { MENTION_TYPE } from "@/lib/chat-context";
@@ -305,7 +305,8 @@ function ProjectFolder({ project, open }: { project: Project; open: boolean }) {
       void qc.invalidateQueries({ queryKey: ["projects"] });
       if (open) void navigate({ to: "/" });
     },
-    onError: (e) => notify(`Failed to delete the project: ${errorMessage(e)}`),
+    // A fresh sign-in, if it wants one, is asked for by the prompt (§18.2).
+    onError: (e) => !isStepUp(e) && notify(`Failed to delete the project: ${errorMessage(e)}`),
   });
   const commit = () => {
     const name = renaming?.trim();
@@ -746,7 +747,9 @@ function ThreadRow(p: RowProps) {
   const t = p.thread;
   const [snoozing, setSnoozing] = useState(false);
   const [over, setOver] = useState(false);
-  const status = rowStatus(t, p.now);
+  // The thread on screen is seen as it goes, so it's never "Done".
+  const shownStatus = rowStatus(t, p.now);
+  const status = p.active && shownStatus?.label === "Done" ? null : shownStatus;
   const Icon = status && STATUS_ICONS[status.label];
   const title = t.title || "Untitled";
   const pinnedRow = p.section === "pinned";
