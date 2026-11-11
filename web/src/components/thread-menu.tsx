@@ -5,12 +5,15 @@ import {
   CircleCheckIcon,
   ClockIcon,
   CopyIcon,
+  GitForkIcon,
   HashIcon,
   LinkIcon,
   MailOpenIcon,
+  MessageSquareIcon,
   PencilIcon,
   PinIcon,
   PinOffIcon,
+  RefreshCwIcon,
   TextSearchIcon,
   TimerIcon,
   Trash2Icon,
@@ -19,7 +22,7 @@ import { Fragment, type ReactNode, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { threadsQuery } from "@/api/queries";
 import type { Thread } from "@/api/types";
-import { threadUrl } from "@/lib/composer-menu";
+import { threadMention, threadUrl } from "@/lib/composer-menu";
 import { requestFind } from "@/lib/find";
 import {
   type ThreadActionId,
@@ -48,11 +51,14 @@ const ICONS: Partial<Record<ThreadActionId, ReactNode>> = {
   snooze: <ClockIcon />,
   wake: <ClockIcon />,
   rename: <PencilIcon />,
+  "regenerate-title": <RefreshCwIcon />,
   "mark-unread": <MailOpenIcon />,
   "auto-settle": <TimerIcon />,
   copy: <CopyIcon />,
   "copy-link": <LinkIcon />,
   "copy-id": <HashIcon />,
+  "copy-reference": <MessageSquareIcon />,
+  fork: <GitForkIcon />,
   archive: <ArchiveIcon />,
   delete: <Trash2Icon />,
 };
@@ -96,11 +102,16 @@ function copy(text: string, what: string) {
     .catch((e: Error) => notify(`Copying the ${what.toLowerCase()}: ${e.message}`));
 }
 
+/** Copy a thread as a link named for its title, which pastes into a composer as a mention of it (T3 Code's copy thread). */
+export function copyThreadReference(t: Pick<Thread, "id" | "project" | "title">) {
+  copy(threadMention(t.title || "Untitled", threadUrl(window.location.origin, t.project, t.id)), "Thread");
+}
+
 /**
  * What the thread menus do (T3 Code's thread actions), and the dialogs they
  * open: render `dialogs` once beside the menu.
  */
-export function useThreadActions({ onRename }: { onRename?(t: Thread): void } = {}) {
+export function useThreadActions({ onRename, onFork }: { onRename?(t: Thread): void; onFork?(t: Thread): void } = {}) {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const { threadId } = useParams({ strict: false }) as { threadId?: string };
@@ -108,6 +119,21 @@ export function useThreadActions({ onRename }: { onRename?(t: Thread): void } = 
   const [deleting, setDeleting] = useState<Thread | null>(null);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deletingAll, setDeletingAll] = useState<Thread[] | null>(null);
+  const [regenerating, setRegenerating] = useState<string | null>(null);
+
+  /** Name the thread again from its first messages (T3 Code's regenerate title). */
+  const regenerate = async (t: Thread) => {
+    setRegenerating(t.id);
+    try {
+      const d = await call(api.POST("/v1/threads/{id}/regenerate-title", { params: { path: { id: t.id } } }));
+      qc.setQueryData(["thread", t.id], (old: typeof d | undefined) => (old ? { ...old, thread: { ...old.thread, title: d.thread.title } } : d));
+      qc.setQueryData(threadsQuery(t.project).queryKey, (list) => list?.map((x) => (x.id === t.id ? { ...x, title: d.thread.title } : x)));
+    } catch (e) {
+      notify(`Failed to regenerate thread title: ${errorMessage(e)}`);
+    } finally {
+      setRegenerating(null);
+    }
+  };
 
   /** Change your state of each thread, offering to undo it as T3 Code does. */
   const change = async (threads: Thread[], patch: ThreadPatch) => {
@@ -191,6 +217,13 @@ export function useThreadActions({ onRename }: { onRename?(t: Thread): void } = 
         return copy(threadUrl(window.location.origin, t.project, t.id), "Thread link");
       case "copy-id":
         return copy(t.id, "Thread ID");
+      case "copy-reference":
+        return copyThreadReference(t);
+      case "regenerate-title":
+        return regenerate(t);
+      case "fork":
+        onFork?.(t);
+        return;
       case "archive":
         setArchiving(t);
         return;
@@ -226,5 +259,5 @@ export function useThreadActions({ onRename }: { onRename?(t: Thread): void } = 
     </>
   );
 
-  return { select, change, dialogs };
+  return { select, change, dialogs, regenerating };
 }

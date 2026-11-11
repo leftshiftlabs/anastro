@@ -584,35 +584,59 @@ test("the header's breadcrumb leads to the project and the thread this was forke
   await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1"));
 });
 
-test("the title opens the thread's actions: copy, fork from latest, archive", async () => {
+test("the title opens the thread's actions, as the sidebar's: copy, regenerate the title, fork, archive", async () => {
   const writeText = vi.fn(async () => {});
   Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-  const api = setup("idle", [machine()], { "POST /v1/threads/:id/archive": thread({ status: "archived" }) });
-  const { router } = renderApp("/projects/p1/threads/t1");
+  const api = setup("idle", [machine()], {
+    "POST /v1/threads/:id/archive": thread({ status: "archived" }),
+    "POST /v1/threads/:id/regenerate-title": thread({ title: "Auth test flake" }),
+  });
+  renderApp("/projects/p1/threads/t1");
   const title = await screen.findByRole("button", { name: "Thread actions for Fix flaky auth test" });
   expect(screen.queryByRole("button", { name: "Archive" })).not.toBeInTheDocument();
 
-  fireEvent.click(title);
-  fireEvent.click(await screen.findByRole("menuitem", { name: "Copy thread ID" }));
+  const copy = async (what: string) => {
+    fireEvent.click(title);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: new RegExp(`^${what}(?! ID)`) }));
+  };
+  await copy("Thread ID");
   expect(writeText).toHaveBeenCalledWith("t1");
   // A toast says so, as T3 Code's.
   expect(await screen.findByText("Thread ID copied")).toBeInTheDocument();
+  await copy("Link");
+  expect(writeText).toHaveBeenLastCalledWith(`${window.location.origin}/projects/p1/threads/t1`);
+  await copy("Thread");
+  expect(writeText).toHaveBeenLastCalledWith(`[Fix flaky auth test](${window.location.origin}/projects/p1/threads/t1)`);
+  // ⌘⇧C copies the same.
+  writeText.mockClear();
+  fireEvent.keyDown(window, { code: "KeyC", key: "C", metaKey: true, ctrlKey: true, shiftKey: true });
+  expect(writeText).toHaveBeenCalledWith(`[Fix flaky auth test](${window.location.origin}/projects/p1/threads/t1)`);
 
-  fireEvent.click(title);
-  fireEvent.click(await screen.findByRole("menuitem", { name: "Copy link" }));
-  expect(writeText).toHaveBeenLastCalledWith(window.location.href);
-  expect(await screen.findByText("Link copied")).toBeInTheDocument();
-  expect(screen.getByText(window.location.href)).toBeInTheDocument();
+  // A right-click on the header opens the same menu.
+  fireEvent.contextMenu(screen.getByRole("navigation", { name: "Thread breadcrumb" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Regenerate title" }));
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/regenerate-title")).toHaveLength(1));
+  expect(await screen.findByRole("button", { name: "Thread actions for Auth test flake" })).toBeInTheDocument();
 
-  fireEvent.click(title);
+  const renamed = screen.getByRole("button", { name: "Thread actions for Auth test flake" });
+  fireEvent.click(renamed);
   fireEvent.click(await screen.findByRole("menuitem", { name: "Archive thread" }));
   const dialog = await screen.findByRole("dialog", { name: "Archive this thread?" });
   expect(api.find("POST", "/v1/threads/t1/archive")).toHaveLength(0);
   fireEvent.click(within(dialog).getByRole("button", { name: "Archive" }));
   await waitFor(() => expect(api.find("POST", "/v1/threads/t1/archive")).toHaveLength(1));
+  // Archived, it can't be forked.
+  fireEvent.click(await screen.findByRole("button", { name: /^Thread actions for/ }));
+  await screen.findByRole("menuitem", { name: "Delete thread" });
+  expect(screen.queryByRole("menuitem", { name: "Fork thread" })).not.toBeInTheDocument();
+});
 
-  fireEvent.click(title);
-  fireEvent.click(await screen.findByRole("menuitem", { name: "Fork from latest" }));
+test("Fork thread, in the header's menu, forks from the latest entry", async () => {
+  const api = setup("idle", [machine()]);
+  const { router } = renderApp("/projects/p1/threads/t1");
+  fireEvent.click(await screen.findByRole("button", { name: "Thread actions for Fix flaky auth test" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Fork thread" }));
   await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1/threads/t2"));
   expect(api.find("POST", "/v1/threads/t1/fork")[0].body).toEqual({ at_entry: 4 });
 });

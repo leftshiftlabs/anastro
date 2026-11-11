@@ -22,6 +22,7 @@ export type ThreadActionId =
   | `snooze:${string}`
   | "wake"
   | "rename"
+  | "regenerate-title"
   | "mark-unread"
   | "auto-settle"
   | "auto-settle:on"
@@ -29,6 +30,8 @@ export type ThreadActionId =
   | "copy"
   | "copy-link"
   | "copy-id"
+  | "copy-reference"
+  | "fork"
   | "archive"
   | "delete";
 
@@ -54,16 +57,20 @@ export type ThreadMenuState = {
   days: number | null;
   /** The thread is on screen, so find can open in it. */
   canFind: boolean;
-  shortcuts?: { pin?: string; settle?: string };
+  shortcuts?: { pin?: string; settle?: string; find?: string; copyReference?: string };
+  /** Its title is being made again. */
+  regenerating?: boolean;
+  /** It can be forked from its latest entry (the header's menu). */
+  canFork?: boolean;
 };
 
 /** The thread's menu, in T3 Code's order. */
-export function threadActionItems({ thread: t, now, days, canFind, shortcuts }: ThreadMenuState): ThreadActionItem[] {
+export function threadActionItems({ thread: t, now, days, canFind, shortcuts, regenerating, canFork }: ThreadMenuState): ThreadActionItem[] {
   const at = now.getTime();
   const archived = t.status === "archived";
   const presets: SnoozePreset[] = snoozePresets(now);
   return [
-    ...(canFind ? [{ id: "find" as const, label: "Find in thread" }] : []),
+    ...(canFind ? [{ id: "find" as const, label: "Find in thread", shortcut: shortcuts?.find }] : []),
     t.pinned
       ? { id: "unpin" as const, label: "Unpin thread", shortcut: shortcuts?.pin }
       : { id: "pin" as const, label: "Pin thread", shortcut: shortcuts?.pin },
@@ -81,6 +88,11 @@ export function threadActionItems({ thread: t, now, days, canFind, shortcuts }: 
           ],
         },
     { id: "rename", label: "Rename thread", separatorBefore: true, disabled: archived },
+    {
+      id: "regenerate-title",
+      label: regenerating ? "Regenerating…" : "Regenerate title",
+      disabled: archived || regenerating,
+    },
     { id: "mark-unread", label: "Mark unread", disabled: t.latest_entry == null },
     {
       id: "auto-settle",
@@ -96,9 +108,11 @@ export function threadActionItems({ thread: t, now, days, canFind, shortcuts }: 
       separatorBefore: true,
       children: [
         { id: "copy-link", label: "Link" },
+        { id: "copy-reference", label: "Thread", shortcut: shortcuts?.copyReference },
         { id: "copy-id", label: "Thread ID" },
       ],
     },
+    ...(canFork && !archived ? [{ id: "fork" as const, label: "Fork thread" }] : []),
     ...(archived
       ? []
       : [{ id: "archive" as const, label: "Archive thread", separatorBefore: true, disabled: t.status === "running" || t.status === "waiting" }]),

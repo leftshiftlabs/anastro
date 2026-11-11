@@ -537,6 +537,7 @@ function Threads({ project }: { project: Project }) {
             days,
             canFind: true,
             shortcuts: { pin: shortcutLabel("thread.pin"), settle: shortcutLabel("thread.settle") },
+            regenerating: actions.regenerating === menuThreads[0].id,
           })
         : [];
 

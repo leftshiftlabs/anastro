@@ -1,24 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import {
-  ArchiveIcon,
-  ChevronDownIcon,
-  CircleAlertIcon,
-  FolderIcon,
-  GitForkIcon,
-  HashIcon,
-  Link2Icon,
-  LinkIcon,
-  PanelRightIcon,
-  PencilIcon,
-  RotateCwIcon,
-  Trash2Icon,
-  XIcon,
-} from "lucide-react";
+import { CircleAlertIcon, Link2Icon, PanelRightIcon, RotateCwIcon, XIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { useMachineAction } from "@/api/machines";
-import { entriesQuery, machinesQuery, projectsQuery, threadQuery } from "@/api/queries";
+import { entriesQuery, machinesQuery, threadQuery } from "@/api/queries";
 import { entryId, loadOlder, useThreadEvents } from "@/api/threads";
 import type { Approval, Branch, Machine, Question, QueuedMessage, ThreadDetail } from "@/api/types";
 import { type Access, AccessPicker } from "@/components/chat/access-picker";
@@ -34,17 +20,16 @@ import { ThreadActivityAnnouncer } from "@/components/chat/thread-activity-annou
 import { ThreadFindBar } from "@/components/chat/thread-find-bar";
 import { Timeline, type TimelineHandle } from "@/components/chat/timeline";
 import { ConfirmDialog } from "@/components/confirm";
-import { DeleteThreadDialog } from "@/components/delete-thread";
 import { MachineChip, ResumingBanner } from "@/components/machine";
 import { notify } from "@/components/notices";
 import { SideChatsMenu, sideChatDisabledReason, useStartSideChat } from "@/components/side-chat";
 import { TerminalDrawerToggle } from "@/components/terminal-drawer";
+import { ThreadHeader } from "@/components/thread-header";
 import { ThreadVisitWatermark } from "@/components/thread-watermark";
 import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/ui/menu";
 import { Rows } from "@/components/ui/skeleton";
-import { showCopiedNotice } from "@/components/ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { isClearCommand, parseSideCommand } from "@/lib/composer-menu";
 import { machineCalls, type TurnChange, turnChanges } from "@/lib/diff-scopes";
@@ -470,13 +455,11 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   return (
     <>
       <ThreadVisitWatermark threadId={threadId} />
-      <header className="flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b px-4">
-        <Breadcrumb
-          thread={t}
-          onFork={!archived && latest > 0 ? () => fork.mutate(latest) : undefined}
-          onArchive={archived ? undefined : () => control.mutate("archive")}
-          onRename={archived ? undefined : (title) => update.mutate({ title })}
-        />
+      <ThreadHeader
+        thread={t}
+        onFork={!archived && latest > 0 ? () => fork.mutate(latest) : undefined}
+        onRename={archived ? undefined : (title) => update.mutate({ title })}
+      >
         <StatusPill status={t.status} asking={pendingQuestions.length > 0 && pendingApprovals.length === 0} />
         <div className="ml-2 flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto">
           {attached.map((m) => (
@@ -494,7 +477,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
         <HeaderAction label={panel.open ? "Hide the panel" : "Show the panel"} onClick={() => setPanel({ open: !panel.open })}>
           <PanelRightIcon />
         </HeaderAction>
-      </header>
+      </ThreadHeader>
       <ChatDropZone draftKey={draftKey} disabled={archived}>
         <ResumingBanner machines={attached} />
         <ThreadActivityAnnouncer
@@ -654,204 +637,6 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
         onConfirm={confirmUndo}
       />
     </>
-  );
-}
-
-/** What renaming to `title` does (T3 Code's resolveRenameCommit): blank is refused, unchanged is nothing. */
-export function renameCommit(title: string, original: string): { action: "commit"; title: string } | { action: "reject-empty" } | { action: "noop" } {
-  const trimmed = title.trim();
-  if (trimmed.length === 0) return { action: "reject-empty" };
-  if (trimmed === original) return { action: "noop" };
-  return { action: "commit", title: trimmed };
-}
-
-/**
- * The thread's place, as T3 Code's header breadcrumb: its project, which
- * opens a new thread there; the thread it was forked from, if any; and its
- * title, which opens the thread's actions, and which a double-click (or
- * "Rename thread") turns into a field: Enter or leaving it saves, Escape doesn't.
- */
-function Breadcrumb({
-  thread: t,
-  onFork,
-  onArchive,
-  onRename,
-}: {
-  thread: ThreadDetail["thread"];
-  onFork?(): void;
-  onArchive?(): void;
-  onRename?(title: string): void;
-}) {
-  const navigate = useNavigate();
-  const project = useQuery(projectsQuery).data?.find((p) => p.id === t.project);
-  const parent = useQuery({ ...threadQuery(t.forked_from ?? ""), enabled: !!t.forked_from });
-  const [archiving, setArchiving] = useState(false);
-  const [deleting, setDeleting] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [renaming, setRenaming] = useState<{ thread: string; title: string } | null>(null);
-  const committed = useRef(false);
-  const title = t.title || "Untitled";
-  const startRename = () => {
-    if (!onRename) return;
-    committed.current = false;
-    setMenuOpen(false);
-    setRenaming({ thread: t.id, title: t.title });
-  };
-  const commitRename = (value: string) => {
-    setRenaming(null);
-    const r = renameCommit(value, t.title);
-    if (r.action === "reject-empty") notify("Thread title cannot be empty");
-    else if (r.action === "commit") onRename?.(r.title);
-  };
-  // Another thread, or one you may no longer rename, ends the edit.
-  const editing = renaming?.thread === t.id && onRename ? renaming.title : null;
-  const crumb =
-    "inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
-  // A toast says what was copied, as T3 Code's "Thread ID copied".
-  const copy = (text: string, what: string) =>
-    void (navigator.clipboard?.writeText(text) ?? Promise.reject(new Error("The clipboard isn't available.")))
-      .then(() => showCopiedNotice(`${what} copied`, text))
-      .catch((e: Error) => notify(`Copying the ${what.toLowerCase()}: ${e.message}`));
-  return (
-    <nav aria-label="Thread breadcrumb" className="flex min-w-0 shrink items-center gap-2 text-sm">
-      {project && (
-        <>
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <button
-                  type="button"
-                  aria-label={`New thread in ${project.name}`}
-                  onClick={() => void navigate({ to: "/projects/$projectId", params: { projectId: project.id } })}
-                  className={cn(crumb, "shrink")}
-                />
-              }
-            >
-              <FolderIcon className="size-3.5 shrink-0" />
-              <span className="max-w-40 truncate">{project.name}</span>
-            </TooltipTrigger>
-            <TooltipPopup side="top">New thread in {project.name}</TooltipPopup>
-          </Tooltip>
-          <span className="text-muted-foreground/60">/</span>
-        </>
-      )}
-      {t.forked_from && (
-        <>
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <button
-                  type="button"
-                  aria-label={`Open parent thread: ${parent.data?.thread.title ?? "the thread it was forked from"}`}
-                  onClick={() =>
-                    void navigate({
-                      to: "/projects/$projectId/threads/$threadId",
-                      params: { projectId: parent.data?.thread.project ?? t.project, threadId: t.forked_from! },
-                    })
-                  }
-                  className={cn(crumb, "shrink-[2]")}
-                />
-              }
-            >
-              <span className="max-w-40 truncate">{parent.data?.thread.title || "Parent thread"}</span>
-            </TooltipTrigger>
-            <TooltipPopup side="top">{parent.data?.thread.title || "The thread this was forked from"}</TooltipPopup>
-          </Tooltip>
-          <span className="text-muted-foreground/60">/</span>
-        </>
-      )}
-      {editing !== null ? (
-        <input
-          autoFocus
-          aria-label="Thread title"
-          className="min-w-0 flex-1 rounded-sm bg-transparent text-sm font-medium text-foreground outline-none ring-1 ring-inset ring-ring/50 focus:ring-ring"
-          defaultValue={editing}
-          maxLength={200}
-          onFocus={(e) => e.currentTarget.select()}
-          onBlur={(e) => {
-            if (committed.current) return;
-            commitRename(e.currentTarget.value);
-          }}
-          onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-            if (e.key === "Enter") {
-              committed.current = true;
-              commitRename(e.currentTarget.value);
-            } else if (e.key === "Escape") {
-              committed.current = true;
-              setRenaming(null);
-            }
-          }}
-        />
-      ) : (
-        <Menu open={menuOpen} onOpenChange={setMenuOpen}>
-          <MenuTrigger
-            render={
-              <button
-                type="button"
-                aria-label={`Thread actions for ${title}`}
-                title={title}
-                onDoubleClick={(e) => {
-                  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-                  startRename();
-                }}
-                className="group/thread-title inline-flex min-w-0 cursor-pointer items-center gap-1 rounded-sm text-left focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-              />
-            }
-          >
-            <h1 className="min-w-0 truncate font-medium">{title}</h1>
-            <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/thread-title:opacity-100 group-focus-visible/thread-title:opacity-100 group-data-popup-open/thread-title:opacity-100" />
-          </MenuTrigger>
-          <MenuPopup align="start">
-            <MenuItem onClick={() => copy(t.id, "Thread ID")}>
-              <HashIcon /> Copy thread ID
-            </MenuItem>
-            <MenuItem onClick={() => copy(window.location.href, "Link")}>
-              <LinkIcon /> Copy link
-            </MenuItem>
-            {onRename && (
-              <>
-                <MenuSeparator />
-                <MenuItem onClick={startRename}>
-                  <PencilIcon /> Rename thread
-                </MenuItem>
-              </>
-            )}
-            {onFork && (
-              <>
-                <MenuSeparator />
-                <MenuItem onClick={onFork}>
-                  <GitForkIcon /> Fork from latest
-                </MenuItem>
-              </>
-            )}
-            {onArchive && (
-              <>
-                <MenuSeparator />
-                <MenuItem disabled={busy(t.status)} onClick={() => setArchiving(true)}>
-                  <ArchiveIcon /> Archive thread
-                </MenuItem>
-              </>
-            )}
-            {!onArchive && <MenuSeparator />}
-            <MenuItem variant="destructive" onClick={() => setDeleting(true)}>
-              <Trash2Icon /> Delete thread
-            </MenuItem>
-          </MenuPopup>
-        </Menu>
-      )}
-      {onArchive && (
-        <ConfirmDialog
-          open={archiving}
-          onOpenChange={setArchiving}
-          title="Archive this thread?"
-          description="Its machines are detached and stopped."
-          action="Archive"
-          onConfirm={onArchive}
-        />
-      )}
-      <DeleteThreadDialog thread={t} open={deleting} onOpenChange={setDeleting} />
-    </nav>
   );
 }
 

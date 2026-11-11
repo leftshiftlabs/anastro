@@ -23,7 +23,7 @@ afterEach(() => {
   clearSelection();
 });
 
-test("the menu is T3 Code's: find, pin, settle, snooze, rename, unread, auto-settle, copy, archive, delete", () => {
+test("the menu is T3 Code's: find, pin, settle, snooze, rename, regenerate, unread, auto-settle, copy, archive, delete", () => {
   const items = threadActionItems({ thread: t(), now: NOW, days: 7, canFind: true });
   expect(items.map((i) => i.label)).toEqual([
     "Find in thread",
@@ -31,6 +31,7 @@ test("the menu is T3 Code's: find, pin, settle, snooze, rename, unread, auto-set
     "Settle thread",
     "Snooze",
     "Rename thread",
+    "Regenerate title",
     "Mark unread",
     "Auto-settle",
     "Copy",
@@ -38,7 +39,7 @@ test("the menu is T3 Code's: find, pin, settle, snooze, rename, unread, auto-set
     "Delete thread",
   ]);
   expect(items.find((i) => i.id === "snooze")?.children?.at(-1)?.label).toBe("Custom…");
-  expect(items.find((i) => i.id === "copy")?.children?.map((c) => c.label)).toEqual(["Link", "Thread ID"]);
+  expect(items.find((i) => i.id === "copy")?.children?.map((c) => c.label)).toEqual(["Link", "Thread", "Thread ID"]);
   // What it is, it undoes.
   const other = threadActionItems({
     thread: t({ pinned: true, settled_at: NOW.toISOString(), snoozed_until: "2026-11-11T09:00:00Z", status: "running" }),
