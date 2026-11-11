@@ -26,6 +26,7 @@ struct Fake {
     calls: Vec<(String, Value)>,
     threads: HashMap<Uuid, Value>,
     pending: Vec<Value>,
+    questions: Vec<Value>,
     queued: Vec<Value>,
 }
 
@@ -92,6 +93,10 @@ async fn sidecar(fake: Shared) -> String {
                     Some(_) => {
                         let mut s = state_of(id, 1, &f.pending);
                         s["queued"] = json!(f.queued);
+                        if !f.questions.is_empty() {
+                            s["status"] = json!("waiting");
+                            s["pending_questions"] = json!(f.questions);
+                        }
                         Ok(Json(s))
                     }
                     None => Err((
@@ -135,6 +140,32 @@ async fn sidecar(fake: Shared) -> String {
                     a["status"] = b["decision"].clone();
                     a["decided_by"] = b["decided_by"].clone();
                     Json(a)
+                },
+            ),
+        )
+        .route(
+            "/threads/{id}/questions/{question}",
+            post(
+                |State(f): State<Shared>,
+                 Path((_, question)): Path<(Uuid, String)>,
+                 Json(b): Json<Value>| async move {
+                    record(&f, "answer", b.clone());
+                    let mut f = f.lock().unwrap();
+                    let Some(at) = f.questions.iter().position(|q| q["id"] == question) else {
+                        return Err((
+                            StatusCode::CONFLICT,
+                            Json(json!({"title": "Conflict", "status": 409, "detail": "already answered"})),
+                        ));
+                    };
+                    let mut q = f.questions.remove(at);
+                    if b["dismiss"] == true {
+                        q["status"] = json!("dismissed");
+                    } else {
+                        q["status"] = json!("answered");
+                        q["answers"] = b["answers"].clone();
+                    }
+                    q["answered_by"] = b["answered_by"].clone();
+                    Ok(Json(q))
                 },
             ),
         )
@@ -552,6 +583,17 @@ async fn a_thread_token_acts_for_the_thread_and_no_further(pool: PgPool) {
         api.call(Method::POST, &decide, token.clone(), Some(approve.clone()))
             .await
             .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        api.call(
+            Method::POST,
+            &format!("/v1/threads/{id}/questions/q1"),
+            token.clone(),
+            Some(json!({ "dismiss": true }))
+        )
+        .await
+        .0,
         StatusCode::FORBIDDEN
     );
     assert_eq!(
@@ -1191,4 +1233,110 @@ async fn editors_switch_a_threads_access_mode(pool: PgPool) {
     assert_eq!(event["by"], json!(alice_id));
     assert_eq!(event["access"], "full");
     assert_eq!(event["previous"], "supervised");
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn editors_answer_the_agents_questions_or_dismiss_them(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (vic, vic_id) = person(&pool, "vic").await;
+    let p = project(&pool, &[(alice_id, "editor"), (vic_id, "viewer")]).await;
+    let (_, body) = api
+        .call(
+            Method::POST,
+            "/v1/threads",
+            alice.clone(),
+            Some(json!({ "project": p })),
+        )
+        .await;
+    let id = body["thread"]["id"].as_str().unwrap().to_owned();
+    let question = |qid: &str| {
+        json!({
+            "id": qid, "call_id": "c1", "status": "pending", "requested_at": 1,
+            "questions": [
+                {
+                    "header": "Database", "question": "Which database?", "multi_select": false,
+                    "options": [{ "label": "Postgres", "description": "What the cluster runs" }, { "label": "SQLite" }],
+                },
+                {
+                    "header": "Features", "question": "Which features?", "multi_select": true,
+                    "options": [{ "label": "Search" }, { "label": "Export" }],
+                },
+            ],
+        })
+    };
+    api.fake.lock().unwrap().questions.push(question("q1"));
+
+    let (status, got) = api
+        .call(Method::GET, &format!("/v1/threads/{id}"), vic.clone(), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(got["thread"]["status"], "waiting");
+    assert_eq!(got["pending_questions"][0]["id"], "q1");
+    assert_eq!(
+        got["pending_questions"][0]["questions"][0]["options"][0]["description"],
+        "What the cluster runs"
+    );
+
+    let path = format!("/v1/threads/{id}/questions/q1");
+    let answers = json!({ "answers": [["Postgres"], ["Search", "Only for admins"]] });
+    // Viewers watch; editors answer.
+    assert_eq!(
+        api.call(Method::POST, &path, vic.clone(), Some(answers.clone()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        api.call(Method::POST, &path, alice.clone(), Some(json!({})))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, got) = api
+        .call(Method::POST, &path, alice.clone(), Some(answers.clone()))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["status"], "answered");
+    assert_eq!(got["answers"], answers["answers"]);
+    assert_eq!(got["answered_by"], format!("user:{alice_id}"));
+    assert_eq!(
+        api.calls("answer")[0],
+        json!({ "answers": answers["answers"], "answered_by": format!("user:{alice_id}") })
+    );
+    // Once answered, it's answered.
+    assert_eq!(
+        api.call(Method::POST, &path, alice.clone(), Some(answers))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+
+    // Dismissing answers it with `dismissed`.
+    api.fake.lock().unwrap().questions.push(question("q2"));
+    let (status, got) = api
+        .call(
+            Method::POST,
+            &format!("/v1/threads/{id}/questions/q2"),
+            alice.clone(),
+            Some(json!({ "dismiss": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["status"], "dismissed");
+    assert_eq!(
+        api.calls("answer")[2],
+        json!({ "dismiss": true, "answered_by": format!("user:{alice_id}") })
+    );
+
+    let (answered,): (i64,) = sqlx::query_as(
+        "select count(*) from core.events where type = 'audit.request' \
+         and payload->>'action' = 'answer_question' and payload->>'decision' = 'allow' \
+         and subject = $1",
+    )
+    .bind(format!("user:{alice_id}"))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(answered, 4);
 }

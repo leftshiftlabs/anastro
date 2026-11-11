@@ -21,7 +21,7 @@ pub enum ThreadStatus {
     Starting,
     Idle,
     Running,
-    /// Paused on an approval.
+    /// Paused on an approval, or on a question for a person.
     Waiting,
     /// The last run ended without an answer; `/retry` continues it.
     Failed,
@@ -54,6 +54,8 @@ pub struct ThreadDetail {
     /// The Pi conversation that is the thread's current branch.
     pub conversation_id: Option<i64>,
     pub pending_approvals: Vec<Approval>,
+    /// Questions the agent waits on a person to answer, oldest first (§14.6).
+    pub pending_questions: Vec<Question>,
     /// Branches rollbacks left behind, oldest first (§14.7).
     pub branches: Vec<Branch>,
     /// Why the last run ended without an answer.
@@ -134,6 +136,59 @@ pub struct Approval {
     /// Milliseconds since the epoch.
     pub requested_at: i64,
     pub decided_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionStatus {
+    Pending,
+    Answered,
+    /// A person closed it without answering; the agent goes on without.
+    Dismissed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct QuestionOption {
+    pub label: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct QuestionItem {
+    /// A short label, e.g. `Auth method`.
+    pub header: String,
+    pub question: String,
+    pub options: Vec<QuestionOption>,
+    /// More than one option may be picked.
+    pub multi_select: bool,
+}
+
+/// What the agent asks a person with `user_ask` (§14.6): one to four
+/// questions, each with options, answered together.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Question {
+    pub id: String,
+    pub questions: Vec<QuestionItem>,
+    pub status: QuestionStatus,
+    /// Per question, in order: the option labels picked and the person's own
+    /// answer, if any.
+    pub answers: Option<Vec<Vec<String>>>,
+    /// Milliseconds since the epoch.
+    pub requested_at: i64,
+    pub answered_by: Option<String>,
+}
+
+/// Answers to a pending question, or its dismissal.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct AnswerQuestion {
+    /// Per question, in order: the labels of the options picked, and the
+    /// person's own answer if they wrote one. At least one each; one for a
+    /// question that isn't `multi_select`.
+    #[serde(default)]
+    pub answers: Vec<Vec<String>>,
+    /// Answer it with `dismissed` instead: the agent goes on without.
+    #[serde(default)]
+    pub dismiss: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

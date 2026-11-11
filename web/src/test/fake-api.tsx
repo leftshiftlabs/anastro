@@ -152,6 +152,7 @@ export function thread(over: Partial<ThreadDetail["thread"]> = {}, detail: Parti
     },
     conversation_id: 1,
     pending_approvals: [],
+    pending_questions: [],
     branches: [],
     run_failure: null,
     queued: [],

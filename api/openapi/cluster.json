@@ -9334,6 +9334,100 @@
         ]
       }
     },
+    "/v1/threads/{id}/questions/{question}": {
+      "post": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "Answer the agent's pending question (§14.6): an answer per question, or\n`dismiss` to answer it with `dismissed`. A person with at least `editor`\non the project answers, never a thread (§18.6); the agent goes on with\nthe answers.",
+        "operationId": "answer_question",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "question",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnswerQuestion"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Question"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "An answer is missing, or a question that takes one has more",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Already answered or dismissed, or no longer waiting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
     "/v1/threads/{id}/queue/{queued}": {
       "delete": {
         "tags": [
@@ -10037,6 +10131,26 @@
           },
           "write": {
             "type": "boolean"
+          }
+        }
+      },
+      "AnswerQuestion": {
+        "type": "object",
+        "description": "Answers to a pending question, or its dismissal.",
+        "properties": {
+          "answers": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "description": "Per question, in order: the labels of the options picked, and the\nperson's own answer if they wrote one. At least one each; one for a\nquestion that isn't `multi_select`."
+          },
+          "dismiss": {
+            "type": "boolean",
+            "description": "Answer it with `dismissed` instead: the agent goes on without."
           }
         }
       },
@@ -13873,6 +13987,107 @@
           }
         }
       },
+      "Question": {
+        "type": "object",
+        "description": "What the agent asks a person with `user_ask` (§14.6): one to four\nquestions, each with options, answered together.",
+        "required": [
+          "id",
+          "questions",
+          "status",
+          "requested_at"
+        ],
+        "properties": {
+          "answered_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "answers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "description": "Per question, in order: the option labels picked and the person's own\nanswer, if any."
+          },
+          "id": {
+            "type": "string"
+          },
+          "questions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuestionItem"
+            }
+          },
+          "requested_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Milliseconds since the epoch."
+          },
+          "status": {
+            "$ref": "#/components/schemas/QuestionStatus"
+          }
+        }
+      },
+      "QuestionItem": {
+        "type": "object",
+        "required": [
+          "header",
+          "question",
+          "options",
+          "multi_select"
+        ],
+        "properties": {
+          "header": {
+            "type": "string",
+            "description": "A short label, e.g. `Auth method`."
+          },
+          "multi_select": {
+            "type": "boolean",
+            "description": "More than one option may be picked."
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuestionOption"
+            }
+          },
+          "question": {
+            "type": "string"
+          }
+        }
+      },
+      "QuestionOption": {
+        "type": "object",
+        "required": [
+          "label"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "type": "string"
+          }
+        }
+      },
+      "QuestionStatus": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "answered",
+          "dismissed"
+        ]
+      },
       "QueuedMessage": {
         "type": "object",
         "required": [
@@ -14779,6 +14994,7 @@
         "required": [
           "thread",
           "pending_approvals",
+          "pending_questions",
           "branches",
           "queued"
         ],
@@ -14803,6 +15019,13 @@
             "items": {
               "$ref": "#/components/schemas/Approval"
             }
+          },
+          "pending_questions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Question"
+            },
+            "description": "Questions the agent waits on a person to answer, oldest first (§14.6)."
           },
           "queued": {
             "type": "array",

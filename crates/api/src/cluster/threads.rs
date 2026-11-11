@@ -10,10 +10,11 @@
 use anastro_agents_client as agents;
 use anastro_api_types::Problem;
 use anastro_api_types::threads::{
-    Approval, ApprovalStatus, Attachment, AttachmentName, Branch, CreateThread, DecideApproval,
-    Decision, EditQueued, Fork, Forked, MachineAction, MachineAtEntry, QueuedMessage, Rollback,
-    RolledBack, SendMessage, Steer, SteerMode, Submitted, Thread, ThreadAccess, ThreadDefaults,
-    ThreadDetail, ThreadEntries, ThreadEntry, ThreadStatus, ThreadToken, UpdateThread,
+    AnswerQuestion, Approval, ApprovalStatus, Attachment, AttachmentName, Branch, CreateThread,
+    DecideApproval, Decision, EditQueued, Fork, Forked, MachineAction, MachineAtEntry, Question,
+    QuestionItem, QuestionOption, QuestionStatus, QueuedMessage, Rollback, RolledBack, SendMessage,
+    Steer, SteerMode, Submitted, Thread, ThreadAccess, ThreadDefaults, ThreadDetail, ThreadEntries,
+    ThreadEntry, ThreadStatus, ThreadToken, UpdateThread,
 };
 use anastro_db::machines as db_machines;
 use anastro_db::threads::{self as db_threads, NewThread};
@@ -45,6 +46,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(withdraw_queued, edit_queued))
         .routes(routes!(steer_queued))
         .routes(routes!(decide_approval))
+        .routes(routes!(answer_question))
         .routes(routes!(rollback_thread))
         .routes(routes!(fork_thread))
         .routes(routes!(abort_thread))
@@ -316,6 +318,37 @@ fn approval(a: agents::Approval) -> Approval {
     }
 }
 
+fn question(q: agents::Question) -> Question {
+    Question {
+        id: q.id,
+        questions: q
+            .questions
+            .into_iter()
+            .map(|i| QuestionItem {
+                header: i.header,
+                question: i.question,
+                options: i
+                    .options
+                    .into_iter()
+                    .map(|o| QuestionOption {
+                        label: o.label,
+                        description: o.description,
+                    })
+                    .collect(),
+                multi_select: i.multi_select,
+            })
+            .collect(),
+        status: match q.status {
+            agents::QuestionStatus::Pending => QuestionStatus::Pending,
+            agents::QuestionStatus::Answered => QuestionStatus::Answered,
+            agents::QuestionStatus::Dismissed => QuestionStatus::Dismissed,
+        },
+        answers: q.answers,
+        requested_at: q.requested_at,
+        answered_by: q.answered_by,
+    }
+}
+
 fn live_status(s: agents::ThreadStateStatus) -> &'static str {
     match s {
         agents::ThreadStateStatus::Idle => "idle",
@@ -332,6 +365,7 @@ fn detail(t: &db_threads::Thread, s: Option<agents::ThreadState>) -> ThreadDetai
             thread: thread(t, Some(live_status(s.status))),
             conversation_id: Some(s.conversation_id),
             pending_approvals: s.pending_approvals.into_iter().map(approval).collect(),
+            pending_questions: s.pending_questions.into_iter().map(question).collect(),
             branches: s
                 .branches
                 .into_iter()
@@ -347,6 +381,7 @@ fn detail(t: &db_threads::Thread, s: Option<agents::ThreadState>) -> ThreadDetai
             thread: thread(t, None),
             conversation_id: t.conversation_id,
             pending_approvals: Vec::new(),
+            pending_questions: Vec::new(),
             branches: Vec::new(),
             run_failure: None,
             queued: Vec::new(),
@@ -1037,6 +1072,58 @@ async fn decide_approval(
         .await
         .map_err(from_agents)?;
     Ok(Json(approval(a)))
+}
+
+/// Answer the agent's pending question (§14.6): an answer per question, or
+/// `dismiss` to answer it with `dismissed`. A person with at least `editor`
+/// on the project answers, never a thread (§18.6); the agent goes on with
+/// the answers.
+#[utoipa::path(
+    post,
+    path = "/v1/threads/{id}/questions/{question}",
+    tag = "threads",
+    operation_id = "answer_question",
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
+    params(("id" = Uuid, Path), ("question" = String, Path)),
+    request_body = AnswerQuestion,
+    responses(
+        (status = 200, body = Question),
+        (status = 400, description = "An answer is missing, or a question that takes one has more", body = Problem),
+        (status = 403, body = Problem),
+        (status = 404, body = Problem),
+        (status = 409, description = "Already answered or dismissed, or no longer waiting", body = Problem),
+    )
+)]
+async fn answer_question(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path((id, question_id)): Path<(Uuid, String)>,
+    Json(req): Json<AnswerQuestion>,
+) -> Result<Json<Question>, ApiError> {
+    let (_, user) = thread_for(&state, &principal, id).await?;
+    if !req.dismiss && req.answers.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "answers, or dismiss",
+        ));
+    }
+    let q = sidecar(&state)?
+        .client
+        .answer(
+            &id,
+            &question_id,
+            &agents::AnswerQuestion {
+                answers: (!req.dismiss).then_some(req.answers),
+                dismiss: req.dismiss.then_some(true),
+                answered_by: format!("user:{user}"),
+            },
+        )
+        .await
+        .map_err(from_agents)?;
+    Ok(Json(question(q)))
 }
 
 /// Roll the conversation back to an entry (§14.7), and its machines with it.

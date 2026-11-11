@@ -2730,6 +2730,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/threads/{id}/questions/{question}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Answer the agent's pending question (§14.6): an answer per question, or
+         *     `dismiss` to answer it with `dismissed`. A person with at least `editor`
+         *     on the project answers, never a thread (§18.6); the agent goes on with
+         *     the answers.
+         */
+        post: operations["answer_question"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/threads/{id}/queue/{queued}": {
         parameters: {
             query?: never;
@@ -2935,6 +2957,17 @@ export interface components {
             /** @description `owner/name`. */
             repo: string;
             write?: boolean;
+        };
+        /** @description Answers to a pending question, or its dismissal. */
+        AnswerQuestion: {
+            /**
+             * @description Per question, in order: the labels of the options picked, and the
+             *     person's own answer if they wrote one. At least one each; one for a
+             *     question that isn't `multi_select`.
+             */
+            answers?: string[][];
+            /** @description Answer it with `dismissed` instead: the agent goes on without. */
+            dismiss?: boolean;
         };
         ApiToken: {
             /** Format: date-time */
@@ -4324,6 +4357,40 @@ export interface components {
             needed: components["schemas"]["SecretNeed"][];
             settings: components["schemas"]["SecretSettings"];
         };
+        /**
+         * @description What the agent asks a person with `user_ask` (§14.6): one to four
+         *     questions, each with options, answered together.
+         */
+        Question: {
+            answered_by?: string | null;
+            /**
+             * @description Per question, in order: the option labels picked and the person's own
+             *     answer, if any.
+             */
+            answers?: string[][] | null;
+            id: string;
+            questions: components["schemas"]["QuestionItem"][];
+            /**
+             * Format: int64
+             * @description Milliseconds since the epoch.
+             */
+            requested_at: number;
+            status: components["schemas"]["QuestionStatus"];
+        };
+        QuestionItem: {
+            /** @description A short label, e.g. `Auth method`. */
+            header: string;
+            /** @description More than one option may be picked. */
+            multi_select: boolean;
+            options: components["schemas"]["QuestionOption"][];
+            question: string;
+        };
+        QuestionOption: {
+            description?: string | null;
+            label: string;
+        };
+        /** @enum {string} */
+        QuestionStatus: "pending" | "answered" | "dismissed";
         QueuedMessage: {
             attachments: components["schemas"]["AttachmentName"][];
             /** Format: date-time */
@@ -4656,6 +4723,8 @@ export interface components {
              */
             conversation_id?: number | null;
             pending_approvals: components["schemas"]["Approval"][];
+            /** @description Questions the agent waits on a person to answer, oldest first (§14.6). */
+            pending_questions: components["schemas"]["Question"][];
             /**
              * @description Messages sent with `queue` that wait for the current work, oldest
              *     first (§14.6). The `queue` event says when this changes.
@@ -11019,6 +11088,66 @@ export interface operations {
             };
             /** @description Too many attachments, or one of a type the model can't take */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    answer_question: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                question: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AnswerQuestion"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Question"];
+                };
+            };
+            /** @description An answer is missing, or a question that takes one has more */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Already answered or dismissed, or no longer waiting */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

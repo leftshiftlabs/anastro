@@ -251,6 +251,7 @@ action "create_service_account_api_token",
 };
 
 action "abort_thread",
+  "answer_question",
   "archive_thread",
   "call_thread_mcp_tool",
   "decide_approval",

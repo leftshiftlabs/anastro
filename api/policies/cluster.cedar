@@ -12,6 +12,10 @@ when { (principal is User || principal is ServiceAccount) && resource has org_ad
 permit (principal, action == Action::"add_project_repo", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
+@id("answer_question:project:editor")
+permit (principal, action == Action::"answer_question", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("approve_device_login:authenticated")
 permit (principal, action == Action::"approve_device_login", resource)
 when { principal is User || principal is ServiceAccount };
