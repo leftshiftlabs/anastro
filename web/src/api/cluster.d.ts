@@ -2640,6 +2640,48 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/threads/{id}/clear": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `/clear` (§14.13): the thread's next message starts a new context. It
+         *     keeps its ID, title, settings and machines, and its log: the agent no
+         *     longer sees what came before. Only while it's idle; until the next
+         *     message, `/clear/undo` withdraws it.
+         */
+        post: operations["clear_thread"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/clear/undo": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Withdraw a pending `/clear` (§14.13): the next message goes on in the
+         *     context the thread has. A conflict once a message has started the new one.
+         */
+        post: operations["undo_clear"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/threads/{id}/compact": {
         parameters: {
             query?: never;
@@ -2710,10 +2752,13 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * A new thread from this one's log up to an entry (§14.7), acting as you.
-         *     Each machine linked at the entry is copied for it from the snapshot
-         *     linked there, as a new, stopped machine attached to it, which starts
-         *     when the new thread uses it. This thread and its machines are untouched.
+         * A new thread from this one's log up to an entry (§14.7), acting as you,
+         *     or up to its latest stable point without one. Each machine linked at the
+         *     entry is copied for it from the snapshot linked there, as a new, stopped
+         *     machine attached to it, which starts when the new thread uses it. This
+         *     thread and its machines are untouched. A side chat (§14.14) is listed
+         *     under this thread instead of the project's and deleted with it; with a
+         *     `message`, the new thread starts on it.
          */
         post: operations["fork_thread"];
         delete?: never;
@@ -2880,6 +2925,23 @@ export interface paths {
          *     was destroyed. Machines attached since are detached and spun down.
          */
         post: operations["rollback_thread"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/side-chats": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A thread's side chats (§14.14), newest first. */
+        get: operations["list_side_chats"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3480,6 +3542,11 @@ export interface components {
             detached: string[];
             /** Format: uuid */
             id: string;
+            /**
+             * @description Its side chats, deleted with it (§14.14); their machines are in
+             *     `detached` or `destroyed` too.
+             */
+            side_chats?: string[];
         };
         /** @enum {string} */
         DesiredMachineState: "running" | "stopped" | "destroyed";
@@ -3581,8 +3648,19 @@ export interface components {
             user_name?: string | null;
         };
         Fork: {
-            /** Format: int64 */
-            at_entry: number;
+            /**
+             * Format: int64
+             * @description Without one, the latest stable point: the newest entry every tool
+             *     call before has answered, so a working thread can be forked.
+             */
+            at_entry?: number | null;
+            /** @description Send this to the new thread once it's made, as `/messages` does. */
+            message?: string | null;
+            /**
+             * @description A side chat (§14.14): listed under this thread rather than in the
+             *     project's, and deleted with it. Not of a side chat.
+             */
+            side_chat?: boolean;
             title?: string | null;
         };
         Forked: {
@@ -4891,6 +4969,12 @@ export interface components {
              */
             settled_at?: string | null;
             /**
+             * Format: uuid
+             * @description The thread it's a side chat of (§14.14), forked from it at
+             *     `forked_at_entry`: listed under it, not in the project's threads.
+             */
+            side_of?: string | null;
+            /**
              * Format: date-time
              * @description Snoozed until then; once passed, it "woke" until you look at it.
              */
@@ -4918,6 +5002,11 @@ export interface components {
         ThreadDetail: {
             /** @description Branches rollbacks left behind, oldest first (§14.7). */
             branches: components["schemas"]["Branch"][];
+            /**
+             * @description A `/clear` waits for the next message, which starts a new context
+             *     (§14.13); `POST /v1/threads/{id}/clear/undo` withdraws it until then.
+             */
+            clear_pending?: boolean;
             /**
              * Format: int64
              * @description The Pi conversation that is the thread's current branch.
@@ -11205,6 +11294,82 @@ export interface operations {
             };
         };
     };
+    clear_thread: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadDetail"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Working, archived, or with nothing to clear yet */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    undo_clear: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadDetail"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No clear is pending */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     compact_thread: {
         parameters: {
             query?: never;
@@ -11349,6 +11514,23 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A side chat of a side chat or an archived thread, or nothing to fork yet */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -11782,6 +11964,35 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_side_chats: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Thread"][];
                 };
             };
             404: {

@@ -252,6 +252,7 @@ async fn thread_in(db: &Db, project: Uuid, user: Uuid) -> Uuid {
             access: "full",
             model: None,
             forked_from: None,
+            side_of: None,
         },
     )
     .await

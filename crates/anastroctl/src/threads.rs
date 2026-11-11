@@ -102,6 +102,23 @@ pub enum ThreadCmd {
         #[arg(long)]
         title: Option<String>,
     },
+    /// Ask a side question (T3 Code's `/side`): a side chat forked from the
+    /// thread's latest stable point, listed under it, while it keeps working.
+    Side {
+        thread: Uuid,
+        question: String,
+    },
+    /// The thread's side chats, newest first.
+    SideChats {
+        thread: Uuid,
+    },
+    /// Start a new context with the next message; the log stays.
+    Clear {
+        thread: Uuid,
+        /// Withdraw a clear no message has taken yet.
+        #[arg(long)]
+        undo: bool,
+    },
     /// Decide on a pending approval.
     Approve {
         thread: Uuid,
@@ -415,6 +432,12 @@ pub async fn run(session: &Session, cmd: ThreadCmd) -> anyhow::Result<ExitCode> 
             if let (Some(from), Some(at)) = (t.forked_from, t.forked_at_entry) {
                 println!("forked from  {from} at entry {at}");
             }
+            if let Some(parent) = t.side_of {
+                println!("side chat of {parent}");
+            }
+            if d.clear_pending {
+                println!("clear        pending: the next message starts a new context");
+            }
             if let Some(c) = d.conversation_id {
                 println!("conversation {c}");
             }
@@ -617,6 +640,62 @@ pub async fn run(session: &Session, cmd: ThreadCmd) -> anyhow::Result<ExitCode> 
             );
             print_machines(&f.machines);
         }
+        ThreadCmd::Side { thread, question } => {
+            let f: Forked = session
+                .call(
+                    None,
+                    Method::POST,
+                    &format!("/v1/threads/{thread}/fork"),
+                    Some(&json!({ "side_chat": true, "message": question })),
+                )
+                .await?;
+            println!(
+                "{} ({}) at entry {}",
+                f.thread.thread.id,
+                status(f.thread.thread.status),
+                f.thread.thread.forked_at_entry.unwrap_or_default()
+            );
+            print_machines(&f.machines);
+        }
+        ThreadCmd::SideChats { thread } => {
+            let list: Vec<Thread> = session
+                .call(
+                    None,
+                    Method::GET,
+                    &format!("/v1/threads/{thread}/side-chats"),
+                    None,
+                )
+                .await?;
+            println!("{:<36} {:<9} {:<20} TITLE", "ID", "STATUS", "CREATED");
+            for t in list {
+                println!(
+                    "{:<36} {:<9} {:<20} {}",
+                    t.id,
+                    status(t.status),
+                    t.created_at.format(&Rfc3339)?,
+                    t.title
+                );
+            }
+        }
+        ThreadCmd::Clear { thread, undo } => {
+            let path = if undo { "clear/undo" } else { "clear" };
+            let d: ThreadDetail = session
+                .call(
+                    None,
+                    Method::POST,
+                    &format!("/v1/threads/{thread}/{path}"),
+                    None,
+                )
+                .await?;
+            println!(
+                "{}",
+                if d.clear_pending {
+                    "cleared: the next message starts a new context"
+                } else {
+                    "the next message goes on in the current context"
+                }
+            );
+        }
         ThreadCmd::Approve {
             thread,
             approval,
@@ -655,6 +734,9 @@ pub async fn run(session: &Session, cmd: ThreadCmd) -> anyhow::Result<ExitCode> 
                 )
                 .await?;
             println!("deleted {}", d.id);
+            for t in d.side_chats {
+                println!("side chat {t} deleted");
+            }
             for m in d.detached {
                 println!("{m} detached");
             }

@@ -30,6 +30,8 @@ struct Fake {
     queued: Vec<Value>,
     /// The task list every thread has.
     todos: Option<Value>,
+    /// Threads a `/clear` waits on.
+    cleared: std::collections::HashSet<Uuid>,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -68,6 +70,7 @@ fn state_of(thread: Uuid, conversation: i64, pending: &[Value]) -> Value {
         "pending_questions": [],
         "branches": [],
         "queued": [],
+        "clear_pending": false,
     })
 }
 
@@ -102,6 +105,7 @@ async fn sidecar(fake: Shared) -> String {
                         if let Some(todos) = &f.todos {
                             s["todos"] = todos.clone();
                         }
+                        s["clear_pending"] = json!(f.cleared.contains(&id));
                         Ok(Json(s))
                     }
                     None => Err((
@@ -212,7 +216,33 @@ async fn sidecar(fake: Shared) -> String {
             post(|State(f): State<Shared>, Json(b): Json<Value>| async move {
                 record(&f, "fork", b.clone());
                 let id: Uuid = b["thread_id"].as_str().unwrap().parse().unwrap();
-                Json(state_of(id, 40, &[]))
+                let mut s = state_of(id, 40, &[]);
+                f.lock().unwrap().threads.insert(id, s.clone());
+                s["at_entry"] = if b["at_entry"].is_null() { json!(25) } else { b["at_entry"].clone() };
+                Json(s)
+            }),
+        )
+        .route(
+            "/threads/{id}/clear",
+            post(|State(f): State<Shared>, Path(id): Path<Uuid>| async move {
+                record(&f, "clear", json!(id));
+                f.lock().unwrap().cleared.insert(id);
+                let mut s = state_of(id, 1, &[]);
+                s["clear_pending"] = json!(true);
+                Json(s)
+            }),
+        )
+        .route(
+            "/threads/{id}/clear/undo",
+            post(|State(f): State<Shared>, Path(id): Path<Uuid>| async move {
+                record(&f, "undo_clear", json!(id));
+                if !f.lock().unwrap().cleared.remove(&id) {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        Json(json!({"title": "Conflict", "status": 409, "detail": "no clear is pending"})),
+                    ));
+                }
+                Ok(Json(state_of(id, 1, &[])))
             }),
         )
         .route(
@@ -2008,4 +2038,189 @@ async fn editors_take_threads_out_of_the_archive(pool: PgPool) {
     assert_eq!(api.calls("unarchive").len(), 1);
     let (_, list) = api.call(Method::GET, &archived, alice, None).await;
     assert_eq!(list, json!([]));
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn editors_clear_a_threads_context_and_undo_it(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (vic, vic_id) = person(&pool, "vic").await;
+    let p = project(&pool, &[(alice_id, "editor"), (vic_id, "viewer")]).await;
+    let (_, body) = api
+        .call(
+            Method::POST,
+            "/v1/threads",
+            alice.clone(),
+            Some(json!({ "project": p, "title": "Long one", "message": "go" })),
+        )
+        .await;
+    let id = body["thread"]["id"].as_str().unwrap().to_owned();
+    let clear = format!("/v1/threads/{id}/clear");
+    let undo = format!("/v1/threads/{id}/clear/undo");
+
+    assert_eq!(
+        api.call(Method::POST, &clear, vic.clone(), None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, cleared) = api.call(Method::POST, &clear, alice.clone(), None).await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert_eq!(cleared["clear_pending"], true);
+    assert_eq!(cleared["thread"]["title"], "Long one");
+    let (_, shown) = api
+        .call(Method::GET, &format!("/v1/threads/{id}"), vic.clone(), None)
+        .await;
+    assert_eq!(shown["clear_pending"], true);
+
+    assert_eq!(
+        api.call(Method::POST, &undo, vic.clone(), None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, undone) = api.call(Method::POST, &undo, alice.clone(), None).await;
+    assert_eq!(status, StatusCode::OK, "{undone}");
+    assert_eq!(undone["clear_pending"], false);
+    let (status, again) = api.call(Method::POST, &undo, alice.clone(), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{again}");
+    assert_eq!(api.calls("clear").len(), 1);
+    assert_eq!(api.calls("undo_clear").len(), 2);
+
+    let audited: Vec<(String, String)> = sqlx::query_as(
+        "select payload->>'action', payload->>'decision' from core.events where type = 'audit.request' \
+         and payload->>'action' in ('clear_thread', 'undo_clear') order by id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let denied = |a: &str| (a.to_owned(), "deny".to_owned());
+    let allowed = |a: &str| (a.to_owned(), "allow".to_owned());
+    assert_eq!(
+        audited,
+        [
+            denied("clear_thread"),
+            allowed("clear_thread"),
+            denied("undo_clear"),
+            allowed("undo_clear"),
+            allowed("undo_clear"),
+        ]
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn side_chats_are_listed_under_their_thread_and_deleted_with_it(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (vic, vic_id) = person(&pool, "vic").await;
+    let p = project(&pool, &[(alice_id, "editor"), (vic_id, "viewer")]).await;
+    let (_, body) = api
+        .call(
+            Method::POST,
+            "/v1/threads",
+            alice.clone(),
+            Some(json!({ "project": p, "title": "Refactor auth", "access": "full", "message": "go" })),
+        )
+        .await;
+    let parent = body["thread"]["id"].as_str().unwrap().to_owned();
+    let fork = format!("/v1/threads/{parent}/fork");
+    let ask = json!({ "side_chat": true, "message": "What does the token cache do?\nIn short." });
+
+    assert_eq!(
+        api.call(Method::POST, &fork, vic.clone(), Some(ask.clone()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, side) = api
+        .call(Method::POST, &fork, alice.clone(), Some(ask))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{side}");
+    let t = &side["thread"]["thread"];
+    let side_id = t["id"].as_str().unwrap().to_owned();
+    assert_eq!(t["side_of"], json!(parent));
+    assert_eq!(t["forked_from"], json!(parent));
+    assert_eq!(t["access"], "full");
+    assert_eq!(t["title"], "What does the token cache do?");
+    // The sidecar picked the entry: the parent's latest stable point.
+    assert!(api.calls("fork")[0]["at_entry"].is_null());
+    assert_eq!(t["forked_at_entry"], 25);
+    let sent = api.calls("submit");
+    let asked = sent.last().unwrap();
+    assert_eq!(asked["message"], "What does the token cache do?\nIn short.");
+    assert_eq!(asked["mode"], "queue");
+    assert_eq!(asked["request_id"], format!("fork:{side_id}"));
+
+    // Listed under the thread, not in the project's list.
+    let (_, list) = api
+        .call(
+            Method::GET,
+            &format!("/v1/threads?project={p}"),
+            vic.clone(),
+            None,
+        )
+        .await;
+    let ids: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [parent.as_str()]);
+    let (status, sides) = api
+        .call(
+            Method::GET,
+            &format!("/v1/threads/{parent}/side-chats"),
+            vic.clone(),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sides}");
+    assert_eq!(sides.as_array().unwrap().len(), 1);
+    assert_eq!(sides[0]["id"], json!(side_id));
+
+    // A side chat doesn't start its own, but can be forked as any thread is.
+    let (status, nested) = api
+        .call(
+            Method::POST,
+            &format!("/v1/threads/{side_id}/fork"),
+            alice.clone(),
+            Some(json!({ "side_chat": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{nested}");
+    let (_, plain) = api
+        .call(
+            Method::POST,
+            &fork,
+            alice.clone(),
+            Some(json!({ "side_chat": true })),
+        )
+        .await;
+    assert_eq!(plain["thread"]["thread"]["title"], "Side chat");
+
+    let (status, deleted) = api
+        .call(
+            Method::DELETE,
+            &format!("/v1/threads/{parent}"),
+            alice.clone(),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted["side_chats"].as_array().unwrap().len(), 2);
+    assert!(
+        deleted["side_chats"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(side_id))
+    );
+    assert_eq!(api.calls("delete").len(), 3);
+    assert_eq!(
+        api.call(
+            Method::GET,
+            &format!("/v1/threads/{side_id}"),
+            alice.clone(),
+            None
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
 }

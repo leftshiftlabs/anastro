@@ -556,6 +556,85 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect(await kinds(h, thread)).toEqual(["pi.user", "pi.assistant"]);
   });
 
+  it("starts a new context with the message after a clear, which can be undone until then", async () => {
+    const thread = crypto.randomUUID();
+    const seen: string[][] = [];
+    const answer = (text: string): FauxResponseStep => (ctx) => {
+      seen.push(ctx.messages.filter((m) => m.role === "user").map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))));
+      return fauxAssistantMessage(text);
+    };
+    const h = host(new FakeAnastrod(), new Map([[thread, [answer("one"), answer("two"), answer("three")]]]));
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full" });
+    await expect(h.clear(thread)).rejects.toMatchObject({ status: 409 });
+    await h.submit(thread, { message: "first", mode: "queue" });
+    await until(async () => ((await kinds(h, thread)).length === 2 ? true : undefined), "the first answer");
+    await settled(h, thread);
+
+    expect((await h.clear(thread)).clear_pending).toBe(true);
+    expect((await h.state(thread)).clear_pending).toBe(true);
+    expect((await h.undoClear(thread)).clear_pending).toBe(false);
+    await expect(h.undoClear(thread)).rejects.toMatchObject({ status: 409 });
+    await h.submit(thread, { message: "second", mode: "queue" });
+    await until(async () => ((await kinds(h, thread)).length === 4 ? true : undefined), "the second answer");
+    await settled(h, thread);
+    expect(seen[1]).toHaveLength(2);
+
+    await h.clear(thread);
+    await h.submit(thread, { message: "third", mode: "queue" });
+    await until(async () => ((await kinds(h, thread)).length === 7 ? true : undefined), "the answer in the new context");
+    const after = await settled(h, thread);
+    expect(after.clear_pending).toBe(false);
+    expect((await kinds(h, thread)).slice(-3)).toEqual(["pi.reset", "pi.user", "pi.assistant"]);
+    expect(seen[2]).toEqual([expect.stringContaining("third")]);
+    await expect(h.undoClear(thread)).rejects.toMatchObject({ status: 409 });
+  });
+
+  it("refuses a clear while the thread works", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const box = { id: crypto.randomUUID(), name: "box", project: PROJECT, state: "running", thread };
+    fake.machines.set(box.id, box);
+    const h = host(
+      fake,
+      new Map([[thread, [fauxAssistantMessage(fauxToolCall("bash", { machine: box.id, command: "make" }), { stopReason: "toolUse" }), fauxAssistantMessage("built")]]]),
+    );
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "supervised", message: "build" });
+    await until(async () => ((await h.state(thread)).status === "waiting" ? true : undefined), "an approval");
+    await expect(h.clear(thread)).rejects.toMatchObject({ status: 409 });
+    expect((await h.state(thread)).clear_pending).toBe(false);
+  });
+
+  it("forks a side chat at the latest stable point while the parent waits on a tool call", async () => {
+    const thread = crypto.randomUUID();
+    const side = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const box = { id: crypto.randomUUID(), name: "box", project: PROJECT, state: "running", thread };
+    fake.machines.set(box.id, box);
+    const h = host(
+      fake,
+      new Map([
+        [thread, [fauxAssistantMessage(fauxToolCall("bash", { machine: box.id, command: "make" }), { stopReason: "toolUse" }), fauxAssistantMessage("built")]],
+        [side, [fauxAssistantMessage("it builds the project")]],
+      ]),
+    );
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "supervised", message: "build it" });
+    await until(async () => ((await h.state(thread)).status === "waiting" ? true : undefined), "an approval");
+    const all = (await h.entries(thread, { limit: 50 })).entries.map((e) => e.entry);
+    const call = all.find((e) => e.kind === "pi.assistant")!;
+    const before = Math.max(...all.filter((e) => e.id < call.id).map((e) => e.id));
+
+    // The answer that called `bash` has no result yet: the fork stops before it.
+    const forked = await h.fork(thread, { thread_id: side });
+    expect(forked.at_entry).toBe(before);
+    expect((await h.fork(thread, { thread_id: side })).at_entry).toBe(before);
+    await h.submit(side, { message: "what does make do here?", mode: "queue" });
+    await until(async () => ((await kinds(h, side)).length === 3 ? true : undefined), "the side chat's answer");
+    expect(await kinds(h, side)).toEqual(["pi.user", "pi.user", "pi.assistant"]);
+    expect((await h.state(thread)).status).toBe("waiting");
+    const [stored] = await db.sql<{ access: string }[]>`select access from pi.threads where thread_id = ${side}`;
+    expect(stored!.access).toBe("supervised");
+  });
+
   it("deletes a thread without breaking its fork, and the session with its last thread", async () => {
     const thread = crypto.randomUUID();
     const child = crypto.randomUUID();

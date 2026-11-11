@@ -47,6 +47,10 @@ pub struct Thread {
     pub status: ThreadStatus,
     pub forked_from: Option<Uuid>,
     pub forked_at_entry: Option<i64>,
+    /// The thread it's a side chat of (§14.14), forked from it at
+    /// `forked_at_entry`: listed under it, not in the project's threads.
+    #[serde(default)]
+    pub side_of: Option<Uuid>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339::option")]
@@ -176,6 +180,10 @@ pub struct ThreadDetail {
     pub usage: Option<ThreadUsage>,
     /// The agent's latest task list on this branch.
     pub todos: Option<Todos>,
+    /// A `/clear` waits for the next message, which starts a new context
+    /// (§14.13); `POST /v1/threads/{id}/clear/undo` withdraws it until then.
+    #[serde(default)]
+    pub clear_pending: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, ToSchema)]
@@ -516,12 +524,24 @@ pub struct DeletedThread {
     pub detached: Vec<Uuid>,
     /// Destroyed, as `destroy_machines` asked.
     pub destroyed: Vec<Uuid>,
+    /// Its side chats, deleted with it (§14.14); their machines are in
+    /// `detached` or `destroyed` too.
+    #[serde(default)]
+    pub side_chats: Vec<Uuid>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct Fork {
-    pub at_entry: i64,
+    /// Without one, the latest stable point: the newest entry every tool
+    /// call before has answered, so a working thread can be forked.
+    pub at_entry: Option<i64>,
     pub title: Option<String>,
+    /// A side chat (§14.14): listed under this thread rather than in the
+    /// project's, and deleted with it. Not of a side chat.
+    #[serde(default)]
+    pub side_chat: bool,
+    /// Send this to the new thread once it's made, as `/messages` does.
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

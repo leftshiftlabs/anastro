@@ -67,6 +67,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal is Thread, action == Action::"checkpoint_machine", resource)
 when { resource has project_editor && principal in resource.project_editor };
 
+@id("clear_thread:project:editor")
+permit (principal, action == Action::"clear_thread", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("cloudflare_access_sign_in:public")
 permit (principal, action == Action::"cloudflare_access_sign_in", resource);
 
@@ -487,6 +491,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"list_sessions", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("list_side_chats:project:viewer")
+permit (principal, action == Action::"list_side_chats", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
 @id("list_thread_mcp_tools:project:editor")
 permit (principal, action == Action::"list_thread_mcp_tools", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -784,6 +792,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 
 @id("uncordon_host:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"uncordon_host", resource);
+
+@id("undo_clear:project:editor")
+permit (principal, action == Action::"undo_clear", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 @id("unlink_github_installation:org:admin")
 permit (principal, action == Action::"unlink_github_installation", resource)

@@ -21,7 +21,9 @@ export type Command =
   | { op: "steer_queued"; thread: string; queued: number }
   | { op: "set_access"; thread: string; access: Parameters<Host["setAccess"]>[1] }
   | { op: "edit_queued"; thread: string; queued: number; args: Parameters<Host["editQueued"]>[2] }
-  | { op: "fork"; thread: string; args: Parameters<Host["fork"]>[1] };
+  | { op: "fork"; thread: string; args: Parameters<Host["fork"]>[1] }
+  | { op: "clear"; thread: string }
+  | { op: "undo_clear"; thread: string };
 
 const CHANNEL = "anastro_agents";
 const DONE = "anastro_agents_done";
@@ -58,6 +60,10 @@ export function run(host: Host, c: Command): Promise<unknown> {
       return host.editQueued(c.thread, c.queued, c.args);
     case "fork":
       return host.fork(c.thread, c.args);
+    case "clear":
+      return host.clear(c.thread);
+    case "undo_clear":
+      return host.undoClear(c.thread);
   }
 }
 

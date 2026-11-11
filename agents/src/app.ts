@@ -106,12 +106,17 @@ const State = z
     branches: z.array(Branch).openapi({ description: "Side branches rollbacks left, oldest first" }),
     queued: z.array(QueuedMessage).openapi({ description: "Messages waiting for the current work to finish, oldest first" }),
     todos: TodosSchema.optional(),
+    clear_pending: z.boolean().openapi({ description: "`/clear` waits for the next message, which starts a new context (§14.13)" }),
   })
   .openapi("AgentsThreadState");
 
 const RollbackState = z
   .object({ ...State.shape, previous_conversation_id: z.number().int() })
   .openapi("AgentsRollbackState");
+
+const ForkState = z
+  .object({ ...State.shape, at_entry: z.number().int().openapi({ description: "The entry the fork was made at" }) })
+  .openapi("AgentsForkState");
 
 const Effort = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]).openapi("AgentsEffort");
 
@@ -190,7 +195,11 @@ const Rollback = z
   .openapi("AgentsRollback");
 
 const Fork = z
-  .object({ at_entry: z.number().int(), thread_id: z.string().uuid(), model: z.string().optional() })
+  .object({
+    at_entry: z.number().int().optional().openapi({ description: "Without one, the latest stable point: every tool call before it answered" }),
+    thread_id: z.string().uuid(),
+    model: z.string().optional(),
+  })
   .openapi("AgentsFork");
 
 const Compact = z
@@ -360,7 +369,9 @@ const routes = {
     QuestionSchema,
   ),
   rollback: postWith("/threads/{id}/rollback", "rollback", "Roll the log back to an entry (§14.7)", ThreadId, Rollback, RollbackState),
-  fork: postWith("/threads/{id}/fork", "fork", "A new thread from this one's log up to an entry (§14.7)", ThreadId, Fork, State),
+  fork: postWith("/threads/{id}/fork", "fork", "A new thread from this one's log up to an entry (§14.7)", ThreadId, Fork, ForkState),
+  clear: post("/threads/{id}/clear", "clear", "Start a new context with the next message (§14.13); only while idle", ThreadId, State),
+  undoClear: post("/threads/{id}/clear/undo", "undo_clear", "Withdraw a pending clear; 409 once a message took it", ThreadId, State),
   setAccess: postWith(
     "/threads/{id}/access",
     "set_access",
@@ -537,11 +548,17 @@ export function createApp(host?: Host, commands?: Commands) {
     };
     return c.json({ ...stateOut(r), previous_conversation_id: r.previous_conversation_id }, 200);
   });
-  app.openapi(routes.fork, async (c) =>
-    c.json(
-      stateOut((await dispatch.dispatch({ op: "fork", thread: c.req.valid("param").id, args: c.req.valid("json") })) as ThreadState),
-      200,
-    ),
+  app.openapi(routes.fork, async (c) => {
+    const r = (await dispatch.dispatch({ op: "fork", thread: c.req.valid("param").id, args: c.req.valid("json") })) as ThreadState & {
+      at_entry: number;
+    };
+    return c.json({ ...stateOut(r), at_entry: r.at_entry }, 200);
+  });
+  app.openapi(routes.clear, async (c) =>
+    c.json(stateOut((await dispatch.dispatch({ op: "clear", thread: c.req.valid("param").id })) as ThreadState), 200),
+  );
+  app.openapi(routes.undoClear, async (c) =>
+    c.json(stateOut((await dispatch.dispatch({ op: "undo_clear", thread: c.req.valid("param").id })) as ThreadState), 200),
   );
   app.openapi(routes.setAccess, async (c) => {
     const { access } = c.req.valid("json");

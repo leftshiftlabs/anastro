@@ -59,6 +59,9 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(answer_question))
         .routes(routes!(rollback_thread))
         .routes(routes!(fork_thread))
+        .routes(routes!(side_chats))
+        .routes(routes!(clear_thread))
+        .routes(routes!(undo_clear))
         .routes(routes!(abort_thread))
         .routes(routes!(compact_thread))
         .routes(routes!(retry_thread))
@@ -361,6 +364,7 @@ fn thread(t: &db_threads::Thread, live: Option<&str>) -> Thread {
         },
         forked_from: t.forked_from,
         forked_at_entry: t.forked_at_entry,
+        side_of: t.side_of,
         created_at: t.created_at,
         archived_at: t.archived_at,
         waiting_on: match t.waiting_on.as_deref() {
@@ -510,6 +514,7 @@ fn detail(t: &db_threads::Thread, s: Option<agents::ThreadState>) -> ThreadDetai
             run_failure: s.run_failure,
             queued: s.queued.into_iter().map(queued).collect(),
             usage: None,
+            clear_pending: s.clear_pending,
         },
         None => ThreadDetail {
             thread: thread(t, None),
@@ -521,6 +526,7 @@ fn detail(t: &db_threads::Thread, s: Option<agents::ThreadState>) -> ThreadDetai
             queued: Vec::new(),
             usage: None,
             todos: None,
+            clear_pending: t.clear_pending.unwrap_or(false),
         },
     }
 }
@@ -696,6 +702,7 @@ async fn start(
             access: access_name(access),
             model: model.as_deref(),
             forked_from: None,
+            side_of: None,
         },
     )
     .await?;
@@ -1235,42 +1242,77 @@ async fn delete_thread(
     Query(q): Query<DeleteQuery>,
 ) -> Result<Json<DeletedThread>, ApiError> {
     let (t, user) = thread_for(&state, &principal, id).await?;
-    let db = db(&state)?;
+    let mut deleted = DeletedThread {
+        id,
+        detached: Vec::new(),
+        destroyed: Vec::new(),
+        side_chats: Vec::new(),
+    };
+    // Its side chats live inside it, so they go with it (§14.14).
+    for side in db_threads::side_chats(db(&state)?, id).await? {
+        remove(
+            &state,
+            &principal,
+            &side,
+            user,
+            q.destroy_machines,
+            &mut deleted,
+        )
+        .await?;
+        deleted.side_chats.push(side.id);
+    }
+    remove(
+        &state,
+        &principal,
+        &t,
+        user,
+        q.destroy_machines,
+        &mut deleted,
+    )
+    .await?;
+    Ok(Json(deleted))
+}
+
+/// Delete one thread: the sidecar first, so nothing of it runs on its
+/// machines once they're let go; then its machines; then its row.
+async fn remove(
+    state: &AppState,
+    principal: &Principal,
+    t: &db_threads::Thread,
+    user: Uuid,
+    destroy_machines: bool,
+    out: &mut DeletedThread,
+) -> Result<(), ApiError> {
+    let db = db(state)?;
     let actor = principal.subject();
-    // The sidecar first: nothing of the thread's runs on its machines once they're let go.
-    sidecar(&state)?
+    sidecar(state)?
         .client
-        .delete_thread(&id)
+        .delete_thread(&t.id)
         .await
         .map_err(from_agents)?;
     let attached = db_machines::list(
         db,
         &db_machines::Filter {
             projects: vec![t.project_id],
-            thread: Some(id),
+            thread: Some(t.id),
             ..Default::default()
         },
     )
     .await?;
-    let (mut detached, mut destroyed) = (Vec::new(), Vec::new());
     for m in attached.iter().filter(|m| m.desired_state != "destroyed") {
-        if q.destroy_machines {
+        if destroy_machines {
             if m.desired_state == "running" {
-                machines::final_checkpoint(&state, m, None).await;
+                machines::final_checkpoint(state, m, None).await;
             }
             db_machines::request(db, m.id, db_machines::Request::Destroy, &actor).await?;
-            destroyed.push(m.id);
+            out.destroyed.push(m.id);
         } else {
             db_machines::detach(db, m.id, &actor).await?;
-            detached.push(m.id);
+            out.detached.push(m.id);
         }
     }
-    db_threads::delete(db, id, user).await?;
-    Ok(Json(DeletedThread {
-        id,
-        detached,
-        destroyed,
-    }))
+    db_threads::delete(db, t.id, user).await?;
+    Ok(())
 }
 
 /// Send a message. It starts work if the thread is idle, and otherwise
@@ -1735,6 +1777,7 @@ async fn rollback_thread(
         branches: r.branches,
         queued: r.queued,
         todos: r.todos,
+        clear_pending: r.clear_pending,
     };
     Ok(Json(RolledBack {
         thread: detail(&t, Some(state)),
@@ -1744,10 +1787,13 @@ async fn rollback_thread(
     }))
 }
 
-/// A new thread from this one's log up to an entry (§14.7), acting as you.
-/// Each machine linked at the entry is copied for it from the snapshot
-/// linked there, as a new, stopped machine attached to it, which starts
-/// when the new thread uses it. This thread and its machines are untouched.
+/// A new thread from this one's log up to an entry (§14.7), acting as you,
+/// or up to its latest stable point without one. Each machine linked at the
+/// entry is copied for it from the snapshot linked there, as a new, stopped
+/// machine attached to it, which starts when the new thread uses it. This
+/// thread and its machines are untouched. A side chat (§14.14) is listed
+/// under this thread instead of the project's and deleted with it; with a
+/// `message`, the new thread starts on it.
 #[utoipa::path(
     post,
     path = "/v1/threads/{id}/fork",
@@ -1759,7 +1805,13 @@ async fn rollback_thread(
     ),
     params(("id" = Uuid, Path)),
     request_body = Fork,
-    responses((status = 201, body = Forked), (status = 400, body = Problem), (status = 404, body = Problem))
+    responses(
+        (status = 201, body = Forked),
+        (status = 400, body = Problem),
+        (status = 404, body = Problem),
+        (status = 409, description = "A side chat of a side chat or an archived thread, or nothing to fork yet", body = Problem),
+        (status = 422, body = Problem),
+    )
 )]
 async fn fork_thread(
     State(state): State<AppState>,
@@ -1769,7 +1821,24 @@ async fn fork_thread(
 ) -> Result<(StatusCode, Json<Forked>), ApiError> {
     let (source, user) = thread_for(&state, &principal, id).await?;
     let db = db(&state)?;
-    let title = req.title.unwrap_or_else(|| source.title.clone());
+    if req.side_chat && source.side_of.is_some() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "side chats can't start side chats",
+        ));
+    }
+    if req.side_chat && source.archived_at.is_some() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "the thread is archived",
+        ));
+    }
+    let message = req.message.filter(|m| !m.trim().is_empty());
+    let title = match req.title {
+        Some(t) => title(&t)?.to_owned(),
+        None if req.side_chat => side_chat_title(message.as_deref()),
+        None => source.title.clone(),
+    };
     let t = db_threads::create(
         db,
         NewThread {
@@ -1779,6 +1848,7 @@ async fn fork_thread(
             access: &source.access,
             model: source.model.as_deref(),
             forked_from: Some((id, req.at_entry)),
+            side_of: req.side_chat.then_some(id),
         },
     )
     .await?;
@@ -1800,9 +1870,14 @@ async fn fork_thread(
             return Err(from_agents(e));
         }
     };
+    let at_entry = s.at_entry;
+    if req.at_entry.is_none() {
+        db_threads::set_forked_at(db, t.id, at_entry).await?;
+    }
+    let s = fork_state(s);
     let at = match source.conversation_id {
         Some(conversation) => {
-            db_threads::machines_at(db, id, s.session_id, conversation, req.at_entry).await?
+            db_threads::machines_at(db, id, s.session_id, conversation, at_entry).await?
         }
         None => Vec::new(),
     };
@@ -1831,20 +1906,182 @@ async fn fork_thread(
             id,
             s.session_id,
             conversation,
-            req.at_entry,
+            at_entry,
             t.id,
             s.conversation_id,
             &copies,
         )
         .await?;
     }
+    let t = db_threads::get(db, t.id).await?.unwrap_or(t);
+    let mut detail = detail(&t, Some(s));
+    if let Some(text) = message {
+        let sent = submit(
+            &state,
+            t.id,
+            Message {
+                text,
+                attachments: None,
+                model: None,
+                effort: None,
+                fast: None,
+                compact: false,
+                request_id: Some(format!("fork:{}", t.id)),
+                sent_by: format!("user:{user}"),
+            },
+            SteerMode::Queue,
+        )
+        .await;
+        if let Err(e) = sent {
+            // A side chat that didn't get its question is nobody's: it goes, with the copies made for it.
+            if req.side_chat {
+                let mut gone = DeletedThread {
+                    id: t.id,
+                    detached: Vec::new(),
+                    destroyed: Vec::new(),
+                    side_chats: Vec::new(),
+                };
+                remove(&state, &principal, &t, user, true, &mut gone).await?;
+            }
+            return Err(e);
+        }
+        if let Ok(now) = sidecar(&state)?.client.thread_state(&t.id).await {
+            detail = self::detail(&t, Some(now));
+        }
+    }
     Ok((
         StatusCode::CREATED,
         Json(Forked {
-            thread: detail(&t, Some(s)),
+            thread: detail,
             machines,
         }),
     ))
+}
+
+/// A side chat's title: its question's first line, or "Side chat".
+fn side_chat_title(message: Option<&str>) -> String {
+    let line = message
+        .and_then(|m| m.lines().map(str::trim).find(|l| !l.is_empty()))
+        .unwrap_or("");
+    if line.is_empty() {
+        return "Side chat".into();
+    }
+    let mut t: String = line.chars().take(80).collect();
+    if line.chars().count() > 80 {
+        t.push('…');
+    }
+    t
+}
+
+fn fork_state(r: agents::ForkState) -> agents::ThreadState {
+    agents::ThreadState {
+        thread_id: r.thread_id,
+        session_id: r.session_id,
+        conversation_id: r.conversation_id,
+        status: match r.status {
+            agents::ForkStateStatus::Idle => agents::ThreadStateStatus::Idle,
+            agents::ForkStateStatus::Running => agents::ThreadStateStatus::Running,
+            agents::ForkStateStatus::Waiting => agents::ThreadStateStatus::Waiting,
+            agents::ForkStateStatus::Failed => agents::ThreadStateStatus::Failed,
+            agents::ForkStateStatus::Archived => agents::ThreadStateStatus::Archived,
+        },
+        run_failure: r.run_failure,
+        pending_approvals: r.pending_approvals,
+        pending_questions: r.pending_questions,
+        branches: r.branches,
+        queued: r.queued,
+        todos: r.todos,
+        clear_pending: r.clear_pending,
+    }
+}
+
+/// A thread's side chats (§14.14), newest first.
+#[utoipa::path(
+    get,
+    path = "/v1/threads/{id}/side-chats",
+    tag = "threads",
+    operation_id = "list_side_chats",
+    extensions(
+        ("x-roles" = json!(["project:viewer"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
+    params(("id" = Uuid, Path)),
+    responses((status = 200, body = Vec<Thread>), (status = 404, body = Problem))
+)]
+async fn side_chats(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<Thread>>, ApiError> {
+    thread_for(&state, &principal, id).await?;
+    let list = db_threads::side_chats(db(&state)?, id).await?;
+    Ok(Json(list.iter().map(|t| thread(t, None)).collect()))
+}
+
+/// `/clear` (§14.13): the thread's next message starts a new context. It
+/// keeps its ID, title, settings and machines, and its log: the agent no
+/// longer sees what came before. Only while it's idle; until the next
+/// message, `/clear/undo` withdraws it.
+#[utoipa::path(
+    post,
+    path = "/v1/threads/{id}/clear",
+    tag = "threads",
+    operation_id = "clear_thread",
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
+    params(("id" = Uuid, Path)),
+    responses(
+        (status = 200, body = ThreadDetail),
+        (status = 404, body = Problem),
+        (status = 409, description = "Working, archived, or with nothing to clear yet", body = Problem),
+    )
+)]
+async fn clear_thread(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ThreadDetail>, ApiError> {
+    let (t, ..) = thread_for(&state, &principal, id).await?;
+    let s = sidecar(&state)?
+        .client
+        .clear(&id)
+        .await
+        .map_err(from_agents)?;
+    Ok(Json(detail(&t, Some(s))))
+}
+
+/// Withdraw a pending `/clear` (§14.13): the next message goes on in the
+/// context the thread has. A conflict once a message has started the new one.
+#[utoipa::path(
+    post,
+    path = "/v1/threads/{id}/clear/undo",
+    tag = "threads",
+    operation_id = "undo_clear",
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
+    params(("id" = Uuid, Path)),
+    responses(
+        (status = 200, body = ThreadDetail),
+        (status = 404, body = Problem),
+        (status = 409, description = "No clear is pending", body = Problem),
+    )
+)]
+async fn undo_clear(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ThreadDetail>, ApiError> {
+    let (t, ..) = thread_for(&state, &principal, id).await?;
+    let s = sidecar(&state)?
+        .client
+        .undo_clear(&id)
+        .await
+        .map_err(from_agents)?;
+    Ok(Json(detail(&t, Some(s))))
 }
 
 /// Stop the thread's current work and withdraw what was queued.

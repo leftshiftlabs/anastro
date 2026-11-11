@@ -84,6 +84,7 @@ fn new(project_id: Uuid, user: Uuid) -> NewThread<'static> {
         access: "supervised",
         model: None,
         forked_from: None,
+        side_of: None,
     }
 }
 
@@ -185,7 +186,8 @@ async fn machines_at_an_entry_follow_the_fork_chain(pool: PgPool) {
     let child = threads::create(
         &db,
         NewThread {
-            forked_from: Some((parent.id, 20)),
+            forked_from: Some((parent.id, Some(20))),
+            side_of: None,
             ..new(p, alice)
         },
     )

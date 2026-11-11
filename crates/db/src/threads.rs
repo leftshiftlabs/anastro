@@ -71,6 +71,8 @@ pub struct Thread {
     pub model: Option<String>,
     pub forked_from: Option<Uuid>,
     pub forked_at_entry: Option<i64>,
+    /// The thread it's a side chat of (§14.14).
+    pub side_of: Option<Uuid>,
     pub created_at: OffsetDateTime,
     pub archived_at: Option<OffsetDateTime>,
     /// The sidecar's run state (`pi.threads.status`); absent until it has the thread.
@@ -87,11 +89,13 @@ pub struct Thread {
     pub last_activity_at: OffsetDateTime,
     /// The newest entry on its current branch.
     pub latest_entry: Option<i64>,
+    /// A `/clear` waits for the next message (`pi.threads.clear_pending`, §14.13).
+    pub clear_pending: Option<bool>,
 }
 
 const SELECT: &str = "select t.id, t.project_id, t.title, t.acting_as, t.created_by, t.access, t.model, \
-     t.forked_from, t.forked_at_entry, t.created_at, t.archived_at, p.status, p.session_id, p.conversation_id, \
-     p.effort, p.fast, p.waiting_on, greatest(t.created_at, p.updated_at) as last_activity_at, \
+     t.forked_from, t.forked_at_entry, t.side_of, t.created_at, t.archived_at, p.status, p.session_id, p.conversation_id, \
+     p.effort, p.fast, p.waiting_on, p.clear_pending, greatest(t.created_at, p.updated_at) as last_activity_at, \
      (select max(e.id) from pi.entries e where e.session_id = p.session_id and e.conversation_id = p.conversation_id) as latest_entry \
      from threads.threads t left join pi.threads p on p.thread_id = t.id";
 
@@ -101,7 +105,10 @@ pub struct NewThread<'a> {
     pub user: Uuid,
     pub access: &'a str,
     pub model: Option<&'a str>,
-    pub forked_from: Option<(Uuid, i64)>,
+    /// The thread it's forked from, and the entry when it's known yet.
+    pub forked_from: Option<(Uuid, Option<i64>)>,
+    /// The thread it's a side chat of (§14.14).
+    pub side_of: Option<Uuid>,
 }
 
 pub async fn create(db: &Db, new: NewThread<'_>) -> Result<Thread, sqlx::Error> {
@@ -109,8 +116,8 @@ pub async fn create(db: &Db, new: NewThread<'_>) -> Result<Thread, sqlx::Error> 
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
     sqlx::query(
-        "insert into threads.threads (id, project_id, title, acting_as, created_by, access, model, forked_from, forked_at_entry) \
-         values ($1, $2, $3, $4, $4, $5, $6, $7, $8)",
+        "insert into threads.threads (id, project_id, title, acting_as, created_by, access, model, forked_from, forked_at_entry, side_of) \
+         values ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9)",
     )
     .bind(id)
     .bind(new.project_id)
@@ -119,19 +126,36 @@ pub async fn create(db: &Db, new: NewThread<'_>) -> Result<Thread, sqlx::Error> 
     .bind(new.access)
     .bind(new.model)
     .bind(new.forked_from.map(|f| f.0))
-    .bind(new.forked_from.map(|f| f.1))
+    .bind(new.forked_from.and_then(|f| f.1))
+    .bind(new.side_of)
     .execute(&mut *tx)
     .await?;
     emit_event(
         &mut *tx,
         "thread.created",
         &format!("thread:{id}"),
-        serde_json::json!({ "project": new.project_id, "by": new.user, "forked_from": new.forked_from.map(|f| f.0) }),
+        serde_json::json!({
+            "project": new.project_id,
+            "by": new.user,
+            "forked_from": new.forked_from.map(|f| f.0),
+            "side_of": new.side_of,
+        }),
     )
     .await?;
     let thread = fetch(&mut tx, id).await?.expect("just inserted");
     tx.commit().await?;
     Ok(thread)
+}
+
+/// Where a fork was made, once the sidecar has picked the entry.
+pub async fn set_forked_at(db: &Db, id: Uuid, entry: i64) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query("update threads.threads set forked_at_entry = $2 where id = $1")
+        .bind(id)
+        .bind(entry)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 /// Undo a create the sidecar refused, so no thread exists that it never heard of.
@@ -164,7 +188,8 @@ pub enum Listed {
     Archived,
 }
 
-/// A project's threads, newest first.
+/// A project's threads, newest first. Side chats are listed under their
+/// thread instead (`side_chats`).
 pub async fn list(
     db: &Db,
     project: Uuid,
@@ -178,10 +203,21 @@ pub async fn list(
         Listed::Archived => " and t.archived_at is not null",
     };
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "{SELECT} where t.project_id = $1{filter} order by t.created_at desc limit $2"
+        "{SELECT} where t.project_id = $1{filter} and t.side_of is null order by t.created_at desc limit $2"
     )))
     .bind(project)
     .bind(limit)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// A thread's side chats (§14.14), newest first.
+pub async fn side_chats(db: &Db, parent: Uuid) -> Result<Vec<Thread>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{SELECT} where t.side_of = $1 order by t.created_at desc"
+    )))
+    .bind(parent)
     .fetch_all(&mut *conn)
     .await
 }
@@ -799,7 +835,7 @@ pub async fn search(db: &Db, project: Uuid, q: &str) -> Result<Vec<Found>, sqlx:
     let mut conn = db.read().await?;
     let pattern = contains(q);
     let titles: Vec<(Uuid,)> = sqlx::query_as(
-        "select id from threads.threads where project_id = $1 and archived_at is null \
+        "select id from threads.threads where project_id = $1 and archived_at is null and side_of is null \
          and title ilike $2 escape '\\' order by created_at desc limit 100",
     )
     .bind(project)
@@ -812,7 +848,7 @@ pub async fn search(db: &Db, project: Uuid, q: &str) -> Result<Vec<Found>, sqlx:
         "with recursive chain (thread_id, session_id, conversation_id, upper, depth) as ( \
            select p.thread_id, p.session_id, p.conversation_id, null::bigint, 0 \
            from threads.threads t join pi.threads p on p.thread_id = t.id \
-           where t.project_id = $1 and t.archived_at is null \
+           where t.project_id = $1 and t.archived_at is null and t.side_of is null \
            union all \
            select c.thread_id, c.session_id, (r.record::jsonb #>> '{parent,conversationId}')::bigint, \
                   least(c.upper, (r.record::jsonb #>> '{parent,at}')::bigint), c.depth + 1 \

@@ -1371,6 +1371,7 @@ async fn the_sidecars_thread_tokens_reach_the_gateway(pool: PgPool) {
             access: "full",
             model: None,
             forked_from: None,
+            side_of: None,
         },
     )
     .await

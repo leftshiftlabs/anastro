@@ -77,6 +77,10 @@
           },
           "todos": {
             "$ref": "#/components/schemas/AgentsTodos"
+          },
+          "clear_pending": {
+            "type": "boolean",
+            "description": "`/clear` waits for the next message, which starts a new context (§14.13)"
           }
         },
         "required": [
@@ -87,7 +91,8 @@
           "pending_approvals",
           "pending_questions",
           "branches",
-          "queued"
+          "queued",
+          "clear_pending"
         ]
       },
       "AgentsApproval": {
@@ -662,6 +667,10 @@
           "todos": {
             "$ref": "#/components/schemas/AgentsTodos"
           },
+          "clear_pending": {
+            "type": "boolean",
+            "description": "`/clear` waits for the next message, which starts a new context (§14.13)"
+          },
           "previous_conversation_id": {
             "type": "integer"
           }
@@ -675,6 +684,7 @@
           "pending_questions",
           "branches",
           "queued",
+          "clear_pending",
           "previous_conversation_id"
         ]
       },
@@ -693,11 +703,92 @@
           "to_entry"
         ]
       },
+      "AgentsForkState": {
+        "type": "object",
+        "properties": {
+          "thread_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "session_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "conversation_id": {
+            "type": "integer",
+            "description": "The Pi conversation that is the thread's current branch"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "idle",
+              "running",
+              "waiting",
+              "failed",
+              "archived"
+            ]
+          },
+          "run_failure": {
+            "type": "string",
+            "description": "Why the last run ended without an answer"
+          },
+          "pending_approvals": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentsApproval"
+            }
+          },
+          "pending_questions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentsQuestion"
+            }
+          },
+          "branches": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentsBranch"
+            },
+            "description": "Side branches rollbacks left, oldest first"
+          },
+          "queued": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentsQueuedMessage"
+            },
+            "description": "Messages waiting for the current work to finish, oldest first"
+          },
+          "todos": {
+            "$ref": "#/components/schemas/AgentsTodos"
+          },
+          "clear_pending": {
+            "type": "boolean",
+            "description": "`/clear` waits for the next message, which starts a new context (§14.13)"
+          },
+          "at_entry": {
+            "type": "integer",
+            "description": "The entry the fork was made at"
+          }
+        },
+        "required": [
+          "thread_id",
+          "session_id",
+          "conversation_id",
+          "status",
+          "pending_approvals",
+          "pending_questions",
+          "branches",
+          "queued",
+          "clear_pending",
+          "at_entry"
+        ]
+      },
       "AgentsFork": {
         "type": "object",
         "properties": {
           "at_entry": {
-            "type": "integer"
+            "type": "integer",
+            "description": "Without one, the latest stable point: every tool call before it answered"
           },
           "thread_id": {
             "type": "string",
@@ -708,7 +799,6 @@
           }
         },
         "required": [
-          "at_entry",
           "thread_id"
         ]
       },
@@ -1772,6 +1862,150 @@
             }
           }
         },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsForkState"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such thread",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicts with the thread's state",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/threads/{id}/clear": {
+      "post": {
+        "operationId": "clear",
+        "summary": "Start a new context with the next message (§14.13); only while idle",
+        "tags": [
+          "threads"
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsThreadState"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such thread",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicts with the thread's state",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/threads/{id}/clear/undo": {
+      "post": {
+        "operationId": "undo_clear",
+        "summary": "Withdraw a pending clear; 409 once a message took it",
+        "tags": [
+          "threads"
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          }
+        ],
         "responses": {
           "200": {
             "description": "OK",

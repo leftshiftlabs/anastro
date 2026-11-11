@@ -72,6 +72,8 @@ export type ThreadState = {
   queued: QueuedMessage[];
   /** The agent's latest task list on this branch. */
   todos?: Todos;
+  /** `/clear` waits for the next message, which starts a new context (§14.13). */
+  clear_pending: boolean;
 };
 
 /** A message sent with `queue` while the thread works, waiting in Pi's inbox (§14.6). */
@@ -109,7 +111,7 @@ const MAX_ATTACHMENTS = 10;
 /** What a steer's request ID starts with; a queued message sent as one has its submission's ID after it. */
 const STEER = "steer:";
 
-const COLUMNS = "thread_id, session_id, conversation_id, project_id, access, model, effort, fast, context_window, dialect, account, status";
+const COLUMNS = "thread_id, session_id, conversation_id, project_id, access, model, effort, fast, context_window, dialect, account, status, clear_pending";
 
 export type HostOptions = {
   sql: Sql;
@@ -145,6 +147,7 @@ type Row = {
   dialect: Dialect | null;
   account: string | null;
   status: ThreadStatus;
+  clear_pending: boolean;
 };
 
 export class HostError extends Error {
@@ -486,6 +489,7 @@ export class Host {
       branches: [...branches],
       queued: await this.queuedOf(row, inbox),
       ...(todos?.todos ? { todos: todos.todos } : {}),
+      clear_pending: row.clear_pending,
     };
   }
 
@@ -580,6 +584,7 @@ export class Host {
         dialect: req.dialect ?? null,
         account: req.account ?? null,
         status: "idle",
+        clear_pending: false,
       };
       session.models.setProvider(this.providerFor(row));
       const root = await session.harness.root(context, { agent: this.agentOf(row) });
@@ -681,7 +686,11 @@ export class Host {
     this.notArchived(row);
     const conversation = await this.conversation(session, row);
     await this.configure(session, row, conversation, req);
-    if (req.compact) await this.compacted(session, conversation);
+    // A pending `/clear` is taken once, by the message it was waiting for: the reset goes first, so the message
+    // starts the new context. A compaction would summarize what the reset hides, so it's skipped.
+    const fresh = await this.takeClear(row);
+    if (fresh) await conversation.reset(undefined, context);
+    else if (req.compact) await this.compacted(session, conversation);
     // Not waited for: a slow MCP server shouldn't hold the message up; the next model request sees what it installs.
     void this.refreshMcp(session).catch(() => undefined);
     // A follow-up may wait in the inbox: note what its queue entry shows first, under its request ID. A steer's
@@ -742,6 +751,40 @@ export class Host {
     const { outcome } = (await session.harness.waitForTask(task, context)).state;
     if (outcome.status !== "completed" || outcome.result.submissionId === undefined) return;
     await (await session.harness.submission(outcome.result.submissionId, context))?.wait(context);
+  }
+
+  /**
+   * `/clear` (§14.13): the thread's next message starts a new context, as Pi's reset does; the earlier entries stay in
+   * the log, out of the model's sight. Only while the thread is idle, so nothing running is cut off. Until a message
+   * takes it, `undoClear` withdraws it.
+   */
+  async clear(thread: string): Promise<ThreadState> {
+    const { session, row } = await this.sessionOf(thread);
+    this.notArchived(row);
+    const conversation = await this.conversation(session, row);
+    const live = (await session.harness.snapshot(LiveDoc, row.conversation_id as ConversationId, context)) as LiveState | undefined;
+    if (live?.run !== undefined) throw new HostError(409, "the thread is working: stop it, or wait for it to finish");
+    const newest = await conversation.entries({}, 1, undefined, context);
+    if (newest.items.length === 0) throw new HostError(409, "the thread has nothing to clear yet");
+    row.clear_pending = true;
+    await this.opts.sql`update pi.threads set clear_pending = true, updated_at = now() where thread_id = ${thread}`;
+    return this.refresh(session, thread);
+  }
+
+  /** Withdraw a pending `/clear`: the next message goes on in the context the thread has. Once one took it, a conflict. */
+  async undoClear(thread: string): Promise<ThreadState> {
+    const { session, row } = await this.sessionOf(thread);
+    if (!(await this.takeClear(row))) throw new HostError(409, "no clear is pending: a message has started the new context");
+    return this.refresh(session, thread);
+  }
+
+  /** Take the thread's pending clear, once: whether there was one. */
+  private async takeClear(row: Row): Promise<boolean> {
+    const taken = await this.opts.sql`
+      update pi.threads set clear_pending = false, updated_at = now()
+      where thread_id = ${row.thread_id} and clear_pending returning thread_id`;
+    row.clear_pending = false;
+    return taken.length > 0;
   }
 
   /** Switch between supervised and full access: the thread's next tool call goes by it. Calls waiting on an approval still wait. */
@@ -999,19 +1042,30 @@ export class Host {
     return { ...(await this.refresh(session, thread)), previous_conversation_id: previous };
   }
 
-  /** A new thread from this one's log up to `at_entry` (§14.7), in the same session. */
-  async fork(thread: string, req: { at_entry: number; thread_id: string; model?: string }): Promise<ThreadState> {
+  /**
+   * A new thread from this one's log up to `at_entry` (§14.7), in the same session; without one, up to its latest
+   * stable point (§14.14), so a side chat can start while the thread works.
+   */
+  async fork(thread: string, req: { at_entry?: number; thread_id: string; model?: string }): Promise<ThreadState & { at_entry: number }> {
     const { session, row } = await this.sessionOf(thread);
-    const existing = await this.opts.sql`select 1 from pi.threads where thread_id = ${req.thread_id}`;
-    if (existing.length > 0) return this.state(req.thread_id);
+    // Asked again: where the fork was made is its conversation's parent point.
+    const [existing] = await this.opts.sql<{ record: string }[]>`
+      select c.record from pi.threads p join pi.conversations c on c.session_id = p.session_id and c.id = p.conversation_id
+      where p.thread_id = ${req.thread_id}`;
+    if (existing !== undefined) {
+      const parent = (JSON.parse(existing.record) as { parent?: { at?: number } }).parent;
+      return { ...(await this.state(req.thread_id)), at_entry: parent?.at ?? req.at_entry ?? 0 };
+    }
     const source = await this.conversation(session, row);
-    const visible = await source.entries({ minEntryId: req.at_entry as EntryId, maxEntryId: req.at_entry as EntryId }, 1, undefined, context);
-    if (visible.items.length === 0) throw new HostError(400, `entry ${req.at_entry} isn't in thread ${thread}`);
+    const at = req.at_entry ?? (await stablePoint(source));
+    if (at === undefined) throw new HostError(409, `thread ${thread} has nothing to fork yet`);
+    const visible = await source.entries({ minEntryId: at as EntryId, maxEntryId: at as EntryId }, 1, undefined, context);
+    if (visible.items.length === 0) throw new HostError(400, `entry ${at} isn't in thread ${thread}`);
     const model = req.model ?? row.model ?? this.opts.defaultModel;
-    const child: Row = { ...row, thread_id: req.thread_id, model, status: "idle", conversation_id: 0 };
+    const child: Row = { ...row, thread_id: req.thread_id, model, status: "idle", conversation_id: 0, clear_pending: false };
     if (model !== (row.model ?? this.opts.defaultModel)) Object.assign(child, { context_window: null, dialect: null, account: null });
     session.models.setProvider(this.providerFor(child));
-    const fork = await source.fork(req.at_entry as EntryId, { ownership: { kind: "ownerless" }, agent: this.agentOf(child) }, context);
+    const fork = await source.fork(at as EntryId, { ownership: { kind: "ownerless" }, agent: this.agentOf(child) }, context);
     child.conversation_id = fork.id;
     await this.opts.sql`
       insert into pi.threads (thread_id, session_id, conversation_id, project_id, access, model, effort, fast, context_window,
@@ -1020,7 +1074,7 @@ export class Host {
               ${child.effort}, ${child.fast}, ${child.context_window}, ${child.dialect}, ${child.account})`;
     session.add(child);
     this.register(session, child);
-    return this.state(req.thread_id);
+    return { ...(await this.state(req.thread_id)), at_entry: at };
   }
 
   /** The thread's state, from the open session when this sidecar holds it, else from Postgres. */
@@ -1190,6 +1244,25 @@ function namesIn(input: UserInput): QueuedMessage["attachments"] {
       ? { name: "", media_type: part.mimeType }
       : { name: part.text.slice(0, Math.max(0, part.text.indexOf("\n"))), media_type: "text/plain" },
   );
+}
+
+/**
+ * The newest entry the conversation's context can stop at: every tool call before it has its result, so a fork there
+ * is a conversation the model can go on with. Looked for among the newest entries; none when there are no entries.
+ */
+export async function stablePoint(conversation: Conversation): Promise<number | undefined> {
+  const page = await conversation.entries({}, 200, undefined, context);
+  const open = new Set<string>();
+  let stable: number | undefined;
+  for (const entry of [...page.items].reverse()) {
+    for (const m of entry.model ?? []) {
+      if (m.role === "assistant" && Array.isArray(m.content)) {
+        for (const part of m.content) if (part.type === "toolCall") open.add(part.id);
+      } else if (m.role === "toolResult") open.delete(m.toolCallId);
+    }
+    if (open.size === 0) stable = entry.id;
+  }
+  return stable ?? page.items.at(-1)?.id;
 }
 
 async function readDoc<T>(storage: PostgresStorage, kind: string, conversationId: number): Promise<T | undefined> {

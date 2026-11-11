@@ -28,6 +28,8 @@ test("every route is in the OpenAPI document", () => {
     "/threads/{id}/questions/{question}",
     "/threads/{id}/rollback",
     "/threads/{id}/fork",
+    "/threads/{id}/clear",
+    "/threads/{id}/clear/undo",
     "/threads/{id}/access",
     "/threads/{id}/queue/{queued}",
     "/threads/{id}/queue/{queued}/steer",
@@ -70,6 +72,15 @@ describe.skipIf(DATABASE_URL === undefined)("the internal API", () => {
     hosts.push(host);
     commands.push(c);
     return createApp(host, c);
+  };
+
+  const until = async (f: () => Promise<true | undefined>) => {
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      if (await f()) return;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error("timed out");
   };
 
   const call = async (app: ReturnType<typeof createApp>, method: string, path: string, body?: unknown) => {
@@ -148,6 +159,13 @@ describe.skipIf(DATABASE_URL === undefined)("the internal API", () => {
     expect((await call(other, "PATCH", `/threads/${thread}/queue/1`, { position: -1 })).status).toBe(400);
     const state = await call(other, "GET", `/threads/${thread}`);
     expect(state.body.queued).toEqual([]);
+
+    // A clear and its undo too.
+    await until(async () => ((await call(other, "GET", `/threads/${thread}`)).body.status === "idle" ? true : undefined));
+    expect((await call(other, "POST", `/threads/${thread}/clear`)).body.clear_pending).toBe(true);
+    expect((await call(holder, "GET", `/threads/${thread}`)).body.clear_pending).toBe(true);
+    expect((await call(other, "POST", `/threads/${thread}/clear/undo`)).body.clear_pending).toBe(false);
+    expect((await call(other, "POST", `/threads/${thread}/clear/undo`)).status).toBe(409);
 
     // So does deleting it.
     expect((await other.request(`/threads/${thread}`, { method: "DELETE" })).status).toBe(204);

@@ -9055,6 +9055,120 @@
         ]
       }
     },
+    "/v1/threads/{id}/clear": {
+      "post": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "`/clear` (§14.13): the thread's next message starts a new context. It\nkeeps its ID, title, settings and machines, and its log: the agent no\nlonger sees what came before. Only while it's idle; until the next\nmessage, `/clear/undo` withdraws it.",
+        "operationId": "clear_thread",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Working, archived, or with nothing to clear yet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/threads/{id}/clear/undo": {
+      "post": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "Withdraw a pending `/clear` (§14.13): the next message goes on in the\ncontext the thread has. A conflict once a message has started the new one.",
+        "operationId": "undo_clear",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No clear is pending",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
     "/v1/threads/{id}/compact": {
       "post": {
         "tags": [
@@ -9271,7 +9385,7 @@
         "tags": [
           "threads"
         ],
-        "summary": "A new thread from this one's log up to an entry (§14.7), acting as you.\nEach machine linked at the entry is copied for it from the snapshot\nlinked there, as a new, stopped machine attached to it, which starts\nwhen the new thread uses it. This thread and its machines are untouched.",
+        "summary": "A new thread from this one's log up to an entry (§14.7), acting as you,\nor up to its latest stable point without one. Each machine linked at the\nentry is copied for it from the snapshot linked there, as a new, stopped\nmachine attached to it, which starts when the new thread uses it. This\nthread and its machines are untouched. A side chat (§14.14) is listed\nunder this thread instead of the project's and deleted with it; with a\n`message`, the new thread starts on it.",
         "operationId": "fork_thread",
         "parameters": [
           {
@@ -9314,6 +9428,25 @@
             }
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A side chat of a side chat or an archived thread, or nothing to fork yet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
             "content": {
               "application/json": {
                 "schema": {
@@ -10005,6 +10138,56 @@
         },
         "x-roles": [
           "project:editor"
+        ]
+      }
+    },
+    "/v1/threads/{id}/side-chats": {
+      "get": {
+        "tags": [
+          "threads"
+        ],
+        "summary": "A thread's side chats (§14.14), newest first.",
+        "operationId": "list_side_chats",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Thread"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer"
         ]
       }
     },
@@ -11633,6 +11816,14 @@
           "id": {
             "type": "string",
             "format": "uuid"
+          },
+          "side_chats": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Its side chats, deleted with it (§14.14); their machines are in\n`detached` or `destroyed` too."
           }
         }
       },
@@ -11940,13 +12131,25 @@
       },
       "Fork": {
         "type": "object",
-        "required": [
-          "at_entry"
-        ],
         "properties": {
           "at_entry": {
-            "type": "integer",
-            "format": "int64"
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Without one, the latest stable point: the newest entry every tool\ncall before has answered, so a working thread can be forked."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Send this to the new thread once it's made, as `/messages` does."
+          },
+          "side_chat": {
+            "type": "boolean",
+            "description": "A side chat (§14.14): listed under this thread rather than in the\nproject's, and deleted with it. Not of a side chat."
           },
           "title": {
             "type": [
@@ -15525,6 +15728,14 @@
             "format": "date-time",
             "description": "When you settled it, until its next activity."
           },
+          "side_of": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The thread it's a side chat of (§14.14), forked from it at\n`forked_at_entry`: listed under it, not in the project's threads."
+          },
           "snoozed_until": {
             "type": [
               "string",
@@ -15601,6 +15812,10 @@
               "$ref": "#/components/schemas/Branch"
             },
             "description": "Branches rollbacks left behind, oldest first (§14.7)."
+          },
+          "clear_pending": {
+            "type": "boolean",
+            "description": "A `/clear` waits for the next message, which starts a new context\n(§14.13); `POST /v1/threads/{id}/clear/undo` withdraws it until then."
           },
           "conversation_id": {
             "type": [
