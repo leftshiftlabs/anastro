@@ -318,70 +318,72 @@ function ProjectFolder({ project, open }: { project: Project; open: boolean }) {
     if (name && name !== project.name) rename.mutate(name);
   };
   return (
-    <li className="group/project-folder relative list-none">
-      {renaming !== null ? (
-        <div className={cn(row, "h-8")}>
-          <FolderIcon className="ms-6 size-4 shrink-0 text-sidebar-muted-foreground" />
-          <input
-            autoFocus
-            aria-label="Project name"
-            value={renaming}
-            onChange={(e) => setRenaming(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") commit();
-              if (e.key === "Escape") setRenaming(null);
-            }}
-            onBlur={commit}
-            className="min-w-0 flex-1 rounded-sm bg-background px-1 text-sm outline-none ring-1 ring-ring"
-          />
-        </div>
-      ) : (
-        <Link
-          to="/projects/$projectId"
-          params={{ projectId: project.id }}
-          className={cn(row, "group h-8 pe-14")}
-          onDoubleClick={() => setRenaming(project.name)}
-        >
-          <ChevronRightIcon
-            className={cn("size-3.5 shrink-0 text-sidebar-muted-foreground transition-transform duration-150", open && "rotate-90")}
-          />
-          <FolderIcon className="size-4 shrink-0 text-sidebar-muted-foreground" />
-          <span className="min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90">{project.name}</span>
-        </Link>
-      )}
-      {renaming === null && (
-        <span className="absolute inset-y-0 right-1 flex items-center gap-0.5 opacity-0 focus-within:opacity-100 group-hover/project-folder:opacity-100 pointer-coarse:opacity-100">
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  size="icon-micro"
-                  variant="ghost-muted"
-                  aria-label={`New thread in ${project.name}`}
-                  onClick={() => void navigate({ to: "/projects/$projectId", params: { projectId: project.id } })}
-                />
-              }
-            >
-              <SquarePenIcon />
-            </TooltipTrigger>
-            <TooltipPopup>New thread in {project.name}</TooltipPopup>
-          </Tooltip>
-          <Menu>
-            <MenuTrigger render={<Button size="icon-micro" variant="ghost-muted" aria-label={`${project.name} actions`} />}>
-              <EllipsisIcon />
-            </MenuTrigger>
-            <MenuPopup align="end">
-              <MenuItem onClick={() => setRenaming(project.name)}>
-                <PencilIcon /> Rename project
-              </MenuItem>
-              <MenuSeparator />
-              <MenuItem variant="destructive" onClick={() => setDeleting(true)}>
-                <Trash2Icon /> Delete project
-              </MenuItem>
-            </MenuPopup>
-          </Menu>
-        </span>
-      )}
+    <li className="list-none">
+      <div className="group/project-folder relative">
+        {renaming !== null ? (
+          <div className={cn(row, "h-8")}>
+            <FolderIcon className="ms-6 size-4 shrink-0 text-sidebar-muted-foreground" />
+            <input
+              autoFocus
+              aria-label="Project name"
+              value={renaming}
+              onChange={(e) => setRenaming(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") commit();
+                if (e.key === "Escape") setRenaming(null);
+              }}
+              onBlur={commit}
+              className="min-w-0 flex-1 rounded-sm bg-background px-1 text-sm outline-none ring-1 ring-ring"
+            />
+          </div>
+        ) : (
+          <Link
+            to="/projects/$projectId"
+            params={{ projectId: project.id }}
+            className={cn(row, "group h-8 pe-14")}
+            onDoubleClick={() => setRenaming(project.name)}
+          >
+            <ChevronRightIcon
+              className={cn("size-3.5 shrink-0 text-sidebar-muted-foreground transition-transform duration-150", open && "rotate-90")}
+            />
+            <FolderIcon className="size-4 shrink-0 text-sidebar-muted-foreground" />
+            <span className="min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90">{project.name}</span>
+          </Link>
+        )}
+        {renaming === null && (
+          <span className="absolute inset-y-0 right-1 flex items-center gap-0.5 opacity-0 focus-within:opacity-100 group-hover/project-folder:opacity-100 pointer-coarse:opacity-100">
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    size="icon-micro"
+                    variant="ghost-muted"
+                    aria-label={`New thread in ${project.name}`}
+                    onClick={() => void navigate({ to: "/projects/$projectId", params: { projectId: project.id } })}
+                  />
+                }
+              >
+                <SquarePenIcon />
+              </TooltipTrigger>
+              <TooltipPopup>New thread in {project.name}</TooltipPopup>
+            </Tooltip>
+            <Menu>
+              <MenuTrigger render={<Button size="icon-micro" variant="ghost-muted" aria-label={`${project.name} actions`} />}>
+                <EllipsisIcon />
+              </MenuTrigger>
+              <MenuPopup align="end">
+                <MenuItem onClick={() => setRenaming(project.name)}>
+                  <PencilIcon /> Rename project
+                </MenuItem>
+                <MenuSeparator />
+                <MenuItem variant="destructive" onClick={() => setDeleting(true)}>
+                  <Trash2Icon /> Delete project
+                </MenuItem>
+              </MenuPopup>
+            </Menu>
+          </span>
+        )}
+      </div>
       {open && <Threads project={project} />}
       <ConfirmDialog
         open={deleting}
