@@ -53,6 +53,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { providerLabel, registerPasskey, startOidc } from "@/lib/auth";
 import { browserName } from "@/lib/browser";
 import type { SendKey } from "@/lib/composer";
+import { DICTATION_LANGUAGES, speechRecognition, useVoice } from "@/lib/dictation";
 import type { TimestampFormat } from "@/lib/format";
 import type { ToolCallVisibility } from "@/lib/turns";
 import { ago } from "@/lib/format";
@@ -190,6 +191,7 @@ export function InterfaceSettings() {
   const terminalFontSize = useUi((s) => s.terminalFontSize);
   const followUp = useUi((s) => s.followUp);
   const sendKey = useUi((s) => s.sendKey);
+  const voiceLang = useVoice((s) => s.lang);
   const { timestampFormat, chatWidth, toolCalls, wordWrap, math } = useUi(
     useShallow((s) => ({ timestampFormat: s.timestampFormat, chatWidth: s.chatWidth, toolCalls: s.toolCalls, wordWrap: s.wordWrap, math: s.math })),
   );
@@ -271,6 +273,24 @@ export function InterfaceSettings() {
                 ["mod-enter", `${mod} + Enter`],
               ]}
               onChange={(v) => useUi.getState().setSendKey(v as SendKey)}
+            />
+          }
+        />
+      </SettingsSection>
+      <SettingsSection title="Voice">
+        <SettingsRow
+          title="Dictation language"
+          description={
+            speechRecognition()
+              ? `What the composer's dictation (the mic, or ${mod} + Shift + D) listens for. The browser does the recognizing.`
+              : "This browser can't recognize speech, so the composer has no dictation here."
+          }
+          control={
+            <Choice
+              label="Dictation language"
+              value={voiceLang || "auto"}
+              options={DICTATION_LANGUAGES.map(([v, l]) => [v || "auto", l] as const)}
+              onChange={(v) => useVoice.getState().setLang(v === "auto" ? "" : v)}
             />
           }
         />

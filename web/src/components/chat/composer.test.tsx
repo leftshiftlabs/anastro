@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import { beforeEach, expect, test, vi } from "vitest";
 import { MENTION_TYPE } from "@/lib/chat-context";
 import { MAX_PROMPT_CHARS, PASTE_AS_FILE_BYTES } from "@/lib/composer";
+import { useVoice } from "@/lib/dictation";
 import { useDrafts } from "@/lib/drafts";
 import { useUi } from "@/lib/store";
 import { fakeApi, machine, thread } from "@/test/fake-api";
@@ -184,6 +185,72 @@ test("Ctrl+S in a file being edited is the file's, not the stash's", () => {
   expect(useUi.getState().drafts.t1).toBe("half a thought");
   expect(useDrafts.getState().stash).toEqual([]);
   editor.remove();
+});
+
+/** The browser's speech recognition, driven by the test. */
+class FakeSpeech {
+  static last: FakeSpeech | undefined;
+  lang = "";
+  continuous = false;
+  interimResults = false;
+  started = false;
+  onresult: ((e: unknown) => void) | null = null;
+  onerror: ((e: { error: string }) => void) | null = null;
+  onend: (() => void) | null = null;
+  constructor() {
+    FakeSpeech.last = this;
+  }
+  start() {
+    this.started = true;
+  }
+  stop() {
+    this.onend?.();
+  }
+  abort() {
+    this.onend?.();
+  }
+  hear(...results: [string, boolean][]) {
+    act(() => this.onresult?.({ results: results.map(([transcript, isFinal]) => ({ isFinal, 0: { transcript } })) }));
+  }
+}
+
+test("without speech recognition in the browser there's no dictation", () => {
+  composer();
+  expect(screen.queryByRole("button", { name: "Start voice input" })).toBeNull();
+});
+
+test("dictation puts what's heard at the caret when finished, and nothing when cancelled", () => {
+  vi.stubGlobal("webkitSpeechRecognition", FakeSpeech);
+  try {
+    useVoice.setState({ lang: "de-DE" });
+    useUi.getState().setDraft("t1", "fix the bug");
+    const { input } = composer();
+    input.focus();
+    input.setSelectionRange(3, 3);
+    fireEvent.click(screen.getByRole("button", { name: "Start voice input" }));
+    const speech = FakeSpeech.last!;
+    expect([speech.started, speech.lang, speech.continuous, speech.interimResults]).toEqual([true, "de-DE", true, true]);
+    speech.hear(["in", false]);
+    expect(screen.getByRole("status")).toHaveTextContent("in");
+    speech.hear(["in auth", true]);
+    fireEvent.click(screen.getByRole("button", { name: "Finish voice input" }));
+    expect(input.value).toBe("fix in auth the bug");
+    expect(input.selectionStart).toBe(11);
+    expect(screen.getByRole("button", { name: "Start voice input" })).toBeTruthy();
+
+    // mod+Shift+D starts and finishes it; Escape in the composer drops it.
+    fireEvent.keyDown(input, { key: "D", code: "KeyD", ctrlKey: true, metaKey: true, shiftKey: true });
+    FakeSpeech.last!.hear(["never mind", true]);
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(input.value).toBe("fix in auth the bug");
+    fireEvent.keyDown(input, { key: "D", code: "KeyD", ctrlKey: true, metaKey: true, shiftKey: true });
+    FakeSpeech.last!.hear(["Thanks.", true]);
+    fireEvent.keyDown(input, { key: "D", code: "KeyD", ctrlKey: true, metaKey: true, shiftKey: true });
+    expect(input.value).toBe("fix in auth Thanks. the bug");
+  } finally {
+    vi.unstubAllGlobals();
+    useVoice.setState({ lang: "" });
+  }
 });
 
 test("a prompt over the limit isn't sent, and says so until it fits", () => {

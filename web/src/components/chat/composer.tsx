@@ -36,7 +36,9 @@ import { addMention, fileMention, MENTION_TYPE } from "@/lib/chat-context";
 import { type Command, detectTrigger, machineMention, replaceRange, threadMention, threadOfLink, threadUrl, type Trigger } from "@/lib/composer-menu";
 import { type DraftFile, draftFiles, type StashEntry, useDrafts } from "@/lib/drafts";
 import { capabilitiesOf, type Effort, hasTraits, stepEffort, type Traits } from "@/lib/traits";
+import { insertDictation, speechRecognition, useDictation } from "@/lib/dictation";
 import { compressImage } from "@/lib/image-compression";
+import { MOD, SHIFT } from "@/lib/shortcuts";
 import { fmt } from "@/lib/inference";
 import { useUi } from "@/lib/store";
 import { reportComposer } from "@/lib/typing-guard";
@@ -46,6 +48,7 @@ import { Spinner } from "../ui/spinner";
 import { AttachmentStrip } from "./attachment-strip";
 import { ComposerMenu, type MenuItem, menuOptionId, useMenuItems } from "./composer-menu";
 import { DraftContextChips } from "./context-chips";
+import { DictationButton } from "./dictation-button";
 import { ContextMeter, type ContextUsage } from "./context-meter";
 import { ModelPicker, modelsQuery } from "./model-picker";
 import { NoModelBanner } from "./no-model-banner";
@@ -660,6 +663,38 @@ export function Composer({
     };
   }, []);
 
+  // Dictation (T3 Code's composer.dictation, mod+Shift+D): the words go where the caret was.
+  const dictationAt = useRef<{ start: number; end: number } | null>(null);
+  const dictation = useDictation((spoken) => {
+    const current = useUi.getState().drafts[draftKey] ?? "";
+    const at = dictationAt.current ?? { start: current.length, end: current.length };
+    const start = Math.min(at.start, current.length);
+    const put = insertDictation(current, start, Math.min(Math.max(at.end, start), current.length), spoken);
+    replace(put.text, put.caret);
+    input.current?.focus();
+  });
+  const startDictation = () => {
+    const el = input.current;
+    dictationAt.current = el && document.activeElement === el ? { start: el.selectionStart, end: el.selectionEnd } : null;
+    dictation.start();
+  };
+  const dictationKey = () => (dictation.phase === "idle" ? startDictation() : dictation.finish());
+  const onDictationKey = useRef(dictationKey);
+  useLayoutEffect(() => {
+    onDictationKey.current = dictationKey;
+  });
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (e.code !== "KeyD" || !(isMac ? e.metaKey : e.ctrlKey) || !e.shiftKey || e.altKey || !speechRecognition()) return;
+      if (e.target instanceof Element && e.target.closest(".xterm")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (!e.repeat) onDictationKey.current();
+    };
+    window.addEventListener("keydown", key, true);
+    return () => window.removeEventListener("keydown", key, true);
+  }, []);
+
   const queueing = running && !editing && (followUp === "queue") !== mod;
   const primary: SendMode = running ? (queueing ? "queue" : "steer") : "send";
   const resume = onResume && !running && !editing && !sendable && !disabledReason ? onResume : undefined;
@@ -766,6 +801,11 @@ export function Composer({
               onSelect={(e) => track(e.currentTarget.value, e.currentTarget.selectionStart, e.currentTarget.selectionEnd)}
               onPaste={paste}
               onKeyDown={(e) => {
+                if (e.key === "Escape" && dictation.phase !== "idle") {
+                  e.preventDefault();
+                  dictation.cancel();
+                  return;
+                }
                 if (!stashOpen && menuKey(e)) {
                   e.preventDefault();
                   return;
@@ -846,7 +886,8 @@ export function Composer({
                 <TraitsPicker model={model ?? null} traits={traits} onTraits={onTraits} open={traitsOpen} onOpenChange={setTraitsOpen} />
               )}
               {footer}
-              <div className="ml-auto flex items-center gap-2">
+              <div className="ml-auto flex min-w-0 items-center gap-2">
+                <DictationButton dictation={{ ...dictation, start: startDictation }} shortcut={`${MOD}${SHIFT}D`} />
                 {context && (
                   <ContextMeter usage={context.usage} onCompact={context.onCompact} compactDisabledReason={context.compactDisabledReason} />
                 )}
