@@ -22,6 +22,7 @@
   gnutar,
   gzip,
   less,
+  ncurses,
   procps,
   which,
   xz,
@@ -48,12 +49,17 @@ let
       gnutar
       gzip
       less
+      # clear, tput and reset, and the terminfo the terminal's TERM names.
+      ncurses
       procps
       which
       xz
     ]
     ++ extraPackages;
-    pathsToLink = [ "/bin" ];
+    pathsToLink = [
+      "/bin"
+      "/share/terminfo"
+    ];
     ignoreCollisions = true;
   };
   closure = closureInfo {
@@ -87,11 +93,12 @@ runCommand "anastro-guest-rootfs.img"
   }
   ''
     root=$PWD/root
-    mkdir -p $root/nix/store $root/usr $root/etc/ssl/certs $root/etc/profile.d \
+    mkdir -p $root/nix/store $root/usr/share $root/etc/ssl/certs $root/etc/profile.d \
       $root/proc $root/sys $root/dev $root/run $root/tmp $root/root $root/home \
       $root/var/tmp $root/mnt $root/workspace $root/.anastro/rw $root/.anastro/root $root/.anastro/old
     xargs -a ${closure}/store-paths cp -a -t $root/nix/store
     ln -s ${env}/bin $root/usr/bin
+    ln -s ${env}/share/terminfo $root/usr/share/terminfo
     ln -s usr/bin $root/bin
     ln -s usr/bin $root/sbin
     ln -s ${cacert}/etc/ssl/certs/ca-bundle.crt $root/etc/ssl/certs/ca-certificates.crt
