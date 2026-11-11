@@ -8,6 +8,7 @@ import type { Sql } from "./db";
 
 export type Command =
   | { op: "submit"; thread: string; args: Parameters<Host["submit"]>[1] }
+  | { op: "activity"; thread: string; args: Parameters<Host["activity"]>[1] }
   | { op: "retry"; thread: string; args?: Parameters<Host["retry"]>[1] }
   | { op: "abort"; thread: string }
   | { op: "compact"; thread: string; args: Parameters<Host["compact"]>[1] }
@@ -32,6 +33,8 @@ export function run(host: Host, c: Command): Promise<unknown> {
   switch (c.op) {
     case "submit":
       return host.submit(c.thread, c.args);
+    case "activity":
+      return host.activity(c.thread, c.args);
     case "retry":
       return host.retry(c.thread, c.args);
     case "compact":

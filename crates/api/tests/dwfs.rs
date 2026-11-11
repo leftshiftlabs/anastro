@@ -441,6 +441,45 @@ async fn commits_write_checkpoint_links(pool: PgPool) {
     .unwrap();
     assert!(roots().await.contains(s1.as_str()));
 
+    // A person's change is linked at its activity entry, or at the
+    // submission that places it (§14.5): roots while the log has either.
+    sqlx::query("delete from pi.tasks where session_id = $1")
+        .bind(session)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(roots().await.is_empty(), "nothing in the log at 7");
+    for (insert, delete) in [
+        (
+            "insert into pi.entries (session_id, id, conversation_id, commit_seq, record) values ($1, 7, 1, 1, '{}')",
+            "delete from pi.entries where session_id = $1",
+        ),
+        (
+            "insert into pi.submissions (session_id, id, conversation_id, status, record) values ($1, 7, 1, 'queued', '{}')",
+            "delete from pi.submissions where session_id = $1",
+        ),
+    ] {
+        sqlx::query(insert)
+            .bind(session)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(roots().await.contains(s1.as_str()), "{insert}");
+        sqlx::query(delete)
+            .bind(session)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "insert into pi.tasks (session_id, id, conversation_id, kind, status, abort_requested, background, record) \
+         values ($1, 7, 1, 'tool', 'terminal', false, false, '{}')",
+    )
+    .bind(session)
+    .execute(&pool)
+    .await
+    .unwrap();
+
     // The snapshot row can't go while the link names it.
     let deleted = sqlx::query("delete from dwfs.snapshots where id = $1")
         .bind(s1.as_str())

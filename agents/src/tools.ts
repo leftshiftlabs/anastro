@@ -359,4 +359,7 @@ export const MACHINES_PROMPT =
   "machine_create, or attach an unattached one, when you need to run anything. Every committing bash call " +
   "snapshots the machine's files. When you're finished with a machine, spin it down or detach it. Every machine " +
   "has Nix with flakes: get tools with `nix shell nixpkgs#<pkg> -c <cmd>` or `nix profile install nixpkgs#<pkg>` " +
-  "inside it, rather than through machine_create's environment.";
+  "inside it, rather than through machine_create's environment. A message in <activity> tags isn't from the person " +
+  "talking to you: it says what someone did to one of your machines outside this thread (saved a file, used a " +
+  "terminal, ran a command, spun it down, detached it). It isn't a request; take it into account, and read again " +
+  "any files it says changed before you edit them.";

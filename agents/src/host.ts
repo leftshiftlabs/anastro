@@ -8,6 +8,7 @@
 // Postgres lease it renews; another takes over a session whose holder stopped
 // renewing (§14.10). Requests for a session another sidecar holds are queued
 // in `pi.commands` for it (see `commands.ts`).
+import type { JsonValue } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
 import { createModels, type MutableModels, type Provider } from "@earendil-works/pi-ai/models";
 import {
@@ -96,6 +97,16 @@ export type Submit = Settings & {
   sent_by?: string;
 };
 
+/**
+ * A person's action on one of the thread's machines from outside it (§14.3, §14.5): `text` is what the agent reads,
+ * `data` what the log shows (apid's `ThreadActivity`).
+ */
+export type Activity = {
+  text: string;
+  data: Record<string, unknown>;
+  request_id: string;
+};
+
 /** An edit of a queued message (§14.6); what's left out stays. */
 export type EditQueued = {
   message?: string;
@@ -111,6 +122,10 @@ const MAX_ATTACHMENTS = 10;
 
 /** What a steer's request ID starts with; a queued message sent as one has its submission's ID after it. */
 const STEER = "steer:";
+
+/** The entry kind of a person's action on a thread's machine, and what its submission's request ID starts with. */
+export const ACTIVITY = "anastro.activity";
+const ACTIVITY_REQUEST = "activity:";
 
 const COLUMNS = "thread_id, session_id, conversation_id, project_id, access, model, effort, fast, context_window, dialect, account, status, clear_pending";
 
@@ -720,6 +735,38 @@ export class Host {
     if (req.mode !== "queue") await this.declinePending(session, row, conversation, req.message, req.sent_by);
     session.lastBusy = Date.now();
     return { submission_id: submission.id };
+  }
+
+  /**
+   * Record what a person did to one of the thread's machines from outside it (§14.3, §14.5): an `anastro.activity`
+   * entry, with `text` as a user message so the agent sees it at its next turn. Nothing runs because of it: when idle
+   * the entry is placed at once, and while the thread works it waits for the next turn boundary, as a steer does.
+   * `at` is the change's place in the session's one ordered space (§14.5), where apid links its snapshot: the entry
+   * when it was placed at once, else the submission, whose ID was minted at the moment of the change, before any
+   * tool call that follows it. Retries with the same `request_id` are admitted once.
+   */
+  async activity(thread: string, req: Activity): Promise<{ submission_id: number; conversation_id: number; at: number }> {
+    const { session, row } = await this.sessionOf(thread);
+    this.notArchived(row);
+    const conversation = await this.conversation(session, row);
+    const submission = await conversation.submit(
+      {
+        type: "write",
+        entry: {
+          kind: ACTIVITY,
+          data: req.data as unknown as JsonValue,
+          model: [{ role: "user", content: `<activity>${req.text}</activity>`, timestamp: this.now() }],
+        },
+        requestId: `${ACTIVITY_REQUEST}${req.request_id}`,
+      },
+      context,
+    );
+    const placed = await submission.status(context);
+    return {
+      submission_id: submission.id,
+      conversation_id: row.conversation_id,
+      at: placed.status === "done" ? (placed.entry as number) : submission.id,
+    };
   }
 
   private async declinePending(session: OpenSession, row: Row, conversation: Conversation, reason: string, by = "a person") {

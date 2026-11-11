@@ -525,6 +525,40 @@ pub async fn link_checkpoint(
     Ok(())
 }
 
+/// Link a person's change to a thread's machine (§14.5) at `at`, its place
+/// in the thread's log (an activity entry, or the submission that will place
+/// it), if `snapshot` is still the machine's head and no committing command
+/// is running in it. A head that moved on means a tool call checkpointed
+/// after the change, and its own link covers it; a command running began
+/// before `at`, so its link would order before this one while its checkpoint
+/// holds the change and what it did after. Whether it linked; idempotent.
+pub async fn link_activity(
+    db: &Db,
+    thread: Uuid,
+    conversation: i64,
+    at: i64,
+    machine: Uuid,
+    snapshot: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let done = sqlx::query(
+        "insert into threads.checkpoint_links (thread_id, entry_id, machine_id, conversation_id, snapshot_id) \
+         select $1, $2, m.id, $4, b.head from machines.machines m join dwfs.branches b on b.id = m.branch_id \
+          where m.id = $3 and b.head = $5 \
+            and not exists (select from machines.bash_runs r \
+                             where r.machine_id = m.id and r.status = 'running' and r.commit) \
+         on conflict do nothing",
+    )
+    .bind(thread)
+    .bind(at)
+    .bind(machine)
+    .bind(conversation)
+    .bind(snapshot)
+    .execute(&mut *conn)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
 /// The `(conversation, entry)` of an `X-Anastro-Thread-Entry` value,
 /// `<conversation>/<task>`, as a checkpoint link names it.
 pub fn parse_entry(s: &str) -> Option<(i64, i64)> {
@@ -533,15 +567,22 @@ pub fn parse_entry(s: &str) -> Option<(i64, i64)> {
 }
 
 /// DWFS retention roots from checkpoint links (§13.11): the snapshot of every
-/// link whose tool call is still in its thread's Pi log, or whose thread the
-/// sidecar hasn't placed in a session yet. A deleted thread takes its links
-/// with it. For `dwfs_control::gc::GcOptions::extra_roots`: `$1` is the org.
+/// link whose tool call, or person's activity (its entry or submission), is
+/// still in its thread's Pi log, or whose thread the sidecar hasn't placed
+/// in a session yet. A deleted thread takes its links with it. For
+/// `dwfs_control::gc::GcOptions::extra_roots`: `$1` is the org.
 pub const LINK_ROOTS: &str = "select l.snapshot_id from threads.checkpoint_links l \
       join dwfs.snapshots s on s.id = l.snapshot_id \
      where s.org_id = $1 \
        and (not exists (select from pi.threads p where p.thread_id = l.thread_id) \
             or exists (select from pi.threads p join pi.tasks t \
                          on t.session_id = p.session_id and t.id = l.entry_id \
+                        where p.thread_id = l.thread_id) \
+            or exists (select from pi.threads p join pi.entries e \
+                         on e.session_id = p.session_id and e.id = l.entry_id \
+                        where p.thread_id = l.thread_id) \
+            or exists (select from pi.threads p join pi.submissions u \
+                         on u.session_id = p.session_id and u.id = l.entry_id \
                         where p.thread_id = l.thread_id))";
 
 /// A machine's files as of an entry: its latest checkpoint link at or before it.

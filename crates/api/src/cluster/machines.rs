@@ -25,6 +25,7 @@ use dwfs_control::catalog;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
+use super::activity::{self, Action, Change};
 use super::db as database;
 use super::exec::{Host, link};
 use crate::auth::resource::{self, Kind};
@@ -571,7 +572,16 @@ async fn lifecycle(
     if matches!(req, Request::SpinDown | Request::Destroy) && m.desired_state == "running" {
         final_checkpoint(state, &m, link(principal, headers, id)).await;
     }
-    transition(db::request(db, id, req, &principal.subject()).await?)
+    let t = db::request(db, id, req, &principal.subject()).await?;
+    if let (Transition::Changed(after), Some(thread)) = (&t, m.thread_id) {
+        let action = match req {
+            Request::SpinDown => Action::SpunDown,
+            Request::Resume => Action::Resumed,
+            Request::Destroy => Action::Destroyed,
+        };
+        activity::record(state, principal, after, thread, action, None).await;
+    }
+    transition(t)
 }
 
 /// Hand a machine to a thread (§14.3) in the machine's project. One held by
@@ -623,7 +633,23 @@ async fn attach_machine(
     if t.project != m.project {
         return Err(bad("the thread is in another project"));
     }
-    transition(db::attach(db, id, req.thread, req.force, &principal.subject()).await?)
+    let before = db::get(db, id).await?.and_then(|m| m.thread_id);
+    let t = db::attach(db, id, req.thread, req.force, &principal.subject()).await?;
+    if let Transition::Changed(after) = &t {
+        if let Some(from) = before.filter(|&b| b != req.thread) {
+            activity::record(&state, &principal, after, from, Action::Taken, None).await;
+        }
+        activity::record(
+            &state,
+            &principal,
+            after,
+            req.thread,
+            Action::Attached,
+            None,
+        )
+        .await;
+    }
+    transition(t)
 }
 
 /// Let go of a machine; it keeps running until it's spun down (§14.2).
@@ -645,8 +671,12 @@ async fn detach_machine(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Machine>, ApiError> {
     let db = database(&state)?;
-    machine_for(db, &principal, id).await?;
-    transition(db::detach(db, id, &principal.subject()).await?)
+    let m = machine_for(db, &principal, id).await?;
+    let t = db::detach(db, id, &principal.subject()).await?;
+    if let (Transition::Changed(after), Some(thread)) = (&t, m.thread_id) {
+        activity::record(&state, &principal, after, thread, Action::Detached, None).await;
+    }
+    transition(t)
 }
 
 /// Snapshot the machine's workspace now, without running a command
@@ -802,7 +832,23 @@ async fn restore_machine(
         _ => return Err(bad("that isn't a snapshot of this machine's workspace")),
     }
     let link = link(&principal, &headers, id);
-    transition(restore_onto(&state, &m, &fs_id, link, &principal.subject()).await?)
+    let t = restore_onto(&state, &m, &fs_id, link, &principal.subject()).await?;
+    if let (Transition::Changed(after), Some(thread)) = (&t, m.thread_id) {
+        let change = Change {
+            before: m.head.as_deref(),
+            after: fs_id.as_str(),
+        };
+        activity::record(
+            &state,
+            &principal,
+            after,
+            thread,
+            Action::Restored,
+            Some(change),
+        )
+        .await;
+    }
+    transition(t)
 }
 
 /// Move a machine onto a new branch of its workspace from `fs_id`, a
@@ -888,7 +934,7 @@ async fn move_machine(
     Json(req): Json<MoveMachine>,
 ) -> Result<Json<Machine>, ApiError> {
     let db = database(&state)?;
-    machine_for(db, &principal, id).await?;
+    let m = machine_for(db, &principal, id).await?;
     let to = match req.selector.as_deref().map(str::trim) {
         None | Some("") => None,
         Some(s) => Some(
@@ -903,7 +949,11 @@ async fn move_machine(
         graceful: req.graceful,
         allow_stop: req.allow_stop,
     };
-    transition(db::request_move(db, id, opts, &principal.subject()).await?)
+    let t = db::request_move(db, id, opts, &principal.subject()).await?;
+    if let (Transition::Changed(after), Some(thread)) = (&t, m.thread_id) {
+        activity::record(&state, &principal, after, thread, Action::Moved, None).await;
+    }
+    transition(t)
 }
 /// A new machine for `thread` with `from`'s settings and `snapshot`'s files
 /// (§14.7: a fork's copies, and a rollback's machines that went elsewhere):

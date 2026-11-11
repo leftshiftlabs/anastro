@@ -19,6 +19,7 @@ test("every route is in the OpenAPI document", () => {
     "/threads",
     "/threads/{id}",
     "/threads/{id}/submit",
+    "/threads/{id}/activity",
     "/threads/{id}/retry",
     "/threads/{id}/abort",
     "/threads/{id}/compact",

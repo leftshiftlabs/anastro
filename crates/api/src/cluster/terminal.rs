@@ -12,6 +12,10 @@
 //! the old host's stream ends saying how far it got, and the bridge attaches
 //! to the session on the new host from there, the WebSocket staying open.
 //! Keystrokes meanwhile wait for it.
+//!
+//! When the session ends, a machine attached to a thread is checkpointed, and
+//! what the session changed is recorded in the thread's log (§14.5,
+//! [`super::activity`]).
 
 use anastro_agent_proto::terminal::{Decoder, Frame};
 use anastro_api_types::Problem;
@@ -27,6 +31,7 @@ use utoipa::openapi::extensions::Extensions;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
+use super::activity::{self, Action, Change};
 use super::db as database;
 use super::exec::{Host, moved_to};
 use super::machines::machine_for;
@@ -127,6 +132,7 @@ async fn terminal(
     anastro_db::machines::touch(db, id).await?;
     let bridge = Bridge {
         app,
+        principal,
         machine: id,
         host,
         session,
@@ -142,6 +148,7 @@ fn unavailable(detail: &str) -> ApiError {
 
 struct Bridge {
     app: AppState,
+    principal: Principal,
     machine: Uuid,
     host: Host,
     session: String,
@@ -173,6 +180,7 @@ impl Bridge {
                     reason: "exited".into(),
                 };
                 socket.send(Message::Close(Some(exited))).await.ok();
+                self.ended().await;
                 return;
             }
             let Ended::Moved(offset) = ended else { break };
@@ -192,6 +200,39 @@ impl Bridge {
             }
         }
         socket.send(Message::Close(None)).await.ok();
+        self.ended().await;
+    }
+
+    /// The session is over: checkpoint a thread's machine and tell the
+    /// thread if the session changed its files.
+    async fn ended(&self) {
+        let Some(db) = self.app.db.as_ref() else {
+            return;
+        };
+        let m = match anastro_db::machines::get(db, self.machine).await {
+            Ok(Some(m)) => m,
+            _ => return,
+        };
+        let Some(thread) = m.thread_id else { return };
+        if m.workspace_id.is_none() || m.state != "running" || m.desired_state != "running" {
+            return;
+        }
+        let checkpointed = match Host::current(&self.app, self.machine).await {
+            Ok(host) => host.checkpoint(self.machine, None).await,
+            Err(e) => Err(e),
+        };
+        match checkpointed {
+            Ok(c) => {
+                if let Some(change) = Change::of(&c) {
+                    let p = &self.principal;
+                    activity::record(&self.app, p, &m, thread, Action::Terminal, Some(change))
+                        .await;
+                }
+            }
+            Err(e) => {
+                tracing::warn!(machine = %self.machine, error = %e, "checkpoint after a terminal session")
+            }
+        }
     }
 
     /// Both ways until either side ends.

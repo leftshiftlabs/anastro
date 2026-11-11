@@ -533,6 +533,52 @@
           "mode"
         ]
       },
+      "AgentsActivityRecorded": {
+        "type": "object",
+        "properties": {
+          "submission_id": {
+            "type": "integer"
+          },
+          "conversation_id": {
+            "type": "integer",
+            "description": "The thread's current branch"
+          },
+          "at": {
+            "type": "integer",
+            "description": "The change's place in the log, for its checkpoint link: the entry when placed at once, else the submission (§14.5)"
+          }
+        },
+        "required": [
+          "submission_id",
+          "conversation_id",
+          "at"
+        ]
+      },
+      "AgentsActivity": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "description": "What the agent reads, as a user message wrapped in `<activity>`"
+          },
+          "data": {
+            "type": "object",
+            "additionalProperties": {},
+            "description": "What the log shows: apid's `ThreadActivity`"
+          },
+          "request_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Retries with the same ID are admitted once"
+          }
+        },
+        "required": [
+          "text",
+          "data",
+          "request_id"
+        ]
+      },
       "AgentsRetry": {
         "type": "object",
         "properties": {
@@ -1141,6 +1187,88 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AgentsSubmitted"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such thread",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicts with the thread's state",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/threads/{id}/activity": {
+      "post": {
+        "operationId": "record_activity",
+        "summary": "Record a person's action on one of the thread's machines, for the agent and the log (§14.3, §14.5)",
+        "tags": [
+          "threads"
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentsActivity"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsActivityRecorded"
                 }
               }
             }

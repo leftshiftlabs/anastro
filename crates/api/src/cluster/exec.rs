@@ -41,6 +41,7 @@ use tokio::sync::{mpsc, oneshot};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
+use super::activity::{self, Action, Change};
 use super::db as database;
 use super::machines::{machine_for, state};
 use crate::agent::HostLink;
@@ -167,6 +168,7 @@ async fn bash(
         session: Some(run.to_string()),
     };
     let commit = req.commit && m.workspace_id.is_some();
+    let command = exec.command.clone();
     let grace = app.steer_grace.unwrap_or(STEER_GRACE);
     let (events, rx) = mpsc::channel(64);
     let (mut done, result) = oneshot::channel();
@@ -191,6 +193,7 @@ async fn bash(
                 Some(ended) => ended,
                 None => interrupt(&app, &host, id, grace, proxied.as_mut()).await,
             };
+            let mut checkpointed = None;
             if commit {
                 // Where it runs now: it may have moved meanwhile.
                 let host = Host::current(&app, id)
@@ -198,8 +201,9 @@ async fn bash(
                     .unwrap_or_else(|_| host.clone());
                 match host.checkpoint(id, link).await {
                     Ok(c) => {
-                        ended.fs_before = c.parent;
-                        ended.fs_after = Some(c.snapshot);
+                        ended.fs_before = c.parent.clone();
+                        ended.fs_after = Some(c.snapshot.clone());
+                        checkpointed = Some(c);
                     }
                     Err(e) => {
                         tracing::warn!(machine = %id, %run, error = %e, "checkpoint after bash");
@@ -209,6 +213,16 @@ async fn bash(
             }
             if let Err(e) = db::finish_run(&db, run, &ended).await {
                 tracing::error!(error = %e, %run, "recording a bash run");
+            }
+            // A person's command that changed the files of a thread's machine (§14.5).
+            if let (Some(thread), Some(change)) =
+                (m.thread_id, checkpointed.as_ref().and_then(Change::of))
+            {
+                let ran = Action::Ran {
+                    command: &command,
+                    exit_code: ended.exit_code,
+                };
+                activity::record(&app, &principal, &m, thread, ran, Some(change)).await;
             }
             let result = BashResult {
                 run,

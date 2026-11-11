@@ -2690,3 +2690,170 @@ async fn saves_files_in_the_live_workspace_and_checkpoints(pool: PgPool) {
         "{body}"
     );
 }
+
+/// An agents sidecar that takes activity (§14.5): each is recorded, at 100,
+/// 101, … of conversation 1.
+async fn activity_sidecar() -> (String, Arc<std::sync::Mutex<Vec<(String, Value)>>>) {
+    use axum::extract::{Path, State};
+    use axum::routing::post;
+    type Calls = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+    let calls: Calls = Arc::default();
+    let app = Router::new()
+        .route(
+            "/threads/{id}/activity",
+            post(
+                |State(calls): State<Calls>,
+                 Path(id): Path<String>,
+                 axum::Json(b): axum::Json<Value>| async move {
+                    static NEXT: std::sync::atomic::AtomicI64 =
+                        std::sync::atomic::AtomicI64::new(100);
+                    calls.lock().unwrap().push((id, b));
+                    let at = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::Json(json!({ "submission_id": at, "conversation_id": 1, "at": at }))
+                },
+            ),
+        )
+        .with_state(calls.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (format!("http://{addr}"), calls)
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn peoples_actions_on_a_threads_machine_are_in_its_log(pool: PgPool) {
+    use data_encoding::BASE64;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (url, calls) = activity_sidecar().await;
+    let c = Cluster::with_agents(pool.clone(), None, true, Some(url)).await;
+    let (h1, _h2) = two_hosts(&c).await;
+    let m = c.running_on_cp1(&h1, "box").await;
+    let id = m["id"].clone();
+    let mid = id_of(&id);
+    let path = format!("/v1/machines/{}", id.as_str().unwrap());
+    let thread = c.thread().await;
+    let taken = || std::mem::take(&mut *calls.lock().unwrap());
+    let links = || {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (i64, String)>(
+                "select entry_id, snapshot_id from threads.checkpoint_links \
+                 where thread_id = $1 and machine_id = $2 order by entry_id",
+            )
+            .bind(thread)
+            .bind(mid)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    let (status, _) = c
+        .post(&format!("{path}/attach"), json!({ "thread": thread }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let got = taken();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, thread.to_string());
+    assert_eq!(got[0].1["data"]["action"], "attached");
+    assert_eq!(got[0].1["data"]["by"]["name"], "alice");
+    assert_eq!(
+        got[0].1["data"]["machine"],
+        json!({ "id": id, "name": "box" })
+    );
+    assert_eq!(
+        got[0].1["text"],
+        "alice attached machine `box` to this thread."
+    );
+
+    // A save is linked where the sidecar placed it, as the machine's head.
+    let (status, saved) = c
+        .call(
+            Method::PUT,
+            &format!("{path}/files?path=src/a.rs"),
+            Some(c.alice),
+            Some(json!({ "content": BASE64.encode(b"a\n") })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let head = saved["fs_id"].as_str().unwrap().to_owned();
+    let got = taken();
+    assert_eq!(got[0].1["text"], "alice saved `src/a.rs` in machine `box`.");
+    let data = &got[0].1["data"];
+    assert_eq!(
+        (&data["action"], &data["path"]),
+        (&json!("saved"), &json!("src/a.rs"))
+    );
+    assert_eq!(data["fs_after"], head.as_str());
+    assert_eq!(data["fs_before"], m["head"]);
+    assert_eq!(links().await, vec![(101, head.clone())]);
+
+    // A person's committing command that changed the files.
+    let ran = c.bash_with(&id, json!({ "cmd": "make fmt" }), &[]).await;
+    let got = taken();
+    assert_eq!(got[0].1["data"]["action"], "ran");
+    assert_eq!(got[0].1["data"]["command"], "make fmt");
+    assert_eq!(got[0].1["data"]["exit_code"], 0);
+    assert_eq!(got[0].1["data"]["fs_after"], ran["fs_after"]);
+    assert_eq!(
+        got[0].1["text"],
+        "alice ran `make fmt` in machine `box` (exit code 0), changing its files."
+    );
+    assert_eq!(
+        links().await.last(),
+        Some(&(102, ran["fs_after"].as_str().unwrap().to_owned()))
+    );
+
+    // While a committing command runs, it began before the save: its own
+    // link will cover the save, so the save's isn't written.
+    let host = c.machine(&id).await["host"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    let running =
+        anastro_db::machines::start_run(&c.db, mid, "k-running", "sleep 1", true, Some(host), None)
+            .await
+            .unwrap();
+    assert!(matches!(
+        running,
+        anastro_db::machines::StartRun::Started(_)
+    ));
+    let (status, _) = c
+        .call(
+            Method::PUT,
+            &format!("{path}/files?path=src/b.rs"),
+            Some(c.alice),
+            Some(json!({ "content": BASE64.encode(b"b\n") })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(taken()[0].1["data"]["action"], "saved");
+    assert_eq!(links().await.len(), 2);
+    sqlx::query(
+        "update machines.bash_runs set status = 'exited' where idempotency_key = 'k-running'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // A head that moved on since isn't linked either.
+    assert!(
+        !anastro_db::threads::link_activity(&c.db, thread, 1, 200, mid, &head)
+            .await
+            .unwrap()
+    );
+
+    // Spinning down and detaching; once detached, nothing more is told.
+    let (status, _) = c.post(&format!("{path}/spin-down"), json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = c.post(&format!("{path}/detach"), json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = c.post(&format!("{path}/resume"), json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let got: Vec<_> = taken()
+        .into_iter()
+        .map(|(_, b)| b["data"]["action"].clone())
+        .collect();
+    assert_eq!(got, vec![json!("spun_down"), json!("detached")]);
+}

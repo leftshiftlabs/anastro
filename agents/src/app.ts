@@ -170,6 +170,24 @@ const Retry = z
   })
   .openapi("AgentsRetry");
 
+const Activity = z
+  .object({
+    text: z.string().min(1).openapi({ description: "What the agent reads, as a user message wrapped in `<activity>`" }),
+    data: z.record(z.string(), z.unknown()).openapi({ description: "What the log shows: apid's `ThreadActivity`" }),
+    request_id: z.string().min(1).openapi({ description: "Retries with the same ID are admitted once" }),
+  })
+  .openapi("AgentsActivity");
+
+const ActivityRecorded = z
+  .object({
+    submission_id: z.number().int(),
+    conversation_id: z.number().int().openapi({ description: "The thread's current branch" }),
+    at: z.number().int().openapi({
+      description: "The change's place in the log, for its checkpoint link: the entry when placed at once, else the submission (§14.5)",
+    }),
+  })
+  .openapi("AgentsActivityRecorded");
+
 const Submitted = z.object({ submission_id: z.number().int() }).openapi("AgentsSubmitted");
 
 const Decision = z
@@ -324,6 +342,14 @@ const routes = {
     responses: { 200: json(State, "The thread's state"), ...errors },
   }),
   submit: postWith("/threads/{id}/submit", "submit", "Send or steer with a message (§14.6)", ThreadId, Submit, Submitted),
+  activity: postWith(
+    "/threads/{id}/activity",
+    "record_activity",
+    "Record a person's action on one of the thread's machines, for the agent and the log (§14.3, §14.5)",
+    ThreadId,
+    Activity,
+    ActivityRecorded,
+  ),
   retry: postWith(
     "/threads/{id}/retry",
     "retry",
@@ -505,6 +531,16 @@ export function createApp(host?: Host, commands?: Commands) {
     };
     return c.json(r, 200);
   });
+  app.openapi(routes.activity, async (c) =>
+    c.json(
+      (await dispatch.dispatch({ op: "activity", thread: c.req.valid("param").id, args: c.req.valid("json") })) as {
+        submission_id: number;
+        conversation_id: number;
+        at: number;
+      },
+      200,
+    ),
+  );
   app.openapi(routes.retry, async (c) =>
     c.json(
       (await dispatch.dispatch({ op: "retry", thread: c.req.valid("param").id, args: c.req.valid("json") })) as {

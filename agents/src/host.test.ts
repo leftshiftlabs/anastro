@@ -740,6 +740,75 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect(rows.length).toBe(0);
   });
 
+  it("records a person's action on a machine for the agent's next turn, without starting a run", async () => {
+    const thread = crypto.randomUUID();
+    let seen = "";
+    const h = host(new FakeAnastrod(), new Map(), {
+      provider: (t, model) => {
+        const faux = fauxProvider({ provider: providerId(t), models: [{ id: model }] });
+        faux.setResponses([
+          fauxAssistantMessage("hello"),
+          (context) => {
+            seen = JSON.stringify(context.messages);
+            return fauxAssistantMessage("noted");
+          },
+        ]);
+        return faux.provider;
+      },
+    });
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "hi" });
+    await settled(h, thread);
+    const data = { action: "saved", machine: { id: "m1", name: "box" }, path: "src/a.ts" };
+    const text = "frank saved src/a.ts in machine box.";
+    const first = await h.activity(thread, { text, data, request_id: "r1" });
+    expect((await h.activity(thread, { text, data, request_id: "r1" })).submission_id).toBe(first.submission_id);
+    expect((await h.state(thread)).status).toBe("idle");
+    const logged = await log(h, thread);
+    expect(logged.map((e) => e.kind)).toEqual(["pi.user", "pi.assistant", "anastro.activity"]);
+    expect(logged[2]!.data).toEqual(data);
+    expect(first.at).toBe(logged[2]!.id);
+    expect(first.conversation_id).toBe((await h.state(thread)).conversation_id);
+
+    await h.submit(thread, { message: "carry on", mode: "queue" });
+    await until(async () => ((await kinds(h, thread)).length === 5 ? true : undefined), "the next answer");
+    expect(seen).toContain(`<activity>${text}</activity>`);
+  });
+
+  it("holds a person's action back until the running work reaches a turn boundary", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const box = { id: crypto.randomUUID(), name: "box", project: PROJECT, state: "running", thread };
+    fake.machines.set(box.id, box);
+    let started!: () => void;
+    const running = new Promise<void>((r) => (started = r));
+    let finish!: () => void;
+    fake.bash = () =>
+      new Promise((resolve) => {
+        started();
+        finish = () => resolve({ exit_code: 0, output: "ok" });
+      });
+    const h = host(
+      fake,
+      new Map([
+        [
+          thread,
+          [fauxAssistantMessage(fauxToolCall("bash", { machine: box.id, command: "make" }), { stopReason: "toolUse" }), fauxAssistantMessage("done")],
+        ],
+      ]),
+    );
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "go" });
+    await running;
+    const recorded = await h.activity(thread, { text: "frank ran ls in machine box.", data: { action: "ran" }, request_id: "r2" });
+    expect(recorded.at).toBe(recorded.submission_id);
+    expect(await kinds(h, thread)).not.toContain("anastro.activity");
+    finish();
+    await settled(h, thread);
+    const logged = await log(h, thread);
+    const activity = logged.findIndex((e) => e.kind === "anastro.activity");
+    expect(activity).toBeGreaterThan(logged.findIndex((e) => e.kind === "pi.tool-result"));
+    expect(logged[activity]!.id).toBeGreaterThan(recorded.at);
+  });
+
   it("gives the model a message's attachments, and keeps them in the log", async () => {
     const thread = crypto.randomUUID();
     let seen: unknown;

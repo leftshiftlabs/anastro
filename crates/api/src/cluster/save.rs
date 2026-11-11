@@ -5,8 +5,9 @@
 //! does (writing the volume on the host would leave the guest's page cache
 //! stale). `expected_sha256`, the hash of what the edit started from, makes
 //! a file a command or terminal changed meanwhile a 409 rather than lost
-//! work. The save is then checkpointed, unlinked, like a person's terminal
-//! session (§14.5), so it's in the machine's history and diffs at once.
+//! work. The save is then checkpointed, so it's in the machine's history and
+//! diffs at once, and the thread the machine is attached to gets an entry
+//! saying so, linked to the checkpoint (§14.5, [`super::activity`]).
 
 use anastro_agent_proto::{FileWritten, WriteFile};
 use anastro_api_types::Problem;
@@ -22,6 +23,7 @@ use http_body_util::BodyExt;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
+use super::activity::{self, Action, Change};
 use super::db as database;
 use super::exec::Host;
 use super::machines::machine_for;
@@ -125,7 +127,17 @@ async fn save_file(
     )
     .await?;
     db::touch(db, id).await?;
-    let (fs_id, checkpoint_error) = match host.checkpoint(id, None).await {
+    let checkpointed = host.checkpoint(id, None).await;
+    // The thread it's attached to reads that a person saved it (§14.5).
+    let changed = match &checkpointed {
+        Ok(c) => Change::of(c).map(Some),
+        Err(_) => Some(None),
+    };
+    if let (Some(thread), Some(change)) = (m.thread_id, changed) {
+        let saved = Action::Saved { path: &path };
+        activity::record(&app, &principal, &m, thread, saved, change).await;
+    }
+    let (fs_id, checkpoint_error) = match checkpointed {
         Ok(c) => (Some(c.snapshot), None),
         Err(e) => (None, Some(e.to_string())),
     };
