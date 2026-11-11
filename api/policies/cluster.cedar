@@ -634,6 +634,10 @@ when { principal is User || principal is ServiceAccount };
 @id("rebalance_hosts:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"rebalance_hosts", resource);
 
+@id("regenerate_thread_title:project:editor")
+permit (principal, action == Action::"regenerate_thread_title", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("remove_inference_account:authenticated")
 permit (principal, action == Action::"remove_inference_account", resource)
 when { principal is User || principal is ServiceAccount };

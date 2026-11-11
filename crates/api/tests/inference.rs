@@ -1739,3 +1739,132 @@ async fn threads_call_each_model_on_the_dialect_its_account_takes(pool: PgPool) 
         ANTHROPIC_KEY
     );
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_thread_is_named_from_its_first_messages(pool: PgPool) {
+    let c = Cluster::new(pool.clone(), 1).await;
+    let (url, _) = recording_sidecar().await;
+    let node = app(
+        AppState {
+            db: Some(pool.clone().into()),
+            inference: Some(c.inference[0].clone()),
+            agents: Some(anastro_api::cluster::threads::Agents {
+                client: anastro_agents_client::Client::new(url),
+                default_access: anastro_api_types::threads::ThreadAccess::Full,
+            }),
+            ..Default::default()
+        },
+        ServeOptions { ui_dir: None },
+    );
+    let call = |path: String, key: EndpointId, body: Option<Value>| {
+        let node = node.clone();
+        async move {
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(body.map_or(Body::empty(), |b| Body::from(b.to_string())))
+                .unwrap();
+            req.extensions_mut().insert(Peer(key));
+            let res = node.oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
+            )
+        }
+    };
+    let owner = user(&pool, "owner").await;
+    let acme = org(&pool, "acme", &[(&owner, "owner")]).await;
+    let project = Uuid::now_v7();
+    sqlx::query("insert into auth.projects (id, org_id, name) values ($1, $2, 'api')")
+        .bind(project)
+        .bind(acme)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, body) = call(
+        "/v1/threads".into(),
+        owner.key,
+        Some(json!({ "project": project, "title": "fix the thing" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let thread: Uuid = body["thread"]["id"].as_str().unwrap().parse().unwrap();
+    let regenerate = format!("/v1/threads/{thread}/regenerate-title");
+
+    // Nothing said yet: nothing to name it from.
+    let session = Uuid::now_v7();
+    sqlx::query("insert into pi.sessions (id) values ($1)")
+        .bind(session)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into pi.threads (thread_id, session_id, conversation_id, project_id, access) \
+         values ($1, $2, 1, $3, 'supervised')",
+    )
+    .bind(thread)
+    .bind(session)
+    .bind(project)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (status, body) = call(regenerate.clone(), owner.key, None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    for (id, kind, role, text) in [
+        (1i64, "pi.user", "user", "The login page loops after OAuth"),
+        (
+            2,
+            "pi.assistant",
+            "assistant",
+            "It redirects back to itself.",
+        ),
+    ] {
+        let record = json!({ "id": id, "kind": kind,
+                             "model": [{ "role": role, "content": [{ "type": "text", "text": text }] }] });
+        sqlx::query(
+            "insert into pi.entries (session_id, id, conversation_id, commit_seq, record) \
+             values ($1, $2, 1, $2, $3)",
+        )
+        .bind(session)
+        .bind(id)
+        .bind(record.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    // No account to ask.
+    let (status, body) = call(regenerate.clone(), owner.key, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    let (status, body) = c
+        .call(
+            Method::POST,
+            "/v1/inference/accounts",
+            Some(owner.key),
+            Some(json!({ "kind": "anthropic-api-key", "api_key": ANTHROPIC_KEY, "base_url": c.base })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call(regenerate, owner.key, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["thread"]["title"], "pong");
+    let asked = c.upstream("/v1/messages");
+    let sent = &asked.last().unwrap().1;
+    assert_eq!(sent["model"], "gpt-test");
+    assert!(sent.get("stream").is_none(), "{sent}");
+    let prompt = sent["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        prompt.contains("User: The login page loops after OAuth")
+            && prompt.contains("Assistant: It redirects back to itself."),
+        "{prompt}"
+    );
+    let used = c.usage(1).await;
+    assert_eq!(
+        (used[0].0.as_str(), used[0].3.as_str(), used[0].4),
+        ("gpt-test", "ok", Some(thread))
+    );
+}

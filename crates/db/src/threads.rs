@@ -879,3 +879,29 @@ pub async fn search(db: &Db, project: Uuid, q: &str) -> Result<Vec<Found>, sqlx:
         }))
         .collect())
 }
+
+/// The records of the first `limit` messages on a thread's current branch,
+/// yours and the agent's, oldest first, back through the conversations it
+/// was forked or rolled back from as [`search`] reads them.
+pub async fn first_messages(db: &Db, thread: Uuid, limit: i64) -> Result<Vec<String>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_scalar(
+        "with recursive chain (session_id, conversation_id, upper, depth) as ( \
+           select session_id, conversation_id, null::bigint, 0 from pi.threads where thread_id = $1 \
+           union all \
+           select c.session_id, (r.record::jsonb #>> '{parent,conversationId}')::bigint, \
+                  least(c.upper, (r.record::jsonb #>> '{parent,at}')::bigint), c.depth + 1 \
+           from chain c join pi.conversations r on r.session_id = c.session_id and r.id = c.conversation_id \
+           where r.record::jsonb #> '{parent,conversationId}' is not null and c.depth < 64 \
+         ) \
+         select e.record from chain c \
+         join pi.entries e on e.session_id = c.session_id and e.conversation_id = c.conversation_id \
+           and (c.upper is null or e.id <= c.upper) \
+         where e.record::jsonb ->> 'kind' in ('pi.user', 'pi.assistant') \
+         order by e.id limit $2",
+    )
+    .bind(thread)
+    .bind(limit)
+    .fetch_all(&mut *conn)
+    .await
+}

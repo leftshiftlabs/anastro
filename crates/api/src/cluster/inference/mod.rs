@@ -9,7 +9,7 @@
 mod accounts;
 mod gateway;
 
-pub(crate) use gateway::{Serving, serving};
+pub(crate) use gateway::{OnBehalf, Serving, complete, serving};
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

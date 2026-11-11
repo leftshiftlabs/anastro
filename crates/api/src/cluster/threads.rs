@@ -48,6 +48,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(thread_defaults))
         .routes(routes!(search_threads))
         .routes(routes!(get_thread, update_thread, delete_thread))
+        .routes(routes!(regenerate_thread_title))
         .routes(routes!(update_thread_state))
         .routes(routes!(archive_thread))
         .routes(routes!(unarchive_thread))
@@ -1086,6 +1087,120 @@ async fn update_thread(
     {
         live = a.client.thread_state(&id).await.ok();
     }
+    Ok(Json(detail(&t, live)))
+}
+
+/// The messages a title is made from, and how much of each.
+const TITLE_MESSAGES: i64 = 6;
+const TITLE_MESSAGE_CHARS: usize = 2_000;
+const TITLE_CHARS: usize = 80;
+
+const TITLE_PROMPT: &str = "You write concise titles for coding conversations. \
+    Answer with the title only: at most 6 words, plain text, no quotes, no trailing period.";
+
+/// What a model answered as a title, as one: its first line, without the
+/// quotes, label or period it may have added; none if that leaves nothing.
+fn title_from(answer: &str) -> Option<String> {
+    let line = answer.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = line
+        .strip_prefix("Title:")
+        .or_else(|| line.strip_prefix("title:"))
+        .unwrap_or(line)
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '*' | '#'))
+        .trim()
+        .trim_end_matches('.')
+        .trim();
+    let t: String = line.chars().take(TITLE_CHARS).collect();
+    let t = t.trim();
+    (!t.is_empty()).then(|| t.to_owned())
+}
+
+/// Name a thread from its first messages with the org's default model (T3
+/// Code's regenerate title), as a rename by the caller.
+#[utoipa::path(
+    post,
+    path = "/v1/threads/{id}/regenerate-title",
+    tag = "threads",
+    operation_id = "regenerate_thread_title",
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
+    params(("id" = Uuid, Path)),
+    responses(
+        (status = 200, body = ThreadDetail),
+        (status = 404, description = "No such thread, or no inference account to ask", body = Problem),
+        (status = 409, description = "Archived", body = Problem),
+        (status = 422, description = "No messages to name it from", body = Problem),
+        (status = 502, description = "The model call failed, or answered nothing usable", body = Problem),
+        (status = 503, body = Problem),
+    )
+)]
+async fn regenerate_thread_title(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ThreadDetail>, ApiError> {
+    let (t, user) = thread_for(&state, &principal, id).await?;
+    let db = db(&state)?;
+    let archived = || ApiError::new(StatusCode::CONFLICT, "the thread is archived");
+    if t.archived_at.is_some() {
+        return Err(archived());
+    }
+    let mut transcript = String::new();
+    for record in db_threads::first_messages(db, id, TITLE_MESSAGES).await? {
+        let Some((role, text)) = spoken(&record) else {
+            continue;
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let who = match role {
+            SpeakerRole::User => "User",
+            SpeakerRole::Assistant => "Assistant",
+        };
+        let text: String = text.chars().take(TITLE_MESSAGE_CHARS).collect();
+        transcript.push_str(&format!("{who}: {text}\n\n"));
+    }
+    if transcript.is_empty() {
+        return Err(unprocessable(
+            "the thread has no messages to make a title from",
+        ));
+    }
+    let inf = state.inference.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "inference isn't enabled on this cluster",
+        )
+    })?;
+    let org = anastro_db::orgs::get_project(db, t.project_id)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such project"))?
+        .org_id;
+    let on = super::inference::OnBehalf {
+        org,
+        user,
+        project: Some(t.project_id),
+        thread: Some(id),
+    };
+    let prompt = format!("Write a title for this conversation.\n\n{transcript}");
+    let answer = super::inference::complete(inf, db, on, TITLE_PROMPT, &prompt).await?;
+    let new = title_from(&answer).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "the model answered without a title",
+        )
+    })?;
+    if !db_threads::rename(db, id, &new, user).await? {
+        return Err(archived());
+    }
+    let t = db_threads::get(db, id).await?.expect("still there");
+    let live = match &state.agents {
+        Some(a) => a.client.thread_state(&id).await.ok(),
+        None => None,
+    };
     Ok(Json(detail(&t, live)))
 }
 

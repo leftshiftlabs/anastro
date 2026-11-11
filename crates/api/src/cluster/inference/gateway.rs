@@ -723,7 +723,24 @@ async fn serve(
         return Ok(res);
     }
 
-    let result = if codex {
+    match collect(resp, &mut recorder, codex).await {
+        Ok(v) => {
+            let mut res = Json(v).into_response();
+            res.headers_mut().insert(ACCOUNT_HEADER, account_header);
+            Ok(res)
+        }
+        Err(detail) => Err(Refused::new(StatusCode::BAD_GATEWAY, "upstream", detail)),
+    }
+}
+
+/// A whole response to a request that didn't ask to stream, its usage fed
+/// to the recorder.
+async fn collect(
+    resp: reqwest::Response,
+    recorder: &mut Recorder,
+    codex: bool,
+) -> Result<Value, String> {
+    if codex {
         // The backend always streams; collect it for a caller that didn't ask to.
         let mut up = resp.bytes_stream();
         while let Some(chunk) = up.next().await {
@@ -736,33 +753,132 @@ async fn serve(
             }
         }
         recorder.ended = true;
-        match recorder.meter.collected() {
+        return match recorder.meter.collected() {
             Some(r) if recorder.meter.completed => Ok(r),
             _ => Err(recorder.meter.error.clone().unwrap_or_else(|| {
                 "the provider's stream ended before the response completed".into()
             })),
-        }
-    } else {
-        let parsed = resp.json::<Value>().await;
-        recorder.ended = true;
-        match parsed {
-            Ok(v) => {
-                recorder.meter.body(&v);
-                Ok(v)
-            }
-            Err(e) => Err(format!(
-                "reading the provider's response: {}",
-                e.without_url()
-            )),
-        }
-    };
-    match result {
+        };
+    }
+    let parsed = resp.json::<Value>().await;
+    recorder.ended = true;
+    match parsed {
         Ok(v) => {
-            let mut res = Json(v).into_response();
-            res.headers_mut().insert(ACCOUNT_HEADER, account_header);
-            Ok(res)
+            recorder.meter.body(&v);
+            Ok(v)
         }
-        Err(detail) => Err(Refused::new(StatusCode::BAD_GATEWAY, "upstream", detail)),
+        Err(e) => Err(format!(
+            "reading the provider's response: {}",
+            e.without_url()
+        )),
+    }
+}
+
+/// Who `apid` asks a model for, for its own uses (naming a thread).
+pub(crate) struct OnBehalf {
+    pub org: Uuid,
+    pub user: Uuid,
+    pub project: Option<Uuid>,
+    pub thread: Option<Uuid>,
+}
+
+/// The org's default model's answer to `prompt` after `system`, as text: on
+/// the account that serves it, in the dialect it takes as it is, recorded as
+/// the user's usage like any gateway call.
+pub(crate) async fn complete(
+    inf: &Inference,
+    db: &Db,
+    on: OnBehalf,
+    system: &str,
+    prompt: &str,
+) -> Result<String, Refused> {
+    let s = serving(inf, db, on.org, None).await?.ok_or_else(|| {
+        Refused::new(
+            StatusCode::NOT_FOUND,
+            "no_account",
+            "the org has no inference account with a model to ask",
+        )
+    })?;
+    let account = store::get_account(db, s.account)
+        .await?
+        .ok_or_else(|| Refused::new(StatusCode::NOT_FOUND, "no_account", "the account is gone"))?;
+    let body = match s.dialect {
+        Dialect::Responses => serde_json::json!({
+            "model": s.model,
+            "instructions": system,
+            "input": [{ "role": "user", "content": prompt }],
+            "store": false,
+        }),
+        Dialect::ChatCompletions => serde_json::json!({
+            "model": s.model,
+            "messages": [
+                { "role": "system", "content": system },
+                { "role": "user", "content": prompt },
+            ],
+        }),
+        Dialect::Messages => serde_json::json!({
+            "model": s.model,
+            "max_tokens": 1024,
+            "system": system,
+            "messages": [{ "role": "user", "content": prompt }],
+        }),
+    };
+    let session = on.thread.unwrap_or_else(Uuid::now_v7).to_string();
+    let (resp, prepared) = send(inf, db, &account, s.dialect, body, &[], &session).await?;
+    let status = resp.status();
+    let codex = kind_of(&account) == AccountKind::CodexOauth;
+    let mut recorder = Recorder {
+        db: db.clone(),
+        record: UsageRecord {
+            org: on.org,
+            account: account.id,
+            user: Some(on.user),
+            principal: format!("user:{}", on.user),
+            project: on.project,
+            thread: on.thread,
+            machine: None,
+            model: prepared.model.clone(),
+            ..Default::default()
+        },
+        meter: Meter::new(s.dialect, codex),
+        ended: false,
+    };
+    let upstream = |d: String| Refused::new(StatusCode::BAD_GATEWAY, "upstream", d);
+    if !status.is_success() {
+        recorder.meter.error = Some(format!("provider answered {status}"));
+        recorder.ended = true;
+        return Err(upstream(format!("the provider answered {status}")));
+    }
+    let v = collect(resp, &mut recorder, codex)
+        .await
+        .map_err(upstream)?;
+    Ok(answer_text(s.dialect, &v))
+}
+
+/// The text of a whole response, in any of the dialects.
+fn answer_text(dialect: Dialect, v: &Value) -> String {
+    let texts = |parts: &Value, kind: &str| -> String {
+        parts
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| p["type"] == kind)
+            .filter_map(|p| p["text"].as_str())
+            .collect()
+    };
+    match dialect {
+        Dialect::Responses => v["output"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|i| i["type"] == "message")
+            .map(|i| texts(&i["content"], "output_text"))
+            .collect(),
+        Dialect::ChatCompletions => v["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        Dialect::Messages => texts(&v["content"], "text"),
     }
 }
 
