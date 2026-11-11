@@ -562,8 +562,9 @@ on sh -c 'rm -f /tmp/term.*; mkfifo /tmp/term.in; sleep 600 </dev/null 1<>/tmp/t
 on sh -c "anastroctl --anastroconfig $client terminal m4 </tmp/term.in >/tmp/term.out 2>/tmp/term.err; echo \$? >/tmp/term.code" &
 term=$!
 keys() { printf '%s\n' "$1" | on sh -c 'cat >/tmp/term.in'; }
-# Its output's lines, without the shell's escapes (bracketed paste).
-term_lines() { on sed -e 's/\x1b\[[0-9;?]*[a-zA-Z]//g; s/\r//g' /tmp/term.out | grep -x "$1" || true; }
+# Its output's lines, without the shell's escapes (bracketed paste) or the
+# guest's own OSC naming the program that runs (`ESC ] 6973 ; name BEL`).
+term_lines() { on sed -e 's/\x1b\][^\x07]*\x07//g; s/\x1b\[[0-9;?]*[a-zA-Z]//g; s/\r//g' /tmp/term.out | grep -x "$1" || true; }
 term_has() { [ -n "$(term_lines "$1")" ]; }
 keys 'echo shell-$$'
 wait_for 30 "the terminal's shell" term_has 'shell-[0-9]*'
