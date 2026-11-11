@@ -16,6 +16,7 @@ export const MAX_CONTRAST = 200;
 export const THREAD_DETAILS_ITEMS = [
   { id: "changes", label: "Changes", defaultVisible: true },
   { id: "lineage", label: "Lineage", defaultVisible: true },
+  { id: "sideChats", label: "Side chats", defaultVisible: true },
   { id: "usage", label: "Usage", defaultVisible: false },
   { id: "context", label: "Context window", defaultVisible: false },
 ] as const;

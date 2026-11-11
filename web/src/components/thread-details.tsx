@@ -5,9 +5,9 @@
 // calls used and how full its context is. Right-click it to choose what shows.
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { FileDiffIcon, GitForkIcon, MessageSquareIcon, SlidersHorizontalIcon, SquareMenuIcon } from "lucide-react";
+import { FileDiffIcon, GitForkIcon, MessageSquareIcon, MessagesSquareIcon, SlidersHorizontalIcon, SquareMenuIcon } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
-import { machineDiffQuery, threadQuery, threadsQuery } from "@/api/queries";
+import { machineDiffQuery, sideChatsQuery, threadQuery, threadsQuery } from "@/api/queries";
 import type { Machine, ThreadDetail, ThreadEntry } from "@/api/types";
 import { callsRange, machineCalls } from "@/lib/diff-scopes";
 import { fmt } from "@/lib/inference";
@@ -93,6 +93,19 @@ function Lineage({ thread: t }: { thread: ThreadDetail["thread"] }) {
       ))}
     </>
   );
+}
+
+/** The thread's side chats (§14.14), newest first, each opening in its panel tab. */
+function SideChats({ thread }: { thread: string }) {
+  const chats = useQuery(sideChatsQuery(thread)).data ?? [];
+  const openSideChat = useUi((s) => s.openSideChat);
+  return chats.map((c) => (
+    <button key={c.id} type="button" className={ROW} onClick={() => openSideChat(c.id)}>
+      <MessagesSquareIcon className={ICON} aria-hidden />
+      <span className="min-w-0 flex-1 truncate">{c.title || "Side chat"}</span>
+      {(c.status === "running" || c.status === "starting" || c.status === "waiting") && <span className="text-xs text-muted-foreground">{c.status === "waiting" ? "Waiting" : "Working"}</span>}
+    </button>
+  ));
 }
 
 /** One label, hairline and value row (T3 Code's UsageRow). */
@@ -228,6 +241,11 @@ export function ThreadDetails({
             {visible.lineage && hasLineage && (
               <Section title="Lineage">
                 <Lineage thread={t} />
+              </Section>
+            )}
+            {visible.sideChats && (
+              <Section title="Side chats">
+                <SideChats thread={t.id} />
               </Section>
             )}
             {visible.usage && usage && (
