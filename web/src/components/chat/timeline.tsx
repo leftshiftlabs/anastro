@@ -672,6 +672,20 @@ function RowStamp({ at, className }: { at: number | undefined; className?: strin
 /** A finished turn's work, folded: "Worked for 12s", opening to show it (T3 Code's turn fold). */
 function TurnFoldRow({ fold, expanded, onToggle }: { fold: TurnFold; expanded: boolean; onToggle(): void }) {
   const Chevron = expanded ? ChevronDownIcon : ChevronRightIcon;
+  // A superseded attempt: its own box, saying what cut it off (T3 Code's AttemptFoldTimelineRow).
+  if (fold.cutOff)
+    return (
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={onToggle}
+        className="flex w-full cursor-pointer items-center gap-2 rounded-md border border-border/60 bg-muted/20 px-2.5 py-2 text-left transition-colors select-none hover:bg-muted/35 focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:outline-none focus-visible:ring-inset"
+      >
+        <Chevron className="size-3.5 shrink-0 text-muted-foreground" />
+        <span className="text-xs font-medium text-foreground/80">{fold.label}</span>
+        <span className="text-2xs text-muted-foreground">Cut off by a steer</span>
+      </button>
+    );
   return (
     <div className="group/timeline-row relative flex items-center gap-1 border-b border-border/60 pt-1 pe-0.5 pb-2">
       <button

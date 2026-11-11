@@ -78,6 +78,28 @@ test("a finished turn's work folds behind how long it took, until you open it", 
   expect(screen.queryByRole("button", { name: /Worked for/ })).not.toBeInTheDocument();
 });
 
+test("work a steer cut off folds as a superseded attempt; an attempt that answered folds as usual", () => {
+  const interrupted = { ...call, result: { ...call.result, details: { exit_code: 130, interrupted: true } } };
+  const rows = (answer?: Row): Row[] => [
+    { kind: "user", id: "u", entry: 1, text: "fix it", images: [], files: [], at: 1_000 },
+    { kind: "work", id: "w", entry: 2, live: false, entries: [{ kind: "tool", id: "t", entry: 2, call: interrupted }] },
+    ...(answer ? [answer] : []),
+    { kind: "user", id: "s", entry: 5, text: "no, the other test", images: [], files: [], steer: "steer" },
+    { kind: "text", id: "b", entry: 6, text: "On it.", streaming: false },
+  ];
+  const { unmount } = renderTimeline(rows());
+  const fold = screen.getByRole("button", { name: /Superseded attempt/ });
+  expect(fold).toHaveTextContent("Cut off by a steer");
+  expect(screen.queryByRole("button", { name: "pnpm test" })).not.toBeInTheDocument();
+  fireEvent.click(fold);
+  expect(screen.getByRole("button", { name: "pnpm test" })).toBeInTheDocument();
+  unmount();
+
+  renderTimeline(rows({ kind: "text", id: "a", entry: 4, text: "Done.", streaming: false }));
+  expect(screen.queryByRole("button", { name: /Superseded attempt/ })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /You stopped/ })).toBeInTheDocument();
+});
+
 test("a finished turn lists what it changed, and opens the turn's diff", async () => {
   const change = { machine: "m1", name: "auth-repro", from: "s0", to: "s1" };
   const qc = new QueryClient();

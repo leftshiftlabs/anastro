@@ -234,6 +234,8 @@ export type TurnFold = {
   at?: number;
   /** The rows it folds away: all but the turn's last answer. */
   hidden: Set<string>;
+  /** A steer cut the work off before it answered (T3 Code's superseded attempt). */
+  cutOff?: boolean;
 };
 
 /** When a row ended, as far as it says. */
@@ -253,12 +255,21 @@ const stoppedRow = (r: Row) =>
   ((r.kind === "text" || r.kind === "work") && !!r.stopped) ||
   (r.kind === "work" && r.entries.some((e) => e.kind === "tool" && !!bashDetails(e.call)?.interrupted));
 
+/** Work an interrupting steer cut off: you stopped it, or its calls were interrupted or aborted. */
+const cutRow = (r: Row) =>
+  stoppedRow(r) || (r.kind === "work" && r.entries.some((e) => e.kind === "tool" && !!e.call.result?.isError && /\b(?:abort|interrupt)/i.test(e.call.result.text)));
+
+/** An answer that finished: the attempt gave one, so nothing was cut off. */
+const answered = (r: Row | undefined) => r?.kind === "text" && !r.stopped && !r.error;
+
 type FinishedTurn = {
   user: Extract<Row, { kind: "user" }>;
   /** The rows after your message, up to the next. */
   turn: Row[];
   /** Where in `turn` its last answer is: `turn.length` without one. */
   terminal: number;
+  /** Your message after it, if any. */
+  next?: Extract<Row, { kind: "user" }>;
 };
 
 /**
@@ -274,7 +285,8 @@ function finishedTurns(rows: Row[], active: boolean): FinishedTurn[] {
     if (turn.length === 0 || (last && active)) return [];
     if (turn.some((r) => (r.kind === "text" && r.streaming) || (r.kind === "work" && r.live))) return [];
     const terminal = turn.findLastIndex((r) => r.kind === "text");
-    return [{ user: rows[start] as FinishedTurn["user"], turn, terminal: terminal < 0 ? turn.length : terminal }];
+    const next = last ? undefined : (rows[starts[n + 1]] as FinishedTurn["user"]);
+    return [{ user: rows[start] as FinishedTurn["user"], turn, terminal: terminal < 0 ? turn.length : terminal, next }];
   });
 }
 
@@ -292,7 +304,13 @@ export function turnAnswers(rows: Row[], active: boolean): Map<string, Extract<R
  */
 export function turnFolds(rows: Row[], active: boolean): Map<string, TurnFold> {
   const out = new Map<string, TurnFold>();
-  for (const { user, turn, terminal } of finishedTurns(rows, active)) {
+  for (const { user, turn, terminal, next } of finishedTurns(rows, active)) {
+    // Work a steer cut off before it answered folds as the attempt it was, all of it.
+    if (next?.steer && turn.some(cutRow) && !answered(turn.at(-1))) {
+      const attempt = turn.filter((r) => r.kind === "work" || r.kind === "text");
+      if (attempt.length > 0) out.set(attempt[0].id, { turn: user.id, label: "Superseded attempt", at: user.at, hidden: new Set(attempt.map((r) => r.id)), cutOff: true });
+      continue;
+    }
     // A proposed plan is what its turn is for: it stays out of the fold.
     const hidden = turn.filter((r, i) => i !== terminal && r.kind !== "plan" && !(i > terminal && r.kind === "work" && r.entries.some(failed)));
     // Only answers (a failed one and its retries) and notes: no work to tell of.
