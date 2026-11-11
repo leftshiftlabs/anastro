@@ -755,7 +755,9 @@ async fn thread_tokens_limits_cutoffs_and_budgets(pool: PgPool) {
     assert_eq!(
         models["data"],
         json!([{ "id": "gpt-test", "object": "model", "owned_by": "OpenAI",
-                                        "account": account, "account_kind": "openai-api-key" }]),
+                 "account": account, "account_kind": "openai-api-key",
+                 "capabilities": { "context_window": null, "efforts": [], "default_effort": null,
+                                   "thinking_toggle": false, "fast": false } }]),
         "only the token's account"
     );
 
@@ -884,6 +886,117 @@ async fn thread_tokens_limits_cutoffs_and_budgets(pool: PgPool) {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(header(&headers, "anastro-inference-error"), "not_member");
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn efforts_and_fast_mode_reach_each_provider_its_own_way(pool: PgPool) {
+    let c = Cluster::new(pool.clone(), 1).await;
+    let owner = user(&pool, "owner").await;
+    let acme = org(&pool, "acme", &[(&owner, "owner")]).await;
+    let mut accounts = Vec::new();
+    for link in [
+        json!({ "kind": "openai-api-key", "api_key": OPENAI_KEY, "base_url": format!("{}/v1", c.base) }),
+        json!({ "kind": "anthropic-api-key", "api_key": ANTHROPIC_KEY, "base_url": c.base }),
+    ] {
+        let (status, body) = c
+            .call(
+                Method::POST,
+                "/v1/inference/accounts",
+                Some(owner.key),
+                Some(link),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        accounts.push(body["account"]["id"].as_str().unwrap().parse().unwrap());
+    }
+    let token = c.inference[0].mint_thread_token(ThreadGrant {
+        org: acme,
+        project: Uuid::now_v7(),
+        thread: Uuid::now_v7(),
+        acting_as: owner.id,
+        accounts,
+        models: vec![],
+        expires_at: time::OffsetDateTime::now_utc() + time::Duration::minutes(5),
+    });
+
+    // As Pi sends them: Chat Completions with `reasoning_effort` and a service tier.
+    let (status, ..) = c
+        .gateway(
+            "/v1/inference/chat/completions",
+            &token,
+            &[],
+            json!({ "model": "gpt-5.1", "stream": true, "reasoning_effort": "none",
+                         "service_tier": "priority", "messages": [] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, ..) = c
+        .gateway(
+            "/v1/inference/chat/completions",
+            &token,
+            &[],
+            json!({ "model": "gpt-5", "stream": true, "reasoning_effort": "max", "messages": [] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let chat = c.upstream("/v1/chat/completions");
+    assert_eq!(chat[0].1["reasoning_effort"], "none");
+    assert_eq!(chat[0].1["service_tier"], "priority");
+    assert_eq!(
+        chat[1].1["reasoning_effort"], "high",
+        "gpt-5 goes up to high"
+    );
+
+    let (status, ..) = c
+        .gateway(
+            "/v1/inference/responses",
+            &token,
+            &[],
+            json!({ "model": "gpt-5.1-codex", "stream": true, "input": "ping",
+                         "reasoning_effort": "minimal" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let responses = c.upstream("/v1/responses");
+    assert_eq!(responses[0].1["reasoning"], json!({ "effort": "low" }));
+    assert!(responses[0].1.get("reasoning_effort").is_none());
+
+    let (status, ..) = c
+        .gateway(
+            "/v1/inference/messages",
+            &token,
+            &[],
+            json!({ "model": "claude-opus-5-5", "max_tokens": 64000, "stream": true,
+                         "reasoning_effort": "high", "service_tier": "priority",
+                         "messages": [{ "role": "user", "content": "ping" }] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, ..) = c
+        .gateway(
+            "/v1/inference/messages",
+            &token,
+            &[],
+            json!({ "model": "claude-haiku-4-5", "max_tokens": 1024, "stream": true,
+                         "reasoning_effort": "low", "temperature": 0.5,
+                         "messages": [{ "role": "user", "content": "ping" }] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let messages = c.upstream("/v1/messages");
+    assert_eq!(messages[0].1["thinking"], json!({ "type": "adaptive" }));
+    assert_eq!(messages[0].1["output_config"], json!({ "effort": "high" }));
+    assert_eq!(messages[0].1["speed"], "fast");
+    assert!(
+        messages[0].1.get("service_tier").is_none()
+            && messages[0].1.get("reasoning_effort").is_none()
+    );
+    assert_eq!(
+        messages[1].1["thinking"],
+        json!({ "type": "enabled", "budget_tokens": 8192 })
+    );
+    assert_eq!(messages[1].1["max_tokens"], 8192 + 4096);
+    assert!(messages[1].1.get("temperature").is_none());
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]

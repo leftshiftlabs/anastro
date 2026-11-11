@@ -95,6 +95,7 @@ pub fn prepare(
         .ok_or(PrepareError::Body)?
         .to_owned();
     let client_stream = body.get("stream").and_then(Value::as_bool) == Some(true);
+    crate::models::adapt(kind, dialect, &mut body);
     let mut headers = vec![("content-type".to_owned(), "application/json".to_owned())];
     let fwd = |name: &str| {
         forwarded

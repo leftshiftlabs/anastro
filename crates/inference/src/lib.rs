@@ -5,6 +5,7 @@
 
 pub mod codex;
 pub mod crypto;
+pub mod models;
 pub mod provider;
 pub mod sse;
 pub mod token;
@@ -15,6 +16,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 pub use crypto::{Kek, Sealed};
+pub use models::{Capabilities, Effort};
 pub use provider::{Credential, Dialect, Meter, Usage};
 pub use token::{Claims, Signer, TokenKind};
 

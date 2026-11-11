@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use anastro_api_types::Problem;
-use anastro_api_types::inference::{Model, ModelList, UsageEntry};
+use anastro_api_types::inference::{Effort, Model, ModelCapabilities, ModelList, UsageEntry};
 use anastro_db::Db;
 use anastro_db::inference::{self as store, Account, Refusal, UsageRecord};
 use anastro_inference::provider::{self, Prepared};
@@ -741,6 +741,7 @@ async fn list_models(
             ids.into_iter()
                 .filter(|m| caller.models.is_empty() || caller.models.contains(m))
                 .map(|id| Model {
+                    capabilities: capabilities(kind_of(&account), &id),
                     id,
                     object: "model".into(),
                     owned_by: account.label.clone(),
@@ -753,6 +754,30 @@ async fn list_models(
         object: "list".into(),
         data,
     }))
+}
+
+fn capabilities(kind: AccountKind, model: &str) -> ModelCapabilities {
+    let c = anastro_inference::models::capabilities(kind, model);
+    ModelCapabilities {
+        context_window: c.context_window,
+        efforts: c.efforts.into_iter().map(effort).collect(),
+        default_effort: c.default_effort.map(effort),
+        thinking_toggle: c.thinking_toggle,
+        fast: c.fast,
+    }
+}
+
+fn effort(e: anastro_inference::Effort) -> Effort {
+    use anastro_inference::Effort as E;
+    match e {
+        E::Off => Effort::Off,
+        E::Minimal => Effort::Minimal,
+        E::Low => Effort::Low,
+        E::Medium => Effort::Medium,
+        E::High => Effort::High,
+        E::Xhigh => Effort::Xhigh,
+        E::Max => Effort::Max,
+    }
 }
 
 /// A Codex account's models are pinned data; an API's, its own list.

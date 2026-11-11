@@ -11377,6 +11377,19 @@
           }
         }
       },
+      "Effort": {
+        "type": "string",
+        "description": "How hard a model thinks (Pi's thinking levels), lowest first. Each\nprovider gets it its own way: OpenAI's `reasoning_effort` and\n`reasoning.effort` (`off` is `none`), Claude's `thinking` and\n`output_config.effort` (§17.3).",
+        "enum": [
+          "off",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
       "EnrollmentInfo": {
         "type": "object",
         "description": "What an invite or recovery link is for.",
@@ -13392,6 +13405,10 @@
           "account_kind": {
             "type": "string"
           },
+          "capabilities": {
+            "$ref": "#/components/schemas/ModelCapabilities",
+            "description": "What it takes, as far as the gateway knows (§17.3)."
+          },
           "id": {
             "type": "string"
           },
@@ -13402,6 +13419,46 @@
           "owned_by": {
             "type": "string",
             "description": "The account's label."
+          }
+        }
+      },
+      "ModelCapabilities": {
+        "type": "object",
+        "properties": {
+          "context_window": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Tokens; unknown for models the gateway doesn't know.",
+            "minimum": 0
+          },
+          "default_effort": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Effort",
+                "description": "What it uses when a message asks for none."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "efforts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Effort"
+            },
+            "description": "The efforts it takes, lowest first: `off` among them when thinking\ncan be turned off. Empty when it doesn't reason, or isn't known."
+          },
+          "fast": {
+            "type": "boolean",
+            "description": "A fast mode: OpenAI's priority processing, or Claude's fast output."
+          },
+          "thinking_toggle": {
+            "type": "boolean",
+            "description": "Thinking is on (`medium`) or `off`, rather than a level."
           }
         }
       },

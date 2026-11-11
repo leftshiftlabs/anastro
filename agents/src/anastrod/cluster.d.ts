@@ -3422,6 +3422,14 @@ export interface components {
              */
             position?: number | null;
         };
+        /**
+         * @description How hard a model thinks (Pi's thinking levels), lowest first. Each
+         *     provider gets it its own way: OpenAI's `reasoning_effort` and
+         *     `reasoning.effort` (`off` is `none`), Claude's `thinking` and
+         *     `output_config.effort` (§17.3).
+         * @enum {string}
+         */
+        Effort: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
         /** @description What an invite or recovery link is for. */
         EnrollmentInfo: {
             email?: string | null;
@@ -4145,11 +4153,30 @@ export interface components {
              */
             account: string;
             account_kind: string;
+            /** @description What it takes, as far as the gateway knows (§17.3). */
+            capabilities?: components["schemas"]["ModelCapabilities"];
             id: string;
             /** @description Always `model`. */
             object: string;
             /** @description The account's label. */
             owned_by: string;
+        };
+        ModelCapabilities: {
+            /**
+             * Format: int64
+             * @description Tokens; unknown for models the gateway doesn't know.
+             */
+            context_window?: number | null;
+            default_effort?: components["schemas"]["Effort"] | null;
+            /**
+             * @description The efforts it takes, lowest first: `off` among them when thinking
+             *     can be turned off. Empty when it doesn't reason, or isn't known.
+             */
+            efforts?: components["schemas"]["Effort"][];
+            /** @description A fast mode: OpenAI's priority processing, or Claude's fast output. */
+            fast?: boolean;
+            /** @description Thinking is on (`medium`) or `off`, rather than a level. */
+            thinking_toggle?: boolean;
         };
         /** @description `GET /v1/inference/models`, in the OpenAI list shape. */
         ModelList: {

@@ -211,6 +211,43 @@ pub struct Model {
     /// Send as the `anastro-account` header to use this account.
     pub account: Uuid,
     pub account_kind: String,
+    /// What it takes, as far as the gateway knows (§17.3).
+    #[serde(default)]
+    pub capabilities: ModelCapabilities,
+}
+
+/// How hard a model thinks (Pi's thinking levels), lowest first. Each
+/// provider gets it its own way: OpenAI's `reasoning_effort` and
+/// `reasoning.effort` (`off` is `none`), Claude's `thinking` and
+/// `output_config.effort` (§17.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct ModelCapabilities {
+    /// Tokens; unknown for models the gateway doesn't know.
+    pub context_window: Option<u64>,
+    /// The efforts it takes, lowest first: `off` among them when thinking
+    /// can be turned off. Empty when it doesn't reason, or isn't known.
+    #[serde(default)]
+    pub efforts: Vec<Effort>,
+    /// What it uses when a message asks for none.
+    pub default_effort: Option<Effort>,
+    /// Thinking is on (`medium`) or `off`, rather than a level.
+    #[serde(default)]
+    pub thinking_toggle: bool,
+    /// A fast mode: OpenAI's priority processing, or Claude's fast output.
+    #[serde(default)]
+    pub fast: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
