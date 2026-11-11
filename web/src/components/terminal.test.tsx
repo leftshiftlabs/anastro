@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { beforeEach, expect, test, vi } from "vitest";
 import { useUi } from "@/lib/store";
@@ -160,6 +160,24 @@ test("the shell outlives its view, and ends when its thread is left", () => {
 
   act(() => useUi.getState().showThread("t2"));
   expect(ws.readyState).toBe(3);
+});
+
+test("the panel's terminals are others than the drawer's, as T3 Code's are", () => {
+  useUi.getState().showThread("t1");
+  render(withTooltips(<Terminal machine="m1" thread="t1" />));
+  const drawer = FakeSocket.last;
+  fireEvent.click(screen.getByRole("button", { name: /^New Terminal/ }));
+  expect(terminalLayout("t1", "m1").active).toBe("term-2");
+  cleanup();
+
+  render(withTooltips(<Terminal machine="m1" thread="t1" panel />));
+  expect(FakeSocket.all).toHaveLength(3);
+  expect(FakeSocket.last).not.toBe(drawer);
+  expect(terminalLayout("t1", "m1", true).active).toBe("term-1");
+  expect(screen.queryByRole("complementary", { name: "Terminals" })).not.toBeInTheDocument();
+
+  act(() => useUi.getState().showThread("t2"));
+  expect(FakeSocket.all.every((ws) => ws.readyState === 3)).toBe(true);
 });
 
 test("switching tabs or hiding the panel keeps the terminal's socket", async () => {

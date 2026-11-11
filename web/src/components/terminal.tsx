@@ -167,6 +167,7 @@ class Session {
     private readonly machine: string,
     private readonly thread: string | undefined,
     private readonly id: string,
+    private readonly panel: boolean,
     parent: HTMLElement,
   ) {
     this.host.className = "h-full w-full";
@@ -196,9 +197,9 @@ class Session {
     });
     this.term.onData((d) => this.send(d));
     this.term.onResize(() => this.resize());
-    this.term.onTitleChange((title) => setTerminalTitle(this.thread, this.machine, this.id, title));
+    this.term.onTitleChange((title) => setTerminalTitle(this.thread, this.machine, this.id, title, this.panel));
     this.term.parser.registerOscHandler(PROCESS_OSC, (name) => {
-      setTerminalProcess(this.thread, this.machine, this.id, name || undefined);
+      setTerminalProcess(this.thread, this.machine, this.id, name || undefined, this.panel);
       return true;
     });
     this.connect();
@@ -222,11 +223,11 @@ class Session {
     };
     ws.onmessage = (e) => this.term.write(typeof e.data === "string" ? e.data : new Uint8Array(e.data as ArrayBuffer));
     ws.onclose = (e) => {
-      setTerminalProcess(this.thread, this.machine, this.id, undefined);
+      setTerminalProcess(this.thread, this.machine, this.id, undefined, this.panel);
       if (!exited(e)) return this.set("closed");
       this.term.write("\r\n[terminal] Process exited\r\n");
       this.set("exited");
-      setTimeout(() => closeTerminal(this.thread, this.machine, this.id), 0);
+      setTimeout(() => closeTerminal(this.thread, this.machine, this.id, this.panel), 0);
     };
   }
 
@@ -330,12 +331,14 @@ function TerminalViewport({
   machine,
   thread,
   id,
+  panel,
   active,
   onAction,
 }: {
   machine: string;
   thread?: string;
   id: string;
+  panel: boolean;
   active: boolean;
   onAction: (action: TerminalAction) => void;
 }) {
@@ -345,7 +348,7 @@ function TerminalViewport({
   const status = useSyncExternalStore(session?.subscribe ?? idle, () => session?.status ?? "connecting");
   const dark = useUi((s) => s.theme) === "dark";
   const fontSize = useUi((s) => s.terminalFontSize);
-  const name = useTerminalName(thread, machine, id) ?? terminalLabel(id);
+  const name = useTerminalName(thread, machine, id, panel) ?? terminalLabel(id);
   const act = useEffectEvent(onAction);
   const focus = useEffectEvent(() => active);
   const [menu, setMenu] = useState<TerminalMenu | null>(null);
@@ -387,7 +390,7 @@ function TerminalViewport({
 
   useEffect(() => {
     const parent = el.current!;
-    const s = terminalSession(thread, machine, () => new Session(machine, thread, id, parent), id);
+    const s = terminalSession(thread, machine, () => new Session(machine, thread, id, panel, parent), id, panel);
     s.attach(parent, focus());
     s.onAction = (a) => act(a);
     setSession(s);
@@ -398,7 +401,7 @@ function TerminalViewport({
       s.onAction = undefined;
       s.detach();
     };
-  }, [machine, thread, id, attempt]);
+  }, [machine, thread, id, panel, attempt]);
 
   useEffect(() => {
     if (active) session?.focus();
@@ -550,11 +553,21 @@ function TerminalActions({ full, className, onAction }: { full: boolean; classNa
   ));
 }
 
+/** Buttons over the terminal's top right corner (T3 Code's drawer toolbar). */
+function Toolbar({ className, children }: { className?: string; children: ReactNode }) {
+  return (
+    <div className={cn("pointer-events-none absolute top-2 right-2 z-20", className)}>
+      <div className="pointer-events-auto inline-flex items-center overflow-hidden rounded-md border border-border/80 bg-background shadow-xs">{children}</div>
+    </div>
+  );
+}
+
 /** A terminal in the list, by its name: its icon closes it on hover. */
 function TerminalRow({
   machine,
   thread,
   id,
+  panel,
   active,
   onActivate,
   onClose,
@@ -562,11 +575,12 @@ function TerminalRow({
   machine: string;
   thread?: string;
   id: string;
+  panel: boolean;
   active: boolean;
   onActivate: (id: string) => void;
   onClose: (id: string) => void;
 }) {
-  const name = useTerminalName(thread, machine, id);
+  const name = useTerminalName(thread, machine, id, panel);
   return (
     <div
       className={cn(
@@ -594,6 +608,7 @@ function TerminalSidebarGroup({
   machine,
   thread,
   group,
+  panel,
   active,
   header,
   onActivate,
@@ -602,6 +617,7 @@ function TerminalSidebarGroup({
   machine: string;
   thread?: string;
   group: TerminalGroup;
+  panel: boolean;
   active: string;
   header: boolean;
   onActivate: (id: string) => void;
@@ -629,7 +645,7 @@ function TerminalSidebarGroup({
       )}
       <div className="flex flex-col gap-0.5">
         {group.terminals.map((id) => (
-          <TerminalRow key={id} machine={machine} thread={thread} id={id} active={id === active} onActivate={onActivate} onClose={onClose} />
+          <TerminalRow key={id} machine={machine} thread={thread} id={id} panel={panel} active={id === active} onActivate={onActivate} onClose={onClose} />
         ))}
       </div>
     </div>
@@ -641,11 +657,11 @@ function TerminalSidebarGroup({
  * drawer in the `--terminal-*` colors: "+" (or ⌘⌥N in one) opens another,
  * each its own shell; the split buttons (⌘D, ⌘⇧D) put one beside or under
  * the one you're in, up to four in a group; once there are two, they're
- * listed beside them by group. Unmounting it (another tab, the panel hidden)
+ * listed beside them by group. Unmounting it (the drawer closed, another tab, the panel hidden)
  * keeps the shells; showing it again picks them up where they were.
  */
-export function Terminal({ machine, thread }: { machine: string; thread?: string }) {
-  const layout = useTerminalLayout(thread, machine);
+export function Terminal({ machine, thread, panel = false, leading }: { machine: string; thread?: string; panel?: boolean; leading?: ReactNode }) {
+  const layout = useTerminalLayout(thread, machine, panel);
   const ids = terminalIds(layout);
   const active = ids.includes(layout.active) ? layout.active : (ids[0] ?? "");
   const group = layout.groups.find((g) => g.terminals.includes(active));
@@ -654,19 +670,19 @@ export function Terminal({ machine, thread }: { machine: string; thread?: string
   const full = shown.length >= MAX_TERMINALS_PER_GROUP;
   const sidebar = ids.length > 1;
   const headers = layout.groups.length > 1 || layout.groups.some((g) => g.terminals.length > 1);
-  const onActivate = (id: string) => activateTerminal(thread, machine, id);
+  const onActivate = (id: string) => activateTerminal(thread, machine, id, panel);
   const [closing, setClosing] = useState<{ id: string; process: string } | null>(null);
   // Asked first while a program runs in it.
   const onClose = (id: string) => {
-    const process = terminalProcess(thread, machine, id);
+    const process = terminalProcess(thread, machine, id, panel);
     if (process) setClosing({ id, process });
-    else closeTerminal(thread, machine, id);
+    else closeTerminal(thread, machine, id, panel);
   };
   const onAction = (action: TerminalAction) => {
-    if (action === "new") newTerminal(thread, machine);
+    if (action === "new") newTerminal(thread, machine, panel);
     else if (action === "close") {
       if (active) onClose(active);
-    } else splitTerminal(thread, machine, action === "splitVertical" ? "vertical" : "horizontal");
+    } else splitTerminal(thread, machine, action === "splitVertical" ? "vertical" : "horizontal", panel);
   };
   const confirm = (
     <ConfirmDialog
@@ -675,7 +691,7 @@ export function Terminal({ machine, thread }: { machine: string; thread?: string
       title={`Close terminal "${closing ? terminalLabel(closing.id) : ""}"?`}
       description={`${closing?.process} is still running. This stops the running process and clears its history.`}
       action="Close"
-      onConfirm={() => closing && closeTerminal(thread, machine, closing.id)}
+      onConfirm={() => closing && closeTerminal(thread, machine, closing.id, panel)}
     />
   );
 
@@ -685,6 +701,7 @@ export function Terminal({ machine, thread }: { machine: string; thread?: string
         data-thread-terminal-drawer
         className="relative flex h-full min-h-0 min-w-0 flex-1 flex-col items-center justify-center gap-3 overflow-hidden bg-background px-4 py-6 text-center text-muted-foreground text-sm"
       >
+        {leading && <Toolbar>{leading}</Toolbar>}
         <p>No terminal sessions for this machine yet.</p>
         <Button size="xs" variant="outline" onClick={() => onAction("new")}>
           New Terminal ({NEW_TERMINAL_SHORTCUT})
@@ -698,22 +715,22 @@ export function Terminal({ machine, thread }: { machine: string; thread?: string
       className="relative flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background"
     >
       {!sidebar && (
-        <div className="pointer-events-none absolute top-2 right-2 z-20">
-          <div className="pointer-events-auto inline-flex items-center overflow-hidden rounded-md border border-border/80 bg-background shadow-xs">
-            <TerminalActions
-              full={full}
-              onAction={onAction}
-              className={(i) =>
-                cn(
-                  "p-1 text-foreground/90 transition-colors",
-                  i > 0 && "border-l border-border/80",
-                  full && i < 2 ? "cursor-not-allowed opacity-64 hover:bg-transparent" : "hover:bg-accent",
-                )
-              }
-            />
-          </div>
-        </div>
+        <Toolbar>
+          {leading}
+          <TerminalActions
+            full={full}
+            onAction={onAction}
+            className={(i) =>
+              cn(
+                "p-1 text-foreground/90 transition-colors",
+                (i > 0 || leading) && "border-l border-border/80",
+                full && i < 2 ? "cursor-not-allowed opacity-64 hover:bg-transparent" : "hover:bg-accent",
+              )
+            }
+          />
+        </Toolbar>
       )}
+      {sidebar && leading && <Toolbar className="right-39.5">{leading}</Toolbar>}
       <div className="min-h-0 w-full flex-1">
         <div className={cn("flex h-full min-h-0 bg-(--terminal-background)", sidebar && "gap-1.5")}>
           <div
@@ -730,7 +747,7 @@ export function Terminal({ machine, thread }: { machine: string; thread?: string
                 )}
                 onPointerDown={() => id !== active && onActivate(id)}
               >
-                <TerminalViewport machine={machine} thread={thread} id={id} active={id === active} onAction={onAction} />
+                <TerminalViewport machine={machine} thread={thread} id={id} panel={panel} active={id === active} onAction={onAction} />
               </div>
             ))}
           </div>
@@ -753,7 +770,7 @@ export function Terminal({ machine, thread }: { machine: string; thread?: string
               </div>
               <div className="min-h-0 flex-1 overflow-y-auto px-1 py-1">
                 {layout.groups.map((g) => (
-                  <TerminalSidebarGroup key={g.id} machine={machine} thread={thread} group={g} active={active} header={headers} onActivate={onActivate} onClose={onClose} />
+                  <TerminalSidebarGroup key={g.id} machine={machine} thread={thread} group={g} panel={panel} active={active} header={headers} onActivate={onActivate} onClose={onClose} />
                 ))}
               </div>
             </aside>

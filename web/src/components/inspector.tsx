@@ -224,7 +224,7 @@ function PanelTabView(props: {
   // The terminal's is the one you're in's name: what runs in it (T3 Code's RightPanelTabs).
   const thread = useUi((s) => s.thread);
   const machine = useUi((s) => (props.tab.kind === "term" ? s.inspector.machine : undefined));
-  const title = useTerminalName(thread, machine) ?? label.title;
+  const title = useTerminalName(thread, machine, undefined, true) ?? label.title;
   return (
     <div
       data-active-tab={props.active}
@@ -730,5 +730,5 @@ function TerminalTab({ machine: m }: { machine: Machine }) {
         </div>
       </Empty>
     );
-  return <Terminal key={m.id} machine={m.id} thread={thread} />;
+  return <Terminal key={m.id} machine={m.id} thread={thread} panel />;
 }

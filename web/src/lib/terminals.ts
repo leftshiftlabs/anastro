@@ -1,8 +1,9 @@
-// Machine shells that outlive the panel's Terminal tab, as T3 Code's
-// PersistentThreadTerminals keep a thread's terminals (MIT; see
-// THIRD_PARTY_NOTICES.md): switching tabs or hiding the panel keeps the
-// shell and its scrollback; leaving the thread, or the machine leaving it, ends it.
-// A machine can have several on a thread, each its own shell.
+// Machine shells that outlive the terminal drawer and the panel's Terminal
+// tab, as T3 Code's PersistentThreadTerminals keep a thread's terminals (MIT;
+// see THIRD_PARTY_NOTICES.md): closing the drawer, switching tabs or hiding
+// the panel keeps the shell and its scrollback; leaving the thread, or the
+// machine leaving it, ends it. A machine can have several on a thread, each
+// its own shell; the panel's (`panel`) are others than the drawer's, as T3 Code's are.
 import { create } from "zustand";
 import { useUi } from "./store";
 
@@ -22,10 +23,10 @@ const FIRST: TerminalLayout = { groups: [{ id: "group-term-1", terminals: ["term
 type Names = Record<string, string>;
 
 /**
- * The layouts, by `thread/machine`; one not here is a single terminal, as
- * when first shown. And by `thread/machine/terminal`, what runs in each
- * terminal's foreground when it isn't the shell, as its guest says, and the
- * title its programs last set (OSC 0 or 2).
+ * The layouts, by `thread/machine` (`thread/machine/panel` for the panel's);
+ * one not here is a single terminal, as when first shown. And by
+ * `thread/machine[/panel]/terminal`, what runs in each terminal's foreground
+ * when it isn't the shell, as its guest says, and the title its programs last set (OSC 0 or 2).
  */
 export const useTerminals = create<{ layouts: Record<string, TerminalLayout>; processes: Names; titles: Names }>(() => ({
   layouts: {},
@@ -37,11 +38,11 @@ const sessions = new Map<string, { thread: string; machine: string; session: Ter
 /** Keystrokes for shells not started yet, by key. */
 const pending = new Map<string, string>();
 
-const machineKey = (thread: string | undefined, machine: string) => `${thread ?? ""}/${machine}`;
-const terminalKey = (thread: string | undefined, machine: string, id: string) => `${machineKey(thread, machine)}/${id}`;
+const machineKey = (thread: string | undefined, machine: string, panel = false) => `${thread ?? ""}/${machine}${panel ? "/panel" : ""}`;
+const terminalKey = (thread: string | undefined, machine: string, id: string, panel = false) => `${machineKey(thread, machine, panel)}/${id}`;
 
-function setName(field: "processes" | "titles", thread: string | undefined, machine: string, id: string, name: string | undefined) {
-  const key = terminalKey(thread, machine, id);
+function setName(field: "processes" | "titles", thread: string | undefined, machine: string, id: string, name: string | undefined, panel = false) {
+  const key = terminalKey(thread, machine, id, panel);
   if (useTerminals.getState()[field][key] === name) return;
   useTerminals.setState((s) => {
     const names = { ...s[field] };
@@ -51,15 +52,15 @@ function setName(field: "processes" | "titles", thread: string | undefined, mach
   });
 }
 
-export const setTerminalProcess = (thread: string | undefined, machine: string, id: string, name: string | undefined) =>
-  setName("processes", thread, machine, id, name);
+export const setTerminalProcess = (thread: string | undefined, machine: string, id: string, name: string | undefined, panel = false) =>
+  setName("processes", thread, machine, id, name, panel);
 
-export const setTerminalTitle = (thread: string | undefined, machine: string, id: string, title: string | undefined) =>
-  setName("titles", thread, machine, id, title?.trim() || undefined);
+export const setTerminalTitle = (thread: string | undefined, machine: string, id: string, title: string | undefined, panel = false) =>
+  setName("titles", thread, machine, id, title?.trim() || undefined, panel);
 
 /** The program running in a terminal, if it's not at its shell's prompt. */
-export const terminalProcess = (thread: string | undefined, machine: string, id: string): string | undefined =>
-  useTerminals.getState().processes[terminalKey(thread, machine, id)];
+export const terminalProcess = (thread: string | undefined, machine: string, id: string, panel = false): string | undefined =>
+  useTerminals.getState().processes[terminalKey(thread, machine, id, panel)];
 
 export const terminalIds = (layout: TerminalLayout) => layout.groups.flatMap((g) => g.terminals);
 
@@ -73,21 +74,21 @@ export function terminalLabel(id: string): string {
  * What a terminal is called (T3 Code names it for its running process): the
  * program running in it, else the title its shell set, else "Terminal N".
  */
-export function terminalName(thread: string | undefined, machine: string, id: string): string {
-  return name(useTerminals.getState(), thread, machine, id);
+export function terminalName(thread: string | undefined, machine: string, id: string, panel = false): string {
+  return name(useTerminals.getState(), thread, machine, id, panel);
 }
 
 /** A terminal's name as it changes; without `id`, the one you're in's. */
-export function useTerminalName(thread: string | undefined, machine: string | undefined, id?: string): string | undefined {
+export function useTerminalName(thread: string | undefined, machine: string | undefined, id?: string, panel = false): string | undefined {
   return useTerminals((s) => {
     if (!machine) return undefined;
-    const terminal = id ?? activeTerminal(s.layouts[machineKey(thread, machine)] ?? FIRST);
-    return terminal && name(s, thread, machine, terminal);
+    const terminal = id ?? activeTerminal(s.layouts[machineKey(thread, machine, panel)] ?? FIRST);
+    return terminal && name(s, thread, machine, terminal, panel);
   });
 }
 
-function name(s: { processes: Names; titles: Names }, thread: string | undefined, machine: string, id: string): string {
-  const key = terminalKey(thread, machine, id);
+function name(s: { processes: Names; titles: Names }, thread: string | undefined, machine: string, id: string, panel: boolean): string {
+  const key = terminalKey(thread, machine, id, panel);
   return s.processes[key] ?? s.titles[key] ?? terminalLabel(id);
 }
 
@@ -100,23 +101,23 @@ export function nextTerminalId(taken: readonly string[]): string {
   return `term-${n}`;
 }
 
-export function terminalLayout(thread: string | undefined, machine: string): TerminalLayout {
-  return useTerminals.getState().layouts[machineKey(thread, machine)] ?? FIRST;
+export function terminalLayout(thread: string | undefined, machine: string, panel = false): TerminalLayout {
+  return useTerminals.getState().layouts[machineKey(thread, machine, panel)] ?? FIRST;
 }
 
-export function useTerminalLayout(thread: string | undefined, machine: string): TerminalLayout {
-  return useTerminals((s) => s.layouts[machineKey(thread, machine)] ?? FIRST);
+export function useTerminalLayout(thread: string | undefined, machine: string, panel = false): TerminalLayout {
+  return useTerminals((s) => s.layouts[machineKey(thread, machine, panel)] ?? FIRST);
 }
 
-function setLayout(thread: string | undefined, machine: string, fn: (l: TerminalLayout) => TerminalLayout) {
-  const key = machineKey(thread, machine);
+function setLayout(thread: string | undefined, machine: string, panel: boolean, fn: (l: TerminalLayout) => TerminalLayout) {
+  const key = machineKey(thread, machine, panel);
   useTerminals.setState((s) => ({ layouts: { ...s.layouts, [key]: fn(s.layouts[key] ?? FIRST) } }));
 }
 
 /** Another terminal on the machine, in a group of its own, shown. */
-export function newTerminal(thread: string | undefined, machine: string): string {
-  const id = nextTerminalId(terminalIds(terminalLayout(thread, machine)));
-  setLayout(thread, machine, (l) => ({ groups: [...l.groups, { id: groupId(l, id), terminals: [id] }], active: id }));
+export function newTerminal(thread: string | undefined, machine: string, panel = false): string {
+  const id = nextTerminalId(terminalIds(terminalLayout(thread, machine, panel)));
+  setLayout(thread, machine, panel, (l) => ({ groups: [...l.groups, { id: groupId(l, id), terminals: [id] }], active: id }));
   return id;
 }
 
@@ -132,37 +133,42 @@ function groupId(layout: TerminalLayout, terminal: string): string {
  * Another terminal beside the one you're in, in its group, which then shows
  * them side by side or (`vertical`) stacked; none past four in a group.
  */
-export function splitTerminal(thread: string | undefined, machine: string, direction: "horizontal" | "vertical" = "horizontal"): string | undefined {
-  const layout = terminalLayout(thread, machine);
+export function splitTerminal(
+  thread: string | undefined,
+  machine: string,
+  direction: "horizontal" | "vertical" = "horizontal",
+  panel = false,
+): string | undefined {
+  const layout = terminalLayout(thread, machine, panel);
   const group = layout.groups.find((g) => g.terminals.includes(layout.active));
-  if (!group) return newTerminal(thread, machine);
+  if (!group) return newTerminal(thread, machine, panel);
   if (group.terminals.length >= MAX_TERMINALS_PER_GROUP) return undefined;
   const id = nextTerminalId(terminalIds(layout));
   const terminals = [...group.terminals];
   terminals.splice(terminals.indexOf(layout.active) + 1, 0, id);
   const split = { id: group.id, terminals, ...(direction === "vertical" && { split: "vertical" as const }) };
-  setLayout(thread, machine, (l) => ({ groups: l.groups.map((g) => (g.id === group.id ? split : g)), active: id }));
+  setLayout(thread, machine, panel, (l) => ({ groups: l.groups.map((g) => (g.id === group.id ? split : g)), active: id }));
   return id;
 }
 
-export function activateTerminal(thread: string | undefined, machine: string, id: string) {
-  if (!terminalIds(terminalLayout(thread, machine)).includes(id)) return;
-  setLayout(thread, machine, (l) => ({ ...l, active: id }));
+export function activateTerminal(thread: string | undefined, machine: string, id: string, panel = false) {
+  if (!terminalIds(terminalLayout(thread, machine, panel)).includes(id)) return;
+  setLayout(thread, machine, panel, (l) => ({ ...l, active: id }));
 }
 
 /** End a terminal's shell and take it out of its group; the one you're in then is the next, as T3 Code picks it. */
-export function closeTerminal(thread: string | undefined, machine: string, id: string) {
-  const key = terminalKey(thread, machine, id);
+export function closeTerminal(thread: string | undefined, machine: string, id: string, panel = false) {
+  const key = terminalKey(thread, machine, id, panel);
   sessions.get(key)?.session.dispose();
   sessions.delete(key);
   pending.delete(key);
-  setTerminalProcess(thread, machine, id, undefined);
-  setTerminalTitle(thread, machine, id, undefined);
-  const ids = terminalIds(terminalLayout(thread, machine));
+  setTerminalProcess(thread, machine, id, undefined, panel);
+  setTerminalTitle(thread, machine, id, undefined, panel);
+  const ids = terminalIds(terminalLayout(thread, machine, panel));
   const i = ids.indexOf(id);
   if (i < 0) return;
   const rest = ids.filter((t) => t !== id);
-  setLayout(thread, machine, (l) => ({
+  setLayout(thread, machine, panel, (l) => ({
     groups: l.groups.map((g) => ({ ...g, terminals: g.terminals.filter((t) => t !== id) })).filter((g) => g.terminals.length > 0),
     active: l.active === id ? (rest[Math.min(i, rest.length - 1)] ?? "") : l.active,
   }));
@@ -177,9 +183,10 @@ export function terminalSession<T extends TerminalSession>(
   machine: string,
   create: (id: string) => T,
   id?: string,
+  panel = false,
 ): T {
-  const terminal = id ?? activeTerminal(terminalLayout(thread, machine)) ?? newTerminal(thread, machine);
-  const key = terminalKey(thread, machine, terminal);
+  const terminal = id ?? activeTerminal(terminalLayout(thread, machine, panel)) ?? newTerminal(thread, machine, panel);
+  const key = terminalKey(thread, machine, terminal, panel);
   let s = sessions.get(key);
   if (!s) {
     s = { thread: thread ?? "", machine, session: create(terminal) };
@@ -201,8 +208,8 @@ function kept<T>(record: Record<string, T>, keep: (thread: string, machine: stri
 }
 
 /**
- * Run a command in the terminal you're in of a machine on a thread (a new one
- * if none is open), starting it when the Terminal tab shows it (T3 Code's run in terminal).
+ * Run a command in the drawer's terminal you're in of a machine on a thread (a
+ * new one if none is open), starting it when the drawer shows it (T3 Code's run in terminal).
  */
 export function runInTerminal(thread: string, machine: string, command: string) {
   const key = terminalKey(thread, machine, activeTerminal(terminalLayout(thread, machine)) ?? newTerminal(thread, machine));
