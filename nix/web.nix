@@ -28,6 +28,8 @@ stdenvNoCC.mkDerivation (finalAttrs: {
       ../web/playwright.config.ts
       ../web/src
       ../web/e2e
+      # Settings → About shows it (src/routes/preferences.tsx).
+      ../web/THIRD_PARTY_NOTICES.md
     ];
   };
 
