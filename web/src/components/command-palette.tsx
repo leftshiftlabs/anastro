@@ -6,8 +6,13 @@ import {
   ArrowDownIcon,
   ArrowLeftIcon,
   ArrowUpIcon,
+  ChartColumnIcon,
   ChevronRightIcon,
+  CopyIcon,
+  FileIcon,
+  FileSearchIcon,
   FolderIcon,
+  FolderPlusIcon,
   MessageSquareIcon,
   MonitorIcon,
   MoonIcon,
@@ -25,7 +30,11 @@ import { requestFind } from "@/lib/find";
 import { ago } from "@/lib/format";
 import { useCurrent } from "@/lib/org";
 import { matches, shortcutLabel } from "@/lib/keybindings";
+import { updateSettings, useSettings } from "@/lib/settings";
 import { useUi } from "@/lib/store";
+import { openAddProject } from "./add-project";
+import { openFileSearch } from "./file-search";
+import { copyThreadReference } from "./thread-menu";
 import {
   Command,
   CommandCollection,
@@ -94,7 +103,8 @@ function Palette({ initial, close }: { initial?: string; close(): void }) {
   const navigate = useNavigate();
   const { project, projects } = useCurrent();
   const { threadId } = useParams({ strict: false }) as { threadId?: string };
-  const { theme, setTheme, togglePanel } = useUi();
+  const togglePanel = useUi((s) => s.togglePanel);
+  const appearance = useSettings((s) => s.appearance);
   const [query, setQuery] = useState("");
   // The submenus open, by value, so they show what's current.
   const [views, setViews] = useState<string[]>(initial ? [initial] : []);
@@ -161,7 +171,53 @@ function Palette({ initial, close }: { initial?: string; close(): void }) {
       shortcut: shortcutLabel("chat.find"),
       run: () => requestFind(),
     });
+  const current = threadId ? threads.find((t) => t.id === threadId) : undefined;
+  if (current)
+    actions.push({
+      kind: "action",
+      value: "action:copy-thread-reference",
+      title: "Copy thread reference",
+      searchTerms: ["copy", "thread", "link", "reference", "mention"],
+      icon: <CopyIcon className={ICON} />,
+      shortcut: shortcutLabel("thread.copyReference"),
+      run: () => copyThreadReference(current),
+    });
   actions.push(
+    {
+      kind: "action",
+      value: "action:go-to-file",
+      title: "Go to file",
+      searchTerms: ["file", "open", "quick open", "find file", "picker"],
+      icon: <FileIcon className={ICON} />,
+      shortcut: shortcutLabel("filePicker.open"),
+      run: () => openFileSearch("files"),
+    },
+    {
+      kind: "action",
+      value: "action:search-contents",
+      title: "Search project contents",
+      searchTerms: ["search", "grep", "find in files", "contents", "text"],
+      icon: <FileSearchIcon className={ICON} />,
+      shortcut: shortcutLabel("projectSearch.open"),
+      run: () => openFileSearch("contents"),
+    },
+    {
+      kind: "action",
+      value: "action:add-project",
+      title: "Add project",
+      searchTerms: ["add project", "new project", "create project"],
+      icon: <FolderPlusIcon className={ICON} />,
+      run: openAddProject,
+    },
+    {
+      kind: "action",
+      value: "action:usage",
+      title: "Open usage",
+      searchTerms: ["usage", "tokens", "cost", "spend", "requests"],
+      icon: <ChartColumnIcon className={ICON} />,
+      shortcut: shortcutLabel("usage.open"),
+      run: () => void navigate({ to: "/settings/usage" }),
+    },
     {
       kind: "action",
       value: "action:toggle-panel",
@@ -181,14 +237,14 @@ function Palette({ initial, close }: { initial?: string; close(): void }) {
         {
           value: "appearance",
           label: "Change appearance",
-          items: (["light", "dark"] as const).map((mode) => ({
+          items: (["system", "light", "dark"] as const).map((mode) => ({
             kind: "action" as const,
             value: `appearance:${mode}`,
-            title: mode === "light" ? "Light" : "Dark",
+            title: mode === "system" ? "System" : mode === "light" ? "Light" : "Dark",
             searchTerms: [mode, "appearance", "mode"],
-            icon: mode === "light" ? <SunIcon className={ICON} /> : <MoonIcon className={ICON} />,
-            description: theme === mode ? "Current" : undefined,
-            run: () => setTheme(mode),
+            icon: mode === "system" ? <MonitorIcon className={ICON} /> : mode === "light" ? <SunIcon className={ICON} /> : <MoonIcon className={ICON} />,
+            description: appearance === mode ? "Current" : undefined,
+            run: () => updateSettings({ appearance: mode }),
           })),
         },
       ],

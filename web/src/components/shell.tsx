@@ -7,6 +7,7 @@ import type { Thread } from "@/api/types";
 import { useCurrent } from "@/lib/org";
 import { useApplyAppearance } from "@/lib/appearance";
 import { matches, shortcutLabel } from "@/lib/keybindings";
+import { useWorkspaceFocus, workspaceArea } from "@/lib/workspace-focus";
 import { useUi } from "@/lib/store";
 import { undoLatest, useThreadSelection } from "@/lib/thread-actions";
 import { settled } from "@/lib/thread-list";
@@ -32,10 +33,11 @@ const editable = (t: EventTarget | null) => t instanceof Element && !!t.closest(
 /**
  * T3 Code's sidebar.toggle (mod+B), thread.undo (mod+Z outside text fields),
  * and thread.pin and thread.settle (mod+Shift+P and S) on the threads picked
- * in the sidebar, or the one on screen.
+ * in the sidebar, or the one on screen; and usage.open (mod+U).
  */
 function useThreadShortcuts() {
   const qc = useQueryClient();
+  const navigate = useNavigate();
   const { threadId } = useParams({ strict: false }) as { threadId?: string };
   const { change } = useThreadActions();
   useEffect(() => {
@@ -44,6 +46,11 @@ function useThreadShortcuts() {
       if (matches("sidebar.toggle", e)) {
         e.preventDefault();
         useUi.getState().toggleSidebar();
+        return;
+      }
+      if (matches("usage.open", e)) {
+        e.preventDefault();
+        void navigate({ to: "/settings/usage" });
         return;
       }
       if (matches("thread.undo", e)) {
@@ -66,7 +73,7 @@ function useThreadShortcuts() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [qc, threadId, change]);
+  }, [qc, threadId, change, navigate]);
 }
 
 /** The sidebar, hidden: a rail to bring it back, and a new thread. */
@@ -139,6 +146,7 @@ export function Shell() {
   useAuthError();
   useInspectorShortcuts();
   useApplyAppearance();
+  useWorkspaceFocus();
   useThreadShortcuts();
   const sidebar = useUi((s) => s.sidebar.open);
   const panel = useUi((s) => s.panel);
@@ -155,6 +163,7 @@ export function Shell() {
             className={cn("flex min-h-0 min-w-0 flex-col overflow-x-hidden bg-background", maximized ? "w-0 flex-none" : "flex-1")}
             data-chat-column-maximized-away={maximized}
             data-chat-width={chatWidth}
+            {...workspaceArea("chat", 1)}
           >
             <Outlet />
             <TerminalDrawer />
@@ -181,6 +190,7 @@ function RightPanelSheet({ open }: { open: boolean }) {
       <SheetPopup
         side="right"
         aria-label="Inspector"
+        {...workspaceArea("panel", 2)}
         data-preview-panel-mode="sheet"
         className="w-[min(42vw,28rem)] min-w-80 max-w-[28rem] max-[760px]:w-[min(88vw,24rem)] max-[760px]:min-w-0"
       >
@@ -212,6 +222,7 @@ function RightPanel({ width, maximized }: { width: number; maximized: boolean })
       className={cn("relative flex h-full min-w-0 flex-col border-l bg-background", maximized ? "flex-1" : "shrink-0")}
       style={maximized ? undefined : { width: Math.min(drag ?? width, max()) }}
       aria-label="Inspector"
+      {...workspaceArea("panel", 2)}
       data-preview-panel-mode="inline"
       data-preview-panel-maximized={maximized}
     >

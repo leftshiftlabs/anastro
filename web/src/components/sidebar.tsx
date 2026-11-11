@@ -44,6 +44,7 @@ import { useCurrent } from "@/lib/org";
 import { matches, shortcutLabel } from "@/lib/keybindings";
 import { updateSettings } from "@/lib/settings";
 import { mod } from "@/lib/shortcuts";
+import { workspaceArea } from "@/lib/workspace-focus";
 import { MIN_MAIN, MIN_SIDEBAR, type Shelf, useUi } from "@/lib/store";
 import {
   bulkActionItems,
@@ -122,6 +123,7 @@ export function Sidebar() {
       className="relative flex h-full shrink-0 flex-col border-r bg-sidebar text-sidebar-foreground"
       style={{ width: Math.min(width, maxWidth()) }}
       aria-label="Navigation"
+      {...workspaceArea("sidebar", 0)}
     >
       <div className="flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 px-3">
         {orgs.length > 1 ? (

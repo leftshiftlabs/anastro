@@ -1,5 +1,6 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
+import { useSettings } from "@/lib/settings";
 import { useUi } from "@/lib/store";
 import { FakeEventSource, fakeApi, renderApp, signedIn, thread } from "@/test/fake-api";
 
@@ -85,4 +86,59 @@ test("Backspace on an empty query leaves a submenu", async () => {
   expect(await within(dialog).findByRole("option", { name: "api-server" })).toBeInTheDocument();
   fireEvent.keyDown(within(dialog).getByRole("combobox"), { key: "Backspace" });
   expect(await within(dialog).findByText("Actions")).toBeInTheDocument();
+});
+
+test("the palette goes to a file, searches contents, copies the thread's reference, opens usage and sets the appearance", async () => {
+  const writeText = vi.fn(async () => {});
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  setup();
+  const { router } = renderApp("/projects/p1/threads/t1");
+  await screen.findByRole("textbox", { name: "Message" });
+  press();
+  let dialog = await palette();
+  fireEvent.click(await within(dialog).findByRole("option", { name: /Copy thread reference/ }));
+  expect(writeText).toHaveBeenCalledWith(`[Fix flaky auth test](${window.location.origin}/projects/p1/threads/t1)`);
+
+  press();
+  dialog = await palette();
+  fireEvent.click(within(dialog).getByRole("option", { name: /Go to file/ }));
+  expect(await screen.findByRole("dialog", { name: "File picker" })).toBeInTheDocument();
+  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "File picker" })).not.toBeInTheDocument());
+
+  press();
+  dialog = await palette();
+  fireEvent.click(within(dialog).getByRole("option", { name: /Search project contents/ }));
+  expect(await screen.findByRole("dialog", { name: "Search in files" })).toBeInTheDocument();
+  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Search in files" })).not.toBeInTheDocument());
+
+  press();
+  dialog = await palette();
+  fireEvent.click(within(dialog).getByRole("option", { name: /Change appearance/ }));
+  fireEvent.click(await within(dialog).findByRole("option", { name: /System/ }));
+  expect(useSettings.getState().appearance).toBe("system");
+
+  // mod+U opens usage too.
+  fireEvent.keyDown(document.body, { key: "u", code: "KeyU", ctrlKey: true });
+  await waitFor(() => expect(router.state.location.pathname).toBe("/settings/usage"));
+});
+
+test("F6 and Shift+F6 move the focus between the sidebar, the chat and the panel", async () => {
+  useUi.setState({ panel: { open: true, width: 540 }, threads: { t1: { tabs: [{ id: "machine", kind: "machine" }], tab: "machine", width: 540 } } });
+  vi.stubGlobal("innerWidth", 1600);
+  setup();
+  renderApp("/projects/p1/threads/t1");
+  const message = await screen.findByRole("textbox", { name: "Message" });
+  const sidebar = screen.getByRole("complementary", { name: "Navigation" });
+  const inspector = await screen.findByRole("complementary", { name: "Inspector" });
+  sidebar.querySelector<HTMLElement>("button")!.focus();
+  fireEvent.keyDown(document.activeElement!, { key: "F6", code: "F6" });
+  expect(document.activeElement).toBe(message);
+  fireEvent.keyDown(document.activeElement!, { key: "F6", code: "F6" });
+  expect(inspector.contains(document.activeElement)).toBe(true);
+  fireEvent.keyDown(document.activeElement!, { key: "F6", code: "F6", shiftKey: true });
+  expect(document.activeElement).toBe(message);
+  fireEvent.keyDown(document.activeElement!, { key: "F6", code: "F6", shiftKey: true });
+  expect(sidebar.contains(document.activeElement)).toBe(true);
 });
