@@ -3,8 +3,8 @@
 
 use anastro_api_types::Problem;
 use anastro_api_types::orgs::{
-    CreateProject, CreateProjectServiceAccount, Member, Project, RenameProject, ServiceAccount,
-    SetProjectRole,
+    CreateProject, CreateProjectServiceAccount, Member, Project, ProjectNotes, RenameProject,
+    SaveProjectNotes, ServiceAccount, SetProjectRole,
 };
 use anastro_db::orgs::{self, Created, Delete, Remove, Rename, SetMember};
 use axum::extract::{Path, Query, State};
@@ -25,6 +25,7 @@ pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_projects, create_project))
         .routes(routes!(get_project, rename_project, delete_project))
+        .routes(routes!(get_project_notes, save_project_notes))
         .routes(routes!(list_project_members))
         .routes(routes!(set_project_member, remove_project_member))
         .routes(routes!(
@@ -209,6 +210,116 @@ async fn delete_project(
 
 /// The project's members. Owners and admins of its org also act as its
 /// owners without being listed.
+/// The largest notes saved, as JSON.
+const NOTES_MAX: usize = 1 << 20;
+
+/// The problem type of a save over notes someone saved since: the UI takes
+/// theirs and keeps your edit to save again.
+pub const NOTES_CHANGED: &str = "urn:anastro:problem:notes-changed";
+
+fn notes_body(n: Option<anastro_db::notes::Notes>) -> ProjectNotes {
+    match n {
+        Some(n) => ProjectNotes {
+            content: n.content,
+            version: n.version,
+            updated_by: n.updated_by,
+            updated_at: Some(n.updated_at),
+        },
+        None => ProjectNotes {
+            content: serde_json::json!({ "type": "doc", "content": [] }),
+            version: 0,
+            updated_by: None,
+            updated_at: None,
+        },
+    }
+}
+
+/// The project's shared notes (§15.3): one document its members keep.
+#[utoipa::path(
+    get,
+    path = "/v1/projects/{project}/notes",
+    tag = "projects",
+    operation_id = "get_project_notes",
+    extensions(
+        ("x-roles" = json!(["project:viewer"])),
+        ("x-resource" = json!({ "kind": "project", "path": "project" })),
+    ),
+    params(("project" = uuid::Uuid, Path)),
+    responses((status = 200, body = ProjectNotes), (status = 404, body = Problem))
+)]
+async fn get_project_notes(
+    State(state): State<AppState>,
+    Extension(resource): Extension<Resource>,
+) -> Result<Json<ProjectNotes>, ApiError> {
+    let notes = anastro_db::notes::get(db(&state)?, resource.id).await?;
+    Ok(Json(notes_body(notes)))
+}
+
+/// Save the project's notes over `version`, the one they were edited from.
+/// A save over notes someone saved since is a 409 of [`NOTES_CHANGED`].
+#[utoipa::path(
+    put,
+    path = "/v1/projects/{project}/notes",
+    tag = "projects",
+    operation_id = "save_project_notes",
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "project", "path": "project" })),
+    ),
+    params(("project" = uuid::Uuid, Path)),
+    request_body = SaveProjectNotes,
+    responses(
+        (status = 200, body = ProjectNotes),
+        (status = 400, body = Problem),
+        (status = 404, body = Problem),
+        (status = 409, description = "Someone saved since `version`", body = Problem),
+        (status = 413, description = "Larger than 1 MiB", body = Problem),
+    )
+)]
+async fn save_project_notes(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(resource): Extension<Resource>,
+    Json(req): Json<SaveProjectNotes>,
+) -> Result<Json<ProjectNotes>, ApiError> {
+    if req.content.get("type").and_then(|t| t.as_str()) != Some("doc") || req.version < 0 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "notes are a document (`type: doc`), saved over a version of 0 or more",
+        ));
+    }
+    if serde_json::to_vec(&req.content).map_or(usize::MAX, |b| b.len()) > NOTES_MAX {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "notes are at most 1 MiB",
+        ));
+    }
+    let saved = anastro_db::notes::save(
+        db(&state)?,
+        resource.id,
+        &req.content,
+        req.version,
+        principal.user(),
+    )
+    .await?;
+    match saved {
+        anastro_db::notes::Saved::Saved(n) => Ok(Json(notes_body(Some(n)))),
+        anastro_db::notes::Saved::Changed(n) => Err(ApiError {
+            type_: Some(NOTES_CHANGED),
+            ..ApiError::new(
+                StatusCode::CONFLICT,
+                format!(
+                    "{} saved the notes since: version {}",
+                    n.as_ref()
+                        .and_then(|n| n.updated_by.clone())
+                        .unwrap_or_else(|| "someone".into()),
+                    n.as_ref().map_or(0, |n| n.version)
+                ),
+            )
+        }),
+    }
+}
+
 #[utoipa::path(
     get,
     path = "/v1/projects/{project}/members",

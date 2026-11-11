@@ -311,6 +311,10 @@ permit (principal in Role::"cluster:admin", action == Action::"get_org", resourc
 permit (principal, action == Action::"get_project", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
+@id("get_project_notes:project:viewer")
+permit (principal, action == Action::"get_project_notes", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
 @id("get_rebalance:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"get_rebalance", resource);
 
@@ -736,6 +740,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 
 @id("save_machine_file:project:editor")
 permit (principal, action == Action::"save_machine_file", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("save_project_notes:project:editor")
+permit (principal, action == Action::"save_project_notes", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 @id("search_threads:project:viewer")

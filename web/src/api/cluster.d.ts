@@ -2217,10 +2217,6 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * The project's members. Owners and admins of its org also act as its
-         *     owners without being listed.
-         */
         get: operations["list_project_members"];
         put?: never;
         post?: never;
@@ -2242,6 +2238,27 @@ export interface paths {
         put: operations["set_project_member"];
         post?: never;
         delete: operations["remove_project_member"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/notes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The project's shared notes (§15.3): one document its members keep. */
+        get: operations["get_project_notes"];
+        /**
+         * Save the project's notes over `version`, the one they were edited from.
+         *     A save over notes someone saved since is a 409 of [`NOTES_CHANGED`].
+         */
+        put: operations["save_project_notes"];
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -4849,6 +4866,23 @@ export interface components {
             /** Format: uuid */
             org_id: string;
         };
+        /**
+         * @description A project's shared notes (§15.3): one rich-text document, TipTap's
+         *     (ProseMirror's) JSON, that its members keep in the Notes tab.
+         */
+        ProjectNotes: {
+            /** @description The document; an empty one before the first save. */
+            content: Record<string, never>;
+            /** Format: date-time */
+            updated_at?: string | null;
+            /** @description Who saved last, by name. */
+            updated_by?: string | null;
+            /**
+             * Format: int64
+             * @description Counts saves: 0 before the first.
+             */
+            version: number;
+        };
         /** @description A repository a project uses (§19.1). */
         ProjectRepo: {
             /** Format: date-time */
@@ -5135,6 +5169,14 @@ export interface components {
              *     is refused with 409. Without it the file is replaced.
              */
             expected_sha256?: string | null;
+        };
+        SaveProjectNotes: {
+            content: Record<string, never>;
+            /**
+             * Format: int64
+             * @description The version it was edited from; a save over a later one is a 409.
+             */
+            version: number;
         };
         /** @enum {string} */
         SaveStatus: "pending_approval" | "queued" | "saved" | "failed" | "rejected";
@@ -10903,6 +10945,94 @@ export interface operations {
                 content?: never;
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_project_notes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectNotes"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    save_project_notes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SaveProjectNotes"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectNotes"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Someone saved since `version` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Larger than 1 MiB */
+            413: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -96,6 +96,30 @@ pub struct Project {
     pub created_at: OffsetDateTime,
 }
 
+/// A project's shared notes (§15.3): one rich-text document, TipTap's
+/// (ProseMirror's) JSON, that its members keep in the Notes tab.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ProjectNotes {
+    /// The document; an empty one before the first save.
+    #[schema(value_type = Object)]
+    pub content: serde_json::Value,
+    /// Counts saves: 0 before the first.
+    pub version: i64,
+    /// Who saved last, by name.
+    pub updated_by: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub updated_at: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SaveProjectNotes {
+    #[schema(value_type = Object)]
+    pub content: serde_json::Value,
+    /// The version it was edited from; a save over a later one is a 409.
+    pub version: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct CreateProject {
     /// The org's ID or name.

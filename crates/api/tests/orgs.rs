@@ -691,3 +691,101 @@ async fn machines_resolve_to_their_project(pool: PgPool) {
     .unwrap_err();
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_projects_shared_notes(pool: PgPool) {
+    let api = Api::new(pool.clone());
+    let (_, alice) = user(&pool, "alice", None).await;
+    let (_, bob) = user(&pool, "bob", None).await;
+    let (_, carol) = user(&pool, "carol", None).await;
+    api.call(
+        alice,
+        Method::POST,
+        "/v1/orgs",
+        Some(json!({ "name": "acme" })),
+    )
+    .await;
+    let (_, project) = api
+        .call(
+            alice,
+            Method::POST,
+            "/v1/projects",
+            Some(json!({ "org": "acme", "name": "api" })),
+        )
+        .await;
+    for who in ["bob", "carol"] {
+        let path = format!("/v1/orgs/acme/members/{who}");
+        api.call(alice, Method::PUT, &path, Some(json!({ "role": "member" })))
+            .await;
+    }
+    let notes = format!("/v1/projects/{}/notes", project["id"].as_str().unwrap());
+    let members = format!("/v1/projects/{}/members", project["id"].as_str().unwrap());
+    api.call(
+        alice,
+        Method::PUT,
+        &format!("{members}/bob"),
+        Some(json!({ "role": "editor" })),
+    )
+    .await;
+    api.call(
+        alice,
+        Method::PUT,
+        &format!("{members}/carol"),
+        Some(json!({ "role": "viewer" })),
+    )
+    .await;
+    let doc = |text: &str| json!({ "type": "doc", "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": text }] }] });
+    let save = |who, content: Value, version: i64| {
+        let (api, notes) = (&api, notes.clone());
+        async move {
+            api.call(
+                who,
+                Method::PUT,
+                &notes,
+                Some(json!({ "content": content, "version": version })),
+            )
+            .await
+        }
+    };
+
+    // None yet: an empty document at version 0.
+    let (status, empty) = api.get(carol, &notes).await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert_eq!(empty["version"], 0);
+    assert_eq!(empty["content"], json!({ "type": "doc", "content": [] }));
+
+    let (status, first) = save(alice, doc("deploy on fridays"), 0).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(
+        (&first["version"], &first["updated_by"]),
+        (&json!(1), &json!("alice"))
+    );
+
+    // Bob edited from version 1 too, but alice saved again first: refused, not lost.
+    let (status, _) = save(alice, doc("never deploy on fridays"), 1).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, conflict) = save(bob, doc("bob's take"), 1).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["type"], "urn:anastro:problem:notes-changed");
+    let (status, again) = save(bob, doc("never deploy on fridays, says bob"), 2).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(
+        (&again["version"], &again["updated_by"]),
+        (&json!(3), &json!("bob"))
+    );
+    let (_, now) = api.get(carol, &notes).await;
+    assert_eq!(now["content"], doc("never deploy on fridays, says bob"));
+
+    // A first save over notes someone made meanwhile is refused too.
+    let (status, _) = save(bob, doc("from scratch"), 0).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Viewers read; only editors write; what isn't a document is refused.
+    assert_eq!(save(carol, doc("x"), 3).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        save(bob, json!({ "type": "paragraph" }), 3).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let huge = doc(&"x".repeat(1 << 20));
+    assert_eq!(save(bob, huge, 3).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+}
