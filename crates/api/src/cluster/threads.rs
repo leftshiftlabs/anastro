@@ -12,11 +12,11 @@ use anastro_api_types::Problem;
 use anastro_api_types::inference::Effort;
 use anastro_api_types::threads::{
     AnswerQuestion, Approval, ApprovalStatus, Attachment, AttachmentName, Branch, CompactThread,
-    CreateThread, DecideApproval, Decision, DeletedThread, EditQueued, Fork, Forked, ImplementPlan,
-    InteractionMode, MachineAction, MachineAtEntry, ProposedPlan, Question, QuestionItem,
-    QuestionOption, QuestionStatus, QueuedMessage, Rollback, RolledBack, SendMessage, Steer,
-    SteerMode, Submitted, Thread, ThreadAccess, ThreadDefaults, ThreadDetail, ThreadEntries,
-    ThreadEntry, ThreadStatus, ThreadToken, ThreadUsage, TodoStatus, TodoStep, Todos, UpdateThread,
+    CreateThread, DecideApproval, Decision, DeletedThread, EditQueued, Fork, Forked, MachineAction,
+    MachineAtEntry, Question, QuestionItem, QuestionOption, QuestionStatus, QueuedMessage,
+    Rollback, RolledBack, SendMessage, Steer, SteerMode, Submitted, Thread, ThreadAccess,
+    ThreadDefaults, ThreadDetail, ThreadEntries, ThreadEntry, ThreadStatus, ThreadToken,
+    ThreadUsage, TodoStatus, TodoStep, Todos, UpdateThread,
 };
 use anastro_db::machines as db_machines;
 use anastro_db::threads::{self as db_threads, NewThread};
@@ -53,7 +53,6 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(answer_question))
         .routes(routes!(rollback_thread))
         .routes(routes!(fork_thread))
-        .routes(routes!(implement_plan))
         .routes(routes!(abort_thread))
         .routes(routes!(compact_thread))
         .routes(routes!(retry_thread))
@@ -327,14 +326,6 @@ fn access(s: &str) -> ThreadAccess {
     }
 }
 
-fn mode(s: Option<&str>) -> InteractionMode {
-    if s == Some("plan") {
-        InteractionMode::Plan
-    } else {
-        InteractionMode::Build
-    }
-}
-
 fn status(s: &str) -> ThreadStatus {
     match s {
         "running" => ThreadStatus::Running,
@@ -356,7 +347,6 @@ fn thread(t: &db_threads::Thread, live: Option<&str>) -> Thread {
         model: t.model.clone(),
         effort: t.effort.as_deref().and_then(effort),
         fast: t.fast.unwrap_or(false),
-        interaction_mode: mode(t.mode.as_deref()),
         status: if t.archived_at.is_some() {
             ThreadStatus::Archived
         } else {
@@ -430,18 +420,7 @@ fn live_status(s: agents::ThreadStateStatus) -> &'static str {
 fn detail(t: &db_threads::Thread, s: Option<agents::ThreadState>) -> ThreadDetail {
     match s {
         Some(s) => ThreadDetail {
-            thread: Thread {
-                interaction_mode: match s.interaction_mode {
-                    agents::ThreadStateInteractionMode::Plan => InteractionMode::Plan,
-                    agents::ThreadStateInteractionMode::Build => InteractionMode::Build,
-                },
-                ..thread(t, Some(live_status(s.status)))
-            },
-            plan: s.plan.map(|p| ProposedPlan {
-                id: p.id,
-                markdown: p.markdown,
-                proposed_at: p.proposed_at,
-            }),
+            thread: thread(t, Some(live_status(s.status))),
             todos: s.todos.map(|d| Todos {
                 explanation: d.explanation,
                 steps: d
@@ -482,7 +461,6 @@ fn detail(t: &db_threads::Thread, s: Option<agents::ThreadState>) -> ThreadDetai
             run_failure: None,
             queued: Vec::new(),
             usage: None,
-            plan: None,
             todos: None,
         },
     }
@@ -636,13 +614,6 @@ async fn create_thread(
     ))
 }
 
-fn agents_mode(m: InteractionMode) -> agents::SubmitInteractionMode {
-    match m {
-        InteractionMode::Plan => agents::SubmitInteractionMode::Plan,
-        InteractionMode::Build => agents::SubmitInteractionMode::Build,
-    }
-}
-
 /// Create a thread and hand it to the sidecar, its attachments already checked.
 async fn start(
     state: &AppState,
@@ -684,10 +655,6 @@ async fn start(
             model,
             effort: req.effort.map(agents_effort),
             fast: req.fast,
-            interaction_mode: req.interaction_mode.map(|m| match m {
-                InteractionMode::Plan => agents::CreateThreadInteractionMode::Plan,
-                InteractionMode::Build => agents::CreateThreadInteractionMode::Build,
-            }),
             message: req.message,
             attachments: attached,
             request_id: Some(format!("create:{}", t.id)),
@@ -1021,7 +988,6 @@ async fn send_message(
         effort: req.effort,
         fast: req.fast,
         compact: req.compact,
-        interaction_mode: req.interaction_mode,
         request_id: req.request_id,
     };
     submit(&state, id, message, SteerMode::Queue).await
@@ -1061,7 +1027,6 @@ async fn steer_thread(
         effort: req.effort,
         fast: req.fast,
         compact: false,
-        interaction_mode: req.interaction_mode,
         request_id: req.request_id,
     };
     submit(&state, id, message, req.mode).await
@@ -1075,7 +1040,6 @@ struct Message {
     effort: Option<Effort>,
     fast: Option<bool>,
     compact: bool,
-    interaction_mode: Option<InteractionMode>,
     request_id: Option<String>,
 }
 
@@ -1117,7 +1081,6 @@ async fn submit(
                 effort: message.effort.map(agents_effort),
                 fast: message.fast,
                 compact: message.compact.then_some(true),
-                interaction_mode: message.interaction_mode.map(agents_mode),
                 attachments: message.attachments,
             },
         )
@@ -1433,18 +1396,11 @@ async fn rollback_thread(
             agents::RollbackStateStatus::Failed => agents::ThreadStateStatus::Failed,
             agents::RollbackStateStatus::Archived => agents::ThreadStateStatus::Archived,
         },
-        interaction_mode: match r.interaction_mode {
-            agents::RollbackStateInteractionMode::Plan => agents::ThreadStateInteractionMode::Plan,
-            agents::RollbackStateInteractionMode::Build => {
-                agents::ThreadStateInteractionMode::Build
-            }
-        },
         run_failure: r.run_failure,
         pending_approvals: r.pending_approvals,
         pending_questions: r.pending_questions,
         branches: r.branches,
         queued: r.queued,
-        plan: r.plan,
         todos: r.todos,
     };
     Ok(Json(RolledBack {
@@ -1556,108 +1512,6 @@ async fn fork_thread(
             machines,
         }),
     ))
-}
-
-/// A plan's title: its first heading.
-fn plan_title(markdown: &str) -> Option<&str> {
-    markdown
-        .lines()
-        .map(str::trim)
-        .find_map(|l| {
-            l.strip_prefix('#')
-                .map(|h| h.trim_start_matches('#').trim())
-        })
-        .filter(|t| !t.is_empty())
-}
-
-/// Implement the thread's latest plan (§14.11): switch the thread to build
-/// mode and send "Implement the plan." with the plan attached as `plan.md`,
-/// as a message (it waits for work under way); or, with `new_thread`, start
-/// a thread in the same project, with this one's access and model, in build
-/// mode, on that message. The new thread has none of this one's history or
-/// machines.
-#[utoipa::path(
-    post,
-    path = "/v1/threads/{id}/implement",
-    tag = "threads",
-    operation_id = "implement_plan",
-    extensions(
-        ("x-roles" = json!(["project:editor"])),
-        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
-    ),
-    params(("id" = Uuid, Path)),
-    request_body = ImplementPlan,
-    responses(
-        (status = 200, description = "The thread that implements it: this one, or the new one", body = ThreadDetail),
-        (status = 404, body = Problem),
-        (status = 409, description = "No plan to implement, or archived", body = Problem),
-        (status = 503, body = Problem),
-    )
-)]
-async fn implement_plan(
-    State(state): State<AppState>,
-    Extension(principal): Extension<Principal>,
-    Path(id): Path<Uuid>,
-    Json(req): Json<ImplementPlan>,
-) -> Result<Json<ThreadDetail>, ApiError> {
-    let (source, user) = thread_for(&state, &principal, id).await?;
-    let client = &sidecar(&state)?.client;
-    let plan = client
-        .thread_state(&id)
-        .await
-        .map_err(from_agents)?
-        .plan
-        .ok_or_else(|| {
-            ApiError::new(StatusCode::CONFLICT, "the thread has no plan to implement")
-        })?;
-    let model = model_name(req.model)?;
-    let mut text = "Implement the plan.".to_owned();
-    if let Some(more) = req
-        .message
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-    {
-        text = format!("{text}\n\n{more}");
-    }
-    let attached = Some(vec![agents::Attachment {
-        name: "plan.md".into(),
-        media_type: "text/markdown".into(),
-        data: data_encoding::BASE64.encode(plan.markdown.as_bytes()),
-    }]);
-    if req.new_thread {
-        let title = plan_title(&plan.markdown).map_or_else(
-            || "Implement the plan".to_owned(),
-            |t| format!("Implement {t}"),
-        );
-        let new = CreateThread {
-            project: source.project_id,
-            title: title.chars().take(200).collect(),
-            message: Some(text),
-            attachments: Vec::new(),
-            model: model.or(source.model.clone()),
-            access: Some(access(&source.access)),
-            effort: None,
-            fast: None,
-            interaction_mode: Some(InteractionMode::Build),
-        };
-        return Ok(Json(start(&state, user, new, attached).await?));
-    }
-    let message = Message {
-        text,
-        attachments: attached,
-        model,
-        effort: None,
-        fast: None,
-        compact: false,
-        interaction_mode: Some(InteractionMode::Build),
-        request_id: None,
-    };
-    let _ = submit(&state, id, message, SteerMode::Queue).await?;
-    let t = db_threads::get(db(&state)?, id)
-        .await?
-        .expect("still there");
-    Ok(Json(detail(&t, client.thread_state(&id).await.ok())))
 }
 
 /// Stop the thread's current work and withdraw what was queued.

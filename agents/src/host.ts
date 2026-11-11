@@ -40,7 +40,7 @@ import { PostgresStorage, type Fence } from "./storage";
 import { listTools, MCP_TOOLS_TTL_MS, mcpTools, toolsKey } from "./mcp";
 import { answer, BadAnswer, pendingQuestions, QuestionConflict, questionTools, QuestionsDoc, type Question, type QuestionsState } from "./questions";
 import { machineTools, MACHINES_PROMPT, type ThreadInfo, type ToolDeps } from "./tools";
-import { modeSection, PlanDoc, planTools, type InteractionMode, type Plan, type PlanState, type Todos } from "./plans";
+import { todoTools, TodosDoc, type Todos, type TodosState } from "./todos";
 
 export type ThreadStatus = "idle" | "running" | "waiting" | "failed" | "archived";
 export type Access = "supervised" | "full";
@@ -65,14 +65,11 @@ export type ThreadState = {
   session_id: string;
   conversation_id: number;
   status: ThreadStatus;
-  interaction_mode: InteractionMode;
   run_failure?: string;
   pending_approvals: Approval[];
   pending_questions: Question[];
   branches: { conversation_id: number; left_at_entry: number }[];
   queued: QueuedMessage[];
-  /** The latest plan the agent proposed on this branch (§14.11). */
-  plan?: Plan;
   /** The agent's latest task list on this branch. */
   todos?: Todos;
 };
@@ -89,8 +86,6 @@ export type Submit = Settings & {
   message: string;
   mode: SteerMode;
   request_id?: string;
-  /** Switch the thread to this mode first (§14.11). */
-  interaction_mode?: InteractionMode;
   attachments?: Attachment[];
   /** Compact the context first: the message waits for the summary. */
   compact?: boolean;
@@ -109,7 +104,7 @@ export type EditQueued = {
 
 const MAX_ATTACHMENTS = 10;
 
-const COLUMNS = "thread_id, session_id, conversation_id, project_id, access, model, effort, fast, context_window, dialect, account, mode, status";
+const COLUMNS = "thread_id, session_id, conversation_id, project_id, access, model, effort, fast, context_window, dialect, account, status";
 
 export type HostOptions = {
   sql: Sql;
@@ -144,7 +139,6 @@ type Row = {
   context_window: number | null;
   dialect: Dialect | null;
   account: string | null;
-  mode: InteractionMode;
   status: ThreadStatus;
 };
 
@@ -285,23 +279,15 @@ export class Host {
       thread: (conversationId) => {
         const thread = session.byConversation.get(conversationId);
         const row = thread === undefined ? undefined : session.threads.get(thread);
-        return row && ({ thread: row.thread_id, project: row.project_id, access: row.access, mode: row.mode } satisfies ThreadInfo);
+        return row && ({ thread: row.thread_id, project: row.project_id, access: row.access } satisfies ThreadInfo);
       },
       cluster: (thread) => this.opts.cluster(thread),
       allowRules: (project) => (this.opts.allowRules ?? ((p) => allowRules(sql, p)))(project),
     };
     registry.install(machineTools(deps));
     registry.install(questionTools());
-    registry.install(planTools(deps));
-    registry.install(
-      defineExtension({
-        name: "anastro",
-        sections: [
-          section("anastro", () => MACHINES_PROMPT, { tag: false }),
-          section("mode", (input) => modeSection(deps.thread(input.conversationId)?.mode ?? "build", input.shown["mode"])),
-        ],
-      }),
-    );
+    registry.install(todoTools());
+    registry.install(defineExtension({ name: "anastro", sections: [section("anastro", () => MACHINES_PROMPT, { tag: false })] }));
     // A thread in fast mode asks for priority processing, and a Claude thread for its effort; the gateway puts
     // them as the provider takes them (§17.3).
     registry.install(
@@ -430,9 +416,9 @@ export class Host {
     const approvals = (await session.harness.snapshot(ApprovalsDoc, conversationId, context)) as ApprovalsState | undefined;
     const questions = (await session.harness.snapshot(QuestionsDoc, conversationId, context)) as QuestionsState | undefined;
     const inbox = (await session.harness.snapshot(InboxDoc, conversationId, context)) as InboxState | undefined;
-    const plan = (await session.harness.snapshot(PlanDoc, conversationId, context)) as PlanState | undefined;
+    const todos = (await session.harness.snapshot(TodosDoc, conversationId, context)) as TodosState | undefined;
     if (live?.run !== undefined) session.lastBusy = Date.now();
-    const state = await this.stateOf(row, live, approvals, questions, inbox, plan);
+    const state = await this.stateOf(row, live, approvals, questions, inbox, todos);
     if (this.statusWrites.get(thread) !== state.status) {
       this.statusWrites.set(thread, state.status);
       row.status = state.status;
@@ -457,7 +443,7 @@ export class Host {
     approvals: ApprovalsState | undefined,
     questions: QuestionsState | undefined,
     inbox: InboxState | undefined,
-    plan: PlanState | undefined,
+    todos: TodosState | undefined,
   ): Promise<ThreadState> {
     const running = new Set((live?.tools ?? []).filter((t) => t.status !== "done").map((t) => t.callId));
     // An approval or question whose call no longer runs (a restart interrupted it) isn't waiting for anyone.
@@ -480,14 +466,12 @@ export class Host {
       session_id: row.session_id,
       conversation_id: row.conversation_id,
       status,
-      interaction_mode: row.mode,
       ...(live?.runFailure ? { run_failure: live.runFailure.reason } : {}),
       pending_approvals: waiting,
       pending_questions: asking,
       branches: [...branches],
       queued: await this.queuedOf(row, inbox),
-      ...(plan?.plan ? { plan: plan.plan } : {}),
-      ...(plan?.todos ? { todos: plan.todos } : {}),
+      ...(todos?.todos ? { todos: todos.todos } : {}),
     };
   }
 
@@ -559,7 +543,6 @@ export class Host {
     thread_id: string;
     project_id: string;
     access: Access;
-      interaction_mode?: InteractionMode;
     message?: string;
     attachments?: Attachment[];
     request_id?: string;
@@ -582,7 +565,6 @@ export class Host {
         context_window: req.context_window ?? null,
         dialect: req.dialect ?? null,
         account: req.account ?? null,
-        mode: req.interaction_mode ?? "build",
         status: "idle",
       };
       session.models.setProvider(this.providerFor(row));
@@ -590,9 +572,9 @@ export class Host {
       row.conversation_id = root.id;
       await this.opts.sql`
         insert into pi.threads (thread_id, session_id, conversation_id, project_id, access, model, effort, fast, context_window,
-                                dialect, account, mode)
+                                dialect, account)
         values (${row.thread_id}, ${sessionId}, ${root.id}, ${row.project_id}, ${row.access}, ${model},
-                ${row.effort}, ${row.fast}, ${row.context_window}, ${row.dialect}, ${row.account}, ${row.mode})`;
+                ${row.effort}, ${row.fast}, ${row.context_window}, ${row.dialect}, ${row.account})`;
       session.add(row);
       this.register(session, row);
       await this.refreshMcp(session, true);
@@ -665,13 +647,6 @@ export class Host {
       where thread_id = ${row.thread_id}`;
   }
 
-  /** Switch the thread between plan and build mode (§14.11): its next model call and tool call go by it. */
-  private async switchMode(row: Row, mode: InteractionMode) {
-    if (row.mode === mode) return;
-    row.mode = mode;
-    await this.opts.sql`update pi.threads set mode = ${mode}, updated_at = now() where thread_id = ${row.thread_id}`;
-  }
-
   private async conversation(session: OpenSession, row: Row): Promise<Conversation> {
     const conversation = await session.harness.conversation(row.conversation_id as ConversationId, context);
     if (conversation === undefined) throw new HostError(404, `thread ${row.thread_id} has no conversation`);
@@ -692,7 +667,6 @@ export class Host {
     this.notArchived(row);
     const conversation = await this.conversation(session, row);
     await this.configure(session, row, conversation, req);
-    if (req.interaction_mode !== undefined) await this.switchMode(row, req.interaction_mode);
     if (req.compact) await this.compacted(session, conversation);
     // Not waited for: a slow MCP server shouldn't hold the message up; the next model request sees what it installs.
     void this.refreshMcp(session).catch(() => undefined);
@@ -997,9 +971,9 @@ export class Host {
     child.conversation_id = fork.id;
     await this.opts.sql`
       insert into pi.threads (thread_id, session_id, conversation_id, project_id, access, model, effort, fast, context_window,
-                              dialect, account, mode)
+                              dialect, account)
       values (${child.thread_id}, ${row.session_id}, ${fork.id}, ${child.project_id}, ${child.access}, ${model},
-              ${child.effort}, ${child.fast}, ${child.context_window}, ${child.dialect}, ${child.account}, ${child.mode})`;
+              ${child.effort}, ${child.fast}, ${child.context_window}, ${child.dialect}, ${child.account})`;
     session.add(child);
     this.register(session, child);
     return this.state(req.thread_id);
@@ -1022,9 +996,9 @@ export class Host {
     const approvals = await readDoc<ApprovalsState>(storage, "anastro.approvals", row.conversation_id);
     const questions = await readDoc<QuestionsState>(storage, "anastro.questions", row.conversation_id);
     const inbox = await readDoc<InboxState>(storage, "pi.inbox", row.conversation_id);
-    const plan = await readDoc<PlanState>(storage, "anastro.plan", row.conversation_id);
+    const todos = await readDoc<TodosState>(storage, "anastro.plan", row.conversation_id);
     await storage.close(context);
-    return this.stateOf(row, live, approvals, questions, inbox, plan);
+    return this.stateOf(row, live, approvals, questions, inbox, todos);
   }
 
   /**

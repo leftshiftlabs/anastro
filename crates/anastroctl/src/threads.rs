@@ -5,13 +5,12 @@ use std::time::{Duration, Instant};
 
 use anastro_api_types::machines::Machine;
 use anastro_api_types::threads::{
-    Approval, DeletedThread, Forked, InteractionMode, MachineAction, MachineAtEntry, RolledBack,
-    SteerMode, Submitted, Thread, ThreadAccess, ThreadDetail, ThreadEntries, ThreadStatus,
-    TodoStatus,
+    Approval, DeletedThread, Forked, MachineAction, MachineAtEntry, RolledBack, SteerMode,
+    Submitted, Thread, ThreadAccess, ThreadDetail, ThreadEntries, ThreadStatus, TodoStatus,
 };
 use anastro_iroh_transport::Method;
 use anyhow::bail;
-use clap::{Args, Subcommand, ValueEnum};
+use clap::{Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
@@ -33,8 +32,6 @@ pub enum ThreadCmd {
         /// Default: `[threads] default_access`.
         #[arg(long, value_enum)]
         access: Option<Access>,
-        #[command(flatten)]
-        interaction: Interaction,
         message: Option<String>,
     },
     /// A project's threads, newest first.
@@ -65,30 +62,13 @@ pub enum ThreadCmd {
     },
     /// Send a message: it starts work if the thread is idle, and runs after
     /// the current work otherwise.
-    Send {
-        thread: Uuid,
-        message: String,
-        #[command(flatten)]
-        interaction: Interaction,
-    },
+    Send { thread: Uuid, message: String },
     /// Steer the running work (§14.6).
     Steer {
         thread: Uuid,
         message: String,
         #[arg(long, value_enum, default_value = "next-round")]
         mode: Mode,
-        #[command(flatten)]
-        interaction: Interaction,
-    },
-    /// Implement the thread's latest plan (§14.11): in build mode, here or
-    /// in a new thread.
-    Implement {
-        thread: Uuid,
-        /// In a new thread of the project, the plan its first message.
-        #[arg(long)]
-        new_thread: bool,
-        /// More for the agent, after "Implement the plan."
-        message: Option<String>,
     },
     /// Wait until the thread is idle (or `--status`); fails if its run
     /// failed, or on the timeout.
@@ -148,28 +128,6 @@ pub enum ThreadCmd {
 pub enum Access {
     Supervised,
     Full,
-}
-
-/// Switch the thread to plan or build mode with the message (§14.11).
-#[derive(Clone, Copy, Args)]
-#[group(multiple = false)]
-pub struct Interaction {
-    /// Plan mode: investigate and propose a plan.
-    #[arg(long)]
-    plan: bool,
-    /// Build mode: do the work.
-    #[arg(long)]
-    build: bool,
-}
-
-impl Interaction {
-    fn mode(self) -> Option<InteractionMode> {
-        match (self.plan, self.build) {
-            (true, _) => Some(InteractionMode::Plan),
-            (_, true) => Some(InteractionMode::Build),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -325,7 +283,6 @@ pub async fn run(session: &Session, cmd: ThreadCmd) -> anyhow::Result<ExitCode> 
             title,
             model,
             access,
-            interaction,
             message,
         } => {
             let body = json!({
@@ -333,7 +290,6 @@ pub async fn run(session: &Session, cmd: ThreadCmd) -> anyhow::Result<ExitCode> 
                 "title": title,
                 "model": model,
                 "message": message,
-                "interaction_mode": interaction.mode(),
                 "access": access.map(|a| match a {
                     Access::Full => ThreadAccess::Full,
                     Access::Supervised => ThreadAccess::Supervised,
@@ -382,13 +338,6 @@ pub async fn run(session: &Session, cmd: ThreadCmd) -> anyhow::Result<ExitCode> 
                     ThreadAccess::Supervised => "supervised",
                 }
             );
-            println!(
-                "mode         {}",
-                match t.interaction_mode {
-                    InteractionMode::Plan => "plan",
-                    InteractionMode::Build => "build",
-                }
-            );
             println!("acting as    {}", t.acting_as);
             if let (Some(from), Some(at)) = (t.forked_from, t.forked_at_entry) {
                 println!("forked from  {from} at entry {at}");
@@ -407,9 +356,6 @@ pub async fn run(session: &Session, cmd: ThreadCmd) -> anyhow::Result<ExitCode> 
             }
             for a in &d.pending_approvals {
                 println!("approval     {} {}: {}", a.id, a.tool, line(&a.summary));
-            }
-            if let Some(p) = &d.plan {
-                println!("plan         {}", p.markdown.lines().next().unwrap_or(""));
             }
             for s in d.todos.iter().flat_map(|t| &t.steps) {
                 let mark = match s.status {
@@ -491,41 +437,21 @@ pub async fn run(session: &Session, cmd: ThreadCmd) -> anyhow::Result<ExitCode> 
                     .unwrap_or("")
             );
         }
-        ThreadCmd::Send {
-            thread,
-            message,
-            interaction,
-        } => {
+        ThreadCmd::Send { thread, message } => {
             let s: Submitted = session
                 .call(
                     None,
                     Method::POST,
                     &format!("/v1/threads/{thread}/messages"),
-                    Some(&json!({ "message": message, "interaction_mode": interaction.mode() })),
+                    Some(&json!({ "message": message })),
                 )
                 .await?;
             println!("submitted {}", s.submission_id);
-        }
-        ThreadCmd::Implement {
-            thread,
-            new_thread,
-            message,
-        } => {
-            let d: ThreadDetail = session
-                .call(
-                    None,
-                    Method::POST,
-                    &format!("/v1/threads/{thread}/implement"),
-                    Some(&json!({ "new_thread": new_thread, "message": message })),
-                )
-                .await?;
-            println!("{} ({})", d.thread.id, status(d.thread.status));
         }
         ThreadCmd::Steer {
             thread,
             message,
             mode,
-            interaction,
         } => {
             let mode = match mode {
                 Mode::NextRound => SteerMode::NextRound,
@@ -537,7 +463,7 @@ pub async fn run(session: &Session, cmd: ThreadCmd) -> anyhow::Result<ExitCode> 
                     None,
                     Method::POST,
                     &format!("/v1/threads/{thread}/steer"),
-                    Some(&json!({ "message": message, "mode": mode, "interaction_mode": interaction.mode() })),
+                    Some(&json!({ "message": message, "mode": mode })),
                 )
                 .await?;
             println!("submitted {}", s.submission_id);

@@ -45,13 +45,6 @@
               "archived"
             ]
           },
-          "interaction_mode": {
-            "type": "string",
-            "enum": [
-              "plan",
-              "build"
-            ]
-          },
           "run_failure": {
             "type": "string",
             "description": "Why the last run ended without an answer"
@@ -82,9 +75,6 @@
             },
             "description": "Messages waiting for the current work to finish, oldest first"
           },
-          "plan": {
-            "$ref": "#/components/schemas/AgentsPlan"
-          },
           "todos": {
             "$ref": "#/components/schemas/AgentsTodos"
           }
@@ -94,7 +84,6 @@
           "session_id",
           "conversation_id",
           "status",
-          "interaction_mode",
           "pending_approvals",
           "pending_questions",
           "branches",
@@ -302,30 +291,6 @@
           "media_type"
         ]
       },
-      "AgentsPlan": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "call_id": {
-            "type": "string"
-          },
-          "markdown": {
-            "type": "string"
-          },
-          "proposed_at": {
-            "type": "integer",
-            "description": "Milliseconds since the epoch"
-          }
-        },
-        "required": [
-          "id",
-          "call_id",
-          "markdown",
-          "proposed_at"
-        ]
-      },
       "AgentsTodos": {
         "type": "object",
         "properties": {
@@ -426,14 +391,6 @@
             "type": "string",
             "format": "uuid",
             "description": "The org account that serves the model, when apid knows it"
-          },
-          "interaction_mode": {
-            "type": "string",
-            "enum": [
-              "plan",
-              "build"
-            ],
-            "description": "`build` by default"
           },
           "message": {
             "type": "string",
@@ -552,14 +509,6 @@
             "format": "uuid",
             "description": "The org account that serves the model, when apid knows it"
           },
-          "interaction_mode": {
-            "type": "string",
-            "enum": [
-              "plan",
-              "build"
-            ],
-            "description": "Switch the thread to this mode first"
-          },
           "attachments": {
             "type": "array",
             "items": {
@@ -654,13 +603,6 @@
               "archived"
             ]
           },
-          "interaction_mode": {
-            "type": "string",
-            "enum": [
-              "plan",
-              "build"
-            ]
-          },
           "run_failure": {
             "type": "string",
             "description": "Why the last run ended without an answer"
@@ -691,9 +633,6 @@
             },
             "description": "Messages waiting for the current work to finish, oldest first"
           },
-          "plan": {
-            "$ref": "#/components/schemas/AgentsPlan"
-          },
           "todos": {
             "$ref": "#/components/schemas/AgentsTodos"
           },
@@ -706,7 +645,6 @@
           "session_id",
           "conversation_id",
           "status",
-          "interaction_mode",
           "pending_approvals",
           "pending_questions",
           "branches",

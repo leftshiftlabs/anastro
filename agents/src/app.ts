@@ -79,18 +79,6 @@ const QuestionSchema = z
   })
   .openapi("AgentsQuestion");
 
-/** In `plan` the agent investigates and proposes a plan; in `build` it does the work. */
-const InteractionMode = z.enum(["plan", "build"]);
-
-const PlanSchema = z
-  .object({
-    id: z.string(),
-    call_id: z.string(),
-    markdown: z.string(),
-    proposed_at: z.number().int().openapi({ description: "Milliseconds since the epoch" }),
-  })
-  .openapi("AgentsPlan");
-
 const TodosSchema = z
   .object({
     explanation: z.string().optional(),
@@ -112,13 +100,11 @@ const State = z
     session_id: z.string().uuid(),
     conversation_id: z.number().int().openapi({ description: "The Pi conversation that is the thread's current branch" }),
     status: z.enum(["idle", "running", "waiting", "failed", "archived"]),
-    interaction_mode: InteractionMode,
     run_failure: z.string().optional().openapi({ description: "Why the last run ended without an answer" }),
     pending_approvals: z.array(ApprovalSchema),
     pending_questions: z.array(QuestionSchema),
     branches: z.array(Branch).openapi({ description: "Side branches rollbacks left, oldest first" }),
     queued: z.array(QueuedMessage).openapi({ description: "Messages waiting for the current work to finish, oldest first" }),
-    plan: PlanSchema.optional(),
     todos: TodosSchema.optional(),
   })
   .openapi("AgentsThreadState");
@@ -148,7 +134,6 @@ const CreateThread = z
     access: z.enum(["supervised", "full"]),
     model: z.string().optional(),
     ...settings,
-    interaction_mode: InteractionMode.optional().openapi({ description: "`build` by default" }),
     message: z.string().optional().openapi({ description: "Start the thread on this message" }),
     attachments: z.array(Attachment).optional(),
     request_id: z.string().optional(),
@@ -162,7 +147,6 @@ const Submit = z
     request_id: z.string().optional().openapi({ description: "Retries with the same ID are admitted once" }),
     model: z.string().optional().openapi({ description: "Switch the thread to this model first" }),
     ...settings,
-    interaction_mode: InteractionMode.optional().openapi({ description: "Switch the thread to this mode first" }),
     attachments: z.array(Attachment).optional(),
     compact: z.boolean().optional().openapi({ description: "Compact the context first; the message waits for the summary" }),
   })
@@ -435,12 +419,11 @@ const questionOut = (q: Question) => ({
 });
 
 const stateOut = (s: ThreadState) => {
-  const { plan, todos, ...rest } = s;
+  const { todos, ...rest } = s;
   return {
     ...rest,
     pending_approvals: s.pending_approvals.map(approvalOut),
     pending_questions: s.pending_questions.map(questionOut),
-    ...(plan ? { plan: { id: plan.id, call_id: plan.callId, markdown: plan.markdown, proposed_at: plan.proposedAt } } : {}),
     ...(todos
       ? {
           todos: {

@@ -75,8 +75,6 @@ pub struct Thread {
     pub archived_at: Option<OffsetDateTime>,
     /// The sidecar's run state (`pi.threads.status`); absent until it has the thread.
     pub status: Option<String>,
-    /// `plan` or `build` (`pi.threads.mode`, §14.11); absent until the sidecar has the thread.
-    pub mode: Option<String>,
     pub session_id: Option<Uuid>,
     pub conversation_id: Option<i64>,
     /// The sidecar's: its effort and fast mode (`pi.threads`).
@@ -85,7 +83,7 @@ pub struct Thread {
 }
 
 const SELECT: &str = "select t.id, t.project_id, t.title, t.acting_as, t.created_by, t.access, t.model, \
-     t.forked_from, t.forked_at_entry, t.created_at, t.archived_at, p.status, p.mode, p.session_id, p.conversation_id, \
+     t.forked_from, t.forked_at_entry, t.created_at, t.archived_at, p.status, p.session_id, p.conversation_id, \
      p.effort, p.fast from threads.threads t left join pi.threads p on p.thread_id = t.id";
 
 pub struct NewThread<'a> {

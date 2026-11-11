@@ -16,17 +16,6 @@ pub enum ThreadAccess {
     Full,
 }
 
-/// What the agent does with a message (§14.11).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum InteractionMode {
-    /// Investigate and propose a plan, without changing the work.
-    Plan,
-    /// Do the work.
-    #[default]
-    Build,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadStatus {
@@ -55,8 +44,6 @@ pub struct Thread {
     pub effort: Option<Effort>,
     /// It asks for its model's fast mode, where the model has one.
     pub fast: bool,
-    /// Plan or build; a message or steer with `interaction_mode` switches it.
-    pub interaction_mode: InteractionMode,
     pub status: ThreadStatus,
     pub forked_from: Option<Uuid>,
     pub forked_at_entry: Option<i64>,
@@ -86,8 +73,6 @@ pub struct ThreadDetail {
     /// `GET /v1/threads/{id}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ThreadUsage>,
-    /// The latest plan the agent proposed on this branch (§14.11).
-    pub plan: Option<ProposedPlan>,
     /// The agent's latest task list on this branch.
     pub todos: Option<Todos>,
 }
@@ -99,16 +84,6 @@ pub struct ThreadUsage {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cached_tokens: i64,
-}
-
-/// A plan the agent proposed in plan mode with `plan_propose` (§14.11).
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ProposedPlan {
-    pub id: String,
-    /// The plan, markdown, starting with its `# Title`.
-    pub markdown: String,
-    /// Milliseconds since the epoch.
-    pub proposed_at: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -125,7 +100,7 @@ pub struct TodoStep {
     pub status: TodoStatus,
 }
 
-/// The task list the agent keeps with `plan_update` while it works (§14.11).
+/// The task list the agent keeps with `todo_update` while it works (§14.11).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Todos {
     /// What changed, as the agent put it.
@@ -133,19 +108,6 @@ pub struct Todos {
     pub steps: Vec<TodoStep>,
     /// Milliseconds since the epoch.
     pub updated_at: i64,
-}
-
-/// Implement the thread's latest plan (§14.11).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
-pub struct ImplementPlan {
-    /// In a new thread of the same project, the plan its first message,
-    /// rather than in this one.
-    #[serde(default)]
-    pub new_thread: bool,
-    /// More for the agent, after "Implement the plan."
-    pub message: Option<String>,
-    /// The model to implement it with; the thread's otherwise.
-    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -293,8 +255,6 @@ pub struct CreateThread {
     pub fast: Option<bool>,
     /// Defaults to `[threads] default_access`.
     pub access: Option<ThreadAccess>,
-    /// `build` by default.
-    pub interaction_mode: Option<InteractionMode>,
 }
 
 /// What `PATCH /v1/threads/{id}` changes; what's left out stays as it is.
@@ -331,8 +291,6 @@ pub struct SendMessage {
     /// the summary.
     #[serde(default)]
     pub compact: bool,
-    /// Switch the thread to this mode (§14.11), as `model` switches its model.
-    pub interaction_mode: Option<InteractionMode>,
     /// Retries with the same ID are admitted once.
     pub request_id: Option<String>,
 }
@@ -371,8 +329,6 @@ pub struct Steer {
     pub effort: Option<Effort>,
     /// Switch the thread's fast mode on or off, the same way.
     pub fast: Option<bool>,
-    /// Switch the thread to this mode (§14.11).
-    pub interaction_mode: Option<InteractionMode>,
     pub request_id: Option<String>,
 }
 

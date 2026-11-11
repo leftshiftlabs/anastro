@@ -2697,30 +2697,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/threads/{id}/implement": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Implement the thread's latest plan (§14.11): switch the thread to build
-         *     mode and send "Implement the plan." with the plan attached as `plan.md`,
-         *     as a message (it waits for work under way); or, with `new_thread`, start
-         *     a thread in the same project, with this one's access and model, in build
-         *     mode, on that message. The new thread has none of this one's history or
-         *     machines.
-         */
-        post: operations["implement_plan"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/v1/threads/{id}/mcp/call": {
         parameters: {
             query?: never;
@@ -3382,7 +3358,6 @@ export interface components {
             effort?: components["schemas"]["Effort"] | null;
             /** @description Ask for the model's fast mode, where it has one. */
             fast?: boolean | null;
-            interaction_mode?: components["schemas"]["InteractionMode"] | null;
             /** @description Start the thread on this message. */
             message?: string | null;
             /** @description The model to ask the inference gateway for; the sidecar's default otherwise. */
@@ -3801,18 +3776,6 @@ export interface components {
         };
         /** @enum {string} */
         HostState: "ready" | "unreachable" | "lost";
-        /** @description Implement the thread's latest plan (§14.11). */
-        ImplementPlan: {
-            /** @description More for the agent, after "Implement the plan." */
-            message?: string | null;
-            /** @description The model to implement it with; the thread's otherwise. */
-            model?: string | null;
-            /**
-             * @description In a new thread of the same project, the plan its first message,
-             *     rather than in this one.
-             */
-            new_thread?: boolean;
-        };
         /** @description An app registered by hand. */
         ImportApp: {
             /** Format: int64 */
@@ -3888,11 +3851,6 @@ export interface components {
              */
             url: string;
         };
-        /**
-         * @description What the agent does with a message (§14.11).
-         * @enum {string}
-         */
-        InteractionMode: "plan" | "build";
         /**
          * @description An invite (§18.3). `link` and `url` only when it's made: the link is
          *     its secret.
@@ -4473,17 +4431,6 @@ export interface components {
             needed: components["schemas"]["SecretNeed"][];
             settings: components["schemas"]["SecretSettings"];
         };
-        /** @description A plan the agent proposed in plan mode with `plan_propose` (§14.11). */
-        ProposedPlan: {
-            id: string;
-            /** @description The plan, markdown, starting with its `# Title`. */
-            markdown: string;
-            /**
-             * Format: int64
-             * @description Milliseconds since the epoch.
-             */
-            proposed_at: number;
-        };
         /**
          * @description What the agent asks a person with `user_ask` (§14.6): one to four
          *     questions, each with options, answered together.
@@ -4699,7 +4646,6 @@ export interface components {
             effort?: components["schemas"]["Effort"] | null;
             /** @description Switch the thread's fast mode on or off, the same way. */
             fast?: boolean | null;
-            interaction_mode?: components["schemas"]["InteractionMode"] | null;
             /** @description May be empty when there are attachments. */
             message: string;
             /**
@@ -4792,7 +4738,6 @@ export interface components {
             effort?: components["schemas"]["Effort"] | null;
             /** @description Switch the thread's fast mode on or off, the same way. */
             fast?: boolean | null;
-            interaction_mode?: components["schemas"]["InteractionMode"] | null;
             /** @description May be empty when there are attachments. */
             message: string;
             mode?: components["schemas"]["SteerMode"];
@@ -4843,8 +4788,6 @@ export interface components {
             forked_from?: string | null;
             /** Format: uuid */
             id: string;
-            /** @description Plan or build; a message or steer with `interaction_mode` switches it. */
-            interaction_mode: components["schemas"]["InteractionMode"];
             model?: string | null;
             /** Format: uuid */
             project: string;
@@ -4870,7 +4813,6 @@ export interface components {
             pending_approvals: components["schemas"]["Approval"][];
             /** @description Questions the agent waits on a person to answer, oldest first (§14.6). */
             pending_questions: components["schemas"]["Question"][];
-            plan?: components["schemas"]["ProposedPlan"] | null;
             /**
              * @description Messages sent with `queue` that wait for the current work, oldest
              *     first (§14.6). The `queue` event says when this changes.
@@ -4929,7 +4871,7 @@ export interface components {
             status: components["schemas"]["TodoStatus"];
             step: string;
         };
-        /** @description The task list the agent keeps with `plan_update` while it works (§14.11). */
+        /** @description The task list the agent keeps with `todo_update` while it works (§14.11). */
         Todos: {
             /** @description What changed, as the agent put it. */
             explanation?: string | null;
@@ -11202,57 +11144,6 @@ export interface operations {
                 };
             };
             404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    implement_plan: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ImplementPlan"];
-            };
-        };
-        responses: {
-            /** @description The thread that implements it: this one, or the new one */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ThreadDetail"];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description No plan to implement, or archived */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            503: {
                 headers: {
                     [name: string]: unknown;
                 };

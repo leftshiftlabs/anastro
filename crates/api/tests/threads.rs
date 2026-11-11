@@ -28,8 +28,8 @@ struct Fake {
     pending: Vec<Value>,
     questions: Vec<Value>,
     queued: Vec<Value>,
-    /// The plan and task list every thread has, in plan mode while there's a plan.
-    plan: Option<(Value, Value)>,
+    /// The task list every thread has.
+    todos: Option<Value>,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -64,7 +64,6 @@ fn state_of(thread: Uuid, conversation: i64, pending: &[Value]) -> Value {
         "session_id": "00000000-0000-7000-8000-00000000000a",
         "conversation_id": conversation,
         "status": if pending.is_empty() { "idle" } else { "waiting" },
-        "interaction_mode": "build",
         "pending_approvals": pending,
         "pending_questions": [],
         "branches": [],
@@ -100,9 +99,7 @@ async fn sidecar(fake: Shared) -> String {
                             s["status"] = json!("waiting");
                             s["pending_questions"] = json!(f.questions);
                         }
-                        if let Some((plan, todos)) = &f.plan {
-                            s["interaction_mode"] = json!("plan");
-                            s["plan"] = plan.clone();
+                        if let Some(todos) = &f.todos {
                             s["todos"] = todos.clone();
                         }
                         Ok(Json(s))
@@ -1637,92 +1634,27 @@ async fn editors_answer_the_agents_questions_or_dismiss_them(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
-async fn plans_are_made_in_plan_mode_and_implemented_here_or_in_a_new_thread(pool: PgPool) {
+async fn a_thread_shows_the_agents_task_list(pool: PgPool) {
     let api = Api::new(pool.clone()).await;
     let (alice, alice_id) = person(&pool, "alice").await;
     let (vic, vic_id) = person(&pool, "vic").await;
     let p = project(&pool, &[(alice_id, "editor"), (vic_id, "viewer")]).await;
-    let (status, body) = api
+    let (_, body) = api
         .call(
             Method::POST,
             "/v1/threads",
-            alice.clone(),
-            Some(json!({ "project": p, "message": "fix the flaky test", "interaction_mode": "plan", "access": "full" })),
+            alice,
+            Some(json!({ "project": p })),
         )
         .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
     let id = body["thread"]["id"].as_str().unwrap().to_owned();
-    assert_eq!(api.calls("create")[0]["interaction_mode"], "plan");
-    let (status, _) = api
-        .call(
-            Method::POST,
-            &format!("/v1/threads/{id}/steer"),
-            alice.clone(),
-            Some(json!({ "message": "only the auth tests", "interaction_mode": "plan" })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(api.calls("submit")[0]["interaction_mode"], "plan");
-
-    let implement = |who: Who, body: Value| {
-        let (api, id) = (&api, id.clone());
-        async move {
-            api.call(
-                Method::POST,
-                &format!("/v1/threads/{id}/implement"),
-                who,
-                Some(body),
-            )
-            .await
-        }
-    };
-    let (status, got) = implement(alice.clone(), json!({})).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{got}");
-    assert_eq!(got["detail"], "the thread has no plan to implement");
-
-    let plan = "# Fix the flaky test\n\n1. Pin the clock";
-    api.fake.lock().unwrap().plan = Some((
-        json!({ "id": "p1", "call_id": "c1", "markdown": plan, "proposed_at": 5 }),
+    api.fake.lock().unwrap().todos = Some(
         json!({ "steps": [{ "step": "Pin the clock", "status": "in_progress" }], "updated_at": 6 }),
-    ));
-    let (_, got) = api
-        .call(Method::GET, &format!("/v1/threads/{id}"), vic.clone(), None)
+    );
+    let (status, got) = api
+        .call(Method::GET, &format!("/v1/threads/{id}"), vic, None)
         .await;
-    assert_eq!(got["thread"]["interaction_mode"], "plan");
-    assert_eq!(
-        got["plan"],
-        json!({ "id": "p1", "markdown": plan, "proposed_at": 5 })
-    );
+    assert_eq!(status, StatusCode::OK, "{got}");
     assert_eq!(got["todos"]["steps"][0]["status"], "in_progress");
-
-    // Viewers read plans; editors implement them.
-    assert_eq!(
-        implement(vic.clone(), json!({})).await.0,
-        StatusCode::FORBIDDEN
-    );
-    let (status, got) = implement(alice.clone(), json!({ "message": "Keep it small." })).await;
-    assert_eq!(status, StatusCode::OK, "{got}");
-    assert_eq!(got["thread"]["id"], json!(id));
-    let sent = api.calls("submit").pop().unwrap();
-    assert_eq!(sent["mode"], "queue");
-    assert_eq!(sent["interaction_mode"], "build");
-    assert_eq!(sent["message"], "Implement the plan.\n\nKeep it small.");
-    assert_eq!(
-        sent["attachments"],
-        json!([{ "name": "plan.md", "media_type": "text/markdown", "data": b64(plan.as_bytes()) }])
-    );
-
-    let (status, got) = implement(alice.clone(), json!({ "new_thread": true })).await;
-    assert_eq!(status, StatusCode::OK, "{got}");
-    assert_ne!(got["thread"]["id"], json!(id));
-    assert_eq!(got["thread"]["title"], "Implement Fix the flaky test");
-    assert_eq!(got["thread"]["project"], json!(p));
-    assert_eq!(got["thread"]["access"], "full");
-    assert_eq!(got["thread"]["forked_from"], Value::Null);
-    let created = api.calls("create").pop().unwrap();
-    assert_eq!(created["interaction_mode"], "build");
-    assert_eq!(created["access"], "full");
-    assert_eq!(created["message"], "Implement the plan.");
-    assert_eq!(created["attachments"][0]["name"], "plan.md");
-    assert_eq!(api.calls("submit").len(), 2, "the new thread starts on it");
+    assert!(got.get("plan").is_none());
 }
