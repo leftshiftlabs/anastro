@@ -79,6 +79,25 @@ test("Archived threads: each project's, unarchived or deleted", async () => {
   expect(await within(section).findByText("No archived threads.")).toBeInTheDocument();
 });
 
+test("Interface: the chat's timestamps, width, tool calls, code wrapping and math, and what sends", async () => {
+  fakeApi({ ...signedIn });
+  renderApp("/settings/interface");
+  await choose("Timestamp format", "24-hour");
+  expect(useUi.getState().timestampFormat).toBe("24-hour");
+  await choose("Chat width", "Wide");
+  expect(useUi.getState().chatWidth).toBe("wide");
+  expect(document.querySelector("main")).toHaveAttribute("data-chat-width", "wide");
+  await choose("Tool calls in chat", "Zen");
+  expect(useUi.getState().toolCalls).toBe("zen");
+  await choose("Send shortcut", /when multiline/);
+  expect(useUi.getState().sendKey).toBe("mod-enter-multiline");
+  fireEvent.click(screen.getByRole("switch", { name: "Wrap code lines" }));
+  expect(useUi.getState().wordWrap).toBe(true);
+  fireEvent.click(screen.getByRole("switch", { name: "Render math" }));
+  expect(useUi.getState().math).toBe(true);
+  act(() => useUi.getState().setTimestampFormat("locale"));
+});
+
 test("Interface: the terminal's font size", async () => {
   fakeApi({ ...signedIn });
   renderApp("/settings/interface");

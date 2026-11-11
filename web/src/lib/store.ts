@@ -1,6 +1,8 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import type { SendKey } from "./composer";
+import { type TimestampFormat, setClock } from "./format";
+import type { ToolCallVisibility } from "./turns";
 
 export type InspectorTab = "diff" | "files" | "term" | "machine";
 
@@ -117,6 +119,12 @@ type Ui = {
   followUp: "steer" | "queue";
   /** What sends from the composer (T3 Code's send shortcut). */
   sendKey: SendKey;
+  /** How chat times read: as your locale has them, or on a 12 or 24 hour clock (T3 Code's timestampFormat). */
+  timestampFormat: TimestampFormat;
+  /** How wide the chat runs (T3 Code's chatWidth). */
+  chatWidth: "comfortable" | "wide" | "full";
+  /** Which of the agent's tool calls the chat shows (T3 Code's toolCallVisibility). */
+  toolCalls: ToolCallVisibility;
   /** Code blocks wrap their lines to start with (T3 Code's wordWrap). */
   wordWrap: boolean;
   /** `$…$` and `$$…$$` in answers typeset as math (T3 Code's mathRenderingEnabled); off, they stay as written. */
@@ -178,6 +186,9 @@ type Ui = {
   setNotifications(on: boolean): void;
   setFollowUp(followUp: "steer" | "queue"): void;
   setSendKey(sendKey: SendKey): void;
+  setTimestampFormat(format: TimestampFormat): void;
+  setChatWidth(width: Ui["chatWidth"]): void;
+  setToolCalls(visibility: ToolCallVisibility): void;
   setWordWrap(wordWrap: boolean): void;
   setMath(math: boolean): void;
   setPanel(panel: Partial<Ui["panel"]>): void;
@@ -271,6 +282,15 @@ export const useUi = create<Ui>()(
         setFollowUp: (followUp) => set({ followUp }),
         sendKey: "enter",
         setSendKey: (sendKey) => set({ sendKey }),
+        timestampFormat: "locale",
+        setTimestampFormat: (timestampFormat) => {
+          setClock(timestampFormat);
+          set({ timestampFormat });
+        },
+        chatWidth: "comfortable",
+        setChatWidth: (chatWidth) => set({ chatWidth }),
+        toolCalls: "showAll",
+        setToolCalls: (toolCalls) => set({ toolCalls }),
         wordWrap: false,
         setWordWrap: (wordWrap) => set({ wordWrap }),
         math: false,
@@ -413,6 +433,9 @@ export const useUi = create<Ui>()(
         shelves: s.shelves,
         autoSettleDays: s.autoSettleDays,
         sendKey: s.sendKey,
+        timestampFormat: s.timestampFormat,
+        chatWidth: s.chatWidth,
+        toolCalls: s.toolCalls,
         wordWrap: s.wordWrap,
         math: s.math,
       }),
@@ -421,6 +444,7 @@ export const useUi = create<Ui>()(
         const p = (persisted ?? {}) as Partial<Ui>;
         const threads = p.threads ?? current.threads;
         const { width, maximized, ...shown } = restore(threads[""]);
+        setClock(p.timestampFormat ?? current.timestampFormat);
         return { ...current, ...p, threads, ...shown, panel: { ...current.panel, ...p.panel, width, maximized } };
       },
     },

@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { formatDuration, fullStamp, stamp } from "./format";
+import { formatDuration, fullStamp, setClock, stamp } from "./format";
 
 const clock = (d: Date) => d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
 
@@ -29,4 +29,16 @@ test("a duration reads as T3 Code says it", () => {
   expect(formatDuration(12_400)).toBe("12s");
   expect(formatDuration(62_000)).toBe("1m 2s");
   expect(formatDuration(3_725_000)).toBe("1h 2m 5s");
+});
+
+test("stamps read on the clock Settings say", () => {
+  const t = new Date(2026, 10, 10, 15, 5).getTime();
+  try {
+    setClock("24-hour");
+    expect(stamp(t, t)).toBe("15:05");
+    setClock("12-hour");
+    expect(stamp(t, t)).toMatch(/^3:05\s?PM$/i);
+  } finally {
+    setClock("locale");
+  }
 });

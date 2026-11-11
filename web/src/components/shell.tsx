@@ -137,6 +137,7 @@ export function Shell() {
   useThreadShortcuts();
   const sidebar = useUi((s) => s.sidebar.open);
   const panel = useUi((s) => s.panel);
+  const chatWidth = useUi((s) => s.chatWidth);
   const sheet = useMediaQuery(SHEET_MEDIA_QUERY);
   // Maximized, the panel takes the chat's room (T3 Code's ChatView); a sheet can't be.
   const maximized = panel.open && !!panel.maximized && !sheet;
@@ -148,6 +149,7 @@ export function Shell() {
           <main
             className={cn("flex min-h-0 min-w-0 flex-col overflow-x-hidden bg-background", maximized ? "w-0 flex-none" : "flex-1")}
             data-chat-column-maximized-away={maximized}
+            data-chat-width={chatWidth}
           >
             <Outlet />
             <TerminalDrawer />

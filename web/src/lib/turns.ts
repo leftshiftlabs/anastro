@@ -331,3 +331,32 @@ export function turnFolds(rows: Row[], active: boolean): Map<string, TurnFold> {
   }
   return out;
 }
+
+/** Which of the agent's tool calls the chat shows (T3 Code's toolCallVisibility): all; only failed ones; none; or only final answers. */
+export type ToolCallVisibility = "showAll" | "hideSuccessful" | "hideAll" | "zen";
+
+/**
+ * The rows the chat shows for a visibility (T3 Code's visibleTimelineEntries):
+ * hiding successful calls keeps failures, hiding all keeps thoughts, and zen
+ * keeps your messages and each turn's last answer, with approvals,
+ * questions, notes and errors, which always show. `active`: the last turn is
+ * still going, so its answer so far shows.
+ */
+export function visibleRows(rows: Row[], visibility: ToolCallVisibility, active: boolean): Row[] {
+  if (visibility === "showAll") return rows;
+  if (visibility === "zen") {
+    const answers = turnAnswers(rows, active);
+    const lastUser = rows.findLastIndex((r) => r.kind === "user");
+    const live = active ? rows.findLastIndex((r) => r.kind === "text") : -1;
+    return rows.filter(
+      (r, i) =>
+        (r.kind !== "work" && r.kind !== "text" && r.kind !== "todos") ||
+        (r.kind === "text" && (answers.has(r.id) || !!r.error || (i === live && i > lastUser))),
+    );
+  }
+  return rows.flatMap((r): Row[] => {
+    if (r.kind !== "work") return [r];
+    const entries = r.entries.filter((e) => e.kind === "thinking" || (visibility === "hideSuccessful" && failed(e)));
+    return entries.length === 0 ? [] : [{ ...r, entries }];
+  });
+}

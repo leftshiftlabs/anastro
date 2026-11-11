@@ -17,6 +17,7 @@ import {
   Users,
 } from "lucide-react";
 import { type ComponentType, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { api, call, errorMessage, isStepUp } from "@/api/client";
 import {
   apiTokensQuery,
@@ -43,6 +44,8 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { providerLabel, registerPasskey, startOidc } from "@/lib/auth";
 import { browserName } from "@/lib/browser";
 import type { SendKey } from "@/lib/composer";
+import type { TimestampFormat } from "@/lib/format";
+import type { ToolCallVisibility } from "@/lib/turns";
 import { ago } from "@/lib/format";
 import { useCurrent } from "@/lib/org";
 import { MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE, useUi } from "@/lib/store";
@@ -214,9 +217,73 @@ export function InterfaceSettings() {
   const terminalFontSize = useUi((s) => s.terminalFontSize);
   const followUp = useUi((s) => s.followUp);
   const sendKey = useUi((s) => s.sendKey);
+  const { timestampFormat, chatWidth, toolCalls, wordWrap, math } = useUi(
+    useShallow((s) => ({ timestampFormat: s.timestampFormat, chatWidth: s.chatWidth, toolCalls: s.toolCalls, wordWrap: s.wordWrap, math: s.math })),
+  );
   const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
   return (
     <SettingsPage title="Interface">
+      <SettingsSection title="Chat">
+        <SettingsRow
+          title="Timestamp format"
+          description="How times in the chat read: as your system has them, or on a 12 or 24 hour clock."
+          control={
+            <Choice
+              label="Timestamp format"
+              value={timestampFormat}
+              options={[
+                ["locale", "System default"],
+                ["12-hour", "12-hour"],
+                ["24-hour", "24-hour"],
+              ]}
+              onChange={(v) => useUi.getState().setTimestampFormat(v as TimestampFormat)}
+            />
+          }
+        />
+        <SettingsRow
+          title="Chat width"
+          description="How wide the conversation and the composer run."
+          control={
+            <Choice
+              label="Chat width"
+              value={chatWidth}
+              options={[
+                ["comfortable", "Comfortable"],
+                ["wide", "Wide"],
+                ["full", "Full"],
+              ]}
+              onChange={(v) => useUi.getState().setChatWidth(v as "comfortable" | "wide" | "full")}
+            />
+          }
+        />
+        <SettingsRow
+          title="Tool calls in chat"
+          description="Hide the commands and calls the agent runs. Hide successful keeps failures. Zen shows only final answers. Approvals, questions, and errors always show."
+          control={
+            <Choice
+              label="Tool calls in chat"
+              value={toolCalls}
+              options={[
+                ["showAll", "Show all"],
+                ["hideSuccessful", "Hide successful"],
+                ["hideAll", "Hide all"],
+                ["zen", "Zen"],
+              ]}
+              onChange={(v) => useUi.getState().setToolCalls(v as ToolCallVisibility)}
+            />
+          }
+        />
+        <SettingsRow
+          title="Wrap code lines"
+          description="Code blocks in answers start with their long lines wrapped. Each block can still switch."
+          control={<Switch aria-label="Wrap code lines" checked={wordWrap} onCheckedChange={(on) => useUi.getState().setWordWrap(on)} />}
+        />
+        <SettingsRow
+          title="Render math"
+          description="Typeset $…$ and $$…$$ in answers as math. Off, they show as written."
+          control={<Switch aria-label="Render math" checked={math} onCheckedChange={(on) => useUi.getState().setMath(on)} />}
+        />
+      </SettingsSection>
       <SettingsSection title="Composer">
         <SettingsRow
           title="Send shortcut"

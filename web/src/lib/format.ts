@@ -60,7 +60,22 @@ export function short(id: string | null | undefined, n = 8): string {
   return id ? id.slice(0, n) : "—";
 }
 
-const clock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+/** How chat times read (T3 Code's timestampFormat): your locale's clock, or a 12 or 24 hour one. */
+export type TimestampFormat = "locale" | "12-hour" | "24-hour";
+
+const clockFor = (format: TimestampFormat) =>
+  new Intl.DateTimeFormat(undefined, {
+    hour: format === "24-hour" ? "2-digit" : "numeric",
+    minute: "2-digit",
+    ...(format === "12-hour" ? { hour12: true } : format === "24-hour" ? { hourCycle: "h23" as const } : {}),
+  });
+
+let clock = clockFor("locale");
+
+/** Use this clock for the times stamps show from now on (the Interface setting). */
+export function setClock(format: TimestampFormat) {
+  clock = clockFor(format);
+}
 const monthDay = new Intl.DateTimeFormat(undefined, { month: "numeric", day: "numeric" });
 const monthDayYear = new Intl.DateTimeFormat(undefined, { month: "numeric", day: "numeric", year: "numeric" });
 // English, like the ordinal: a localized month would read "4th Juni 2026".

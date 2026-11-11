@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { Item, ToolCall } from "./entries";
-import { bursts, editDraft, liveThoughtLine, type Row, rows, summary, summaryKind, switchLabel, turnFolds, type WorkEntry } from "./turns";
+import { bursts, editDraft, liveThoughtLine, type Row, rows, summary, summaryKind, switchLabel, turnFolds, visibleRows, type WorkEntry } from "./turns";
 
 const bash = (id: string, command: string, done = true): ToolCall => ({
   callId: id,
@@ -135,6 +135,27 @@ test("a model or effort switch shows before the message that asked for it, namin
   const switches = out.filter((r) => r.kind === "switch");
   expect(switches.map((r) => switchLabel(r.from, r.to))).toEqual(["gpt-5 → claude-opus", "high → low"]);
   expect(switchLabel({ model: "a", effort: "high" }, { model: "b" })).toBe("a high → b no effort");
+});
+
+test("tool call visibility: hide successful keeps failures, hide all keeps thoughts, zen keeps each turn's last answer", () => {
+  const ok = bash("ok", "ls");
+  const bad: ToolCall = { ...bash("bad", "make"), result: { entry: 0, isError: true, text: "boom" } };
+  const all = rows(
+    [
+      { kind: "user", id: 1, text: "fix it" },
+      { kind: "assistant", id: 2, text: "Looking.", thinking: "hmm", tools: [ok, bad] },
+      { kind: "assistant", id: 4, text: "Fixed.", thinking: "", tools: [] },
+      { kind: "user", id: 5, text: "and now?" },
+      { kind: "assistant", id: 6, text: "Partly", thinking: "", tools: [], streaming: true },
+    ],
+    true,
+  );
+  const tools = (r: Row[]) => r.flatMap((x) => (x.kind === "work" ? x.entries.map((e) => (e.kind === "tool" ? e.call.callId : e.kind)) : []));
+  expect(tools(visibleRows(all, "showAll", true))).toEqual(["thinking", "ok", "bad"]);
+  expect(tools(visibleRows(all, "hideSuccessful", true))).toEqual(["thinking", "bad"]);
+  expect(tools(visibleRows(all, "hideAll", true))).toEqual(["thinking"]);
+  const zen = visibleRows(all, "zen", true);
+  expect(zen.map((r) => (r.kind === "text" ? r.text : r.kind))).toEqual(["user", "Fixed.", "user", "Partly"]);
 });
 
 test("back-to-back messages of yours are a burst, and a steer after a steer leaves the label to the first", () => {

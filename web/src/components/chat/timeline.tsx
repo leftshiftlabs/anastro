@@ -48,7 +48,8 @@ import { progress } from "@/lib/plans";
 import { clearFind, FIND_FOLD, FIND_TEXT, findRanges, foldsHiding, paintFind, scrollToRange } from "@/lib/find";
 import { fullStamp, stamp, upcoming } from "@/lib/format";
 import { mcpTool } from "@/lib/mcp";
-import { at, liveThoughtLine, type Row, summary, switchLabel, summaryKind, type TurnFold, turnAnswers, turnFolds, type WorkEntry, failed } from "@/lib/turns";
+import { at, liveThoughtLine, type Row, summary, switchLabel, visibleRows, summaryKind, type TurnFold, turnAnswers, turnFolds, type WorkEntry, failed } from "@/lib/turns";
+import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { observeVisibleAnimation } from "@/lib/visibleAnimation";
 import { notify } from "../notices";
@@ -127,7 +128,7 @@ const PAGE_OVERLAP_PX = 36;
 
 /** The thread's log as T3 Code draws a chat (§15.2), following the newest while you're at the bottom. */
 export function Timeline({
-  rows,
+  rows: all,
   pending,
   asking = [],
   workingSince,
@@ -141,6 +142,11 @@ export function Timeline({
   positionKey,
   ...actions
 }: Props) {
+  // Which tool calls show (the Interface setting); while you find, zen shows the answers' turns whole but for calls.
+  const toolCalls = useUi((s) => s.toolCalls);
+  const finding = !!find?.query.trim();
+  const visibility = finding && toolCalls === "zen" ? "hideAll" : toolCalls;
+  const rows = useMemo(() => visibleRows(all, visibility, active), [all, visibility, active]);
   const scroller = useRef<HTMLDivElement>(null);
   const [left] = useState(() => (positionKey ? positions.get(positionKey) : undefined));
   const atBottom = useRef(!left || left.atEnd);
@@ -694,6 +700,8 @@ function AnswerActions({ text, entry, at, actions }: { text: string; entry: numb
 
 /** When a row happened, with the full date in a tooltip (T3 Code's timestamps). */
 function Stamp({ at, className }: { at: number; className?: string }) {
+  // The clock it reads by is a setting: shown again when it changes.
+  useUi((s) => s.timestampFormat);
   return (
     <Tooltip>
       <TooltipTrigger render={<span className={cn("text-xs text-muted-foreground tabular-nums", className)} />}>

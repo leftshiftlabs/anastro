@@ -13,7 +13,7 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   localStorage.clear();
-  useUi.setState({ org: undefined, thread: undefined, threads: {}, inspector: { tab: null }, tabs: [], closed: [], diff: undefined, drafts: {}, favoriteModels: [], notifications: false, followUp: "steer", drawers: {}, sidebar: { open: true, width: SIDEBAR_WIDTH }, shelves: { working: false, snoozed: false, settled: false }, autoSettleDays: 7, wordWrap: false, math: false, sendKey: "enter" });
+  useUi.setState({ org: undefined, thread: undefined, threads: {}, inspector: { tab: null }, tabs: [], closed: [], diff: undefined, drafts: {}, favoriteModels: [], notifications: false, followUp: "steer", drawers: {}, sidebar: { open: true, width: SIDEBAR_WIDTH }, shelves: { working: false, snoozed: false, settled: false }, autoSettleDays: 7, wordWrap: false, math: false, sendKey: "enter", timestampFormat: "locale", chatWidth: "comfortable", toolCalls: "showAll" });
   useThreadUndo.setState({ notice: null });
   useThreadSelection.setState({ ids: [], anchor: undefined });
   useDrafts.setState({ files: {}, stash: [] });

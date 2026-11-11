@@ -492,3 +492,11 @@
     background-color: transparent;
   }
 }
+
+/* The chat width setting (T3 Code's): comfortable keeps the default, which sizes the timeline and the composer. */
+[data-chat-width="wide"] {
+  --chat-content-max-width: 72rem;
+}
+[data-chat-width="full"] {
+  --chat-content-max-width: 100%;
+}
