@@ -9,6 +9,10 @@
 //!   [`MachineSecrets`], at every start and resume, and again to revalidate.
 //! - `POST /v1/agent/machines/{id}/secrets/save`: [`SaveSecret`] →
 //!   [`SecretSaved`], an agent saving a secret it made.
+//! - `POST /v1/agent/machines/{id}/inference-token`: [`InferenceTokenRequest`]
+//!   → [`MachineInference`], a machine token for the inference gateway
+//!   (§17.4), and `/v1/agent/machines/{id}/inference/...`, the gateway's
+//!   own requests from inside the machine ([`GATEWAY_PORT`]).
 //!
 //! Inside the machine, `git-credential-anastro` and `anastro-secret` reach
 //! the host agent on vsock port [`HOST_PORT`] (the host's CID): one
@@ -26,6 +30,71 @@ use uuid::Uuid;
 
 /// The host's vsock port for requests from inside a machine.
 pub const HOST_PORT: u32 = 1025;
+
+/// The host's vsock port for the inference gateway (§17.4): HTTP/1.1, which
+/// the guest agent relays from [`GATEWAY_LISTEN`] and the host agent sends
+/// on to `apid` (`/v1/agent/machines/{id}/inference/...`), the gateway's
+/// paths only ([`gateway_path`]).
+pub const GATEWAY_PORT: u32 = 1026;
+
+/// Where programs in a machine reach the gateway: the guest agent listens
+/// here, on the guest's loopback, as machines can't reach the control plane
+/// over IP (§2.3).
+pub const GATEWAY_LISTEN: &str = "127.0.0.1:7446";
+
+/// `OPENAI_BASE_URL` in a machine with a machine token.
+pub const OPENAI_BASE_URL: &str = "http://127.0.0.1:7446/v1/inference";
+
+/// `ANTHROPIC_BASE_URL` (Anthropic SDKs add `/v1/messages`).
+pub const ANTHROPIC_BASE_URL: &str = "http://127.0.0.1:7446/v1/inference/anthropic";
+
+/// The gateway's paths, under `/v1/inference/`, that may be called from a
+/// machine: model calls and listings, never anything else of `apid`'s.
+pub fn gateway_path(method: &str, rest: &str) -> bool {
+    let rest = rest.split('?').next().unwrap_or(rest);
+    match method {
+        "POST" => matches!(
+            rest,
+            "responses" | "chat/completions" | "messages" | "anthropic/v1/messages"
+        ),
+        "GET" => matches!(rest, "models" | "usage"),
+        _ => false,
+    }
+}
+
+/// The host agent asking for machine M's token, at each boot and whenever
+/// the one it holds nears its expiry or `recheck_secs` passed:
+/// `POST /v1/agent/machines/{id}/inference-token`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InferenceTokenRequest {
+    pub boot: Uuid,
+}
+
+/// A machine token (§17.4), or why the machine has none.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MachineInference {
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub expires_at: Option<OffsetDateTime>,
+    /// Why there's no token: the cluster or the project doesn't allow them,
+    /// the machine acts as a service account, ...
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Ask again after this long, for a project that turned them on.
+    pub recheck_secs: u64,
+}
+
+impl std::fmt::Debug for MachineInference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MachineInference")
+            .field("token", &self.token.as_ref().map(|_| "…"))
+            .field("expires_at", &self.expires_at)
+            .field("reason", &self.reason)
+            .field("recheck_secs", &self.recheck_secs)
+            .finish()
+    }
+}
 
 /// Where Cloud Hypervisor delivers a guest's connections to host port
 /// `port`: `<vsock socket>_<port>` (hybrid vsock).
@@ -217,6 +286,20 @@ mod tests {
             target: SecretTarget::Env { var: "K".into() },
         };
         assert!(!format!("{v:?}").contains("sk_live_x"));
+        let t = MachineInference {
+            token: Some("agw1.x.y".into()),
+            expires_at: None,
+            reason: None,
+            recheck_secs: 60,
+        };
+        assert!(!format!("{t:?}").contains("agw1"));
+        assert!(gateway_path("POST", "chat/completions"));
+        assert!(gateway_path("POST", "anthropic/v1/messages"));
+        assert!(gateway_path("GET", "usage?all=true"));
+        assert!(!gateway_path("POST", "tokens"));
+        assert!(!gateway_path("GET", "accounts"));
+        assert!(!gateway_path("GET", "../projects"));
+        assert!(!gateway_path("DELETE", "responses"));
         let json = serde_json::to_string(&HostReply::Error {
             message: "m".into(),
         })

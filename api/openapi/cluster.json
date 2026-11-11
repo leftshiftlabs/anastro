@@ -7423,6 +7423,108 @@
         ]
       }
     },
+    "/v1/projects/{project}/inference": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Whether agents inside the project's machines may use the inference\ngateway (§17.4), and whether the cluster allows it at all.",
+        "operationId": "get_project_inference",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectInference"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      },
+      "patch": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Let agents inside the project's machines use the inference gateway with a\nmachine token, or not. On, a machine gets one at its next start or\nwithin minutes; off, they stop working at their next request. Machine\ntokens also need the cluster's `inference.policy.allow_machine_tokens`.",
+        "operationId": "update_project_inference",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectInferenceSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectInference"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:owner"
+        ]
+      }
+    },
     "/v1/projects/{project}/members": {
       "get": {
         "tags": [
@@ -16464,6 +16566,40 @@
           "org_id": {
             "type": "string",
             "format": "uuid"
+          }
+        }
+      },
+      "ProjectInference": {
+        "type": "object",
+        "description": "Whether agents inside the project's machines may call the inference\ngateway with a machine token (§17.4): `OPENAI_API_KEY` and\n`ANTHROPIC_API_KEY` in their environment, and the base URLs beside them.",
+        "required": [
+          "machine_tokens",
+          "cluster_allows"
+        ],
+        "properties": {
+          "can_edit": {
+            "type": "boolean",
+            "description": "The caller may change `machine_tokens`: a project owner."
+          },
+          "cluster_allows": {
+            "type": "boolean",
+            "description": "The cluster allows machine tokens at all\n(`inference.policy.allow_machine_tokens`); without it the project's\nsetting does nothing."
+          },
+          "machine_tokens": {
+            "type": "boolean",
+            "description": "The project lets its machines have machine tokens (off until an\nowner turns it on)."
+          }
+        }
+      },
+      "ProjectInferenceSettings": {
+        "type": "object",
+        "description": "`PATCH /v1/projects/{project}/inference`.",
+        "required": [
+          "machine_tokens"
+        ],
+        "properties": {
+          "machine_tokens": {
+            "type": "boolean"
           }
         }
       },

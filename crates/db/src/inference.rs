@@ -756,3 +756,115 @@ pub async fn usage(
     .fetch_all(&mut *conn)
     .await
 }
+
+/// Whether `project` lets its machines have machine tokens (§17.4); `None`
+/// for no such project.
+pub async fn project_machine_tokens(db: &Db, project: Uuid) -> Result<Option<bool>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_scalar("select machine_tokens from auth.projects where id = $1")
+        .bind(project)
+        .fetch_optional(&mut *conn)
+        .await
+}
+
+/// Turn machine tokens on or off for `project`; false for no such project.
+/// Off takes effect on the next request: the gateway checks it on each.
+pub async fn set_project_machine_tokens(
+    db: &Db,
+    project: Uuid,
+    on: bool,
+    by: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let org: Option<Uuid> = sqlx::query_scalar(
+        "update auth.projects set machine_tokens = $2 where id = $1 returning org_id",
+    )
+    .bind(project)
+    .bind(on)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(org) = org else {
+        return Ok(false);
+    };
+    emit_event(
+        &mut *tx,
+        "project.machine_tokens",
+        &format!("project:{project}"),
+        serde_json::json!({ "org": org, "project": project, "on": on, "by": by }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// What a machine token for a machine would carry, read with the machine's
+/// row (and its thread's) locked `for share`: a change being made to either
+/// is committed first, and its revocation is in `revoked_before`.
+#[derive(Debug, Clone)]
+pub struct MachineTokenContext {
+    pub org: Uuid,
+    pub project: Uuid,
+    pub thread: Option<Uuid>,
+    /// The attached thread's acting-as user, else the owner (§18.6).
+    pub acting_as: Uuid,
+    /// `acting_as` is a user, not a service account.
+    pub acting_as_user: bool,
+    pub desired_state: String,
+    /// The project lets its machines have tokens.
+    pub opted_in: bool,
+    /// Postgres's clock as it read this.
+    pub now: OffsetDateTime,
+    /// The machine's `revoked_before`: a token must be issued after it.
+    pub revoked_before: Option<OffsetDateTime>,
+}
+
+pub async fn machine_token_context(
+    db: &Db,
+    machine: Uuid,
+) -> Result<Option<MachineTokenContext>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let row: Option<(Uuid, Uuid, Option<Uuid>, Uuid, String, bool)> = sqlx::query_as(
+        "select p.org_id, m.project_id, m.thread_id, m.owner_id, m.desired_state, p.machine_tokens \
+         from machines.machines m join auth.projects p on p.id = m.project_id \
+         where m.id = $1 for share of m",
+    )
+    .bind(machine)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((org, project, thread, owner, desired_state, opted_in)) = row else {
+        return Ok(None);
+    };
+    let acting_as = match thread {
+        Some(t) => sqlx::query_scalar::<_, Uuid>(
+            "select acting_as from threads.threads where id = $1 for share",
+        )
+        .bind(t)
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(owner),
+        None => owner,
+    };
+    let (acting_as_user, now, revoked_before): (bool, OffsetDateTime, Option<OffsetDateTime>) =
+        sqlx::query_as(
+            "select exists (select from auth.users where id = $1), clock_timestamp(), \
+             (select revoked_before from inference.revocations where subject = $2)",
+        )
+        .bind(acting_as)
+        .bind(format!("machine:{machine}"))
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Some(MachineTokenContext {
+        org,
+        project,
+        thread,
+        acting_as,
+        acting_as_user,
+        desired_state,
+        opted_in,
+        now,
+        revoked_before,
+    }))
+}

@@ -319,6 +319,10 @@ permit (principal in Role::"cluster:admin", action == Action::"get_org", resourc
 permit (principal, action == Action::"get_project", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
+@id("get_project_inference:project:viewer")
+permit (principal, action == Action::"get_project_inference", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
 @id("get_project_notes:project:viewer")
 permit (principal, action == Action::"get_project_notes", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
@@ -944,6 +948,10 @@ when { principal is User || principal is ServiceAccount };
 @id("update_op_connection:org:member")
 permit (principal, action == Action::"update_op_connection", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_member && principal in resource.org_member };
+
+@id("update_project_inference:project:owner")
+permit (principal, action == Action::"update_project_inference", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
 @id("update_project_notes:project:editor")
 permit (principal, action == Action::"update_project_notes", resource)
