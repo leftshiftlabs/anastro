@@ -499,11 +499,10 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         )?;
     }
     // §19: integration credentials sealed with integrations/kek, a wanted
-    // secret: without it GitHub and 1Password stay off.
+    // secret: without it GitHub, 1Password and MCP servers stay off.
     let integrations = &cfg.integrations;
     let has = |p: &str| layout.secrets_dir.join(p).exists();
-    let integrations_on = (integrations.github.enabled || integrations.onepassword.enabled)
-        && has(anastro_config::INTEGRATIONS_KEK);
+    let integrations_on = has(anastro_config::INTEGRATIONS_KEK);
     let opd =
         integrations_on && integrations.onepassword.enabled && has(anastro_config::ONEPASSWORD_KEK);
     if integrations_on {

@@ -54,7 +54,7 @@ pub const RECOVERY_PUBLIC_KEY: &str = "auth/recovery_public_key";
 /// key provider. Without it the node runs and `keyd` doesn't, and the node
 /// raises `KeyProviderUnavailable` (§10), so a cluster's database and API
 /// don't wait on its filesystem's keys. The same for the integration keys:
-/// without them GitHub and 1Password are off (§19).
+/// without them GitHub, 1Password and MCP servers are off (§19).
 pub fn wanted_secrets(cfg: &Config) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
     if !controlplane(cfg) {
@@ -64,11 +64,8 @@ pub fn wanted_secrets(cfg: &Config) -> BTreeSet<String> {
         paths.insert(DWFS_ROOT_KEY.to_owned());
     }
     paths.insert(RECOVERY_PUBLIC_KEY.to_owned());
-    let i = &cfg.integrations;
-    if i.github.enabled || i.onepassword.enabled {
-        paths.insert(INTEGRATIONS_KEK.to_owned());
-    }
-    if i.onepassword.enabled {
+    paths.insert(INTEGRATIONS_KEK.to_owned());
+    if cfg.integrations.onepassword.enabled {
         paths.insert(ONEPASSWORD_KEK.to_owned());
     }
     paths
