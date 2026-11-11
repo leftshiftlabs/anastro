@@ -48,7 +48,7 @@ import type { TurnChange } from "@/lib/diff-scopes";
 import { type ActivityData, activityLabel, type AttachedFile, bashDetails, type QuestionData, type Steer, type TodosData, type ToolCall } from "@/lib/entries";
 import { progress } from "@/lib/plans";
 import { clearFind, FIND_FOLD, FIND_TEXT, findRanges, foldsHiding, paintFind, scrollToRange } from "@/lib/find";
-import { fullStamp, stamp, upcoming } from "@/lib/format";
+import { formatDuration, fullStamp, stamp, upcoming } from "@/lib/format";
 import { mcpTool } from "@/lib/mcp";
 import { at, liveThoughtLine, type Row, summary, switchLabel, visibleRows, summaryKind, type TurnFold, turnAnswers, turnFolds, type WorkEntry, failed } from "@/lib/turns";
 import { useUi } from "@/lib/store";
@@ -936,9 +936,29 @@ function callLabel(call: ToolCall) {
   return { command, machine, label: command ?? `${call.name.replace(/_/g, " ")}${machine ? ` ${machine}` : ""}` };
 }
 
+/** The last line a running call printed, for a glance at what it's doing. */
+export function lastLine(output: string | undefined): string {
+  const lines = (output ?? "").replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "").split(/\r?\n|\r/);
+  return lines.findLast((l) => l.trim() !== "")?.trim() ?? "";
+}
+
+/** How long a call has run, from a few seconds in, ticking; nothing before (a quick call shouldn't flicker). */
+function useRunning(since: number | undefined, on: boolean): string | null {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!on) return;
+    const t = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(t);
+  }, [on]);
+  if (!on || since === undefined) return null;
+  const ms = now - since;
+  return ms >= 3_000 ? `Running · ${formatDuration(Math.floor(ms / 1_000) * 1_000)}` : null;
+}
+
 /**
  * A live group, folded to what it's doing now: the latest thought's first
- * line over the running call, or "Thinking" (T3 Code's live work row).
+ * line over the running call, or "Thinking" (T3 Code's live work row); a
+ * running call's latest line of output under it, and how long it's run.
  */
 function LiveWorkRow({ entries, expanded, onToggle }: { entries: WorkEntry[]; expanded: boolean; onToggle(): void }) {
   const current = entries[entries.length - 1];
@@ -948,6 +968,9 @@ function LiveWorkRow({ entries, expanded, onToggle }: { entries: WorkEntry[]; ex
   const Icon = current.kind === "tool" ? (toolIcons[current.call.name] ?? WrenchIcon) : BrainIcon;
   const bad = failed(current);
   const label = call?.label ?? "Thinking";
+  const running = current.kind === "tool" && !current.call.result;
+  const output = current.kind === "tool" && running ? lastLine(current.call.live?.output) : "";
+  const elapsed = useRunning(current.kind === "tool" ? current.call.at : undefined, running);
   return (
     <button
       type="button"
@@ -969,7 +992,13 @@ function LiveWorkRow({ entries, expanded, onToggle }: { entries: WorkEntry[]; ex
             {label}
           </span>
         }
+        trailing={elapsed && <span className="shrink-0 text-xs text-muted-foreground tabular-nums" data-testid="running-for">{elapsed}</span>}
       />
+      {output && (
+        <span data-testid="running-output" className="block w-full truncate ps-6 font-mono text-xs text-muted-foreground">
+          {output}
+        </span>
+      )}
     </button>
   );
 }

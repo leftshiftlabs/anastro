@@ -882,6 +882,49 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect(fake.calls.find((c) => c.path === `/v1/projects/${PROJECT}/notes`)!.headers.authorization).toBe(`Bearer token-${thread}`);
   });
 
+  it("streams a running command's output to whoever watches the thread, as it comes", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const box = { id: crypto.randomUUID(), name: "box", project: PROJECT, state: "running", thread };
+    fake.machines.set(box.id, box);
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let midway!: () => void;
+    const reached = new Promise<void>((r) => (midway = r));
+    fake.between = async () => {
+      midway();
+      await held;
+    };
+    fake.bash = async () => ({ exit_code: 0, output: "unpacking nixpkgs...\ngo version go1.26\n", chunks: ["unpacking nixpkgs...\n", "go version go1.26\n"] });
+    const h = host(
+      fake,
+      new Map([
+        [
+          thread,
+          [fauxAssistantMessage(fauxToolCall("bash", { machine: box.id, command: "nix profile add nixpkgs#go && go version" }), { stopReason: "toolUse" }), fauxAssistantMessage("done")],
+        ],
+      ]),
+    );
+    const outputs: string[] = [];
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full" });
+    const stop = await h.subscribe(thread, (e) => {
+      if (e.type !== "live") return;
+      for (const t of (e.data.live as { tools?: { output?: string }[] }).tools ?? []) if (t.output) outputs.push(t.output);
+    });
+    await h.submit(thread, { message: "install go", mode: "queue" });
+    await reached;
+    // The command is still running: its first line is out already.
+    await until(async () => (outputs.some((o) => o.includes("unpacking nixpkgs...")) ? true : undefined), "the first line, live");
+    expect(outputs.some((o) => o.includes("go version"))).toBe(false);
+    release();
+    await settled(h, thread);
+    stop();
+    const result = (await log(h, thread)).find((e) => e.kind === "pi.tool-result")!;
+    // What the model reads: the output once, as before.
+    const read = (result.model as unknown as { content: { text: string }[] }[])[0]!.content[0]!.text;
+    expect(read).toBe("unpacking nixpkgs...\ngo version go1.26\n\n[exit 0]");
+  });
+
   it("gives the model a message's attachments, and keeps them in the log", async () => {
     const thread = crypto.randomUUID();
     let seen: unknown;

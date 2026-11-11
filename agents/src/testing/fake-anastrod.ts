@@ -20,6 +20,8 @@ export type FakeMachine = {
 type FakeBash = {
   exit_code: number | null;
   output: string;
+  /** Streamed as these chunks (their join is `output`); `output` as one otherwise. */
+  chunks?: string[];
   fs_before?: string | null;
   fs_after?: string | null;
   interrupted?: boolean;
@@ -33,6 +35,8 @@ export class FakeAnastrod {
   /** Recorded bash results by idempotency key, as apid keeps them. */
   readonly results = new Map<string, FakeBash>();
   executions = 0;
+  /** Awaited after a streamed bash call's first chunk: the command is still running meanwhile. */
+  between: () => Promise<void> = async () => {};
   /** Lose this many bash responses after running the command, as a restarting apid does. */
   dropBashResponses = 0;
   /** What a bash command does; may wait on `signal` (an interrupt aborts the request). */
@@ -94,6 +98,25 @@ export class FakeAnastrod {
       token: async () => token,
       fetch: ((input: Request) => this.handle(input)) as unknown as typeof fetch,
     });
+  }
+
+  /** A bash call's `text/event-stream`: its output in chunks, then its result. */
+  private sse(chunks: string[], result: FakeBash) {
+    const enc = new TextEncoder();
+    const event = (name: string, data: unknown) => enc.encode(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
+    const between = this.between;
+    const body = new ReadableStream<Uint8Array>({
+      async start(c) {
+        for (const [i, data] of chunks.entries()) {
+          if (data) c.enqueue(event("output", { type: "output", stream: "stdout", data }));
+          if (i === 0) await between();
+        }
+        const { chunks: _, ...r } = result;
+        c.enqueue(event("result", { type: "result", run: "r1", signal: null, replayed: false, interrupted: false, ...r }));
+        c.close();
+      },
+    });
+    return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
   }
 
   private json(status: number, body: unknown) {
@@ -172,8 +195,10 @@ export class FakeAnastrod {
         return this.json(200, m);
       case "bash": {
         const key = headers["idempotency-key"] ?? "";
+        const stream = (headers.accept ?? "").includes("text/event-stream");
         const recorded = this.results.get(key);
-        if (recorded) return this.json(200, recorded);
+        // A replay, as apid sends it: the whole output at once, then the result.
+        if (recorded) return stream ? this.sse([recorded.output], recorded) : this.json(200, recorded);
         this.executions++;
         const result = await this.bash((body as { cmd: string }).cmd, request.signal);
         this.results.set(key, result);
@@ -182,7 +207,7 @@ export class FakeAnastrod {
           this.dropBashResponses--;
           throw new TypeError("fetch failed: the connection was reset");
         }
-        return this.json(200, result);
+        return stream ? this.sse(result.chunks ?? [result.output], result) : this.json(200, result);
       }
       case "checkpoint":
         return this.json(200, { fs_id: `snap-${++this.seq}` });

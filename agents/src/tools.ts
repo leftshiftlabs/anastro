@@ -62,7 +62,7 @@ async function again<T>(context: Context, call: () => Promise<T>): Promise<T> {
       return await call();
     } catch (error) {
       const signal = context.abortSignal;
-      if (signal?.aborted || attempt >= RETRY.attempts) throw error;
+      if (signal?.aborted || attempt >= RETRY.attempts || error instanceof ToolError) throw error;
       const ms = Math.min(RETRY.firstMs * 2 ** (attempt - 1), RETRY.maxMs);
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, ms);
@@ -71,6 +71,84 @@ async function again<T>(context: Context, call: () => Promise<T>): Promise<T> {
       if (signal?.aborted) throw error;
     }
   }
+}
+
+/** One server-sent event of a bash call: `output` with `data`, or `result`. */
+type BashEvent = { event: string; data: { type: string; data?: string } & Partial<BashResult> };
+
+/** The events of a `text/event-stream` body, as they arrive. */
+async function* sse(body: ReadableStream<Uint8Array>): AsyncGenerator<BashEvent> {
+  const decoder = new TextDecoder();
+  let buf = "";
+  for await (const chunk of body as unknown as AsyncIterable<Uint8Array>) {
+    buf += decoder.decode(chunk, { stream: true });
+    for (let end = buf.indexOf("\n\n"); end >= 0; end = buf.indexOf("\n\n")) {
+      const block = buf.slice(0, end);
+      buf = buf.slice(end + 2);
+      let event = "message";
+      const data: string[] = [];
+      for (const line of block.split("\n")) {
+        if (line.startsWith("event:")) event = line.slice(6).trim();
+        else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+      }
+      if (data.length) yield { event, data: JSON.parse(data.join("\n")) };
+    }
+  }
+}
+
+/**
+ * A bash call with its output streamed (§14.4): each chunk becomes the tool's running output as it comes, which the
+ * UI shows under the call, then the result. A retry (the same idempotency key) gets apid's record, whose output comes
+ * whole: only what wasn't shown yet is added.
+ */
+async function streamed(
+  cluster: Cluster,
+  id: string,
+  body: { cmd: string; commit: boolean },
+  head: Record<string, string>,
+  api: ToolExecutionApi,
+  context: Context,
+): Promise<BashResult> {
+  let shown = 0;
+  return again(context, async () => {
+    const res = await cluster.POST("/v1/machines/{id}/bash", {
+      params: { path: { id } },
+      body,
+      headers: { ...head, accept: "text/event-stream" },
+      signal: context.abortSignal,
+      parseAs: "stream",
+    });
+    if (!res.response.ok || !res.response.body) {
+      const detail = await res.response.text().catch(() => "");
+      const problem = (() => {
+        try {
+          return (JSON.parse(detail) as { detail?: string }).detail;
+        } catch {
+          return undefined;
+        }
+      })();
+      // A client error won't change on asking again; anything else (apid restarting) may.
+      const message = problem ?? `${res.response.status} ${res.response.statusText}`;
+      if (res.response.status >= 400 && res.response.status < 500) throw new ToolError(message);
+      throw new Error(message);
+    }
+    let seen = 0;
+    for await (const e of sse(res.response.body)) {
+      if (e.event === "output" && typeof e.data.data === "string") {
+        const chunk = e.data.data;
+        const fresh = chunk.slice(Math.max(0, Math.min(chunk.length, shown - seen)));
+        seen += chunk.length;
+        if (fresh) {
+          api.output(fresh);
+          shown = Math.max(shown, seen);
+        }
+      } else if (e.event === "result") {
+        const { type: _, ...result } = e.data;
+        return result as unknown as BashResult;
+      }
+    }
+    throw new Error("the bash call's stream ended without its result");
+  });
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -275,16 +353,7 @@ export function machineTools(deps: ToolDeps): Extension {
         // SIGINT, then SIGKILL after `steer_grace`, and checkpoints what it left.
         // The call carries its idempotency key, so when apid goes away mid-call (a restart) asking again returns
         // what was recorded and never runs the command twice (§14.10).
-        const r = (await unwrap(
-          await again(context, () =>
-            cluster.POST("/v1/machines/{id}/bash", {
-              params: { path: { id } },
-              body: { cmd: a.command, commit: a.commit ?? true },
-              headers: headers(info, api),
-              signal: context.abortSignal,
-            }),
-          ),
-        )) as BashResult;
+        const r = await streamed(cluster, id, { cmd: a.command, commit: a.commit ?? true }, headers(info, api), api, context);
         await api.details({ exit_code: r.exit_code ?? null, fs_before: r.fs_before ?? null, fs_after: r.fs_after ?? null }, context);
         const status = r.interrupted ? "interrupted" : `exit ${r.exit_code}`;
         const fs = r.fs_after ? `\n[${status}; fs_before ${r.fs_before ?? "-"}, fs_after ${r.fs_after}]` : `\n[${status}]`;

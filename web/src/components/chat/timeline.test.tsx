@@ -6,6 +6,7 @@ import { expect, test, vi } from "vitest";
 import { machineDiffQuery } from "@/api/queries";
 import { fullStamp, stamp } from "@/lib/format";
 import { useUi } from "@/lib/store";
+import type { ToolCall } from "@/lib/entries";
 import type { Row } from "@/lib/turns";
 import { ToastProvider } from "../ui/toast";
 import { TooltipProvider } from "../ui/tooltip";
@@ -596,4 +597,27 @@ test("a quote in your message goes to the answer it's from", async () => {
   expect((scrollIntoView.mock.contexts[0] as Element).classList).toContain("citation-source-flash");
   fireEvent.click(screen.getByRole("button", { name: "Assistant quote, Gone.. Show details" }));
   expect(await screen.findByRole("button", { name: "Source not loaded" })).toBeDisabled();
+});
+
+test("a running command shows its latest line of output and how long it's run, so slow isn't mistaken for stuck", () => {
+  const running: ToolCall = {
+    callId: "c9",
+    name: "bash",
+    args: { machine: "go-dev", command: "nix profile add nixpkgs#go && go version" },
+    at: Date.now() - 65_000,
+    live: { status: "running", output: "unpacking 'github:NixOS/nixpkgs' into the Git cache...\r\ncopying path '/nix/store/abc-go-1.26' from 'https://cache.nixos.org'...\n" },
+  };
+  renderTimeline([{ kind: "work", id: "w", entry: 2, live: true, entries: [{ kind: "tool", id: "t", entry: 2, call: running }] }]);
+  expect(screen.getByTestId("running-output")).toHaveTextContent("copying path '/nix/store/abc-go-1.26' from 'https://cache.nixos.org'...");
+  expect(screen.getByTestId("running-for")).toHaveTextContent(/^Running · 1m 5s$/);
+});
+
+test("a call that just started shows no timer yet, and none once it's done", () => {
+  const call: ToolCall = { callId: "c", name: "bash", args: { command: "ls" }, at: Date.now(), live: { status: "running", output: "a\n" } };
+  const { unmount } = renderTimeline([{ kind: "work", id: "w", entry: 2, live: true, entries: [{ kind: "tool", id: "t", entry: 2, call }] }]);
+  expect(screen.queryByTestId("running-for")).not.toBeInTheDocument();
+  unmount();
+  const done = { ...call, at: Date.now() - 60_000, result: { entry: 3, isError: false, text: "a" } };
+  renderTimeline([{ kind: "work", id: "w", entry: 2, live: true, entries: [{ kind: "tool", id: "t", entry: 2, call: done }] }]);
+  expect(screen.queryByTestId("running-for")).not.toBeInTheDocument();
 });
