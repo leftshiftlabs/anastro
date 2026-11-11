@@ -147,5 +147,10 @@ describe.skipIf(DATABASE_URL === undefined)("the internal API", () => {
     expect((await call(other, "PATCH", `/threads/${thread}/queue/1`, { position: -1 })).status).toBe(400);
     const state = await call(other, "GET", `/threads/${thread}`);
     expect(state.body.queued).toEqual([]);
+
+    // So does deleting it.
+    expect((await other.request(`/threads/${thread}`, { method: "DELETE" })).status).toBe(204);
+    expect((await call(holder, "GET", `/threads/${thread}`)).status).toBe(404);
+    expect((await other.request(`/threads/${thread}`, { method: "DELETE" })).status).toBe(204);
   });
 });

@@ -12,6 +12,7 @@ export type Command =
   | { op: "abort"; thread: string }
   | { op: "compact"; thread: string; args: Parameters<Host["compact"]>[1] }
   | { op: "archive"; thread: string }
+  | { op: "delete"; thread: string }
   | { op: "decide"; thread: string; approval: string; args: Parameters<Host["decide"]>[2] }
   | { op: "answer"; thread: string; question: string; args: Parameters<Host["answer"]>[2] }
   | { op: "rollback"; thread: string; args: Parameters<Host["rollback"]>[1] }
@@ -36,6 +37,8 @@ export function run(host: Host, c: Command): Promise<unknown> {
       return host.abort(c.thread);
     case "archive":
       return host.archive(c.thread);
+    case "delete":
+      return host.delete(c.thread);
     case "decide":
       return host.decide(c.thread, c.approval, c.args);
     case "answer":
@@ -101,8 +104,10 @@ export class Commands {
     let deadline = Date.now() + this.timeoutMs;
     for (;;) {
       const [done] = await this.sql<{ result: string | null; error: string | null }[]>`
-        select result, error from pi.commands where id = ${id} and (result is not null or error is not null)`;
-      if (done !== undefined) {
+        select result, error from pi.commands where id = ${id}`;
+      // Gone with its session: the holder deleted the session's last thread.
+      if (done === undefined) return null;
+      if (done.result !== null || done.error !== null) {
         await this.sql`delete from pi.commands where id = ${id}`;
         if (done.error !== null) {
           const f = JSON.parse(done.error) as Failure;

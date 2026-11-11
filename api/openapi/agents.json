@@ -966,6 +966,69 @@
             }
           }
         }
+      },
+      "delete": {
+        "operationId": "delete_thread",
+        "summary": "Stop the thread's work and forget it; its session goes with its last thread",
+        "tags": [
+          "threads"
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted, or never here"
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such thread",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicts with the thread's state",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsProblem"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/threads/{id}/submit": {

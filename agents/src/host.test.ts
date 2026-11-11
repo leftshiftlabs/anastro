@@ -543,6 +543,70 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect(await kinds(h, thread)).toEqual(["pi.user", "pi.assistant"]);
   });
 
+  it("deletes a thread without breaking its fork, and the session with its last thread", async () => {
+    const thread = crypto.randomUUID();
+    const child = crypto.randomUUID();
+    const h = host(
+      new FakeAnastrod(),
+      new Map([
+        [thread, [fauxAssistantMessage("parent answer")]],
+        [child, [fauxAssistantMessage("child answer"), fauxAssistantMessage("after the parent went")]],
+      ]),
+    );
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "start" });
+    await settled(h, thread);
+    const [user] = await log(h, thread);
+    const { session_id: session } = await h.fork(thread, { at_entry: user!.id, thread_id: child });
+    await h.submit(child, { message: "branch off", mode: "queue" });
+    await until(async () => ((await kinds(h, child)).length === 3 ? true : undefined), "the child's answer");
+    await settled(h, child);
+
+    await h.delete(thread);
+    await expect(h.state(thread)).rejects.toMatchObject({ status: 404 });
+    // The fork still reads the entries it shares with the deleted thread, and goes on.
+    expect(await kinds(h, child)).toEqual(["pi.user", "pi.user", "pi.assistant"]);
+    await h.submit(child, { message: "still here", mode: "queue" });
+    await until(async () => ((await kinds(h, child)).length === 5 ? true : undefined), "the child's next answer");
+    await settled(h, child);
+    // Again is a no-op.
+    await h.delete(thread);
+
+    await h.delete(child);
+    await expect(h.state(child)).rejects.toMatchObject({ status: 404 });
+    const left = await db.sql`
+      select 1 from pi.sessions where id = ${session}
+      union all select 1 from pi.entries where session_id = ${session}`;
+    expect(left.length).toBe(0);
+  });
+
+  it("stops a thread's work when it's deleted", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const box = { id: crypto.randomUUID(), name: "box", project: PROJECT, state: "running", thread };
+    fake.machines.set(box.id, box);
+    let started!: () => void;
+    const running = new Promise<void>((r) => (started = r));
+    let aborted = false;
+    fake.bash = (_cmd, signal) =>
+      new Promise((_resolve, reject) => {
+        started();
+        signal?.addEventListener("abort", () => {
+          aborted = true;
+          reject(new Error("aborted"));
+        });
+      });
+    const h = host(
+      fake,
+      new Map([[thread, [fauxAssistantMessage(fauxToolCall("bash", { machine: box.id, command: "sleep 1000" }), { stopReason: "toolUse" })]]]),
+    );
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "go" });
+    await running;
+    await h.delete(thread);
+    await until(async () => (aborted ? true : undefined), "the command to be aborted");
+    const rows = await db.sql`select 1 from pi.threads where thread_id = ${thread}`;
+    expect(rows.length).toBe(0);
+  });
+
   it("gives the model a message's attachments, and keeps them in the log", async () => {
     const thread = crypto.randomUUID();
     let seen: unknown;

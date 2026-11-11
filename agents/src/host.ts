@@ -850,6 +850,38 @@ export class Host {
     return this.refresh(session, thread);
   }
 
+  /**
+   * Delete a thread: stop its work and forget it. Its conversations stay in the session while another thread there
+   * (a fork, or the thread it was forked from) may reach their entries; the session goes with its last thread.
+   * Deleting a thread that isn't here is a no-op.
+   */
+  async delete(thread: string): Promise<void> {
+    const [known] = await this.opts.sql`select 1 from pi.threads where thread_id = ${thread}`;
+    if (known === undefined) return;
+    const { session, row } = await this.sessionOf(thread);
+    const conversation = await session.harness.conversation(row.conversation_id as ConversationId, context);
+    await conversation?.abort(context);
+    const sql = this.opts.sql;
+    const left = await sql.begin(async (tx) => {
+      await tx`delete from pi.threads where thread_id = ${thread}`;
+      return tx<{ n: number }[]>`select count(*)::int as n from pi.threads where session_id = ${row.session_id}`;
+    });
+    session.threads.delete(thread);
+    for (const [id, t] of session.byConversation) {
+      if (t !== thread) continue;
+      session.byConversation.delete(id);
+      session.observed.get(id)?.();
+      session.observed.delete(id);
+    }
+    this.statusWrites.delete(thread);
+    this.queues.delete(thread);
+    this.lastEntry.delete(thread);
+    if (left[0]!.n === 0) {
+      await this.closeSession(row.session_id, true);
+      await sql`delete from pi.sessions where id = ${row.session_id}`;
+    }
+  }
+
   async decide(
     thread: string,
     approval: string,

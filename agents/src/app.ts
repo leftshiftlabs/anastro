@@ -312,6 +312,15 @@ const routes = {
   retry: post("/threads/{id}/retry", "retry", "Continue a run that ended without an answer", ThreadId, Submitted),
   abort: post("/threads/{id}/abort", "abort", "Stop the current work and withdraw queued input", ThreadId, State),
   archive: post("/threads/{id}/archive", "archive", "Stop the thread for good", ThreadId, State),
+  delete: createRoute({
+    method: "delete",
+    path: "/threads/{id}",
+    operationId: "delete_thread",
+    summary: "Stop the thread's work and forget it; its session goes with its last thread",
+    tags: ["threads"],
+    request: { params: ThreadId },
+    responses: { 204: { description: "Deleted, or never here" }, ...errors },
+  }),
   compact: postWith(
     "/threads/{id}/compact",
     "compact",
@@ -487,6 +496,10 @@ export function createApp(host?: Host, commands?: Commands) {
   app.openapi(routes.archive, async (c) =>
     c.json(stateOut((await dispatch.dispatch({ op: "archive", thread: c.req.valid("param").id })) as ThreadState), 200),
   );
+  app.openapi(routes.delete, async (c) => {
+    await dispatch.dispatch({ op: "delete", thread: c.req.valid("param").id });
+    return c.body(null, 204);
+  });
   app.openapi(routes.decide, async (c) => {
     const { id, approval } = c.req.valid("param");
     const r = (await dispatch.dispatch({ op: "decide", thread: id, approval, args: c.req.valid("json") })) as Approval;
