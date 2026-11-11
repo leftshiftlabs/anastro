@@ -12,7 +12,7 @@ use anastro_inference::{Kek, Signer, sse};
 use anastro_iroh_transport::{EndpointId, Peer, SecretKey};
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -37,6 +37,8 @@ struct Fake {
     pending_polls: u32,
     /// `expires_in` of issued Codex tokens.
     expires_in: i64,
+    /// What the Codex backend's `/models` answers; a 500 without.
+    codex_models: Option<Value>,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -185,6 +187,23 @@ async fn codex_backend(State(fake): State<Shared>, headers: HeaderMap, body: Byt
     res
 }
 
+async fn codex_models(
+    State(fake): State<Shared>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let path = format!("/backend-api/codex/models?{}", query.unwrap_or_default());
+    record(&fake, &path, &headers, &Bytes::new()).await;
+    let f = fake.lock().unwrap();
+    if header(&headers, "authorization") != format!("Bearer {}", f.access) {
+        return (StatusCode::UNAUTHORIZED, "expired").into_response();
+    }
+    match &f.codex_models {
+        Some(models) => Json(models.clone()).into_response(),
+        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 async fn usercode(State(fake): State<Shared>, headers: HeaderMap, body: Bytes) -> Json<Value> {
     record(&fake, "/usercode", &headers, &body).await;
     Json(json!({ "device_auth_id": "dev_1", "user_code": "ABCD-1234", "interval": "1" }))
@@ -245,6 +264,7 @@ async fn fake_provider() -> (String, Shared) {
         .route("/v1/chat/completions", post(openai_chat))
         .route("/v1/models", get(openai_models))
         .route("/backend-api/codex/responses", post(codex_backend))
+        .route("/backend-api/codex/models", get(codex_models))
         .route("/api/accounts/deviceauth/usercode", post(usercode))
         .route("/api/accounts/deviceauth/token", post(device_token))
         .route("/oauth/token", post(oauth_token))
@@ -1165,6 +1185,107 @@ async fn codex_device_login_refresh_and_reauth(pool: PgPool) {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(result["ok"], true, "{result}");
     let _ = acme;
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn codex_accounts_list_the_backends_models(pool: PgPool) {
+    let c = Cluster::new(pool.clone(), 1).await;
+    let owner = user(&pool, "owner").await;
+    org(&pool, "acme", &[(&owner, "owner")]).await;
+    // About to expire, so listing refreshes it first.
+    let stale =
+        unsigned_jwt(&json!({ "exp": time::OffsetDateTime::now_utc().unix_timestamp() + 30 }));
+    {
+        let mut f = c.fake.lock().unwrap();
+        f.access = stale.clone();
+        f.refresh = "refresh-0".into();
+    }
+    let auth = json!({ "tokens": { "access_token": stale, "refresh_token": "refresh-0", "id_token": id_token() } });
+    let (status, body) = c
+        .call(
+            Method::POST,
+            "/v1/inference/accounts",
+            Some(owner.key),
+            Some(json!({ "kind": "codex-oauth", "codex_auth": auth })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let account = body["account"]["id"].as_str().unwrap().to_owned();
+    let (cluster, key) = (&c, owner.key);
+    let list = || async move {
+        let (status, _, body) = cluster
+            .call_on(
+                0,
+                Method::GET,
+                "/v1/inference/models",
+                Some(key),
+                &[("anastro-org", "acme")],
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        v["data"].as_array().unwrap().clone()
+    };
+    let ids = |data: &[Value]| -> Vec<String> {
+        data.iter()
+            .map(|m| m["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let path = format!(
+        "/backend-api/codex/models?client_version={}",
+        CodexConfig::pinned().client_version
+    );
+
+    // The backend failing: the pinned list.
+    let data = list().await;
+    assert_eq!(ids(&data), CodexConfig::pinned().models);
+    assert_eq!(data[0]["account"], account);
+    let sent = c.upstream(&path);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(header(&sent[0].0, "authorization"), "Bearer access-1");
+    assert_eq!(header(&sent[0].0, "chatgpt-account-id"), "acct_1");
+    assert_eq!(header(&sent[0].0, "originator"), "codex_cli_rs");
+    assert_eq!(c.fake.lock().unwrap().refreshes, 1);
+
+    // The picker's models in priority order; a model the table doesn't know
+    // takes what the backend says of it.
+    c.fake.lock().unwrap().codex_models = Some(json!({ "models": [
+        { "slug": "zeta-1", "display_name": "Zeta", "visibility": "list", "priority": 5,
+          "supported_reasoning_levels": [{ "effort": "low", "description": "" },
+                                         { "effort": "high", "description": "" },
+                                         { "effort": "ultra", "description": "" }],
+          "default_reasoning_level": "high", "context_window": 123456, "supported_in_api": false },
+        { "slug": "codex-auto-review", "display_name": "Review", "visibility": "hide", "priority": 0 },
+        { "slug": "gpt-5.5", "display_name": "GPT-5.5", "visibility": "list", "priority": 1,
+          "supported_reasoning_levels": [], "context_window": 1 },
+    ] }));
+    let data = list().await;
+    assert_eq!(ids(&data), ["gpt-5.5", "zeta-1"]);
+    assert_eq!(
+        data[1]["capabilities"],
+        json!({ "context_window": 123456, "efforts": ["low", "high"], "default_effort": "high",
+                "thinking_toggle": false, "fast": false })
+    );
+    assert_eq!(data[0]["capabilities"]["context_window"], 272000);
+
+    // Kept for a few minutes: the picker asks often.
+    c.fake.lock().unwrap().codex_models = Some(json!({ "models": [] }));
+    assert_eq!(ids(&list().await), ["gpt-5.5", "zeta-1"]);
+    assert_eq!(c.upstream(&path).len(), 2);
+
+    // Testing the account without a model uses the backend's first.
+    let (status, result) = c
+        .call(
+            Method::POST,
+            &format!("/v1/inference/accounts/{account}/test"),
+            Some(owner.key),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["model"], "gpt-5.5", "{result}");
+    assert_eq!(result["ok"], true, "{result}");
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]

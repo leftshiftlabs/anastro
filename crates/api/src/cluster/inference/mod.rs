@@ -11,12 +11,12 @@ mod gateway;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anastro_api_types::inference::{AccountStatus, InferenceAccount};
 use anastro_db::Db;
 use anastro_db::inference::{self as store, Account, Profile, SealedRow};
-use anastro_inference::codex::{self, CodexConfig, RefreshError};
+use anastro_inference::codex::{self, CodexConfig, CodexModel, RefreshError};
 use anastro_inference::{AccountKind, Claims, Credential, Kek, Sealed, Signer, TokenKind};
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -50,7 +50,12 @@ pub struct Inference {
     allow_http_base_urls: bool,
     /// Decrypted credentials, in memory only, by account and version (§17.3).
     cache: Mutex<HashMap<Uuid, (i64, Arc<Credential>)>>,
+    /// Each Codex account's models, as the backend last listed them.
+    codex_models: Mutex<HashMap<Uuid, Listed>>,
 }
+
+/// When the backend listed an account's models, and what it listed.
+type Listed = (Instant, Arc<Vec<CodexModel>>);
 
 impl Inference {
     pub fn new(kek: Kek, signer: Signer) -> Self {
@@ -67,6 +72,7 @@ impl Inference {
             kinds: Vec::new(),
             allow_http_base_urls: false,
             cache: Mutex::default(),
+            codex_models: Mutex::default(),
         }
     }
 

@@ -9,7 +9,10 @@ use std::time::Duration;
 
 use data_encoding::BASE64URL_NOPAD;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use time::OffsetDateTime;
+
+use crate::models::{Capabilities, Effort};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodexConfig {
@@ -33,7 +36,11 @@ pub struct CodexConfig {
     pub include: Vec<String>,
     /// Request fields the backend takes; others are dropped.
     pub supported_parameters: Vec<String>,
-    /// What `GET /v1/inference/models` lists for these accounts.
+    /// The Codex CLI version sent when listing models: the backend leaves
+    /// out models newer than the client.
+    pub client_version: String,
+    /// What `GET /v1/inference/models` lists for these accounts when the
+    /// backend's own list can't be had.
     pub models: Vec<String>,
 }
 
@@ -54,6 +61,76 @@ impl CodexConfig {
     pub fn responses_url(&self) -> String {
         format!("{}/responses", self.backend.trim_end_matches('/'))
     }
+
+    pub fn models_url(&self) -> String {
+        format!(
+            "{}/models?client_version={}",
+            self.backend.trim_end_matches('/'),
+            self.client_version
+        )
+    }
+}
+
+/// A model the Codex backend offers an account (`GET <backend>/models`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct CodexModel {
+    pub slug: String,
+    /// `list` for the picker; `hide` and `none` aren't.
+    pub visibility: String,
+    /// Lowest first.
+    #[serde(default)]
+    pub priority: i64,
+    #[serde(default)]
+    pub supported_reasoning_levels: Vec<ReasoningLevel>,
+    #[serde(default)]
+    pub default_reasoning_level: Option<String>,
+    #[serde(default)]
+    pub context_window: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ReasoningLevel {
+    pub effort: String,
+}
+
+impl CodexModel {
+    /// What the backend says the model takes; efforts Pi has no level for
+    /// are left out. The backend takes no service tier, so never `fast`.
+    pub fn capabilities(&self) -> Capabilities {
+        let mut efforts: Vec<Effort> = self
+            .supported_reasoning_levels
+            .iter()
+            .filter_map(|l| Effort::parse(&l.effort))
+            .collect();
+        efforts.sort();
+        efforts.dedup();
+        Capabilities {
+            context_window: self.context_window,
+            efforts,
+            default_effort: self
+                .default_reasoning_level
+                .as_deref()
+                .and_then(Effort::parse),
+            thinking_toggle: false,
+            fast: false,
+        }
+    }
+}
+
+/// The picker's models in a `/models` response, in the backend's order.
+pub fn listed_models(body: Value) -> Result<Vec<CodexModel>, String> {
+    #[derive(Deserialize)]
+    struct ModelsResponse {
+        models: Vec<CodexModel>,
+    }
+    let r: ModelsResponse = serde_json::from_value(body).map_err(|e| e.to_string())?;
+    let mut models: Vec<CodexModel> = r
+        .models
+        .into_iter()
+        .filter(|m| m.visibility == "list")
+        .collect();
+    models.sort_by_key(|m| m.priority);
+    Ok(models)
 }
 
 /// A linked ChatGPT login: what `inference.credentials` holds, sealed.
@@ -397,5 +474,40 @@ mod tests {
         assert_eq!(form(&[("a b", "c/d")]), "a%20b=c%2Fd");
         let pinned = CodexConfig::pinned();
         assert!(pinned.supported_parameters.iter().any(|p| p == "input"));
+        assert_eq!(
+            pinned.models_url(),
+            format!(
+                "https://chatgpt.com/backend-api/codex/models?client_version={}",
+                pinned.client_version
+            )
+        );
+    }
+
+    #[test]
+    fn lists_the_backends_picker_models() {
+        let models = listed_models(serde_json::json!({ "models": [
+            { "slug": "b", "display_name": "B", "visibility": "list", "priority": 2,
+              "supported_reasoning_levels": [{ "effort": "high", "description": "" },
+                                             { "effort": "ultra", "description": "" },
+                                             { "effort": "none", "description": "" }],
+              "default_reasoning_level": "high", "context_window": 272000, "supported_in_api": true },
+            { "slug": "hidden", "display_name": "H", "visibility": "hide", "priority": 0 },
+            { "slug": "a", "display_name": "A", "visibility": "list", "priority": 1 },
+        ] }))
+        .unwrap();
+        let slugs: Vec<&str> = models.iter().map(|m| m.slug.as_str()).collect();
+        assert_eq!(slugs, ["a", "b"]);
+        assert_eq!(
+            models[1].capabilities(),
+            Capabilities {
+                context_window: Some(272_000),
+                efforts: vec![Effort::Off, Effort::High],
+                default_effort: Some(Effort::High),
+                thinking_toggle: false,
+                fast: false,
+            }
+        );
+        assert_eq!(models[0].capabilities(), Capabilities::default());
+        assert!(listed_models(serde_json::json!({ "detail": "nope" })).is_err());
     }
 }

@@ -639,9 +639,18 @@ async fn test_account(
     let (inf, db) = shared(&state)?;
     let account = managed(&db, user_of(&principal)?, id).await?;
     let kind = kind_of(&account);
-    let model = req
-        .model
-        .unwrap_or_else(|| provider::default_test_model(kind, &inf.codex));
+    let model = match req.model {
+        Some(m) => m,
+        None if kind == AccountKind::CodexOauth => {
+            super::gateway::codex_models(&inf, &db, &account)
+                .await
+                .into_iter()
+                .next()
+                .map(|(m, _)| m)
+                .unwrap_or_else(|| provider::default_test_model(kind, &inf.codex))
+        }
+        None => provider::default_test_model(kind, &inf.codex),
+    };
     let (dialect, body) = provider::test_request(kind, &model);
     let started = std::time::Instant::now();
     let session = Uuid::now_v7().to_string();

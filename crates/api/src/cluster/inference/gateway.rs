@@ -10,8 +10,11 @@ use anastro_api_types::Problem;
 use anastro_api_types::inference::{Effort, Model, ModelCapabilities, ModelList, UsageEntry};
 use anastro_db::Db;
 use anastro_db::inference::{self as store, Account, Refusal, UsageRecord};
+use anastro_inference::codex::{self, CodexModel};
 use anastro_inference::provider::{self, Prepared};
-use anastro_inference::{AccountKind, Credential, Dialect, Meter, TokenKind, token};
+use anastro_inference::{
+    AccountKind, Capabilities, Credential, Dialect, Meter, TokenKind, models, token,
+};
 use axum::body::{Body, Bytes};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -730,18 +733,19 @@ async fn list_models(
         ) {
             continue;
         }
-        let ids = match models_of(inf, db, &account).await {
-            Ok(ids) => ids,
+        let models = match models_of(inf, db, &account).await {
+            Ok(models) => models,
             Err(e) => {
                 tracing::warn!(account = %account.id, error = %e, "listing models");
                 continue;
             }
         };
         data.extend(
-            ids.into_iter()
-                .filter(|m| caller.models.is_empty() || caller.models.contains(m))
-                .map(|id| Model {
-                    capabilities: capabilities(kind_of(&account), &id),
+            models
+                .into_iter()
+                .filter(|(m, _)| caller.models.is_empty() || caller.models.contains(m))
+                .map(|(id, c)| Model {
+                    capabilities: capabilities(c),
                     id,
                     object: "model".into(),
                     owned_by: account.label.clone(),
@@ -756,8 +760,7 @@ async fn list_models(
     }))
 }
 
-fn capabilities(kind: AccountKind, model: &str) -> ModelCapabilities {
-    let c = anastro_inference::models::capabilities(kind, model);
+fn capabilities(c: Capabilities) -> ModelCapabilities {
     ModelCapabilities {
         context_window: c.context_window,
         efforts: c.efforts.into_iter().map(effort).collect(),
@@ -780,19 +783,109 @@ fn effort(e: anastro_inference::Effort) -> Effort {
     }
 }
 
-/// A Codex account's models are pinned data; an API's, its own list.
-async fn models_of(inf: &Inference, db: &Db, account: &Account) -> Result<Vec<String>, String> {
+/// An account's models, each with what the gateway knows of it.
+async fn models_of(
+    inf: &Inference,
+    db: &Db,
+    account: &Account,
+) -> Result<Vec<(String, Capabilities)>, String> {
     let kind = kind_of(account);
     if kind == AccountKind::CodexOauth {
-        return Ok(inf.codex.models.clone());
+        return Ok(codex_models(inf, db, account).await);
     }
+    let v = provider_models(inf, db, account).await?;
+    Ok(v["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["id"].as_str())
+        .map(|id| (id.to_owned(), models::capabilities(kind, id)))
+        .collect())
+}
+
+/// How long a Codex account's models are kept: the model picker asks often.
+const CODEX_MODELS_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// A Codex account's models: the ones the backend lists for it, in its
+/// order, else the pinned ones. A model the table doesn't know takes what
+/// the backend says of it.
+pub(super) async fn codex_models(
+    inf: &Inference,
+    db: &Db,
+    account: &Account,
+) -> Vec<(String, Capabilities)> {
+    let kind = AccountKind::CodexOauth;
+    let cached = inf
+        .codex_models
+        .lock()
+        .expect("models lock")
+        .get(&account.id)
+        .filter(|(at, _)| at.elapsed() < CODEX_MODELS_TTL)
+        .map(|(_, m)| m.clone());
+    let listed = match cached {
+        Some(m) => Some(m),
+        None => match fetch_codex_models(inf, db, account).await {
+            Ok(m) => {
+                let m = Arc::new(m);
+                inf.codex_models
+                    .lock()
+                    .expect("models lock")
+                    .insert(account.id, (std::time::Instant::now(), m.clone()));
+                Some(m)
+            }
+            Err(e) => {
+                tracing::warn!(account = %account.id, error = %e, "listing Codex models");
+                None
+            }
+        },
+    };
+    match listed {
+        Some(listed) => listed
+            .iter()
+            .map(|m| {
+                let known = models::capabilities(kind, &m.slug);
+                let c = if known == Capabilities::default() {
+                    m.capabilities()
+                } else {
+                    known
+                };
+                (m.slug.clone(), c)
+            })
+            .collect(),
+        None => inf
+            .codex
+            .models
+            .iter()
+            .map(|id| (id.clone(), models::capabilities(kind, id)))
+            .collect(),
+    }
+}
+
+async fn fetch_codex_models(
+    inf: &Inference,
+    db: &Db,
+    account: &Account,
+) -> Result<Vec<CodexModel>, String> {
+    let listed = codex::listed_models(provider_models(inf, db, account).await?)?;
+    if listed.is_empty() {
+        return Err("the backend listed no models".into());
+    }
+    Ok(listed)
+}
+
+/// The provider's model list for the account, with a fresh credential.
+async fn provider_models(inf: &Inference, db: &Db, account: &Account) -> Result<Value, String> {
     let (_, cred) = inf
         .credential(db, account)
         .await
         .map_err(|e| format!("{e:?}"))?;
-    let Some((url, headers)) = provider::models_request(kind, account.base_url.as_deref(), &cred)
-    else {
-        return Ok(Vec::new());
+    let Some((url, headers)) = provider::models_request(
+        kind_of(account),
+        account.base_url.as_deref(),
+        &inf.codex,
+        &cred,
+    ) else {
+        return Ok(Value::Null);
     };
     let mut req = inf
         .http
@@ -805,13 +898,7 @@ async fn models_of(inf: &Inference, db: &Db, account: &Account) -> Result<Vec<St
     if !resp.status().is_success() {
         return Err(format!("provider answered {}", resp.status()));
     }
-    let v: Value = resp.json().await.map_err(|e| e.without_url().to_string())?;
-    Ok(v["data"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|m| m["id"].as_str().map(str::to_owned))
-        .collect())
+    resp.json().await.map_err(|e| e.without_url().to_string())
 }
 
 #[derive(Debug, Deserialize, IntoParams)]

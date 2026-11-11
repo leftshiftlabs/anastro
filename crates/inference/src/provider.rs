@@ -230,9 +230,32 @@ fn text_of(content: &Value) -> String {
 pub fn models_request(
     kind: AccountKind,
     base_url: Option<&str>,
+    codex: &CodexConfig,
     credential: &Credential,
 ) -> Option<(String, Vec<(String, String)>)> {
     match (kind, credential) {
+        (AccountKind::CodexOauth, Credential::Codex(tokens)) => {
+            let mut headers = vec![
+                (
+                    "authorization".into(),
+                    format!("Bearer {}", tokens.access_token),
+                ),
+                ("originator".into(), codex.originator.clone()),
+            ];
+            headers.extend(
+                tokens
+                    .account_id
+                    .clone()
+                    .map(|a| ("chatgpt-account-id".into(), a)),
+            );
+            headers.extend(
+                codex
+                    .headers
+                    .iter()
+                    .map(|(k, v)| (k.to_lowercase(), v.clone())),
+            );
+            Some((codex.models_url(), headers))
+        }
         (AccountKind::OpenaiApiKey, Credential::ApiKey { key }) => Some((
             format!(
                 "{}/models",

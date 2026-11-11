@@ -19,6 +19,13 @@
     { "prefix": "claude-3-7-sonnet", "context_window": 200000, "efforts": ["off", "medium"], "thinking": "budget", "toggle": true },
     { "prefix": "claude-", "context_window": 200000 },
 
+    { "prefix": "gpt-6.1-sol", "context_window": 272000, "efforts": ["low", "medium", "high", "xhigh", "max"], "default_effort": "low", "fast": true },
+    { "prefix": "gpt-6.1-terra", "context_window": 500000, "efforts": ["low", "medium", "high", "xhigh", "max"], "default_effort": "low", "fast": true },
+    { "prefix": "gpt-6-astra", "context_window": 272000, "efforts": ["low", "medium", "high", "xhigh", "max"], "default_effort": "low", "fast": true },
+    { "prefix": "gpt-6", "context_window": 272000, "efforts": ["low", "medium", "high", "xhigh", "max"], "default_effort": "medium", "fast": true },
+    { "prefix": "gpt-5.6-sol", "context_window": 272000, "efforts": ["low", "medium", "high", "xhigh", "max"], "default_effort": "low", "fast": true },
+    { "prefix": "gpt-5.6", "context_window": 272000, "efforts": ["low", "medium", "high", "xhigh", "max"], "default_effort": "medium", "fast": true },
+    { "prefix": "gpt-5.5", "context_window": 272000, "efforts": ["low", "medium", "high", "xhigh"], "default_effort": "medium", "fast": true },
     { "prefix": "gpt-5.1-codex-max", "context_window": 400000, "efforts": ["low", "medium", "high", "xhigh"], "default_effort": "medium" },
     { "prefix": "gpt-5.1-codex-mini", "context_window": 400000, "efforts": ["medium", "high"], "default_effort": "medium" },
     { "prefix": "gpt-5.1-codex", "context_window": 400000, "efforts": ["low", "medium", "high"], "default_effort": "medium" },
