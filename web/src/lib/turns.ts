@@ -12,7 +12,7 @@ export type WorkEntry =
 /** `at`: when it happened, epoch ms, if the entry says; `stopped`: you stopped it. */
 export type Row =
   | { kind: "user"; id: string; entry: number; text: string; images: string[]; files: AttachedFile[]; at?: number }
-  | { kind: "text"; id: string; entry: number; text: string; streaming: boolean; at?: number; stopped?: boolean }
+  | { kind: "text"; id: string; entry: number; text: string; streaming: boolean; at?: number; stopped?: boolean; error?: string }
   | { kind: "work"; id: string; entry: number; entries: WorkEntry[]; live: boolean; stopped?: boolean }
   | { kind: "approval"; id: string; entry: number; approval: ApprovalData }
   | { kind: "decision"; id: string; entry: number; approval: ApprovalData }
@@ -57,6 +57,7 @@ export function rows(items: Item[], running: boolean): Row[] {
             streaming: !!item.streaming,
             at: item.done,
             ...(item.stopped ? { stopped: true } : {}),
+            ...(item.error ? { error: item.error } : {}),
           });
         }
         // A question's call shows as the question and its answer, a plan's as the plan; one refused shows as a call.

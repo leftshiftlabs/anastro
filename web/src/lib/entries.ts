@@ -5,6 +5,7 @@
 // questions `anastro.question` and `anastro.question-answer` with the question;
 // its plans `anastro.plan` and task lists `anastro.todos` (§14.11).
 import { fmt } from "./inference";
+import { modelErrorText } from "./model-errors";
 
 export type RawEntry = {
   id: number;
@@ -30,8 +31,10 @@ type Message = {
   timestamp?: number;
   /** An answer's time from `timestamp` to its end. */
   durationMs?: number;
-  /** Why an answer ended: `aborted` when you stopped it. */
+  /** Why an answer ended: `aborted` when you stopped it, `error` when its model call failed. */
   stopReason?: string;
+  /** With `stopReason: "error"`: what failed, often the gateway's `<status> <problem JSON>`. */
+  errorMessage?: string;
   /** An answer's tokens, as the provider reported them (pi-ai's `Usage`). */
   usage?: Usage;
 };
@@ -97,6 +100,8 @@ export type Item =
       at?: number;
       done?: number;
       stopped?: boolean;
+      /** Its model call failed, and why. */
+      error?: string;
     }
   | { kind: "approval"; id: number; approval: ApprovalData }
   | { kind: "decision"; id: number; approval: ApprovalData }
@@ -219,6 +224,7 @@ export function items(entries: RawEntry[], live?: Live): Item[] {
           at: m?.timestamp,
           done,
           ...(m?.stopReason === "aborted" ? { stopped: true } : {}),
+          ...(m?.stopReason === "error" ? { error: modelErrorText(m.errorMessage ?? "") || "The model call failed." } : {}),
         });
         break;
       }

@@ -3,6 +3,7 @@ import {
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
+  CircleAlertIcon,
   CopyIcon,
   DownloadIcon,
   FileDiffIcon,
@@ -22,6 +23,8 @@ import {
   WrenchIcon,
   XIcon,
 } from "lucide-react";
+import { Link } from "@tanstack/react-router";
+import { isNoAccount } from "@/lib/model-errors";
 import {
   Fragment,
   type KeyboardEvent,
@@ -300,8 +303,11 @@ function RowView({
       return (
         <div className="min-w-0 px-1 py-0.5">
           <div {...{ [FIND_TEXT]: "", [QUOTABLE]: "" }}>
-            <Markdown text={row.text || (row.streaming ? "" : "(empty response)")} streaming={row.streaming} onRun={actions.runInTerminal} />
+            {(row.text || !row.error) && (
+              <Markdown text={row.text || (row.streaming ? "" : "(empty response)")} streaming={row.streaming} onRun={actions.runInTerminal} />
+            )}
           </div>
+          {row.error && <ModelError error={row.error} />}
           {changes?.map((c) => (
             <ChangedFiles
               key={c.machine}
@@ -932,6 +938,27 @@ function remarkThoughtPreview(fallback: string) {
 /** A folded thought: its markdown read as one line. */
 function ThoughtPreview({ text, fallback }: { text: string; fallback: string }) {
   return <ReactMarkdown remarkPlugins={[remarkGfm, [remarkThoughtPreview, fallback]]}>{text || fallback}</ReactMarkdown>;
+}
+
+/** An answer whose model call failed: why, and where to fix it when it's a missing account. */
+function ModelError({ error }: { error: string }) {
+  const noAccount = isNoAccount(error);
+  return (
+    <div role="alert" className="mt-1 flex items-start gap-2 rounded-lg border border-destructive/32 bg-destructive/4 px-3 py-2 text-sm">
+      <CircleAlertIcon className="mt-0.5 size-4 shrink-0 text-destructive-foreground" />
+      <div className="min-w-0 flex-1">
+        <p className="font-medium text-destructive-foreground">{noAccount ? "No model provider is linked" : "The model call failed"}</p>
+        <p className="text-xs break-words text-muted-foreground">
+          {noAccount ? "This org has no linked model account, so the agent couldn't answer. Link one in Settings → Inference, then retry." : error}
+        </p>
+      </div>
+      {noAccount && (
+        <Link to="/settings/inference" className="shrink-0 text-xs font-medium text-foreground underline-offset-4 hover:underline">
+          Link an account
+        </Link>
+      )}
+    </div>
+  );
 }
 
 /** "Working for 12s", under the log while the thread works. */

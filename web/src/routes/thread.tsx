@@ -42,6 +42,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { machineCalls, type TurnChange, turnChanges } from "@/lib/diff-scopes";
 import { bashDetails, contextTokens, type RawEntry, items as toItems, type ToolCall } from "@/lib/entries";
 import { onFindRequest, stepFindIndex } from "@/lib/find";
+import { runFailureText } from "@/lib/model-errors";
 import { ago } from "@/lib/format";
 import { useProactiveDiff } from "@/lib/proactive-diff";
 import { useDrafts } from "@/lib/drafts";
@@ -336,6 +337,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     [raw, live, status],
   );
   const history = useMemo(() => rows.flatMap((r) => (r.kind === "user" ? [r.text] : [])), [rows]);
+  const lastError = useMemo(() => rows.findLast((r) => r.kind === "text")?.error, [rows]);
   const changes = useMemo(
     () =>
       turnChanges(
@@ -458,7 +460,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
       <ChatDropZone draftKey={draftKey} disabled={archived}>
         <ResumingBanner machines={attached} />
         <div className="relative flex min-h-0 flex-1 flex-col">
-          {t.status === "failed" && d.run_failure && <RunFailureBanner threadId={threadId} failure={d.run_failure} />}
+          {t.status === "failed" && d.run_failure && <RunFailureBanner threadId={threadId} failure={d.run_failure} error={lastError} />}
           {find.open && (
             <ThreadFindBar
               query={find.query}
@@ -801,7 +803,7 @@ function Breadcrumb({
 const dismissedFailures = new Set<string>();
 
 /** Why the last run ended without an answer, over the top of the chat until you dismiss it (T3 Code's thread error banner). */
-function RunFailureBanner({ threadId, failure }: { threadId: string; failure: string }) {
+function RunFailureBanner({ threadId, failure, error }: { threadId: string; failure: string; error?: string }) {
   const key = `${threadId}\n${failure}`;
   const [, setDismissed] = useState(0);
   if (dismissedFailures.has(key)) return null;
@@ -812,9 +814,9 @@ function RunFailureBanner({ threadId, failure }: { threadId: string; failure: st
           <CircleAlertIcon />
           <AlertDescription>
             <Tooltip>
-              <TooltipTrigger render={<div className="line-clamp-3" />}>The last run ended without an answer: {failure}</TooltipTrigger>
+              <TooltipTrigger render={<div className="line-clamp-3" />}>{runFailureText(failure, error)}</TooltipTrigger>
               <TooltipPopup side="top" className="whitespace-pre-wrap">
-                {failure}
+                {error ?? failure}
               </TooltipPopup>
             </Tooltip>
           </AlertDescription>

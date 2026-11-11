@@ -612,6 +612,52 @@ test("a failed run says why at the top of the chat until dismissed", async () =>
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
 
+test("with no model account linked, the composer says where to link one and won't send", async () => {
+  fakeApi({
+    ...signedIn,
+    "GET /v1/threads/:id": thread({ status: "idle" }),
+    "GET /v1/threads/:id/entries": entries,
+    "GET /v1/inference/models": { object: "list", data: [] },
+  });
+  renderApp("/projects/p1/threads/t1");
+  expect(await screen.findByText("No model provider")).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Link an account" })).toHaveAttribute("href", "/settings/inference");
+  fireEvent.change(screen.getByRole("textbox", { name: "Message" }), { target: { value: "hello" } });
+  expect(screen.getByRole("button", { name: "Link a model account to send messages." })).toBeDisabled();
+});
+
+test("an answer whose model call found no account says so, and the banner too", async () => {
+  fakeApi({
+    ...signedIn,
+    "GET /v1/threads/:id": thread({ status: "failed" }, { run_failure: "model_error" }),
+    "GET /v1/threads/:id/entries": {
+      entries: [
+        { id: 7, entry: { id: 7, kind: "pi.user", model: [{ role: "user", content: "test" }] } },
+        {
+          id: 11,
+          entry: {
+            id: 11,
+            kind: "pi.assistant",
+            model: [
+              {
+                role: "assistant",
+                content: [],
+                stopReason: "error",
+                errorMessage: '404 {"title":"Not Found","status":404,"detail":"the org has no inference account that takes chat/completions requests"}',
+              },
+            ],
+          },
+        },
+      ],
+    },
+  });
+  renderApp("/projects/p1/threads/t1");
+  expect(await screen.findByText("No model provider is linked")).toBeInTheDocument();
+  expect(screen.queryByText("(empty response)")).not.toBeInTheDocument();
+  const alerts = await screen.findAllByRole("alert");
+  expect(alerts.some((a) => a.textContent?.includes("No model provider is linked to this org, so the agent can't answer."))).toBe(true);
+});
+
 test("⌘F finds in the thread: the count, next and previous, Escape to close", async () => {
   setup("idle");
   renderApp("/projects/p1/threads/t1");

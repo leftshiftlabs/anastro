@@ -12,6 +12,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { ApiError } from "@/api/client";
 import { threadQuery, threadsQuery } from "@/api/queries";
 import type { Machine } from "@/api/types";
 import {
@@ -43,6 +44,7 @@ import { ComposerMenu, type MenuItem, menuOptionId, useMenuItems } from "./compo
 import { DraftContextChips } from "./context-chips";
 import { ContextMeter, type ContextUsage } from "./context-meter";
 import { ModelPicker, modelsQuery } from "./model-picker";
+import { NoModelBanner } from "./no-model-banner";
 import { TraitsPicker } from "./traits-picker";
 import { PlanFollowUpActions } from "./plan";
 import { StashBadge, StashMenu } from "./stash-menu";
@@ -221,7 +223,7 @@ export function ChatDropZone({ draftKey, disabled, children }: { draftKey: strin
 export function Composer({
   draftKey,
   running,
-  disabledReason,
+  disabledReason: disabledProp,
   placeholder,
   model,
   onModel,
@@ -285,7 +287,16 @@ export function Composer({
   const qc = useQueryClient();
   const [modelOpen, setModelOpen] = useState(false);
   const [traitsOpen, setTraitsOpen] = useState(false);
-  const models = useQuery({ ...modelsQuery, enabled: !!traits && !!onTraits });
+  const models = useQuery({ ...modelsQuery, enabled: !!onModel || (!!traits && !!onTraits) });
+  // With no model to answer, a message would only fail: say why, and where to link one.
+  const noModel = !onModel
+    ? null
+    : models.isSuccess && models.data.data.length === 0
+      ? "This org has no linked model account, so the agent can't answer. Link one (Codex, OpenAI or Anthropic) in Settings → Inference."
+      : models.error instanceof ApiError && models.error.status === 503
+        ? models.error.message
+        : null;
+  const disabledReason = disabledProp ?? (noModel ? "Link a model account to send messages." : null);
   const commands: Command[] = [
     ...(onModel ? [{ id: "model" as const, description: "Switch response model for this thread" }] : []),
     ...(traits && onTraits && hasTraits(capabilitiesOf(models.data?.data, model))
@@ -631,7 +642,12 @@ export function Composer({
           <StashBadge count={stash.length} open={stashOpen} pulse={pulse} onToggle={() => setStashOpen((open) => !open)} />
         </div>
       )}
-      {banners && <div className="mx-auto w-full max-w-(--chat-content-max-width)">{banners}</div>}
+      {(banners || noModel) && (
+        <div className="mx-auto w-full max-w-(--chat-content-max-width)">
+          {noModel && <NoModelBanner reason={noModel} />}
+          {banners}
+        </div>
+      )}
       <div className="group/composer-surface relative isolate mx-auto w-full max-w-(--chat-content-max-width) before:pointer-events-none before:absolute before:inset-0 before:z-0 before:rounded-2xl before:bg-card/(--glass-opacity) before:backdrop-blur-(--glass-blur) dark:before:bg-[color-mix(in_srgb,var(--color-neutral-950)_97%,var(--color-white))]/(--glass-opacity)">
         {menuTrigger && !stashOpen && (
           <ComposerMenu
