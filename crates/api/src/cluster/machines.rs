@@ -184,6 +184,21 @@ fn valid_name(name: &str) -> bool {
         && b[b.len() - 1] != b'-'
 }
 
+/// A flake reference into nixpkgs, which has no guest images (§14.2).
+fn nixpkgs(flake: &str) -> bool {
+    let source = flake
+        .trim()
+        .split('#')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let source = source.split('?').next().unwrap_or_default();
+    source == "nixpkgs"
+        || source.starts_with("nixpkgs/")
+        || source.starts_with("flake:nixpkgs")
+        || source.starts_with("github:nixos/nixpkgs")
+}
+
 fn bad(detail: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, detail)
 }
@@ -316,6 +331,13 @@ async fn create_machine(
     }
     let environment = match req.environment.unwrap_or(Environment::Base) {
         Environment::Base => proto::Environment::Base,
+        Environment::Nix { flake } if nixpkgs(&flake) => {
+            return Err(bad(format!(
+                "{flake} is a package, not a guest image. Leave the environment unset (every machine has Nix) \
+                 and install it inside with `nix profile install {flake}`, or name a guest image made with \
+                 anastro.lib.guestEnvironment"
+            )));
+        }
         Environment::Nix { flake } if !flake.trim().is_empty() => proto::Environment::Nix { flake },
         Environment::Nix { .. } => return Err(bad("a nix environment needs a flake")),
     };
@@ -943,6 +965,21 @@ pub(super) async fn copy_machine(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nixpkgs_flakes_are_packages() {
+        for pkg in [
+            "nixpkgs#bash",
+            "nixpkgs/nixos-unstable#hello",
+            "github:NixOS/nixpkgs#python3",
+            "flake:nixpkgs#jq",
+        ] {
+            assert!(nixpkgs(pkg), "{pkg}");
+        }
+        for image in ["github:acme/envs#node", ".#python", "path:/srv/envs#go"] {
+            assert!(!nixpkgs(image), "{image}");
+        }
+    }
 
     #[test]
     fn names() {

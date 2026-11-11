@@ -127,7 +127,13 @@ export function machineTools(deps: ToolDeps): Extension {
         "Spin it down or detach it when you're done with it.",
       parameters: obj({
         name: opt(str()),
-        environment: opt(str({ description: "Nix environment, e.g. github:acme/envs#node" })),
+        environment: opt(
+          str({
+            description:
+              "Only a prebuilt guest image (a flake output made with anastro.lib.guestEnvironment, e.g. github:acme/envs#node), " +
+              "never a package such as nixpkgs#bash. Leave it unset for the base image, which has Nix: install packages inside it.",
+          }),
+        ),
         cpus: opt(int({ description: "default 2" })),
         memory_mib: opt(int({ description: "default 4096" })),
         disk_gib: opt(int({ description: "default 20" })),
@@ -351,4 +357,6 @@ export function machineTools(deps: ToolDeps): Extension {
 export const MACHINES_PROMPT =
   "You work on machines: sandboxes with their own workspace. A new thread has none; create one with " +
   "machine_create, or attach an unattached one, when you need to run anything. Every committing bash call " +
-  "snapshots the machine's files. When you're finished with a machine, spin it down or detach it.";
+  "snapshots the machine's files. When you're finished with a machine, spin it down or detach it. Every machine " +
+  "has Nix with flakes: get tools with `nix shell nixpkgs#<pkg> -c <cmd>` or `nix profile install nixpkgs#<pkg>` " +
+  "inside it, rather than through machine_create's environment.";

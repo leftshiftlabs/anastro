@@ -106,6 +106,13 @@ impl NixEnvs {
             }
         }
         let dir = rooted(&self.root(), link)?;
+        if !dir.join("kernel").exists() && std::fs::symlink_metadata(dir.join("kernel")).is_err() {
+            bail!(
+                "environment {flake} isn't a guest image (it has no kernel): it's an ordinary package. \
+                 Leave the environment unset (every machine has Nix) and install it inside with \
+                 `nix profile install {flake}`, or build a guest image with anastro.lib.guestEnvironment"
+            );
+        }
         GuestImage::load_rooted(&dir, Some(&self.root()))
             .with_context(|| format!("environment {flake}"))
     }
@@ -254,6 +261,40 @@ echo run >> "$(dirname "$0")/runs"
         let runs = std::fs::read_to_string(dir.join("runs")).unwrap();
         assert_eq!(runs.lines().count(), 1, "fetched once while fresh");
         assert_eq!(envs.cached(), ["github:you/envs#python"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_package_is_not_an_image() {
+        let dir = tempdir();
+        let script = dir.join("nix");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+store=""; link=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --store) store="$2"; shift ;;
+    --out-link) link="$2"; shift ;;
+  esac
+  shift
+done
+mkdir -p $store/nix/store/xyz-bash/bin
+ln -sfn /nix/store/xyz-bash "$link"
+"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let envs = NixEnvs::new(
+            script,
+            dir.join("vms"),
+            vec!["https://cache.example.com".into()],
+            vec![],
+        );
+        let e = format!("{:#}", envs.image("nixpkgs#bash").await.unwrap_err());
+        assert!(e.contains("isn't a guest image"), "{e}");
+        assert!(e.contains("nix profile install nixpkgs#bash"), "{e}");
         std::fs::remove_dir_all(dir).ok();
     }
 
