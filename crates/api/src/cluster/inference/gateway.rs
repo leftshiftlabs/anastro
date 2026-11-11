@@ -1277,7 +1277,7 @@ async fn usage_of(
     };
     let user = if q.all {
         let role = match principal {
-            Principal::User { id, .. } if presented(&headers).is_none() => {
+            Principal::User { id, .. } if presented(headers).is_none() => {
                 store::org_role(db, caller.org, *id).await?
             }
             _ => None,

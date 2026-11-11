@@ -241,7 +241,7 @@ impl Cluster {
     }
 
     /// A gateway request from inside `machine`, as its host agent forwards it.
-    async fn from_machine(
+    async fn inside(
         &self,
         machine: Uuid,
         method: Method,
@@ -262,7 +262,7 @@ impl Cluster {
     }
 
     async fn models(&self, token: &str) -> (StatusCode, Value) {
-        self.from_machine(self.machine, Method::GET, "models", token, None)
+        self.inside(self.machine, Method::GET, "models", token, None)
             .await
     }
 
@@ -328,7 +328,7 @@ async fn machine_tokens_reach_only_the_gateway_from_their_machine(pool: PgPool) 
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["data"][0]["id"], "gpt-test");
     let (status, v) = c
-        .from_machine(
+        .inside(
             c.machine,
             Method::POST,
             "chat/completions",
@@ -368,7 +368,7 @@ async fn machine_tokens_reach_only_the_gateway_from_their_machine(pool: PgPool) 
         (Method::GET, "../../projects"),
         (Method::DELETE, "responses"),
     ] {
-        let (status, _) = c.from_machine(c.machine, method, rest, &token, None).await;
+        let (status, _) = c.inside(c.machine, method, rest, &token, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{rest}");
     }
     // Not from outside the machine, nor through another machine's host port.
@@ -384,9 +384,7 @@ async fn machine_tokens_reach_only_the_gateway_from_their_machine(pool: PgPool) 
         )
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "only from inside");
-    let (status, _) = c
-        .from_machine(c.other, Method::GET, "models", &token, None)
-        .await;
+    let (status, _) = c.inside(c.other, Method::GET, "models", &token, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "another machine's");
     // Nor another host, nor without a machine token.
     let (status, _) = c
