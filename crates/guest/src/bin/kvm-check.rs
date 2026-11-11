@@ -71,7 +71,8 @@ async fn main() -> anyhow::Result<()> {
     println!("ok what nix built persists across boots");
     let r = vm
         .exec(cmd(&format!(
-            "nix-store --check-validity {GONE} 2>/dev/null && echo still; \
+            "for _ in $(seq 100); do cmp -s /etc/nix/registration /nix/var/nix/db/registration && break; sleep 0.2; done; \
+             nix-store --check-validity {GONE} 2>/dev/null && echo still; \
              cmp /etc/nix/registration /nix/var/nix/db/registration && echo taken"
         )))
         .await?;

@@ -108,10 +108,6 @@ fn setup() -> anyhow::Result<()> {
         let _ = symlink(target, link);
     }
 
-    if let Err(e) = register_image() {
-        log(format!("init: registering the image's store paths: {e:#}"));
-    }
-
     if let Some(name) = cmdline.get("anastro.hostname") {
         rustix::system::sethostname(name.as_bytes())?;
         let _ = fs::write("/etc/hostname", format!("{name}\n"));
@@ -126,6 +122,10 @@ fn setup() -> anyhow::Result<()> {
             .map(|ip| format!("nameserver {ip}\n"))
             .collect();
         let _ = fs::write("/etc/resolv.conf", conf);
+    }
+
+    if let Err(e) = register_image() {
+        log(format!("init: registering the image's store paths: {e:#}"));
     }
 
     mkdir(WORKSPACE)?;
@@ -223,13 +223,13 @@ fn overlay_root(cmdline: &HashMap<String, String>) -> anyhow::Result<()> {
 
 /// Nix's database is on the machine's disk once Nix has written to it, so on
 /// the first boot of another image (an update, another environment) it lacks
-/// the new image's paths and still has the old one's. Registers the new ones
-/// and drops the paths that are gone, then keeps the image's registration
+/// the new image's paths and still has the old one's. Registers the new ones,
+/// then, without waiting (it may fetch), drops the paths that are gone, fetches
+/// again those the disk's own still need, and keeps the image's registration
 /// beside the database, to know it's done. Until Nix writes, the database is
 /// the image's own.
 fn register_image() -> anyhow::Result<()> {
     const IMAGE: &str = "/etc/nix/registration";
-    const LOADED: &str = "/nix/var/nix/db/registration";
     if !Path::new(&format!("{RW}/upper/nix/var/nix/db/db.sqlite")).exists() {
         return Ok(());
     }
@@ -238,7 +238,7 @@ fn register_image() -> anyhow::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e).context(IMAGE),
     };
-    if fs::read(LOADED).is_ok_and(|loaded| loaded == image) {
+    if fs::read("/nix/var/nix/db/registration").is_ok_and(|loaded| loaded == image) {
         return Ok(());
     }
     log("init: registering the image's store paths with Nix");
@@ -248,12 +248,16 @@ fn register_image() -> anyhow::Result<()> {
         .status()
         .context("running nix-store --load-db")?;
     anyhow::ensure!(status.success(), "nix-store --load-db: {status}");
-    let status = std::process::Command::new("nix-store")
-        .arg("--verify")
-        .status()
+    // An orphan once it's started: the loop in `run` reaps it.
+    std::process::Command::new("sh")
+        .env("PATH", "/usr/bin")
+        .args([
+            "-c",
+            "nix-store --verify --repair && cp /etc/nix/registration /nix/var/nix/db/registration",
+        ])
+        .spawn()
         .context("running nix-store --verify")?;
-    anyhow::ensure!(status.success(), "nix-store --verify: {status}");
-    fs::write(LOADED, image).context(LOADED)
+    Ok(())
 }
 
 /// The ext2/3/4 superblock's magic, 0xEF53 at byte 1080.
