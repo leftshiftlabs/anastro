@@ -29,6 +29,15 @@ test("a quote keeps its paragraphs inside the blockquote", () => {
   expect(quoteContext("\nOne.\n\nTwo.\n")).toBe("> Assistant quote:\n> One.\n>\n> Two.\n");
 });
 
+test("a quote names the answer it's from, and your comment follows it", () => {
+  const text = quoteContext("Use a map.", 42, "  Why?  ");
+  expect(text).toBe("> Assistant quote (entry 42):\n> Use a map.\n\nWhy?\n");
+  expect(parseContext(text)).toEqual([
+    { kind: "quote", raw: "> Assistant quote (entry 42):\n> Use a map.", text: "Use a map.", entry: 42 },
+    { kind: "text", text: "\n\nWhy?\n" },
+  ]);
+});
+
 test("a mention links to the path, named for its last part, and goes in the draft's line", () => {
   expect(fileMention("src/[id]/page (1).tsx")).toBe("[page (1).tsx](src/[id]/page%20%281%29.tsx)");
   expect(fileMention("a/[x].ts")).toBe("[\\[x\\].ts](a/[x].ts)");

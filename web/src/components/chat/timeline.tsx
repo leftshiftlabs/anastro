@@ -354,7 +354,7 @@ function RowView({
     case "text":
       return (
         <div className="min-w-0 px-1 py-0.5">
-          <div {...{ [FIND_TEXT]: "", [QUOTABLE]: "" }}>
+          <div {...{ [FIND_TEXT]: "", [QUOTABLE]: row.streaming ? "" : String(row.entry) }}>
             {(row.text || !row.error) && (
               <Markdown text={row.text || (row.streaming ? "" : "(empty response)")} streaming={row.streaming} onRun={actions.runInTerminal} />
             )}

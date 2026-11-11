@@ -561,7 +561,7 @@ test("text selected in an answer is cited into the thread's draft as a quote; no
 
   select(screen.getByText("Second line."));
   fireEvent.click(await screen.findByRole("button", { name: "Cite selection in composer" }));
-  expect(useUi.getState().drafts.t1).toBe("About this:\n\n> Assistant quote:\n> Second line.\n");
+  expect(useUi.getState().drafts.t1).toBe("About this:\n\n> Assistant quote (entry 2):\n> Second line.\n");
   expect(window.getSelection()!.isCollapsed).toBe(true);
   expect(cite()).not.toBeInTheDocument();
 
@@ -570,4 +570,30 @@ test("text selected in an answer is cited into the thread's draft as a quote; no
   await screen.findByRole("button", { name: "Cite selection in composer" });
   fireEvent.keyDown(document, { key: "Escape" });
   expect(cite()).not.toBeInTheDocument();
+
+  // With a comment: the quote, then what you said about it.
+  select(screen.getByText("First line."));
+  fireEvent.click(await screen.findByRole("button", { name: "Cite with a comment" }));
+  const comment = screen.getByRole("textbox", { name: "Comment on selected text" });
+  fireEvent.change(comment, { target: { value: "Why this order?" } });
+  fireEvent.keyDown(comment, { key: "Enter" });
+  expect(useUi.getState().drafts.t1).toBe("About this:\n\n> Assistant quote (entry 2):\n> Second line.\n\n> Assistant quote (entry 2):\n> First line.\n\nWhy this order?\n");
+  expect(screen.queryByRole("textbox", { name: "Comment on selected text" })).not.toBeInTheDocument();
+});
+
+test("a quote in your message goes to the answer it's from", async () => {
+  const scrollIntoView = vi.fn();
+  Element.prototype.scrollIntoView = scrollIntoView;
+  renderTimeline([
+    { kind: "text", id: "a", entry: 2, text: "Use a map.", streaming: false, at: 2 },
+    { kind: "user", id: "u", entry: 3, text: "> Assistant quote (entry 2):\n> Use a map.\n\nWhy?", images: [], files: [], at: 3 },
+    { kind: "user", id: "v", entry: 4, text: "> Assistant quote (entry 9):\n> Gone.\n", images: [], files: [], at: 4 },
+  ]);
+  fireEvent.click(screen.getByRole("button", { name: "Assistant quote, Use a map.. Show details" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Go to source" }));
+  expect(scrollIntoView).toHaveBeenCalledWith({ block: "center", behavior: "smooth" });
+  expect(scrollIntoView.mock.contexts[0]).toHaveAttribute("data-assistant-text", "2");
+  expect((scrollIntoView.mock.contexts[0] as Element).classList).toContain("citation-source-flash");
+  fireEvent.click(screen.getByRole("button", { name: "Assistant quote, Gone.. Show details" }));
+  expect(await screen.findByRole("button", { name: "Source not loaded" })).toBeDisabled();
 });

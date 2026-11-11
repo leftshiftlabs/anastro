@@ -26,10 +26,18 @@ export function codeContext(source: string, start: number, end: number, text: st
 /** The most of an answer a quote takes (T3 Code's ASSISTANT_CITATION_MAX_TEXT_LENGTH). */
 export const MAX_QUOTE_CHARS = 8_000;
 
-/** Text from an answer as it goes into a message, quoted (T3 Code's assistant quote, as text). */
-export function quoteContext(text: string): string {
+/** The longest comment on a quote (T3 Code's ASSISTANT_CITATION_MAX_COMMENT_LENGTH). */
+export const MAX_COMMENT_CHARS = 8_000;
+
+/**
+ * Text from an answer as it goes into a message, quoted (T3 Code's assistant
+ * citation, as text): the entry it's from, for "Go to source", and your
+ * comment on it after it.
+ */
+export function quoteContext(text: string, entry?: number, comment?: string): string {
   const lines = text.trim().split("\n").map((l) => (l.trim() ? `> ${l}` : ">"));
-  return `> Assistant quote:\n${lines.join("\n")}\n`;
+  const quote = `> Assistant quote${entry !== undefined ? ` (entry ${entry})` : ""}:\n${lines.join("\n")}\n`;
+  return comment?.trim() ? `${quote}\n${comment.trim()}\n` : quote;
 }
 
 /** What a dragged file carries for the chat to drop in as a mention (T3 Code's COMPOSER_MENTION_DRAG_TYPE). */
@@ -83,9 +91,9 @@ export function removeFromDraft(key: string, block: string) {
 export type ContextSegment =
   | { kind: "text"; text: string }
   | { kind: "code"; raw: string; source: string; start: number; end: number; language: string; code: string }
-  | { kind: "quote"; raw: string; text: string };
+  | { kind: "quote"; raw: string; text: string; entry?: number };
 
-const CONTEXT_BLOCK = /^(.+) (?:line (\d+)|lines (\d+)-(\d+)):\n(`{3,})([^`\s]*)\n([\s\S]*?)\n\5$|^> Assistant quote:((?:\n>(?: [^\n]*)?)*)$/gm;
+const CONTEXT_BLOCK = /^(.+) (?:line (\d+)|lines (\d+)-(\d+)):\n(`{3,})([^`\s]*)\n([\s\S]*?)\n\5$|^> Assistant quote(?: \(entry (\d+)\))?:((?:\n>(?: [^\n]*)?)*)$/gm;
 
 /** The context blocks in a message, as `codeContext` and `quoteContext` write them, between its text. */
 export function parseContext(text: string): ContextSegment[] {
@@ -97,8 +105,8 @@ export function parseContext(text: string): ContextSegment[] {
       const start = Number(m[2] ?? m[3]);
       out.push({ kind: "code", raw: m[0], source: m[1], start, end: Number(m[2] ?? m[4]), language: m[6], code: m[7] });
     } else {
-      const lines = m[8].split("\n").slice(1).map((l) => l.replace(/^> ?/, ""));
-      out.push({ kind: "quote", raw: m[0], text: lines.join("\n") });
+      const lines = m[9].split("\n").slice(1).map((l) => l.replace(/^> ?/, ""));
+      out.push({ kind: "quote", raw: m[0], text: lines.join("\n"), ...(m[8] ? { entry: Number(m[8]) } : {}) });
     }
     at = m.index + m[0].length;
   }

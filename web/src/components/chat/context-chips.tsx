@@ -1,11 +1,12 @@
 // T3 Code's context chips (MIT; see THIRD_PARTY_NOTICES.md): components/ContextChip.tsx,
 // contextChipParts.tsx and chat/MessagesTimeline.tsx's user message context, over the
 // context a message carries as text (lib/chat-context.ts).
-import { MessageCircleIcon, QuoteIcon, SquareTerminalIcon, XIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { ArrowUpRightIcon, MessageCircleIcon, QuoteIcon, SquareTerminalIcon, XIcon } from "lucide-react";
+import { type ReactNode, useState } from "react";
 import { type ContextSegment, fence, type MentionSegment, parseContext, removeFromDraft, removeMention, splitMentions } from "@/lib/chat-context";
 import { useUi } from "@/lib/store";
-import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
+import { Button } from "../ui/button";
+import { Popover, PopoverClose, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
 import { Markdown } from "./markdown";
 import { chip, MentionChip, ThreadChip } from "./markdown-links";
 
@@ -48,7 +49,10 @@ function BlockChip({ block, after }: { block: Block; after?: ReactNode }) {
         <PopoverPopup side="top" width="lg" padding="compact">
           <PopoverTitle className="sr-only">{`${what}, ${label}`}</PopoverTitle>
           {block.kind === "quote" ? (
-            <div className="max-h-72 overflow-y-auto border-l-2 ps-3 text-sm whitespace-pre-wrap text-muted-foreground">{block.text}</div>
+            <div className="flex flex-col items-start gap-3">
+              <div className="max-h-72 overflow-y-auto border-l-2 ps-3 text-sm whitespace-pre-wrap text-muted-foreground">{block.text}</div>
+              {block.entry !== undefined && <GoToSource entry={block.entry} />}
+            </div>
           ) : (
             <div className="max-h-96 min-w-0 overflow-y-auto">
               <div className="text-xs font-medium text-foreground">{block.source}</div>
@@ -60,6 +64,33 @@ function BlockChip({ block, after }: { block: Block; after?: ReactNode }) {
       </Popover>
       {after}
     </span>
+  );
+}
+
+/** The answer a quote is from, on the page. */
+const sourceOf = (entry: number) => document.querySelector<HTMLElement>(`[data-assistant-text="${entry}"]`);
+
+/**
+ * Scroll to the answer a quote is from and mark it a moment (T3 Code's
+ * citation "Go to source"); not while it isn't on the page, an older one
+ * not loaded or rolled back.
+ */
+function GoToSource({ entry }: { entry: number }) {
+  const [found] = useState(() => !!sourceOf(entry));
+  return (
+    <PopoverClose
+      render={<Button variant="outline" size="sm" disabled={!found} />}
+      onClick={() => {
+        const source = sourceOf(entry);
+        if (!source) return;
+        source.scrollIntoView({ block: "center", behavior: "smooth" });
+        source.classList.add("citation-source-flash");
+        setTimeout(() => source.classList.remove("citation-source-flash"), 1600);
+      }}
+    >
+      <ArrowUpRightIcon aria-hidden="true" />
+      {found ? "Go to source" : "Source not loaded"}
+    </PopoverClose>
   );
 }
 

@@ -477,3 +477,18 @@
   color: oklch(0.216164 0.028283 77.423);
   background-color: oklch(0.774202 0.151946 74.331);
 }
+
+/* An answer a quote was cited from, when you go to it (T3 Code's citation source highlight). */
+.citation-source-flash {
+  border-radius: 0.5rem;
+  animation: citation-source-flash 1.6s ease-out;
+}
+@keyframes citation-source-flash {
+  0%,
+  40% {
+    background-color: color-mix(in oklab, var(--primary) 14%, transparent);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
