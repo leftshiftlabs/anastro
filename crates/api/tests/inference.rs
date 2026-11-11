@@ -1280,6 +1280,20 @@ async fn the_sidecars_thread_tokens_reach_the_gateway(pool: PgPool) {
         (principal, project_id),
         (format!("thread:{thread}"), Some(project))
     );
+    // The thread's page sums it.
+    let (status, detail) = c
+        .call(
+            Method::GET,
+            &format!("/v1/threads/{thread}"),
+            Some(owner.key),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(
+        detail["usage"],
+        json!({ "requests": 1, "input_tokens": 9, "output_tokens": 2, "cached_tokens": 0 })
+    );
 
     // Revoked for the thread: refused, as a gateway token would be.
     sqlx::query("insert into inference.revocations (subject, revoked_before) values ($1, now())")

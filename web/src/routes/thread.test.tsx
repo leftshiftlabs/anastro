@@ -691,7 +691,7 @@ test("the context meter shows how full the model's window is from the newest ans
   };
   fakeApi({
     ...signedIn,
-    "GET /v1/threads/:id": thread(),
+    "GET /v1/threads/:id": thread({}, { usage: { requests: 3, input_tokens: 400_000, output_tokens: 12_000, cached_tokens: 0 } }),
     "GET /v1/threads/:id/entries": { ...entries, entries: [{ conversation_id: 1, entry: { id: 5, kind: "pi.assistant", model: [answer] } }, ...entries.entries] },
     "GET /v1/machines": [],
     "GET /v1/inference/models": {
@@ -700,7 +700,9 @@ test("the context meter shows how full the model's window is from the newest ans
     },
   });
   renderApp("/projects/p1/threads/t1");
-  expect(await screen.findByRole("button", { name: "Context window 40% used" })).toBeInTheDocument();
+  fireEvent.click(await screen.findByRole("button", { name: "Context window 40% used" }));
+  expect(await screen.findByText("160k/400k")).toBeInTheDocument();
+  expect(screen.getByText("Total processed").nextSibling).toHaveTextContent("412k");
 });
 
 test("a nearly full context compacts from the meter, or before the next message unless you keep it all", async () => {

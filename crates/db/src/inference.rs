@@ -708,6 +708,18 @@ pub async fn tokens_today(db: &Db, account: Uuid) -> Result<i64, sqlx::Error> {
     .await
 }
 
+/// A thread's model calls in all: requests, input, output and cached tokens.
+pub async fn thread_usage(db: &Db, thread: Uuid) -> Result<(i64, i64, i64, i64), sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(
+        "select count(*), coalesce(sum(input_tokens), 0)::bigint, coalesce(sum(output_tokens), 0)::bigint, \
+         coalesce(sum(cached_tokens), 0)::bigint from inference.usage where thread_id = $1",
+    )
+    .bind(thread)
+    .fetch_one(&mut *conn)
+    .await
+}
+
 #[derive(Debug, Clone, sqlx::FromRow, Serialize)]
 pub struct UsageRow {
     pub day: time::Date,

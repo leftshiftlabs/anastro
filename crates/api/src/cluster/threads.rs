@@ -22,7 +22,7 @@ use anastro_api_types::threads::{
     DecideApproval, Decision, EditQueued, Fork, Forked, MachineAction, MachineAtEntry,
     QueuedMessage, Rollback, RolledBack, SendMessage, Steer, SteerMode, Submitted, Thread,
     ThreadAccess, ThreadDefaults, ThreadDetail, ThreadEntries, ThreadEntry, ThreadStatus,
-    ThreadToken, UpdateThread,
+    ThreadToken, ThreadUsage, UpdateThread,
 };
 use anastro_db::machines as db_machines;
 use anastro_db::threads::{self as db_threads, NewThread};
@@ -410,6 +410,7 @@ fn detail(t: &db_threads::Thread, s: Option<agents::ThreadState>) -> ThreadDetai
                 .collect(),
             run_failure: s.run_failure,
             queued: s.queued.into_iter().map(queued).collect(),
+            usage: None,
         },
         None => ThreadDetail {
             thread: thread(t, None),
@@ -419,6 +420,7 @@ fn detail(t: &db_threads::Thread, s: Option<agents::ThreadState>) -> ThreadDetai
             branches: Vec::new(),
             run_failure: None,
             queued: Vec::new(),
+            usage: None,
         },
     }
 }
@@ -672,7 +674,17 @@ async fn get_thread(
         Some(a) => a.client.thread_state(&id).await.ok(),
         None => None,
     };
-    Ok(Json(detail(&t, live)))
+    let (requests, input_tokens, output_tokens, cached_tokens) =
+        anastro_db::inference::thread_usage(db(&state)?, id).await?;
+    Ok(Json(ThreadDetail {
+        usage: Some(ThreadUsage {
+            requests,
+            input_tokens,
+            output_tokens,
+            cached_tokens,
+        }),
+        ..detail(&t, live)
+    }))
 }
 
 /// A thread's title: one line of at most 200 characters, not blank.

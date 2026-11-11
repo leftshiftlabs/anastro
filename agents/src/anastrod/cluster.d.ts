@@ -4803,6 +4803,7 @@ export interface components {
             /** @description Why the last run ended without an answer. */
             run_failure?: string | null;
             thread: components["schemas"]["Thread"];
+            usage?: components["schemas"]["ThreadUsage"] | null;
         };
         ThreadEntries: {
             entries: components["schemas"]["ThreadEntry"][];
@@ -4831,6 +4832,19 @@ export interface components {
             /** Format: date-time */
             expires_at: string;
             token: string;
+        };
+        ThreadUsage: {
+            /** Format: int64 */
+            cached_tokens: number;
+            /**
+             * Format: int64
+             * @description All input, cached included.
+             */
+            input_tokens: number;
+            /** Format: int64 */
+            output_tokens: number;
+            /** Format: int64 */
+            requests: number;
         };
         Unmovable: {
             /** Format: uuid */

@@ -5,3 +5,6 @@ alter table pi.threads
     add column effort         text,
     add column fast           boolean not null default false,
     add column context_window bigint;
+
+-- A thread's model use, summed for its page (§17.3).
+create index usage_thread_idx on inference.usage (thread_id) where thread_id is not null;

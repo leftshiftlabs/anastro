@@ -69,6 +69,19 @@ pub struct ThreadDetail {
     /// Messages sent with `queue` that wait for the current work, oldest
     /// first (§14.6). The `queue` event says when this changes.
     pub queued: Vec<QueuedMessage>,
+    /// Its model calls in all, as the gateway counted them (§17.3); in
+    /// `GET /v1/threads/{id}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ThreadUsage>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, ToSchema)]
+pub struct ThreadUsage {
+    pub requests: i64,
+    /// All input, cached included.
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cached_tokens: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

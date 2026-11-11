@@ -335,7 +335,11 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   const t = d.thread;
   const archived = t.status === "archived";
   // The meter shows once there's an answer to measure (T3 Code's context window snapshot).
-  const usage: ContextUsage = { used: contextTokens(raw), max: capabilitiesOf(models.data?.data, model ?? t.model)?.context_window ?? null };
+  const usage: ContextUsage = {
+    used: contextTokens(raw),
+    max: capabilitiesOf(models.data?.data, model ?? t.model)?.context_window ?? null,
+    ...(d.usage ? { processed: d.usage.input_tokens + d.usage.output_tokens } : {}),
+  };
   const compacting = !!live?.compactions?.length;
   const context = raw.some((e) => e.kind === "pi.assistant")
     ? {
