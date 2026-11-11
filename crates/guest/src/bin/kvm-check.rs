@@ -116,6 +116,17 @@ async fn checks(vm: &TestVm, workspace: &std::path::Path) -> anyhow::Result<()> 
     ensure!(r.stdout == "1\ntools\n" && r.code == Some(0), "{r:?}");
     println!("ok writable overlay root, git, curl, certificates");
 
+    // The clock comes from the RTC, or TLS refuses every certificate.
+    let r = vm.exec(cmd("date +%s")).await?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let guest: u64 = r.stdout.trim().parse().with_context(|| format!("{r:?}"))?;
+    ensure!(
+        guest.abs_diff(now.as_secs()) < 300,
+        "the guest's clock is {guest}, the host's {}",
+        now.as_secs()
+    );
+    println!("ok the clock");
+
     // The image's own paths are valid in Nix's database, and a build lands
     // in its sandbox, on the machine's disk. No network here: nothing from a
     // substituter.
