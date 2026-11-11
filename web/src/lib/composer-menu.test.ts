@@ -37,16 +37,13 @@ test("a replacement ending in a space takes the one after it", () => {
 test("commands match by name, then by what they do; some only at the start", () => {
   const commands: Command[] = [
     { id: "model", description: "Switch response model for this thread" },
-    { id: "plan", description: "Switch this thread into plan mode" },
-    { id: "default", description: "Switch this thread back to normal build mode" },
     { id: "compact", description: "Summarize the conversation" },
     { id: "new", description: "Start a new thread" },
   ];
   const ids = (q: string, atStart = true) => searchCommands(commands, q, atStart).map((c) => c.id);
-  expect(ids("")).toEqual(["model", "plan", "default", "compact", "new"]);
-  expect(ids("", false)).toEqual(["model", "plan", "default"]);
-  expect(ids("p")).toEqual(["plan", "compact", "model"]);
-  expect(ids("build")).toEqual(["default"]);
+  expect(ids("")).toEqual(["model", "compact", "new"]);
+  expect(ids("", false)).toEqual(["model"]);
+  expect(ids("p")).toEqual(["compact", "model"]);
   expect(ids("mdl")).toEqual(["model"]);
   expect(ids("zzz")).toEqual([]);
 });

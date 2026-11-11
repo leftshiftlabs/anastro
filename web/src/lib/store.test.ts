@@ -73,6 +73,16 @@ test("a panel kept before tabs were yours opens with the tab it showed", async (
   expect(useUi.getState()).toMatchObject({ tabs: [{ id: "diff", kind: "diff" }], inspector: { tab: "diff", machine: "m1" } });
 });
 
+test("a panel kept with plan mode's Plan tab opens without it", async () => {
+  const plan = { id: "plan", kind: "plan" };
+  const kept = { tabs: [plan, { id: "files", kind: "files" }], tab: "plan", closed: [plan], width: 540 };
+  localStorage.setItem("anastro.ui", JSON.stringify({ state: { threads: { "": kept, t1: kept } }, version: 0 }));
+  await useUi.persist.rehydrate();
+  expect(useUi.getState()).toMatchObject({ tabs: [{ id: "files" }], closed: [], inspector: { tab: "files" } });
+  useUi.getState().showThread("t1");
+  expect(useUi.getState()).toMatchObject({ tabs: [{ id: "files" }], closed: [], inspector: { tab: "files" } });
+});
+
 test("each thread keeps its terminal drawer, shown or not, how tall and on which machine, across a reload", async () => {
   const ui = useUi.getState();
   ui.showThread("t1");

@@ -145,7 +145,6 @@ export function thread(over: Partial<ThreadDetail["thread"]> = {}, detail: Parti
       model: "gpt-5",
       effort: null,
       fast: false,
-      interaction_mode: "build",
       status: "idle",
       forked_from: null,
       forked_at_entry: null,

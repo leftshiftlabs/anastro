@@ -31,10 +31,9 @@ export async function loadOlder(qc: QueryClient, id: string, before: number) {
 }
 
 type SidecarState = Partial<
-  Pick<ThreadDetail, "conversation_id" | "pending_approvals" | "pending_questions" | "branches" | "run_failure" | "queued" | "plan" | "todos">
+  Pick<ThreadDetail, "conversation_id" | "pending_approvals" | "pending_questions" | "branches" | "run_failure" | "queued" | "todos">
 > & {
   status?: ThreadDetail["thread"]["status"];
-  interaction_mode?: ThreadDetail["thread"]["interaction_mode"];
 };
 
 /**
@@ -67,18 +66,13 @@ export function useThreadEvents(id: string, after: number | undefined, enabled: 
       qc.setQueryData<ThreadDetail>(["thread", id], (d) =>
         d && {
           ...d,
-          thread: {
-            ...d.thread,
-            status: s.status ?? d.thread.status,
-            interaction_mode: s.interaction_mode ?? d.thread.interaction_mode,
-          },
+          thread: { ...d.thread, status: s.status ?? d.thread.status },
           conversation_id: s.conversation_id ?? d.conversation_id,
           pending_approvals: s.pending_approvals ?? d.pending_approvals,
           pending_questions: s.pending_questions ?? d.pending_questions,
           branches: s.branches ?? d.branches,
           run_failure: s.run_failure ?? null,
           queued: s.queued ?? d.queued,
-          plan: s.plan ?? null,
           todos: s.todos ?? null,
         },
       );

@@ -22,8 +22,8 @@ export type Row =
   | { kind: "todos"; id: string; entry: number; todos: TodosData }
   | { kind: "note"; id: string; entry: number; text: string; compaction?: { active?: boolean } };
 
-/** Calls the log shows as rows of their own: a question and its answer, a plan, a task list. */
-const SHOWN_AS_ROWS = new Set(["user_ask", "plan_propose", "plan_update"]);
+/** Calls the log shows as rows of their own: a question and its answer, a task list, and an older thread's plan. */
+const SHOWN_AS_ROWS = new Set(["user_ask", "todo_update", "plan_propose", "plan_update"]);
 
 /** `running`: the thread works, so its last work group is live. */
 export function rows(items: Item[], running: boolean): Row[] {

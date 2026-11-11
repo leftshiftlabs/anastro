@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
-export type InspectorTab = "diff" | "files" | "term" | "plan" | "machine";
+export type InspectorTab = "diff" | "files" | "term" | "machine";
 
 /**
  * A tab you opened in the panel (T3 Code's right panel surfaces): one of
@@ -182,13 +182,17 @@ function close(s: Ui, tabs: PanelTab[], tab: string | null, shown: boolean): Par
 
 type Shown = Pick<Ui, "inspector" | "tabs" | "closed" | "diff">;
 
+/** Without the Plan tab plan mode had, which a panel kept from then may have. */
+const withoutPlan = (tabs: PanelTab[]) => tabs.filter((t) => (t.kind as string) !== "plan");
+
 function restore(p: ThreadPanel | undefined): Shown & Pick<ThreadPanel, "width" | "maximized"> {
   // A panel kept before its tabs were yours had just the one it showed.
   const legacy = p && !p.tabs && p.tab ? [kindTab(p.tab as InspectorTab)] : undefined;
+  const tabs = withoutPlan(p?.tabs ?? legacy ?? []);
   return {
-    inspector: { tab: p?.tab ?? null, machine: p?.machine },
-    tabs: p?.tabs ?? legacy ?? [],
-    closed: p?.closed ?? [],
+    inspector: { tab: p?.tab === "plan" ? (tabs[0]?.id ?? null) : (p?.tab ?? null), machine: p?.machine },
+    tabs,
+    closed: withoutPlan(p?.closed ?? []),
     diff: p?.diff,
     width: p?.width ?? PANEL_WIDTH,
     maximized: p?.maximized,

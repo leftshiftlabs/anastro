@@ -1,10 +1,6 @@
-// Plan mode in the UI (§14.11), after T3 Code's proposedPlan helpers (MIT; see
-// THIRD_PARTY_NOTICES.md): a plan's title, file name and preview, the composer's
-// `/plan` and `/default`, and a task list's progress.
-import type { ThreadDetail } from "@/api/types";
-
-export type InteractionMode = ThreadDetail["thread"]["interaction_mode"];
-
+// Plans and task lists in the UI (§14.11), after T3 Code's proposedPlan helpers
+// (MIT; see THIRD_PARTY_NOTICES.md): a plan's title, file name and preview, and
+// a task list's progress.
 export type TodoStep = { step: string; status: "pending" | "in_progress" | "completed" };
 
 /** A plan's title: its first heading. */
@@ -56,12 +52,6 @@ export function planPreview(markdown: string, maxLines = 10): string {
   while (out.length && !out.at(-1)!.trim()) out.pop();
   if (more) out.push("", "...");
   return out.join("\n");
-}
-
-/** A message that is only `/plan` or `/default` switches the mode instead of being sent (T3 Code's slash commands). */
-export function modeCommand(text: string): InteractionMode | null {
-  const t = text.trim();
-  return t === "/plan" ? "plan" : t === "/default" ? "build" : null;
 }
 
 /** "3 of 5 complete" and the step being worked on: the one in progress, else the next pending one, else the last. */

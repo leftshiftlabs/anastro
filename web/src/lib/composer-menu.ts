@@ -63,8 +63,8 @@ function rank<T>(items: readonly T[], score: (item: T) => number | null): T[] {
     .map((r) => r.item);
 }
 
-/** The composer's `/` commands: T3 Code's `/model`, `/plan` and `/default`, and ours for its effort picker, compacting and a new thread. */
-export type CommandId = "model" | "effort" | "plan" | "default" | "compact" | "new";
+/** The composer's `/` commands: T3 Code's `/model`, and ours for its effort picker, compacting and a new thread. */
+export type CommandId = "model" | "effort" | "compact" | "new";
 
 export type Command = { id: CommandId; description: string; disabled?: boolean };
 

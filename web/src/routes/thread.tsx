@@ -24,7 +24,7 @@ import type { Approval, Branch, Machine, Question, QueuedMessage, ThreadDetail }
 import { type Access, AccessPicker } from "@/components/chat/access-picker";
 import { ApprovalPanel } from "@/components/chat/approval-panel";
 import { ChatDropZone, Composer, type Message } from "@/components/chat/composer";
-import { InteractionModeToggle, PlanReadyBanner, TasksBanner } from "@/components/chat/plan";
+import { TasksBanner } from "@/components/chat/plan";
 import { QuestionPanel } from "@/components/chat/question-panel";
 import type { ContextUsage } from "@/components/chat/context-meter";
 import { modelsQuery } from "@/components/chat/model-picker";
@@ -49,7 +49,6 @@ import { runFailureText } from "@/lib/model-errors";
 import { ago } from "@/lib/format";
 import { useProactiveDiff } from "@/lib/proactive-diff";
 import { useDrafts } from "@/lib/drafts";
-import type { InteractionMode } from "@/lib/plans";
 import { ALT, MOD, mod, SHIFT } from "@/lib/shortcuts";
 import { drawerOf, useUi } from "@/lib/store";
 import { capabilitiesOf, type Traits } from "@/lib/traits";
@@ -74,14 +73,6 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   const attached = useMemo(() => (machines.data ?? []).filter((m) => m.state !== "destroyed"), [machines.data]);
   const [model, setModel] = useState<string | null>(null);
   const [traits, setTraits] = useState<Traits | null>(null);
-  // Plan or build for the next message (§14.11), until the thread has switched to it.
-  const [modeFor, setModeFor] = useState<{ thread: string; mode: InteractionMode } | null>(null);
-  const threadMode = detail.data?.thread.interaction_mode ?? "build";
-  const mode = (modeFor?.thread === threadId ? modeFor.mode : undefined) ?? threadMode;
-  useEffect(() => {
-    if (modeFor && (modeFor.thread !== threadId || modeFor.mode === threadMode)) setModeFor(null);
-  }, [modeFor, threadId, threadMode]);
-  const setMode = (m: InteractionMode) => setModeFor({ thread: threadId, mode: m });
   const timeline = useRef<TimelineHandle>(null);
   const [undo, setUndo] = useState<Undo | null>(null);
   const [undoOpen, setUndoOpen] = useState(false);
@@ -238,7 +229,6 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
       ...(m.model && m.model !== detail.data?.thread.model ? { model: m.model } : {}),
       ...(m.effort && m.effort !== detail.data?.thread.effort ? { effort: m.effort } : {}),
       ...(m.fast !== undefined && m.fast !== detail.data?.thread.fast ? { fast: m.fast } : {}),
-      interaction_mode: mode,
     };
     const out =
       m.mode === "send"
@@ -298,18 +288,6 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     },
     onError: failed("Forking"),
   });
-  // Implement the plan here, in build mode, or in a new thread (§14.11).
-  const implement = (newThread: boolean) =>
-    call(api.POST("/v1/threads/{id}/implement", { params: { path: { id: threadId } }, body: { new_thread: newThread } })).then((d) => {
-      void qc.invalidateQueries({ queryKey: ["threads"] });
-      if (newThread) {
-        void navigate({ to: "/projects/$projectId/threads/$threadId", params: { projectId, threadId: d.thread.id } });
-        return;
-      }
-      setModeFor(null);
-      qc.setQueryData(["thread", threadId], d);
-      refresh();
-    });
   const update = useMutation({
     mutationFn: (body: { title?: string; access?: Access }) =>
       call(api.PATCH("/v1/threads/{id}", { params: { path: { id: threadId } }, body })),
@@ -404,14 +382,6 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   };
   const pendingApprovals = d.pending_approvals.filter((a) => a.status === "pending");
   const pendingQuestions = d.pending_questions.filter((q) => q.status === "pending");
-  // The last turn ended on a plan, and it waits for you (T3 Code's plan follow-up).
-  const planReady =
-    !!d.plan &&
-    mode === "plan" &&
-    !busy(t.status) &&
-    pendingApprovals.length === 0 &&
-    pendingQuestions.length === 0 &&
-    rows.findLast((r) => r.kind === "user" || r.kind === "plan")?.kind === "plan";
   const tasks = d.todos && (busy(t.status) || d.todos.steps.some((s) => s.status !== "completed")) ? d.todos.steps : undefined;
   const byName = new Map(attached.map((m) => [m.name, m]));
   const openDiff = (c: ToolCall) => {
@@ -539,17 +509,9 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
             onStop={() => control.mutate("abort")}
             history={history}
             onPageScroll={(key) => timeline.current?.page(key)}
-            footer={
-              <>
-                <InteractionModeToggle mode={mode} onMode={setMode} />
-                <AccessPicker access={t.access} onAccess={(access) => access !== t.access && update.mutate({ access })} />
-              </>
-            }
+            footer={<AccessPicker access={t.access} onAccess={(access) => access !== t.access && update.mutate({ access })} />}
             mentions={{ project: projectId, thread: threadId, machines: attached }}
             onNewThread={() => void navigate({ to: "/projects/$projectId", params: { projectId } })}
-            interactionMode={mode}
-            onInteractionMode={setMode}
-            planFollowUp={planReady ? { onImplement: () => implement(false), onImplementInNewThread: () => implement(true) } : undefined}
             editing={
               edit
                 ? {
@@ -565,7 +527,6 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
             banners={
               <>
                 {tasks && <TasksBanner steps={tasks} />}
-                {planReady && d.plan && <PlanReadyBanner markdown={d.plan.markdown} />}
                 <QueuedMessages
                   ref={queue}
                   queued={d.queued}

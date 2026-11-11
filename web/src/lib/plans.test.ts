@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { modeCommand, planBody, planFilename, planPreview, planTitle, progress, saveCommand, workspacePath } from "./plans";
+import { planBody, planFilename, planPreview, planTitle, progress, saveCommand, workspacePath } from "./plans";
 
 const PLAN = "# Fix the flaky test!\n\n## Summary\n\nPin the clock.";
 
@@ -17,12 +17,6 @@ test("a long plan's preview is its first lines with text, then ...", () => {
   const preview = planPreview(long, 3);
   expect(preview).toBe("- step 0\n\n- step 1\n\n- step 2\n\n...");
   expect(planPreview("a\nb")).toBe("a\nb");
-});
-
-test("/plan and /default alone switch the mode", () => {
-  expect(modeCommand(" /plan ")).toBe("plan");
-  expect(modeCommand("/default")).toBe("build");
-  expect(modeCommand("/plan this")).toBeNull();
 });
 
 test("progress counts what's done and names the step in progress, else the next", () => {

@@ -275,34 +275,28 @@ test("@ mentions a thread in the project as a link to it; Escape closes the menu
 const commandNames = () => within(screen.getByRole("listbox", { name: "Commands" })).getAllByRole("option").map((o) => /^\/[a-z]+/.exec(o.textContent ?? "")?.[0]);
 
 test("/ lists the commands, filtered as you type; Enter or Tab runs one, Escape closes the menu", () => {
-  const onInteractionMode = vi.fn();
   const onCompact = vi.fn();
   const onNewThread = vi.fn();
   const { input, onSend } = composer({
-    interactionMode: "build",
-    onInteractionMode,
     context: { usage: { used: 1000, max: 10_000 }, onCompact },
     onNewThread,
   });
   type(input, "/");
-  expect(commandNames()).toEqual(["/plan", "/default", "/compact", "/new"]);
-  type(input, "/pl");
-  expect(commandNames()[0]).toBe("/plan");
+  expect(commandNames()).toEqual(["/compact", "/new"]);
+  type(input, "/co");
+  expect(commandNames()[0]).toBe("/compact");
   fireEvent.keyDown(input, { key: "Enter" });
-  expect(onInteractionMode).toHaveBeenLastCalledWith("plan");
+  expect(onCompact).toHaveBeenCalledTimes(1);
   expect(input.value).toBe("");
 
   // The rest of the message stays.
-  type(input, "/def fix it");
-  input.setSelectionRange(4, 4);
+  type(input, "/comp fix it");
+  input.setSelectionRange(5, 5);
   fireEvent.select(input);
   fireEvent.keyDown(input, { key: "Tab" });
-  expect(onInteractionMode).toHaveBeenLastCalledWith("build");
+  expect(onCompact).toHaveBeenCalledTimes(2);
   expect(input.value).toBe("fix it");
 
-  type(input, "/compact");
-  fireEvent.keyDown(input, { key: "Enter" });
-  expect(onCompact).toHaveBeenCalledTimes(1);
   type(input, "/new");
   fireEvent.keyDown(input, { key: "Enter" });
   expect(onNewThread).toHaveBeenCalledTimes(1);
@@ -313,10 +307,10 @@ test("/ lists the commands, filtered as you type; Enter or Tab runs one, Escape 
   fireEvent.keyDown(input, { key: "Enter" });
   expect(onSend).toHaveBeenCalledWith(expect.objectContaining({ text: "then /comp" }));
 
-  type(input, "/pla");
+  type(input, "/ne");
   fireEvent.keyDown(input, { key: "Escape" });
   expect(screen.queryByRole("listbox")).toBeNull();
-  expect(onInteractionMode).toHaveBeenCalledTimes(2);
+  expect(onNewThread).toHaveBeenCalledTimes(1);
 });
 
 test("a command that can't run now says why, and isn't run", () => {

@@ -1,19 +1,18 @@
-// Plan mode in the chat (§14.11), after T3 Code's (MIT; see THIRD_PARTY_NOTICES.md):
-// the composer's Plan/Build toggle, ProposedPlanCard (collapse, copy, download,
-// save to workspace), the "Plan ready" banner, ComposerTasksBadge, and the
-// task list the panel's Plan tab shows too.
+// Plans and task lists in the chat (§14.11), after T3 Code's (MIT; see
+// THIRD_PARTY_NOTICES.md): ProposedPlanCard (collapse, copy, download, save to
+// workspace) for the plans older threads' agents proposed, ComposerTasksBadge,
+// and the task list.
 import { useQuery } from "@tanstack/react-query";
-import { BotIcon, CheckIcon, ChevronDownIcon, CircleDotIcon, CircleIcon, EllipsisIcon, ListTodoIcon, PencilRulerIcon } from "lucide-react";
+import { CheckIcon, CircleDotIcon, CircleIcon, EllipsisIcon, ListTodoIcon } from "lucide-react";
 import { useId, useState } from "react";
 import { api, call } from "@/api/client";
 import { machinesQuery } from "@/api/queries";
 import type { components } from "@/api/cluster";
-import type { Machine, ThreadDetail } from "@/api/types";
+import type { Machine } from "@/api/types";
 import type { PlanData } from "@/lib/entries";
 import {
   collapsible,
   downloadPlan,
-  type InteractionMode,
   planBody,
   planFile,
   planFilename,
@@ -24,7 +23,6 @@ import {
   type TodoStep,
   workspacePath,
 } from "@/lib/plans";
-import { SHIFT } from "@/lib/shortcuts";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { notify } from "../notices";
@@ -34,43 +32,10 @@ import { Dialog, DialogDescription, DialogFooter, DialogHeader, DialogPanel, Dia
 import { Input } from "../ui/input";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { showCopiedNotice } from "../ui/toast";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { ComposerBanner } from "./composer-banner";
 import { Markdown } from "./markdown";
 
 type BashResult = components["schemas"]["BashResult"];
-
-export const MODE_SHORTCUT = `${SHIFT}Tab`;
-
-/** Plan or Build for the next message (T3 Code's interaction mode toggle); Shift+Tab and `/plan`, `/default` in the composer. */
-export function InteractionModeToggle({ mode, onMode }: { mode: InteractionMode; onMode(mode: InteractionMode): void }) {
-  const plan = mode === "plan";
-  const tip = plan ? "Plan mode: click to return to build mode" : "Build mode: click to enter plan mode";
-  return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <button
-            type="button"
-            aria-pressed={plan}
-            aria-label={tip}
-            onClick={() => onMode(plan ? "build" : "plan")}
-            className={cn(
-              "flex h-7 shrink-0 items-center gap-1.5 rounded-(--control-radius) px-2 text-sm whitespace-nowrap text-muted-foreground hover:bg-accent hover:text-foreground",
-              plan && "text-foreground",
-            )}
-          />
-        }
-      >
-        {plan ? <PencilRulerIcon className="size-3.5" /> : <BotIcon className="size-3.5" />}
-        <span className="sr-only sm:not-sr-only">{plan ? "Plan" : "Build"}</span>
-      </TooltipTrigger>
-      <TooltipPopup side="top">
-        {tip} ({MODE_SHORTCUT})
-      </TooltipPopup>
-    </Tooltip>
-  );
-}
 
 /** The thread's machine a plan saves to: the one the panel shows if it's the thread's, else the first with a workspace. */
 function useSaveTarget(): Machine | undefined {
@@ -289,124 +254,6 @@ export function TasksBanner({ steps }: { steps: readonly TodoStep[] }) {
             </ComposerBanner.Body>
           </ComposerBanner.Scroll>
         )}
-      </ComposerBanner.Root>
-    </ComposerBanner.Attachment>
-  );
-}
-
-type ThreadPlan = NonNullable<ThreadDetail["plan"]>;
-type ThreadTodos = NonNullable<ThreadDetail["todos"]>;
-
-/** The panel's Plan tab: the thread's latest plan, and the task list the agent keeps while it works. */
-export function PlanPanel({ plan, todos }: { plan?: ThreadPlan; todos?: ThreadTodos }) {
-  const p = todos ? progress(todos.steps) : undefined;
-  if (!plan && !todos)
-    return (
-      <div className="flex min-h-0 flex-1 items-center justify-center px-6 text-center text-xs text-muted-foreground">
-        <p>
-          No plan yet. Switch the composer to Plan ({MODE_SHORTCUT}, or send <code>/plan</code>) and ask for one: the agent
-          investigates, then proposes a plan here before it changes anything.
-        </p>
-      </div>
-    );
-  return (
-    <div className="min-h-0 flex-1 space-y-6 overflow-y-auto px-4 py-4">
-      {todos && p && (
-        <section aria-label="Tasks" className="space-y-2">
-          <div className="flex items-center gap-2 text-xs">
-            <ListTodoIcon className="size-3.5 text-muted-foreground" />
-            <span className="font-medium text-foreground">Tasks</span>
-            <span className={cn("ml-auto tabular-nums text-muted-foreground", p.done >= p.total && "text-success-foreground")}>
-              {p.done} of {p.total} complete
-            </span>
-          </div>
-          {todos.explanation && <p className="text-xs text-muted-foreground">{todos.explanation}</p>}
-          <TodoList steps={todos.steps} />
-        </section>
-      )}
-      {plan && (
-        <section aria-label="Plan" className="space-y-3">
-          <div className="flex items-center gap-2">
-            <Badge variant="secondary">Plan</Badge>
-            <h3 className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">{planTitle(plan.markdown) ?? "Proposed plan"}</h3>
-            <PlanActions markdown={plan.markdown} />
-          </div>
-          <Markdown text={planBody(plan.markdown)} />
-        </section>
-      )}
-    </div>
-  );
-}
-
-const pill =
-  "flex h-8 items-center justify-center bg-message-action px-4 text-sm font-medium text-message-action-foreground shadow-xs shadow-message-action/24 transition-colors enabled:cursor-pointer hover:bg-message-action-hover disabled:pointer-events-none disabled:opacity-64";
-
-/**
- * The send button while a plan waits (T3 Code's ComposerPrimaryActions): Refine
- * with feedback typed, else Implement, with Implement in a new thread and
- * Refine (back to the composer) beside it.
- */
-export function PlanFollowUpActions({
-  refine,
-  busy,
-  onSubmit,
-  onImplementInNewThread,
-  onRefine,
-}: {
-  refine: boolean;
-  busy: boolean;
-  onSubmit(): void;
-  onImplementInNewThread(): void;
-  onRefine(): void;
-}) {
-  if (refine)
-    return (
-      <button type="button" className={cn(pill, "rounded-full")} disabled={busy} onPointerDown={(e) => e.preventDefault()} onClick={onSubmit}>
-        {busy ? "Sending..." : "Refine"}
-      </button>
-    );
-  return (
-    <div className="flex items-center">
-      <button type="button" className={cn(pill, "rounded-l-full")} disabled={busy} onPointerDown={(e) => e.preventDefault()} onClick={onSubmit}>
-        {busy ? "Sending..." : "Implement"}
-      </button>
-      <Menu>
-        <MenuTrigger
-          render={
-            <button
-              type="button"
-              aria-label="Implementation actions"
-              disabled={busy}
-              className={cn(pill, "rounded-r-full border-l border-message-action-foreground/20 px-2")}
-            />
-          }
-        >
-          <ChevronDownIcon className="size-3.5" />
-        </MenuTrigger>
-        <MenuPopup align="end" side="top">
-          <MenuItem onClick={onImplementInNewThread}>Implement in a new thread</MenuItem>
-          <MenuItem onClick={onRefine}>Refine the plan</MenuItem>
-        </MenuPopup>
-      </Menu>
-    </div>
-  );
-}
-
-/** "Plan ready" and its title, on top of the composer while the plan waits for you (T3 Code's ComposerPlanFollowUpBanner). */
-export function PlanReadyBanner({ markdown }: { markdown: string }) {
-  const title = planTitle(markdown);
-  return (
-    <ComposerBanner.Attachment>
-      <ComposerBanner.Root>
-        <ComposerBanner.Row>
-          <ComposerBanner.Icon>
-            <PencilRulerIcon />
-          </ComposerBanner.Icon>
-          <ComposerBanner.Content>
-            <span className="shrink-0 font-medium text-muted-foreground">Plan ready</span>
-            {title && <span className="min-w-0 flex-1 truncate text-foreground/85">{title}</span>}
-          </ComposerBanner.Content>
-        </ComposerBanner.Row>
       </ComposerBanner.Root>
     </ComposerBanner.Attachment>
   );

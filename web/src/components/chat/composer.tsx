@@ -35,7 +35,6 @@ import { type Command, detectTrigger, replaceRange, threadMention, threadOfLink,
 import { type DraftFile, draftFiles, type StashEntry, useDrafts } from "@/lib/drafts";
 import { capabilitiesOf, type Effort, hasTraits, type Traits } from "@/lib/traits";
 import { fmt } from "@/lib/inference";
-import { type InteractionMode, modeCommand } from "@/lib/plans";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { notify } from "../notices";
@@ -46,7 +45,6 @@ import { ContextMeter, type ContextUsage } from "./context-meter";
 import { ModelPicker, modelsQuery } from "./model-picker";
 import { NoModelBanner } from "./no-model-banner";
 import { TraitsPicker } from "./traits-picker";
-import { PlanFollowUpActions } from "./plan";
 import { StashBadge, StashMenu } from "./stash-menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
@@ -107,11 +105,6 @@ type Props = {
   history?: readonly string[];
   /** PageUp or PageDown that the composer leaves to the timeline. */
   onPageScroll?(key: PageKey): void;
-  /** Plan or build for the next message (§14.11): Shift+Tab switches it, and so does `/plan` or `/default` sent alone. */
-  interactionMode?: InteractionMode;
-  onInteractionMode?(mode: InteractionMode): void;
-  /** A plan waits for you: with nothing typed the send button implements it, with feedback it refines it (T3 Code's). */
-  planFollowUp?: { onImplement(): Promise<unknown>; onImplementInNewThread(): Promise<unknown> };
   /**
    * What `@` mentions (T3 Code's composer mentions): the project's threads, and
    * the files of the thread's machine, the panel's when it shows one of them.
@@ -240,9 +233,6 @@ export function Composer({
   hero,
   history,
   onPageScroll,
-  interactionMode,
-  onInteractionMode,
-  planFollowUp,
   mentions,
   onNewThread,
 }: Props) {
@@ -301,12 +291,6 @@ export function Composer({
     ...(onModel ? [{ id: "model" as const, description: "Switch response model for this thread" }] : []),
     ...(traits && onTraits && hasTraits(capabilitiesOf(models.data?.data, model))
       ? [{ id: "effort" as const, description: "Change how hard the model thinks, and fast mode" }]
-      : []),
-    ...(onInteractionMode && !editing
-      ? [
-          { id: "plan" as const, description: "Switch this thread into plan mode" },
-          { id: "default" as const, description: "Switch this thread back to normal build mode" },
-        ]
       : []),
     ...(context?.onCompact && !editing
       ? [
@@ -385,59 +369,38 @@ export function Composer({
   const [keepFull, setKeepFull] = useState<string | null>(null);
   const compactTokens = context?.nearlyFull && !running && !editing ? context.usage.used : null;
   const compactsBeforeSend = compactTokens != null && keepFull !== draftKey;
-  const implementing = planFollowUp && !running && !editing && !disabledReason ? planFollowUp : undefined;
-  /** An action of the send button's other than sending: busy while it runs, its failure shown. */
-  const act = async (fn: () => Promise<unknown>) => {
-    if (sending) return;
+  const submit = async (mode: SendMode) => {
+    if (!sendable || sending) return;
+    const tooLong = promptLengthError(text);
+    if (tooLong) {
+      setLengthError(tooLong);
+      return;
+    }
+    const message: Message = {
+      text: text.trim(),
+      attachments: files,
+      mode,
+      model: model ?? undefined,
+      ...(traits?.effort ? { effort: traits.effort } : {}),
+      ...(traits ? { fast: traits.fast } : {}),
+      ...(compactsBeforeSend && mode === "send" ? { compact: true } : {}),
+    };
     setSending(true);
     setError(undefined);
+    setDraft(draftKey, "");
+    setFiles(draftKey, []);
     try {
-      await fn();
+      await onSend(message);
     } catch (e) {
+      // Keep what was typed when it didn't go through.
+      setDraft(draftKey, message.text);
+      setFiles(draftKey, message.attachments);
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setSending(false);
+      input.current?.focus();
     }
   };
-  const submit = async (mode: SendMode) => {
-  const command = onInteractionMode && !editing && files.length === 0 ? modeCommand(text) : null;
-  if (command) {
-    onInteractionMode!(command);
-    setDraft(draftKey, "");
-    return;
-  }
-  if (!sendable && implementing) return void act(implementing.onImplement);
-  if (!sendable || sending) return;
-  const tooLong = promptLengthError(text);
-  if (tooLong) {
-    setLengthError(tooLong);
-    return;
-  }
-  const message: Message = {
-    text: text.trim(),
-    attachments: files,
-    mode,
-    model: model ?? undefined,
-    ...(traits?.effort ? { effort: traits.effort } : {}),
-    ...(traits ? { fast: traits.fast } : {}),
-    ...(compactsBeforeSend && mode === "send" ? { compact: true } : {}),
-  };
-  setSending(true);
-  setError(undefined);
-  setDraft(draftKey, "");
-  setFiles(draftKey, []);
-  try {
-    await onSend(message);
-  } catch (e) {
-    // Keep what was typed when it didn't go through.
-    setDraft(draftKey, message.text);
-    setFiles(draftKey, message.attachments);
-    setError(e instanceof Error ? e.message : String(e));
-  } finally {
-    setSending(false);
-    input.current?.focus();
-  }
-};
 
   const add = async (list: FileList | File[]) => {
     const refused = await attachFiles(draftKey, list);
@@ -497,8 +460,7 @@ export function Composer({
       replace(next.text, next.cursor);
       if (item.command === "model") return setModelOpen(true);
       if (item.command === "effort") return setTraitsOpen(true);
-      if (item.command === "plan" || item.command === "default") onInteractionMode?.(item.command === "plan" ? "plan" : "build");
-      else if (item.command === "compact") context?.onCompact?.();
+      if (item.command === "compact") context?.onCompact?.();
       else if (item.command === "new") return onNewThread?.();
       input.current?.focus();
       return;
@@ -735,9 +697,7 @@ export function Composer({
                     ? followUp === "steer"
                       ? `Steer the agent, or ${isMac ? "⌘" : "Ctrl"}↵ to queue…`
                       : `Queue a message for after this run, or ${isMac ? "⌘" : "Ctrl"}↵ to steer…`
-                    : implementing
-                      ? "Add feedback to refine the plan, or leave this blank to implement it"
-                      : "Ask anything…")
+                    : "Ask anything…")
               }
               aria-autocomplete="list"
               aria-controls={menuTrigger && !stashOpen && menu.items.length > 0 ? listId : undefined}
@@ -769,12 +729,6 @@ export function Composer({
                 }
                 if ((e.key === "ArrowUp" || e.key === "ArrowDown") && recall(e, e.key === "ArrowUp" ? "backward" : "forward")) {
                   e.preventDefault();
-                  return;
-                }
-                // T3 Code's interaction mode toggle.
-                if (e.key === "Tab" && e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && onInteractionMode) {
-                  e.preventDefault();
-                  onInteractionMode(interactionMode === "plan" ? "build" : "plan");
                   return;
                 }
                 if (listEdit(e)) {
@@ -863,15 +817,7 @@ export function Composer({
                     </TooltipPopup>
                   </Tooltip>
                 )}
-                {implementing ? (
-                  <PlanFollowUpActions
-                    refine={sendable}
-                    busy={sending}
-                    onSubmit={() => void submit("send")}
-                    onImplementInNewThread={() => void act(implementing.onImplementInNewThread)}
-                    onRefine={() => input.current?.focus()}
-                  />
-                ) : running && !sendable && onStop && !editing ? (
+                {running && !sendable && onStop && !editing ? (
                   <Tooltip>
                     <TooltipTrigger
                       render={

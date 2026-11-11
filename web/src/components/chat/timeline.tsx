@@ -435,7 +435,7 @@ function AnsweredQuestion({ question: q }: { question: QuestionData }) {
   );
 }
 
-/** The agent's task list changed (T3 Code's "Plan updated" row): how far along it is; open, the steps. */
+/** The agent's task list changed (T3 Code's task list row): how far along it is; open, the steps. */
 function TodosUpdated({ todos }: { todos: TodosData }) {
   const [open, setOpen] = useState(false);
   const p = progress(todos.steps);
@@ -445,7 +445,7 @@ function TodosUpdated({ todos }: { todos: TodosData }) {
       icon={<ListTodoIcon className="size-4 text-icon-muted" />}
       label={
         <span className="flex min-w-0 items-baseline gap-2">
-          <span className="shrink-0">Plan updated</span>
+          <span className="shrink-0">Tasks updated</span>
           <span className="min-w-0 truncate text-muted-foreground">
             {p.done} of {p.total} complete{todos.explanation ? ` · ${todos.explanation}` : ""}
           </span>

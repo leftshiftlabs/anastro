@@ -831,8 +831,6 @@ test("/model opens the model picker, /effort the traits, /compact compacts and /
   expect(within(list).getAllByRole("option").map((o) => /^\/[a-z]+/.exec(o.textContent ?? "")?.[0])).toEqual([
     "/model",
     "/effort",
-    "/plan",
-    "/default",
     "/compact",
     "/new",
   ]);
