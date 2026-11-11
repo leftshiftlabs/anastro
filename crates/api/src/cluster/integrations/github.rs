@@ -1083,11 +1083,44 @@ async fn user_access(
     owner: &str,
     name: &str,
 ) -> Result<Option<gh::RepoPermissions>, ApiError> {
-    let forbidden = |m: &str| ApiError::new(StatusCode::FORBIDDEN, m);
-    let Some(row) = store::github_user(db, user).await? else {
-        return Err(forbidden(
+    let Some(token) = fresh_user_token(i, db, app, user).await? else {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
             "this cluster checks your own GitHub access before minting: link your GitHub account",
         ));
+    };
+    i.github()?
+        .api
+        .repo_permissions(&token, owner, name)
+        .await
+        .map_err(github_error)
+}
+
+/// A user's own GitHub token and login, refreshed if it expired; None when
+/// they haven't linked an account.
+pub(super) async fn user_token_and_login(
+    i: &Integrations,
+    db: &Db,
+    app: &LoadedApp,
+    user: Uuid,
+) -> Result<Option<(String, String)>, ApiError> {
+    let Some(row) = store::github_user(db, user).await? else {
+        return Ok(None);
+    };
+    Ok(fresh_user_token(i, db, app, user)
+        .await?
+        .map(|t| (t, row.login)))
+}
+
+async fn fresh_user_token(
+    i: &Integrations,
+    db: &Db,
+    app: &LoadedApp,
+    user: Uuid,
+) -> Result<Option<String>, ApiError> {
+    let forbidden = |m: &str| ApiError::new(StatusCode::FORBIDDEN, m);
+    let Some(row) = store::github_user(db, user).await? else {
+        return Ok(None);
     };
     let api = &i.github()?.api;
     let mut token: UserToken = i.open(&user_context(user), &row.wrapped_dek, &row.ciphertext)?;
@@ -1110,9 +1143,7 @@ async fn user_access(
             .map_err(|_| forbidden("your GitHub link expired: link your GitHub account again"))?;
         store::update_github_token(db, user, &i.seal(&user_context(user), &token)).await?;
     }
-    api.repo_permissions(&token.access_token, owner, name)
-        .await
-        .map_err(github_error)
+    Ok(Some(token.access_token))
 }
 
 /// An installation token for the machine, for one repository of its project

@@ -6,6 +6,7 @@ pub mod integrations;
 pub mod machines;
 pub mod mcp;
 pub mod orgs;
+pub mod pull_requests;
 pub mod sessions;
 pub mod storage;
 pub mod threads;

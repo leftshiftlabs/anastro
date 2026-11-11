@@ -4,6 +4,10 @@
 permit (principal, action == Action::"abort_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("act_on_pull_request:project:editor")
+permit (principal, action == Action::"act_on_pull_request", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("add_mcp_server:org:admin")
 permit (principal, action == Action::"add_mcp_server", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
@@ -322,6 +326,14 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"get_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
+@id("get_thread_pull_request:project:viewer")
+permit (principal, action == Action::"get_thread_pull_request", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
+@id("get_thread_pull_request:thread:project:viewer")
+permit (principal is Thread, action == Action::"get_thread_pull_request", resource)
+when { resource has project_viewer && principal in resource.project_viewer };
+
 @id("github_setup:public")
 permit (principal, action == Action::"github_setup", resource);
 
@@ -371,6 +383,14 @@ when { principal is User || principal is ServiceAccount };
 @id("link_inference_account:authenticated")
 permit (principal, action == Action::"link_inference_account", resource)
 when { principal is User || principal is ServiceAccount };
+
+@id("link_thread_pull_request:project:editor")
+permit (principal, action == Action::"link_thread_pull_request", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("link_thread_pull_request:thread:project:editor")
+permit (principal is Thread, action == Action::"link_thread_pull_request", resource)
+when { resource has project_editor && principal in resource.project_editor };
 
 @id("list_all_orgs:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"list_all_orgs", resource);
@@ -471,6 +491,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"list_projects", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("list_pull_request_files:project:viewer")
+permit (principal, action == Action::"list_pull_request_files", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
 @id("list_secret_approvals:project:editor")
 permit (principal, action == Action::"list_secret_approvals", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -502,6 +526,14 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("list_thread_mcp_tools:thread:project:editor")
 permit (principal is Thread, action == Action::"list_thread_mcp_tools", resource)
 when { resource has project_editor && principal in resource.project_editor };
+
+@id("list_thread_pull_requests:project:viewer")
+permit (principal, action == Action::"list_thread_pull_requests", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
+@id("list_thread_pull_requests:thread:project:viewer")
+permit (principal is Thread, action == Action::"list_thread_pull_requests", resource)
+when { resource has project_viewer && principal in resource.project_viewer };
 
 @id("list_threads:project:viewer")
 permit (principal, action == Action::"list_threads", resource)
@@ -552,6 +584,14 @@ when { resource has project_editor && principal in resource.project_editor };
 @id("oidc_callback:public")
 permit (principal, action == Action::"oidc_callback", resource);
 
+@id("open_thread_pull_request:project:editor")
+permit (principal, action == Action::"open_thread_pull_request", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("open_thread_pull_request:thread:project:editor")
+permit (principal is Thread, action == Action::"open_thread_pull_request", resource)
+when { resource has project_editor && principal in resource.project_editor };
+
 @id("operator_recovery:public")
 permit (principal, action == Action::"operator_recovery", resource);
 
@@ -566,6 +606,14 @@ when { (principal is User || principal is ServiceAccount) && resource has org_ad
 @id("put_git_settings:org:admin")
 permit (principal, action == Action::"put_git_settings", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
+
+@id("put_pull_request_guide:project:editor")
+permit (principal, action == Action::"put_pull_request_guide", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("put_pull_request_guide:thread:project:editor")
+permit (principal is Thread, action == Action::"put_pull_request_guide", resource)
+when { resource has project_editor && principal in resource.project_editor };
 
 @id("put_secret_settings:project:owner")
 permit (principal, action == Action::"put_secret_settings", resource)
@@ -694,6 +742,10 @@ when { (principal is User || principal is ServiceAccount) && resource has org_ad
 permit (principal, action == Action::"set_project_member", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
+@id("set_pull_request_file_viewed:project:viewer")
+permit (principal, action == Action::"set_pull_request_file_viewed", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
 @id("sign_out:public")
 permit (principal, action == Action::"sign_out", resource);
 
@@ -762,6 +814,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"steer_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("submit_pull_request_review:project:editor")
+permit (principal, action == Action::"submit_pull_request_review", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("take_over_thread:project:editor")
 permit (principal, action == Action::"take_over_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -808,6 +864,10 @@ when { principal is User || principal is ServiceAccount };
 @id("unlink_oidc_identity:authenticated")
 permit (principal, action == Action::"unlink_oidc_identity", resource)
 when { principal is User || principal is ServiceAccount };
+
+@id("unlink_thread_pull_request:project:editor")
+permit (principal, action == Action::"unlink_thread_pull_request", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 @id("update_inference_account:authenticated")
 permit (principal, action == Action::"update_inference_account", resource)

@@ -13,6 +13,7 @@ pub mod oidc;
 pub mod orgs;
 pub mod passkeys;
 mod pause;
+pub mod pull_requests;
 pub mod sessions;
 pub mod threads;
 

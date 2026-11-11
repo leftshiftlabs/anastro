@@ -2827,6 +2827,168 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/threads/{id}/pull-requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The thread's pull requests, newest link first, each as GitHub has it now. */
+        get: operations["list_thread_pull_requests"];
+        put?: never;
+        /**
+         * Link a pull request to the thread by its URL (or `owner/name#12`, or
+         *     `#12` when the project has one repository). It must be in one of the
+         *     project's repositories. A thread's own token links it as the agent's.
+         */
+        post: operations["link_thread_pull_request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/pull-requests/open": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Open a pull request from a pushed branch, as the acting-as user by their
+         *     linked account or as the app, and link it to the thread as opened from it.
+         */
+        post: operations["open_thread_pull_request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/pull-requests/{owner}/{name}/{number}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * A pull request in one of the thread's project's repositories: summary,
+         *     checks and timeline (commits, reviews, comments), and who acting on it
+         *     from here would be on GitHub.
+         */
+        get: operations["get_thread_pull_request"];
+        put?: never;
+        post?: never;
+        /** Take a pull request off the thread; it stays as it is on GitHub. */
+        delete: operations["unlink_thread_pull_request"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/pull-requests/{owner}/{name}/{number}/actions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Merge, close, reopen, or mark ready for review. */
+        post: operations["act_on_pull_request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/pull-requests/{owner}/{name}/{number}/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Its files with their patches, and, with your linked GitHub account,
+         *     which you've viewed.
+         */
+        get: operations["list_pull_request_files"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/pull-requests/{owner}/{name}/{number}/guide": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * The agent's review guide for one of the thread's pull requests (the Guide
+         *     tab), replacing any it wrote before; the pull request is linked as the
+         *     agent's if it wasn't.
+         */
+        put: operations["put_pull_request_guide"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/pull-requests/{owner}/{name}/{number}/reviews": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Review it: comment, approve or request changes, as you on GitHub (or the
+         *     app, which can't approve its own pull requests).
+         */
+        post: operations["submit_pull_request_review"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/pull-requests/{owner}/{name}/{number}/viewed": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Tick a file viewed, or not: GitHub keeps that per person, so it takes
+         *     your linked GitHub account.
+         */
+        put: operations["set_pull_request_file_viewed"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/threads/{id}/questions/{question}": {
         parameters: {
             query?: never;
@@ -3086,6 +3248,8 @@ export interface components {
     schemas: {
         /** @enum {string} */
         AccountStatus: "active" | "needs_reauth" | "limited" | "not_eligible" | "revoked";
+        /** @enum {string} */
+        ActingKind: "user" | "app";
         /** @description `POST /v1/orgs/{org}/mcp-servers`. */
         AddMcpServer: {
             /**
@@ -3344,6 +3508,8 @@ export interface components {
             server: string;
             tool: string;
         };
+        /** @enum {string} */
+        CheckState: "pending" | "success" | "failure" | "neutral" | "skipped";
         /** @description `POST /v1/machines/{id}/checkpoint` (§13.11, §14.3). */
         Checkpoint: {
             /** @description The head before it; null for the workspace's first snapshot. */
@@ -3351,6 +3517,11 @@ export interface components {
             /** @description The new head snapshot; the same as `fs_before` when nothing changed. */
             fs_id: string;
         };
+        /**
+         * @description All of its checks together: failing if any failed, pending if any still runs.
+         * @enum {string}
+         */
+        ChecksState: "pending" | "success" | "failure";
         /** @enum {string} */
         CommitSigning: "verified" | "unsigned";
         /** @description `POST /v1/threads/{id}/compact` (§14.6). */
@@ -3787,6 +3958,19 @@ export interface components {
              */
             trailers: string[];
         };
+        /**
+         * @description Who GitHub sees acting when you review, merge or close from Anastro:
+         *     you, by your linked account, or the app's bot.
+         */
+        GithubActingAs: {
+            /** @description Whether you may act on this repository's pull requests from here. */
+            can_act: boolean;
+            kind: components["schemas"]["ActingKind"];
+            /** @description Your GitHub login, or `<slug>[bot]`. */
+            login: string;
+            /** @description Why not, when you can't. */
+            reason?: string | null;
+        };
         /** @description The cluster's GitHub App (§19.1). */
         GithubApp: {
             /** Format: int64 */
@@ -3830,6 +4014,17 @@ export interface components {
             /** Format: date-time */
             linked_at: string;
             login: string;
+        };
+        /** @description One stop in a review guide: a place in the change, and what to see there. */
+        GuideStop: {
+            /** Format: int64 */
+            end_line?: number | null;
+            /** @description Markdown. */
+            note: string;
+            path?: string | null;
+            /** Format: int64 */
+            start_line?: number | null;
+            title: string;
         };
         Health: {
             database: components["schemas"]["ComponentStatus"];
@@ -4081,6 +4276,16 @@ export interface components {
             /** @enum {string} */
             state: "pending";
         };
+        /** @description `POST /v1/threads/{id}/pull-requests`: link one. */
+        LinkPullRequest: {
+            /** @description Its URL, `owner/name#12`, or `#12` when the project has one repository. */
+            url: string;
+        };
+        /**
+         * @description How a pull request came to belong to the thread.
+         * @enum {string}
+         */
+        LinkSource: "manual" | "agent" | "created";
         LinkUser: {
             code: string;
             state: string;
@@ -4337,6 +4542,8 @@ export interface components {
             /** Format: uuid */
             user_id: string;
         };
+        /** @enum {string} */
+        MergeMethod: "merge" | "squash" | "rebase";
         Model: {
             /**
              * Format: uuid
@@ -4465,6 +4672,18 @@ export interface components {
             id: string;
             name: string;
         };
+        /** @description `POST /v1/threads/{id}/pull-requests/open`: the agent opens one. */
+        OpenPullRequest: {
+            /** @description Where they go; default: the repository's default branch, `main`. */
+            base?: string | null;
+            body?: string;
+            draft?: boolean;
+            /** @description The branch with the changes, pushed already. */
+            head: string;
+            /** @description `owner/name`; may be left out when the project has one repository. */
+            repo?: string | null;
+            title: string;
+        };
         /**
          * @description A recovery link for a cluster admin, asked for with the operator
          *     bundle's recovery key (`anastroctl recover`, §18.3).
@@ -4575,6 +4794,125 @@ export interface components {
             needed: components["schemas"]["SecretNeed"][];
             settings: components["schemas"]["SecretSettings"];
         };
+        /** @description What GitHub did, and as whom. */
+        PullRequestActed: {
+            acting_as: components["schemas"]["GithubActingAs"];
+        };
+        /** @enum {string} */
+        PullRequestAction: "merge" | "close" | "reopen" | "ready";
+        PullRequestActionRequest: {
+            action: components["schemas"]["PullRequestAction"];
+            /** @description For `merge`: only while the head is still this commit. */
+            head_sha?: string | null;
+            merge_method?: components["schemas"]["MergeMethod"] | null;
+        };
+        PullRequestActor: {
+            avatar_url?: string | null;
+            bot?: boolean;
+            login: string;
+        };
+        PullRequestCheck: {
+            description?: string | null;
+            name: string;
+            state: components["schemas"]["CheckState"];
+            url?: string | null;
+        };
+        PullRequestDetail: {
+            acting_as: components["schemas"]["GithubActingAs"];
+            /** Format: int64 */
+            additions: number;
+            author?: components["schemas"]["PullRequestActor"] | null;
+            base_branch: string;
+            /** @description Markdown. */
+            body?: string;
+            /** Format: int64 */
+            changed_files: number;
+            checks: components["schemas"]["PullRequestCheck"][];
+            checks_state?: components["schemas"]["ChecksState"] | null;
+            /** Format: date-time */
+            closed_at?: string | null;
+            /** Format: int64 */
+            comments: number;
+            /** Format: int64 */
+            commits: number;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: int64 */
+            deletions: number;
+            draft: boolean;
+            guide?: components["schemas"]["PullRequestGuide"] | null;
+            head_branch: string;
+            head_sha: string;
+            /** @description The methods the repository allows. */
+            merge_methods: components["schemas"]["MergeMethod"][];
+            /** @description Whether it merges cleanly; unknown while GitHub works it out. */
+            mergeable?: boolean | null;
+            /** @description GitHub's word for it: `clean`, `blocked`, `behind`, `dirty`, `unstable`, … */
+            mergeable_state?: string | null;
+            /** Format: date-time */
+            merged_at?: string | null;
+            merged_by?: components["schemas"]["PullRequestActor"] | null;
+            /** Format: int64 */
+            number: number;
+            repo: string;
+            source?: components["schemas"]["LinkSource"] | null;
+            state: components["schemas"]["PullRequestState"];
+            timeline: components["schemas"]["TimelineItem"][];
+            title: string;
+            /** Format: date-time */
+            updated_at: string;
+            url: string;
+        };
+        PullRequestFile: {
+            /** Format: int64 */
+            additions: number;
+            /** Format: int64 */
+            deletions: number;
+            /** @description Its hunks; missing for binary files and very large diffs. */
+            patch?: string | null;
+            path: string;
+            previous_path?: string | null;
+            /** @description `added`, `removed`, `modified`, `renamed`, `copied`, `changed`. */
+            status: string;
+            viewed?: components["schemas"]["ViewedState"] | null;
+        };
+        PullRequestFiles: {
+            files: components["schemas"]["PullRequestFile"][];
+            /**
+             * @description Files can be marked viewed: GitHub keeps that per person, so it takes
+             *     a linked GitHub account.
+             */
+            viewed_available: boolean;
+        };
+        /** @description The agent's tour of the change, in reading order, for the head it read. */
+        PullRequestGuide: {
+            head_sha?: string | null;
+            stops: components["schemas"]["GuideStop"][];
+            /** @description Markdown: what the change does, and what only a maintainer can decide. */
+            summary: string;
+            /** Format: date-time */
+            written_at?: string | null;
+        };
+        /** @enum {string} */
+        PullRequestState: "open" | "closed" | "merged";
+        /** @description What a list row shows of a pull request, read from GitHub now. */
+        PullRequestSummary: {
+            /** Format: int64 */
+            additions: number;
+            author?: components["schemas"]["PullRequestActor"] | null;
+            base_branch: string;
+            /** Format: int64 */
+            changed_files: number;
+            checks?: components["schemas"]["ChecksState"] | null;
+            /** Format: int64 */
+            deletions: number;
+            draft: boolean;
+            head_branch: string;
+            state: components["schemas"]["PullRequestState"];
+            title: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
         /**
          * @description What the agent asks a person with `user_ask` (§14.6): one to four
          *     questions, each with options, answered together.
@@ -4682,6 +5020,8 @@ export interface components {
             /** @description A snapshot in the machine's history. */
             fs_id: string;
         };
+        /** @enum {string} */
+        ReviewVerdict: "comment" | "approve" | "request_changes";
         Rollback: {
             /**
              * Format: int64
@@ -4825,6 +5165,10 @@ export interface components {
              */
             token: string;
         };
+        SetFileViewed: {
+            path: string;
+            viewed: boolean;
+        };
         SetOrgRole: {
             role: components["schemas"]["OrgRole"];
         };
@@ -4899,6 +5243,11 @@ export interface components {
         };
         /** @enum {string} */
         SteerMode: "next_round" | "interrupt" | "queue";
+        SubmitReview: {
+            /** @description Markdown; required to comment. */
+            body?: string;
+            verdict: components["schemas"]["ReviewVerdict"];
+        };
         Submitted: {
             /** Format: int64 */
             submission_id: number;
@@ -5066,6 +5415,28 @@ export interface components {
             tools: components["schemas"]["McpTool"][];
             unavailable: components["schemas"]["McpUnavailable"][];
         };
+        ThreadPullRequest: {
+            error?: string | null;
+            /** Format: date-time */
+            linked_at: string;
+            /** Format: uuid */
+            linked_by?: string | null;
+            /** Format: int64 */
+            number: number;
+            /** @description `owner/name`, lowercase. */
+            repo: string;
+            source: components["schemas"]["LinkSource"];
+            summary?: components["schemas"]["PullRequestSummary"] | null;
+            url: string;
+        };
+        ThreadPullRequests: {
+            pull_requests: components["schemas"]["ThreadPullRequest"][];
+            /**
+             * Format: date-time
+             * @description When they were read from GitHub.
+             */
+            synced_at: string;
+        };
         /** @enum {string} */
         ThreadStatus: "starting" | "idle" | "running" | "waiting" | "failed" | "archived";
         ThreadToken: {
@@ -5086,6 +5457,28 @@ export interface components {
             /** Format: int64 */
             requests: number;
         };
+        /** @description One thing in its timeline, oldest first. */
+        TimelineItem: {
+            /** Format: date-time */
+            at: string;
+            author?: components["schemas"]["PullRequestActor"] | null;
+            /** @description Markdown; a commit's message. */
+            body?: string;
+            diff_hunk?: string | null;
+            /** @description GitHub's ID (a commit's SHA). */
+            id: string;
+            /** @description The comment a line comment answers. */
+            in_reply_to?: string | null;
+            kind: components["schemas"]["TimelineKind"];
+            /** Format: int64 */
+            line?: number | null;
+            path?: string | null;
+            /** @description A review's verdict: `approved`, `changes_requested`, `commented`, `dismissed`. */
+            state?: string | null;
+            url?: string | null;
+        };
+        /** @enum {string} */
+        TimelineKind: "commit" | "review" | "comment" | "review_comment";
         /** @enum {string} */
         TodoStatus: "pending" | "in_progress" | "completed";
         TodoStep: {
@@ -5191,6 +5584,8 @@ export interface components {
             git_sha?: string | null;
             version: string;
         };
+        /** @enum {string} */
+        ViewedState: "viewed" | "unviewed" | "dismissed";
         /** @enum {string} */
         WaitingOn: "approval" | "question";
         WebLogin: {
@@ -11677,6 +12072,405 @@ export interface operations {
             };
             /** @description Too many attachments, or one of a type the model can't take */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_thread_pull_requests: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadPullRequests"];
+                };
+            };
+            /** @description The cluster has no GitHub App */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description GitHub isn't enabled */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    link_thread_pull_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LinkPullRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadPullRequest"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    open_thread_pull_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OpenPullRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadPullRequest"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_thread_pull_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                owner: string;
+                name: string;
+                number: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PullRequestDetail"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    unlink_thread_pull_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                owner: string;
+                name: string;
+                number: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    act_on_pull_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                owner: string;
+                name: string;
+                number: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PullRequestActionRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PullRequestActed"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Its head moved */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_pull_request_files: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                owner: string;
+                name: string;
+                number: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PullRequestFiles"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    put_pull_request_guide: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                owner: string;
+                name: string;
+                number: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PullRequestGuide"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PullRequestGuide"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    submit_pull_request_review: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                owner: string;
+                name: string;
+                number: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SubmitReview"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PullRequestActed"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    set_pull_request_file_viewed: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                owner: string;
+                name: string;
+                number: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetFileViewed"];
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No linked GitHub account */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -960,3 +960,391 @@ async fn secrets_from_1password(pool: PgPool) {
     assert!(s["secrets"].as_array().unwrap().is_empty());
     assert_eq!(c.events("secrets.connection_removed").await, 1);
 }
+
+impl Cluster {
+    /// A thread in the project acting as bob, and its token.
+    async fn thread(&self) -> (Uuid, String) {
+        let db = Db::from(self.pool.clone());
+        let t = anastro_db::threads::create(
+            &db,
+            anastro_db::threads::NewThread {
+                project_id: self.project,
+                title: "t",
+                user: self.bob.0,
+                access: "supervised",
+                model: None,
+                forked_from: None,
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+        let (token, _) = anastro_db::threads::mint_token(&db, t)
+            .await
+            .unwrap()
+            .unwrap();
+        (t, token)
+    }
+
+    async fn as_thread(
+        &self,
+        method: Method,
+        path: &str,
+        token: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {token}"));
+        if body.is_some() {
+            req = req.header("content-type", "application/json");
+        }
+        let req = req
+            .body(body.map_or(Body::empty(), |b| Body::from(b.to_string())))
+            .unwrap();
+        let res = self.api.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn link_bob(&self) {
+        let a = self
+            .ok(
+                Method::POST,
+                "/v1/integrations/github/user/authorize",
+                self.bob.1,
+                Some(json!({})),
+            )
+            .await;
+        self.ok(
+            Method::POST,
+            "/v1/integrations/github/user",
+            self.bob.1,
+            Some(json!({ "code": "user-code", "state": a["state"] })),
+        )
+        .await;
+    }
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_threads_pull_requests(pool: PgPool) {
+    let mut c = Cluster::new(pool).await;
+    let (t, token) = c.thread().await;
+    let prs = format!("/v1/threads/{t}/pull-requests");
+
+    // Without GitHub on the cluster, or without its app, the tab can say so.
+    let on = c.state.clone();
+    let mut no_github = c.state.clone();
+    no_github.integrations = Some(Arc::new(Integrations::new(Kek::generate(PURPOSE))));
+    c.api = app(no_github, ServeOptions { ui_dir: None });
+    let (status, e) = c.call(Method::GET, &prs, c.bob.1, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{e}");
+    assert!(
+        e["detail"]
+            .as_str()
+            .unwrap()
+            .contains("[integrations.github]")
+    );
+    c.api = app(on, ServeOptions { ui_dir: None });
+    let (status, _) = c.call(Method::GET, &prs, c.bob.1, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "no app yet");
+
+    c.app_installed().await;
+    c.ok(
+        Method::POST,
+        &format!("/v1/projects/{}/repos", c.project),
+        c.alice,
+        Some(json!({ "repo": "acme/api", "write": true })),
+    )
+    .await;
+    c.github
+        .pull("acme/api", 12, "Fix the thing", "anastro/fix", "dave-gh");
+    c.github.pull("acme/web", 3, "Elsewhere", "x", "dave-gh");
+    assert_eq!(
+        c.ok(Method::GET, &prs, c.carol, None).await["pull_requests"],
+        json!([])
+    );
+
+    // People link pull requests in the project's repositories; viewers can't.
+    let link = |r: &str| Some(json!({ "url": r }));
+    let (status, _) = c
+        .call(Method::POST, &prs, c.carol, link("acme/api#12"))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let row = c
+        .ok(
+            Method::POST,
+            &prs,
+            c.bob.1,
+            link("https://github.com/acme/api/pull/12"),
+        )
+        .await;
+    assert_eq!(row["source"], "manual");
+    assert_eq!(row["summary"]["title"], "Fix the thing");
+    assert_eq!(row["summary"]["checks"], "pending");
+    assert_eq!(row["linked_by"], json!(c.bob.0));
+    c.ok(Method::POST, &prs, c.bob.1, link("#12")).await;
+    for (r, want) in [
+        ("acme/web#3", StatusCode::NOT_FOUND),
+        ("acme/api#99", StatusCode::NOT_FOUND),
+        (
+            "https://github.com/acme/api/issues/12",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(
+            c.call(Method::POST, &prs, c.bob.1, link(r)).await.0,
+            want,
+            "{r}"
+        );
+    }
+    assert_eq!(c.events("thread.pull_request_linked").await, 1);
+    let list = c.ok(Method::GET, &prs, c.carol, None).await;
+    assert_eq!(list["pull_requests"].as_array().unwrap().len(), 1);
+    assert_eq!(list["pull_requests"][0]["summary"]["state"], "open");
+
+    // The detail: summary, checks, the timeline in order, and who'd act.
+    let pr = format!("{prs}/acme/api/12");
+    let d = c.ok(Method::GET, &pr, c.carol, None).await;
+    assert_eq!(d["acting_as"]["can_act"], false);
+    let d = c.ok(Method::GET, &pr, c.bob.1, None).await;
+    assert_eq!(d["acting_as"]["kind"], "app");
+    assert_eq!(d["acting_as"]["login"], "anastro-test[bot]");
+    assert_eq!(d["acting_as"]["can_act"], true);
+    assert_eq!(d["source"], "manual");
+    assert_eq!(d["merge_methods"], json!(["squash", "rebase"]));
+    assert_eq!(d["checks_state"], "pending");
+    assert_eq!(d["checks"].as_array().unwrap().len(), 2);
+    let kinds: Vec<&str> = d["timeline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["commit", "review", "review_comment", "comment"]);
+    assert_eq!(d["timeline"][2]["path"], "src/lib.rs");
+    let files = c
+        .ok(Method::GET, &format!("{pr}/files"), c.bob.1, None)
+        .await;
+    assert_eq!(files["files"][0]["path"], "src/lib.rs");
+    assert!(
+        files["files"][0]["patch"]
+            .as_str()
+            .unwrap()
+            .starts_with("@@")
+    );
+    assert_eq!(files["viewed_available"], false);
+    let viewed = json!({ "path": "src/lib.rs", "viewed": true });
+    let (status, _) = c
+        .call(
+            Method::PUT,
+            &format!("{pr}/viewed"),
+            c.bob.1,
+            Some(viewed.clone()),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "GitHub keeps viewed per person"
+    );
+
+    // Without a linked account, actions are the app's, and audited as bob's.
+    let reviews = format!("{pr}/reviews");
+    let approve = Some(json!({ "verdict": "approve" }));
+    let (status, _) = c
+        .call(Method::POST, &reviews, c.carol, approve.clone())
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let acted = c.ok(Method::POST, &reviews, c.bob.1, approve).await;
+    assert_eq!(acted["acting_as"]["login"], "anastro-test[bot]");
+    let (status, _) = c
+        .call(
+            Method::POST,
+            &reviews,
+            c.bob.1,
+            Some(json!({ "verdict": "comment" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a comment says something");
+    let actions = format!("{pr}/actions");
+    let (status, _) = c
+        .call(
+            Method::POST,
+            &actions,
+            c.bob.1,
+            Some(json!({ "action": "merge", "head_sha": "f".repeat(40) })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "the head moved");
+    let (status, _) = c
+        .call(
+            Method::POST,
+            &actions,
+            c.bob.1,
+            Some(json!({ "action": "ready" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "not a draft");
+    c.ok(
+        Method::POST,
+        &actions,
+        c.bob.1,
+        Some(json!({ "action": "merge", "merge_method": "squash", "head_sha": d["head_sha"] })),
+    )
+    .await;
+    let done = c.github.acted();
+    assert_eq!(
+        done.iter()
+            .map(|a| (a.by.as_str(), a.action.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("anastro-test[bot]", "review"),
+            ("anastro-test[bot]", "merge")
+        ]
+    );
+    assert_eq!(done[1].body["merge_method"], "squash");
+    assert_eq!(c.events("github.pull_request_action").await, 2);
+    let d = c.ok(Method::GET, &pr, c.carol, None).await;
+    assert_eq!(d["state"], "merged");
+    assert_eq!(d["merged_by"]["login"], "anastro-test[bot]");
+    let (status, _) = c
+        .call(
+            Method::POST,
+            &actions,
+            c.bob.1,
+            Some(json!({ "action": "close" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "merged already");
+
+    // With a linked account, bob acts as himself, and files viewed are his.
+    c.link_bob().await;
+    c.github
+        .state
+        .lock()
+        .unwrap()
+        .user_access
+        .insert("acme/api".into(), (true, true));
+    c.github
+        .pull("acme/api", 20, "Second", "anastro/second", "dave-gh");
+    let pr = format!("{prs}/acme/api/20");
+    let d = c.ok(Method::GET, &pr, c.bob.1, None).await;
+    assert_eq!(d["acting_as"]["kind"], "user");
+    assert_eq!(d["acting_as"]["login"], "alice-gh");
+    assert_eq!(d["source"], Value::Null, "not the thread's");
+    c.ok(Method::PUT, &format!("{pr}/viewed"), c.bob.1, Some(viewed))
+        .await;
+    let files = c
+        .ok(Method::GET, &format!("{pr}/files"), c.bob.1, None)
+        .await;
+    assert_eq!(files["viewed_available"], true);
+    assert_eq!(files["files"][0]["viewed"], "viewed");
+    c.ok(
+        Method::POST,
+        &format!("{pr}/reviews"),
+        c.bob.1,
+        Some(json!({ "verdict": "request_changes", "body": "Please split it." })),
+    )
+    .await;
+    for action in ["close", "reopen"] {
+        c.ok(
+            Method::POST,
+            &format!("{pr}/actions"),
+            c.bob.1,
+            Some(json!({ "action": action })),
+        )
+        .await;
+    }
+    let done = c.github.acted();
+    assert_eq!(
+        done[2..]
+            .iter()
+            .map(|a| (a.by.as_str(), a.action.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("alice-gh", "review"),
+            ("alice-gh", "close"),
+            ("alice-gh", "reopen")
+        ]
+    );
+
+    // The agent opens one (as its acting-as user), links one, and guides.
+    let (status, opened) = c
+        .as_thread(
+            Method::POST,
+            &format!("{prs}/open"),
+            &token,
+            Some(json!({ "head": "anastro/t", "title": "From the thread", "draft": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    assert_eq!(opened["source"], "created");
+    assert_eq!(opened["number"], 21);
+    assert_eq!(opened["summary"]["draft"], true);
+    assert_eq!(c.github.acted().last().unwrap().by, "alice-gh");
+    let (status, row) = c
+        .as_thread(Method::POST, &prs, &token, link("acme/api#20"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["source"], "agent");
+    let guide = json!({
+        "summary": "Read the core first.",
+        "stops": [{ "title": "The fix", "path": "src/lib.rs", "start_line": 1, "end_line": 3, "note": "Calls b." }],
+    });
+    let (status, g) = c
+        .as_thread(
+            Method::PUT,
+            &format!("{prs}/acme/api/21/guide"),
+            &token,
+            Some(guide),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{g}");
+    let d = c
+        .ok(Method::GET, &format!("{prs}/acme/api/21"), c.carol, None)
+        .await;
+    assert_eq!(d["guide"]["stops"][0]["title"], "The fix");
+    assert_eq!(d["guide"]["head_sha"], d["head_sha"]);
+    c.ok(
+        Method::POST,
+        &format!("{prs}/acme/api/21/actions"),
+        c.bob.1,
+        Some(json!({ "action": "ready" })),
+    )
+    .await;
+    assert_eq!(c.github.acted().last().unwrap().action, "ready");
+    let (status, _) = c
+        .as_thread(
+            Method::POST,
+            &format!("{prs}/acme/api/21/actions"),
+            &token,
+            Some(json!({ "action": "merge" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the agent doesn't merge");
+
+    // Unlinking takes it off the thread only.
+    let list = c.ok(Method::GET, &prs, c.carol, None).await;
+    assert_eq!(list["pull_requests"].as_array().unwrap().len(), 3);
+    let first = format!("{prs}/acme/api/12");
+    let (status, _) = c.call(Method::DELETE, &first, c.carol, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = c.call(Method::DELETE, &first, c.bob.1, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let list = c.ok(Method::GET, &prs, c.carol, None).await;
+    let mut numbers: Vec<u64> = list["pull_requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["number"].as_u64().unwrap())
+        .collect();
+    numbers.sort();
+    assert_eq!(numbers, [20, 21]);
+    assert_eq!(c.events("thread.pull_request_unlinked").await, 1);
+}

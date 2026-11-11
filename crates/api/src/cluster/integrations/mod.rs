@@ -11,6 +11,7 @@
 mod agent;
 mod github;
 pub mod mcp;
+mod pulls;
 mod secrets;
 
 use std::sync::{Arc, Mutex};
@@ -38,6 +39,7 @@ pub const PURPOSE: &str = "anastro-integrations/1";
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .merge(github::router())
+        .merge(pulls::router())
         .merge(secrets::router())
         .merge(mcp::router())
 }
@@ -52,6 +54,9 @@ pub struct Integrations {
     /// The app's parsed key, while the stored app is the one it came from.
     app: Mutex<Option<Arc<LoadedApp>>>,
     mcp: mcp::Mcp,
+    /// Installation tokens `apid` reads and acts on pull requests with, by
+    /// installation, repository and write; never a machine's.
+    pr_tokens: pulls::TokenCache,
 }
 
 /// `[integrations.github]`.
@@ -100,6 +105,7 @@ impl Integrations {
             public_url: None,
             app: Mutex::default(),
             mcp: mcp::Mcp::new(false, Reach::public(Vec::new())),
+            pr_tokens: Default::default(),
         }
     }
 

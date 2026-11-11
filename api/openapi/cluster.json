@@ -9685,6 +9685,779 @@
         ]
       }
     },
+    "/v1/threads/{id}/pull-requests": {
+      "get": {
+        "tags": [
+          "pull_requests"
+        ],
+        "summary": "The thread's pull requests, newest link first, each as GitHub has it now.",
+        "operationId": "list_thread_pull_requests",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadPullRequests"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The cluster has no GitHub App",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "GitHub isn't enabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer",
+          "thread"
+        ]
+      },
+      "post": {
+        "tags": [
+          "pull_requests"
+        ],
+        "summary": "Link a pull request to the thread by its URL (or `owner/name#12`, or\n`#12` when the project has one repository). It must be in one of the\nproject's repositories. A thread's own token links it as the agent's.",
+        "operationId": "link_thread_pull_request",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkPullRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadPullRequest"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/pull-requests/open": {
+      "post": {
+        "tags": [
+          "pull_requests"
+        ],
+        "summary": "Open a pull request from a pushed branch, as the acting-as user by their\nlinked account or as the app, and link it to the thread as opened from it.",
+        "operationId": "open_thread_pull_request",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenPullRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadPullRequest"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/pull-requests/{owner}/{name}/{number}": {
+      "get": {
+        "tags": [
+          "pull_requests"
+        ],
+        "summary": "A pull request in one of the thread's project's repositories: summary,\nchecks and timeline (commits, reviews, comments), and who acting on it\nfrom here would be on GitHub.",
+        "operationId": "get_thread_pull_request",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PullRequestDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer",
+          "thread"
+        ]
+      },
+      "delete": {
+        "tags": [
+          "pull_requests"
+        ],
+        "summary": "Take a pull request off the thread; it stays as it is on GitHub.",
+        "operationId": "unlink_thread_pull_request",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/threads/{id}/pull-requests/{owner}/{name}/{number}/actions": {
+      "post": {
+        "tags": [
+          "pull_requests"
+        ],
+        "summary": "Merge, close, reopen, or mark ready for review.",
+        "operationId": "act_on_pull_request",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PullRequestActionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PullRequestActed"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Its head moved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/threads/{id}/pull-requests/{owner}/{name}/{number}/files": {
+      "get": {
+        "tags": [
+          "pull_requests"
+        ],
+        "summary": "Its files with their patches, and, with your linked GitHub account,\nwhich you've viewed.",
+        "operationId": "list_pull_request_files",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PullRequestFiles"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      }
+    },
+    "/v1/threads/{id}/pull-requests/{owner}/{name}/{number}/guide": {
+      "put": {
+        "tags": [
+          "pull_requests"
+        ],
+        "summary": "The agent's review guide for one of the thread's pull requests (the Guide\ntab), replacing any it wrote before; the pull request is linked as the\nagent's if it wasn't.",
+        "operationId": "put_pull_request_guide",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PullRequestGuide"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PullRequestGuide"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/pull-requests/{owner}/{name}/{number}/reviews": {
+      "post": {
+        "tags": [
+          "pull_requests"
+        ],
+        "summary": "Review it: comment, approve or request changes, as you on GitHub (or the\napp, which can't approve its own pull requests).",
+        "operationId": "submit_pull_request_review",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmitReview"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PullRequestActed"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/threads/{id}/pull-requests/{owner}/{name}/{number}/viewed": {
+      "put": {
+        "tags": [
+          "pull_requests"
+        ],
+        "summary": "Tick a file viewed, or not: GitHub keeps that per person, so it takes\nyour linked GitHub account.",
+        "operationId": "set_pull_request_file_viewed",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetFileViewed"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {},
+          "409": {
+            "description": "No linked GitHub account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      }
+    },
     "/v1/threads/{id}/questions/{question}": {
       "post": {
         "tags": [
@@ -10588,6 +11361,13 @@
           "revoked"
         ]
       },
+      "ActingKind": {
+        "type": "string",
+        "enum": [
+          "user",
+          "app"
+        ]
+      },
       "AddMcpServer": {
         "type": "object",
         "description": "`POST /v1/orgs/{org}/mcp-servers`.",
@@ -11250,6 +12030,16 @@
           }
         }
       },
+      "CheckState": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "success",
+          "failure",
+          "neutral",
+          "skipped"
+        ]
+      },
       "Checkpoint": {
         "type": "object",
         "description": "`POST /v1/machines/{id}/checkpoint` (§13.11, §14.3).",
@@ -11269,6 +12059,15 @@
             "description": "The new head snapshot; the same as `fs_before` when nothing changed."
           }
         }
+      },
+      "ChecksState": {
+        "type": "string",
+        "description": "All of its checks together: failing if any failed, pending if any still runs.",
+        "enum": [
+          "pending",
+          "success",
+          "failure"
+        ]
       },
       "CommitSigning": {
         "type": "string",
@@ -12509,6 +13308,35 @@
           }
         }
       },
+      "GithubActingAs": {
+        "type": "object",
+        "description": "Who GitHub sees acting when you review, merge or close from Anastro:\nyou, by your linked account, or the app's bot.",
+        "required": [
+          "kind",
+          "login",
+          "can_act"
+        ],
+        "properties": {
+          "can_act": {
+            "type": "boolean",
+            "description": "Whether you may act on this repository's pull requests from here."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ActingKind"
+          },
+          "login": {
+            "type": "string",
+            "description": "Your GitHub login, or `<slug>[bot]`."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why not, when you can't."
+          }
+        }
+      },
       "GithubApp": {
         "type": "object",
         "description": "The cluster's GitHub App (§19.1).",
@@ -12631,6 +13459,45 @@
             "format": "date-time"
           },
           "login": {
+            "type": "string"
+          }
+        }
+      },
+      "GuideStop": {
+        "type": "object",
+        "description": "One stop in a review guide: a place in the change, and what to see there.",
+        "required": [
+          "title",
+          "note"
+        ],
+        "properties": {
+          "end_line": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "note": {
+            "type": "string",
+            "description": "Markdown."
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "start_line": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "title": {
             "type": "string"
           }
         }
@@ -13349,6 +14216,28 @@
         ],
         "description": "What linking or re-authenticating did."
       },
+      "LinkPullRequest": {
+        "type": "object",
+        "description": "`POST /v1/threads/{id}/pull-requests`: link one.",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "Its URL, `owner/name#12`, or `#12` when the project has one repository."
+          }
+        }
+      },
+      "LinkSource": {
+        "type": "string",
+        "description": "How a pull request came to belong to the thread.",
+        "enum": [
+          "manual",
+          "agent",
+          "created"
+        ]
+      },
       "LinkUser": {
         "type": "object",
         "required": [
@@ -13993,6 +14882,14 @@
           }
         }
       },
+      "MergeMethod": {
+        "type": "string",
+        "enum": [
+          "merge",
+          "squash",
+          "rebase"
+        ]
+      },
       "Model": {
         "type": "object",
         "required": [
@@ -14361,6 +15258,43 @@
           }
         }
       },
+      "OpenPullRequest": {
+        "type": "object",
+        "description": "`POST /v1/threads/{id}/pull-requests/open`: the agent opens one.",
+        "required": [
+          "head",
+          "title"
+        ],
+        "properties": {
+          "base": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where they go; default: the repository's default branch, `main`."
+          },
+          "body": {
+            "type": "string"
+          },
+          "draft": {
+            "type": "boolean"
+          },
+          "head": {
+            "type": "string",
+            "description": "The branch with the changes, pushed already."
+          },
+          "repo": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`owner/name`; may be left out when the project has one repository."
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
       "OperatorRecovery": {
         "type": "object",
         "description": "A recovery link for a cluster admin, asked for with the operator\nbundle's recovery key (`anastroctl recover`, §18.3).",
@@ -14647,6 +15581,480 @@
           },
           "settings": {
             "$ref": "#/components/schemas/SecretSettings"
+          }
+        }
+      },
+      "PullRequestActed": {
+        "type": "object",
+        "description": "What GitHub did, and as whom.",
+        "required": [
+          "acting_as"
+        ],
+        "properties": {
+          "acting_as": {
+            "$ref": "#/components/schemas/GithubActingAs"
+          }
+        }
+      },
+      "PullRequestAction": {
+        "type": "string",
+        "enum": [
+          "merge",
+          "close",
+          "reopen",
+          "ready"
+        ]
+      },
+      "PullRequestActionRequest": {
+        "type": "object",
+        "required": [
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/PullRequestAction"
+          },
+          "head_sha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `merge`: only while the head is still this commit."
+          },
+          "merge_method": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MergeMethod",
+                "description": "For `merge`; default: the first the repository allows."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "PullRequestActor": {
+        "type": "object",
+        "required": [
+          "login"
+        ],
+        "properties": {
+          "avatar_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "bot": {
+            "type": "boolean"
+          },
+          "login": {
+            "type": "string"
+          }
+        }
+      },
+      "PullRequestCheck": {
+        "type": "object",
+        "required": [
+          "name",
+          "state"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/CheckState"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "PullRequestDetail": {
+        "type": "object",
+        "required": [
+          "repo",
+          "number",
+          "url",
+          "title",
+          "state",
+          "draft",
+          "head_branch",
+          "head_sha",
+          "base_branch",
+          "additions",
+          "deletions",
+          "changed_files",
+          "commits",
+          "comments",
+          "created_at",
+          "updated_at",
+          "merge_methods",
+          "checks",
+          "timeline",
+          "acting_as"
+        ],
+        "properties": {
+          "acting_as": {
+            "$ref": "#/components/schemas/GithubActingAs"
+          },
+          "additions": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "author": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PullRequestActor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "base_branch": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string",
+            "description": "Markdown."
+          },
+          "changed_files": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PullRequestCheck"
+            }
+          },
+          "checks_state": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ChecksState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "closed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "comments": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "commits": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "deletions": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "draft": {
+            "type": "boolean"
+          },
+          "guide": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PullRequestGuide"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "head_branch": {
+            "type": "string"
+          },
+          "head_sha": {
+            "type": "string"
+          },
+          "merge_methods": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MergeMethod"
+            },
+            "description": "The methods the repository allows."
+          },
+          "mergeable": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether it merges cleanly; unknown while GitHub works it out."
+          },
+          "mergeable_state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "GitHub's word for it: `clean`, `blocked`, `behind`, `dirty`, `unstable`, …"
+          },
+          "merged_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "merged_by": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PullRequestActor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "number": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "repo": {
+            "type": "string"
+          },
+          "source": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LinkSource",
+                "description": "How it belongs to the thread, if it does."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/PullRequestState"
+          },
+          "timeline": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TimelineItem"
+            }
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "PullRequestFile": {
+        "type": "object",
+        "required": [
+          "path",
+          "status",
+          "additions",
+          "deletions"
+        ],
+        "properties": {
+          "additions": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "deletions": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "patch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its hunks; missing for binary files and very large diffs."
+          },
+          "path": {
+            "type": "string"
+          },
+          "previous_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "description": "`added`, `removed`, `modified`, `renamed`, `copied`, `changed`."
+          },
+          "viewed": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ViewedState",
+                "description": "Your viewed state, with a linked GitHub account."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "PullRequestFiles": {
+        "type": "object",
+        "required": [
+          "files",
+          "viewed_available"
+        ],
+        "properties": {
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PullRequestFile"
+            }
+          },
+          "viewed_available": {
+            "type": "boolean",
+            "description": "Files can be marked viewed: GitHub keeps that per person, so it takes\na linked GitHub account."
+          }
+        }
+      },
+      "PullRequestGuide": {
+        "type": "object",
+        "description": "The agent's tour of the change, in reading order, for the head it read.",
+        "required": [
+          "summary",
+          "stops"
+        ],
+        "properties": {
+          "head_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stops": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GuideStop"
+            }
+          },
+          "summary": {
+            "type": "string",
+            "description": "Markdown: what the change does, and what only a maintainer can decide."
+          },
+          "written_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "PullRequestState": {
+        "type": "string",
+        "enum": [
+          "open",
+          "closed",
+          "merged"
+        ]
+      },
+      "PullRequestSummary": {
+        "type": "object",
+        "description": "What a list row shows of a pull request, read from GitHub now.",
+        "required": [
+          "title",
+          "state",
+          "draft",
+          "head_branch",
+          "base_branch",
+          "additions",
+          "deletions",
+          "changed_files",
+          "updated_at"
+        ],
+        "properties": {
+          "additions": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "author": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PullRequestActor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "base_branch": {
+            "type": "string"
+          },
+          "changed_files": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "checks": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ChecksState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "deletions": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "draft": {
+            "type": "boolean"
+          },
+          "head_branch": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/PullRequestState"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
           }
         }
       },
@@ -14945,6 +16353,14 @@
             "description": "A snapshot in the machine's history."
           }
         }
+      },
+      "ReviewVerdict": {
+        "type": "string",
+        "enum": [
+          "comment",
+          "approve",
+          "request_changes"
+        ]
       },
       "Rollback": {
         "type": "object",
@@ -15336,6 +16752,21 @@
           }
         }
       },
+      "SetFileViewed": {
+        "type": "object",
+        "required": [
+          "path",
+          "viewed"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "viewed": {
+            "type": "boolean"
+          }
+        }
+      },
       "SetOrgRole": {
         "type": "object",
         "required": [
@@ -15551,6 +16982,21 @@
           "interrupt",
           "queue"
         ]
+      },
+      "SubmitReview": {
+        "type": "object",
+        "required": [
+          "verdict"
+        ],
+        "properties": {
+          "body": {
+            "type": "string",
+            "description": "Markdown; required to comment."
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/ReviewVerdict"
+          }
+        }
       },
       "Submitted": {
         "type": "object",
@@ -15990,6 +17436,81 @@
           }
         }
       },
+      "ThreadPullRequest": {
+        "type": "object",
+        "required": [
+          "repo",
+          "number",
+          "url",
+          "source",
+          "linked_at"
+        ],
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "linked_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "linked_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "number": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`, lowercase."
+          },
+          "source": {
+            "$ref": "#/components/schemas/LinkSource"
+          },
+          "summary": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PullRequestSummary",
+                "description": "Missing when GitHub couldn't be read; `error` says why."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "ThreadPullRequests": {
+        "type": "object",
+        "required": [
+          "pull_requests",
+          "synced_at"
+        ],
+        "properties": {
+          "pull_requests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ThreadPullRequest"
+            }
+          },
+          "synced_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When they were read from GitHub."
+          }
+        }
+      },
       "ThreadStatus": {
         "type": "string",
         "enum": [
@@ -16044,6 +17565,91 @@
             "format": "int64"
           }
         }
+      },
+      "TimelineItem": {
+        "type": "object",
+        "description": "One thing in its timeline, oldest first.",
+        "required": [
+          "kind",
+          "id",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "author": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PullRequestActor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "body": {
+            "type": "string",
+            "description": "Markdown; a commit's message."
+          },
+          "diff_hunk": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "description": "GitHub's ID (a commit's SHA)."
+          },
+          "in_reply_to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The comment a line comment answers."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TimelineKind"
+          },
+          "line": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A review's verdict: `approved`, `changes_requested`, `commented`, `dismissed`."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "TimelineKind": {
+        "type": "string",
+        "enum": [
+          "commit",
+          "review",
+          "comment",
+          "review_comment"
+        ]
       },
       "TodoStatus": {
         "type": "string",
@@ -16339,6 +17945,14 @@
             "type": "string"
           }
         }
+      },
+      "ViewedState": {
+        "type": "string",
+        "enum": [
+          "viewed",
+          "unviewed",
+          "dismissed"
+        ]
       },
       "WaitingOn": {
         "type": "string",
