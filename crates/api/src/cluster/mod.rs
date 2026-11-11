@@ -14,6 +14,7 @@ mod nodes;
 mod oidc;
 mod orgs;
 mod passkeys;
+mod save;
 mod sessions;
 mod system;
 mod terminal;

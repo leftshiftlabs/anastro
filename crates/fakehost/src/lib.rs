@@ -25,14 +25,15 @@ use std::sync::{Arc, Mutex};
 use anastro_agent_proto::dwfsd::{DiffRequest, ReadRequest};
 use anastro_agent_proto::{
     CheckpointLink, CheckpointRequest, DesiredState, Environment, ExecAttach, ExecEvent,
-    ExecRequest, Heartbeat, HeartbeatResponse, Inventory, MachineSpec, MigrateOut,
+    ExecRequest, FileWritten, Heartbeat, HeartbeatResponse, Inventory, MachineSpec, MigrateOut,
     MigrationOutcome, MigrationReport, ObservedMachine, ObservedState, RegisterRequest,
-    RegisterResponse, Resources, SignalRequest, node_proof_message, terminal as frames,
+    RegisterResponse, Resources, SignalRequest, WriteFile, node_proof_message, terminal as frames,
 };
 use anastro_api::agent::{HostLink, Io};
 use anastro_api_types::machines::{
     FsDiff, FsDirEntry, FsEntry, FsGrep, FsKind, FsMatch, FsMatchRange,
 };
+use anastro_guest::files::sha256_hex;
 use anastro_guest::session::{
     Attachment, BoxFuture as GuestFuture, Control, End, Item, Kind, STDERR, STDOUT, Session,
     Sessions,
@@ -198,6 +199,8 @@ struct Inner {
     seq: u64,
     /// Answer checkpoints with this error instead.
     refuse_checkpoints: Option<String>,
+    /// Files saved in each machine's workspace, by path.
+    files: BTreeMap<(Uuid, String), Vec<u8>>,
     diffs: Vec<DiffRequest>,
     /// Live moves out the last heartbeat asked for (§9.6), by machine.
     live_moves: BTreeMap<Uuid, MigrateOut>,
@@ -640,9 +643,27 @@ impl FakeHost {
             .route("/v1/machines/{id}/signal", post(signal))
             .route("/v1/machines/{id}/checkpoint", post(checkpoint))
             .route("/v1/machines/{id}/terminal", axum::routing::get(terminal))
+            .route("/v1/machines/{id}/files", axum::routing::put(write_file))
             .route("/v1/fs/diff", post(fs_diff))
             .route("/v1/fs/read", post(fs_read))
             .with_state(self.clone())
+    }
+
+    /// A file in the machine's workspace, as saves left it.
+    pub fn file(&self, machine: Uuid, path: &str) -> Option<Vec<u8>> {
+        let inner = self.inner.lock().unwrap();
+        inner.files.get(&(machine, path.to_owned())).cloned()
+    }
+
+    /// Change a file in the machine's workspace, as a command would.
+    pub fn put_file(&self, machine: Uuid, path: &str, content: &[u8]) {
+        let mut inner = self.inner.lock().unwrap();
+        inner
+            .files
+            .insert((machine, path.to_owned()), content.to_vec());
+        if let Some(m) = inner.mounts.get_mut(&machine) {
+            m.dirty = true;
+        }
     }
 
     /// `Fs.Diff` requests asked of this host, in order.
@@ -922,6 +943,34 @@ async fn signal(
     host.inner.lock().unwrap().signals.push((id, req.signal));
     let _ = host.guests.sessions(id).signal_execs(req.signal);
     StatusCode::NO_CONTENT
+}
+
+/// The guest replaces the file (§13.11): 409 if it doesn't hold what
+/// `expected_sha256` says.
+async fn write_file(
+    State(host): State<FakeHost>,
+    Path(id): Path<Uuid>,
+    axum::Json(req): axum::Json<WriteFile>,
+) -> Response {
+    if !running_here(&host, id) {
+        return (StatusCode::NOT_FOUND, "no such running machine").into_response();
+    }
+    let Ok(content) = data_encoding::BASE64.decode(req.content.as_bytes()) else {
+        return (StatusCode::BAD_REQUEST, "not base64").into_response();
+    };
+    let mut inner = host.inner.lock().unwrap();
+    let key = (id, req.path.clone());
+    if let Some(expected) = &req.expected_sha256
+        && inner.files.get(&key).map(|f| sha256_hex(f)).as_ref() != Some(expected)
+    {
+        return (StatusCode::CONFLICT, "the file changed since it was read").into_response();
+    }
+    let sha256 = sha256_hex(&content);
+    inner.files.insert(key, content);
+    if let Some(m) = inner.mounts.get_mut(&id) {
+        m.dirty = true;
+    }
+    axum::Json(FileWritten { sha256 }).into_response()
 }
 
 /// The guest flushes, `dwfsd` commits (§13.7): 409 without a mount.

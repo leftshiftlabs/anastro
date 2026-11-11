@@ -617,3 +617,35 @@ pub struct Host {
     #[serde(with = "time::serde::rfc3339")]
     pub registered_at: OffsetDateTime,
 }
+
+/// `PUT /v1/machines/{id}/files?path=`: the file to replace in the running
+/// machine's workspace.
+#[derive(Debug, Clone, Serialize, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct SaveFileQuery {
+    /// Relative to the workspace root, without `..`.
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SaveFile {
+    /// The file's new contents, base64.
+    pub content: String,
+    /// The SHA-256 (hex) of the contents the edit started from: if the file
+    /// holds anything else now (a command or terminal changed it), the save
+    /// is refused with 409. Without it the file is replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SavedFile {
+    pub path: String,
+    /// The SHA-256 (hex) of what was written.
+    pub sha256: String,
+    /// The checkpoint that recorded the save: the machine's new head. Null
+    /// if it failed (`checkpoint_error`); the save is then in the next one.
+    pub fs_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_error: Option<String>,
+}

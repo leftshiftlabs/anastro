@@ -140,24 +140,33 @@ pub async fn sync(socket: &Path, timeout: Duration) -> anyhow::Result<()> {
     .with_context(|| format!("the guest didn't flush within {timeout:?}"))?
 }
 
-/// Replace a file in the guest's workspace (§13.11): what it wrote, or
-/// `Err` with the SHA-256 of what the file holds if that isn't
-/// `expected_sha256`.
+/// How the guest answered a write.
+#[derive(Debug)]
+pub enum Written {
+    Done(FileWritten),
+    /// The file doesn't hold what `expected_sha256` says: the SHA-256 of what
+    /// it holds, `None` if it's gone.
+    Conflict(Option<String>),
+    /// A bad path, a directory, a link out of the workspace.
+    Refused(String),
+}
+
+/// Replace a file in the guest's workspace (§13.11).
 pub async fn write_file(
     socket: &Path,
     req: &WriteFile,
     timeout: Duration,
-) -> anyhow::Result<Result<FileWritten, Option<String>>> {
+) -> anyhow::Result<Written> {
     tokio::time::timeout(timeout, async {
         let mut stream = connect(socket).await?;
         send(&mut stream, &GuestRequest::WriteFile(req.clone())).await?;
         match recv(&mut stream).await? {
-            Some(GuestEvent::Written(w)) => Ok(Ok(w)),
-            Some(GuestEvent::Conflict { sha256 }) => Ok(Err(sha256)),
+            Some(GuestEvent::Written(w)) => Ok(Written::Done(w)),
+            Some(GuestEvent::Conflict { sha256 }) => Ok(Written::Conflict(sha256)),
             Some(GuestEvent::Error { message }) if message.starts_with("bad request") => {
                 bail!("the guest agent is too old to write files: restart the machine")
             }
-            Some(GuestEvent::Error { message }) => bail!("{message}"),
+            Some(GuestEvent::Error { message }) => Ok(Written::Refused(message)),
             other => bail!("the guest agent answered a write with {other:?}"),
         }
     })

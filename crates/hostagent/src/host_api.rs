@@ -30,7 +30,9 @@
 //!   mount, or whose lease is fenced.
 //! - `PUT /v1/machines/{id}/files`: a [`WriteFile`]; the guest agent
 //!   replaces the file in `/workspace`, answering [`FileWritten`]. 409 if
-//!   it doesn't hold what `expected_sha256` says. Nothing is checkpointed:
+//!   it doesn't hold what `expected_sha256` says, 400 if the guest refuses
+//!   the path (a directory, a link out of the workspace). Nothing is
+//!   checkpointed:
 //!   `apid` asks for that next.
 //! - `POST /v1/fs/diff` and `POST /v1/fs/read`: `Fs.Diff` and reads of a
 //!   snapshot (§13.11), passed to `dwfsd` as they are
@@ -450,17 +452,19 @@ async fn write_file(
         .map_err(unreachable)?;
     m.touch();
     match written {
-        Ok(w) => {
+        guest::Written::Done(w) => {
             tracing::info!(machine = %id, path = req.path, "file written");
             Ok(Json(w))
         }
-        Err(now) => Err(Problem(
+        guest::Written::Conflict(Some(_)) => Err(Problem(
             StatusCode::CONFLICT,
-            match now {
-                Some(_) => format!("{} changed since it was read", req.path),
-                None => format!("{} is gone since it was read", req.path),
-            },
+            format!("{} changed since it was read", req.path),
         )),
+        guest::Written::Conflict(None) => Err(Problem(
+            StatusCode::CONFLICT,
+            format!("{} is gone since it was read", req.path),
+        )),
+        guest::Written::Refused(why) => Err(Problem(StatusCode::BAD_REQUEST, why)),
     }
 }
 
@@ -830,6 +834,23 @@ mod tests {
             String::from_utf8_lossy(&body)
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
+        std::fs::create_dir(file.with_file_name("dir")).unwrap();
+        let resp = client
+            .request(
+                Method::PUT,
+                &format!("/v1/machines/{id}/files"),
+                Some(
+                    serde_json::to_vec(&WriteFile {
+                        path: "dir".into(),
+                        content: String::new(),
+                        expected_sha256: None,
+                    })
+                    .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

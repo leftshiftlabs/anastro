@@ -2588,3 +2588,104 @@ async fn rollback_and_fork_bring_back_the_threads_machines(pool: PgPool) {
     assert_eq!(c.machine(&fm["id"]).await["desired_state"], "running");
     driver.abort();
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn saves_files_in_the_live_workspace_and_checkpoints(pool: PgPool) {
+    use data_encoding::{BASE64, HEXLOWER};
+    use sha2::{Digest, Sha256};
+    let b64 = |s: &str| BASE64.encode(s.as_bytes());
+    let sha = |s: &str| HEXLOWER.encode(&Sha256::digest(s.as_bytes()));
+
+    let c = Cluster::with_workspaces(pool.clone()).await;
+    let (h1, _h2) = two_hosts(&c).await;
+    let m = c.running_on_cp1(&h1, "edit").await;
+    let id = m["id"].clone();
+    let mid = id_of(&id);
+    let path = format!("/v1/machines/{}", id.as_str().unwrap());
+    let save = |file: &str, body: Value| {
+        let uri = format!("{path}/files?path={file}");
+        let c = &c;
+        async move { c.call(Method::PUT, &uri, Some(c.alice), Some(body)).await }
+    };
+
+    let (status, saved) = save("src/main.rs", json!({ "content": b64("fn main() {}\n") })).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["path"], "src/main.rs");
+    assert_eq!(saved["sha256"], sha("fn main() {}\n"));
+    assert_eq!(
+        h1.file(mid, "src/main.rs").as_deref(),
+        Some(b"fn main() {}\n".as_slice())
+    );
+    // Checkpointed, linking nothing: the save is the machine's head.
+    let head = saved["fs_id"].as_str().unwrap().to_owned();
+    assert_eq!(c.machine(&id).await["head"], head.as_str());
+    assert_eq!(h1.checkpoints().last(), Some(&(mid, None)));
+    let history = c.get(&format!("{path}/history")).await;
+    assert_eq!(history[0]["fs_id"], head.as_str(), "{history}");
+
+    // Saved again from what it read.
+    let (status, again) = save(
+        "src/main.rs",
+        json!({ "content": b64("fn main() { run() }\n"), "expected_sha256": sha("fn main() {}\n") }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_ne!(again["fs_id"], head.as_str());
+
+    // A command changed it since: a save from the old version is refused,
+    // and theirs is kept; without a hash it's replaced.
+    h1.put_file(mid, "src/main.rs", b"theirs\n");
+    let (status, body) = save(
+        "src/main.rs",
+        json!({ "content": b64("mine\n"), "expected_sha256": sha("fn main() { run() }\n") }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        h1.file(mid, "src/main.rs").as_deref(),
+        Some(b"theirs\n".as_slice())
+    );
+    let (status, _) = save("src/main.rs", json!({ "content": b64("mine\n") })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        h1.file(mid, "src/main.rs").as_deref(),
+        Some(b"mine\n".as_slice())
+    );
+
+    for bad in ["", "../etc/passwd", "src/./x", "a//b"] {
+        let (status, body) = save(bad, json!({ "content": b64("x") })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}: {body}");
+    }
+    let (status, _) = save("x", json!({ "content": "not base64!" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Viewers read, editors save.
+    let (_, viewer) = user(&pool, "victor").await;
+    sqlx::query(
+        "insert into auth.project_members (project_id, user_id, role) \
+         select $1, id, 'viewer' from auth.users where name = 'victor'",
+    )
+    .bind(c.project)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (status, _) = c
+        .call(
+            Method::PUT,
+            &format!("{path}/files?path=x"),
+            Some(viewer),
+            Some(json!({ "content": b64("x") })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // A machine going down isn't written: resume it first.
+    let (status, _) = c.post(&format!("{path}/spin-down"), json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = save("src/main.rs", json!({ "content": b64("late\n") })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["detail"].as_str().unwrap().contains("resume"),
+        "{body}"
+    );
+}

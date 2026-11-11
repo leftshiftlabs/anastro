@@ -171,6 +171,7 @@ action "attach_machine",
   "move_machine",
   "restore_machine",
   "resume_machine",
+  "save_machine_file",
   "signal_machine",
   "spin_down_machine" appliesTo {
   principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],

@@ -50,6 +50,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(move_machine))
         .merge(super::exec::router())
         .merge(super::browse::router())
+        .merge(super::save::router())
         .merge(super::terminal::router())
         .merge(super::hosts::router())
 }

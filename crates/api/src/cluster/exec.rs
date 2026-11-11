@@ -353,7 +353,7 @@ impl Host {
     }
 
     /// One request on `anastro/host/1`.
-    async fn call(
+    pub(super) async fn call(
         &self,
         method: Method,
         path: &str,

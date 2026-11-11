@@ -4469,6 +4469,109 @@
           "project:viewer",
           "thread"
         ]
+      },
+      "put": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "Replace a file in the running machine's workspace (`/workspace` in it),\nthen checkpoint so the save is the new head. With `expected_sha256`, a\nfile that changed since the edit began is refused with 409. A stopped\nmachine is a 409 too: resume it first.",
+        "operationId": "save_machine_file",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "Relative to the workspace root, without `..`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveFile"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SavedFile"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No workspace, the machine isn't running, or the file changed since `expected_sha256`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Larger than 8 MiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Its host can't be reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
       }
     },
     "/v1/machines/{id}/files/grep": {
@@ -16705,6 +16808,25 @@
           "none"
         ]
       },
+      "SaveFile": {
+        "type": "object",
+        "required": [
+          "content"
+        ],
+        "properties": {
+          "content": {
+            "type": "string",
+            "description": "The file's new contents, base64."
+          },
+          "expected_sha256": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The SHA-256 (hex) of the contents the edit started from: if the file\nholds anything else now (a command or terminal changed it), the save\nis refused with 409. Without it the file is replaced."
+          }
+        }
+      },
       "SaveStatus": {
         "type": "string",
         "enum": [
@@ -16714,6 +16836,35 @@
           "failed",
           "rejected"
         ]
+      },
+      "SavedFile": {
+        "type": "object",
+        "required": [
+          "path",
+          "sha256"
+        ],
+        "properties": {
+          "checkpoint_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fs_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The checkpoint that recorded the save: the machine's new head. Null\nif it failed (`checkpoint_error`); the save is then in the next one."
+          },
+          "path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string",
+            "description": "The SHA-256 (hex) of what was written."
+          }
+        }
       },
       "SecretApproval": {
         "type": "object",

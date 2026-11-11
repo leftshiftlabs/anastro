@@ -1533,7 +1533,13 @@ export interface paths {
          *     as `diff` is. `fs_id` defaults to the head.
          */
         get: operations["machine_files"];
-        put?: never;
+        /**
+         * Replace a file in the running machine's workspace (`/workspace` in it),
+         *     then checkpoint so the save is the new head. With `expected_sha256`, a
+         *     file that changed since the edit began is refused with 409. A stopped
+         *     machine is a 409 too: resume it first.
+         */
+        put: operations["save_machine_file"];
         post?: never;
         delete?: never;
         options?: never;
@@ -5120,8 +5126,29 @@ export interface components {
         };
         /** @enum {string} */
         SaveApproval: "always" | "none";
+        SaveFile: {
+            /** @description The file's new contents, base64. */
+            content: string;
+            /**
+             * @description The SHA-256 (hex) of the contents the edit started from: if the file
+             *     holds anything else now (a command or terminal changed it), the save
+             *     is refused with 409. Without it the file is replaced.
+             */
+            expected_sha256?: string | null;
+        };
         /** @enum {string} */
         SaveStatus: "pending_approval" | "queued" | "saved" | "failed" | "rejected";
+        SavedFile: {
+            checkpoint_error?: string | null;
+            /**
+             * @description The checkpoint that recorded the save: the machine's new head. Null
+             *     if it failed (`checkpoint_error`); the save is then in the next one.
+             */
+            fs_id?: string | null;
+            path: string;
+            /** @description The SHA-256 (hex) of what was written. */
+            sha256: string;
+        };
         /** @description A machine waiting for a binding's approval. */
         SecretApproval: {
             /** Format: date-time */
@@ -8948,6 +8975,77 @@ export interface operations {
                 };
             };
             /** @description No host could read the snapshot */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    save_machine_file: {
+        parameters: {
+            query: {
+                /** @description Relative to the workspace root, without `..`. */
+                path: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SaveFile"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedFile"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No workspace, the machine isn't running, or the file changed since `expected_sha256` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Larger than 8 MiB */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Its host can't be reached */
             503: {
                 headers: {
                     [name: string]: unknown;

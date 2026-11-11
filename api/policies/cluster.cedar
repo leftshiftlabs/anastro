@@ -734,6 +734,10 @@ when { principal is User || principal is ServiceAccount };
 permit (principal, action == Action::"rollback_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("save_machine_file:project:editor")
+permit (principal, action == Action::"save_machine_file", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("search_threads:project:viewer")
 permit (principal, action == Action::"search_threads", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
