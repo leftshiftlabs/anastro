@@ -87,22 +87,23 @@ async fn rewrapping(pool: sqlx::PgPool) {
     let db: Db = pool.into();
     put(&db, "a/b", None, "t", false, sealed).await.unwrap();
     put(&db, "a/b", None, "t", true, sealed).await.unwrap();
-    let new = [2u8; 8];
-    let stale = wrapped_by_others(&db, &new, 10).await.unwrap();
+    let (old, new) = ([1u8; 8], [2u8; 8]);
+    let stale = wrapped_by(&db, &old, 10).await.unwrap();
     assert_eq!(stale.len(), 2);
-    for (path, version, _, old) in &stale {
+    for (path, version, _) in &stale {
         assert!(
-            rewrap(&db, path, *version, old, &[7; 4], &new)
+            rewrap(&db, path, *version, &old, &[7; 4], &new)
                 .await
                 .unwrap()
         );
         assert!(
-            !rewrap(&db, path, *version, old, &[7; 4], &new)
+            !rewrap(&db, path, *version, &old, &[7; 4], &new)
                 .await
                 .unwrap(),
             "already done"
         );
     }
-    assert!(wrapped_by_others(&db, &new, 10).await.unwrap().is_empty());
+    assert!(wrapped_by(&db, &old, 10).await.unwrap().is_empty());
+    assert_eq!(wrapped_by(&db, &new, 10).await.unwrap().len(), 2);
     assert_eq!(kek_counts(&db).await.unwrap(), [(new.to_vec(), 2)]);
 }

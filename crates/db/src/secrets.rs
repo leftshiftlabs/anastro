@@ -206,17 +206,17 @@ pub async fn record_read(
     Ok(())
 }
 
-/// Up to `limit` versions whose DEK another KEK than `kek_id` wrapped, for a
-/// rekey: `(path, version, wrapped_dek, kek_id)`.
-pub async fn wrapped_by_others(
+/// Up to `limit` versions whose DEK `kek_id` wrapped, for a rekey:
+/// `(path, version, wrapped_dek)`.
+pub async fn wrapped_by(
     db: &Db,
     kek_id: &[u8],
     limit: i64,
-) -> Result<Vec<(String, i32, Vec<u8>, Vec<u8>)>, sqlx::Error> {
+) -> Result<Vec<(String, i32, Vec<u8>)>, sqlx::Error> {
     let mut conn = db.read().await?;
     sqlx::query_as(
-        "select path, version, wrapped_dek, kek_id from secrets.secrets \
-          where kek_id <> $1 order by path, version limit $2",
+        "select path, version, wrapped_dek from secrets.secrets \
+          where kek_id = $1 order by path, version limit $2",
     )
     .bind(kek_id)
     .bind(limit)

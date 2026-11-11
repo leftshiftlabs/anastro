@@ -32,6 +32,7 @@ anastro-iroh-transport = { path = "crates/iroh-transport" }
 anastro-keyd = { path = "crates/keyd" }
 anastro-objstore = { path = "crates/objstore" }
 anastro-scheduler = { path = "crates/scheduler" }
+anastro-secretd = { path = "crates/secretd" }
 anastro-telemetry = { path = "crates/telemetry" }
 
 anyhow = "1"

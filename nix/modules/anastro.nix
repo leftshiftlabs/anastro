@@ -347,6 +347,11 @@ in
       group = "anastro-keyd";
     };
     users.groups.anastro-keyd = { };
+    users.users.anastro-secretd = {
+      isSystemUser = true;
+      group = "anastro-secretd";
+    };
+    users.groups.anastro-secretd = { };
     users.users.anastro-opd = {
       isSystemUser = true;
       group = "anastro-opd";
@@ -524,8 +529,11 @@ in
           "AF_INET6"
           "AF_UNIX"
         ];
-        # opd's socket (§19.4).
-        SupplementaryGroups = [ "anastro-opd" ];
+        # opd's socket (§19.4), and secretd's (§8.2).
+        SupplementaryGroups = [
+          "anastro-opd"
+          "anastro-secretd"
+        ];
       };
     };
 
@@ -668,6 +676,53 @@ in
         Restart = "always";
         RestartSec = 2;
         RuntimeDirectory = "anastro-keyd";
+        RuntimeDirectoryMode = "0750";
+        LimitMEMLOCK = "infinity";
+        LimitCORE = 0;
+        MemorySwapMax = 0;
+        ProtectProc = "invisible";
+        ProcSubset = "pid";
+        UMask = "0077";
+        # Under Patroni the drop-in allows the private network too.
+        IPAddressDeny = "any";
+        IPAddressAllow = [ "localhost" ];
+        RestrictAddressFamilies = [
+          "AF_UNIX"
+          "AF_INET"
+          "AF_INET6"
+        ];
+        SystemCallFilter = [
+          "@system-service"
+          "~@privileged"
+        ];
+      };
+    };
+
+    # §8.2: the cluster secret store. machined starts it on a control-plane
+    # node with [secrets] store on and the KEK, and gives it the KEK as a
+    # credential (a drop-in it renders, with the database in HA mode).
+    # Locked memory, no core dumps, and no network but the database's
+    # (§16.1); only root and its group, which apid's user is in, reach its
+    # socket.
+    systemd.services.anastro-secretd = {
+      description = "Anastro cluster secret store (secretd)";
+      after = [
+        "postgresql.service"
+        "patroni.service"
+        "anastro-apid.service"
+      ];
+      unitConfig.StartLimitIntervalSec = 0;
+      environment = {
+        ANASTRO_SECRETD_SOCKET = "/run/anastro-secretd/secretd.sock";
+        RUST_LOG = "info";
+      };
+      serviceConfig = hardening // {
+        ExecStart = "${anastrod} secretd";
+        User = "anastro-secretd";
+        Group = "anastro-secretd";
+        Restart = "always";
+        RestartSec = 2;
+        RuntimeDirectory = "anastro-secretd";
         RuntimeDirectoryMode = "0750";
         LimitMEMLOCK = "infinity";
         LimitCORE = 0;
@@ -843,12 +898,13 @@ in
           ensureDBOwnership = true;
         }
       ];
-      # The agents sidecar (§14.9) and keyd (§13.13) log in as apid's role,
-      # each from its own system user.
+      # The agents sidecar (§14.9), keyd (§13.13) and secretd (§8.2) log in
+      # as apid's role, each from its own system user.
       identMap = ''
         anastro anastro anastro
         anastro anastro-agents anastro
         anastro anastro-keyd anastro
+        anastro anastro-secretd anastro
       '';
       authentication = lib.mkBefore ''
         local anastro anastro peer map=anastro

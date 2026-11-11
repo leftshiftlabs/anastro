@@ -28,8 +28,9 @@ enum Role {
     Machined(Box<machined::Args>),
     /// Scheduler, reconcilers, DWFS GC and repacking (leader only).
     Schedd(schedd::Args),
-    /// Holds the cluster KEK; decrypts secrets for local consumers.
-    Secretd,
+    /// Holds the cluster KEK; serves the cluster secret store to local
+    /// consumers (§8.2).
+    Secretd(anastro_secretd::Args),
     /// Built-in DWFS key provider.
     Keyd(anastro_keyd::Args),
     /// 1Password resolver: reads and saves project secrets with the org's
@@ -60,22 +61,7 @@ async fn main() -> anyhow::Result<()> {
         Role::Hostagent(args) => anastro_hostagent::run(*args).await,
         Role::Opd(args) => anastro_integrations::opd::server::run(*args).await,
         Role::Dwfsd(args) => anastro_dwfsd::run(*args).await,
-        other => {
-            let name = match other {
-                Role::Secretd => "secretd",
-                Role::Apid(_)
-                | Role::Relay(_)
-                | Role::Machined(_)
-                | Role::Keyd(_)
-                | Role::Schedd(_)
-                | Role::Hostagent(_)
-                | Role::Opd(_)
-                | Role::Dwfsd(_) => {
-                    unreachable!()
-                }
-            };
-            anyhow::bail!("role `{name}` is not implemented yet")
-        }
+        Role::Secretd(args) => anastro_secretd::run(args, shutdown_signal()).await,
     }
 }
 

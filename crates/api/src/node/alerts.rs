@@ -127,6 +127,21 @@ async fn check(
             );
         }
     }
+    // §8.2: with the KEK, secretd should be up; without it the store is
+    // merely off, as it is in clusters that never made one.
+    if let Some(layout) = state.layout.as_deref()
+        && services::secretd_runs(cfg, layout)
+        && !tokio::process::Command::new("systemctl")
+            .args(["is-active", "--quiet", services::SECRETD])
+            .status()
+            .await
+            .is_ok_and(|s| s.success())
+    {
+        alert(
+            "SecretStoreUnavailable",
+            format!("{} isn't running", services::SECRETD),
+        );
+    }
     // A worker-only node runs none of what the rest checks (§2.3).
     if !services::controlplane(cfg) {
         return (alerts, facts);

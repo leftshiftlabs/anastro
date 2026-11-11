@@ -660,11 +660,12 @@ async fn take_effect(
 /// would cost the cluster its database or the machines their workspaces
 /// (their changes take effect their own ways, or at a reboot), nor the relay,
 /// which the reply may go out through.
-const RESTARTED: [&str; 5] = [
+const RESTARTED: [&str; 6] = [
     services::APID,
     services::SCHEDD,
     services::AGENTS,
     services::KEYD,
+    services::SECRETD,
     services::OPD,
 ];
 

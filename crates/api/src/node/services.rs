@@ -31,6 +31,10 @@ pub const RELAY: &str = "anastro-relay.service";
 /// `machined` keeps for the relay (§11.4).
 pub const RELAY_NODES: &str = "relay-nodes";
 pub const KEYD: &str = "anastro-keyd.service";
+/// The cluster secret store (§8.2), and the socket only its group (apid's
+/// user is in it) and root reach.
+pub const SECRETD: &str = "anastro-secretd.service";
+pub const SECRETD_SOCKET: &str = "/run/anastro-secretd/secretd.sock";
 /// The 1Password resolver (§19.4), and the socket only apid's group reaches.
 pub const OPD: &str = "anastro-opd.service";
 pub const OPD_SOCKET: &str = "/run/anastro-opd/opd.sock";
@@ -550,6 +554,11 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
             apid_env.push(("ANASTRO_OPD_SOCKET", OPD_SOCKET.into()));
         }
     }
+    // §8.2: the cluster secret store, which apid serves through secretd.
+    let secretd = secretd_runs(cfg, layout);
+    if secretd {
+        apid_env.push(("ANASTRO_SECRETD_SOCKET", SECRETD_SOCKET.into()));
+    }
     // §14.9: threads run in the agents sidecar beside apid. It shares apid's
     // database role for now.
     let agents = cfg.pidurable.enabled && cfg.pidurable.database == PiDatabase::Builtin;
@@ -651,6 +660,39 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
             unit: Some(KEYD),
         });
         services.push(("keyd".into(), KEYD.into()));
+    }
+    // §8.2: secretd gets the KEK (and, during a rekey, the one before) as
+    // credentials only it can read, and no network but the database's.
+    if secretd {
+        let secret = |p: &str| layout.secrets_dir.join(p).display().to_string();
+        let mut conf = format!(
+            "[Service]\nLoadCredential=kek:{}\nEnvironment=ANASTRO_SECRETD_KEK_FILE=%d/kek\n",
+            secret(anastro_config::SECRETS_KEK),
+        );
+        if has(anastro_config::SECRETS_PREVIOUS_KEK) {
+            conf.push_str(&format!(
+                "LoadCredential=previous-kek:{}\nEnvironment=ANASTRO_SECRETD_PREVIOUS_KEK_FILE=%d/previous-kek\n",
+                secret(anastro_config::SECRETS_PREVIOUS_KEK),
+            ));
+        }
+        match ha.then(|| ha_dsn(&cluster)) {
+            Some(dsn) => conf.push_str(&format!(
+                "LoadCredential=db-password:{}\nEnvironment=ANASTRO_DATABASE_PASSWORD_FILE=%d/db-password\nEnvironment=\"ANASTRO_DATABASE_URL={dsn}\"\nIPAddressAllow={}\n",
+                secret("postgres/anastro"),
+                cidr.context("HA mode needs network.private.cidr")?,
+            )),
+            None => conf.push_str(
+                "Environment=\"ANASTRO_DATABASE_URL=postgres:///anastro?host=/run/postgresql&user=anastro\"\n",
+            ),
+        }
+        files.push(File {
+            path: layout.unit_dir.join(format!("{SECRETD}.d/50-anastro.conf")),
+            content: conf,
+            mode: 0o644,
+            group: None,
+            unit: Some(SECRETD),
+        });
+        services.push(("secretd".into(), SECRETD.into()));
     }
     // §19.4: opd gets its key as a credential only it can read, and no
     // network but 1Password's (or the Connect server's).
@@ -813,6 +855,17 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
 /// The config has the filesystem on with the built-in key provider (§2.1).
 pub fn keyd_wanted(cfg: &Config) -> bool {
     cfg.filesystem.enabled && cfg.filesystem.keys.provider == anastro_config::KeyProvider::Builtin
+}
+
+/// The node runs `secretd` (§8.2): `[secrets] store` is on and the node
+/// holds the KEK (and, in HA, the database password). Without the KEK the
+/// store is unavailable, and nothing else waits on it.
+pub fn secretd_runs(cfg: &Config, layout: &Layout) -> bool {
+    let has = |p: &str| layout.secrets_dir.join(p).exists();
+    controlplane(cfg)
+        && cfg.secrets.store
+        && has(anastro_config::SECRETS_KEK)
+        && (!ha(cfg) || has("postgres/anastro"))
 }
 
 /// The secrets `keyd` needs that the node lacks (§13.13).
@@ -1835,6 +1888,55 @@ mod tests {
         assert!(conf.contains("Environment=ANASTRO_DATABASE_PASSWORD_FILE=%d/db-password\n"));
         assert!(conf.contains("10.0.0.3:5432/anastro?target_session_attrs=read-write"));
         assert!(conf.contains("IPAddressAllow=10.0.0.0/24\n"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn secretd_runs_with_the_kek() {
+        let dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(dir.join("postgres")).unwrap();
+        for s in ["superuser", "replication", "rewind", "restapi", "anastro"] {
+            std::fs::write(dir.join("postgres").join(s), "pw").unwrap();
+        }
+        let cfg = cfg(r#""cp1", "cp2", "cp3""#, "cp2", "");
+        let names =
+            |plan: &Plan| -> Vec<String> { plan.services.iter().map(|(n, _)| n.clone()).collect() };
+        // Without the KEK the store is unavailable, and apid isn't told of it.
+        let plan = plan(&cfg, &layout(&dir)).unwrap();
+        assert!(!names(&plan).contains(&"secretd".into()));
+        assert!(!file(&plan, "apid/apid.env").content.contains("SECRETD"));
+        std::fs::create_dir_all(dir.join("secrets")).unwrap();
+        std::fs::write(dir.join("secrets/kek"), "00").unwrap();
+        let plan = super::plan(&cfg, &layout(&dir)).unwrap();
+        assert_eq!(
+            names(&plan),
+            ["etcd", "postgres", "apid", "secretd", "schedd"]
+        );
+        assert!(
+            file(&plan, "apid/apid.env")
+                .content
+                .contains("ANASTRO_SECRETD_SOCKET=\"/run/anastro-secretd/secretd.sock\"")
+        );
+        let conf = &file(&plan, "anastro-secretd.service.d/50-anastro.conf").content;
+        assert!(
+            conf.contains(&format!(
+                "LoadCredential=kek:{}/secrets/kek\n",
+                dir.display()
+            )),
+            "{conf}"
+        );
+        assert!(conf.contains("Environment=ANASTRO_SECRETD_KEK_FILE=%d/kek\n"));
+        assert!(!conf.contains("previous-kek"));
+        assert!(conf.contains("IPAddressAllow=10.0.0.0/24\n"));
+        // During a rekey it gets the KEK before too.
+        std::fs::write(dir.join("secrets/kek_previous"), "00").unwrap();
+        let plan = super::plan(&cfg, &layout(&dir)).unwrap();
+        let conf = &file(&plan, "anastro-secretd.service.d/50-anastro.conf").content;
+        assert!(conf.contains("Environment=ANASTRO_SECRETD_PREVIOUS_KEK_FILE=%d/previous-kek\n"));
+        // `[secrets] store = false` turns it off.
+        let mut off = cfg.clone();
+        off.secrets.store = false;
+        assert!(!names(&super::plan(&off, &layout(&dir)).unwrap()).contains(&"secretd".into()));
         std::fs::remove_dir_all(dir).ok();
     }
 
