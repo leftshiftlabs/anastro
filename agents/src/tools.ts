@@ -135,7 +135,7 @@ export function machineTools(deps: ToolDeps): Extension {
           }),
         ),
         cpus: opt(int({ description: "default 2" })),
-        memory_mib: opt(int({ description: "default 4096" })),
+        memory_mib: opt(int({ description: "default 4096; at least 1024 for a machine that installs packages with Nix" })),
         disk_gib: opt(int({ description: "default 20" })),
       }),
       execute: run(async (a, info, cluster, api, context) => {

@@ -384,6 +384,12 @@ in
       # a `local` workspaces store's packs, which schedd's GC deletes.
       "A+ ${objectsDir} - - - - group:anastro:rwx,default:group:anastro:rwx"
       "d ${agentsApiDir} 0750 anastro anastro-agents -"
+      # Machines' memory is shared memory (virtio-fs needs it): with huge
+      # pages it's mapped in 2 MiB rather than 4 KiB, which Cloud Hypervisor
+      # asks for and the default `never` refuses. In 4 KiB pages a guest's
+      # filesystem-heavy work (Nix unpacking a source tree) runs many times
+      # slower, by far the most under nested virtualization.
+      "w /sys/kernel/mm/transparent_hugepage/shmem_enabled - - - - advise"
     ];
 
     # Patroni stops Postgres if it can't keep the watchdog fed (§6.1); dwfsd
