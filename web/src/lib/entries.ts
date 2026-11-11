@@ -289,8 +289,10 @@ export function items(entries: RawEntry[], live?: Live): Item[] {
       streaming: true,
       at: partial.timestamp,
     };
-    // A failed attempt leaves an empty partial: nothing to show until text arrives.
-    if (streaming.text || streaming.thinking || streaming.tools.length > 0) out.push(streaming);
+    // A failed attempt leaves an empty partial: nothing to show until text arrives. Once the answer is in the
+    // log (the same request, so the same timestamp) the partial is that answer, until the live state catches up.
+    const logged = partial.timestamp !== undefined && out.some((i) => i.kind === "assistant" && i.at === partial.timestamp);
+    if (!logged && (streaming.text || streaming.thinking || streaming.tools.length > 0)) out.push(streaming);
   }
   return out;
 }

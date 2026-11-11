@@ -1,5 +1,6 @@
 import { expect, test } from "vitest";
 import { bashDetails, contextTokens, describe, items, type RawEntry } from "./entries";
+import { rows } from "./turns";
 
 const log: RawEntry[] = [
   { id: 3, kind: "pi.tool-result", model: [{ role: "toolResult", toolCallId: "c1", toolName: "bash", isError: false, content: [{ type: "text", text: "ok\n[exit 0]" }], details: { exit_code: 0, fs_before: "snapA", fs_after: "snapB" } }] },
@@ -105,6 +106,16 @@ test("live state streams the answer and running tool output", () => {
   expect(a.tools[1].live).toEqual({ status: "running", output: "creating…" });
   const last = out.at(-1)!;
   expect(last).toMatchObject({ kind: "assistant", text: "Half an ans", streaming: true });
+});
+
+test("a streamed answer already in the log isn't shown twice, and keeps its row", () => {
+  const user: RawEntry = { id: 1, kind: "pi.user", model: [{ role: "user", content: "hi", timestamp: 100 }] };
+  const partial = { role: "assistant" as const, content: [{ type: "text" as const, text: "Hello" }], timestamp: 200 };
+  const streaming = items([user], { run: {}, generation: { message: partial } });
+  const logged = items([user, { id: 2, kind: "pi.assistant", model: [{ ...partial, stopReason: "stop" }] }], { run: {}, generation: { message: partial } });
+  expect(logged.filter((i) => i.kind === "assistant")).toHaveLength(1);
+  const id = (list: typeof streaming) => rows(list, true).find((r) => r.kind === "text")!.id;
+  expect(id(logged)).toBe(id(streaming));
 });
 
 test("a question's answer stands for it, where it was answered", () => {

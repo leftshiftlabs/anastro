@@ -45,13 +45,15 @@ export function rows(items: Item[], running: boolean): Row[] {
         out.push({ kind: "user", id: `user-${item.id}`, entry: item.id, text: item.text, images: item.images ?? [], files: item.files ?? [], at: item.at });
         break;
       case "assistant": {
-        if (item.thinking) add({ kind: "thinking", id: `think-${item.id}`, entry: item.id, text: item.thinking, live: !!item.streaming && !item.text && item.tools.length === 0, at: item.at });
+        // By when its request started, which the streamed answer and the logged one share, so one row turns into the other.
+        const key = item.at !== undefined ? `at${item.at}` : String(item.id);
+        if (item.thinking) add({ kind: "thinking", id: `think-${key}`, entry: item.id, text: item.thinking, live: !!item.streaming && !item.text && item.tools.length === 0, at: item.at });
         // A finished answer with neither text nor calls still gets its row, to say it was empty.
         if (item.text || (item.tools.length === 0 && !item.streaming)) {
           flush();
           out.push({
             kind: "text",
-            id: `text-${item.id}`,
+            id: `text-${key}`,
             entry: item.id,
             text: item.text,
             streaming: !!item.streaming,
