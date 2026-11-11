@@ -104,6 +104,8 @@ type Props = EntryActions & {
   handle?: Ref<TimelineHandle>;
   /** Find in the thread: what to look for, the match to show, and how many there are. */
   find?: { query: string; index: number; onCount(count: number): void };
+  /** What waits at the end, out of view while you read back: "2 queued" (T3 Code's scroll-to-end summary). */
+  endSummary?: string | null;
 };
 
 export type TimelineHandle = { page(key: PageKey): void };
@@ -113,7 +115,7 @@ const AT_BOTTOM_PX = 48;
 const PAGE_OVERLAP_PX = 36;
 
 /** The thread's log as T3 Code draws a chat (§15.2), following the newest while you're at the bottom. */
-export function Timeline({ rows, pending, asking = [], workingSince, active = false, changes, before, after, handle, find, ...actions }: Props) {
+export function Timeline({ rows, pending, asking = [], workingSince, active = false, changes, before, after, handle, find, endSummary, ...actions }: Props) {
   const scroller = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
   const [showJump, setShowJump] = useState(false);
@@ -267,7 +269,7 @@ export function Timeline({ rows, pending, asking = [], workingSince, active = fa
       {showJump && (
         <div className="pointer-events-none absolute inset-x-0 bottom-1 z-30 flex justify-center py-1.5">
           <Button
-            aria-label="Scroll to end"
+            aria-label={endSummary ? `Scroll to end, ${endSummary}` : "Scroll to end"}
             onPointerDown={(e) => e.preventDefault()}
             onClick={() => {
               const el = scroller.current;
@@ -279,6 +281,12 @@ export function Timeline({ rows, pending, asking = [], workingSince, active = fa
           >
             <ChevronDownIcon className="size-3.5" />
             Scroll to end
+            {endSummary && (
+              <span className="text-muted-foreground">
+                <span aria-hidden>· </span>
+                {endSummary}
+              </span>
+            )}
           </Button>
         </div>
       )}

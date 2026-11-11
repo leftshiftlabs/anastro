@@ -365,6 +365,15 @@ test("read back, it offers to scroll to the end; the composer pages it", () => {
   expect(screen.queryByRole("button", { name: "Scroll to end" })).not.toBeInTheDocument();
 });
 
+test("the scroll-to-end pill says what waits at the end", () => {
+  const { container } = renderTimeline([{ kind: "user", id: "u", entry: 1, text: "hi", images: [], files: [] }], { endSummary: "2 queued" });
+  const scroller = container.querySelector(".overflow-y-auto") as HTMLDivElement;
+  Object.defineProperties(scroller, { scrollHeight: { value: 2000, configurable: true }, clientHeight: { value: 500, configurable: true } });
+  scroller.scrollTop = 200;
+  fireEvent.scroll(scroller);
+  expect(screen.getByRole("button", { name: "Scroll to end, 2 queued" })).toHaveTextContent("Scroll to end· 2 queued");
+});
+
 function FindIn({ rows, query, index = 0 }: { rows: Row[]; query: string; index?: number }) {
   const [count, setCount] = useState(0);
   return (
