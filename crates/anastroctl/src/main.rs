@@ -10,6 +10,7 @@ mod integrations;
 mod machines;
 mod mcp;
 mod node;
+mod notes;
 mod orgs;
 mod remote;
 mod secrets;

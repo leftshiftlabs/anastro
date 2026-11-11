@@ -646,6 +646,7 @@ dependencies = [
  "toml_edit",
  "tower",
  "uuid",
+ "yrs",
 ]
 
 [[package]]

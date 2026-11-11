@@ -232,6 +232,35 @@ contains "ported-by-the-sub-agent" "$(log "$thread")" "the sub-agent's answer, i
 subcopy=$(sql "select id from machines.machines where thread_id = '$sub' and destroyed_at is null")
 ctl machine destroy "$subcopy" >/dev/null
 
+step "project notes, live: two editors at once, read back as Markdown, kept across apid's restart (§15.3)"
+notes() { ctl --org e2e project notes "$project" "$@"; }
+notes append "first from the lane" >/dev/null &
+first=$!
+notes append "second from the lane" >/dev/null
+wait "$first" || fail "the first editor's append"
+run notes show
+expect 0 "$code" "notes show: $err"
+contains "first from the lane" "$out" "the notes"
+contains "second from the lane" "$out" "the notes"
+contains "agents may not read them" "$err" "agent access, off by default"
+wait_for 30 "the edits compacted once both editors left" sh -c "[ \"\$(docker exec $c runuser -u postgres -- psql -d anastro -tAc 'select count(*) from notes.project_note_updates')\" = 0 ]"
+on systemctl restart anastro-apid.service
+wait_for 60 "apid's health" on sh -c "curl -sf http://127.0.0.1:7443/healthz | jq -e '.database == \"ok\"'"
+run notes show
+contains "first from the lane" "$out" "the notes after apid's restart"
+contains "second from the lane" "$out" "the notes after apid's restart"
+
+step "the thread's agent reads the project's notes only once a person lets it (§15.3)"
+n=$(answers "$thread")
+ctl thread send "$thread" "project_notes {}" >/dev/null
+answered "$thread" "$n"
+contains "off for agents" "$(log "$thread" | grep project_notes | tail -1)" "the agent's read while they're off"
+notes agents on >/dev/null
+n=$(answers "$thread")
+ctl thread send "$thread" "project_notes {}" >/dev/null
+answered "$thread" "$n"
+contains "second from the lane" "$(log "$thread" | grep 'result.*project_notes' | tail -1)" "the agent's read once allowed"
+
 step "the threads' machines go"
 for m in tm "$copy"; do
   ctl machine destroy "$m" >/dev/null

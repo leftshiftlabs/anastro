@@ -60,6 +60,13 @@ pub enum ProjectCmd {
         #[command(subcommand)]
         cmd: Option<MembersCmd<ProjectRoleArg>>,
     },
+    /// A project's shared notes (§15.3): show them, add to them live, or
+    /// let its agents read them.
+    Notes {
+        project: String,
+        #[command(subcommand)]
+        cmd: Option<crate::notes::NotesCmd>,
+    },
     /// The GitHub repositories a project uses (§19.1).
     Repos {
         project: String,
@@ -397,9 +404,12 @@ pub async fn project_cmd(
     if let ProjectCmd::Repos { project, cmd } = cmd {
         return crate::integrations::repos(session, flag, &project, cmd).await;
     }
+    if let ProjectCmd::Notes { project, cmd } = cmd {
+        return crate::notes::notes(session, flag, &project, cmd).await;
+    }
     let org = org(session, flag).await?;
     match cmd {
-        ProjectCmd::Repos { .. } => unreachable!(),
+        ProjectCmd::Repos { .. } | ProjectCmd::Notes { .. } => unreachable!(),
         ProjectCmd::List => {
             let projects: Vec<Project> = session
                 .call(
