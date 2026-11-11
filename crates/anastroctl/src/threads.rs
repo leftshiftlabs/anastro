@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 
 use anastro_api_types::machines::Machine;
 use anastro_api_types::threads::{
-    Approval, Forked, InteractionMode, MachineAction, MachineAtEntry, RolledBack, SteerMode,
-    Submitted, Thread, ThreadAccess, ThreadDetail, ThreadEntries, ThreadStatus, TodoStatus,
+    Approval, DeletedThread, Forked, InteractionMode, MachineAction, MachineAtEntry, RolledBack,
+    SteerMode, Submitted, Thread, ThreadAccess, ThreadDetail, ThreadEntries, ThreadStatus,
+    TodoStatus,
 };
 use anastro_iroh_transport::Method;
 use anyhow::bail;
@@ -131,6 +132,14 @@ pub enum ThreadCmd {
     Retry { thread: Uuid },
     /// Archive it: its work stops and its tokens are revoked.
     Archive { thread: Uuid },
+    /// Delete it for good: its work stops, its machines are detached (and
+    /// keep running) and its log goes. Threads forked from it stay.
+    Delete {
+        thread: Uuid,
+        /// Destroy the machines attached to it instead of detaching them.
+        #[arg(long)]
+        destroy_machines: bool,
+    },
     /// Take it over: from now on it acts as you.
     Takeover { thread: Uuid },
 }
@@ -634,6 +643,26 @@ pub async fn run(session: &Session, cmd: ThreadCmd) -> anyhow::Result<ExitCode> 
         }
         ThreadCmd::Abort { thread } => stop(session, thread, "abort").await?,
         ThreadCmd::Archive { thread } => stop(session, thread, "archive").await?,
+        ThreadCmd::Delete {
+            thread,
+            destroy_machines,
+        } => {
+            let d: DeletedThread = session
+                .call(
+                    None,
+                    Method::DELETE,
+                    &format!("/v1/threads/{thread}?destroy_machines={destroy_machines}"),
+                    None,
+                )
+                .await?;
+            println!("deleted {}", d.id);
+            for m in d.detached {
+                println!("{m} detached");
+            }
+            for m in d.destroyed {
+                println!("{m} destroyed");
+            }
+        }
         ThreadCmd::Retry { thread } => {
             let s: Submitted = session
                 .call(
