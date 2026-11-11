@@ -190,6 +190,11 @@ fn adapt_codex(cfg: &CodexConfig, body: &mut Map<String, Value>) {
             kept.push(item);
         }
     }
+    // The backend wants instructions: without any, a leading developer
+    // message is them, as OpenAI SDKs send a system prompt to reasoning models.
+    if instructions.is_empty() && kept.first().is_some_and(|i| i["role"] == "developer") {
+        instructions.push(text_of(&kept.remove(0)["content"]));
+    }
     body.insert("input".into(), Value::Array(kept));
     if !instructions.is_empty() {
         body.insert(
@@ -608,6 +613,45 @@ mod tests {
         assert_eq!(h("authorization"), Some("Bearer at"));
         assert_eq!(h("chatgpt-account-id"), Some("acct"));
         assert_eq!(h("openai-beta"), Some("responses=experimental"));
+
+        // A thread's request as Pi's Responses provider sends it: its system
+        // prompt as a developer message, the last turn's reasoning replayed.
+        let replay = json!([
+            { "role": "developer", "content": "You are Pi." },
+            { "role": "user", "content": [{ "type": "input_text", "text": "hi" }] },
+            { "type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc" },
+            { "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "bash", "arguments": "{}" },
+            { "type": "function_call_output", "call_id": "call_1", "output": "ok" },
+            { "role": "developer", "content": "Plan mode is off." },
+        ]);
+        let p = prepare(
+            AccountKind::CodexOauth,
+            Dialect::Responses,
+            None,
+            &cfg,
+            &codex_tokens(),
+            json!({
+                "model": "gpt-5.5", "stream": true, "store": false, "input": replay,
+                "prompt_cache_key": "t1", "max_output_tokens": 32000,
+                "reasoning": { "effort": "high", "summary": "auto" },
+                "include": ["reasoning.encrypted_content"],
+                "tools": [{ "type": "function", "name": "bash", "parameters": {}, "strict": false }],
+            }),
+            &[],
+            "s1",
+        )
+        .unwrap();
+        let body: Value = serde_json::from_slice(&p.body).unwrap();
+        assert_eq!(body["instructions"], "You are Pi.");
+        assert_eq!(body["input"], json!(replay.as_array().unwrap()[1..]));
+        assert_eq!(
+            body["reasoning"],
+            json!({ "effort": "high", "summary": "auto" })
+        );
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(body["prompt_cache_key"], "t1");
+        assert!(body.get("max_output_tokens").is_none());
+        assert!(p.client_stream);
 
         assert!(matches!(
             prepare(

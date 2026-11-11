@@ -175,6 +175,11 @@ fn take_str(body: &mut Map<String, Value>, key: &str) -> Option<String> {
 /// and `none`). An effort the model doesn't take becomes the nearest it does.
 pub(crate) fn adapt(kind: AccountKind, dialect: Dialect, body: &mut Map<String, Value>) {
     let Some(entry) = body.get("model").and_then(Value::as_str).and_then(lookup) else {
+        // Messages has no such field: a model the gateway doesn't know
+        // thinks as the request's own `thinking` says.
+        if dialect == Dialect::Messages {
+            body.remove("reasoning_effort");
+        }
         return;
     };
     let fast = (body.get("service_tier").and_then(Value::as_str) == Some("priority")
@@ -227,6 +232,14 @@ fn openai(effort: Effort) -> Value {
 }
 
 fn claude_thinking(e: &Entry, thinking: Thinking, effort: Effort, body: &mut Map<String, Value>) {
+    // How the caller wants thinking shown (`summarized`, `omitted`) stays.
+    let display = body.get("thinking").and_then(|t| t.get("display")).cloned();
+    let with_display = |mut t: Value| {
+        if let Some(d) = &display {
+            t["display"] = d.clone();
+        }
+        t
+    };
     let config = body
         .entry("output_config")
         .or_insert_with(|| Value::Object(Map::new()));
@@ -243,7 +256,10 @@ fn claude_thinking(e: &Entry, thinking: Thinking, effort: Effort, body: &mut Map
             if let Some(c) = config {
                 c.insert("effort".into(), json!(effort.as_str()));
             }
-            body.insert("thinking".into(), json!({ "type": "adaptive" }));
+            body.insert(
+                "thinking".into(),
+                with_display(json!({ "type": "adaptive" })),
+            );
         }
         (Thinking::Budget, Effort::Off) => {
             body.remove("thinking");
@@ -252,7 +268,7 @@ fn claude_thinking(e: &Entry, thinking: Thinking, effort: Effort, body: &mut Map
             let budget = effort.budget();
             body.insert(
                 "thinking".into(),
-                json!({ "type": "enabled", "budget_tokens": budget }),
+                with_display(json!({ "type": "enabled", "budget_tokens": budget })),
             );
             let max = body.get("max_tokens").and_then(Value::as_u64).unwrap_or(0);
             if max <= budget {
@@ -395,6 +411,26 @@ mod tests {
         );
         assert_eq!(b["max_tokens"], 8192 + 4096);
         assert!(b.get("temperature").is_none() && b.get("speed").is_none());
+        // Pi's budget thinking for a model that thinks adaptively: replaced,
+        // keeping how it's shown.
+        let b = adapted(
+            AccountKind::AnthropicApiKey,
+            Dialect::Messages,
+            json!({ "model": "claude-opus-5-5", "max_tokens": 32000, "reasoning_effort": "high",
+                    "thinking": { "type": "enabled", "budget_tokens": 16384, "display": "summarized" } }),
+        );
+        assert_eq!(
+            b["thinking"],
+            json!({ "type": "adaptive", "display": "summarized" })
+        );
+        assert_eq!(b["output_config"], json!({ "effort": "high" }));
+        // A model it doesn't know gets no field Anthropic would refuse.
+        let b = adapted(
+            AccountKind::AnthropicApiKey,
+            Dialect::Messages,
+            json!({ "model": "my-claude", "reasoning_effort": "high" }),
+        );
+        assert!(b.get("reasoning_effort").is_none());
         // A caller's own `thinking` is left alone.
         let b = adapted(
             AccountKind::AnthropicApiKey,
