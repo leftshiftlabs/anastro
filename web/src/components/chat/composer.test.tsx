@@ -352,3 +352,17 @@ test("a paste with nothing to take it goes to the composer: text at the end, fil
   expect(input.value).toBe("see this");
   other.remove();
 });
+
+test("attachments preview: images full size, text files highlighted; past the first few, +N more", async () => {
+  const image = (n: number) => ({ name: `shot-${n}.png`, media_type: "image/png", data: "AA" });
+  useDrafts.getState().setFiles("t1", [{ name: "notes.md", media_type: "text/markdown", data: btoa("# hi") }, ...[1, 2, 3, 4, 5, 6].map(image)]);
+  composer();
+  expect(screen.queryByRole("button", { name: "Preview shot-6.png" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Show 2 more attachments" }));
+  expect(screen.getByRole("button", { name: "Preview shot-6.png" })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Preview shot-2.png" }));
+  expect(within(await screen.findByRole("dialog")).getByText("shot-2.png (2/6)")).toBeInTheDocument();
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  fireEvent.click(screen.getByRole("button", { name: "Preview notes.md" }));
+  expect(await screen.findByText(/# hi/)).toBeInTheDocument();
+});

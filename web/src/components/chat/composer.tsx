@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { CheckIcon, CornerUpRightIcon, FileIcon, ListPlusIcon, Minimize2Icon, PaperclipIcon, PlayIcon, XIcon } from "lucide-react";
+import { CheckIcon, CornerUpRightIcon, ListPlusIcon, Minimize2Icon, PaperclipIcon, PlayIcon } from "lucide-react";
 import {
   type ClipboardEvent as ReactClipboardEvent,
   type DragEvent,
@@ -36,12 +36,14 @@ import { addMention, fileMention, MENTION_TYPE } from "@/lib/chat-context";
 import { type Command, detectTrigger, replaceRange, threadMention, threadOfLink, threadUrl, type Trigger } from "@/lib/composer-menu";
 import { type DraftFile, draftFiles, type StashEntry, useDrafts } from "@/lib/drafts";
 import { capabilitiesOf, type Effort, hasTraits, type Traits } from "@/lib/traits";
+import { compressImage } from "@/lib/image-compression";
 import { fmt } from "@/lib/inference";
 import { useUi } from "@/lib/store";
 import { reportComposer } from "@/lib/typing-guard";
 import { cn } from "@/lib/utils";
 import { notify } from "../notices";
 import { Spinner } from "../ui/spinner";
+import { AttachmentStrip } from "./attachment-strip";
 import { ComposerMenu, type MenuItem, menuOptionId, useMenuItems } from "./composer-menu";
 import { DraftContextChips } from "./context-chips";
 import { ContextMeter, type ContextUsage } from "./context-meter";
@@ -132,11 +134,13 @@ const MAX_TEXT_BYTES = 512 * 1024;
 export async function attachFiles(draftKey: string, list: FileList | File[]): Promise<string | undefined> {
   const next: Attachment[] = [];
   let refused: string | undefined;
-  for (const f of Array.from(list)) {
+  for (let f of Array.from(list)) {
     if ((useDrafts.getState().files[draftKey]?.length ?? 0) + next.length >= MAX_FILES) {
       refused = `At most ${MAX_FILES} files a message.`;
       break;
     }
+    // An image fits 2000 pixels and what a message carries, as T3 Code compresses them.
+    if (f.type.startsWith("image/")) f = (await compressImage(f, MAX_BYTES)) ?? f;
     if (f.size > MAX_BYTES) {
       refused = `${f.name} is over 5 MiB.`;
       continue;
@@ -685,46 +689,12 @@ export function Composer({
           )}
         >
           <div className="relative z-10 rounded-2xl p-px">
-            {(files.length > 0 || (editing?.attachments.length ?? 0) > 0) && (
-              <div className="flex flex-wrap gap-1.5 px-3 pt-3">
-                {editing?.attachments.map((a, i) => (
-                  <span key={`kept-${a.name}-${i}`} className="group/file relative">
-                    <span className="flex h-14 max-w-48 items-center gap-2 rounded-lg border border-border/70 bg-background/60 px-2.5 text-xs">
-                      <FileIcon className="size-4 shrink-0 text-muted-foreground" />
-                      <span className="truncate">{a.name || a.media_type}</span>
-                    </span>
-                    <button
-                      type="button"
-                      aria-label={`Remove ${a.name || a.media_type}`}
-                      onClick={() => editing.onRemoveAttachment(i)}
-                      className="absolute -top-1.5 -right-1.5 flex size-5 items-center justify-center rounded-full border bg-popover text-muted-foreground opacity-0 shadow-sm transition-opacity group-hover/file:opacity-100 hover:text-foreground focus-visible:opacity-100"
-                    >
-                      <XIcon className="size-3" />
-                    </button>
-                  </span>
-                ))}
-                {files.map((f, i) => (
-                  <span key={`${f.name}-${i}`} className="group/file relative">
-                    {f.media_type.startsWith("image/") ? (
-                      <img src={`data:${f.media_type};base64,${f.data}`} alt={f.name} className="size-14 rounded-lg border border-border/70 object-cover" />
-                    ) : (
-                      <span className="flex h-14 max-w-48 items-center gap-2 rounded-lg border border-border/70 bg-background/60 px-2.5 text-xs">
-                        <FileIcon className="size-4 shrink-0 text-muted-foreground" />
-                        <span className="truncate">{f.name}</span>
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      aria-label={`Remove ${f.name}`}
-                      onClick={() => setFiles(draftKey, (have) => have.filter((_, j) => j !== i))}
-                      className="absolute -top-1.5 -right-1.5 flex size-5 items-center justify-center rounded-full border bg-popover text-muted-foreground opacity-0 shadow-sm transition-opacity group-hover/file:opacity-100 hover:text-foreground focus-visible:opacity-100"
-                    >
-                      <XIcon className="size-3" />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
+            <AttachmentStrip
+              files={files}
+              kept={editing?.attachments}
+              onRemove={(i) => setFiles(draftKey, (have) => have.filter((_, j) => j !== i))}
+              onRemoveKept={editing?.onRemoveAttachment}
+            />
             <DraftContextChips draftKey={draftKey} />
             <textarea
               ref={input}
