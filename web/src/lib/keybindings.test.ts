@@ -1,9 +1,8 @@
-import { afterEach, expect, test } from "vitest";
+import { expect, test } from "vitest";
 import { conflicts, formatShortcut, keysOf, matches, shortcutOf, useKeybindings } from "./keybindings";
 
 const press = (code: string, mods: Partial<KeyboardEventInit> = {}) => new KeyboardEvent("keydown", { code, ...mods });
 
-afterEach(() => useKeybindings.setState({ custom: {} }));
 
 test("a key press is named by where the key is, with mod for ⌘ on a Mac and Ctrl elsewhere", () => {
   expect(shortcutOf(press("KeyP", { metaKey: true, shiftKey: true }), true)).toBe("mod+shift+p");

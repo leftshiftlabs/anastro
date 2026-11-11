@@ -2,6 +2,8 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, configure } from "@testing-library/react";
 import { afterEach, vi } from "vitest";
 import { useDrafts } from "./lib/drafts";
+import { useKeybindings } from "./lib/keybindings";
+import { DEFAULT_SETTINGS, useSettings } from "./lib/settings";
 import { SIDEBAR_WIDTH, useUi } from "./lib/store";
 import { useThreadSelection, useThreadUndo } from "./lib/thread-actions";
 
@@ -17,4 +19,6 @@ afterEach(() => {
   useThreadUndo.setState({ notice: null });
   useThreadSelection.setState({ ids: [], anchor: undefined });
   useDrafts.setState({ files: {}, stash: [] });
+  useSettings.setState(DEFAULT_SETTINGS);
+  useKeybindings.setState({ custom: {} });
 });

@@ -1280,3 +1280,26 @@ describe("side chats", () => {
     expect(box).toHaveValue("/btw and this?");
   });
 });
+
+test("the thread details card (mod+Shift+B) shows what the thread changed and its forks; a right-click chooses what shows", async () => {
+  setup("idle", [machine()], {
+    "GET /v1/threads": [thread().thread, thread({ id: "t3", title: "A fork of it", forked_from: "t1" }).thread],
+    "GET /v1/machines/:id/diff": {
+      from: "a91c0ffee123456",
+      to: "fs_3",
+      changes: [{ path: "src/a.ts", change: "modified", kind: "file", content: true }],
+      diff: "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1,2 @@\n a\n+b\n",
+    },
+  });
+  renderApp("/projects/p1/threads/t1");
+  await screen.findByText("The auth test fails ~1 in 10");
+  fireEvent.keyDown(window, { code: "KeyB", key: "B", metaKey: true, ctrlKey: true, shiftKey: true });
+  const card = await screen.findByRole("dialog", { name: "Thread details" });
+  expect(await within(card).findByRole("button", { name: /1 file changed/ })).toBeInTheDocument();
+  expect(await within(card).findByRole("button", { name: /A fork of it/ })).toBeInTheDocument();
+  fireEvent.contextMenu(within(card).getByRole("region", { name: "Lineage" }));
+  fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Lineage" }));
+  await waitFor(() => expect(within(card).queryByRole("region", { name: "Lineage" })).not.toBeInTheDocument());
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Reset to default" }));
+  expect(await within(card).findByRole("region", { name: "Lineage" })).toBeInTheDocument();
+});

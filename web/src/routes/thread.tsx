@@ -24,6 +24,7 @@ import { MachineChip, ResumingBanner } from "@/components/machine";
 import { notify } from "@/components/notices";
 import { SideChatsMenu, sideChatDisabledReason, useStartSideChat } from "@/components/side-chat";
 import { TerminalDrawerToggle } from "@/components/terminal-drawer";
+import { ThreadDetails } from "@/components/thread-details";
 import { ThreadHeader } from "@/components/thread-header";
 import { ThreadVisitWatermark } from "@/components/thread-watermark";
 import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
@@ -473,6 +474,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
           </Button>
         )}
         <SideChatsMenu thread={threadId} />
+        <ThreadDetails detail={d} entries={entries.data?.entries ?? []} machines={attached} context={context?.usage} />
         <TerminalDrawerToggle />
         <HeaderAction label={panel.open ? "Hide the panel" : "Show the panel"} onClick={() => setPanel({ open: !panel.open })}>
           <PanelRightIcon />
