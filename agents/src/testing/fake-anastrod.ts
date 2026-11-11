@@ -74,6 +74,19 @@ export class FakeAnastrod {
       const b = body as { server: string; tool: string; arguments: unknown };
       return this.json(200, this.mcpCall(b.server, b.tool, b.arguments));
     }
+    if (parts[1] === "threads" && parts[3] === "pull-requests") {
+      const b = body as { url?: string; repo?: string; head?: string; title?: string };
+      if (parts[4] === "open") {
+        const number = 39 + this.calls.filter((c) => c.path.endsWith("/pull-requests/open")).length;
+        const repo = b.repo ?? "acme/api";
+        return this.json(200, { repo, number, url: `https://github.com/${repo}/pull/${number}`, source: "created" });
+      }
+      if (parts[4] === undefined) {
+        const [repo = "acme/api", n = "1"] = (b.url ?? "").replace(/^https:\/\/github\.com\//, "").split(/#|\/pull\//);
+        return this.json(200, { repo, number: Number(n), url: `https://github.com/${repo}/pull/${n}`, source: "agent", summary: { title: "Linked" } });
+      }
+      return this.json(200, body);
+    }
     if (parts[0] !== "v1" || parts[1] !== "machines") return this.json(404, { detail: "not found" });
     const id = parts[2];
     const action = parts[3];

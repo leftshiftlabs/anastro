@@ -110,6 +110,47 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect(JSON.stringify(results[1])).toContain("ran pnpm test");
   });
 
+  it("opens, links and guides pull requests through apid as the thread", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const stops = [{ title: "The fix", path: "src/lib.rs", start_line: 1, end_line: 3, note: "Calls b." }];
+    const h = host(
+      fake,
+      new Map([
+        [
+          thread,
+          [
+            fauxAssistantMessage(fauxToolCall("pull_request_open", { head: "anastro/fix", title: "Fix it", draft: true }), {
+              stopReason: "toolUse",
+            }),
+            fauxAssistantMessage(fauxToolCall("pull_request_link", { pull_request: "https://github.com/acme/api/pull/7" }), {
+              stopReason: "toolUse",
+            }),
+            fauxAssistantMessage(
+              fauxToolCall("pull_request_guide", { pull_request: "acme/api#40", summary: "Read the core first.", stops }),
+              { stopReason: "toolUse" },
+            ),
+            fauxAssistantMessage("done"),
+          ],
+        ],
+      ]),
+    );
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "ship it" });
+    await settled(h, thread);
+    const open = fake.calls.find((c) => c.path === `/v1/threads/${thread}/pull-requests/open`)!;
+    expect(open.body).toEqual({ head: "anastro/fix", title: "Fix it", body: "", draft: true });
+    expect(open.headers.authorization).toBe(`Bearer token-${thread}`);
+    const link = fake.calls.find((c) => c.path === `/v1/threads/${thread}/pull-requests`)!;
+    expect(link.body).toEqual({ url: "https://github.com/acme/api/pull/7" });
+    const guide = fake.calls.find((c) => c.path === `/v1/threads/${thread}/pull-requests/acme/api/40/guide`)!;
+    expect(guide.method).toBe("PUT");
+    expect(guide.body).toEqual({ summary: "Read the core first.", stops });
+    const results = JSON.stringify((await log(h, thread)).filter((e) => e.kind === "pi.tool-result"));
+    expect(results).toContain("opened acme/api#40: https://github.com/acme/api/pull/40");
+    expect(results).toContain("linked acme/api#7: Linked");
+    expect(results).toContain("wrote a guide of 1 stop for acme/api#40");
+  });
+
   it("asks again for a bash result apid lost, with the same key, and runs it once", async () => {
     const thread = crypto.randomUUID();
     const fake = new FakeAnastrod();
