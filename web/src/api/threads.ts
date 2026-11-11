@@ -31,7 +31,7 @@ export async function loadOlder(qc: QueryClient, id: string, before: number) {
 }
 
 type SidecarState = Partial<
-  Pick<ThreadDetail, "conversation_id" | "pending_approvals" | "pending_questions" | "branches" | "run_failure" | "queued" | "todos">
+  Pick<ThreadDetail, "conversation_id" | "pending_approvals" | "pending_questions" | "branches" | "run_failure" | "queued" | "todos" | "clear_pending">
 > & {
   status?: ThreadDetail["thread"]["status"];
 };
@@ -71,6 +71,7 @@ export function useThreadEvents(id: string, after: number | undefined, enabled: 
           pending_approvals: s.pending_approvals ?? d.pending_approvals,
           pending_questions: s.pending_questions ?? d.pending_questions,
           branches: s.branches ?? d.branches,
+          clear_pending: s.clear_pending ?? d.clear_pending,
           run_failure: s.run_failure ?? null,
           queued: s.queued ?? d.queued,
           todos: s.todos ?? null,

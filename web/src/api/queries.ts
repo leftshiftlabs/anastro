@@ -61,6 +61,14 @@ export const threadQuery = (id: string) =>
     queryFn: () => call(api.GET("/v1/threads/{id}", { params: { path: { id } } })),
   });
 
+/** A thread's side chats (§14.14), newest first; under `threads`, so what refreshes the lists refreshes them. */
+export const sideChatsQuery = (id: string) =>
+  queryOptions({
+    queryKey: ["threads", { sideOf: id }],
+    queryFn: () => call(api.GET("/v1/threads/{id}/side-chats", { params: { path: { id } } })),
+    refetchInterval: 15_000,
+  });
+
 /** The newest page of a branch's log (the thread's current one by default). */
 export const entriesQuery = (id: string, branch?: number) =>
   queryOptions({

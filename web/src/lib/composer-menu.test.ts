@@ -7,6 +7,8 @@ import {
   machineOfLink,
   matchMachines,
   matchThreads,
+  isClearCommand,
+  parseSideCommand,
   rankFiles,
   replaceRange,
   searchCommands,
@@ -49,6 +51,23 @@ test("commands match by name, then by what they do; some only at the start", () 
   expect(ids("p")).toEqual(["compact", "model"]);
   expect(ids("mdl")).toEqual(["model"]);
   expect(ids("zzz")).toEqual([]);
+});
+
+test("/clear and /side are whole messages; /btw is /side", () => {
+  expect(isClearCommand(" /clear ")).toBe(true);
+  expect(isClearCommand("/CLEAR")).toBe(true);
+  expect(isClearCommand("/clear now")).toBe(false);
+  expect(isClearCommand("please /clear")).toBe(false);
+  expect(parseSideCommand("/side what does this do?\nbriefly")).toEqual({ question: "what does this do?\nbriefly" });
+  expect(parseSideCommand("/btw  why?")).toEqual({ question: "why?" });
+  expect(parseSideCommand("/side")).toEqual({ question: "" });
+  expect(parseSideCommand("/sidebar")).toBeNull();
+  expect(parseSideCommand("ask /side")).toBeNull();
+  const commands: Command[] = [
+    { id: "side", description: "Ask a side question in a new side chat" },
+    { id: "clear", description: "Start a fresh session" },
+  ];
+  expect(searchCommands(commands, "", false)).toEqual([]);
 });
 
 test("files rank by their name, then their path", () => {

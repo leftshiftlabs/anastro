@@ -19,10 +19,15 @@ export function DeleteThreadDialog({
   thread: t,
   open,
   onOpenChange,
+  sideChat = false,
+  onDeleted,
 }: {
   thread: Pick<Thread, "id" | "project" | "title">;
   open: boolean;
   onOpenChange(open: boolean): void;
+  /** A side chat's (§14.14), as T3 Code words it. */
+  sideChat?: boolean;
+  onDeleted?(): void;
 }) {
   const qc = useQueryClient();
   const navigate = useNavigate();
@@ -44,6 +49,7 @@ export function DeleteThreadDialog({
           : navigate({ to: "/projects/$projectId", params: { projectId: t.project }, replace: true }));
       }
       qc.removeQueries({ queryKey: ["thread", t.id] });
+      onDeleted?.();
     },
     onError: (e) => notify(`Failed to delete thread: ${errorMessage(e)}`),
   });
@@ -58,9 +64,11 @@ export function DeleteThreadDialog({
     >
       <DialogPopup showCloseButton={false} className="max-w-md">
         <DialogHeader>
-          <DialogTitle>Delete thread "{t.title || "Untitled"}"?</DialogTitle>
+          <DialogTitle>
+            Delete {sideChat ? "side chat" : "thread"} "{t.title || "Untitled"}"?
+          </DialogTitle>
           <DialogDescription>
-            This permanently clears conversation history for this thread.
+            {sideChat ? "This permanently clears its conversation history." : "This permanently clears conversation history for this thread."}
             {attached.length > 0 && !destroy && ` Its machines (${names}) are detached and keep running in the project.`}
           </DialogDescription>
         </DialogHeader>

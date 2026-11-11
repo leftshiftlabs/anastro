@@ -23,6 +23,7 @@ import { entryId, loadOlder, useThreadEvents } from "@/api/threads";
 import type { Approval, Branch, Machine, Question, QueuedMessage, ThreadDetail } from "@/api/types";
 import { type Access, AccessPicker } from "@/components/chat/access-picker";
 import { ApprovalPanel } from "@/components/chat/approval-panel";
+import { ClearBanner } from "@/components/chat/clear-banner";
 import { ChatDropZone, Composer, type Message } from "@/components/chat/composer";
 import { TasksBanner } from "@/components/chat/plan";
 import { QuestionPanel } from "@/components/chat/question-panel";
@@ -36,6 +37,7 @@ import { ConfirmDialog } from "@/components/confirm";
 import { DeleteThreadDialog } from "@/components/delete-thread";
 import { MachineChip, ResumingBanner } from "@/components/machine";
 import { notify } from "@/components/notices";
+import { SideChatsMenu, sideChatDisabledReason, useStartSideChat } from "@/components/side-chat";
 import { TerminalDrawerToggle } from "@/components/terminal-drawer";
 import { ThreadVisitWatermark } from "@/components/thread-watermark";
 import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
@@ -44,6 +46,7 @@ import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "@/compone
 import { Rows } from "@/components/ui/skeleton";
 import { showCopiedNotice } from "@/components/ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
+import { isClearCommand, parseSideCommand } from "@/lib/composer-menu";
 import { machineCalls, type TurnChange, turnChanges } from "@/lib/diff-scopes";
 import { bashDetails, contextTokens, type RawEntry, items as toItems, type ToolCall } from "@/lib/entries";
 import { onFindRequest, stepFindIndex } from "@/lib/find";
@@ -228,6 +231,18 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
         setEditing(null);
       });
     }
+    // `/clear` and `/side` (or `/btw`) as the whole message are commands, as in T3 Code.
+    const side = parseSideCommand(m.text);
+    if (side) {
+      const reason = sideChatDisabledReason(detail.data, raw.length > 0);
+      if (reason) return Promise.reject(new Error(reason));
+      if (m.attachments.length) return Promise.reject(new Error("Side chats take text only: remove the attachments, then send it again."));
+      return sideChat.start(side.question);
+    }
+    if (isClearCommand(m.text) && !m.attachments.length) {
+      if (status && busy(status)) return Promise.reject(new Error("Stop the thread, or wait for it to finish, to clear its context."));
+      return call(api.POST("/v1/threads/{id}/clear", { params: { path: { id: threadId } } })).then((d) => qc.setQueryData(["thread", threadId], d));
+    }
     const path = { id: threadId };
     const request_id = crypto.randomUUID();
     const extra = {
@@ -316,6 +331,21 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     onSuccess: refresh,
     onError: failed("Compacting"),
   });
+  // `/clear` (§14.13): the next message starts a fresh session, until you keep the current one.
+  const clear = useMutation({
+    mutationFn: (op: "clear" | "undo") =>
+      call(
+        op === "clear"
+          ? api.POST("/v1/threads/{id}/clear", { params: { path: { id: threadId } } })
+          : api.POST("/v1/threads/{id}/clear/undo", { params: { path: { id: threadId } } }),
+      ),
+    onSuccess: (d) => qc.setQueryData(["thread", threadId], d),
+    onError: (e: Error, op) => {
+      notify(`${op === "clear" ? "Clearing the context" : "Keeping the current session"}: ${e.message}`);
+      refresh();
+    },
+  });
+  const sideChat = useStartSideChat(threadId);
   const control = useMutation({
     mutationFn: (op: "abort" | "retry" | "archive"): Promise<unknown> => {
       const params = { params: { path: { id: threadId } } };
@@ -458,6 +488,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
             <RotateCwIcon /> Retry
           </Button>
         )}
+        <SideChatsMenu thread={threadId} />
         <TerminalDrawerToggle />
         <HeaderAction label={panel.open ? "Hide the panel" : "Show the panel"} onClick={() => setPanel({ open: !panel.open })}>
           <PanelRightIcon />
@@ -561,6 +592,8 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
             footer={<AccessPicker access={t.access} onAccess={(access) => access !== t.access && update.mutate({ access })} />}
             mentions={{ project: projectId, thread: threadId, machines: attached }}
             onNewThread={() => void navigate({ to: "/projects/$projectId", params: { projectId } })}
+            sideChat={{ disabledReason: sideChatDisabledReason(d, raw.length > 0) }}
+            onClear={!busy(t.status) && raw.length > 0 && !d.clear_pending ? () => clear.mutate("clear") : undefined}
             editing={
               edit
                 ? {
@@ -576,6 +609,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
             banners={
               <>
                 {tasks && <TasksBanner steps={tasks} />}
+                {d.clear_pending && <ClearBanner onUndo={() => clear.mutate("undo")} undoing={clear.isPending} />}
                 <QueuedMessages
                   ref={queue}
                   queued={d.queued}

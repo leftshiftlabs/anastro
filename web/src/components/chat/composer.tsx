@@ -121,6 +121,10 @@ type Props = {
   mentions?: { project?: string; thread?: string; machines?: readonly Machine[] };
   /** `/new`: start another thread in the project. */
   onNewThread?(): void;
+  /** `/side` and `/btw` (T3 Code's side chats): offered, and why they can't start now. Sending one is `onSend`'s. */
+  sideChat?: { disabledReason: string | null };
+  /** `/clear` (T3 Code's fresh session): the next message starts a new context. */
+  onClear?(): void;
 };
 
 const SIGIL: Record<Trigger["kind"], string> = { mention: "@", command: "/" };
@@ -247,6 +251,8 @@ export function Composer({
   onPageScroll,
   mentions,
   onNewThread,
+  sideChat,
+  onClear,
 }: Props) {
   const text = useUi((s) => s.drafts[draftKey] ?? "");
   const setDraft = useUi((s) => s.setDraft);
@@ -304,6 +310,13 @@ export function Composer({
     ...(traits && onTraits && hasTraits(capabilitiesOf(models.data?.data, model))
       ? [{ id: "effort" as const, description: "Change how hard the model thinks, and fast mode" }]
       : []),
+    ...(sideChat && !editing
+      ? [
+          { id: "side" as const, description: sideChat.disabledReason ?? "Ask a side question in a new side chat", disabled: !!sideChat.disabledReason },
+          { id: "btw" as const, description: sideChat.disabledReason ?? "Same as /side", disabled: !!sideChat.disabledReason },
+        ]
+      : []),
+    ...(onClear && !editing ? [{ id: "clear" as const, description: "Start a fresh session; earlier messages stay visible" }] : []),
     ...(context?.onCompact && !editing
       ? [
           {
@@ -473,13 +486,14 @@ export function Composer({
     if (!menuTrigger) return;
     if (item.type === "command") {
       if (item.disabled) return;
-      const next = replaceRange(text, menuTrigger.start, menuTrigger.end, "");
+      const next = replaceRange(text, menuTrigger.start, menuTrigger.end, item.command === "side" || item.command === "btw" ? `/${item.command} ` : "");
       setTrigger(null);
       setHighlighted(null);
       replace(next.text, next.cursor);
       if (item.command === "model") return setModelOpen(true);
       if (item.command === "effort") return setTraitsOpen(true);
       if (item.command === "compact") context?.onCompact?.();
+      else if (item.command === "clear") onClear?.();
       else if (item.command === "new") return onNewThread?.();
       input.current?.focus();
       return;

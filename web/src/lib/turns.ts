@@ -36,7 +36,7 @@ export type Row =
   | { kind: "answer"; id: string; entry: number; question: QuestionData }
   | { kind: "plan"; id: string; entry: number; plan: PlanData }
   | { kind: "todos"; id: string; entry: number; todos: TodosData }
-  | { kind: "note"; id: string; entry: number; text: string; compaction?: { active?: boolean } }
+  | { kind: "note"; id: string; entry: number; text: string; compaction?: { active?: boolean }; session?: true }
   /** The model or effort changed between answers (T3 Code's model switch row). */
   | { kind: "switch"; id: string; entry: number; from: Config; to: Config };
 
@@ -313,8 +313,11 @@ export function turnFolds(rows: Row[], active: boolean): Map<string, TurnFold> {
       if (attempt.length > 0) out.set(attempt[0].id, { turn: user.id, label: "Superseded attempt", at: user.at, hidden: new Set(attempt.map((r) => r.id)), cutOff: true });
       continue;
     }
-    // A proposed plan is what its turn is for: it stays out of the fold.
-    const hidden = turn.filter((r, i) => i !== terminal && r.kind !== "plan" && !(i > terminal && r.kind === "work" && r.entries.some(failed)));
+    // A proposed plan is what its turn is for: it stays out of the fold, as does where a new session starts.
+    const hidden = turn.filter(
+    (r, i) =>
+      i !== terminal && r.kind !== "plan" && !(r.kind === "note" && r.session) && !(i > terminal && r.kind === "work" && r.entries.some(failed)),
+  );
     // Only answers (a failed one and its retries) and notes: no work to tell of.
     if (!hidden.some((r) => r.kind !== "note" && r.kind !== "text" && r.kind !== "switch")) continue;
     const ends = turn.map(end).filter((t) => t !== undefined);

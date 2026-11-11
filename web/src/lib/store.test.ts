@@ -1,6 +1,24 @@
 import { expect, test } from "vitest";
 import { DRAWER_HEIGHT, drawerOf, useUi } from "./store";
 
+test("a side chat opens in a tab of the thread's panel, once, keeping the machine shown", () => {
+  const ui = useUi.getState();
+  ui.showThread("t5");
+  ui.inspect("diff", "m1");
+  ui.openSideChat("s1");
+  ui.openSideChat("s1");
+  expect(useUi.getState().tabs).toEqual([
+    { id: "diff", kind: "diff" },
+    { id: "side:s1", kind: "side", thread: "s1" },
+  ]);
+  expect(useUi.getState().inspector).toEqual({ tab: "side:s1", machine: "m1" });
+  ui.showThread("t6");
+  expect(useUi.getState().tabs).toEqual([]);
+  ui.showThread("t5");
+  expect(useUi.getState().inspector.tab).toBe("side:s1");
+  ui.showThread(undefined);
+});
+
 test("each thread keeps its panel, and gets it back after a reload", async () => {
   const ui = useUi.getState();
   ui.showThread("t1");

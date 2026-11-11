@@ -63,13 +63,25 @@ function rank<T>(items: readonly T[], score: (item: T) => number | null): T[] {
     .map((r) => r.item);
 }
 
-/** The composer's `/` commands: T3 Code's `/model`, and ours for its effort picker, compacting and a new thread. */
-export type CommandId = "model" | "effort" | "compact" | "new";
+/**
+ * The composer's `/` commands: T3 Code's `/model`, `/side` (and `/btw`) and
+ * `/clear`, and ours for its effort picker, compacting and a new thread.
+ */
+export type CommandId = "model" | "effort" | "side" | "btw" | "clear" | "compact" | "new";
 
 export type Command = { id: CommandId; description: string; disabled?: boolean };
 
 /** What only starts a message, as T3 Code's provider commands and `/clear`. */
-const START_ONLY: ReadonlySet<CommandId> = new Set(["compact", "new"]);
+const START_ONLY: ReadonlySet<CommandId> = new Set(["side", "btw", "clear", "compact", "new"]);
+
+/** `/clear` as the whole message (T3 Code's isClearComposerCommand). */
+export const isClearCommand = (text: string) => /^\/clear\s*$/i.test(text.trim());
+
+/** `/side [question]`, or `/btw [question]`, as the whole message (T3 Code's parseSideChatCommand). */
+export function parseSideCommand(text: string): { question: string } | null {
+  const m = /^\/(?:side|btw)(?:\s+([\s\S]*))?$/i.exec(text.trim());
+  return m ? { question: m[1]?.trim() ?? "" } : null;
+}
 
 /**
  * The commands for `/query`, best first (T3 Code's searchSlashCommandItems):

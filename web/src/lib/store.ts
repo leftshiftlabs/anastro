@@ -8,13 +8,16 @@ export type InspectorTab = "diff" | "files" | "term" | "machine";
 
 /**
  * A tab you opened in the panel (T3 Code's right panel surfaces): one of
- * each kind, its id the kind, about the machine shown; or a file on a machine.
+ * each kind, its id the kind, about the machine shown; a file on a machine;
+ * or a side chat of the thread (§14.14).
  */
 export type PanelTab =
   | { id: InspectorTab; kind: InspectorTab }
-  | { id: `file:${string}`; kind: "file"; machine: string; path: string };
+  | { id: `file:${string}`; kind: "file"; machine: string; path: string }
+  | { id: `side:${string}`; kind: "side"; thread: string };
 
 export const fileTab = (machine: string, path: string): PanelTab => ({ id: `file:${machine}:${path}`, kind: "file", machine, path });
+export const sideChatTab = (thread: string): PanelTab => ({ id: `side:${thread}`, kind: "side", thread });
 
 const MAX_CLOSED = 20;
 
@@ -172,6 +175,8 @@ type Ui = {
   fileLine?: { tab: string; line: number; request: number };
   /** Turn a file's tab into the Files tab, at its machine's root. */
   showRoot(id: string): void;
+  /** Open a side chat of the thread shown in its own tab (T3 Code's openSideChat). */
+  openSideChat(thread: string): void;
   setDiff(diff?: DiffTarget): void;
   setDiffPrefs(prefs: Partial<DiffPrefs>): void;
   setFilePrefs(prefs: Partial<FilePrefs>): void;
@@ -382,6 +387,7 @@ export const useUi = create<Ui>()(
             const tabs = s.tabs.flatMap((t) => (t.id === id ? files : [t]));
             return { tabs, inspector: { tab: "files", machine: tab.machine }, panel: { ...s.panel, open: true } };
           }),
+        openSideChat: (thread) => update((s) => open(s, sideChatTab(thread))),
         setDiff: (diff) => update(() => ({ diff })),
         setDiffPrefs: (prefs) => set((s) => ({ diffPrefs: { ...s.diffPrefs, ...prefs } })),
         setFilePrefs: (prefs) => set((s) => ({ filePrefs: { ...s.filePrefs, ...prefs } })),

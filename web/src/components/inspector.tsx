@@ -1,7 +1,21 @@
 // The right panel's tab strip and empty state follow T3 Code's RightPanelTabs
 // and PanelLayoutControls (MIT; see THIRD_PARTY_NOTICES.md).
-import { useQuery } from "@tanstack/react-query";
-import { ChevronLeft, ChevronRight, FileDiff, FileIcon, Files, Hexagon, Maximize2, Minimize2, PanelRightIcon, Plus, type LucideIcon, TerminalSquare } from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  ChevronLeft,
+  ChevronRight,
+  FileDiff,
+  FileIcon,
+  Files,
+  Hexagon,
+  Maximize2,
+  MessagesSquare,
+  Minimize2,
+  PanelRightIcon,
+  Plus,
+  type LucideIcon,
+  TerminalSquare,
+} from "lucide-react";
 import {
   type DragEvent as ReactDragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -15,12 +29,14 @@ import {
   useState,
 } from "react";
 import { useMachineAction } from "@/api/machines";
-import { machineQuery, machinesQuery, membersQuery, projectsQuery } from "@/api/queries";
+import { entriesQuery, machineQuery, machinesQuery, membersQuery, projectsQuery, threadQuery } from "@/api/queries";
 import type { Machine } from "@/api/types";
 import { type InspectorTab, type PanelTab, useUi } from "@/lib/store";
 import { useTerminalName } from "@/lib/terminals";
 import { cn } from "@/lib/utils";
 import { MachineDetails } from "./machine";
+import { notify } from "./notices";
+import { closeSideChat, SideChatPane, SideChatTabIcon, sideChatDisabledReason, useSideChatTab, useStartSideChat } from "./side-chat";
 import { Button } from "./ui/button";
 import { Kbd } from "./ui/kbd";
 import { Menu, MenuItem, MenuPopup, MenuShortcut, MenuTrigger } from "./ui/menu";
@@ -154,18 +170,39 @@ const SURFACE_NEEDS: Record<InspectorTab, { fits: (m: Machine) => boolean; hint:
   machine: { fits: () => true, hint: "Available when the thread has a machine." },
 };
 
-/** The tabs you can open: each on the machine shown when it fits, else the first of the thread's that does. */
+/**
+ * The tabs you can open: each on the machine shown when it fits, else the
+ * first of the thread's that does; and in a thread, a new side chat (T3 Code's).
+ */
 function useSurfaceActions() {
   const inspect = useUi((s) => s.inspect);
   const thread = useUi((s) => s.thread);
   const selected = useUi((s) => s.inspector.machine);
   const machines = useQuery({ ...machinesQuery({ thread: thread ?? "" }), enabled: !!thread });
   const shown = useQuery({ ...machineQuery(selected ?? ""), enabled: !!selected });
+  const detail = useQuery({ ...threadQuery(thread ?? ""), enabled: !!thread });
+  const entries = useQuery({ ...entriesQuery(thread ?? ""), enabled: !!thread });
+  const side = useStartSideChat(thread);
   const live = [shown.data, ...(machines.data ?? [])].filter((m): m is Machine => !!m && m.state !== "destroyed");
-  return INSPECTOR_TABS.map((t) => {
-    const m = live.find(SURFACE_NEEDS[t.id].fits);
-    return { ...t, available: !!m, open: () => inspect(t.id, m?.id) };
-  });
+  const actions: { id: InspectorTab | "side"; label: string; icon: LucideIcon; key: string; shortcut?: string; available: boolean; hint: string; open(): void }[] =
+    INSPECTOR_TABS.map((t) => {
+      const m = live.find(SURFACE_NEEDS[t.id].fits);
+      return { ...t, available: !!m, hint: SURFACE_NEEDS[t.id].hint, open: () => inspect(t.id, m?.id) };
+    });
+  if (!thread) return actions;
+  const reason = sideChatDisabledReason(detail.data, (entries.data?.entries.length ?? 0) > 0);
+  return [
+    ...actions,
+    {
+      id: "side",
+      label: "Side chat",
+      icon: MessagesSquare,
+      key: "S",
+      available: !reason && !side.pending,
+      hint: reason ?? "Starting a side chat",
+      open: () => void side.start().catch((e: Error) => notify(`Starting a side chat: ${e.message}`)),
+    },
+  ];
 }
 
 type SurfaceAction = ReturnType<typeof useSurfaceActions>[number];
@@ -177,6 +214,7 @@ function surfaceForKey(actions: SurfaceAction[], e: Pick<KeyboardEvent, "key" | 
 
 /** A tab's title, icon and shortcut: a file's is its name and the file tree's icon for it. */
 function tabLabel(tab: PanelTab): { title: string; icon: ReactNode; shortcut?: string } {
+  if (tab.kind === "side") return { title: "Side chat", icon: <MessagesSquare className="size-3 shrink-0" /> };
   if (tab.kind === "file")
     return {
       title: tab.path.slice(tab.path.lastIndexOf("/") + 1),
@@ -201,11 +239,15 @@ function PanelTabView(props: {
   onDragEnd: () => void;
 }) {
   const label = tabLabel(props.tab);
-  const { icon, shortcut } = label;
+  const { shortcut } = label;
   // The terminal's is the one you're in's name: what runs in it (T3 Code's RightPanelTabs).
   const thread = useUi((s) => s.thread);
   const machine = useUi((s) => (props.tab.kind === "term" ? s.inspector.machine : undefined));
-  const title = useTerminalName(thread, machine, undefined, true) ?? label.title;
+  const terminal = useTerminalName(thread, machine, undefined, true);
+  // A side chat's is its title, and its icon says whether it works or needs you.
+  const side = useSideChatTab(props.tab.kind === "side" ? props.tab.thread : undefined);
+  const title = props.tab.kind === "side" ? side.title || label.title : (terminal ?? label.title);
+  const icon = props.tab.kind === "side" ? <SideChatTabIcon state={side.state} /> : label.icon;
   return (
     <div
       data-active-tab={props.active}
@@ -242,6 +284,7 @@ function PanelTabView(props: {
             <button
               type="button"
               role="tab"
+              aria-label={props.tab.kind === "side" && side.state ? `${title}, ${side.state}` : undefined}
               aria-selected={props.active}
               onClick={props.onActivate}
               className="flex min-w-0 cursor-pointer items-center rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -277,7 +320,7 @@ function SurfaceMenuItem({ action }: { action: SurfaceAction }) {
   return (
     <Tooltip>
       <TooltipTrigger render={item} />
-      <TooltipPopup side="top">{SURFACE_NEEDS[action.id].hint}</TooltipPopup>
+      <TooltipPopup side="top">{action.hint}</TooltipPopup>
     </Tooltip>
   );
 }
@@ -289,6 +332,7 @@ function PanelTabs() {
   const tabs = useUi((s) => s.tabs);
   const active = useUi((s) => s.inspector.tab);
   const ui = useUi.getState();
+  const qc = useQueryClient();
   const actions = useSurfaceActions();
   const addRef = useRef<HTMLButtonElement>(null);
   const [adding, setAdding] = useState(false);
@@ -340,7 +384,7 @@ function PanelTabs() {
             tab={t}
             active={t.id === active}
             onActivate={() => ui.activateTab(t.id)}
-            onClose={() => ui.closeTab(t.id)}
+            onClose={() => (t.kind === "side" ? closeSideChat(qc, t.thread) : ui.closeTab(t.id))}
             onContextMenu={(e) => {
               e.preventDefault();
               e.stopPropagation();
@@ -596,7 +640,7 @@ function RightPanelEmptyState() {
                   <span className="min-w-0 flex-1 truncate">{a.label}</span>
                   <Kbd>{a.key}</Kbd>
                 </TooltipTrigger>
-                <TooltipPopup side="top">{SURFACE_NEEDS[a.id].hint}</TooltipPopup>
+                <TooltipPopup side="top">{a.hint}</TooltipPopup>
               </Tooltip>
             );
           })}
@@ -640,7 +684,9 @@ export function Inspector({ sheet = false }: { sheet?: boolean }) {
         <RightPanelToggle />
       </div>
       <div className="flex min-h-0 flex-1 flex-col" data-right-panel-surface-content>
-        {shown && (shown.kind === "file" || inspector.machine) ? (
+        {shown?.kind === "side" ? (
+          <SideChatPane key={shown.thread} thread={shown.thread} />
+        ) : shown && (shown.kind === "file" || inspector.machine) ? (
           <MachinePane id={shown.kind === "file" ? shown.machine : inspector.machine!} tab={shown} />
         ) : (
           <RightPanelEmptyState />

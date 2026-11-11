@@ -886,6 +886,9 @@ test("/model opens the model picker, /effort the traits, /compact compacts and /
   expect(within(list).getAllByRole("option").map((o) => /^\/[a-z]+/.exec(o.textContent ?? "")?.[0])).toEqual([
     "/model",
     "/effort",
+    "/side",
+    "/btw",
+    "/clear",
     "/compact",
     "/new",
   ]);
@@ -1112,4 +1115,144 @@ test("an answered question is one row in the log: the question and the answer, e
   fireEvent.click(screen.getByText("SQLite · Search, Export"));
   expect(screen.getByText("Which features should it ship with?")).toBeInTheDocument();
   expect(screen.getByText("Search, Export")).toBeInTheDocument();
+});
+
+test("/clear makes the next message start a fresh session, until you keep the current one", async () => {
+  let pending = false;
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/threads/:id/entries": entries,
+    "GET /v1/machines": [],
+    "GET /v1/threads/:id": () => thread({ status: "idle" }, { clear_pending: pending }),
+    "POST /v1/threads/:id/clear": () => {
+      pending = true;
+      return thread({ status: "idle" }, { clear_pending: true });
+    },
+    "POST /v1/threads/:id/clear/undo": () => {
+      pending = false;
+      return thread({ status: "idle" }, { clear_pending: false });
+    },
+  });
+  renderApp("/projects/p1/threads/t1");
+  const box = await screen.findByRole("textbox", { name: "Message" });
+  await userEvent.type(box, "/clear{Enter}");
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/clear")).toHaveLength(1));
+  expect(await screen.findByText("Your next message starts a fresh session")).toBeInTheDocument();
+  expect(box).toHaveValue("");
+
+  fireEvent.click(screen.getByRole("button", { name: "Keep the current session" }));
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/clear/undo")).toHaveLength(1));
+  await waitFor(() => expect(screen.queryByText("Your next message starts a fresh session")).not.toBeInTheDocument());
+  expect(api.find("POST", "/v1/threads/t1/messages")).toHaveLength(0);
+});
+
+test("a reset in the log is a New session divider", async () => {
+  fakeApi({
+    ...signedIn,
+    "GET /v1/machines": [],
+    "GET /v1/threads/:id": thread({ status: "idle" }),
+    "GET /v1/threads/:id/entries": {
+      entries: [
+        { conversation_id: 1, entry: { id: 6, kind: "pi.user", model: [{ role: "user", content: "Start over on the cache" }] } },
+        { conversation_id: 1, entry: { id: 5, kind: "pi.reset", head: 5 } },
+        ...entries.entries,
+      ],
+      next_before: null,
+    },
+  });
+  renderApp("/projects/p1/threads/t1");
+  expect(await screen.findByText("Start over on the cache")).toBeInTheDocument();
+  expect(screen.getByText("New session")).toBeInTheDocument();
+});
+
+describe("side chats", () => {
+  const side = thread({ id: "s1", title: "Why does it fail?", side_of: "t1", forked_from: "t1", forked_at_entry: 4, status: "running" });
+  const sideEntries = {
+    entries: [
+      { conversation_id: 9, entry: { id: 12, kind: "pi.user", model: [{ role: "user", content: "Why does it fail?" }] } },
+      ...entries.entries,
+    ],
+    next_before: null,
+  };
+  const routes = {
+    ...signedIn,
+    "GET /v1/machines": [],
+    "POST /v1/threads/:id/steer": { submission_id: 1 },
+    "GET /v1/threads/:id": (_: unknown, p: Record<string, string>) => (p.id === "s1" ? side : thread({ status: "running" })),
+    "GET /v1/threads/:id/entries": (_: unknown, p: Record<string, string>) => (p.id === "s1" ? sideEntries : entries),
+    "GET /v1/threads/:id/side-chats": (_: unknown, p: Record<string, string>) => (p.id === "t1" ? [side.thread] : []),
+    "POST /v1/threads/:id/fork": { thread: side, machines: [] },
+  };
+
+  test("/side asks in a side chat tab while the thread works", async () => {
+    const api = fakeApi(routes);
+    renderApp("/projects/p1/threads/t1");
+    const box = await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.change(box, { target: { value: "/side Why does it fail?" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(api.find("POST", "/v1/threads/t1/fork")).toHaveLength(1));
+    expect(api.find("POST", "/v1/threads/t1/fork")[0].body).toEqual({ side_chat: true, message: "Why does it fail?" });
+    expect(api.find("POST", "/v1/threads/t1/steer")).toHaveLength(0);
+    expect(useUi.getState().tabs.map((t) => t.id)).toContain("side:s1");
+
+    // The tab is the side chat's, with its state; the pane shows what it asked after the fork, and its own composer.
+    const tab = await screen.findByRole("tab", { name: "Why does it fail?, running" });
+    expect(tab).toHaveAttribute("aria-selected", "true");
+    const pane = document.querySelector("[data-side-chat-pane]") as HTMLElement;
+    expect(await within(pane).findByText("Side chat from the thread at this point")).toBeInTheDocument();
+    // Its title, and what it asked.
+    expect(within(pane).getAllByText("Why does it fail?")).toHaveLength(2);
+    expect(within(pane).queryByText("The auth test fails ~1 in 10")).not.toBeInTheDocument();
+    expect(within(pane).getByRole("textbox", { name: "Message" })).toBeInTheDocument();
+
+    // And the thread lists it under itself.
+    fireEvent.click(await screen.findByRole("button", { name: "Side chats · 1 running" }));
+    expect(await screen.findByRole("menuitem", { name: /Why does it fail\?/ })).toBeInTheDocument();
+  });
+
+  test("+ starts a side chat in a tab that shows its state; closing one nothing was asked in deletes it", async () => {
+    const blank = thread({ id: "s1", title: "Side chat", side_of: "t1", forked_from: "t1", forked_at_entry: 4 });
+    let sideStatus: "idle" | "running" = "running";
+    const api = fakeApi({
+      ...routes,
+      "GET /v1/threads/:id": (_: unknown, p: Record<string, string>) =>
+        p.id === "s1" ? { ...blank, thread: { ...blank.thread, status: sideStatus } } : thread({ status: "running" }),
+      "GET /v1/threads/:id/entries": entries,
+      "POST /v1/threads/:id/fork": { thread: blank, machines: [] },
+      "DELETE /v1/threads/:id": { id: "s1", detached: [], destroyed: [], side_chats: [] },
+    });
+    useUi.setState({ tabs: [], inspector: { tab: null } });
+    renderApp("/projects/p1/threads/t1");
+    await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.click(screen.getByRole("button", { name: "Add panel surface" }));
+    await waitFor(() => expect(screen.getByRole("menuitem", { name: /Side chat/ })).not.toHaveAttribute("aria-disabled", "true"));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Side chat/ }));
+    await waitFor(() => expect(api.find("POST", "/v1/threads/t1/fork")).toHaveLength(1));
+    expect(api.find("POST", "/v1/threads/t1/fork")[0].body).toEqual({ side_chat: true });
+    const tab = await screen.findByRole("tab", { name: "Side chat, running" });
+    expect(tab).toHaveAttribute("aria-selected", "true");
+    expect(document.querySelector('[data-side-chat-state="running"]')).not.toBeNull();
+    expect(await screen.findByText(/Ask a side question\. The agent here sees the thread/)).toBeInTheDocument();
+
+    // Idle, with nothing asked: closing it deletes it, and the copies of machines made for it.
+    sideStatus = "idle";
+    await waitFor(() => expect(FakeEventSource.instances.some((e) => e.url.includes("/s1/"))).toBe(true));
+    act(() => FakeEventSource.instances.find((e) => e.url.includes("/s1/"))!.emit("status", { status: "idle", conversation_id: 1, branches: [] }));
+    await screen.findByRole("tab", { name: "Side chat" });
+    fireEvent.click(screen.getByRole("button", { name: "Close Side chat" }));
+    await waitFor(() => expect(api.find("DELETE", "/v1/threads/s1")).toHaveLength(1));
+    expect(api.find("DELETE", "/v1/threads/s1")[0].query.get("destroy_machines")).toBe("true");
+    expect(useUi.getState().tabs).toEqual([]);
+  });
+
+  test("/btw with attachments, or from a side chat, is refused", async () => {
+    const api = fakeApi(routes);
+    renderApp("/projects/p1/threads/s1");
+    const box = await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.change(box, { target: { value: "/btw and this?" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(await screen.findByText("Side chats cannot start side chats.")).toBeInTheDocument();
+    expect(api.find("POST", "/v1/threads/s1/fork")).toHaveLength(0);
+    expect(box).toHaveValue("/btw and this?");
+  });
 });

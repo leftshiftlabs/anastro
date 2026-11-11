@@ -123,7 +123,7 @@ export type Item =
   | { kind: "plan"; id: number; plan: PlanData }
   | { kind: "todos"; id: number; todos: TodosData }
   /** `compaction`: a compaction's summary, or one running now (`active`). */
-  | { kind: "note"; id: number; text: string; compaction?: { active?: boolean } };
+  | { kind: "note"; id: number; text: string; compaction?: { active?: boolean }; session?: true };
 
 /** Live state of the conversation, as the `live` event carries it (Pi's `LiveState`). */
 export type Live = {
@@ -287,7 +287,7 @@ export function items(entries: RawEntry[], live?: Live): Item[] {
         break;
       }
       case "pi.reset":
-        out.push({ kind: "note", id: e.id, text: "New context" });
+        out.push({ kind: "note", id: e.id, text: "New session", session: true });
         break;
       default:
         break;
