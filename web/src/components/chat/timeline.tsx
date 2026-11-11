@@ -109,7 +109,15 @@ type Props = EntryActions & {
   find?: { query: string; index: number; onCount(count: number): void };
   /** What waits at the end, out of view while you read back: "2 queued" (T3 Code's scroll-to-end summary). */
   endSummary?: string | null;
+  /** Where the timeline was left is kept under this, and it opens there again (T3 Code's position restore): the thread. */
+  positionKey?: string;
 };
+
+/** Where you left a timeline: at its end, or reading back, at a row and how far into it. */
+type Position = { atEnd: boolean; row?: string; within: number };
+
+/** Each timeline's position, by its key, for this session. */
+const positions = new Map<string, Position>();
 
 export type TimelineHandle = { page(key: PageKey): void };
 
@@ -118,9 +126,24 @@ const AT_BOTTOM_PX = 48;
 const PAGE_OVERLAP_PX = 36;
 
 /** The thread's log as T3 Code draws a chat (§15.2), following the newest while you're at the bottom. */
-export function Timeline({ rows, pending, asking = [], workingSince, active = false, changes, before, after, handle, find, endSummary, ...actions }: Props) {
+export function Timeline({
+  rows,
+  pending,
+  asking = [],
+  workingSince,
+  active = false,
+  changes,
+  before,
+  after,
+  handle,
+  find,
+  endSummary,
+  positionKey,
+  ...actions
+}: Props) {
   const scroller = useRef<HTMLDivElement>(null);
-  const atBottom = useRef(true);
+  const [left] = useState(() => (positionKey ? positions.get(positionKey) : undefined));
+  const atBottom = useRef(!left || left.atEnd);
   const [showJump, setShowJump] = useState(false);
   const userRows = useRef(new Map<string, HTMLElement>());
   const [current, setCurrent] = useState<number | null>(null);
@@ -146,11 +169,19 @@ export function Timeline({ rows, pending, asking = [], workingSince, active = fa
     const el = scroller.current;
     if (el && atBottom.current) el.scrollTop = el.scrollHeight;
   });
-  // Start at the bottom.
-  useEffect(() => {
+  // Start at the bottom, or back at the row you were reading, as far into it; again once images have their size.
+  useLayoutEffect(() => {
     const el = scroller.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, []);
+    if (!el) return;
+    const restore = () => {
+      const row = left?.row ? el.querySelector<HTMLElement>(`[data-row-id="${CSS.escape(left.row)}"]`) : null;
+      if (!left || left.atEnd || !row) el.scrollTop = el.scrollHeight;
+      else el.scrollTop += row.getBoundingClientRect().top - el.getBoundingClientRect().top + left.within;
+    };
+    restore();
+    const frame = requestAnimationFrame(() => !atBottom.current && left && !left.atEnd && restore());
+    return () => cancelAnimationFrame(frame);
+  }, [left]);
   // While you find, folded rows are on the page but hidden, so their text counts; the match shown opens its fold.
   const shownMatch = useRef<string | null>(null);
   useLayoutEffect(() => {
@@ -202,6 +233,12 @@ export function Timeline({ rows, pending, asking = [], workingSince, active = fa
     if (!el) return;
     atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight <= AT_BOTTOM_PX;
     setShowJump(!atBottom.current);
+    if (positionKey) {
+      // The first row still in view, and how far its top is above the view's.
+      const top = el.getBoundingClientRect().top;
+      const row = [...el.querySelectorAll<HTMLElement>("[data-row-id]")].find((r) => r.getBoundingClientRect().bottom > top);
+      positions.set(positionKey, { atEnd: atBottom.current, row: row?.dataset.rowId, within: row ? top - row.getBoundingClientRect().top : 0 });
+    }
     // The turn being read: the last of your messages above the middle of the view.
     const middle = el.getBoundingClientRect().top + el.clientHeight / 3;
     let at: number | null = null;
@@ -235,6 +272,7 @@ export function Timeline({ rows, pending, asking = [], workingSince, active = fa
                       className={cn("group/row relative", row.kind === "user" && row.groupedWithPrevious && "-mt-3")}
                       hidden={foldedIn !== undefined}
                       data-fold-turn={foldedIn}
+                      data-row-id={foldedIn === undefined ? row.id : undefined}
                       ref={
                         row.kind === "user"
                           ? (node) => {

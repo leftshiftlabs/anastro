@@ -371,6 +371,44 @@ test("an answer refused for a usage limit is a warning saying when to retry, not
   expect(screen.queryByText("The model call failed")).not.toBeInTheDocument();
 });
 
+test("a thread you read back in opens where you left it; one left at its end opens at its end", () => {
+  const rows: Row[] = [
+    { kind: "user", id: "u1", entry: 1, text: "hi", images: [], files: [] },
+    { kind: "text", id: "a1", entry: 2, text: "hello", streaming: false },
+    { kind: "user", id: "u2", entry: 3, text: "more", images: [], files: [] },
+  ];
+  // Rows a hundred pixels each, under a view at the top of the page.
+  const rect = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+    const id = this.getAttribute("data-row-id");
+    const scroller = this.closest(".overflow-y-auto") as HTMLElement | null;
+    const top = id ? rows.findIndex((r) => r.id === id) * 100 - (scroller?.scrollTop ?? 0) : 0;
+    return { top, bottom: top + 100, left: 0, right: 0, width: 0, height: 100, x: 0, y: top, toJSON: () => ({}) };
+  });
+  const scrollerOf = (c: HTMLElement) => {
+    const el = c.querySelector(".overflow-y-auto") as HTMLDivElement;
+    Object.defineProperties(el, { scrollHeight: { value: 2000, configurable: true }, clientHeight: { value: 500, configurable: true } });
+    return el;
+  };
+  const first = renderTimeline(rows, { positionKey: "read-back" });
+  const el = scrollerOf(first.container);
+  el.scrollTop = 150;
+  fireEvent.scroll(el);
+  first.unmount();
+  const again = renderTimeline(rows, { positionKey: "read-back" });
+  expect((again.container.querySelector(".overflow-y-auto") as HTMLDivElement).scrollTop).toBe(150);
+  again.unmount();
+  rect.mockRestore();
+
+  const end = renderTimeline(rows, { positionKey: "at-end" });
+  const atEnd = scrollerOf(end.container);
+  atEnd.scrollTop = 1500;
+  fireEvent.scroll(atEnd);
+  end.unmount();
+  const back = renderTimeline(rows, { positionKey: "at-end" });
+  expect(screen.queryByRole("button", { name: "Scroll to end" })).not.toBeInTheDocument();
+  back.unmount();
+});
+
 test("the scroll-to-end pill says what waits at the end", () => {
   const { container } = renderTimeline([{ kind: "user", id: "u", entry: 1, text: "hi", images: [], files: [] }], { endSummary: "2 queued" });
   const scroller = container.querySelector(".overflow-y-auto") as HTMLDivElement;

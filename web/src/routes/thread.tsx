@@ -480,6 +480,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
               handle={timeline}
               find={find.open ? { query: find.query, index: find.index, onCount: setMatches } : undefined}
               endSummary={d.queued.length > 0 ? `${d.queued.length} queued` : null}
+              positionKey={threadId}
               {...actions}
               before={
                 <>
