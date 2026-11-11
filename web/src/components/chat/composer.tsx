@@ -331,7 +331,9 @@ export function Composer({
   );
   const activeItem = menu.items.find((i) => i.id === highlighted) ?? menu.items[0];
 
-  // Holding ⌘ turns the steer button into the queue one, as in T3 Code.
+  const followUp = useUi((s) => s.followUp);
+  const otherFollowUp = followUp === "steer" ? "queue" : "steer";
+  // Holding ⌘ turns the button into the other follow-up, as in T3 Code.
   useEffect(() => {
     const on = (e: KeyboardEvent) => setMod(e.metaKey || e.ctrlKey);
     const off = () => setMod(false);
@@ -608,7 +610,7 @@ export function Composer({
     };
   }, []);
 
-  const queueing = running && mod && !editing;
+  const queueing = running && !editing && (followUp === "queue") !== mod;
   const primary: SendMode = running ? (queueing ? "queue" : "steer") : "send";
   const resume = onResume && !running && !editing && !sendable && !disabledReason ? onResume : undefined;
   const label = resume
@@ -730,7 +732,9 @@ export function Composer({
                 (editing
                   ? "Edit the queued message…"
                   : running
-                    ? "Steer the agent, or ⌘↵ to queue…"
+                    ? followUp === "steer"
+                      ? `Steer the agent, or ${isMac ? "⌘" : "Ctrl"}↵ to queue…`
+                      : `Queue a message for after this run, or ${isMac ? "⌘" : "Ctrl"}↵ to steer…`
                     : implementing
                       ? "Add feedback to refine the plan, or leave this blank to implement it"
                       : "Ask anything…")
@@ -787,8 +791,8 @@ export function Composer({
                 e.preventDefault();
                 if (editing) void submit("queue");
                 else if (e.altKey && running) void submit("interrupt");
-                else if ((e.metaKey || e.ctrlKey) && running) void submit("queue");
-                else void submit(running ? "steer" : "send");
+                else if ((e.metaKey || e.ctrlKey) && running) void submit(otherFollowUp);
+                else void submit(running ? followUp : "send");
               }}
               className="block max-h-52 min-h-[calc(2lh+--spacing(2))] w-full resize-none overflow-y-auto bg-transparent px-4 pt-3.5 pb-1 text-(length:--font-size-prompt) leading-relaxed text-foreground outline-none placeholder:text-placeholder"
             />
@@ -892,7 +896,7 @@ export function Composer({
                         type="button"
                         aria-label={disabledReason ?? label}
                         disabled={(!sendable && !resume) || sending}
-                        onClick={(e) => void (resume ? resumeThread() : submit(running && (e.metaKey || e.ctrlKey) ? "queue" : primary))}
+                        onClick={(e) => void (resume ? resumeThread() : submit(running && !editing ? (e.metaKey || e.ctrlKey ? otherFollowUp : followUp) : primary))}
                         className="relative flex size-8 items-center justify-center overflow-hidden rounded-full bg-message-action text-message-action-foreground shadow-xs shadow-message-action/24 transition-all duration-150 enabled:cursor-pointer hover:scale-105 hover:bg-message-action-hover disabled:pointer-events-none disabled:bg-foreground/12 disabled:text-muted-foreground disabled:shadow-none disabled:hover:scale-100"
                       >
                         {sending ? (
@@ -921,7 +925,7 @@ export function Composer({
                           : editing
                             ? "Update queued message (Enter)"
                             : running
-                              ? `Enter to steer, ${isMac ? "⌘" : "Ctrl"}↵ to queue, ${isMac ? "⌥" : "Alt"}↵ to interrupt and steer`
+                              ? `Enter to ${followUp}, ${isMac ? "⌘" : "Ctrl"}↵ to ${otherFollowUp}, ${isMac ? "⌥" : "Alt"}↵ to interrupt and steer`
                               : compactsBeforeSend
                                 ? `Summarize ${fmt(compactTokens!)} tokens of history, then send`
                                 : "Send (Enter)")}

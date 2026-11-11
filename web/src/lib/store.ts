@@ -105,6 +105,8 @@ type Ui = {
   favoriteModels: string[];
   /** Desktop notifications when a thread finishes or needs you, while the tab is in the background; off until you turn them on. */
   notifications: boolean;
+  /** What Enter does while the thread works; ⌘Enter does the other (T3 Code's follow-up behavior, §14.6). */
+  followUp: "steer" | "queue";
   /** Counts your choices in the panel, so an automatic one can yield to a later one of yours (T3 Code's revisions). */
   actions: number;
   setOrg(org: string): void;
@@ -150,6 +152,7 @@ type Ui = {
   setDraft(key: string, text: string): void;
   toggleFavoriteModel(key: string): void;
   setNotifications(on: boolean): void;
+  setFollowUp(followUp: "steer" | "queue"): void;
   setPanel(panel: Partial<Ui["panel"]>): void;
   /** Maximize the panel over the chat, or restore its width (T3 Code's RightPanelMaximizeControl). */
   setMaximized(maximized: boolean): void;
@@ -226,6 +229,8 @@ export const useUi = create<Ui>()(
         favoriteModels: [],
         notifications: false,
         setNotifications: (notifications) => set({ notifications }),
+        followUp: "steer",
+        setFollowUp: (followUp) => set({ followUp }),
         toggleFavoriteModel: (key) =>
           set((s) => ({
             favoriteModels: s.favoriteModels.includes(key) ? s.favoriteModels.filter((k) => k !== key) : [...s.favoriteModels, key],
@@ -359,6 +364,7 @@ export const useUi = create<Ui>()(
         drafts: s.drafts,
         favoriteModels: s.favoriteModels,
         notifications: s.notifications,
+        followUp: s.followUp,
       }),
       // A reload outside a thread shows the panel as it was left there; a thread's page shows its own.
       merge: (persisted, current) => {

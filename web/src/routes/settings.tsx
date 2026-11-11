@@ -181,8 +181,27 @@ const TERMINAL_FONT_SIZES = Array.from({ length: MAX_TERMINAL_FONT_SIZE - MIN_TE
 export function InterfaceSettings() {
   const collapsed = useUi((s) => !!s.diffPrefs.collapsed);
   const terminalFontSize = useUi((s) => s.terminalFontSize);
+  const followUp = useUi((s) => s.followUp);
+  const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
   return (
     <SettingsPage title="Interface">
+      <SettingsSection title="Follow-ups">
+        <SettingsRow
+          title="Follow-up behavior"
+          description={`Queue follow-ups while the agent runs or steer the current run. Press ${mod} + Enter to do the opposite for one message.`}
+          control={
+            <Choice
+              label="Follow-up behavior"
+              value={followUp}
+              options={[
+                ["steer", "Steer"],
+                ["queue", "Queue"],
+              ]}
+              onChange={(v) => useUi.getState().setFollowUp(v as "steer" | "queue")}
+            />
+          }
+        />
+      </SettingsSection>
       <SettingsSection title="Diffs">
         <SettingsRow
           title="Default diff file state"

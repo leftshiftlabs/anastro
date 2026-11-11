@@ -193,6 +193,23 @@ test("Enter sends when idle; when busy it steers, ⌘Enter queues and ⌥Enter i
   ]);
 });
 
+test("with follow-ups set to queue, Enter queues while the thread works and ⌘Enter steers", async () => {
+  useUi.setState({ followUp: "queue" });
+  const busy = setup("running");
+  renderApp("/projects/p1/threads/t1");
+  const box = await screen.findByPlaceholderText(/Queue a message for after this run/);
+  fireEvent.change(box, { target: { value: "then deploy" } });
+  fireEvent.keyDown(box, { key: "Enter" });
+  await waitFor(() => expect(busy.find("POST", "/v1/threads/t1/steer")).toHaveLength(1));
+  fireEvent.change(box, { target: { value: "also check CI" } });
+  fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+  await waitFor(() => expect(busy.find("POST", "/v1/threads/t1/steer")).toHaveLength(2));
+  expect(busy.find("POST", "/v1/threads/t1/steer").map((c) => c.body)).toMatchObject([
+    { message: "then deploy", mode: "queue" },
+    { message: "also check CI", mode: "next_round" },
+  ]);
+});
+
 test("rolls back to an entry and forks from one", async () => {
   const api = setup("idle");
   const { router } = renderApp("/projects/p1/threads/t1");
