@@ -514,7 +514,7 @@ fn detail(t: &db_threads::Thread, s: Option<agents::ThreadState>) -> ThreadDetai
             run_failure: s.run_failure,
             queued: s.queued.into_iter().map(queued).collect(),
             usage: None,
-            clear_pending: s.clear_pending,
+            clear_pending: s.clear_pending.unwrap_or(false),
         },
         None => ThreadDetail {
             thread: thread(t, None),
@@ -1870,7 +1870,7 @@ async fn fork_thread(
             return Err(from_agents(e));
         }
     };
-    let at_entry = s.at_entry;
+    let at_entry = s.at_entry.or(req.at_entry).unwrap_or_default();
     if req.at_entry.is_none() {
         db_threads::set_forked_at(db, t.id, at_entry).await?;
     }

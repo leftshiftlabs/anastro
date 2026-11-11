@@ -80,7 +80,7 @@
           },
           "clear_pending": {
             "type": "boolean",
-            "description": "`/clear` waits for the next message, which starts a new context (§14.13)"
+            "description": "`/clear` waits for the next message, which starts a new context (§14.13); absent from an older sidecar"
           }
         },
         "required": [
@@ -91,8 +91,7 @@
           "pending_approvals",
           "pending_questions",
           "branches",
-          "queued",
-          "clear_pending"
+          "queued"
         ]
       },
       "AgentsApproval": {
@@ -669,7 +668,7 @@
           },
           "clear_pending": {
             "type": "boolean",
-            "description": "`/clear` waits for the next message, which starts a new context (§14.13)"
+            "description": "`/clear` waits for the next message, which starts a new context (§14.13); absent from an older sidecar"
           },
           "previous_conversation_id": {
             "type": "integer"
@@ -684,7 +683,6 @@
           "pending_questions",
           "branches",
           "queued",
-          "clear_pending",
           "previous_conversation_id"
         ]
       },
@@ -763,11 +761,11 @@
           },
           "clear_pending": {
             "type": "boolean",
-            "description": "`/clear` waits for the next message, which starts a new context (§14.13)"
+            "description": "`/clear` waits for the next message, which starts a new context (§14.13); absent from an older sidecar"
           },
           "at_entry": {
             "type": "integer",
-            "description": "The entry the fork was made at"
+            "description": "The entry the fork was made at; absent from an older sidecar"
           }
         },
         "required": [
@@ -778,9 +776,7 @@
           "pending_approvals",
           "pending_questions",
           "branches",
-          "queued",
-          "clear_pending",
-          "at_entry"
+          "queued"
         ]
       },
       "AgentsFork": {

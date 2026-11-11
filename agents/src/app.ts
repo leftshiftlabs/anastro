@@ -106,7 +106,7 @@ const State = z
     branches: z.array(Branch).openapi({ description: "Side branches rollbacks left, oldest first" }),
     queued: z.array(QueuedMessage).openapi({ description: "Messages waiting for the current work to finish, oldest first" }),
     todos: TodosSchema.optional(),
-    clear_pending: z.boolean().openapi({ description: "`/clear` waits for the next message, which starts a new context (§14.13)" }),
+    clear_pending: z.boolean().optional().openapi({ description: "`/clear` waits for the next message, which starts a new context (§14.13); absent from an older sidecar" }),
   })
   .openapi("AgentsThreadState");
 
@@ -115,7 +115,7 @@ const RollbackState = z
   .openapi("AgentsRollbackState");
 
 const ForkState = z
-  .object({ ...State.shape, at_entry: z.number().int().openapi({ description: "The entry the fork was made at" }) })
+  .object({ ...State.shape, at_entry: z.number().int().optional().openapi({ description: "The entry the fork was made at; absent from an older sidecar" }) })
   .openapi("AgentsForkState");
 
 const Effort = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]).openapi("AgentsEffort");
