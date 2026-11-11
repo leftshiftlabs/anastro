@@ -54,3 +54,18 @@ test("the new thread's headline picks its project, and the draft goes along", as
   expect(useUi.getState().drafts).toEqual({ "new:p3": "write the release notes" });
   expect(useDrafts.getState().files).toEqual({ "new:p3": [{ name: "notes.md", media_type: "text/markdown", data: "aGk=" }] });
 });
+
+test("a prompt link opens a new thread in its project with the prompt in the composer", async () => {
+  fakeApi({ ...signedIn, "GET /v1/projects": [...signedIn["GET /v1/projects"], docs] });
+  useUi.getState().setDraft("new:p3", "my notes");
+  const { router } = renderApp("/new?prompt=Fix%20the%20docs%0A-%20all%20of%20them&project=p3");
+  await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p3"));
+  expect(await screen.findByRole("textbox", { name: "Message" })).toHaveValue("my notes\n\nFix the docs\n- all of them");
+});
+
+test("a prompt link that can't be opened says why", async () => {
+  fakeApi(signedIn);
+  renderApp(`/new?prompt=${encodeURIComponent(String.fromCharCode(0x200b))}`);
+  expect(await screen.findByText("Could not open the link")).toBeInTheDocument();
+  expect(screen.getByText(/only hidden characters/)).toBeInTheDocument();
+});

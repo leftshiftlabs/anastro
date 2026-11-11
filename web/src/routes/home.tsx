@@ -1,8 +1,8 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "@tanstack/react-router";
-import { useState } from "react";
+import { useLocation, useNavigate } from "@tanstack/react-router";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api, call } from "@/api/client";
-import { threadDefaultsQuery } from "@/api/queries";
+import { projectsQuery, threadDefaultsQuery } from "@/api/queries";
 import type { Project } from "@/api/types";
 import { type Access, AccessPicker } from "@/components/chat/access-picker";
 import { ChatDropZone, Composer, type Message } from "@/components/chat/composer";
@@ -20,7 +20,9 @@ import {
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { useDrafts } from "@/lib/drafts";
+import { notify } from "@/components/notices";
 import { useCurrent } from "@/lib/org";
+import { parsePromptLink } from "@/lib/prompt-links";
 import { useUi } from "@/lib/store";
 import type { Traits } from "@/lib/traits";
 
@@ -54,6 +56,41 @@ export function Home() {
 }
 
 const draftKey = (project: string) => `new:${project}`;
+
+/**
+ * A prompt link (`/new?prompt=…&project=…`, T3 Code's): a new thread in the
+ * project it names, else the first of yours, with the prompt in its
+ * composer, after a draft already there.
+ */
+export function NewThreadLink() {
+  const navigate = useNavigate();
+  // Read raw: the router's search parsing would turn `prompt=123` into a number.
+  const search = useLocation({ select: (l) => l.searchStr });
+  const { projects } = useCurrent();
+  const all = useQuery(projectsQuery);
+  const parsed = useMemo(() => parsePromptLink(search), [search]);
+  const project = parsed.ok && all.isSuccess ? (projects.find((p) => p.id === parsed.link.project) ?? all.data.find((p) => p.id === parsed.link.project) ?? projects[0]) : undefined;
+  const opened = useRef(false);
+  useEffect(() => {
+    if (!parsed.ok || !project || opened.current) return;
+    opened.current = true;
+    const ui = useUi.getState();
+    const draft = ui.drafts[draftKey(project.id)] ?? "";
+    ui.setDraft(draftKey(project.id), draft.trim() ? `${draft.replace(/\s+$/, "")}\n\n${parsed.link.prompt}` : parsed.link.prompt);
+    if (parsed.link.hidden > 0)
+      notify(`Removed ${parsed.link.hidden} hidden character${parsed.link.hidden === 1 ? "" : "s"} from the linked prompt.`);
+    void navigate({ to: "/projects/$projectId", params: { projectId: project.id }, replace: true });
+  }, [parsed, project, navigate]);
+  if (parsed.ok && (!all.isSuccess || project)) return null;
+  return (
+    <Empty className="flex-1">
+      <EmptyHeader className="max-w-md">
+        <EmptyTitle>{parsed.ok ? "Add a project to start" : "Could not open the link"}</EmptyTitle>
+        <EmptyDescription>{parsed.ok ? "Create a project on the left (+) to start a thread with this prompt." : parsed.error}</EmptyDescription>
+      </EmptyHeader>
+    </Empty>
+  );
+}
 
 /** A new thread's draft goes with you to another project; one of its own there is kept, after it. */
 export function moveDraft(from: string, to: string) {

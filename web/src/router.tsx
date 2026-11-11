@@ -13,7 +13,7 @@ import { projectsQuery, whoamiQuery } from "./api/queries";
 import { Shell } from "./components/shell";
 import { useStepUp } from "./components/step-up";
 import { Rows } from "./components/ui/skeleton";
-import { Home, NewThread } from "./routes/home";
+import { Home, NewThread, NewThreadLink } from "./routes/home";
 import { Machines, type MachinesSearch } from "./routes/machines";
 import { Enroll } from "./routes/enroll";
 import { Fleet } from "./routes/ops";
@@ -78,6 +78,8 @@ const appRoute = createRoute({
 });
 
 const homeRoute = createRoute({ getParentRoute: () => appRoute, path: "/", component: Home });
+// A prompt link: a new thread with the prompt in its composer.
+const newThreadLinkRoute = createRoute({ getParentRoute: () => appRoute, path: "/new", component: NewThreadLink });
 
 function useProject(projectId: string) {
   return useQuery(projectsQuery).data?.find((p) => p.id === projectId);
@@ -168,6 +170,7 @@ const routeTree = rootRoute.addChildren([
   enrollRoute,
   appRoute.addChildren([
     homeRoute,
+    newThreadLinkRoute,
     projectRoute,
     threadRoute,
     machinesRoute,

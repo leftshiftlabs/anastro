@@ -49,6 +49,7 @@ import { onFindRequest, stepFindIndex } from "@/lib/find";
 import { runFailureText } from "@/lib/model-errors";
 import { ago } from "@/lib/format";
 import { useProactiveDiff } from "@/lib/proactive-diff";
+import { promptLink } from "@/lib/prompt-links";
 import { useDrafts } from "@/lib/drafts";
 import { ALT, MOD, mod, SHIFT } from "@/lib/shortcuts";
 import { drawerOf, useUi } from "@/lib/store";
@@ -393,10 +394,12 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     if (m && details?.fs_before) inspectDiff(m.id, { from: details.fs_before, to: details.fs_after ?? undefined });
   };
   const openTurnDiff = (c: TurnChange, path?: string) => inspectDiff(c.machine, { from: c.from, to: c.to, path });
+  const linkTo = (text: string) => promptLink(window.location.origin, text, projectId);
   const actions = archived
-    ? { openDiff, openTurnDiff }
+    ? { openDiff, openTurnDiff, promptLink: linkTo }
     : {
         openTurnDiff,
+        promptLink: linkTo,
         rollback: (entry: number) => askUndo({ entry }),
         edit: (entry: number) => {
           const row = rows.find((r) => r.kind === "user" && r.entry === entry);

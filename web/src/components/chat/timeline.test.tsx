@@ -429,6 +429,16 @@ test("back-to-back steers sit together as a burst, labelled once, with tight cor
   expect(screen.getAllByRole("button", { name: "Copy" })).toHaveLength(2);
 });
 
+test("your message's prompt link copies, when it has one", async () => {
+  const writeText = vi.fn(async () => {});
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+  renderTimeline([{ kind: "user", id: "u", entry: 1, text: "Fix it", images: [], files: [] }], {
+    promptLink: (text) => `https://a.dev/new?prompt=${encodeURIComponent(text)}`,
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Copy prompt link" }));
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith("https://a.dev/new?prompt=Fix%20it"));
+});
+
 test("your message is markdown: its lists, line breaks and emphasis show as such", () => {
   renderTimeline([{ kind: "user", id: "u", entry: 1, text: "first line\nsecond line\n\n- **one**\n- two", images: [], files: [], at: 1 }]);
   expect(within(screen.getByText("one").closest("ul")!).getAllByRole("listitem").map((li) => li.textContent)).toEqual(["one", "two"]);

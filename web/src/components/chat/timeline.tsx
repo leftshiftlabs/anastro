@@ -10,6 +10,7 @@ import {
   GitForkIcon,
   HammerIcon,
   HexagonIcon,
+  LinkIcon,
   ListIcon,
   ListTodoIcon,
   MessageCircleQuestionIcon,
@@ -79,6 +80,8 @@ export type EntryActions = {
   openTurnDiff?(change: TurnChange, path?: string): void;
   /** Run a shell block's command from an answer in a machine's terminal. */
   runInTerminal?(command: string): void;
+  /** A link that opens a new thread with this prompt in its composer, if it can carry it (T3 Code's Copy prompt link). */
+  promptLink?(text: string): string | null;
 };
 
 type Props = EntryActions & {
@@ -498,6 +501,7 @@ function UserMessage({ row, actions }: { row: Extract<Row, { kind: "user" }>; ac
   const mediaOnly = !hasText && row.files.length === 0 && images.length > 0;
   const mediaAboveText = images.length > 0 && !mediaOnly;
   const fileCardsOnly = !hasText && images.length === 0 && row.files.length > 0;
+  const link = hasText ? actions.promptLink?.(row.text) : null;
   const mediaCorners = cn(row.groupedWithPrevious && "rounded-tr-md", (mediaAboveText || row.groupedWithNext) && "rounded-br-md");
   const messageActions = (
     <div className="flex shrink-0 items-center gap-2">
@@ -505,6 +509,7 @@ function UserMessage({ row, actions }: { row: Extract<Row, { kind: "user" }>; ac
       <div className="flex items-center gap-0.5">
         <EntryButtons entry={row.entry} actions={actions} yours />
         <CopyButton text={row.text} />
+        {link && <CopyButton text={link} label="Copy prompt link" icon={<LinkIcon />} />}
       </div>
     </div>
   );
@@ -713,11 +718,11 @@ function IconAction({ label, onClick, children }: { label: string; onClick(e: Mo
 }
 
 /** Copy a message: a check and "Copied!" at the button for a second (T3 Code's MessageCopyButton). */
-function CopyButton({ text }: { text: string }) {
+function CopyButton({ text, label = "Copy", icon = <CopyIcon /> }: { text: string; label?: string; icon?: ReactNode }) {
   const [copied, setCopied] = useState(false);
   return (
     <IconAction
-      label={copied ? "Copied" : "Copy"}
+      label={copied ? "Copied" : label}
       onClick={(e) => {
         const button = e.currentTarget;
         void (navigator.clipboard?.writeText(text) ?? Promise.reject(new Error("The clipboard isn't available.")))
@@ -729,7 +734,7 @@ function CopyButton({ text }: { text: string }) {
           .catch((err: Error) => notify(`Copying: ${err.message}`));
       }}
     >
-      {copied ? <CheckIcon className="text-primary" /> : <CopyIcon />}
+      {copied ? <CheckIcon className="text-primary" /> : icon}
     </IconAction>
   );
 }
