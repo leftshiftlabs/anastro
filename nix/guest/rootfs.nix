@@ -132,7 +132,6 @@ runCommand "anastro-guest-rootfs.img"
     ${lib.getBin sqlite}/bin/sqlite3 $root/nix/var/nix/db/db.sqlite 'UPDATE ValidPaths SET registrationTime = 1'
     # For init to register them again where the disk's database lacks them.
     cp ${closure}/registration $root/etc/nix/registration
-    cp ${closure}/registration $root/nix/var/nix/registration
     ln -s ${env} $root/nix/var/nix/gcroots/anastro-guest-env
     ln -s ${cacert} $root/nix/var/nix/gcroots/cacert
     ln -s ${env}/bin $root/usr/bin

@@ -224,11 +224,15 @@ fn overlay_root(cmdline: &HashMap<String, String>) -> anyhow::Result<()> {
 /// Nix's database is on the machine's disk once Nix has written to it, so on
 /// the first boot of another image (an update, another environment) it lacks
 /// the new image's paths and still has the old one's. Registers the new ones
-/// and drops the paths that are gone. The image's own copy of its
-/// registration in `/nix/var/nix` says which image the database last took.
+/// and drops the paths that are gone, then keeps the image's registration
+/// beside the database, to know it's done. Until Nix writes, the database is
+/// the image's own.
 fn register_image() -> anyhow::Result<()> {
     const IMAGE: &str = "/etc/nix/registration";
-    const LOADED: &str = "/nix/var/nix/registration";
+    const LOADED: &str = "/nix/var/nix/db/registration";
+    if !Path::new(&format!("{RW}/upper/nix/var/nix/db/db.sqlite")).exists() {
+        return Ok(());
+    }
     let image = match fs::read(IMAGE) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),

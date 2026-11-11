@@ -72,7 +72,7 @@ async fn main() -> anyhow::Result<()> {
     let r = vm
         .exec(cmd(&format!(
             "nix-store --check-validity {GONE} 2>/dev/null && echo still; \
-             cmp /etc/nix/registration /nix/var/nix/registration && echo taken"
+             cmp /etc/nix/registration /nix/var/nix/db/registration && echo taken"
         )))
         .await?;
     ensure!(r.stdout == "taken\n", "after a reboot: {r:?}");
@@ -157,12 +157,12 @@ async fn checks(vm: &TestVm, workspace: &std::path::Path) -> anyhow::Result<()> 
     );
     println!("ok nix, its database, a build");
 
-    // As if the disk's database had last taken another image, with a path
-    // that image had and this one hasn't.
+    // As if the disk's database had taken another image, with a path that
+    // image had and this one hasn't.
     let r = vm
         .exec(cmd(&format!(
             "printf '{GONE}\\nsha256:0prs0ri6g9mcblzndrg2p70xdy7cnqz95pdml7l8xf38fbzqv6j9\\n1\\n\\n0\\n' \
-             | nix-store --load-db && nix-store --check-validity {GONE} && echo other > /nix/var/nix/registration"
+             | nix-store --load-db && nix-store --check-validity {GONE}"
         )))
         .await?;
     ensure!(r.code == Some(0), "{r:?}");
