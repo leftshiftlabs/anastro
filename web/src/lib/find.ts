@@ -163,14 +163,26 @@ export function clearFind() {
 }
 
 
-// Opening find from elsewhere (the command palette), as T3 Code's threadFindActionBus.
-const openers = new Set<() => void>();
+// Opening find from elsewhere (the command palette, a sidebar search's
+// match), as T3 Code's threadFindActionBus: each open thread's, by its ID.
+type Opener = (query?: string) => void;
+const openers = new Map<Opener, string | undefined>();
+/** Find asked of a thread that isn't open yet: it opens when the thread does. */
+let pending: { thread: string; query: string } | undefined;
 
-export function requestFind() {
-  for (const open of openers) open();
+/** Open find in the thread on screen, or in `thread` (with `query`) once it is. */
+export function requestFind(query?: string, thread?: string) {
+  const open = [...openers].filter(([, t]) => thread === undefined || t === thread);
+  pending = open.length === 0 && thread !== undefined ? { thread, query: query ?? "" } : undefined;
+  for (const [fn] of open) fn(query);
 }
 
-export function onFindRequest(open: () => void): () => void {
-  openers.add(open);
+export function onFindRequest(open: Opener, thread?: string): () => void {
+  openers.set(open, thread);
+  if (pending && pending.thread === thread) {
+    const { query } = pending;
+    pending = undefined;
+    open(query);
+  }
   return () => void openers.delete(open);
 }

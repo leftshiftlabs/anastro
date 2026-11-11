@@ -102,6 +102,9 @@ export async function choose(name: string, option: string | RegExp) {
 
 // Fixtures, shaped as apid answers.
 
+/** A thread's latest activity: recent, so it isn't settled for being idle. */
+const RECENT = new Date().toISOString();
+
 export const me = { kind: "user", id: "u1", name: "frank", cluster_role: "cluster:admin", device: "session:s1" };
 export const personal: Org = { id: "o1", name: "frank", personal: true, role: "owner", created_at: "2026-01-01T00:00:00Z" };
 export const acme: Org = { id: "o2", name: "acme", personal: false, role: "admin", created_at: "2026-01-01T00:00:00Z" };
@@ -151,7 +154,7 @@ export function thread(over: Partial<ThreadDetail["thread"]> = {}, detail: Parti
       created_at: "2026-01-01T00:00:00Z",
       archived_at: null,
       waiting_on: null,
-      last_activity_at: "2026-01-01T00:00:00Z",
+      last_activity_at: RECENT,
       latest_entry: null,
       pinned: false,
       pin_order: null,

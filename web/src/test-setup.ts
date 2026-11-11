@@ -2,7 +2,8 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, configure } from "@testing-library/react";
 import { afterEach, vi } from "vitest";
 import { useDrafts } from "./lib/drafts";
-import { useUi } from "./lib/store";
+import { SIDEBAR_WIDTH, useUi } from "./lib/store";
+import { useThreadSelection, useThreadUndo } from "./lib/thread-actions";
 
 // The first test in a file waits on its lazy chunks (Pierre, the highlighter),
 // which under a full parallel run can take longer than the default second.
@@ -12,6 +13,8 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   localStorage.clear();
-  useUi.setState({ org: undefined, thread: undefined, threads: {}, inspector: { tab: null }, tabs: [], closed: [], diff: undefined, drafts: {}, favoriteModels: [], notifications: false, followUp: "steer", drawers: {} });
+  useUi.setState({ org: undefined, thread: undefined, threads: {}, inspector: { tab: null }, tabs: [], closed: [], diff: undefined, drafts: {}, favoriteModels: [], notifications: false, followUp: "steer", drawers: {}, sidebar: { open: true, width: SIDEBAR_WIDTH }, shelves: { working: false, snoozed: false, settled: false }, autoSettleDays: 7 });
+  useThreadUndo.setState({ notice: null });
+  useThreadSelection.setState({ ids: [], anchor: undefined });
   useDrafts.setState({ files: {}, stash: [] });
 });

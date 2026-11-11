@@ -36,6 +36,7 @@ import { DeleteThreadDialog } from "@/components/delete-thread";
 import { MachineChip, ResumingBanner } from "@/components/machine";
 import { notify } from "@/components/notices";
 import { TerminalDrawerToggle } from "@/components/terminal-drawer";
+import { ThreadVisitWatermark } from "@/components/thread-watermark";
 import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
@@ -82,7 +83,8 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   const [matches, setMatches] = useState(0);
   // ⌘F finds in the thread rather than the page (T3 Code's chat.find), unless a terminal has the keys.
   useEffect(() => {
-    const open = () => setFind((f) => ({ ...f, open: true, focus: f.focus + 1 }));
+    const open = (query?: string) =>
+      setFind((f) => ({ ...f, open: true, focus: f.focus + 1, ...(query !== undefined && { query, index: 0 }) }));
     const onKey = (e: KeyboardEvent) => {
       if (e.code !== "KeyF" || !mod(e) || e.shiftKey || e.altKey || e.isComposing) return;
       if (e.target instanceof Element && e.target.closest(".xterm")) return;
@@ -90,12 +92,12 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
       open();
     };
     window.addEventListener("keydown", onKey);
-    const off = onFindRequest(open);
+    const off = onFindRequest(open, threadId);
     return () => {
       window.removeEventListener("keydown", onKey);
       off();
     };
-  }, []);
+  }, [threadId]);
 
   // Follow the log from where the first page ended; a new branch starts a new stream.
   const conversation = detail.data?.conversation_id;
@@ -408,6 +410,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
 
   return (
     <>
+      <ThreadVisitWatermark threadId={threadId} />
       <header className="flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b px-4">
         <Breadcrumb
           thread={t}

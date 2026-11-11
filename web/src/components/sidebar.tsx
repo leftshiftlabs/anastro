@@ -1,51 +1,104 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import {
-  ArchiveIcon,
+  AlarmClockIcon,
+  AlarmClockOffIcon,
+  CheckIcon,
+  ChevronDownIcon,
   ChevronRightIcon,
+  CircleAlertIcon,
+  CircleCheckIcon,
+  CircleDashedIcon,
+  CircleDotDashedIcon,
+  ClockIcon,
+  EllipsisIcon,
   FolderIcon,
-  HashIcon,
   HexagonIcon,
   LogOutIcon,
+  MessageCircleQuestionIcon,
   MoonIcon,
+  PanelLeftCloseIcon,
+  PencilIcon,
+  PinIcon,
+  PinOffIcon,
   PlusIcon,
+  SearchIcon,
   ServerIcon,
   SettingsIcon,
+  ShieldQuestionIcon,
   SquarePenIcon,
   SunIcon,
   Trash2Icon,
+  Undo2Icon,
+  XIcon,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { type CSSProperties, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { machinesQuery, threadsQuery, whoamiQuery } from "@/api/queries";
-import type { Project, Thread } from "@/api/types";
+import type { Project, Thread, ThreadMatch } from "@/api/types";
 import { MENTION_TYPE } from "@/lib/chat-context";
 import { threadMention, threadUrl } from "@/lib/composer-menu";
-import { ago } from "@/lib/format";
+import { useDrafts } from "@/lib/drafts";
+import { findOccurrences, requestFind } from "@/lib/find";
 import { useCurrent } from "@/lib/org";
-import { isNewThread, mod, NEW_THREAD_SHORTCUT } from "@/lib/shortcuts";
-import { useUi } from "@/lib/store";
+import { isNewThread, mod, NEW_THREAD_SHORTCUT, PIN_SHORTCUT, SETTLE_SHORTCUT, SIDEBAR_SHORTCUT, UNDO_SHORTCUT } from "@/lib/shortcuts";
+import { MIN_MAIN, MIN_SIDEBAR, type Shelf, useUi } from "@/lib/store";
+import {
+  bulkActionItems,
+  cached,
+  clearSelection,
+  offerUndo,
+  patchThread,
+  pick,
+  threadActionItems,
+  undoLatest,
+  undoSummary,
+  useThreadSelection,
+  useThreadUndo,
+} from "@/lib/thread-actions";
+import {
+  type RowStatus,
+  rowStatus,
+  rowTime,
+  SETTLED_INITIAL,
+  SETTLED_PAGE,
+  type Section,
+  shelve,
+  shortAgo,
+  snoozePresets,
+  wakeLabel,
+} from "@/lib/thread-list";
 import { cn } from "@/lib/utils";
 import { openCommandPalette } from "./command-palette";
+import { requestCustomSnooze } from "./custom-snooze";
 import { ConfirmDialog } from "./confirm";
-import { DeleteThreadDialog } from "./delete-thread";
 import { notify } from "./notices";
 import { MachineDot } from "./state";
 import { StatusBadge } from "./status-badge";
+import { ThreadMenuItems, useThreadActions } from "./thread-menu";
 import { Button } from "./ui/button";
-import { Menu, MenuItem, MenuPopup, MenuSeparator } from "./ui/menu";
+import { Menu, MenuItem, MenuItemDetail, MenuPopup, MenuSeparator, MenuTrigger } from "./ui/menu";
 import { Rows } from "./ui/skeleton";
-import { showCopiedNotice } from "./ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 
 const row =
   "flex w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-2.5 text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
+
+/** A pinned row dragged onto another, to reorder them (T3 Code's Sidebar.drag.ts). */
+const THREAD_TYPE = "application/x-anastro-thread";
+
+/** The widest the sidebar may be: room for the chat beside it (T3 Code's threadSidebarWidth.ts). */
+const maxWidth = () => Math.max(MIN_SIDEBAR, window.innerWidth - MIN_MAIN);
 
 /** Projects, threads and machines on the left (§15.2), in T3 Code's sidebar. */
 export function Sidebar() {
   const { org, orgs, project, projects } = useCurrent();
   const navigate = useNavigate();
   const setOrg = useUi((s) => s.setOrg);
+  const width = useUi((s) => s.sidebar.width);
+  const setSidebar = useUi((s) => s.setSidebar);
+  const [query, setQuery] = useState("");
+  const search = useRef<HTMLInputElement>(null);
 
   // A new thread: in the one project, else pick where in the palette (T3 Code's chat.new).
   useEffect(() => {
@@ -63,7 +116,11 @@ export function Sidebar() {
   }, [projects, navigate]);
 
   return (
-    <aside className="flex h-full w-64 shrink-0 flex-col border-r bg-sidebar text-sidebar-foreground" aria-label="Navigation">
+    <aside
+      className="relative flex h-full shrink-0 flex-col border-r bg-sidebar text-sidebar-foreground"
+      style={{ width: Math.min(width, maxWidth()) }}
+      aria-label="Navigation"
+    >
       <div className="flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 px-3">
         {orgs.length > 1 ? (
           <select
@@ -87,6 +144,12 @@ export function Sidebar() {
           <span className="min-w-0 flex-1 truncate px-1.5 text-sm font-semibold">{org?.name ?? "Anastro"}</span>
         )}
         <ThemeToggle />
+        <Tooltip>
+          <TooltipTrigger render={<Button variant="ghost" size="icon-xs" aria-label="Hide the sidebar" onClick={() => setSidebar({ open: false })} />}>
+            <PanelLeftCloseIcon />
+          </TooltipTrigger>
+          <TooltipPopup>Hide the sidebar ({SIDEBAR_SHORTCUT})</TooltipPopup>
+        </Tooltip>
         {project && (
           <Tooltip>
             <TooltipTrigger
@@ -105,22 +168,59 @@ export function Sidebar() {
           </Tooltip>
         )}
       </div>
-      <nav className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
-        <div className="relative flex h-7 items-center justify-between px-2.5 text-xs font-medium text-sidebar-muted-foreground">
-          <span>Projects</span>
-          {org && <NewProject org={org.id} />}
+      {project && (
+        <div className="px-2 pb-1">
+          <div className="flex h-8 items-center gap-2 rounded-md px-2 text-sm text-sidebar-muted-foreground focus-within:bg-sidebar-row-hover focus-within:text-sidebar-foreground focus-within:ring-1 focus-within:ring-inset focus-within:ring-ring/70 hover:bg-sidebar-row-hover">
+            <SearchIcon className="size-4 shrink-0" />
+            <input
+              ref={search}
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => e.key === "Escape" && setQuery("")}
+              placeholder="Search"
+              aria-label="Search threads"
+              className="min-w-0 flex-1 bg-transparent text-foreground outline-none placeholder:text-sidebar-muted-foreground [&::-webkit-search-cancel-button]:hidden"
+            />
+            {query && (
+              <Button
+                variant="ghost-muted"
+                size="icon-micro"
+                aria-label="Clear thread search"
+                onClick={() => {
+                  setQuery("");
+                  search.current?.focus();
+                }}
+              >
+                <XIcon className="size-3" />
+              </Button>
+            )}
+          </div>
         </div>
-        <ul className="space-y-0.5">
-          {projects.map((p) => (
-            <ProjectFolder key={p.id} project={p} open={p.id === project?.id} />
-          ))}
-          {projects.length === 0 && (
-            <li className="px-2.5 py-1 text-xs text-sidebar-muted-foreground">Create a project to start a thread.</li>
-          )}
-        </ul>
-        {project && <Machines project={project} />}
+      )}
+      <nav className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+        {project && query.trim() ? (
+          <SearchResults project={project} query={query.trim()} onClose={() => setQuery("")} />
+        ) : (
+          <>
+            <div className="relative flex h-7 items-center justify-between px-2.5 text-xs font-medium text-sidebar-muted-foreground">
+              <span>Projects</span>
+              {org && <NewProject org={org.id} />}
+            </div>
+            <ul className="space-y-0.5">
+              {projects.map((p) => (
+                <ProjectFolder key={p.id} project={p} open={p.id === project?.id} />
+              ))}
+              {projects.length === 0 && (
+                <li className="px-2.5 py-1 text-xs text-sidebar-muted-foreground">Create a project to start a thread.</li>
+              )}
+            </ul>
+            {project && <Machines project={project} />}
+          </>
+        )}
       </nav>
       <div className="space-y-0.5 border-t px-2 py-2">
+        <UndoNotice />
         <Link to="/machines" className={cn(row, "h-8 text-sidebar-muted-foreground hover:text-foreground")} activeProps={{ className: "bg-sidebar-row-active text-foreground" }}>
           <HexagonIcon className="size-4" /> Machines
         </Link>
@@ -135,84 +235,283 @@ export function Sidebar() {
           <StatusBadge />
         </div>
       </div>
+      <ResizeHandle />
     </aside>
   );
 }
 
-function ProjectFolder({ project, open }: { project: Project; open: boolean }) {
+/** The sidebar's right edge, dragged to set its width (T3 Code's sidebar rail); kept once the drag ends. */
+function ResizeHandle() {
+  const width = useUi((s) => s.sidebar.width);
+  const setSidebar = useUi((s) => s.setSidebar);
+  const start = useRef<{ x: number; width: number } | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const end = () => {
+    start.current = null;
+    setDragging(false);
+  };
   return (
-    <li className="list-none">
-      <Link to="/projects/$projectId" params={{ projectId: project.id }} className={cn(row, "group h-8")}>
-        <ChevronRightIcon
-          className={cn("size-3.5 shrink-0 text-sidebar-muted-foreground transition-transform duration-150", open && "rotate-90")}
-        />
-        <FolderIcon className="size-4 shrink-0 text-sidebar-muted-foreground" />
-        <span className="min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90">{project.name}</span>
-      </Link>
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize the sidebar"
+      className="group absolute inset-y-0 -right-1 z-10 w-2 cursor-col-resize"
+      onPointerDown={(e) => {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        start.current = { x: e.clientX, width: Math.min(width, maxWidth()) };
+        setDragging(true);
+      }}
+      onPointerMove={(e) => {
+        if (!start.current) return;
+        const next = start.current.width + (e.clientX - start.current.x);
+        setSidebar({ width: Math.round(Math.max(MIN_SIDEBAR, Math.min(next, maxWidth()))) });
+      }}
+      onPointerUp={end}
+      onPointerCancel={end}
+      onLostPointerCapture={end}
+    >
+      <span className={cn("absolute inset-y-0 left-1 w-px transition-colors group-hover:bg-border", dragging && "bg-primary/60 group-hover:bg-primary/60")} />
+    </div>
+  );
+}
+
+/** The last thread action, with its undo (T3 Code's SidebarThreadUndoNotice). */
+function UndoNotice() {
+  const notice = useThreadUndo((s) => s.notice);
+  if (!notice) return null;
+  return (
+    <div role="status" className="flex h-6 items-center gap-1 px-2.5 text-2xs text-sidebar-muted-foreground">
+      <span className="min-w-0 truncate">{undoSummary(notice)},</span>
+      <button type="button" className="inline-flex shrink-0 items-center gap-1 hover:text-foreground" onClick={() => undoLatest()}>
+        <Undo2Icon className="size-3" /> {UNDO_SHORTCUT} to undo
+      </button>
+    </div>
+  );
+}
+
+function ProjectFolder({ project, open }: { project: Project; open: boolean }) {
+  const navigate = useNavigate();
+  const qc = useQueryClient();
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const rename = useMutation({
+    mutationFn: (name: string) => call(api.PATCH("/v1/projects/{project}", { params: { path: { project: project.id } }, body: { name } })),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ["projects"] }),
+    onError: (e) => notify(`Failed to rename the project: ${errorMessage(e)}`),
+  });
+  const remove = useMutation({
+    mutationFn: () => call(api.DELETE("/v1/projects/{project}", { params: { path: { project: project.id } } })),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["projects"] });
+      if (open) void navigate({ to: "/" });
+    },
+    onError: (e) => notify(`Failed to delete the project: ${errorMessage(e)}`),
+  });
+  const commit = () => {
+    const name = renaming?.trim();
+    setRenaming(null);
+    if (name && name !== project.name) rename.mutate(name);
+  };
+  return (
+    <li className="group/project-folder relative list-none">
+      {renaming !== null ? (
+        <div className={cn(row, "h-8")}>
+          <FolderIcon className="ms-6 size-4 shrink-0 text-sidebar-muted-foreground" />
+          <input
+            autoFocus
+            aria-label="Project name"
+            value={renaming}
+            onChange={(e) => setRenaming(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") commit();
+              if (e.key === "Escape") setRenaming(null);
+            }}
+            onBlur={commit}
+            className="min-w-0 flex-1 rounded-sm bg-background px-1 text-sm outline-none ring-1 ring-ring"
+          />
+        </div>
+      ) : (
+        <Link
+          to="/projects/$projectId"
+          params={{ projectId: project.id }}
+          className={cn(row, "group h-8 pe-14")}
+          onDoubleClick={() => setRenaming(project.name)}
+        >
+          <ChevronRightIcon
+            className={cn("size-3.5 shrink-0 text-sidebar-muted-foreground transition-transform duration-150", open && "rotate-90")}
+          />
+          <FolderIcon className="size-4 shrink-0 text-sidebar-muted-foreground" />
+          <span className="min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90">{project.name}</span>
+        </Link>
+      )}
+      {renaming === null && (
+        <span className="absolute inset-y-0 right-1 flex items-center gap-0.5 opacity-0 focus-within:opacity-100 group-hover/project-folder:opacity-100 pointer-coarse:opacity-100">
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  size="icon-micro"
+                  variant="ghost-muted"
+                  aria-label={`New thread in ${project.name}`}
+                  onClick={() => void navigate({ to: "/projects/$projectId", params: { projectId: project.id } })}
+                />
+              }
+            >
+              <SquarePenIcon />
+            </TooltipTrigger>
+            <TooltipPopup>New thread in {project.name}</TooltipPopup>
+          </Tooltip>
+          <Menu>
+            <MenuTrigger render={<Button size="icon-micro" variant="ghost-muted" aria-label={`${project.name} actions`} />}>
+              <EllipsisIcon />
+            </MenuTrigger>
+            <MenuPopup align="end">
+              <MenuItem onClick={() => setRenaming(project.name)}>
+                <PencilIcon /> Rename project
+              </MenuItem>
+              <MenuSeparator />
+              <MenuItem variant="destructive" onClick={() => setDeleting(true)}>
+                <Trash2Icon /> Delete project
+              </MenuItem>
+            </MenuPopup>
+          </Menu>
+        </span>
+      )}
       {open && <Threads project={project} />}
+      <ConfirmDialog
+        open={deleting}
+        onOpenChange={setDeleting}
+        title={`Delete project "${project.name}"?`}
+        description="Its memberships go with it. A project that still has threads or machines can't be deleted."
+        action="Delete"
+        onConfirm={() => remove.mutate()}
+      />
     </li>
   );
 }
 
-const statusDot: Partial<Record<Thread["status"], string>> = {
-  running: "bg-primary animate-status-pulse",
-  starting: "bg-primary animate-status-pulse",
-  waiting: "bg-warning",
-  failed: "bg-destructive",
-};
+/** The time, each minute and at the next snooze's wake (T3 Code's useSnoozeWakeClock). */
+function useNow(threads: Thread[]): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 60_000);
+    return () => clearInterval(id);
+  }, []);
+  const next = Math.min(...threads.map((t) => (t.snoozed_until ? Date.parse(t.snoozed_until) : Infinity)).filter((w) => w > now));
+  useEffect(() => {
+    if (!Number.isFinite(next)) return;
+    const id = setTimeout(() => setNow(Date.now()), Math.min(next - Date.now() + 50, 2 ** 31 - 1));
+    return () => clearTimeout(id);
+  }, [next]);
+  return now;
+}
+
+const SHELVES: { shelf: Shelf; label: string }[] = [
+  { shelf: "working", label: "Working" },
+  { shelf: "snoozed", label: "Snoozed" },
+  { shelf: "settled", label: "Settled" },
+];
 
 function Threads({ project }: { project: Project }) {
   const threads = useQuery(threadsQuery(project.id));
   const { threadId } = useParams({ strict: false }) as { threadId?: string };
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const list = threads.data ?? [];
+  const list = useMemo(() => threads.data ?? [], [threads.data]);
+  const days = useUi((s) => s.autoSettleDays);
+  const open = useUi((s) => s.shelves);
+  const setShelf = useUi((s) => s.setShelf);
+  const drafts = useUi((s) => s.drafts);
+  const files = useDrafts((s) => s.files);
+  const selected = useThreadSelection((s) => s.ids);
+  const now = useNow(list);
+  const shelves = useMemo(() => shelve(list, now, days), [list, now, days]);
+  const [settledShown, setSettledShown] = useState(SETTLED_INITIAL);
+  const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null);
+  const [dragging, setDragging] = useState<string | null>(null);
   // A row's context menu (T3 Code's thread actions), where it was opened.
-  const [menu, setMenu] = useState<{ thread: Thread; x: number; y: number } | null>(null);
+  const [menu, setMenu] = useState<{ threads: Thread[]; x: number; y: number } | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [archiving, setArchiving] = useState<Thread | null>(null);
-  const [deleting, setDeleting] = useState<Thread | null>(null);
-  const [deleteOpen, setDeleteOpen] = useState(false);
-  const archive = useMutation({
-    mutationFn: (t: Thread) => call(api.POST("/v1/threads/{id}/archive", { params: { path: { id: t.id } } })),
-    onSuccess: (d) => {
-      qc.setQueryData(["thread", d.thread.id], d);
-      void qc.invalidateQueries({ queryKey: ["threads"] });
-    },
-    onError: (e) => notify(`Failed to archive thread: ${errorMessage(e)}`),
+  const actions = useThreadActions({ onRename: (t) => setRenaming({ id: t.id, title: t.title }) });
+
+  // A closed shelf still shows the thread you're on (T3 Code's routeThreadOnly).
+  const shown = (shelf: Shelf, ts: Thread[]) => (open[shelf] ? ts : ts.filter((t) => t.id === threadId));
+  const settledRows = shown("settled", shelves.settled.slice(0, settledShown));
+  if (!settledRows.some((t) => t.id === threadId)) settledRows.push(...shelves.settled.filter((t) => t.id === threadId));
+  const order: { thread: Thread; section: Section }[] = [
+    ...shelves.pinned.map((thread) => ({ thread, section: "pinned" as const })),
+    ...shelves.active.map((thread) => ({ thread, section: "active" as const })),
+    ...shown("working", shelves.working).map((thread) => ({ thread, section: "working" as const })),
+    ...shown("snoozed", shelves.snoozed).map((thread) => ({ thread, section: "snoozed" as const })),
+    ...settledRows.map((thread) => ({ thread, section: "settled" as const })),
+  ];
+  const ids = order.map((r) => r.thread.id);
+
+  const rename = useMutation({
+    mutationFn: ({ id, title }: { id: string; title: string }) => call(api.PATCH("/v1/threads/{id}", { params: { path: { id } }, body: { title } })),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ["threads"] }),
+    onError: (e) => notify(`Failed to rename the thread: ${errorMessage(e)}`),
   });
-  const anchor = menu && {
-    getBoundingClientRect: () => ({ x: menu.x, y: menu.y, left: menu.x, top: menu.y, right: menu.x, bottom: menu.y, width: 0, height: 0, toJSON: () => ({}) }),
+  const commitRename = () => {
+    if (!renaming) return;
+    const t = list.find((x) => x.id === renaming.id);
+    setRenaming(null);
+    const title = renaming.title.trim();
+    if (t && title && title !== t.title) {
+      qc.setQueryData(threadsQuery(project.id).queryKey, (l) => l?.map((x) => (x.id === t.id ? { ...x, title } : x)));
+      rename.mutate({ id: t.id, title });
+    }
   };
-  const run = (fn: (t: Thread) => void) => () => {
-    setMenuOpen(false);
-    if (menu) fn(menu.thread);
+
+  /** Put `id` among the pins before `before` (or last), renumbering those whose place changed. */
+  const placePin = (id: string, before: string | null) => {
+    const pins = shelves.pinned.map((t) => t.id).filter((x) => x !== id);
+    pins.splice(before ? Math.max(0, pins.indexOf(before)) : pins.length, 0, id);
+    pins.forEach((pid, i) => {
+      const t = list.find((x) => x.id === pid);
+      if (!t || (t.pinned && t.pin_order === i)) return;
+      void patchThread(qc, cached(qc, t), { pinned: true, pin_order: i }).catch((e) => notify(`Failed to reorder pinned threads: ${errorMessage(e)}`));
+    });
+  };
+
+  const discardDraft = (t: Thread) => {
+    const ui = useUi.getState();
+    const store = useDrafts.getState();
+    const text = ui.drafts[t.id] ?? "";
+    const kept = store.files[t.id] ?? [];
+    ui.setDraft(t.id, "");
+    store.setFiles(t.id, []);
+    offerUndo("Discarded", () => {
+      useUi.getState().setDraft(t.id, text);
+      useDrafts.getState().setFiles(t.id, kept);
+    });
   };
 
   // j / k move between the project's threads (§15.1), unless you're typing; mod+Shift+[ and ] from anywhere (T3 Code's thread.previous and thread.next).
   useEffect(() => {
+    const go = (t: Thread | undefined) =>
+      t && void navigate({ to: "/projects/$projectId/threads/$threadId", params: { projectId: project.id, threadId: t.id } });
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
+      const i = order.findIndex((x) => x.thread.id === threadId);
       if (mod(e) && e.shiftKey && !e.altKey && (e.code === "BracketLeft" || e.code === "BracketRight")) {
         if (e.defaultPrevented || document.querySelector("[data-command-palette]")) return;
-        const i = list.findIndex((x) => x.id === threadId);
         const previous = e.code === "BracketLeft";
-        const next = i < 0 ? (previous ? list[list.length - 1] : list[0]) : list[previous ? i - 1 : i + 1];
+        const next = i < 0 ? order[previous ? order.length - 1 : 0] : order[previous ? i - 1 : i + 1];
         if (!next) return;
         e.preventDefault();
         e.stopPropagation();
-        void navigate({ to: "/projects/$projectId/threads/$threadId", params: { projectId: project.id, threadId: next.id } });
+        go(next.thread);
         return;
       }
+      if (e.key === "Escape" && useThreadSelection.getState().ids.length) clearSelection();
       if (e.metaKey || e.ctrlKey || e.altKey || t.closest("input, textarea, select, [contenteditable], .xterm")) return;
       if (e.key !== "j" && e.key !== "k") return;
-      const i = list.findIndex((x) => x.id === threadId);
-      const next = list[e.key === "j" ? i + 1 : i <= 0 ? 0 : i - 1];
-      if (next) void navigate({ to: "/projects/$projectId/threads/$threadId", params: { projectId: project.id, threadId: next.id } });
+      go(order[e.key === "j" ? i + 1 : i <= 0 ? 0 : i - 1]?.thread);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [list, threadId, navigate, project.id]);
+  });
 
   if (threads.isPending)
     return (
@@ -221,87 +520,488 @@ function Threads({ project }: { project: Project }) {
       </div>
     );
   if (threads.isError) return <p className="ps-9 text-xs text-sidebar-muted-foreground">{threads.error.message}</p>;
+
+  const anchor = menu && {
+    getBoundingClientRect: () => ({ x: menu.x, y: menu.y, left: menu.x, top: menu.y, right: menu.x, bottom: menu.y, width: 0, height: 0, toJSON: () => ({}) }),
+  };
+  const menuThreads = menu?.threads ?? [];
+  const items =
+    menuThreads.length > 1
+      ? bulkActionItems(menuThreads, new Date())
+      : menuThreads[0]
+        ? threadActionItems({
+            thread: menuThreads[0],
+            now: new Date(),
+            days,
+            canFind: true,
+            shortcuts: { pin: PIN_SHORTCUT, settle: SETTLE_SHORTCUT },
+          })
+        : [];
+
+  const renderRow = ({ thread: t, section }: { thread: Thread; section: Section }) => (
+    <ThreadRow
+      key={t.id}
+      thread={t}
+      section={section}
+      now={now}
+      active={t.id === threadId}
+      selected={selected.includes(t.id)}
+      draft={!!drafts[t.id]?.trim() || !!files[t.id]?.length}
+      renaming={renaming?.id === t.id ? renaming.title : null}
+      dragging={dragging}
+      onRename={(title) => setRenaming({ id: t.id, title })}
+      onCommitRename={commitRename}
+      onCancelRename={() => setRenaming(null)}
+      onPick={(range) => pick(t.id, ids, range)}
+      onDragging={setDragging}
+      onDropOn={(id) => {
+        setDragging(null);
+        if (section === "pinned" && id !== t.id) placePin(id, t.id);
+      }}
+      onContextMenu={(x, y) => {
+        const sel = useThreadSelection.getState().ids;
+        const threads = sel.includes(t.id) && sel.length > 1 ? list.filter((x) => sel.includes(x.id)) : [t];
+        setMenu({ threads, x, y });
+        setMenuOpen(true);
+      }}
+      onAction={(id) => void actions.select(id, [t])}
+      onSnooze={(until) => void actions.change([t], { snoozed_until: until })}
+      onDiscardDraft={() => discardDraft(t)}
+    />
+  );
+
   return (
-    <ul className="mt-0.5 space-y-0.5">
-      {list.map((t) => {
-        const active = t.id === threadId;
-        const dot = statusDot[t.status];
+    <ul className="mt-0.5 space-y-0.5" aria-label={`${project.name} threads`}>
+      {order.filter((r) => r.section === "pinned" || r.section === "active").map(renderRow)}
+      {dragging && shelves.pinned.length === 0 && (
+        <li
+          className="mx-0.5 flex h-9 items-center justify-center rounded-md border border-dashed border-sidebar-foreground/25 text-xs text-sidebar-foreground/80"
+          onDragOver={(e) => e.dataTransfer.types.includes(THREAD_TYPE) && e.preventDefault()}
+          onDrop={(e) => {
+            const id = e.dataTransfer.getData(THREAD_TYPE);
+            setDragging(null);
+            if (id) placePin(id, null);
+          }}
+        >
+          Pinned
+        </li>
+      )}
+      {list.length === 0 && <li className="py-1 ps-9 text-xs text-sidebar-muted-foreground">No threads yet</li>}
+      {SHELVES.map(({ shelf, label }) => {
+        const all = shelves[shelf];
+        if (all.length === 0) return null;
+        const rows = order.filter((r) => r.section === shelf);
+        const more = shelf === "settled" && open.settled ? all.length - settledShown : 0;
         return (
-          <li key={t.id}>
-            <Link
-              to="/projects/$projectId/threads/$threadId"
-              params={{ projectId: project.id, threadId: t.id }}
-              // Dragged into a chat, a mention of it (T3 Code's thread drop).
-              onDragStart={(e) => {
-                e.dataTransfer.setData(MENTION_TYPE, threadMention(t.title || "Untitled", threadUrl(window.location.origin, project.id, t.id)));
-                e.dataTransfer.effectAllowed = "all";
-              }}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                setMenu({ thread: t, x: e.clientX, y: e.clientY });
-                setMenuOpen(true);
-              }}
-              className={cn(
-                "group/sidebar-row flex h-9 w-full items-center gap-2 rounded-md ps-9 pe-2.5 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                active && "bg-sidebar-row-active",
-              )}
+          <li key={shelf} className="list-none">
+            <button
+              type="button"
+              aria-expanded={open[shelf]}
+              onClick={() => setShelf(shelf, !open[shelf])}
+              className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-md ps-9 pe-2 text-left text-xs font-medium text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
             >
-              <span
-                className={cn(
-                  "min-w-0 flex-1 truncate text-sm",
-                  active || t.status === "running" ? "font-medium text-foreground" : "text-foreground/75 group-hover/sidebar-row:text-foreground",
-                )}
+              <span className="min-w-0 truncate">{label}</span>
+              <span aria-hidden className="h-px min-w-2 flex-1 bg-sidebar-border/50 invisible" />
+              <span className="font-normal tabular-nums">{all.length}</span>
+              <ChevronDownIcon aria-hidden className={cn("size-3 shrink-0 transition-transform", !open[shelf] && "-rotate-90")} />
+            </button>
+            {rows.length > 0 && <ul className="space-y-0.5">{rows.map(renderRow)}</ul>}
+            {more > 0 && (
+              <button
+                type="button"
+                onClick={() => setSettledShown((n) => n + SETTLED_PAGE)}
+                className="flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-md ps-9 pe-2.5 text-left text-sm text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
               >
-                {t.title || "Untitled"}
-              </span>
-              {dot ? (
-                <span role="img" aria-label={t.status} className={cn("size-1.5 shrink-0 rounded-full", dot)} />
-              ) : (
-                <span className="shrink-0 text-xs tabular-nums text-sidebar-muted-foreground">{ago(t.created_at)}</span>
-              )}
-            </Link>
+                <ChevronDownIcon aria-hidden className="size-4 shrink-0" />
+                Show {Math.min(more, SETTLED_PAGE)} more
+              </button>
+            )}
           </li>
         );
       })}
-      {list.length === 0 && <li className="py-1 ps-9 text-xs text-sidebar-muted-foreground">No threads yet</li>}
       <Menu open={menuOpen && !!menu} onOpenChange={setMenuOpen}>
         <MenuPopup anchor={anchor ?? undefined} align="start" side="bottom" sideOffset={2}>
-          <MenuItem
-            onClick={run((t) =>
-              void (navigator.clipboard?.writeText(t.id) ?? Promise.reject(new Error("The clipboard isn't available.")))
-                .then(() => showCopiedNotice("Thread ID copied", t.id))
-                .catch((e: Error) => notify(`Copying the thread ID: ${e.message}`)),
-            )}
-          >
-            <HashIcon /> Copy thread ID
-          </MenuItem>
-          <MenuSeparator />
-          {menu?.thread.status !== "archived" && (
-            <MenuItem disabled={menu?.thread.status === "running" || menu?.thread.status === "waiting"} onClick={run(setArchiving)}>
-              <ArchiveIcon /> Archive thread
-            </MenuItem>
-          )}
-          <MenuItem
-            variant="destructive"
-            onClick={run((t) => {
-              setDeleting(t);
-              setDeleteOpen(true);
-            })}
-          >
-            <Trash2Icon /> Delete thread
-          </MenuItem>
+          <ThreadMenuItems
+            items={items}
+            onSelect={(id) => {
+              setMenuOpen(false);
+              if (menuThreads.length > 1) clearSelection();
+              void actions.select(id, menuThreads);
+            }}
+          />
         </MenuPopup>
       </Menu>
-      <ConfirmDialog
-        open={!!archiving}
-        onOpenChange={(o) => !o && setArchiving(null)}
-        title="Archive this thread?"
-        description="Its machines are detached and stopped."
-        action="Archive"
-        onConfirm={() => archiving && archive.mutate(archiving)}
-      />
-      {deleting && <DeleteThreadDialog thread={deleting} open={deleteOpen} onOpenChange={setDeleteOpen} />}
+      {actions.dialogs}
     </ul>
+  );
+}
+
+const STATUS_ICONS: Record<RowStatus["label"], typeof CircleDashedIcon> = {
+  Working: CircleDashedIcon,
+  Waiting: CircleDotDashedIcon,
+  Approval: ShieldQuestionIcon,
+  Input: MessageCircleQuestionIcon,
+  Failed: CircleAlertIcon,
+  Woke: AlarmClockIcon,
+  Done: CircleCheckIcon,
+};
+
+function RowButton({ label, onClick, children }: { label: string; onClick(): void; children: ReactNode }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <button
+            type="button"
+            aria-label={label}
+            onClick={(e) => {
+              e.stopPropagation();
+              onClick();
+            }}
+            className="inline-flex h-6 cursor-pointer items-center rounded-md px-1.5 text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          />
+        }
+      >
+        {children}
+      </TooltipTrigger>
+      <TooltipPopup side="top">{label}</TooltipPopup>
+    </Tooltip>
+  );
+}
+
+/** The snooze presets and Custom… (T3 Code's SnoozeMenuButton). */
+function SnoozeButton({ onSnooze, onOpenChange }: { onSnooze(until: string): void; onOpenChange(open: boolean): void }) {
+  const [open, setOpen] = useState(false);
+  const presets = open ? snoozePresets(new Date()) : [];
+  const change = (o: boolean) => {
+    setOpen(o);
+    onOpenChange(o);
+  };
+  return (
+    <Menu open={open} onOpenChange={change}>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <MenuTrigger
+              render={
+                <button
+                  type="button"
+                  aria-label="Snooze thread"
+                  className="inline-flex h-6 cursor-pointer items-center rounded-md px-1.5 text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                />
+              }
+            />
+          }
+        >
+          <ClockIcon className="size-3" />
+        </TooltipTrigger>
+        <TooltipPopup>Snooze thread</TooltipPopup>
+      </Tooltip>
+      <MenuPopup side="bottom" align="end">
+        {presets.map((p) => (
+          <MenuItem key={p.id} onClick={() => onSnooze(p.until)}>
+            {p.label}
+            <MenuItemDetail>{p.when}</MenuItemDetail>
+          </MenuItem>
+        ))}
+        {presets.length > 0 && <MenuSeparator />}
+        <MenuItem
+          onClick={async () => {
+            const until = await requestCustomSnooze();
+            if (until) onSnooze(until);
+          }}
+        >
+          Custom…
+        </MenuItem>
+      </MenuPopup>
+    </Menu>
+  );
+}
+
+type RowProps = {
+  thread: Thread;
+  section: Section;
+  now: number;
+  active: boolean;
+  selected: boolean;
+  draft: boolean;
+  /** The title being typed, while renaming. */
+  renaming: string | null;
+  /** The thread being dragged, if any. */
+  dragging: string | null;
+  onRename(title: string): void;
+  onCommitRename(): void;
+  onCancelRename(): void;
+  onPick(range: boolean): void;
+  onDragging(id: string | null): void;
+  onDropOn(id: string): void;
+  onContextMenu(x: number, y: number): void;
+  onAction(id: "pin" | "unpin" | "settle" | "unsettle" | "wake"): void;
+  onSnooze(until: string): void;
+  onDiscardDraft(): void;
+};
+
+/** A thread's row (T3 Code's SidebarThreadRow, one line): its status or age, and on hover its actions. */
+function ThreadRow(p: RowProps) {
+  const t = p.thread;
+  const [snoozing, setSnoozing] = useState(false);
+  const [over, setOver] = useState(false);
+  const status = rowStatus(t, p.now);
+  const Icon = status && STATUS_ICONS[status.label];
+  const title = t.title || "Untitled";
+  const pinnedRow = p.section === "pinned";
+  const recede = p.section === "settled" && !p.active;
+  return (
+    <li
+      className={cn("group/sidebar-row relative list-none", over && "before:absolute before:inset-x-2 before:-top-px before:h-0.5 before:rounded-full before:bg-primary")}
+      onDragOver={(e) => {
+        if (!pinnedRow || !e.dataTransfer.types.includes(THREAD_TYPE) || p.dragging === t.id) return;
+        e.preventDefault();
+        setOver(true);
+      }}
+      onDragLeave={() => setOver(false)}
+      onDrop={(e) => {
+        setOver(false);
+        const id = e.dataTransfer.getData(THREAD_TYPE);
+        if (id) {
+          e.preventDefault();
+          p.onDropOn(id);
+        }
+      }}
+    >
+      {p.renaming !== null ? (
+        <div className="flex h-9 items-center gap-2 rounded-md bg-sidebar-row-active ps-9 pe-2.5">
+          <input
+            autoFocus
+            aria-label="Thread title"
+            value={p.renaming}
+            onChange={(e) => p.onRename(e.target.value)}
+            onFocus={(e) => e.target.select()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") p.onCommitRename();
+              if (e.key === "Escape") p.onCancelRename();
+            }}
+            onBlur={p.onCommitRename}
+            className="min-w-0 flex-1 rounded-sm bg-background px-1 text-sm outline-none ring-1 ring-ring"
+          />
+        </div>
+      ) : (
+        <Tooltip disabled={snoozing || !!p.dragging}>
+          <TooltipTrigger
+            delay={700}
+            render={
+              <Link
+                to="/projects/$projectId/threads/$threadId"
+                params={{ projectId: t.project, threadId: t.id }}
+                draggable
+                // Dragged into a chat, a mention of it (T3 Code's thread drop); among the pins, a new place.
+                onDragStart={(e) => {
+                  e.dataTransfer.setData(MENTION_TYPE, threadMention(title, threadUrl(window.location.origin, t.project, t.id)));
+                  e.dataTransfer.setData(THREAD_TYPE, t.id);
+                  e.dataTransfer.effectAllowed = "all";
+                  p.onDragging(t.id);
+                }}
+                onDragEnd={() => p.onDragging(null)}
+                onClick={(e) => {
+                  if (mod(e) || e.shiftKey) {
+                    e.preventDefault();
+                    p.onPick(e.shiftKey);
+                  } else clearSelection();
+                }}
+                onDoubleClick={() => p.onRename(t.title)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  p.onContextMenu(e.clientX, e.clientY);
+                }}
+                aria-current={p.active ? "page" : undefined}
+                // Room for the actions on hover, so the title truncates before them.
+                style={{ "--row-actions": `${(p.draft ? 4 : 3) * 1.5 + 0.75}rem` } as CSSProperties}
+                className={cn(
+                  "flex h-9 w-full items-center gap-2 rounded-md ps-9 pe-2.5 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring group-hover/sidebar-row:pe-(--row-actions) group-has-[:focus-visible]/sidebar-row:pe-(--row-actions)",
+                  snoozing && "pe-(--row-actions)",
+                  p.active && "bg-sidebar-row-active",
+                  p.selected && "bg-sidebar-row-selected ring-1 ring-inset ring-primary/40",
+                  p.draft && !p.active && "bg-warning/4 hover:bg-warning/8",
+                )}
+              />
+            }
+          >
+            {p.draft && <SquarePenIcon role="img" aria-label="Unsent draft" className="size-3 shrink-0 text-warning-foreground" />}
+            <span
+              className={cn(
+                "min-w-0 flex-1 truncate text-sm",
+                p.active || status?.label === "Working" || t.unread
+                  ? "font-medium text-foreground"
+                  : "text-foreground/75 group-hover/sidebar-row:text-foreground",
+                recede && "text-foreground/55",
+              )}
+            >
+              {title}
+            </span>
+            {t.pinned && <PinIcon role="img" aria-label="Pinned" className="size-3 shrink-0 text-muted-foreground/65" />}
+            <span
+              className={cn(
+                "flex min-w-8 shrink-0 items-center justify-end text-xs tabular-nums text-sidebar-muted-foreground group-hover/sidebar-row:hidden group-has-[:focus-visible]/sidebar-row:hidden",
+                snoozing && "hidden",
+              )}
+            >
+              {p.section === "snoozed" && t.snoozed_until ? (
+                <span className="inline-flex items-center gap-1 text-info-foreground">
+                  <AlarmClockIcon aria-hidden className="size-3" />
+                  {wakeLabel(t.snoozed_until, p.now)}
+                </span>
+              ) : status && Icon ? (
+                <span className={cn("inline-flex items-center gap-1 font-medium", status.tone)}>
+                  <Icon aria-hidden className="size-3.5" />
+                  {status.label}
+                </span>
+              ) : (
+                shortAgo(rowTime(t, p.section), p.now)
+              )}
+            </span>
+          </TooltipTrigger>
+          <TooltipPopup side="right" className="max-w-80 text-left whitespace-normal">
+            <HoverCard thread={t} status={status} now={p.now} />
+          </TooltipPopup>
+        </Tooltip>
+      )}
+      {p.renaming === null && (
+        <span
+          className={cn(
+            "pointer-events-none absolute inset-y-0 right-1.5 flex items-center opacity-0 has-[:focus-visible]:pointer-events-auto has-[:focus-visible]:opacity-100 group-hover/sidebar-row:pointer-events-auto group-hover/sidebar-row:opacity-100",
+            snoozing && "pointer-events-auto opacity-100",
+          )}
+        >
+          {p.draft && (
+            <RowButton label="Discard draft" onClick={p.onDiscardDraft}>
+              <XIcon className="size-3.5" />
+            </RowButton>
+          )}
+          {t.pinned ? (
+            <RowButton label="Unpin thread" onClick={() => p.onAction("unpin")}>
+              <PinOffIcon className="size-3" />
+            </RowButton>
+          ) : (
+            <RowButton label="Pin thread" onClick={() => p.onAction("pin")}>
+              <PinIcon className="size-3" />
+            </RowButton>
+          )}
+          {p.section === "snoozed" ? (
+            <RowButton label="Wake thread now" onClick={() => p.onAction("wake")}>
+              <AlarmClockOffIcon className="size-3" />
+            </RowButton>
+          ) : (
+            <SnoozeButton onSnooze={p.onSnooze} onOpenChange={setSnoozing} />
+          )}
+          {p.section === "settled" ? (
+            <RowButton label="Un-settle thread" onClick={() => p.onAction("unsettle")}>
+              <Undo2Icon className="size-3.5" />
+            </RowButton>
+          ) : (
+            <RowButton label="Settle thread" onClick={() => p.onAction("settle")}>
+              <CheckIcon className="size-3" />
+            </RowButton>
+          )}
+        </span>
+      )}
+    </li>
+  );
+}
+
+/** What a row's hover card says of it (T3 Code's ThreadHoverCard). */
+function HoverCard({ thread: t, status, now }: { thread: Thread; status: RowStatus | null; now: number }) {
+  return (
+    <div className="flex min-w-0 max-w-80 flex-col gap-2 px-1 py-1.5">
+      <div className="min-w-0 truncate text-xs leading-tight font-medium text-foreground">{t.title || "Untitled"}</div>
+      <div className="grid gap-1 ps-0.5 text-xs text-muted-foreground">
+        {status && <span className={status.tone}>{status.label}</span>}
+        <span>Last activity {shortAgo(t.last_activity_at, now)} ago</span>
+        <span>Started {shortAgo(t.created_at, now)} ago</span>
+        {t.model && <span>{t.model}</span>}
+        {t.snoozed_until && Date.parse(t.snoozed_until) > now && <span>Snoozed until {new Date(t.snoozed_until).toLocaleString()}</span>}
+      </div>
+    </div>
+  );
+}
+
+/** One run of `text`, with each `query` in it marked (T3 Code's HighlightedSearchText). */
+function Highlighted({ text, query }: { text: string; query: string }) {
+  const at = findOccurrences(text, query);
+  if (!at.length) return text;
+  const parts: ReactNode[] = [];
+  let from = 0;
+  for (const i of at) {
+    parts.push(text.slice(from, i), <mark key={i} className="bg-transparent font-semibold text-foreground">{text.slice(i, i + query.length)}</mark>);
+    from = i + query.length;
+  }
+  parts.push(text.slice(from));
+  return parts;
+}
+
+/** The open project's threads whose titles or messages have the words (T3 Code's sidebar search), from apid. */
+function SearchResults({ project, query, onClose }: { project: Project; query: string; onClose(): void }) {
+  const threads = useQuery(threadsQuery(project.id)).data ?? [];
+  const [q, setQ] = useState(query);
+  useEffect(() => {
+    const id = setTimeout(() => setQ(query), 200);
+    return () => clearTimeout(id);
+  }, [query]);
+  const matches = useQuery({
+    queryKey: ["thread-search", project.id, q],
+    queryFn: () => call(api.GET("/v1/threads/search", { params: { query: { project: project.id, q } } })),
+    enabled: q.length >= 2,
+    staleTime: 10_000,
+  });
+  const now = Date.now();
+  const byId = new Map(threads.map((t) => [t.id, t]));
+  // Titles first from the list at hand; then what apid found.
+  const local: ThreadMatch[] = threads
+    .filter((t) => findOccurrences(t.title, query).length > 0)
+    .map((t) => ({ thread: t.id, title: true, entry: null, role: null, excerpt: null }));
+  const found = new Map<string, ThreadMatch>();
+  for (const m of [...local, ...(matches.data ?? [])]) {
+    const had = found.get(m.thread);
+    if (!had || (!had.excerpt && m.excerpt)) found.set(m.thread, { ...m, title: !!had?.title || m.title });
+  }
+  const rows = [...found.values()].filter((m) => byId.has(m.thread));
+  return (
+    <div role="region" aria-label="Thread search results" className="pt-1">
+      {rows.length === 0 ? (
+        <p className="px-2.5 py-1 text-xs text-sidebar-muted-foreground">{matches.isFetching || q !== query ? "Searching…" : "No threads found"}</p>
+      ) : (
+        <ul className="space-y-0.5">
+          {rows.map((m) => {
+            const t = byId.get(m.thread)!;
+            return (
+              <li key={m.thread}>
+                <Link
+                  to="/projects/$projectId/threads/$threadId"
+                  params={{ projectId: project.id, threadId: t.id }}
+                  onClick={() => {
+                    if (m.entry != null) requestFind(query, t.id);
+                    onClose();
+                  }}
+                  className="flex w-full flex-col justify-center gap-0.5 rounded-md px-2.5 py-1.5 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span className="min-w-0 flex-1 truncate text-sm text-foreground">
+                      <Highlighted text={t.title || "Untitled"} query={query} />
+                    </span>
+                    <span className="w-8 shrink-0 text-right text-xs tabular-nums text-sidebar-muted-foreground">{shortAgo(t.last_activity_at, now)}</span>
+                  </span>
+                  {m.excerpt && (
+                    <span className="truncate text-xs text-muted-foreground/85">
+                      <span className={m.role === "user" ? "text-info-foreground" : "text-success-foreground"}>{m.role === "user" ? "You:" : "Agent:"}</span>{" "}
+                      <Highlighted text={m.excerpt} query={query} />
+                    </span>
+                  )}
+                </Link>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
   );
 }
 

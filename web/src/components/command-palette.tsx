@@ -160,7 +160,7 @@ function Palette({ initial, close }: { initial?: string; close(): void }) {
       searchTerms: ["find", "search", "messages"],
       icon: <TextSearchIcon className={ICON} />,
       shortcut: `${MOD}F`,
-      run: requestFind,
+      run: () => requestFind(),
     });
   actions.push(
     {

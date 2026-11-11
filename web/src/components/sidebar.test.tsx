@@ -1,6 +1,7 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { expect, test } from "vitest";
-import { fakeApi, renderApp, signedIn, thread } from "@/test/fake-api";
+import { expect, test, vi } from "vitest";
+import { useUi } from "@/lib/store";
+import { type Call, FakeEventSource, fakeApi, renderApp, signedIn, thread } from "@/test/fake-api";
 
 test("switches orgs, and shows the current org's projects", async () => {
   fakeApi(signedIn);
@@ -30,14 +31,16 @@ test("follows the org of the project you open, and leaves it when you switch", a
 test("lists the project's threads and moves through them with j and k", async () => {
   fakeApi({
     ...signedIn,
-    "GET /v1/threads": [thread({ id: "t1", title: "Fix flaky auth test", status: "running" }).thread, thread({ id: "t2", title: "Release notes" }).thread],
+    "GET /v1/threads": [
+      thread({ id: "t1", title: "Fix flaky auth test", status: "waiting", waiting_on: "approval" }).thread,
+      thread({ id: "t2", title: "Release notes", last_activity_at: new Date(Date.now() - 60_000).toISOString() }).thread,
+    ],
     "GET /v1/threads/:id": (_: unknown, p: Record<string, string>) => thread({ id: p.id }),
     "GET /v1/threads/:id/entries": { entries: [], next_before: null },
   });
   const { router } = renderApp("/projects/p1/threads/t1");
   const nav = await screen.findByRole("complementary", { name: "Navigation" });
-  expect(await within(nav).findByRole("link", { name: /Fix flaky auth test/ })).toBeInTheDocument();
-  expect(within(nav).getByRole("img", { name: "running" })).toBeInTheDocument();
+  expect(await within(nav).findByRole("link", { name: /Fix flaky auth test.*Approval/ })).toBeInTheDocument();
   fireEvent.keyDown(document.body, { key: "j" });
   await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1/threads/t2"));
   fireEvent.keyDown(document.body, { key: "k" });
@@ -130,4 +133,184 @@ test("creates a project in the current org", async () => {
   fireEvent.submit(name);
   await waitFor(() => expect(api.find("POST", "/v1/projects")).toHaveLength(1));
   expect(api.find("POST", "/v1/projects")[0].body).toEqual({ org: "o1", name: "new-one" });
+});
+
+const DAY = 86_400_000;
+const daysAgo = (n: number) => new Date(Date.now() - n * DAY).toISOString();
+
+/** The fake's threads, changed by `PATCH …/state` as apid changes them. */
+function threadsApi(list: ReturnType<typeof thread>["thread"][], extra: Record<string, unknown> = {}) {
+  return fakeApi({
+    ...signedIn,
+    ...extra,
+    "GET /v1/threads": () => list,
+    "PATCH /v1/threads/:id": (c: Call, p: Record<string, string>) => {
+      list = list.map((t) => (t.id === p.id ? { ...t, ...(c.body as object) } : t));
+      return thread(list.find((t) => t.id === p.id));
+    },
+    "GET /v1/threads/:id": (_: unknown, p: Record<string, string>) => thread(list.find((t) => t.id === p.id) ?? { id: p.id }),
+    "GET /v1/threads/:id/entries": { entries: [], next_before: null },
+    "PATCH /v1/threads/:id/state": (c: Call, p: Record<string, string>) => {
+      const body = c.body as Record<string, unknown>;
+      list = list.map((t) => {
+        if (t.id !== p.id) return t;
+        const n = { ...t };
+        if (body.pinned !== undefined) Object.assign(n, { pinned: body.pinned, pin_order: body.pinned ? ((body.pin_order as number) ?? 9) : null });
+        else if (body.pin_order !== undefined) n.pin_order = body.pin_order as number;
+        if (body.settled === true) Object.assign(n, { settled_at: new Date().toISOString(), snoozed_until: null });
+        if (body.settled === false) Object.assign(n, { settled_at: null, unsettled_at: new Date().toISOString() });
+        if ("snoozed_until" in body) n.snoozed_until = body.snoozed_until as string | null;
+        if (body.seen !== undefined) n.unread = !body.seen;
+        return n;
+      });
+      return list.find((t) => t.id === p.id);
+    },
+  });
+}
+
+test("shelves pinned threads first, then the active ones, then Working, Snoozed and Settled, closed until opened", async () => {
+  const settled = Array.from({ length: 12 }, (_, i) => thread({ id: `s${i}`, title: `Old ${i}:`, last_activity_at: daysAgo(10 + i) }).thread);
+  threadsApi([
+    thread({ id: "a", title: "Active one" }).thread,
+    thread({ id: "p", title: "Pinned one", pinned: true, pin_order: 1, last_activity_at: daysAgo(30) }).thread,
+    thread({ id: "w", title: "Working one", status: "running" }).thread,
+    thread({ id: "z", title: "Snoozed one", snoozed_until: new Date(Date.now() + 3 * 3_600_000 - 60_000).toISOString() }).thread,
+    thread({ id: "d", title: "Done one", unread: true }).thread,
+    ...settled,
+  ]);
+  renderApp("/projects/p1");
+  const nav = await screen.findByRole("complementary", { name: "Navigation" });
+  const list = await within(nav).findByRole("list", { name: "api-server threads" });
+  await within(list).findByRole("link", { name: /Pinned one/ });
+  const titles = () => within(list).getAllByRole("link").map((l) => l.textContent);
+  expect(titles()).toEqual([expect.stringMatching(/^Pinned one/), expect.stringMatching(/^Active one/), expect.stringMatching(/^Done one.*Done$/)]);
+  expect(within(list).getByRole("img", { name: "Pinned" })).toBeInTheDocument();
+
+  fireEvent.click(within(list).getByRole("button", { name: /Working\s*1/ }));
+  expect(await within(list).findByRole("link", { name: /Working one.*Working/ })).toBeInTheDocument();
+  fireEvent.click(within(list).getByRole("button", { name: /Snoozed\s*1/ }));
+  expect(await within(list).findByRole("link", { name: /Snoozed one.*3h/ })).toBeInTheDocument();
+  // Idle 7 days, a thread settles; the shelf shows 10, then more.
+  fireEvent.click(within(list).getByRole("button", { name: /Settled\s*12/ }));
+  expect(await within(list).findByRole("link", { name: /Old 9:/ })).toBeInTheDocument();
+  expect(within(list).queryByRole("link", { name: /Old 10:/ })).not.toBeInTheDocument();
+  fireEvent.click(within(list).getByRole("button", { name: "Show 2 more" }));
+  expect(await within(list).findByRole("link", { name: /Old 11:/ })).toBeInTheDocument();
+});
+
+test("a row's buttons settle, pin and snooze it; ⌘Z undoes the settle", async () => {
+  const api = threadsApi([thread({ id: "t1", title: "Fix flaky auth test" }).thread, thread({ id: "t2", title: "Release notes" }).thread]);
+  renderApp("/projects/p1");
+  const nav = await screen.findByRole("complementary", { name: "Navigation" });
+  const row = (await within(nav).findByRole("link", { name: /Release notes/ })).closest("li")!;
+
+  fireEvent.click(within(row).getByRole("button", { name: "Settle thread" }));
+  await waitFor(() => expect(api.find("PATCH", "/v1/threads/t2/state")[0]?.body).toEqual({ settled: true }));
+  expect(await within(nav).findByRole("status")).toHaveTextContent("Settled,");
+  await waitFor(() => expect(within(nav).queryByRole("link", { name: /Release notes/ })).not.toBeInTheDocument());
+  fireEvent.keyDown(document.body, { key: "z", code: "KeyZ", ctrlKey: true });
+  await waitFor(() => expect(api.find("PATCH", "/v1/threads/t2/state")[1]?.body).toEqual({ settled: false }));
+  expect(await within(nav).findByRole("link", { name: /Release notes/ })).toBeInTheDocument();
+
+  const first = (await within(nav).findByRole("link", { name: /Fix flaky auth test/ })).closest("li")!;
+  fireEvent.click(within(first).getByRole("button", { name: "Pin thread" }));
+  await waitFor(() => expect(api.find("PATCH", "/v1/threads/t1/state")[0]?.body).toEqual({ pinned: true }));
+  expect(await within(first).findByRole("button", { name: "Unpin thread" })).toBeInTheDocument();
+
+  fireEvent.click(within(first).getByRole("button", { name: "Snooze thread" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: /In 1 hour/ }));
+  await waitFor(() => expect(api.find("PATCH", "/v1/threads/t1/state")[1]?.body).toHaveProperty("snoozed_until"));
+  const until = Date.parse((api.find("PATCH", "/v1/threads/t1/state")[1].body as { snoozed_until: string }).snoozed_until);
+  expect(Math.abs(until - (Date.now() + 3_600_000))).toBeLessThan(60_000);
+});
+
+test("pinned rows reorder by dragging one onto another", async () => {
+  const api = threadsApi([
+    thread({ id: "t1", title: "First", pinned: true, pin_order: 0 }).thread,
+    thread({ id: "t2", title: "Second", pinned: true, pin_order: 1 }).thread,
+  ]);
+  renderApp("/projects/p1");
+  const nav = await screen.findByRole("complementary", { name: "Navigation" });
+  const second = await within(nav).findByRole("link", { name: /Second/ });
+  const first = within(nav).getByRole("link", { name: /First/ });
+  const data = new Map<string, string>();
+  const dataTransfer = {
+    setData: (k: string, v: string) => data.set(k, v),
+    getData: (k: string) => data.get(k) ?? "",
+    get types() {
+      return [...data.keys()];
+    },
+  };
+  fireEvent.dragStart(second, { dataTransfer });
+  fireEvent.dragOver(first.closest("li")!, { dataTransfer });
+  fireEvent.drop(first.closest("li")!, { dataTransfer });
+  await waitFor(() => expect(api.find("PATCH", "/v1/threads/t2/state")[0]?.body).toEqual({ pinned: true, pin_order: 0 }));
+  expect(api.find("PATCH", "/v1/threads/t1/state")[0]?.body).toEqual({ pinned: true, pin_order: 1 });
+});
+
+test("double-click renames a row in place; an unsent draft shows and can be discarded", async () => {
+  const api = threadsApi([thread({ id: "t1", title: "Fix flaky auth test" }).thread]);
+  useUi.getState().setDraft("t1", "half a thought");
+  renderApp("/projects/p1");
+  const nav = await screen.findByRole("complementary", { name: "Navigation" });
+  const link = await within(nav).findByRole("link", { name: /Fix flaky auth test/ });
+  const li = link.closest("li")!;
+  expect(within(li).getByRole("img", { name: "Unsent draft" })).toBeInTheDocument();
+  fireEvent.click(within(li).getByRole("button", { name: "Discard draft" }));
+  expect(useUi.getState().drafts.t1).toBeUndefined();
+  expect(within(nav).getByRole("status")).toHaveTextContent("Discarded,");
+  fireEvent.click(within(nav).getByRole("button", { name: /to undo/ }));
+  expect(useUi.getState().drafts.t1).toBe("half a thought");
+
+  fireEvent.doubleClick(within(nav).getByRole("link", { name: /Fix flaky auth test/ }));
+  const box = within(nav).getByRole("textbox", { name: "Thread title" });
+  fireEvent.change(box, { target: { value: "Auth flake" } });
+  fireEvent.keyDown(box, { key: "Enter" });
+  await waitFor(() => expect(api.find("PATCH", "/v1/threads/t1")[0]?.body).toEqual({ title: "Auth flake" }));
+  expect(await within(nav).findByRole("link", { name: /Auth flake/ })).toBeInTheDocument();
+});
+
+test("a row's menu marks it unread; picked rows get the bulk menu", async () => {
+  const api = threadsApi([
+    thread({ id: "t1", title: "Fix flaky auth test", latest_entry: 5 }).thread,
+    thread({ id: "t2", title: "Release notes", latest_entry: 3 }).thread,
+  ]);
+  renderApp("/projects/p1");
+  const nav = await screen.findByRole("complementary", { name: "Navigation" });
+  fireEvent.contextMenu(await within(nav).findByRole("link", { name: /Release notes/ }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Mark unread" }));
+  await waitFor(() => expect(api.find("PATCH", "/v1/threads/t2/state")[0]?.body).toEqual({ seen: false }));
+  expect(await within(nav).findByRole("link", { name: /Release notes.*Done/ })).toBeInTheDocument();
+
+  fireEvent.click(within(nav).getByRole("link", { name: /Fix flaky auth test/ }), { ctrlKey: true });
+  fireEvent.click(within(nav).getByRole("link", { name: /Release notes/ }), { shiftKey: true });
+  fireEvent.contextMenu(within(nav).getByRole("link", { name: /Release notes/ }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Pin (2)" }));
+  await waitFor(() => expect(api.find("PATCH", "/v1/threads/t1/state").at(-1)?.body).toEqual({ pinned: true }));
+  expect(api.find("PATCH", "/v1/threads/t2/state").at(-1)?.body).toEqual({ pinned: true });
+});
+
+test("the search finds titles and messages; a message's match opens find on it", async () => {
+  vi.stubGlobal("EventSource", FakeEventSource);
+  threadsApi([thread({ id: "t1", title: "Fix flaky auth test" }).thread, thread({ id: "t2", title: "Release notes" }).thread], {
+    "GET /v1/threads/search": [{ thread: "t2", title: false, entry: 7, role: "assistant", excerpt: "the token expired" }],
+  });
+  const { router } = renderApp("/projects/p1");
+  const nav = await screen.findByRole("complementary", { name: "Navigation" });
+  fireEvent.change(await within(nav).findByRole("searchbox", { name: "Search threads" }), { target: { value: "token" } });
+  const results = await within(nav).findByRole("region", { name: "Thread search results" });
+  const hit = await within(results).findByRole("link", { name: /Release notes.*Agent: the token expired/ });
+  fireEvent.click(hit);
+  await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1/threads/t2"));
+  expect(await screen.findByDisplayValue("token")).toBeInTheDocument();
+});
+
+test("⌘B hides the sidebar and brings it back", async () => {
+  fakeApi(signedIn);
+  renderApp("/");
+  await screen.findByRole("complementary", { name: "Navigation" });
+  fireEvent.keyDown(document.body, { key: "b", code: "KeyB", ctrlKey: true });
+  await waitFor(() => expect(screen.queryByRole("complementary", { name: "Navigation" })).not.toBeInTheDocument());
+  fireEvent.click(screen.getByRole("button", { name: "Show the sidebar" }));
+  expect(await screen.findByRole("complementary", { name: "Navigation" })).toBeInTheDocument();
 });

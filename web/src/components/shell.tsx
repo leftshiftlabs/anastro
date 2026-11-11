@@ -1,17 +1,104 @@
-import { Outlet } from "@tanstack/react-router";
+import { useQueryClient } from "@tanstack/react-query";
+import { Outlet, useNavigate, useParams } from "@tanstack/react-router";
+import { PanelLeftIcon, SquarePenIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { threadQuery, threadsQuery } from "@/api/queries";
+import type { Thread } from "@/api/types";
+import { useCurrent } from "@/lib/org";
+import { mod, NEW_THREAD_SHORTCUT, SIDEBAR_SHORTCUT } from "@/lib/shortcuts";
 import { useUi } from "@/lib/store";
+import { undoLatest, useThreadSelection } from "@/lib/thread-actions";
+import { settled } from "@/lib/thread-list";
 import { cn } from "@/lib/utils";
 import { CommandPalette } from "./command-palette";
+import { CustomSnoozeHost } from "./custom-snooze";
 import { Inspector, useInspectorShortcuts } from "./inspector";
 import { Notices, notify } from "./notices";
 import { Sidebar } from "./sidebar";
 import { StepUpPrompt } from "./step-up";
 import { TerminalDrawer } from "./terminal-drawer";
+import { useThreadActions } from "./thread-menu";
 import { ThreadNotifications } from "./thread-notifications";
+import { Button } from "./ui/button";
 import { Sheet, SheetPopup } from "./ui/sheet";
 import { ToastProvider } from "./ui/toast";
-import { TooltipProvider } from "./ui/tooltip";
+import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "./ui/tooltip";
+
+const editable = (t: EventTarget | null) => t instanceof Element && !!t.closest("input, textarea, select, [contenteditable], .xterm");
+
+/**
+ * T3 Code's sidebar.toggle (mod+B), thread.undo (mod+Z outside text fields),
+ * and thread.pin and thread.settle (mod+Shift+P and S) on the threads picked
+ * in the sidebar, or the one on screen.
+ */
+function useThreadShortcuts() {
+  const qc = useQueryClient();
+  const { threadId } = useParams({ strict: false }) as { threadId?: string };
+  const { change } = useThreadActions();
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || !mod(e) || e.altKey || e.repeat) return;
+      if (!e.shiftKey && e.code === "KeyB") {
+        e.preventDefault();
+        useUi.getState().toggleSidebar();
+        return;
+      }
+      if (!e.shiftKey && e.code === "KeyZ") {
+        if (!editable(e.target) && undoLatest()) e.preventDefault();
+        return;
+      }
+      if (!e.shiftKey || (e.code !== "KeyP" && e.code !== "KeyS") || (e.target instanceof Element && e.target.closest(".xterm"))) return;
+      const current = threadId ? qc.getQueryData(threadQuery(threadId).queryKey)?.thread : undefined;
+      const all = current ? (qc.getQueryData(threadsQuery(current.project).queryKey) ?? []) : qc.getQueriesData<Thread[]>({ queryKey: ["threads"] }).flatMap(([, l]) => l ?? []);
+      const picked = useThreadSelection.getState().ids;
+      const threads = picked.length ? all.filter((t) => picked.includes(t.id)) : all.filter((t) => t.id === threadId);
+      if (!threads.length) return;
+      e.preventDefault();
+      if (e.code === "KeyP") void change(threads, { pinned: !threads.every((t) => t.pinned) });
+      else {
+        const days = useUi.getState().autoSettleDays;
+        void change(threads, { settled: !threads.every((t) => settled(t, Date.now(), days)) });
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [qc, threadId, change]);
+}
+
+/** The sidebar, hidden: a rail to bring it back, and a new thread. */
+function SidebarRail() {
+  const navigate = useNavigate();
+  const { project } = useCurrent();
+  return (
+    <div className="flex h-full w-10 shrink-0 flex-col items-center gap-1 border-r bg-sidebar py-2">
+      <Tooltip>
+        <TooltipTrigger
+          render={<Button variant="ghost" size="icon-xs" aria-label="Show the sidebar" onClick={() => useUi.getState().setSidebar({ open: true })} />}
+        >
+          <PanelLeftIcon />
+        </TooltipTrigger>
+        <TooltipPopup side="right">Show the sidebar ({SIDEBAR_SHORTCUT})</TooltipPopup>
+      </Tooltip>
+      {project && (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                aria-label="New thread"
+                onClick={() => void navigate({ to: "/projects/$projectId", params: { projectId: project.id } })}
+              />
+            }
+          >
+            <SquarePenIcon />
+          </TooltipTrigger>
+          <TooltipPopup side="right">New thread ({NEW_THREAD_SHORTCUT})</TooltipPopup>
+        </Tooltip>
+      )}
+    </div>
+  );
+}
 
 /** An OIDC link or re-authentication that failed comes back with `auth_error`. */
 function useAuthError() {
@@ -47,6 +134,8 @@ function useMediaQuery(query: string) {
 export function Shell() {
   useAuthError();
   useInspectorShortcuts();
+  useThreadShortcuts();
+  const sidebar = useUi((s) => s.sidebar.open);
   const panel = useUi((s) => s.panel);
   const sheet = useMediaQuery(SHEET_MEDIA_QUERY);
   // Maximized, the panel takes the chat's room (T3 Code's ChatView); a sheet can't be.
@@ -55,7 +144,7 @@ export function Shell() {
     <TooltipProvider delay={400}>
       <ToastProvider>
         <div className="flex h-dvh text-sm">
-          <Sidebar />
+          {sidebar ? <Sidebar /> : <SidebarRail />}
           <main
             className={cn("flex min-h-0 min-w-0 flex-col overflow-x-hidden bg-background", maximized ? "w-0 flex-none" : "flex-1")}
             data-chat-column-maximized-away={maximized}
@@ -67,6 +156,7 @@ export function Shell() {
           <Notices />
           <StepUpPrompt />
           <CommandPalette />
+          <CustomSnoozeHost />
           <ThreadNotifications />
         </div>
       </ToastProvider>
@@ -96,7 +186,11 @@ function RightPanel({ width, maximized }: { width: number; maximized: boolean })
   const setPanel = useUi((s) => s.setPanel);
   const [drag, setDrag] = useState<number | null>(null);
   const start = useRef<{ x: number; width: number } | null>(null);
-  const max = () => Math.max(MIN_PANEL, Math.min(window.innerWidth * 0.7, window.innerWidth - 256 - MIN_CHAT));
+  const left = () => {
+    const { sidebar } = useUi.getState();
+    return sidebar.open ? sidebar.width : 40;
+  };
+  const max = () => Math.max(MIN_PANEL, Math.min(window.innerWidth * 0.7, window.innerWidth - left() - MIN_CHAT));
   const dragging = drag !== null;
   const end = () => {
     if (!start.current) return;

@@ -79,6 +79,13 @@ const NO_DRAWER: TerminalDrawer = { open: false, height: DRAWER_HEIGHT };
 /** The drawer of the thread on screen (or outside threads). */
 export const drawerOf = (s: Pick<Ui, "drawers" | "thread">): TerminalDrawer => s.drawers[s.thread ?? ""] ?? NO_DRAWER;
 
+/** T3 Code's thread sidebar: 16rem wide by default, 13rem at least, leaving 40rem for the chat. */
+export const SIDEBAR_WIDTH = 256;
+export const MIN_SIDEBAR = 208;
+export const MIN_MAIN = 640;
+
+export type Shelf = "working" | "snoozed" | "settled";
+
 /** Local UI state only (§15.1): which org you're in, the inspector, composer drafts. */
 type Ui = {
   org?: string;
@@ -109,6 +116,16 @@ type Ui = {
   followUp: "steer" | "queue";
   /** Counts your choices in the panel, so an automatic one can yield to a later one of yours (T3 Code's revisions). */
   actions: number;
+  /** The navigation sidebar: shown (T3 Code's mod+B), and how wide. */
+  sidebar: { open: boolean; width: number };
+  /** Which of the sidebar's shelves are open (T3 Code keeps them closed at first). */
+  shelves: Record<Shelf, boolean>;
+  /** Idle threads settle after this many days (T3 Code's auto-settle); null for never. */
+  autoSettleDays: number | null;
+  setSidebar(sidebar: Partial<Ui["sidebar"]>): void;
+  toggleSidebar(): void;
+  setShelf(shelf: Shelf, open: boolean): void;
+  setAutoSettleDays(days: number | null): void;
   setOrg(org: string): void;
   setTheme(theme: "dark" | "light"): void;
   /** Show a thread's panel (none: the panel outside threads) as it was left. */
@@ -233,6 +250,13 @@ export const useUi = create<Ui>()(
         favoriteModels: [],
         notifications: false,
         setNotifications: (notifications) => set({ notifications }),
+        sidebar: { open: true, width: SIDEBAR_WIDTH },
+        shelves: { working: false, snoozed: false, settled: false },
+        autoSettleDays: 7,
+        setSidebar: (sidebar) => set((s) => ({ sidebar: { ...s.sidebar, ...sidebar } })),
+        toggleSidebar: () => set((s) => ({ sidebar: { ...s.sidebar, open: !s.sidebar.open } })),
+        setShelf: (shelf, open) => set((s) => ({ shelves: { ...s.shelves, [shelf]: open } })),
+        setAutoSettleDays: (autoSettleDays) => set({ autoSettleDays }),
         followUp: "steer",
         setFollowUp: (followUp) => set({ followUp }),
         toggleFavoriteModel: (key) =>
@@ -369,6 +393,9 @@ export const useUi = create<Ui>()(
         favoriteModels: s.favoriteModels,
         notifications: s.notifications,
         followUp: s.followUp,
+        sidebar: s.sidebar,
+        shelves: s.shelves,
+        autoSettleDays: s.autoSettleDays,
       }),
       // A reload outside a thread shows the panel as it was left there; a thread's page shows its own.
       merge: (persisted, current) => {

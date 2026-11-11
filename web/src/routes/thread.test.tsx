@@ -543,7 +543,7 @@ test("the header's breadcrumb leads to the project and the thread this was forke
   const crumbs = await screen.findByRole("navigation", { name: "Thread breadcrumb" });
   fireEvent.click(await within(crumbs).findByRole("button", { name: "Open parent thread: The original" }));
   await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1/threads/t0"));
-  fireEvent.click(await screen.findByRole("button", { name: "New thread in api-server" }));
+  fireEvent.click(await within(screen.getByRole("main")).findByRole("button", { name: "New thread in api-server" }));
   await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1"));
 });
 
