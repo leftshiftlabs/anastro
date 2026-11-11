@@ -65,7 +65,7 @@ export type ToolCall = {
   /** When the model made the call (its answer ended), epoch ms. */
   at?: number;
   /** `at`: when it came back, epoch ms. */
-  result?: { entry: number; isError: boolean; text: string; details?: unknown; at?: number };
+  result?: { entry: number; isError: boolean; text: string; details?: unknown; at?: number; images?: string[] };
   /** Output so far, while it runs. */
   live?: { status: string; output?: string };
 };
@@ -163,6 +163,12 @@ function text(content: Message["content"] | undefined): string {
     .join("");
 }
 
+/** The images in a message's content, as data URLs. */
+function images(content: Message["content"] | undefined): string[] {
+  if (content === undefined || typeof content === "string") return [];
+  return content.flatMap((c) => (c.type === "image" && c.data ? [`data:${c.mimeType ?? "image/png"};base64,${c.data}`] : []));
+}
+
 /**
  * Your message and what it attached: the text first, then a text part per
  * file (its name on the first line, then the file fenced), then the images.
@@ -173,7 +179,7 @@ function user(content: Message["content"] | undefined): { text: string; images: 
   return {
     text: texts[0]?.text ?? "",
     files: texts.slice(1).map((c) => unfence(c.text)),
-    images: content.flatMap((c) => (c.type === "image" && c.data ? [`data:${c.mimeType ?? "image/png"};base64,${c.data}`] : [])),
+    images: images(content),
   };
 }
 
@@ -243,7 +249,8 @@ export function items(entries: RawEntry[], live?: Live): Item[] {
         break;
       }
       case "pi.tool-result": {
-        const result = { entry: e.id, isError: !!m?.isError, text: text(m?.content), details: m?.details, at: m?.timestamp };
+        const shown = images(m?.content);
+        const result = { entry: e.id, isError: !!m?.isError, text: text(m?.content), details: m?.details, at: m?.timestamp, ...(shown.length ? { images: shown } : {}) };
         const call = m?.toolCallId ? byCall.get(m.toolCallId) : undefined;
         if (call) call.result = result;
         else out.push({ kind: "note", id: e.id, text: `${m?.toolName ?? "tool"}: ${result.text}` });

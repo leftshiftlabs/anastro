@@ -59,6 +59,7 @@ import { ChangedFiles } from "./changed-files";
 import { MessageText } from "./context-chips";
 import { ExpandedImageDialog, type ExpandedImages } from "./expanded-image-dialog";
 import { Markdown } from "./markdown";
+import { ToolDetails } from "./tool-details";
 import { FileCard, FilePreview, FileRow, MediaBlock } from "./user-media";
 import { Minimap, type MinimapItem } from "./minimap";
 import { ProposedPlanCard, TodoList } from "./plan";
@@ -78,6 +79,8 @@ export type EntryActions = {
   openDiff?(call: ToolCall): void;
   /** Open what a turn changed on a machine in the diff panel, at a file. */
   openTurnDiff?(change: TurnChange, path?: string): void;
+  /** What a committing call changed on its machine, to list under it. */
+  callChange?(call: ToolCall): TurnChange | undefined;
   /** Run a shell block's command from an answer in a machine's terminal. */
   runInTerminal?(command: string): void;
   /** A link that opens a new thread with this prompt in its composer, if it can carry it (T3 Code's Copy prompt link). */
@@ -331,7 +334,7 @@ function RowView({
         </div>
       );
     case "work":
-      return <WorkGroup row={row} openDiff={actions.openDiff} />;
+      return <WorkGroup row={row} actions={actions} />;
     case "approval":
       return open.has(row.approval.id) ? (
         <WorkLogRow
@@ -786,7 +789,7 @@ const toolIcons: Record<string, typeof WrenchIcon> = {
  * finished, a group of several folds into one line ("Ran 3 commands") you
  * can open.
  */
-function WorkGroup({ row, openDiff }: { row: Extract<Row, { kind: "work" }>; openDiff?: EntryActions["openDiff"] }) {
+function WorkGroup({ row, actions }: { row: Extract<Row, { kind: "work" }>; actions: EntryActions }) {
   const [expanded, setExpanded] = useState<boolean | undefined>();
   const fold = row.entries.length > 1 && !row.live;
   const open = expanded ?? !fold;
@@ -796,7 +799,7 @@ function WorkGroup({ row, openDiff }: { row: Extract<Row, { kind: "work" }>; ope
   const list = (
     <WorkLogList>
       {row.entries.map((e, i) => (
-        <WorkEntryRow key={e.id} entry={e} live={row.live && i === row.entries.length - 1} openDiff={openDiff} />
+        <WorkEntryRow key={e.id} entry={e} live={row.live && i === row.entries.length - 1} actions={actions} />
       ))}
     </WorkLogList>
   );
@@ -883,7 +886,8 @@ function LiveWorkRow({ entries, expanded, onToggle }: { entries: WorkEntry[]; ex
   );
 }
 
-function WorkEntryRow({ entry, live, openDiff }: { entry: WorkEntry; live: boolean; openDiff?: EntryActions["openDiff"] }) {
+function WorkEntryRow({ entry, live, actions }: { entry: WorkEntry; live: boolean; actions: EntryActions }) {
+  const openDiff = actions.openDiff;
   const [open, setOpen] = useState(false);
   if (entry.kind === "thinking") {
     const fallback = entry.live ? "Thinking" : "Thought";
@@ -911,7 +915,6 @@ function WorkEntryRow({ entry, live, openDiff }: { entry: WorkEntry; live: boole
   const running = !call.result;
   const bad = failed(entry);
   const bash = bashDetails(call);
-  const output = call.result?.text ?? call.live?.output;
   const { command, machine, label } = callLabel(call);
   return (
     <WorkLogRow
@@ -942,24 +945,7 @@ function WorkEntryRow({ entry, live, openDiff }: { entry: WorkEntry; live: boole
     >
       {open && (
         <WorkLogDetails followLive={running}>
-          {command && (
-            <pre className="font-mono text-(length:--font-size-code) leading-relaxed whitespace-pre-wrap text-foreground/85">
-              <span className="text-muted-foreground select-none">$ </span>
-              {command}
-            </pre>
-          )}
-          {!command && Object.keys(call.args).length > 0 && (
-            <pre className="font-mono text-(length:--font-size-code) whitespace-pre-wrap text-foreground/85">
-              {JSON.stringify(call.args, null, 2)}
-            </pre>
-          )}
-          {output ? (
-            <pre className="max-h-80 overflow-auto font-mono text-(length:--font-size-code) leading-relaxed whitespace-pre-wrap text-muted-foreground">
-              {output}
-            </pre>
-          ) : (
-            !running && <p className="text-muted-foreground italic">No output.</p>
-          )}
+          <ToolDetails call={call} running={running} change={actions.callChange?.(call)} onOpenChange={actions.openTurnDiff} />
         </WorkLogDetails>
       )}
     </WorkLogRow>

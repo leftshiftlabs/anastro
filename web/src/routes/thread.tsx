@@ -394,11 +394,20 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     if (m && details?.fs_before) inspectDiff(m.id, { from: details.fs_before, to: details.fs_after ?? undefined });
   };
   const openTurnDiff = (c: TurnChange, path?: string) => inspectDiff(c.machine, { from: c.from, to: c.to, path });
+  const callChange = (c: ToolCall): TurnChange | undefined => {
+    const ref = String(c.args.machine ?? "");
+    const m = byName.get(ref) ?? attached.find((x) => x.id === ref);
+    const details = bashDetails(c);
+    return m && details?.fs_before && details.fs_after && details.fs_before !== details.fs_after
+      ? { machine: m.id, name: m.name, from: details.fs_before, to: details.fs_after }
+      : undefined;
+  };
   const linkTo = (text: string) => promptLink(window.location.origin, text, projectId);
   const actions = archived
-    ? { openDiff, openTurnDiff, promptLink: linkTo }
+    ? { openDiff, openTurnDiff, callChange, promptLink: linkTo }
     : {
         openTurnDiff,
+        callChange,
         promptLink: linkTo,
         rollback: (entry: number) => askUndo({ entry }),
         edit: (entry: number) => {
