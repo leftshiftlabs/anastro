@@ -214,6 +214,24 @@ run ctl bash tm --no-commit 'cat /workspace/v'
 expect one "$out" "tm after the fork wrote its copy"
 contains "forked from  $thread at entry $e1" "$(ctl thread show "$fork")" "the fork's origin"
 
+step "sub-agents: the thread's agent starts one with a copy of its machine, and waits for its answer (§14.16)"
+head=$(machine_field tm head)
+n=$(answers "$thread")
+ctl thread send "$thread" "agent_spawn $(jq -cn '{task: "say ported-by-the-sub-agent", title: "e2e sub-agent"}')" >/dev/null
+answered "$thread" "$n"
+sub=$(sql "select id from threads.threads where spawned_by = '$thread'")
+[ -n "$sub" ] || fail "no sub-agent of $thread"
+expect "$head" "$(sql "select b.head from machines.machines m join dwfs.branches b on b.id = m.branch_id where m.thread_id = '$sub' and m.destroyed_at is null")" "its copy of tm, at tm's head"
+expect "$thread" "$(machine_field tm thread)" "tm, still the thread's"
+wait_for 180 "the sub-agent's answer" sh -c "docker exec $c anastroctl --anastroconfig $client thread show $sub | grep -q 'assistant  ported-by-the-sub-agent'"
+n=$(answers "$thread")
+ctl thread send "$thread" "agent_wait $(jq -cn --arg id "$sub" '{ids: [$id]}')" >/dev/null
+answered "$thread" "$n"
+contains "e2e sub-agent ($sub)" "$(log "$thread")" "agent_wait's report"
+contains "ported-by-the-sub-agent" "$(log "$thread")" "the sub-agent's answer, in the parent"
+subcopy=$(sql "select id from machines.machines where thread_id = '$sub' and destroyed_at is null")
+ctl machine destroy "$subcopy" >/dev/null
+
 step "the threads' machines go"
 for m in tm "$copy"; do
   ctl machine destroy "$m" >/dev/null
