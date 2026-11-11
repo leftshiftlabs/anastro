@@ -2373,7 +2373,7 @@ async fn rollback_sidecar() -> String {
     fn state(thread: &str, conversation: i64) -> Value {
         json!({
             "thread_id": thread, "session_id": SESSION, "conversation_id": conversation,
-            "status": "idle", "pending_approvals": [], "pending_questions": [], "branches": [], "queued": [],
+            "status": "idle", "interaction_mode": "build", "pending_approvals": [], "pending_questions": [], "branches": [], "queued": [],
         })
     }
     let app = Router::new()
