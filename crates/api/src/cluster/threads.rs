@@ -11,18 +11,12 @@ use anastro_agents_client as agents;
 use anastro_api_types::Problem;
 use anastro_api_types::inference::Effort;
 use anastro_api_types::threads::{
-    AnswerQuestion, Approval, ApprovalStatus, Attachment, AttachmentName, Branch, CreateThread,
-    DecideApproval, Decision, EditQueued, Fork, Forked, MachineAction, MachineAtEntry, Question,
-    QuestionItem, QuestionOption, QuestionStatus, QueuedMessage, Rollback, RolledBack, SendMessage,
-    Steer, SteerMode, Submitted, Thread, ThreadAccess, ThreadDefaults, ThreadDetail, ThreadEntries,
-    ThreadEntry, ThreadStatus, ThreadToken, UpdateThread,
-};
-use anastro_api_types::threads::{
-    Approval, ApprovalStatus, Attachment, AttachmentName, Branch, CompactThread, CreateThread,
-    DecideApproval, Decision, EditQueued, Fork, Forked, MachineAction, MachineAtEntry,
-    QueuedMessage, Rollback, RolledBack, SendMessage, Steer, SteerMode, Submitted, Thread,
-    ThreadAccess, ThreadDefaults, ThreadDetail, ThreadEntries, ThreadEntry, ThreadStatus,
-    ThreadToken, ThreadUsage, UpdateThread,
+    AnswerQuestion, Approval, ApprovalStatus, Attachment, AttachmentName, Branch, CompactThread,
+    CreateThread, DecideApproval, Decision, EditQueued, Fork, Forked, MachineAction,
+    MachineAtEntry, Question, QuestionItem, QuestionOption, QuestionStatus, QueuedMessage,
+    Rollback, RolledBack, SendMessage, Steer, SteerMode, Submitted, Thread, ThreadAccess,
+    ThreadDefaults, ThreadDetail, ThreadEntries, ThreadEntry, ThreadStatus, ThreadToken,
+    ThreadUsage, UpdateThread,
 };
 use anastro_db::machines as db_machines;
 use anastro_db::threads::{self as db_threads, NewThread};
