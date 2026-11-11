@@ -235,7 +235,8 @@ export function turnFolds(rows: Row[], active: boolean): Map<string, TurnFold> {
   for (const { user, turn, terminal } of finishedTurns(rows, active)) {
     // A proposed plan is what its turn is for: it stays out of the fold.
     const hidden = turn.filter((r, i) => i !== terminal && r.kind !== "plan" && !(i > terminal && r.kind === "work" && r.entries.some(failed)));
-    if (!hidden.some((r) => r.kind !== "note")) continue;
+    // Only answers (a failed one and its retries) and notes: no work to tell of.
+    if (!hidden.some((r) => r.kind !== "note" && r.kind !== "text")) continue;
     const ends = turn.map(end).filter((t) => t !== undefined);
     const elapsed = user.at !== undefined && ends.length > 0 ? Math.max(...ends) - user.at : undefined;
     const duration = elapsed !== undefined && elapsed >= 0 ? formatDuration(elapsed) : undefined;

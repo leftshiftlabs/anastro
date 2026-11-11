@@ -76,6 +76,17 @@ test("a turn you stopped says so, and one with only an answer doesn't fold", () 
   expect(turnFolds(stopped, false).get("work-think-2")?.label).toBe("You stopped after 12s");
   const plain = rows([{ kind: "user", id: 1, text: "hi" }, { kind: "assistant", id: 2, text: "hello", thinking: "", tools: [] }], false);
   expect(turnFolds(plain, false).size).toBe(0);
+  // Failed answers twenty minutes apart, without thinking or calls: no work to fold.
+  const failing = rows(
+    [
+      { kind: "user", id: 1, text: "test", at: 10_000 },
+      { kind: "assistant", id: 2, text: "", thinking: "", tools: [], done: 11_000, error: "the gateway refused" },
+      { kind: "assistant", id: 3, text: "", thinking: "", tools: [], done: 1_307_000, error: "the gateway refused" },
+    ],
+    false,
+  );
+  expect(failing.map((r) => r.kind)).toEqual(["user", "text", "text"]);
+  expect(turnFolds(failing, false).size).toBe(0);
   // Without times there's nothing to count.
   const untimed = rows(turn(1).map((i) => (i.kind === "user" ? { ...i, at: undefined } : i)), false);
   expect(turnFolds(untimed, false).get("work-think-2")?.label).toBe("Worked");
