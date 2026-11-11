@@ -114,6 +114,10 @@ type Ui = {
   notifications: boolean;
   /** What Enter does while the thread works; ⌘Enter does the other (T3 Code's follow-up behavior, §14.6). */
   followUp: "steer" | "queue";
+  /** Code blocks wrap their lines to start with (T3 Code's wordWrap). */
+  wordWrap: boolean;
+  /** `$…$` and `$$…$$` in answers typeset as math (T3 Code's mathRenderingEnabled); off, they stay as written. */
+  math: boolean;
   /** Counts your choices in the panel, so an automatic one can yield to a later one of yours (T3 Code's revisions). */
   actions: number;
   /** The navigation sidebar: shown (T3 Code's mod+B), and how wide. */
@@ -170,6 +174,8 @@ type Ui = {
   toggleFavoriteModel(key: string): void;
   setNotifications(on: boolean): void;
   setFollowUp(followUp: "steer" | "queue"): void;
+  setWordWrap(wordWrap: boolean): void;
+  setMath(math: boolean): void;
   setPanel(panel: Partial<Ui["panel"]>): void;
   /** Maximize the panel over the chat, or restore its width (T3 Code's RightPanelMaximizeControl). */
   setMaximized(maximized: boolean): void;
@@ -259,6 +265,10 @@ export const useUi = create<Ui>()(
         setAutoSettleDays: (autoSettleDays) => set({ autoSettleDays }),
         followUp: "steer",
         setFollowUp: (followUp) => set({ followUp }),
+        wordWrap: false,
+        setWordWrap: (wordWrap) => set({ wordWrap }),
+        math: false,
+        setMath: (math) => set({ math }),
         toggleFavoriteModel: (key) =>
           set((s) => ({
             favoriteModels: s.favoriteModels.includes(key) ? s.favoriteModels.filter((k) => k !== key) : [...s.favoriteModels, key],
@@ -396,6 +406,8 @@ export const useUi = create<Ui>()(
         sidebar: s.sidebar,
         shelves: s.shelves,
         autoSettleDays: s.autoSettleDays,
+        wordWrap: s.wordWrap,
+        math: s.math,
       }),
       // A reload outside a thread shows the panel as it was left there; a thread's page shows its own.
       merge: (persisted, current) => {

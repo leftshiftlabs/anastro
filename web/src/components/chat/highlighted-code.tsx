@@ -5,6 +5,7 @@ import { type DiffsHighlighter, getSharedHighlighter } from "@pierre/diffs";
 import { use, useEffect, useMemo, useState } from "react";
 import { DIFF_THEMES } from "@/lib/diff-rendering";
 import { useUi } from "@/lib/store";
+import { cn } from "@/lib/utils";
 import { PREFERRED_HIGHLIGHTER } from "../pierre";
 
 const highlighters = new Map<string, Promise<DiffsHighlighter | null>>();
@@ -65,7 +66,8 @@ export function HighlightedTokens({ code, language }: { code: string; language: 
   ]);
 }
 
-export default function HighlightedCode({ code, language }: { code: string; language: string }) {
+/** `wrap`: long lines wrap rather than scroll. */
+export default function HighlightedCode({ code, language, wrap }: { code: string; language: string; wrap?: boolean }) {
   const theme = DIFF_THEMES[useUi((s) => s.theme)];
   const highlighter = use(highlighterFor(language));
   const html = useMemo(() => {
@@ -78,14 +80,18 @@ export default function HighlightedCode({ code, language }: { code: string; lang
   }, [highlighter, code, language, theme]);
   if (html === null) {
     return (
-      <pre className="overflow-x-auto p-3 font-mono text-(length:--font-size-code) leading-relaxed text-foreground/90">
+      <pre className={cn("overflow-x-auto p-3 font-mono text-(length:--font-size-code) leading-relaxed text-foreground/90", wrap && "whitespace-pre-wrap break-words")}>
         <code>{code}</code>
       </pre>
     );
   }
   return (
     <div
-      className="chat-markdown-shiki [&_pre]:overflow-x-auto [&_pre]:bg-transparent! [&_pre]:p-3 [&_pre]:font-mono [&_pre]:text-(length:--font-size-code) [&_pre]:leading-relaxed"
+      data-wrapped={wrap ? "" : undefined}
+      className={cn(
+        "chat-markdown-shiki [&_pre]:overflow-x-auto [&_pre]:bg-transparent! [&_pre]:p-3 [&_pre]:font-mono [&_pre]:text-(length:--font-size-code) [&_pre]:leading-relaxed",
+        wrap && "[&_pre]:whitespace-pre-wrap [&_pre]:break-words",
+      )}
       dangerouslySetInnerHTML={{ __html: html }}
     />
   );
