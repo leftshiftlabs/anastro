@@ -1,0 +1,11 @@
+.data
+.direnv
+.git
+target
+node_modules
+web/node_modules
+web/dist
+web/test-results
+agents/node_modules
+sites
+crates/netwatch

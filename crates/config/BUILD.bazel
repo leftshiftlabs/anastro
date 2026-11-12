@@ -1,0 +1,6 @@
+load("//bazel:cargo.bzl", "cargo_package")
+
+cargo_package(
+    # The tests load the example config repos (../../examples).
+    test_data = ["//:examples"],
+)

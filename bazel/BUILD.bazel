@@ -1,0 +1,29 @@
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
+
+# The macros every crate's BUILD file loads (cargo.bzl).
+
+# Bazel's default compilation mode: unoptimized, no debug information.
+config_setting(
+    name = "fastbuild",
+    values = {"compilation_mode": "fastbuild"},
+    visibility = ["//visibility:public"],
+)
+
+exports_files([
+    "crate_universe.patch",
+    "rules_rust.patch",
+])
+
+# Whether crates/api embeds the web UI (//web:dist), as the Nix package's
+# ANASTRO_UI_DIST does. Off by default, so an edit to the UI rebuilds no
+# Rust; node_binary (node.bzl) turns it on for the binaries nodes run.
+bool_flag(
+    name = "embed_ui",
+    build_setting_default = False,
+)
+
+config_setting(
+    name = "ui_embedded",
+    flag_values = {":embed_ui": "true"},
+    visibility = ["//visibility:public"],
+)

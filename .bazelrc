@@ -1,0 +1,64 @@
+# Shared settings (docs/bazel.md). Machine-specific ones go in user.bazelrc
+# (git-ignored), or in ~/.bazelrc to cover every worktree at once.
+
+common --enable_platform_specific_config
+
+# A worktree's server leaves after 15 idle minutes (the default is 3 hours)
+# and may not grow past 3 GB: there is one per worktree.
+startup --max_idle_secs=900
+startup --host_jvm_args=-Xmx3g
+
+# rules_js reports which rule sets and versions a build uses to its authors
+# unless told not to.
+common --repo_env=DO_NOT_TRACK=1
+
+# Actions see a fixed environment, so their results can be shared.
+build --incompatible_strict_action_env
+
+# The compile cache, shared with every worktree and every other project on
+# this machine that states the same three lines (../clax does): one
+# directory, one bound. Change them together.
+build --disk_cache=~/.cache/bazel-disk
+build --experimental_disk_cache_gc_max_size=100G
+build --experimental_disk_cache_gc_max_age=7d
+
+# As Cargo's dev profile splits a crate, and rustc starts a dependent crate
+# from its dependency's metadata before the dependency's codegen ends.
+build --@rules_rust//rust/settings:extra_rustc_flag=-Ccodegen-units=16
+build --@rules_rust//rust/settings:extra_exec_rustc_flag=-Ccodegen-units=16
+build --@rules_rust//rust/settings:pipelined_compilation=True
+
+# The Linux nodes' binaries, static against musl, cross-compiled with zig's
+# C toolchain from any host (bazel/platforms): what `cargo zigbuild
+# --target <arch>-unknown-linux-musl` makes.
+# zig's linker brings musl's start files, so rustc leaves out its own.
+common:linux_x86_64 --platforms=//bazel/platforms:linux_x86_64_musl
+common:linux_x86_64 --@rules_rust//rust/settings:extra_rustc_flag=-Clink-self-contained=no
+common:linux_aarch64 --platforms=//bazel/platforms:linux_aarch64_musl
+common:linux_aarch64 --@rules_rust//rust/settings:extra_rustc_flag=-Clink-self-contained=no
+
+# #[sqlx::test]s make a scratch database per test in the database the
+# caller names (the justfile exports the local one, `just db-up`).
+test --test_env=DATABASE_URL
+test --test_env=PATH=/usr/bin:/bin:/usr/sbin:/sbin
+test --test_output=errors
+
+# --config=clippy: lint instead of only compiling, as `cargo clippy
+# --workspace --all-targets -- -D warnings` does. A lint is a build failure.
+build:clippy --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
+build:clippy --output_groups=+clippy_checks
+build:clippy --@rules_rust//rust/settings:clippy_flag=-Dwarnings
+
+# --config=fmt: check formatting, as `cargo fmt --all --check` does.
+build:fmt --aspects=@rules_rust//rust:defs.bzl%rustfmt_aspect
+build:fmt --output_groups=+rustfmt_checks
+
+# --config=ci: a CI runner. Its downloads and outputs are restored by the
+# workflow (.github/workflows/ci.yml); the lockfile must already be right.
+common:ci --repository_cache=~/.cache/bazel-ci/repo
+common:ci --lockfile_mode=error
+build:ci --disk_cache=~/.cache/bazel-ci/disk
+build:ci --experimental_disk_cache_gc_max_size=8G
+test:ci --test_timeout=300
+
+try-import %workspace%/user.bazelrc

@@ -1,0 +1,47 @@
+diff --git a/crate_universe/extensions.bzl b/crate_universe/extensions.bzl
+--- a/crate_universe/extensions.bzl
++++ b/crate_universe/extensions.bzl
+@@ -708,10 +708,19 @@ def _generate_hub_and_spokes(
+         print("WARN: {}".format(warning))
+ 
+     crates_dir = tag_path.get_child(cfg.name)
++
++    # A path dependency inside the workspace (a [patch] to a crate in it) is
++    # named relative to the workspace, so the lockfile, which records
++    # these, holds no checkout's absolute path (bazel/crate_universe.patch).
++    workspace_prefix = str(module_ctx.path(Label("@@//:MODULE.bazel")).dirname) + "/"
++
++    def _in_workspace(text):
++        return text.replace(workspace_prefix, "")
++
+     hub_contents = {
+         "BUILD.bazel": module_ctx.read(crates_dir.get_child("BUILD.bazel")),
+         "alias_rules.bzl": module_ctx.read(crates_dir.get_child("alias_rules.bzl")),
+-        "crates.bzl": module_ctx.read(crates_dir.get_child("crates.bzl")),
++        "crates.bzl": _in_workspace(module_ctx.read(crates_dir.get_child("crates.bzl"))),
+         "defs.bzl": module_ctx.read(crates_dir.get_child("defs.bzl")),
+     }
+ 
+@@ -729,7 +738,7 @@ def _generate_hub_and_spokes(
+         contents = hub_contents,
+     )
+ 
+-    contents = json.decode(module_ctx.read(lockfile))
++    contents = json.decode(_in_workspace(module_ctx.read(lockfile)))
+ 
+     for crate in contents["crates"].values():
+         repo = crate["repository"]
+diff --git a/crate_universe/private/local_crate_mirror.bzl b/crate_universe/private/local_crate_mirror.bzl
+--- a/crate_universe/private/local_crate_mirror.bzl
++++ b/crate_universe/private/local_crate_mirror.bzl
+@@ -6,7 +6,9 @@ load("//crate_universe/private:urls.bzl", "CARGO_BAZEL_SHA256S", "CARGO_BAZEL_UR
+ load("//rust/platform:triple.bzl", "get_host_triple")
+ 
+ def _local_crate_mirror_impl(repository_ctx):
+-    path = repository_ctx.path(repository_ctx.attr.path)
++    # A relative path is the workspace's (bazel/crate_universe.patch).
++    path = repository_ctx.attr.path
++    path = repository_ctx.path(path if path.startswith("/") else repository_ctx.workspace_root.get_child(path))
+ 
+     host_triple = get_host_triple(repository_ctx)
+ 

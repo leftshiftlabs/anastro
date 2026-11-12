@@ -1,0 +1,64 @@
+load("@bazel_lib//lib:copy_to_bin.bzl", "copy_to_bin")
+load("@npm_web//:defs.bzl", "npm_link_all_packages")
+load("//bazel/js:defs.bzl", "npm_script_build", "npm_script_test")
+
+# The web UI under Bazel (docs/bazel.md, "The web UI"): its package.json
+# scripts, run over the whole project with packages from pnpm-lock.yaml.
+
+npm_link_all_packages(name = "node_modules")
+
+exports_files([
+    "package.json",
+    "pnpm-lock.yaml",
+])
+
+# What nix/web.nix builds from: `tsc -b` checks the tests and the browser
+# tests too (tsconfig.json), so they are part of the build.
+copy_to_bin(
+    name = "files",
+    srcs = glob([
+        "src/**",
+        "e2e/**",
+    ]) + [
+        "THIRD_PARTY_NOTICES.md",
+        "index.html",
+        "package.json",
+        "playwright.config.ts",
+        "pnpm-workspace.yaml",
+        "tsconfig.json",
+        "vite.config.ts",
+    ],
+)
+
+# pnpm run build: web/dist, which crates/api embeds where //bazel:embed_ui
+# is on.
+npm_script_build(
+    name = "dist",
+    srcs = [
+        ":files",
+        ":node_modules",
+    ],
+    out_dirs = ["dist"],
+    script = "build",
+    visibility = ["//visibility:public"],
+)
+
+# pnpm typecheck
+npm_script_test(
+    name = "typecheck",
+    data = [
+        ":files",
+        ":node_modules",
+    ],
+    script = "typecheck",
+)
+
+# pnpm test
+npm_script_test(
+    name = "unit",
+    data = [
+        ":files",
+        ":node_modules",
+    ],
+    script = "test",
+)

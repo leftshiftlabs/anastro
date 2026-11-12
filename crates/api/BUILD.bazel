@@ -1,0 +1,20 @@
+load("//bazel:cargo.bzl", "cargo_package")
+
+# The web UI, embedded only where //bazel:embed_ui is on (bazel/node.bzl):
+# build.rs reads it, and rustc includes its files.
+_UI = select({
+    "//bazel:ui_embedded": ["//web:dist"],
+    "//conditions:default": [],
+})
+
+cargo_package(
+    build_script_data = _UI,
+    build_script_env = select({
+        "//bazel:ui_embedded": {
+            "ANASTRO_UI_DIST": "$(execpath //web:dist)",
+            "ANASTRO_UI_DIST_RELATIVE": "1",
+        },
+        "//conditions:default": {},
+    }),
+    compile_data = _UI,
+)

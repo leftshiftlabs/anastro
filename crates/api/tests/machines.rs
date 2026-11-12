@@ -2919,6 +2919,23 @@ async fn links_of(pool: &PgPool, thread: Uuid, machine: Uuid) -> Vec<(i64, Strin
     .unwrap()
 }
 
+/// The checkpoint links once there are `n`: each is written after the
+/// sidecar has answered the call that made its entry.
+async fn links_after(pool: &PgPool, thread: Uuid, machine: Uuid, n: usize) -> Vec<(i64, String)> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let links = links_of(pool, thread, machine).await;
+        if links.len() >= n {
+            return links;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out: {n} links"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn until(what: &str, mut f: impl FnMut() -> bool) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while !f() {
@@ -2980,7 +2997,7 @@ async fn a_terminal_tells_the_thread_what_it_changed_while_open_and_at_its_end(p
         "alice changed files in machine `box` from a terminal."
     );
     assert_eq!(
-        links_of(&pool, a.thread, mid).await,
+        links_after(&pool, a.thread, mid, 1).await,
         vec![(101, head.clone())]
     );
 
@@ -3005,7 +3022,7 @@ async fn a_terminal_tells_the_thread_what_it_changed_while_open_and_at_its_end(p
     assert_ne!(after, head);
     assert_eq!(actions()[1]["data"]["fs_before"], head.as_str());
     assert_eq!(
-        links_of(&pool, a.thread, mid).await.last(),
+        links_after(&pool, a.thread, mid, 2).await.last(),
         Some(&(102, after))
     );
     tokio::time::sleep(Duration::from_millis(800)).await;

@@ -1,0 +1,6 @@
+load("//bazel:cargo.bzl", "cargo_package")
+
+cargo_package(
+    # The fakes embed their fixtures (src/fake.rs).
+    compile_data = glob(["tests/fixtures/**"]),
+)

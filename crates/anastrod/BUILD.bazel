@@ -1,0 +1,11 @@
+load("//bazel:cargo.bzl", "cargo_package")
+load("//bazel:node.bzl", "node_binary")
+
+cargo_package()
+
+# anastrod as a node runs it: optimized, with the web UI (bazel/node.bzl).
+node_binary(
+    name = "anastrod_node",
+    binary = ":anastrod",
+    visibility = ["//visibility:public"],
+)

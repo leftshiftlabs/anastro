@@ -1,0 +1,6 @@
+load("//bazel:cargo.bzl", "cargo_package")
+
+cargo_package(
+    # build.rs generates the client from api/openapi/agents.json.
+    build_script_data = ["//:openapi"],
+)

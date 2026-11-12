@@ -1,0 +1,6 @@
+load("//bazel:cargo.bzl", "cargo_package")
+
+cargo_package(
+    # sqlx::migrate!("./migrations") reads them while it compiles.
+    compile_data = glob(["migrations/**"]),
+)

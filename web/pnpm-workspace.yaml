@@ -1,3 +1,8 @@
+# No dependency's install script runs (none of the locked packages has
+# one). Stated because Bazel's rules for pnpm projects require it
+# (docs/bazel.md, "The web UI").
+allowBuilds: {}
+
 minimumReleaseAgeExclude:
   - '@tailwindcss/node@4.3.4'
   - '@tailwindcss/oxide-android-arm64@4.3.4'

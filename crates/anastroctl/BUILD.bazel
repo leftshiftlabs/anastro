@@ -1,0 +1,14 @@
+load("//bazel:cargo.bzl", "cargo_package")
+load("//bazel:node.bzl", "node_binary")
+
+cargo_package(
+    # The tests load the example config repos (../../examples).
+    test_data = ["//:examples"],
+)
+
+# anastroctl as a node carries it: optimized (bazel/node.bzl).
+node_binary(
+    name = "anastroctl_node",
+    binary = ":anastroctl",
+    visibility = ["//visibility:public"],
+)
