@@ -46,45 +46,34 @@ pub(super) struct Facts {
 
 pub fn spawn_alerts(state: NodeState) {
     tokio::spawn(async move {
-        let mut raised = BTreeSet::new();
+        let mut raised = Raised::default();
         let mut listed: Option<(std::time::Instant, Vec<BaseBackup>)> = None;
         let mut exporter = otlp::Exporter::new();
         loop {
             if let Some(cfg) = state.config.config() {
                 let (alerts, facts) = check(&state, &cfg, &mut listed).await;
                 let primary = facts.primary;
-                let names: BTreeSet<String> = alerts.iter().map(|a| a.name.clone()).collect();
-                // What's raised: an event that couldn't be written is tried
-                // again next round.
-                let mut next = BTreeSet::new();
-                for a in &alerts {
-                    if next.contains(&a.name) {
-                        continue;
-                    }
-                    if raised.contains(&a.name)
-                        || !primary
-                        || record(&state, "alert.raised", a).await
-                    {
-                        if !raised.contains(&a.name) {
-                            tracing::warn!(alert = a.name, detail = a.detail, "alert raised");
-                            exporter.raised(&cfg, a);
-                        }
-                        next.insert(a.name.clone());
+                // Started on the primary, take what the events say is raised,
+                // so a restart doesn't raise it again; a replica keeps its own.
+                if !raised.seeded {
+                    if !primary {
+                        raised.seeded = true;
+                    } else if let Some(names) = still_raised(&state).await {
+                        raised.names = names;
+                        raised.seeded = true;
                     }
                 }
-                for name in raised.difference(&names) {
-                    let a = Alert {
-                        name: name.clone(),
-                        detail: String::new(),
-                    };
-                    if !primary || record(&state, "alert.cleared", &a).await {
-                        tracing::info!(alert = name, "alert cleared");
-                        exporter.cleared(&cfg, &a);
-                    } else {
-                        next.insert(name.clone());
+                if raised.seeded {
+                    let changes = raised.round(&alerts, primary, &mut &state).await;
+                    for a in &changes.raised {
+                        tracing::warn!(alert = a.name, detail = a.detail, "alert raised");
+                        exporter.raised(&cfg, a);
+                    }
+                    for a in &changes.cleared {
+                        tracing::info!(alert = a.name, "alert cleared");
+                        exporter.cleared(&cfg, a);
                     }
                 }
-                raised = next;
                 *state.alerts.lock().expect("alerts lock") = alerts.clone();
                 let base_backups = listed
                     .as_ref()
@@ -354,6 +343,108 @@ fn quorum(members: &[(String, bool)]) -> Option<String> {
     })
 }
 
+/// The alerts raised and not cleared since, round to round.
+#[derive(Debug, Default)]
+struct Raised {
+    names: BTreeSet<String>,
+    /// Whether `names` has been taken from the events since machined
+    /// started (or needn't be, off the primary).
+    seeded: bool,
+}
+
+/// What a round raised and cleared, to log and export.
+#[derive(Debug, Default)]
+struct Changes {
+    raised: Vec<Alert>,
+    cleared: Vec<Alert>,
+}
+
+/// Where the primary writes each alert raised or cleared as an event.
+trait Events {
+    /// Whether it did.
+    async fn record(&mut self, kind: &str, a: &Alert) -> bool;
+}
+
+impl Events for &NodeState {
+    async fn record(&mut self, kind: &str, a: &Alert) -> bool {
+        record(self, kind, a).await
+    }
+}
+
+impl Raised {
+    /// One round's alerts. On the primary, each raise and clear is an event,
+    /// and one that couldn't be written is tried again next round.
+    async fn round(
+        &mut self,
+        alerts: &[Alert],
+        primary: bool,
+        events: &mut impl Events,
+    ) -> Changes {
+        let mut changes = Changes::default();
+        let names: BTreeSet<&str> = alerts.iter().map(|a| a.name.as_str()).collect();
+        let mut next = BTreeSet::new();
+        for a in alerts {
+            if next.contains(&a.name) {
+                continue;
+            }
+            if self.names.contains(&a.name) || !primary || events.record("alert.raised", a).await {
+                if !self.names.contains(&a.name) {
+                    changes.raised.push(a.clone());
+                }
+                next.insert(a.name.clone());
+            }
+        }
+        for name in self.names.iter().filter(|n| !names.contains(n.as_str())) {
+            let a = Alert {
+                name: name.clone(),
+                detail: String::new(),
+            };
+            if !primary || events.record("alert.cleared", &a).await {
+                changes.cleared.push(a);
+            } else {
+                next.insert(name.clone());
+            }
+        }
+        self.names = next;
+        changes
+    }
+}
+
+/// On the primary: the alerts whose latest event raised them, or `None` if
+/// the events can't be read yet.
+async fn still_raised(state: &NodeState) -> Option<BTreeSet<String>> {
+    let Some(b) = state.backups.as_deref() else {
+        return Some(BTreeSet::new());
+    };
+    let sql = "select distinct on (subject) subject, type from core.events \
+               where subject like 'alert:%' and type in ('alert.raised', 'alert.cleared') \
+               order by subject, id desc";
+    match verify::query(b, Path::new(&b.pg_socket), "anastro", sql).await {
+        Ok(rows) => Some(latest(&rows)),
+        Err(e) => {
+            tracing::debug!(error = ?e.detail, "reading the raised alerts");
+            None
+        }
+    }
+}
+
+/// From `subject|type` rows of alert events, oldest first: the alerts whose
+/// last row raised them.
+fn latest(rows: &str) -> BTreeSet<String> {
+    let mut last = std::collections::BTreeMap::new();
+    for row in rows.lines() {
+        if let Some((subject, kind)) = row.trim().split_once('|')
+            && let Some(name) = subject.strip_prefix("alert:")
+        {
+            last.insert(name, kind);
+        }
+    }
+    last.into_iter()
+        .filter(|&(_, kind)| kind == "alert.raised")
+        .map(|(name, _)| name.to_string())
+        .collect()
+}
+
 /// Record an alert raised or cleared, on this node: the primary.
 async fn record(state: &NodeState, kind: &str, a: &Alert) -> bool {
     let Some(b) = state.backups.as_deref() else {
@@ -457,5 +548,99 @@ mod tests {
         let m = missed(&list, &daily, at("2026-11-06T04:16:00Z")).unwrap();
         assert!(m.contains("next was due at 2026-11-06T03:15:00Z"), "{m}");
         assert!(missed(&[], &daily, at("2026-11-06T04:00:00Z")).is_some());
+    }
+
+    /// A round on the primary whose events all write, to `events` as
+    /// `subject|type` rows.
+    async fn primary_round(
+        raised: &mut Raised,
+        events: &mut Vec<String>,
+        names: &[&str],
+    ) -> Changes {
+        let alerts: Vec<Alert> = names
+            .iter()
+            .map(|n| Alert {
+                name: (*n).into(),
+                detail: "why".into(),
+            })
+            .collect();
+        raised.round(&alerts, true, events).await
+    }
+
+    impl Events for Vec<String> {
+        async fn record(&mut self, kind: &str, a: &Alert) -> bool {
+            self.push(format!("alert:{}|{kind}", a.name));
+            true
+        }
+    }
+
+    fn names(alerts: &[Alert]) -> Vec<&str> {
+        alerts.iter().map(|a| a.name.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_restart_on_the_primary_takes_what_is_raised_from_the_events() {
+        let mut events = Vec::new();
+        let mut before = Raised {
+            names: latest(""),
+            seeded: true,
+        };
+        let c = primary_round(
+            &mut before,
+            &mut events,
+            &["BackupsDisabled", "EtcdQuorumAtRisk"],
+        )
+        .await;
+        assert_eq!(names(&c.raised), ["BackupsDisabled", "EtcdQuorumAtRisk"]);
+        let all = ["BackupsDisabled", "EtcdQuorumAtRisk", "WalArchiveStalled"];
+        let c = primary_round(&mut before, &mut events, &all).await;
+        assert_eq!(names(&c.raised), ["WalArchiveStalled"]);
+        let c = primary_round(&mut before, &mut events, &all[..2]).await;
+        assert_eq!(names(&c.cleared), ["WalArchiveStalled"]);
+        assert_eq!(events.len(), 4);
+
+        // machined restarts: what's still raised isn't raised (nor exported)
+        // again, what went while it was down is cleared, and what was
+        // cleared is raised anew.
+        let mut after = Raised {
+            names: latest(&events.join("\n")),
+            seeded: true,
+        };
+        let c = primary_round(
+            &mut after,
+            &mut events,
+            &["BackupsDisabled", "WalArchiveStalled"],
+        )
+        .await;
+        assert_eq!(names(&c.raised), ["WalArchiveStalled"]);
+        assert_eq!(names(&c.cleared), ["EtcdQuorumAtRisk"]);
+        assert_eq!(
+            events[4..],
+            [
+                "alert:WalArchiveStalled|alert.raised",
+                "alert:EtcdQuorumAtRisk|alert.cleared"
+            ]
+        );
+        let c = primary_round(
+            &mut after,
+            &mut events,
+            &["BackupsDisabled", "WalArchiveStalled"],
+        )
+        .await;
+        assert!(c.raised.is_empty() && c.cleared.is_empty());
+        assert_eq!(events.len(), 6);
+    }
+
+    #[test]
+    fn the_latest_event_of_each_alert_says_whether_it_is_raised() {
+        // As psql -tA prints `distinct on (subject)`, and a full history.
+        assert_eq!(
+            latest("alert:BackupsDisabled|alert.raised\nalert:WalArchiveStalled|alert.cleared\n"),
+            BTreeSet::from(["BackupsDisabled".to_string()])
+        );
+        let history = "alert:A|alert.raised\nalert:B|alert.raised\nalert:A|alert.cleared\nalert:A|alert.raised\nalert:B|alert.cleared";
+        assert_eq!(latest(history), BTreeSet::from(["A".to_string()]));
+        assert!(latest("").is_empty());
+        assert!(latest("other|alert.raised").is_empty());
     }
 }
