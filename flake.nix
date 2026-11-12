@@ -4,6 +4,8 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
+    # nix/package.nix builds with it, reading its pin from flake.lock.
+    crane.url = "github:ipetkov/crane";
   };
 
   outputs =
@@ -11,6 +13,7 @@
       self,
       nixpkgs,
       flake-utils,
+      ...
     }:
     {
       nixosModules.default = ./nix/modules/anastro.nix;

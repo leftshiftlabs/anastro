@@ -1,60 +1,97 @@
 {
   lib,
   callPackage,
-  rustPlatform,
   gitRev ? null,
   web ? callPackage ./web.nix { },
 }:
 
 let
   fs = lib.fileset;
+
+  # crane at flake.lock's pin, fetched here so that every caller (the NixOS
+  # module's default, the VM tests, the dev clusters) needs no flake input.
+  crane = (lib.importJSON ../flake.lock).nodes.crane.locked;
+  craneLib = callPackage "${
+    fetchTarball {
+      url = "https://github.com/${crane.owner}/${crane.repo}/archive/${crane.rev}.tar.gz";
+      sha256 = crane.narHash;
+    }
+  }/lib" { };
+
+  common = {
+    pname = "anastro";
+    version = (lib.importTOML ../Cargo.toml).workspace.package.version;
+
+    src = fs.toSource {
+      root = ../.;
+      fileset = fs.unions [
+        ../Cargo.toml
+        ../Cargo.lock
+        ../crates
+        # The agents client is generated from it at build time (§14.9).
+        ../api/openapi/agents.json
+      ];
+    };
+    strictDeps = true;
+
+    # anastrod for nodes; anastroctl, for operators, on its own.
+    cargoExtraArgs = "--locked -p anastrod -p anastroctl";
+
+    # `just check` / CI run the test suite; the package build only compiles.
+    doCheck = false;
+  };
+
+  # The third-party crates alone, built from Cargo.lock with the workspace's
+  # own sources stubbed out: a derivation of their own, so an edit to the
+  # workspace rebuilds only its crates, and a change to the web UI none.
+  # crates/netwatch is a patched dependency (Cargo.toml's [patch]), not one
+  # of ours: it stays real.
+  cargoArtifacts = craneLib.buildDepsOnly (
+    common
+    // {
+      # Only what the build reuses: no `cargo check` pass of its own.
+      cargoCheckCommand = "true";
+      dummySrc = craneLib.mkDummySrc {
+        inherit (common) src;
+        extraDummyScript = ''
+          rm -rf $out/crates/netwatch
+          cp -r ${
+            fs.toSource {
+              root = ../crates/netwatch;
+              fileset = ../crates/netwatch;
+            }
+          } $out/crates/netwatch
+        '';
+      };
+    }
+  );
 in
-rustPlatform.buildRustPackage {
-  pname = "anastro";
-  version = (lib.importTOML ../Cargo.toml).workspace.package.version;
+craneLib.buildPackage (
+  common
+  // {
+    inherit cargoArtifacts;
 
-  src = fs.toSource {
-    root = ../.;
-    fileset = fs.unions [
-      ../Cargo.toml
-      ../Cargo.lock
-      ../crates
-      # The agents client is generated from it at build time (§14.9).
-      ../api/openapi/agents.json
+    outputs = [
+      "out"
+      "ctl"
     ];
-  };
-  cargoLock.lockFile = ../Cargo.lock;
+    postInstall = ''
+      mkdir -p $ctl/bin
+      mv $out/bin/anastroctl $ctl/bin/
+    '';
 
-  cargoBuildFlags = [
-    "-p"
-    "anastrod"
-    "-p"
-    "anastroctl"
-  ];
-  # anastrod for nodes; anastroctl, for operators, on its own.
-  outputs = [
-    "out"
-    "ctl"
-  ];
-  postInstall = ''
-    mkdir -p $ctl/bin
-    mv $out/bin/anastroctl $ctl/bin/
-  '';
+    # crates/api/build.rs embeds the UI, which apid serves at `/` (§15.1).
+    env = {
+      ANASTRO_UI_DIST = "${web}";
+    }
+    // lib.optionalAttrs (gitRev != null) { ANASTRO_GIT_SHA = gitRev; };
 
-  # `just check` / CI run the test suite; the package build only compiles.
-  doCheck = false;
+    passthru = { inherit web cargoArtifacts; };
 
-  # crates/api/build.rs embeds the UI, which apid serves at `/` (§15.1).
-  env = {
-    ANASTRO_UI_DIST = "${web}";
+    meta = {
+      description = "Anastro control plane (anastrod, anastroctl)";
+      license = lib.licenses.asl20;
+      mainProgram = "anastrod";
+    };
   }
-  // lib.optionalAttrs (gitRev != null) { ANASTRO_GIT_SHA = gitRev; };
-
-  passthru = { inherit web; };
-
-  meta = {
-    description = "Anastro control plane (anastrod, anastroctl)";
-    license = lib.licenses.asl20;
-    mainProgram = "anastrod";
-  };
-}
+)
