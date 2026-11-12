@@ -311,3 +311,34 @@ export const projectReposQuery = (project: string) =>
     queryFn: () => call(api.GET("/v1/projects/{project}/repos", { params: { path: { project } } })),
     retry: false,
   });
+
+// 1Password (§19.4): the org's connections and your personal ones, and the
+// binding picker's items and fields (names and references, never values).
+export const opConnectionsQuery = (org: string) =>
+  queryOptions({
+    queryKey: ["secrets", org, "connections"],
+    queryFn: () => call(api.GET("/v1/orgs/{org}/secrets/connections", { params: { path: { org } } })),
+    retry: false,
+  });
+
+export const opItemsQuery = (org: string, connection: string, vault: string) =>
+  queryOptions({
+    queryKey: ["secrets", org, "items", connection, vault],
+    queryFn: () =>
+      call(api.GET("/v1/orgs/{org}/secrets/connections/{connection}/vaults/{vault}/items", { params: { path: { org, connection, vault } } })),
+    retry: false,
+    staleTime: 60_000,
+  });
+
+export const opItemQuery = (org: string, connection: string, vault: string, item: string) =>
+  queryOptions({
+    queryKey: ["secrets", org, "item", connection, vault, item],
+    queryFn: () =>
+      call(
+        api.GET("/v1/orgs/{org}/secrets/connections/{connection}/vaults/{vault}/items/{item}", {
+          params: { path: { org, connection, vault, item } },
+        }),
+      ),
+    retry: false,
+    staleTime: 60_000,
+  });

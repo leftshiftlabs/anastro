@@ -91,6 +91,8 @@ export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
   { id: "github-app", title: "GitHub App", to: "/settings/github", terms: ["git", "installations", "install", "clone", "push"] },
   { id: "github-repos", title: "Repositories", to: "/settings/github", terms: ["github", "git", "repos", "read-write", "project"] },
   { id: "github-account", title: "Your GitHub account", to: "/settings/github", terms: ["link", "commits", "author"] },
+  { id: "onepassword", title: "1Password connections", to: "/settings/secrets", terms: ["connect", "service account", "token", "vault", "write vault"] },
+  { id: "secret-saves", title: "Agents save secrets", to: "/settings/secrets", terms: ["save", "approval", "1password"] },
   { id: "secrets", title: "Secrets", to: "/settings/secrets", terms: ["bindings", "approvals", "vault", "1password"] },
 ];
 

@@ -16,6 +16,11 @@ An org owner or admin connects a 1Password **service account**, which can read o
 give it. Service accounts can't read personal vaults, so make a vault for Anastro and put in it what
 agents may use.
 
+In **Settings → Secrets**, **Connect 1Password** takes the service account's token (it asks you to
+confirm it's you first), then shows the vaults the token can see: tick the ones the org may use and
+pick the **write vault** agents save to. **Vaults** on a connection changes them later. Anyone in the
+org can connect a personal one, for their own threads and machines. From a terminal:
+
 ```sh
 op service-account create "Anastro acme" --vault "Anastro acme:read_items,write_items" \
   | anastroctl secrets connect-1password --vault "Anastro acme" --write-vault "Anastro acme"
@@ -37,7 +42,7 @@ anastroctl secrets disconnect <id>     # its bindings go, and machines lose thos
 ```
 
 :::note[Not yet]
-Connecting 1Password in the web UI, and reminders before a service account token expires.
+Reminders before a service account token expires.
 :::
 
 ## Declare what the code needs
@@ -57,8 +62,10 @@ mode = "0600"
 
 ## Bind secrets to a project
 
-A project owner binds each name to a field of a 1Password item. Browse names and references (never
-values) to find it:
+A project owner binds each name to a field of a 1Password item. In **Settings → Secrets**, **Bind
+secret** on the project (or **Bind** beside a name a machine asked for) lets you pick a vault, an
+item and one of its fields, by name; values are never shown. From a terminal, browse names and
+references to find it:
 
 ```sh
 anastroctl secrets items <connection> "Anastro acme"
@@ -133,6 +140,8 @@ The value is scrubbed from the machine's output from that moment. The new item i
 `<project> · <NAME>` and tagged with the project, machine and thread.
 
 Whether agents may save, and whether each save needs approval (the default), is a project setting:
+**Agents save secrets** on the project in **Settings → Secrets**, where saves waiting for approval
+show with the command that made them and **Save to 1Password** or **Reject**. Or:
 
 ```sh
 anastroctl secrets settings api --allow-save true --save-approval always
@@ -145,8 +154,8 @@ anastroctl secrets approve-save api <save> --reject
 Rolling a thread back doesn't delete what it saved.
 
 :::note[Not yet]
-Approving saves in the web UI, and a `secret_save` tool for the agent: it uses `anastro-secret` in
-a command.
+Renaming a save or sending it to another vault in the web UI (the CLI's `--name` and `--vault`),
+and a `secret_save` tool for the agent: it uses `anastro-secret` in a command.
 :::
 
 ## Next
