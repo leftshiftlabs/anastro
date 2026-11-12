@@ -141,6 +141,12 @@ export function RightPanelToggle({ className }: { className?: string }) {
   );
 }
 
+/** The way back to a closed panel, for page headers (the panel's own toggle goes with it). */
+export function RightPanelReopen({ className }: { className?: string }) {
+  const open = useUi((s) => s.panel.open);
+  return open ? null : <RightPanelToggle className={className} />;
+}
+
 /** Maximizes the panel over the chat, or restores its width (T3 Code's RightPanelMaximizeControl). */
 function RightPanelMaximizeControl() {
   const maximized = useUi((s) => !!s.panel.maximized);

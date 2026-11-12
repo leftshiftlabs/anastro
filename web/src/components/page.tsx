@@ -1,6 +1,7 @@
 import { Check, Copy } from "lucide-react";
 import { type ComponentProps, type ReactNode, useState } from "react";
 import { cn } from "@/lib/utils";
+import { RightPanelReopen } from "./inspector";
 import { Button } from "./ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "./ui/select";
 
@@ -91,7 +92,10 @@ export function PageHeader({
     >
       <h1 className="truncate text-sm font-semibold">{title}</h1>
       {context && <span className="truncate text-sm text-muted-foreground">{context}</span>}
-      <div className="ms-auto flex shrink-0 items-center gap-2">{children}</div>
+      <div className="ms-auto flex shrink-0 items-center gap-2">
+        {children}
+        <RightPanelReopen />
+      </div>
     </header>
   );
 }

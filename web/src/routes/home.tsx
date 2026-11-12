@@ -6,6 +6,7 @@ import { projectsQuery, threadDefaultsQuery } from "@/api/queries";
 import type { Project } from "@/api/types";
 import { type Access, AccessPicker } from "@/components/chat/access-picker";
 import { ChatDropZone, Composer, type Message } from "@/components/chat/composer";
+import { RightPanelReopen } from "@/components/inspector";
 import { InlineButton } from "@/components/ui/button";
 import {
   Combobox,
@@ -43,6 +44,7 @@ export function Home() {
     <>
       <header className="flex h-(--workspace-topbar-height) shrink-0 items-center border-b px-4">
         <span className="text-sm font-medium text-foreground md:text-muted-foreground/60">No active thread</span>
+        <RightPanelReopen className="ms-auto" />
       </header>
       {projects.length === 0 ? (
         <NoProjectsHero />
@@ -200,6 +202,7 @@ export function NewThread({ project }: { project: Project }) {
         <h1 className="text-sm font-medium">
           New thread <span className="ml-1 font-normal text-muted-foreground">in {project.name}</span>
         </h1>
+        <RightPanelReopen className="ms-auto" />
       </header>
       <ChatDropZone draftKey={draftKey(project.id)}>
         <div className="flex flex-1 flex-col justify-center pb-[12vh]">

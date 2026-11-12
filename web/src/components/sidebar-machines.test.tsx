@@ -1,6 +1,7 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { expect, test } from "vitest";
 import { fakeApi, machine, renderApp, signedIn, thread } from "@/test/fake-api";
+import { useUi } from "@/lib/store";
 
 const own = machine({ id: "m1", name: "go-dev", thread: "t1" });
 const loose = machine({ id: "m9", name: "loose", thread: null });
@@ -37,5 +38,24 @@ test("on pages outside a project, the sidebar stays on the project you were last
     await router.navigate({ to });
     expect(within(nav).getByRole("searchbox", { name: "Search threads" })).toBeInTheDocument();
     expect(await within(nav).findByRole("button", { name: /loose/ })).toBeInTheDocument();
+  }
+});
+
+test("on the home page, a machine in the sidebar shows in the panel", async () => {
+  setup();
+  renderApp("/");
+  const nav = await screen.findByRole("complementary", { name: "Navigation" });
+  fireEvent.click(await within(nav).findByRole("button", { name: /loose/ }));
+  await panelShows("loose");
+});
+
+test("with the panel closed, the page header opens it again", async () => {
+  setup();
+  for (const path of ["/", "/projects/p1", "/machines"]) {
+    useUi.setState({ panel: { ...useUi.getState().panel, open: false } });
+    const { unmount } = renderApp(path);
+    fireEvent.click(await screen.findByRole("button", { name: "Toggle right panel" }));
+    await screen.findByRole("complementary", { name: "Inspector" });
+    unmount();
   }
 });
