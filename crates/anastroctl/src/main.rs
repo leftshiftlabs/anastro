@@ -954,7 +954,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 target_time,
             });
             let session = open(true).await?;
-            let result = bootstrap::run(&session, &repo, &key, &bundle, restore).await;
+            let device = remote::device_key(&client_file)?.public();
+            let result = bootstrap::run(&session, &repo, &key, &bundle, restore, device).await;
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
         }

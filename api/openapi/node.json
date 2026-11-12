@@ -249,6 +249,53 @@
         ]
       }
     },
+    "/v1/bootstrap-admin": {
+      "put": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Name the device that becomes the cluster's first admin, while it has no\nusers. Afterwards it changes nothing.",
+        "operationId": "put_bootstrap_admin",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BootstrapAdmin"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Written"
+          },
+          "422": {
+            "description": "Not an endpoint ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "This node keeps no bootstrap-admin file",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
     "/v1/config": {
       "get": {
         "tags": [
@@ -1635,6 +1682,19 @@
             ],
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "BootstrapAdmin": {
+        "type": "object",
+        "description": "The device that becomes the cluster's first admin (§18.3).",
+        "required": [
+          "endpoint_id"
+        ],
+        "properties": {
+          "endpoint_id": {
+            "type": "string",
+            "description": "Its endpoint ID (`anastroctl device id`)."
           }
         }
       },

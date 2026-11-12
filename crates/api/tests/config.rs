@@ -82,6 +82,7 @@ fn node_at(path: PathBuf, store: ConfigStore) -> Node {
             layout: None,
             secrets: None,
             reset: None,
+            bootstrap_admin: None,
             alerts: Default::default(),
         },
         Identities::Snapshot(watch::channel(Arc::new(snapshot)).1),

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anastro_api_types::{BackupStatus, NodeHealth, SecretsStatus};
 use anastro_config::{Config, Repo};
-use anastro_iroh_transport::{Method, NODE_ALPN, SecretKey};
+use anastro_iroh_transport::{EndpointId, Method, NODE_ALPN, SecretKey};
 use anyhow::{Context as _, bail};
 use time::OffsetDateTime;
 
@@ -36,6 +36,7 @@ pub async fn run(
     key: &SecretKey,
     bundle: &Bundle,
     restore: Option<Restore>,
+    device: EndpointId,
 ) -> anyhow::Result<()> {
     if let Some(r) = &restore {
         check_store(&repo.cluster_config()?, &r.store)?;
@@ -76,6 +77,7 @@ pub async fn run(
         unseal(session, repo, bundle, name).await?;
     }
     wait_healthy(session, &nodes).await?;
+    first_admin(session, &nodes, device).await?;
 
     let Some(r) = restore else {
         println!("the cluster is up");
@@ -142,6 +144,43 @@ async fn unseal(session: &Session, repo: &Repo, bundle: &Bundle, name: &str) -> 
             return Ok(());
         }
     }
+}
+
+/// Make this device the cluster's first admin (§18.3): every control-plane
+/// node's `apid` takes it while the cluster has no users, and ignores it once
+/// it has any, so bootstrapping again changes nothing. An installed node has
+/// no shell to write the file from.
+async fn first_admin(
+    session: &Session,
+    nodes: &[NodeRef],
+    device: EndpointId,
+) -> anyhow::Result<()> {
+    let body = serde_json::json!({ "endpoint_id": device.to_string() });
+    let mut failed = None;
+    let mut named = false;
+    for n in nodes {
+        match session
+            .call_node::<()>(
+                Some(&n.name),
+                Method::PUT,
+                "/v1/bootstrap-admin",
+                Some(&body),
+            )
+            .await
+        {
+            Ok(()) => named = true,
+            // A worker-only node runs no apid; an older node has no such call.
+            Err(e) => failed = Some(format!("{}: {e:#}", n.name)),
+        }
+    }
+    match (named, failed) {
+        (true, _) => println!(
+            "this device ({device}) is the first admin if the cluster has no users yet: `anastroctl ui` signs it in"
+        ),
+        (false, Some(e)) => eprintln!("couldn't name this device the first admin: {e}"),
+        (false, None) => {}
+    }
+    Ok(())
 }
 
 /// Wait until every node reports itself healthy: its services up, and in HA

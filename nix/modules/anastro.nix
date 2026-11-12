@@ -230,8 +230,9 @@ in
       default = "/var/lib/anastro-bootstrap/admin";
       description = ''
         Holds one endpoint ID (`anastroctl device id`). While the cluster has no
-        users, that device becomes the first cluster admin (§18.3). Root writes it;
-        `apid` only reads it, and ignores it once any user exists.
+        users, that device becomes the first cluster admin (§18.3). `machined`
+        writes it for `anastroctl bootstrap` (or root does); `apid` only reads
+        it, and ignores it once any user exists.
       '';
     };
 
@@ -446,6 +447,8 @@ in
         ANASTRO_POST_BOOTSTRAP = "${postBootstrap}";
         ANASTRO_WALG = lib.getExe walg;
         ANASTRO_SYSUPDATE = "${config.systemd.package}/lib/systemd/systemd-sysupdate";
+        # `anastroctl bootstrap` names the first admin through machined (§18.3).
+        ANASTRO_BOOTSTRAP_ADMIN_FILE = cfg.bootstrapAdminFile;
         # What `anastroctl reset` erases besides machined's own directory
         # (all but the node's key) and the secrets (§9.4): what apid keeps,
         # `local` stores, and the services' data.

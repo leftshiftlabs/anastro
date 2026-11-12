@@ -2,6 +2,7 @@
 //! `machined` on each node. Unlike the cluster API it needs neither Postgres nor
 //! `apid`: it's how you look at a node whose cluster services are down.
 
+mod admin;
 mod alerts;
 mod backup;
 mod config;
@@ -67,6 +68,8 @@ pub struct NodeState {
     pub secrets: Option<Arc<Secrets>>,
     /// What `POST /v1/reset` erases; set when `machined` manages the node.
     pub reset: Option<Arc<Reset>>,
+    /// apid's bootstrap-admin file (§18.3); set when `machined` manages the node.
+    pub bootstrap_admin: Option<std::path::PathBuf>,
     /// What `spawn_alerts` last found.
     pub alerts: Arc<std::sync::Mutex<Vec<anastro_api_types::Alert>>>,
 }
@@ -91,4 +94,5 @@ pub fn router() -> OpenApiRouter<NodeState> {
         .merge(reset::router())
         .merge(postgres::router())
         .merge(storage::router())
+        .merge(admin::router())
 }

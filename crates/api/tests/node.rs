@@ -67,6 +67,7 @@ async fn callers_are_identified_from_the_snapshot() {
             layout: None,
             secrets: None,
             reset: None,
+            bootstrap_admin: None,
             alerts: Default::default(),
         },
         Identities::Snapshot(rx),
@@ -104,5 +105,72 @@ async fn callers_are_identified_from_the_snapshot() {
     assert_eq!(
         call(&app, Method::GET, "/v1/version", viewer).await.0,
         StatusCode::UNAUTHORIZED
+    );
+}
+
+/// A node has no shell, so the operator names the first admin through it (§18.3).
+#[tokio::test]
+async fn admins_name_the_first_admin_and_no_one_else_does() {
+    let admin = SecretKey::generate().public();
+    let operator = SecretKey::generate().public();
+    let device = SecretKey::generate().public();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("anastro-bootstrap/admin");
+    let identities = BTreeMap::from([
+        (admin.to_string(), user(Some("cluster:admin"), admin)),
+        (
+            operator.to_string(),
+            user(Some("cluster:operator"), operator),
+        ),
+    ]);
+    let (_tx, rx) = watch::channel(Arc::new(
+        parse_snapshot(&render_snapshot(&identities)).unwrap(),
+    ));
+    let app = node_app(
+        NodeState {
+            node: "cp1".into(),
+            services: Vec::new(),
+            postgres: Postgres::Single {
+                unit: "postgresql.service".into(),
+            },
+            backups: None,
+            config: Arc::new(ConfigStore::open(dir.path().join("config.json")).unwrap()),
+            layout: None,
+            secrets: None,
+            reset: None,
+            bootstrap_admin: Some(file.clone()),
+            alerts: Default::default(),
+        },
+        Identities::Snapshot(rx),
+    );
+    let put = |peer: EndpointId, id: String| {
+        let app = app.clone();
+        async move {
+            let mut req = Request::builder()
+                .method(Method::PUT)
+                .uri("/v1/bootstrap-admin")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "endpoint_id": id }).to_string(),
+                ))
+                .unwrap();
+            req.extensions_mut().insert(Peer(peer));
+            app.oneshot(req).await.unwrap().status()
+        }
+    };
+
+    assert_eq!(
+        put(operator, device.to_string()).await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(!file.exists());
+    assert_eq!(
+        put(admin, "not-a-key".into()).await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(put(admin, device.to_string()).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap().trim(),
+        device.to_string()
     );
 }

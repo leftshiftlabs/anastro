@@ -66,6 +66,9 @@ permit (principal in Role::"cluster:viewer", action == Action::"postgres_status"
 @id("postgres_switchover:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"postgres_switchover", resource);
 
+@id("put_bootstrap_admin:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"put_bootstrap_admin", resource);
+
 @id("put_secrets:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"put_secrets", resource);
 

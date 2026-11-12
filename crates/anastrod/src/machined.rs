@@ -171,6 +171,11 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_RESET_ERASE", value_delimiter = ',')]
     reset_erase: Vec<PathBuf>,
 
+    /// `apid`'s bootstrap-admin file: `PUT /v1/bootstrap-admin` writes the
+    /// device the operator names to it (§18.3).
+    #[arg(long, env = "ANASTRO_BOOTSTRAP_ADMIN_FILE")]
+    bootstrap_admin_file: Option<PathBuf>,
+
     /// On a worker node: the host agent's endpoint ID (`iroh.id` here), which
     /// `machined` vouches for with the node's key (§2.3).
     #[arg(long, env = "ANASTRO_HOSTAGENT_STATE", default_value = anastro_hostagent::STATE_DIR)]
@@ -477,6 +482,7 @@ fn node_state(
             layout: None,
             secrets: None,
             reset: reset(args),
+            bootstrap_admin: None,
             alerts: Default::default(),
         });
     };
@@ -524,6 +530,7 @@ fn node_state(
         layout: Some(Arc::new(layout)),
         secrets: None,
         reset: reset(args),
+        bootstrap_admin: args.bootstrap_admin_file.clone(),
         alerts: Default::default(),
     })
 }

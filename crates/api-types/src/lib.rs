@@ -228,6 +228,13 @@ pub struct ResetResult {
     pub rebooting: bool,
 }
 
+/// The device that becomes the cluster's first admin (§18.3).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct BootstrapAdmin {
+    /// Its endpoint ID (`anastroctl device id`).
+    pub endpoint_id: String,
+}
+
 /// Which secrets a node's config needs (§8), and which it lacks.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SecretsStatus {
