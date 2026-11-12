@@ -6,13 +6,14 @@ Spec: [`docs/spec.md`](docs/spec.md).
 
 ```
 crates/
-  anastrod/     multi-call daemon; roles: apid, machined, relay (implemented), schedd, … (stubs)
+  anastrod/     multi-call daemon; roles: apid, machined, schedd, keyd, secretd, opd, relay, hostagent, dwfsd
   anastroctl/   operator CLI: validate, config render, signed apply; cluster and node operations over iroh
   api/          axum routers + utoipa; source of api/openapi/{cluster,node}.json and api/policies
   api-types/    shared request/response types
   config/       anastro.toml types, merge, validation, JSON Schema
   db/           sqlx pool + migrations; multi-host primary discovery (§6.2)
   iroh-transport/  HTTP/1.1 over iroh streams, forwarding to apid, enrolled-endpoint checks, relay server
+  secretd/      the cluster secret store: KEK in memory, envelope encryption, a local socket (§8.2)
   telemetry/    tracing setup
   xtask/        codegen + drift check
 agents/         Pi Durable sidecar (Bun, Hono + zod-openapi) → api/openapi/agents.json
