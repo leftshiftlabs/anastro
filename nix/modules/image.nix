@@ -473,9 +473,17 @@ in
 
     boot.initrd.supportedFilesystems.ext4 = true;
     boot.initrd.availableKernelModules = [
-      # /var's LUKS.
+      # /var's LUKS. dm_crypt needs encrypted_keys, whose init needs
+      # cbc(aes): without cbc (a module on x86_64)
+      # neither loads and /var never opens.
       "dm_crypt"
       "xts"
+      "cbc"
+    ]
+    # dm-crypt takes its AES when /var opens, here: the hardware one, or
+    # /var runs on the generic AES for good.
+    ++ lib.optionals pkgs.stdenv.hostPlatform.isx86_64 [ "aesni_intel" ]
+    ++ [
       # The ISO, on a CD-ROM or a BMC's virtual media (USB).
       "isofs"
       "usb_storage"

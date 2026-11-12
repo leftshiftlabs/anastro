@@ -30,6 +30,8 @@ def installed(node_id):
 
 
 # Booted from the ISO as a CD-ROM (sr0), with an empty disk (vda) to install to.
+# The ISO's disc in a drive, whichever: its volume ID is ANASTRO_<root hash>.
+iso_in_drive = "blkid -c /dev/null -t TYPE=iso9660 -o value -s LABEL | grep -q '^ANASTRO_'"
 node1.start(allow_reboot=True)
 operator_files()
 
@@ -60,12 +62,13 @@ with subtest("installing from the ISO"):
 with subtest("the installed node boots from its disk, the ISO still in the drive"):
     node1.wait_for_console_text("reboot: Restarting system")
     reconnect(node1)
-    node1.succeed("test -b /dev/sr0")
+    node1.succeed(iso_in_drive)
     installed(node_id)
 
 with subtest("and without the ISO"):
     node1.shutdown()
     DETACHED.add(node1.name)
     node1.start(allow_reboot=True)
-    node1.fail("test -b /dev/sr0")
+    # x86_64's QEMU keeps an empty IDE CD drive, so sr0 may be there: no disc in it.
+    node1.fail(iso_in_drive)
     installed(node_id)
