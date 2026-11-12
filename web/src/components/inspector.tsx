@@ -37,6 +37,7 @@ import { entriesQuery, machineQuery, machinesQuery, membersQuery, projectsQuery,
 import type { Machine } from "@/api/types";
 import { matches, shortcutLabel } from "@/lib/keybindings";
 import { draftKey, isDirty, useFileDrafts } from "@/lib/file-drafts";
+import { useShownMachine } from "@/lib/shown-machine";
 import { type InspectorTab, type PanelTab, useUi } from "@/lib/store";
 import { useTerminalName } from "@/lib/terminals";
 import { cn } from "@/lib/utils";
@@ -193,9 +194,8 @@ const SURFACE_NEEDS: Record<InspectorTab, { fits: (m: Machine) => boolean; hint:
 function useSurfaceActions() {
   const inspect = useUi((s) => s.inspect);
   const thread = useUi((s) => s.thread);
-  const selected = useUi((s) => s.inspector.machine);
   const machines = useQuery({ ...machinesQuery({ thread: thread ?? "" }), enabled: !!thread });
-  const shown = useQuery({ ...machineQuery(selected ?? ""), enabled: !!selected });
+  const { shown } = useShownMachine();
   const detail = useQuery({ ...threadQuery(thread ?? ""), enabled: !!thread });
   const entries = useQuery({ ...entriesQuery(thread ?? ""), enabled: !!thread });
   const side = useStartSideChat(thread);

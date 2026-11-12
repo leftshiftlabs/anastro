@@ -4,7 +4,8 @@ import { useQuery } from "@tanstack/react-query";
 import { ChevronDown, PanelBottomIcon } from "lucide-react";
 import { lazy, type PointerEvent as ReactPointerEvent, type ReactNode, Suspense, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { useMachineAction } from "@/api/machines";
-import { machineQuery, machinesQuery } from "@/api/queries";
+import { machinesQuery } from "@/api/queries";
+import { useShownMachine } from "@/lib/shown-machine";
 import type { Machine } from "@/api/types";
 import { matches, shortcutLabel } from "@/lib/keybindings";
 import { DRAWER_HEIGHT, drawerOf, useUi } from "@/lib/store";
@@ -41,9 +42,8 @@ export function clampDrawerHeight(height: number, max: number): number {
 /** The machines the drawer can show: in a thread, its attached ones; outside, the one shown. */
 function useDrawerMachines(): Machine[] | undefined {
   const thread = useUi((s) => s.thread);
-  const shown = useUi((s) => s.inspector.machine);
+  const { id: shown, shown: one } = useShownMachine();
   const attached = useQuery({ ...machinesQuery({ thread: thread ?? "" }), enabled: !!thread });
-  const one = useQuery({ ...machineQuery(shown ?? ""), enabled: !thread && !!shown });
   const machines = thread ? attached.data : shown ? (one.data ? [one.data] : undefined) : [];
   return machines?.filter((m) => m.state !== "destroyed");
 }

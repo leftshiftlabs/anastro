@@ -1,5 +1,5 @@
 import { queryOptions } from "@tanstack/react-query";
-import { api, call } from "./client";
+import { ApiError, api, call } from "./client";
 import type { MachineState } from "./types";
 
 export const versionQuery = queryOptions({
@@ -103,11 +103,15 @@ export const machinesQuery = (filter: MachineFilter) =>
     refetchInterval: 3_000,
   });
 
+/** Not there: asked again, it won't be. */
+const gone = (e: unknown) => e instanceof ApiError && e.status === 404;
+
 export const machineQuery = (id: string) =>
   queryOptions({
     queryKey: ["machine", id],
     queryFn: () => call(api.GET("/v1/machines/{id}", { params: { path: { id } } })),
-    refetchInterval: 3_000,
+    refetchInterval: (q) => (gone(q.state.error) ? false : 3_000),
+    retry: (n, e) => !gone(e) && n < 3,
   });
 
 export const hostsQuery = queryOptions({

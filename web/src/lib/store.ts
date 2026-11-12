@@ -168,7 +168,8 @@ type Ui = {
   /** Open the tab closed last that isn't open (T3 Code's reopen closed view). */
   reopenClosedTab(): void;
   /** Show a machine on the tab the panel is on, not as a choice of yours. */
-  showMachine(machine: string): void;
+  /** The machine the panel shows outside a thread; none forgets it. */
+  showMachine(machine: string | undefined): void;
   /**
    * Open the Diff tab at a machine's latest turn, not as a choice of yours,
    * unless you've made one since `actions` was read. Whether it did.
