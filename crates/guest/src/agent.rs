@@ -63,6 +63,7 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
     match listen {
         Listen::Vsock(port) => {
             use tokio_vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VsockAddr, VsockListener};
+            tokio::spawn(crate::gateway::run());
             let listener = VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, port))?;
             log(format!("listening on vsock port {port}"));
             loop {

@@ -5,11 +5,13 @@
 //!
 //! [`files`] saves what a person edited in the web UI (§13.11).
 //! [`host`] is what programs in the machine ask its host agent for: git
-//! credentials and saving secrets (§19). [`session`] keeps commands and
+//! credentials and saving secrets (§19); [`gateway`] carries their calls to
+//! the inference gateway (§17.4). [`session`] keeps commands and
 //! terminals across the host's connections (§9.6). [`testvm`] boots the guest
 //! image under Cloud Hypervisor for tests.
 
 pub mod files;
+pub mod gateway;
 pub mod host;
 pub mod session;
 pub mod term;

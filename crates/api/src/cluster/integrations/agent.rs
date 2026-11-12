@@ -27,7 +27,7 @@ pub fn router() -> Router<AppState> {
 }
 
 /// The machine, if the caller is the host agent it runs on.
-async fn placed(
+pub(crate) async fn placed(
     state: &AppState,
     peer: Option<Extension<Peer>>,
     id: Uuid,

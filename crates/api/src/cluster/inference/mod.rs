@@ -7,6 +7,7 @@
 //! endpoints answer 503.
 
 mod accounts;
+pub(crate) mod agent;
 mod gateway;
 
 pub(crate) use gateway::{OnBehalf, Serving, complete, serving};
@@ -123,6 +124,12 @@ impl Inference {
         })
     }
 
+    /// `inference.policy.allow_machine_tokens`: machine tokens are minted and
+    /// taken at all (and then only for projects that turn them on).
+    pub fn machine_tokens_allowed(&self) -> bool {
+        self.allow_machine_tokens
+    }
+
     /// A machine token, for agents a user runs inside a machine (§17.4). Only
     /// with `inference.policy.allow_machine_tokens`.
     pub fn mint_machine_token(&self, grant: MachineGrant) -> Option<String> {
@@ -137,7 +144,7 @@ impl Inference {
                 machine: Some(grant.machine),
                 accounts: grant.accounts,
                 models: Vec::new(),
-                iat: OffsetDateTime::now_utc().unix_timestamp(),
+                iat: grant.issued_at.unix_timestamp(),
                 exp: grant.expires_at.unix_timestamp(),
             })
         })
@@ -298,6 +305,7 @@ pub struct ThreadGrant {
     pub expires_at: OffsetDateTime,
 }
 
+/// What a machine token is bound to (§17.4).
 #[derive(Debug, Clone)]
 pub struct MachineGrant {
     pub org: Uuid,
@@ -306,6 +314,9 @@ pub struct MachineGrant {
     pub thread: Option<Uuid>,
     pub acting_as: Uuid,
     pub accounts: Vec<Uuid>,
+    /// Not before the machine's `revoked_before` (whole seconds round down,
+    /// and a token is revoked when that's later than its issue).
+    pub issued_at: OffsetDateTime,
     pub expires_at: OffsetDateTime,
 }
 

@@ -954,6 +954,13 @@ mod tests {
     struct FakeSource {
         secrets: std::sync::Mutex<u32>,
         credentials: std::sync::Mutex<u32>,
+        /// Machine tokens minted; none while off.
+        tokens: std::sync::Mutex<u32>,
+        tokens_on: std::sync::atomic::AtomicBool,
+        /// What the gateway was sent: the path and the bearer token.
+        gateway: std::sync::Mutex<Vec<(String, String)>>,
+        /// A token the gateway refuses, as `apid` does a revoked one.
+        refused: std::sync::Mutex<Option<String>>,
     }
 
     impl crate::secrets::Source for FakeSource {
@@ -1033,6 +1040,109 @@ mod tests {
                 })
             })
         }
+
+        fn inference_token<'a>(
+            &'a self,
+            _: Uuid,
+            _: &'a anastro_agent_proto::secrets::InferenceTokenRequest,
+        ) -> futures::future::BoxFuture<
+            'a,
+            anyhow::Result<anastro_agent_proto::secrets::MachineInference>,
+        > {
+            use anastro_agent_proto::secrets::MachineInference;
+            let on = self.tokens_on.load(std::sync::atomic::Ordering::SeqCst);
+            let got = if on {
+                let mut n = self.tokens.lock().unwrap();
+                *n += 1;
+                MachineInference {
+                    token: Some(format!("agw1.machine-token-{n}")),
+                    expires_at: Some(time::OffsetDateTime::now_utc() + time::Duration::hours(1)),
+                    reason: None,
+                    recheck_secs: 3600,
+                }
+            } else {
+                MachineInference {
+                    token: None,
+                    expires_at: None,
+                    reason: Some("the project doesn't".into()),
+                    recheck_secs: 3600,
+                }
+            };
+            Box::pin(async move { Ok(got) })
+        }
+
+        fn gateway(
+            &self,
+            _: Uuid,
+            req: crate::gateway::GatewayRequest,
+        ) -> futures::future::BoxFuture<
+            '_,
+            anyhow::Result<hyper::Response<crate::gateway::GatewayBody>>,
+        > {
+            use http_body_util::BodyExt;
+            let auth = req
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            self.gateway
+                .lock()
+                .unwrap()
+                .push((req.uri().to_string(), auth.clone()));
+            let refused = self
+                .refused
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|t| format!("Bearer {t}"));
+            let status = if refused == Some(auth) {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::OK
+            };
+            Box::pin(async move {
+                Ok(hyper::Response::builder()
+                    .status(status)
+                    .body(
+                        http_body_util::Full::new(Bytes::from_static(b"from the gateway"))
+                            .map_err(|never| match never {})
+                            .boxed(),
+                    )
+                    .unwrap())
+            })
+        }
+    }
+
+    /// A request on the machine's gateway port, as the guest agent relays
+    /// one from a program in the machine.
+    async fn from_machine(
+        m: &Machine,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, String) {
+        use anastro_agent_proto::secrets::{GATEWAY_PORT, host_socket};
+        let path_ = host_socket(&m.vsock(), GATEWAY_PORT);
+        let s = loop {
+            match tokio::net::UnixStream::connect(&path_).await {
+                Ok(s) => break s,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            }
+        };
+        let mut req = hyper::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "127.0.0.1:7446");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let req = req.body(http_body_util::Full::new(Bytes::new())).unwrap();
+        let resp = anastro_iroh_transport::send_over(s, req).await.unwrap();
+        let status = resp.status();
+        use http_body_util::BodyExt;
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&body).into_owned())
     }
 
     async fn ask(
@@ -1193,5 +1303,135 @@ mod tests {
         until(&h.manager, &stop, |s| s[0].state == ObservedState::Stopped).await;
         delivery.release_stopped(&h.manager);
         assert!(!env.exists());
+    }
+
+    #[tokio::test]
+    async fn machine_tokens_reach_commands_and_the_gateway_only() {
+        let h = host().await;
+        let id = Uuid::new_v4();
+        let source = Arc::new(FakeSource::default());
+        let workspace = h.manager.settings().workspaces.join(id.to_string());
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            workspace.join(".dwfs.toml"),
+            "format = 1\n[[secret]]\nname = \"app-env\"\npath = \".env\"\n",
+        )
+        .unwrap();
+        let delivery =
+            crate::secrets::Delivery::new(source.clone(), h.manager.settings().workspaces.clone());
+        h.manager.set_secrets(delivery.clone());
+        tokio::spawn(crate::secrets::serve_host_ports(
+            h.manager.clone(),
+            delivery.clone(),
+            None,
+        ));
+        let (client, _ep, _router) = serve(h.manager.clone()).await;
+        let run = [desired(id, 1, DesiredState::Running, spec("box"))];
+        until(&h.manager, &run, |s| s[0].state == ObservedState::Running).await;
+        let m = h.manager.get(id).unwrap();
+
+        // Off for the project: no token, and the gateway port only forwards.
+        let (_, ev) = events(&client, id, "env").await;
+        assert!(!stdout(&ev).contains("OPENAI"), "{}", stdout(&ev));
+        let (status, _) = from_machine(&m, Method::GET, "/v1/inference/models", &[]).await;
+        assert_eq!(status, StatusCode::OK, "apid decides");
+        assert_eq!(source.gateway.lock().unwrap()[0].1, "", "with no token");
+
+        // On, at the next boot: in every command's environment, scrubbed.
+        source
+            .tokens_on
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let restart = [desired(id, 2, DesiredState::Stopped, spec("box"))];
+        until(&h.manager, &restart, |s| {
+            s[0].state == ObservedState::Stopped
+        })
+        .await;
+        let run = [desired(id, 3, DesiredState::Running, spec("box"))];
+        until(&h.manager, &run, |s| s[0].state == ObservedState::Running).await;
+        let m = h.manager.get(id).unwrap();
+        let (_, ev) = events(&client, id, "env").await;
+        let out = stdout(&ev);
+        for line in [
+            "OPENAI_BASE_URL=http://127.0.0.1:7446/v1/inference\n",
+            "OPENAI_API_KEY=[secret:machine-token]\n",
+            "ANTHROPIC_BASE_URL=http://127.0.0.1:7446/v1/inference/anthropic\n",
+            "ANTHROPIC_API_KEY=[secret:machine-token]\n",
+        ] {
+            assert!(out.contains(line), "{line}: {out}");
+        }
+        let (_, ev) = events(&client, id, "echo agw1.machine-token-1").await;
+        assert_eq!(stdout(&ev), "[secret:machine-token]\n");
+        assert_eq!(*source.tokens.lock().unwrap(), 1, "once per boot");
+
+        // The gateway's endpoints, with the token as a bearer whichever way
+        // the caller sent it; nothing else.
+        for auth in [
+            ("authorization", "Bearer agw1.machine-token-1"),
+            ("x-api-key", "agw1.machine-token-1"),
+        ] {
+            let (status, body) =
+                from_machine(&m, Method::GET, "/v1/inference/models", &[auth]).await;
+            assert_eq!(
+                (status, body.as_str()),
+                (StatusCode::OK, "from the gateway")
+            );
+        }
+        let seen = source.gateway.lock().unwrap().clone();
+        assert_eq!(
+            seen[1],
+            (
+                format!("/v1/agent/machines/{id}/inference/models"),
+                "Bearer agw1.machine-token-1".into()
+            )
+        );
+        assert_eq!(seen[2], seen[1]);
+        for (method, path) in [
+            (Method::GET, "/v1/projects"),
+            (Method::POST, "/v1/inference/tokens"),
+            (Method::GET, "/v1/inference/accounts"),
+            (Method::GET, "/v1/inference/../projects"),
+            (Method::GET, "/v1/agent/heartbeat"),
+        ] {
+            let (status, _) = from_machine(&m, method, path, &[]).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        }
+        assert_eq!(
+            source.gateway.lock().unwrap().len(),
+            3,
+            "none of those passed"
+        );
+
+        // Refused (revoked): a new token, and the request again with it; an
+        // older token of this boot gets the current one swapped in.
+        *source.refused.lock().unwrap() = Some("agw1.machine-token-1".into());
+        let old = ("authorization", "Bearer agw1.machine-token-1");
+        let (status, _) = from_machine(&m, Method::GET, "/v1/inference/models", &[old]).await;
+        assert_eq!(status, StatusCode::OK);
+        let seen = source.gateway.lock().unwrap().clone();
+        assert_eq!(seen[3].1, "Bearer agw1.machine-token-1");
+        assert_eq!(seen[4].1, "Bearer agw1.machine-token-2");
+        from_machine(&m, Method::GET, "/v1/inference/models", &[old]).await;
+        assert_eq!(
+            source.gateway.lock().unwrap()[5].1,
+            "Bearer agw1.machine-token-2"
+        );
+        let (_, ev) = events(
+            &client,
+            id,
+            "echo agw1.machine-token-2 agw1.machine-token-1",
+        )
+        .await;
+        assert_eq!(
+            stdout(&ev),
+            "[secret:machine-token] [secret:machine-token]\n",
+            "old and new scrubbed"
+        );
+        // Someone else's token passes as it is, for apid to refuse.
+        let other = ("authorization", "Bearer agw1.someone-else");
+        from_machine(&m, Method::GET, "/v1/inference/models", &[other]).await;
+        assert_eq!(
+            source.gateway.lock().unwrap()[6].1,
+            "Bearer agw1.someone-else"
+        );
     }
 }

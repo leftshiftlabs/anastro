@@ -1,0 +1,192 @@
+//! The inference gateway from inside a machine (§17.4). Machines can't reach
+//! the control plane over IP (§2.3): programs in one call the guest agent's
+//! loopback listener (`OPENAI_BASE_URL`), which relays each connection over
+//! vsock to the machine's gateway port here, a Unix socket beside its vsock
+//! socket, so the socket names the machine. This end speaks HTTP/1.1 and
+//! passes only the gateway's model endpoints on to `apid`, on the agent's
+//! own connection, as `/v1/agent/machines/{id}/inference/...`, where `apid`
+//! takes nothing but a machine token for this machine. Nothing else of the
+//! control plane is reachable from a machine this way.
+//!
+//! A process that started with an older token of this boot (the host agent
+//! renews them before they expire) has the current one swapped in.
+
+use std::convert::Infallible;
+use std::sync::Arc;
+
+use anastro_agent_proto::secrets::gateway_path;
+use bytes::Bytes;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::header::{self, HeaderMap, HeaderName};
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use tokio::net::UnixListener;
+
+use crate::secrets::Delivery;
+use crate::vm::Machine;
+
+pub type GatewayBody = BoxBody<Bytes, hyper::Error>;
+pub type GatewayRequest = Request<Full<Bytes>>;
+
+/// As the gateway's own limit: Pi sends a whole context each turn.
+const MAX_REQUEST: usize = 64 << 20;
+
+/// The machine's gateway port, while it exists.
+pub async fn serve(listener: UnixListener, m: Arc<Machine>, delivery: Arc<Delivery>) {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let (m, delivery) = (m.clone(), delivery.clone());
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |req| {
+                let (m, delivery) = (m.clone(), delivery.clone());
+                async move { Ok::<_, Infallible>(forward(&delivery, &m, req).await) }
+            });
+            if let Err(e) = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+            {
+                tracing::debug!(error = %e, "gateway connection from a machine");
+            }
+        });
+    }
+}
+
+/// One request from inside `m`.
+pub async fn forward<B>(delivery: &Delivery, m: &Machine, req: Request<B>) -> Response<GatewayBody>
+where
+    B: hyper::body::Body<Data = Bytes>,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let (parts, body) = req.into_parts();
+    let path = parts
+        .uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/");
+    let Some(rest) = path
+        .strip_prefix("/v1/inference/")
+        .filter(|rest| gateway_path(parts.method.as_str(), rest))
+    else {
+        return local(
+            StatusCode::NOT_FOUND,
+            "only the inference gateway's model endpoints (/v1/inference/...) are served here",
+        );
+    };
+    let body = match Limited::new(body, MAX_REQUEST).collect().await {
+        Ok(b) => b.to_bytes(),
+        Err(e) => {
+            return local(
+                StatusCode::BAD_REQUEST,
+                &format!("reading the request: {e}"),
+            );
+        }
+    };
+    let presented = token(&parts.headers);
+    let mut swapped = match presented {
+        Some(t) => delivery.swap_token(m, t, false).await,
+        None => None,
+    };
+    let mut retried = false;
+    loop {
+        let token = swapped.as_deref().or(presented);
+        let req = match upstream(&parts.method, &parts.headers, m, rest, token, body.clone()) {
+            Ok(r) => r,
+            Err(e) => return local(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
+        // A model call is the machine at work, for idle spin-down (§14.2).
+        m.touch();
+        let resp = match delivery.source().gateway(m.id, req).await {
+            Ok(r) => r,
+            Err(e) => {
+                return local(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("reaching the control plane: {e:#}"),
+                );
+            }
+        };
+        // Our token, refused: revoked when the machine was attached or
+        // detached, say. A new one, once.
+        if resp.status() == StatusCode::UNAUTHORIZED && swapped.is_some() && !retried {
+            retried = true;
+            let renewed = delivery.swap_token(m, presented.unwrap_or(""), true).await;
+            if renewed.is_some() && renewed != swapped {
+                swapped = renewed;
+                continue;
+            }
+        }
+        return resp;
+    }
+}
+
+/// A gateway token from `Authorization: Bearer` or `x-api-key`, as the
+/// gateway reads it.
+fn token(h: &HeaderMap) -> Option<&str> {
+    h.get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer ").or(v.strip_prefix("bearer ")))
+        .or_else(|| h.get("x-api-key").and_then(|v| v.to_str().ok()))
+        .map(str::trim)
+}
+
+/// Hop-by-hop headers, and the credentials, which go as one bearer token.
+fn dropped(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "host"
+            | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "content-length"
+            | "authorization"
+            | "x-api-key"
+    )
+}
+
+fn upstream(
+    method: &hyper::Method,
+    headers: &HeaderMap,
+    m: &Machine,
+    rest: &str,
+    token: Option<&str>,
+    body: Bytes,
+) -> Result<GatewayRequest, hyper::http::Error> {
+    let mut req = Request::builder()
+        .method(method.clone())
+        .uri(format!("/v1/agent/machines/{}/inference/{rest}", m.id))
+        .header(header::HOST, "anastro");
+    for (k, v) in headers {
+        if !dropped(k) {
+            req = req.header(k, v);
+        }
+    }
+    if let Some(t) = token {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    req.body(Full::new(body))
+}
+
+fn local(status: StatusCode, detail: &str) -> Response<GatewayBody> {
+    let body = serde_json::json!({
+        "type": "about:blank",
+        "title": "anastro host agent",
+        "status": status.as_u16(),
+        "detail": detail,
+    });
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/problem+json")
+        .body(
+            Full::new(Bytes::from(body.to_string()))
+                .map_err(|never| match never {})
+                .boxed(),
+        )
+        .expect("a valid response")
+}

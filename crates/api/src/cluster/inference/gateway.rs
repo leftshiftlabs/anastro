@@ -77,7 +77,7 @@ async fn responses(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    gateway(&state, &principal, &headers, body, Dialect::Responses).await
+    gateway(&state, &principal, &headers, body, Dialect::Responses, None).await
 }
 
 /// OpenAI Chat Completions, for `openai-api-key` accounts and the
@@ -102,7 +102,15 @@ async fn chat_completions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    gateway(&state, &principal, &headers, body, Dialect::ChatCompletions).await
+    gateway(
+        &state,
+        &principal,
+        &headers,
+        body,
+        Dialect::ChatCompletions,
+        None,
+    )
+    .await
 }
 
 /// Anthropic Messages, for `anthropic-api-key` accounts. Takes the token as
@@ -127,7 +135,7 @@ async fn messages(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    gateway(&state, &principal, &headers, body, Dialect::Messages).await
+    gateway(&state, &principal, &headers, body, Dialect::Messages, None).await
 }
 
 /// `inference_messages` where Anthropic SDKs look for it: their base URL is
@@ -152,7 +160,7 @@ async fn anthropic_messages(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    gateway(&state, &principal, &headers, body, Dialect::Messages).await
+    gateway(&state, &principal, &headers, body, Dialect::Messages, None).await
 }
 
 /// Who is calling the gateway, and what for.
@@ -180,13 +188,15 @@ fn presented(headers: &HeaderMap) -> Option<&str> {
 
 /// Authenticate the caller: a gateway token, checked against revocations and
 /// org membership on every request (§18.4), or a signed-in device with the
-/// org it names.
+/// org it names. `via` is the machine whose host agent forwarded the request
+/// (`/v1/agent/machines/{id}/inference/...`), the only way machine tokens in.
 pub(super) async fn caller(
     inf: &Inference,
     db: &Db,
     principal: &Principal,
     headers: &HeaderMap,
     org: Option<&str>,
+    via: Option<Uuid>,
 ) -> Result<Caller, Refused> {
     let unauthorized =
         |detail: &str| Refused::new(StatusCode::UNAUTHORIZED, "invalid_token", detail);
@@ -248,6 +258,9 @@ pub(super) async fn caller(
         let claims = inf
             .verify(token)
             .map_err(|e| unauthorized(&e.to_string()))?;
+        if claims.kind == TokenKind::Machine {
+            machine_token_holds(inf, db, &claims, via).await?;
+        }
         let personal = (claims.kind == TokenKind::Personal).then_some(claims.id);
         match store::check_token(
             db,
@@ -304,6 +317,124 @@ pub(super) async fn caller(
         accounts: Vec::new(),
         models: Vec::new(),
     })
+}
+
+/// What a machine token needs beyond what every token does (§17.4): to come
+/// through the host agent of the machine it names, so one taken out of the
+/// machine is no use anywhere else; the cluster's policy and its project's
+/// opt-in, both still on; and its acting-as user still a project editor.
+async fn machine_token_holds(
+    inf: &Inference,
+    db: &Db,
+    claims: &anastro_inference::Claims,
+    via: Option<Uuid>,
+) -> Result<(), Refused> {
+    let off = |detail: &str| Refused::new(StatusCode::FORBIDDEN, "machine_tokens_off", detail);
+    if via.is_none() || via != claims.machine {
+        return Err(Refused::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "a machine token works only from inside its machine",
+        ));
+    }
+    if !inf.machine_tokens_allowed() {
+        return Err(off(
+            "this cluster doesn't allow machine tokens (inference.policy.allow_machine_tokens)",
+        ));
+    }
+    let project = claims
+        .project
+        .ok_or_else(|| Refused::new(StatusCode::UNAUTHORIZED, "invalid_token", "no project"))?;
+    if store::project_machine_tokens(db, project).await? != Some(true) {
+        return Err(off(
+            "the machine's project doesn't let its machines use the gateway",
+        ));
+    }
+    if anastro_db::integrations::project_rank(db, claims.acting_as, project).await? < 2 {
+        return Err(Refused::new(
+            StatusCode::FORBIDDEN,
+            "not_member",
+            "the machine's user is no longer an editor of its project",
+        ));
+    }
+    Ok(())
+}
+
+/// A request a host agent forwards from inside machine `machine` (§17.4):
+/// one of the gateway's own endpoints, `rest` being its path under
+/// `/v1/inference/`, with the caller's token. The agent router has already
+/// checked that the host runs the machine and that `rest` is a gateway path.
+pub(crate) async fn for_machine(
+    state: &AppState,
+    machine: Uuid,
+    method: &axum::http::Method,
+    rest: &str,
+    uri: &axum::http::Uri,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response {
+    // A machine token and nothing else: no person's or thread's token comes
+    // from inside a machine.
+    let inf = match inference(state) {
+        Ok(inf) => inf,
+        Err(e) => return e.into_response(),
+    };
+    let unauthorized = |d: &str| Refused::new(StatusCode::UNAUTHORIZED, "invalid_token", d);
+    let checked = match presented(headers) {
+        None => Err(unauthorized(
+            "send the machine's token: $OPENAI_API_KEY or $ANTHROPIC_API_KEY in the machine",
+        )),
+        Some(t) => match inf.verify(t) {
+            Ok(c) if c.kind == TokenKind::Machine => Ok(()),
+            Ok(_) => Err(unauthorized(
+                "only machine tokens are taken from inside a machine",
+            )),
+            Err(e) => Err(unauthorized(&e.to_string())),
+        },
+    };
+    if let Err(r) = checked {
+        return r.into_response();
+    }
+    let principal = Principal::Anonymous;
+    let via = Some(machine);
+    let result = match (method.as_str(), rest) {
+        ("POST", "responses") => {
+            return gateway(state, &principal, headers, body, Dialect::Responses, via).await;
+        }
+        ("POST", "chat/completions") => {
+            return gateway(
+                state,
+                &principal,
+                headers,
+                body,
+                Dialect::ChatCompletions,
+                via,
+            )
+            .await;
+        }
+        ("POST", "messages" | "anthropic/v1/messages") => {
+            return gateway(state, &principal, headers, body, Dialect::Messages, via).await;
+        }
+        ("GET", "models") => models(state, &principal, headers, via)
+            .await
+            .map(IntoResponse::into_response),
+        ("GET", "usage") => match Query::<UsageQuery>::try_from_uri(uri) {
+            Ok(Query(q)) => usage_of(state, &principal, headers, q, via)
+                .await
+                .map(IntoResponse::into_response),
+            Err(e) => Err(Refused::new(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                e.to_string(),
+            )),
+        },
+        _ => Err(Refused::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "not a gateway endpoint",
+        )),
+    };
+    result.unwrap_or_else(IntoResponse::into_response)
 }
 
 /// The account to use: the one asked for, else the token's first, else the
@@ -600,8 +731,9 @@ async fn gateway(
     headers: &HeaderMap,
     body: Bytes,
     dialect: Dialect,
+    via: Option<Uuid>,
 ) -> Response {
-    match serve(state, principal, headers, body, dialect).await {
+    match serve(state, principal, headers, body, dialect, via).await {
         Ok(r) => r,
         Err(r) => r.into_response(),
     }
@@ -613,10 +745,11 @@ async fn serve(
     headers: &HeaderMap,
     body: Bytes,
     dialect: Dialect,
+    via: Option<Uuid>,
 ) -> Result<Response, Refused> {
     let inf = inference(state)?;
     let db = db(state)?;
-    let caller = caller(inf, db, principal, headers, None).await?;
+    let caller = caller(inf, db, principal, headers, None, via).await?;
     let bad = |d: &str| Refused::new(StatusCode::BAD_REQUEST, "bad_request", d);
     let body: Value =
         serde_json::from_slice(&body).map_err(|_| bad("the request body must be JSON"))?;
@@ -900,9 +1033,18 @@ async fn list_models(
     Extension(principal): Extension<Principal>,
     headers: HeaderMap,
 ) -> Result<Json<ModelList>, Refused> {
-    let inf = inference(&state)?;
-    let db = db(&state)?;
-    let caller = caller(inf, db, &principal, &headers, None).await?;
+    models(&state, &principal, &headers, None).await
+}
+
+async fn models(
+    state: &AppState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    via: Option<Uuid>,
+) -> Result<Json<ModelList>, Refused> {
+    let inf = inference(state)?;
+    let db = db(state)?;
+    let caller = caller(inf, db, principal, headers, None, via).await?;
     let accounts = store::list_accounts(db, &[caller.org]).await?;
     let mut data = Vec::new();
     for account in accounts {
@@ -1115,9 +1257,19 @@ async fn usage(
     headers: HeaderMap,
     Query(q): Query<UsageQuery>,
 ) -> Result<Json<Vec<UsageEntry>>, Refused> {
-    let inf = inference(&state)?;
-    let db = db(&state)?;
-    let caller = caller(inf, db, &principal, &headers, q.org.as_deref()).await?;
+    usage_of(&state, &principal, &headers, q, None).await
+}
+
+async fn usage_of(
+    state: &AppState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    q: UsageQuery,
+    via: Option<Uuid>,
+) -> Result<Json<Vec<UsageEntry>>, Refused> {
+    let inf = inference(state)?;
+    let db = db(state)?;
+    let caller = caller(inf, db, principal, headers, q.org.as_deref(), via).await?;
     let since = match q.since {
         Some(s) => OffsetDateTime::parse(&s, &time::format_description::well_known::Rfc3339)
             .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "since must be RFC 3339"))?,
@@ -1125,8 +1277,8 @@ async fn usage(
     };
     let user = if q.all {
         let role = match principal {
-            Principal::User { id, .. } if presented(&headers).is_none() => {
-                store::org_role(db, caller.org, id).await?
+            Principal::User { id, .. } if presented(headers).is_none() => {
+                store::org_role(db, caller.org, *id).await?
             }
             _ => None,
         };

@@ -296,3 +296,41 @@ test("members see the accounts but can't change them", async () => {
   expect(screen.queryByRole("button", { name: /Add account/ })).toBeNull();
   expect(screen.getByText(/Owners and admins of acme link/)).toBeInTheDocument();
 });
+
+test("a project owner lets agents in its machines use the accounts", async () => {
+  inAcme();
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/inference/accounts": [account()],
+    "GET /v1/inference/usage": [],
+    "GET /v1/projects/:project/inference": { machine_tokens: false, cluster_allows: true, can_edit: true },
+    "PATCH /v1/projects/:project/inference": { machine_tokens: true, cluster_allows: true, can_edit: true },
+  });
+  renderApp("/settings/inference");
+  const row = await screen.findByTestId("machine-tokens-ios-app");
+  const toggle = within(row).getByRole("switch", { name: "Machine tokens for ios-app" });
+  await waitFor(() => expect(toggle).not.toHaveAttribute("data-disabled"));
+  expect(toggle).not.toBeChecked();
+  fireEvent.click(toggle);
+  await waitFor(() => expect(toggle).toBeChecked());
+  const patch = api.calls.find((c) => c.method === "PATCH");
+  expect(patch?.path).toBe("/v1/projects/p2/inference");
+  expect(patch?.body).toEqual({ machine_tokens: true });
+  expect(screen.queryByTestId("machine-tokens-api-server")).toBeNull();
+});
+
+test("machine tokens say when the cluster or the project's owners decide", async () => {
+  inAcme();
+  fakeApi({
+    ...signedIn,
+    "GET /v1/inference/accounts": [account()],
+    "GET /v1/inference/usage": [],
+    "GET /v1/projects/:project/inference": { machine_tokens: true, cluster_allows: false, can_edit: false },
+  });
+  renderApp("/settings/inference");
+  const row = await screen.findByTestId("machine-tokens-ios-app");
+  await waitFor(() => expect(row).toHaveTextContent("allow_machine_tokens"));
+  const toggle = within(row).getByRole("switch", { name: "Machine tokens for ios-app" });
+  expect(toggle).toBeChecked();
+  expect(toggle).toHaveAttribute("data-disabled");
+});

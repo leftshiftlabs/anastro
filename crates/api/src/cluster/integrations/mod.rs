@@ -31,6 +31,7 @@ use utoipa_axum::router::OpenApiRouter;
 
 use crate::{ApiError, AppState};
 
+pub(crate) use agent::placed;
 pub use agent::router as agent_router;
 
 /// `integrations/kek`'s HKDF purpose.

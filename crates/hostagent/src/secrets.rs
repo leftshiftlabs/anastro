@@ -12,7 +12,11 @@
 //!   [`HOST_PORT`](anastro_agent_proto::secrets::HOST_PORT), which reaches the
 //!   machine's own socket here: kept in memory until shortly before they
 //!   expire, never written into the workspace.
-//! - A machine that stops loses its values and file secrets.
+//! - A machine in a project that turns machine tokens on (§17.4) gets one at
+//!   each start: `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`, with base URLs at
+//!   the guest agent's loopback listener, which reaches [`crate::gateway`]
+//!   here. It's asked for again before it expires; scrubbed like a secret.
+//! - A machine that stops loses its values, file secrets and token.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -21,13 +25,15 @@ use std::time::{Duration, Instant};
 
 use anastro_agent_proto::ObservedState;
 use anastro_agent_proto::secrets::{
-    DeclaredSecret, GitCredential, GitCredentialRequest, HOST_PORT, HostReply, HostRequest,
-    MachineSecrets, SaveSecret, SecretTarget, SecretsRequest, host_socket,
+    ANTHROPIC_BASE_URL, DeclaredSecret, GATEWAY_PORT, GitCredential, GitCredentialRequest,
+    HOST_PORT, HostReply, HostRequest, InferenceTokenRequest, MachineInference, MachineSecrets,
+    OPENAI_BASE_URL, SaveSecret, SecretTarget, SecretsRequest, host_socket,
 };
 use anastro_iroh_transport::Client;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::gateway::{GatewayBody, GatewayRequest};
 use crate::scrub;
 use crate::vm::{Machine, Manager};
 
@@ -74,6 +80,18 @@ pub trait Source: Send + Sync + 'static {
         machine: Uuid,
         req: &'a SaveSecret,
     ) -> futures::future::BoxFuture<'a, anyhow::Result<anastro_agent_proto::secrets::SecretSaved>>;
+    fn inference_token<'a>(
+        &'a self,
+        machine: Uuid,
+        req: &'a InferenceTokenRequest,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<MachineInference>>;
+    /// A gateway request from inside the machine, already checked to be one,
+    /// to `/v1/agent/machines/{machine}/inference/...`.
+    fn gateway(
+        &self,
+        machine: Uuid,
+        req: GatewayRequest,
+    ) -> futures::future::BoxFuture<'_, anyhow::Result<hyper::Response<GatewayBody>>>;
 }
 
 impl Source for ControlLink {
@@ -110,6 +128,37 @@ impl Source for ControlLink {
                 .await
         })
     }
+
+    fn inference_token<'a>(
+        &'a self,
+        machine: Uuid,
+        req: &'a InferenceTokenRequest,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<MachineInference>> {
+        Box::pin(async move {
+            self.call(
+                &format!("/v1/agent/machines/{machine}/inference-token"),
+                req,
+            )
+            .await
+        })
+    }
+
+    fn gateway(
+        &self,
+        _: Uuid,
+        req: GatewayRequest,
+    ) -> futures::future::BoxFuture<'_, anyhow::Result<hyper::Response<GatewayBody>>> {
+        use http_body_util::BodyExt;
+        Box::pin(async move {
+            let client = self
+                .client
+                .lock()
+                .expect("link")
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("no control-plane node is reachable"))?;
+            Ok(client.send_streaming(req).await?.map(|b| b.boxed()))
+        })
+    }
 }
 
 /// What a machine was given for its current boot.
@@ -124,6 +173,57 @@ struct Delivered {
     scrub: scrub::Shared,
     checked: Option<Instant>,
     recheck: Duration,
+    /// The machine token, if its project has them on (§17.4).
+    token: Option<Token>,
+    token_checked: Option<Instant>,
+    token_recheck: Duration,
+    /// Every token this boot was given: a process started with an older
+    /// one has the current one swapped in by [`crate::gateway`].
+    issued: Vec<String>,
+}
+
+struct Token {
+    value: String,
+    expires_at: OffsetDateTime,
+}
+
+/// A token is replaced once it's this close to expiring.
+const TOKEN_MARGIN: time::Duration = time::Duration::minutes(15);
+
+impl Delivered {
+    fn token_due(&self) -> bool {
+        self.token_checked
+            .is_none_or(|t| t.elapsed() >= self.token_recheck)
+            || self
+                .token
+                .as_ref()
+                .is_some_and(|t| t.expires_at - TOKEN_MARGIN <= OffsetDateTime::now_utc())
+    }
+
+    /// The secrets' env, over the machine token's (a project's own
+    /// `OPENAI_API_KEY` secret wins).
+    fn env(&self) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        if let Some(t) = &self.token {
+            for (k, v) in [
+                ("OPENAI_BASE_URL", OPENAI_BASE_URL),
+                ("OPENAI_API_KEY", &t.value),
+                ("ANTHROPIC_BASE_URL", ANTHROPIC_BASE_URL),
+                ("ANTHROPIC_API_KEY", &t.value),
+            ] {
+                env.insert(k.to_owned(), v.to_owned());
+            }
+        }
+        env.extend(self.env.clone());
+        env
+    }
+
+    fn scrub_tokens(&self) {
+        let mut patterns = self.scrub.write().expect("patterns");
+        for t in &self.issued {
+            patterns.add("machine-token", t);
+        }
+    }
 }
 
 /// What a command in the machine runs with.
@@ -155,14 +255,16 @@ impl Delivery {
         })
     }
 
+    pub(crate) fn source(&self) -> &dyn Source {
+        &*self.source
+    }
+
     fn workspace(&self, id: Uuid) -> PathBuf {
         self.workspaces.join(id.to_string())
     }
 
-    /// The machine's environment and scrub set for a command, asking `apid`
-    /// first if this is a new boot or it's time to check again. Without
-    /// `apid`, a running machine keeps what it has.
-    pub async fn session(&self, m: &Machine) -> Session {
+    /// The machine's entry, emptied if it booted since.
+    async fn entry(&self, m: &Machine) -> tokio::sync::OwnedMutexGuard<Delivered> {
         let entry = self
             .machines
             .lock()
@@ -178,22 +280,83 @@ impl Delivery {
                     scrub: scrub::Shared::default(),
                     checked: None,
                     recheck: Duration::ZERO,
+                    token: None,
+                    token_checked: None,
+                    token_recheck: Duration::ZERO,
+                    issued: Vec::new(),
                 }))
             })
             .clone();
-        let mut d = entry.lock().await;
+        let mut d = entry.lock_owned().await;
         if d.boot_count != m.boots() {
             self.clear(m.id, &mut d);
             d.boot_count = m.boots();
             d.boot = Uuid::now_v7();
             d.checked = None;
+            d.token = None;
+            d.token_checked = None;
+            d.issued.clear();
         }
+        d
+    }
+
+    /// The machine's environment and scrub set for a command, asking `apid`
+    /// first if this is a new boot or it's time to check again. Without
+    /// `apid`, a running machine keeps what it has.
+    pub async fn session(&self, m: &Machine) -> Session {
+        let mut d = self.entry(m).await;
         if d.checked.is_none_or(|t| t.elapsed() >= d.recheck) {
             self.refresh(m.id, &mut d).await;
         }
+        if d.token_due() {
+            self.refresh_token(m.id, &mut d).await;
+        }
         Session {
-            env: d.env.clone(),
+            env: d.env(),
             scrub: d.scrub.clone(),
+        }
+    }
+
+    /// For a gateway request from inside the machine that presents `token`:
+    /// the current machine token if `token` is one this boot was given, to
+    /// swap in, asking `apid` for one first if it's due or `renew`.
+    pub async fn swap_token(&self, m: &Machine, token: &str, renew: bool) -> Option<String> {
+        let mut d = self.entry(m).await;
+        if !d.issued.iter().any(|t| t == token) {
+            return None;
+        }
+        if renew || d.token_due() {
+            self.refresh_token(m.id, &mut d).await;
+        }
+        d.token.as_ref().map(|t| t.value.clone())
+    }
+
+    async fn refresh_token(&self, id: Uuid, d: &mut Delivered) {
+        let req = InferenceTokenRequest { boot: d.boot };
+        d.token_checked = Some(Instant::now());
+        let got = match self.source.inference_token(id, &req).await {
+            Ok(got) => got,
+            Err(e) => {
+                tracing::warn!(machine = %id, error = format!("{e:#}"), "asking for the machine's token");
+                d.token_recheck = Duration::from_secs(10);
+                return;
+            }
+        };
+        d.token_recheck = Duration::from_secs(got.recheck_secs.clamp(1, 3600));
+        match (got.token, got.expires_at) {
+            (Some(value), Some(expires_at)) => {
+                if !d.issued.contains(&value) {
+                    d.issued.push(value.clone());
+                }
+                d.token = Some(Token { value, expires_at });
+                d.scrub_tokens();
+                tracing::info!(machine = %id, %expires_at, "delivered the machine's inference token");
+            }
+            _ => {
+                if d.token.take().is_some() {
+                    tracing::info!(machine = %id, reason = got.reason.as_deref().unwrap_or(""), "the machine has no inference token any more");
+                }
+            }
         }
     }
 
@@ -241,6 +404,7 @@ impl Delivery {
             }
         }
         *d.scrub.write().expect("patterns") = patterns;
+        d.scrub_tokens();
         tracing::info!(machine = %id, env = d.env.len(), files = d.files.len(), "delivered the machine's secrets");
     }
 
@@ -272,6 +436,8 @@ impl Delivery {
         for (id, d) in gone {
             if let Ok(mut d) = d.try_lock() {
                 self.clear(id, &mut d);
+                d.token = None;
+                d.issued.clear();
                 tracing::info!(machine = %id, "released the machine's secrets");
             }
             self.machines.lock().expect("machines").remove(&id);
@@ -400,8 +566,9 @@ fn write_file(workspace: &Path, rel: &str, mode: u32, value: &str) -> anyhow::Re
     Ok(())
 }
 
-/// Each machine's host port: a Unix socket beside its vsock socket, only
-/// Cloud Hypervisor's user can reach, served while the machine exists.
+/// Each machine's host ports: Unix sockets beside its vsock socket, only
+/// Cloud Hypervisor's user can reach, served while the machine exists. One
+/// for requests from inside it, one for its gateway traffic.
 pub async fn serve_host_ports(
     manager: Arc<Manager>,
     delivery: Arc<Delivery>,
@@ -421,13 +588,19 @@ pub async fn serve_host_ports(
             if listening.contains_key(&m.id) || !m.dir().exists() {
                 continue;
             }
-            let path = host_socket(&m.vsock(), HOST_PORT);
-            match bind(&path, owner) {
-                Ok(listener) => {
+            let bound = bind(&host_socket(&m.vsock(), HOST_PORT), owner)
+                .and_then(|host| Ok((host, bind(&host_socket(&m.vsock(), GATEWAY_PORT), owner)?)));
+            match bound {
+                Ok((host, gateway)) => {
                     let delivery = delivery.clone();
                     listening.insert(
                         m.id,
-                        tokio::spawn(async move { host_port(listener, m, delivery).await }),
+                        tokio::spawn(async move {
+                            tokio::join!(
+                                host_port(host, m.clone(), delivery.clone()),
+                                crate::gateway::serve(gateway, m, delivery),
+                            );
+                        }),
                     );
                 }
                 Err(e) => {

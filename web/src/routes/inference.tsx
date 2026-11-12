@@ -1,9 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bot, CircleAlert, CircleCheck, ExternalLink, Pencil, Plus, Power, Trash2 } from "lucide-react";
+import { Bot, CircleAlert, CircleCheck, Cpu, ExternalLink, Pencil, Plus, Power, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, api, call, errorMessage } from "@/api/client";
-import { inferenceAccountsQuery, inferenceLoginQuery, inferenceUsageQuery, membersQuery } from "@/api/queries";
-import type { InferenceAccount, InferenceLogin, Org, TestResult, UsageEntry } from "@/api/types";
+import { inferenceAccountsQuery, inferenceLoginQuery, inferenceUsageQuery, membersQuery, projectInferenceQuery } from "@/api/queries";
+import type { InferenceAccount, InferenceLogin, Org, Project, TestResult, UsageEntry } from "@/api/types";
 import { Confirm } from "@/components/confirm";
 import { Choice, CodeBox, CopyButton, Meter } from "@/components/page";
 import { Field, SettingsEmpty, SettingsLoading, SettingsRow, SettingsSection } from "@/components/settings-layout";
@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogDescription, DialogFooter, DialogHeader, DialogPanel, DialogPopup, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ago, short } from "@/lib/format";
 import { type AccountKind, fmt, kindName, kinds, shown, status, today, totalsBy, windows } from "@/lib/inference";
@@ -95,11 +96,63 @@ function Inference({ org }: { org: Org }) {
       {accounts.isSuccess && (accounts.data.length > 0 || (usage.data ?? []).length > 0) && (
         <Usage accounts={accounts.data} entries={usage.data} error={usage.error} all={all} setAll={admin ? setAll : undefined} />
       )}
+      {accounts.isSuccess && <MachineTokens />}
       {!admin && list.length > 0 && (
         <p className="px-4 text-xs text-muted-foreground">Owners and admins of {org.name} link, re-authenticate and remove accounts.</p>
       )}
       <LinkDialog org={org} open={dialog !== undefined} reauth={dialog?.reauth} onClose={() => setDialog(undefined)} />
     </>
+  );
+}
+
+/** Per project: agents inside its machines may call the gateway with a machine token (§17.4). */
+function MachineTokens() {
+  const { projects } = useCurrent();
+  if (projects.length === 0) return null;
+  return (
+    <SettingsSection
+      title="Agents in machines"
+      icon={<Cpu className="size-4 text-muted-foreground" />}
+      description="Let agents you run inside a project's machines use these accounts. Each machine gets OPENAI_API_KEY and ANTHROPIC_API_KEY, a token that works only from inside it, with base URLs to the gateway. Off until a project owner turns it on."
+    >
+      {projects.map((p) => (
+        <MachineTokensRow key={p.id} project={p} />
+      ))}
+    </SettingsSection>
+  );
+}
+
+function MachineTokensRow({ project }: { project: Project }) {
+  const qc = useQueryClient();
+  const settings = useQuery(projectInferenceQuery(project.id));
+  const set = useMutation({
+    mutationFn: (on: boolean) =>
+      call(api.PATCH("/v1/projects/{project}/inference", { params: { path: { project: project.id } }, body: { machine_tokens: on } })),
+    onSuccess: (data) => qc.setQueryData(projectInferenceQuery(project.id).queryKey, data),
+    onError: report("Changing machine tokens"),
+  });
+  const d = settings.data;
+  const description = settings.isError
+    ? errorMessage(settings.error)
+    : d && !d.cluster_allows
+      ? "This cluster doesn't allow machine tokens (inference.policy.allow_machine_tokens), so its machines get none."
+      : d && !d.can_edit
+        ? "The project's owners decide."
+        : undefined;
+  return (
+    <SettingsRow
+      title={project.name}
+      description={description}
+      data-testid={`machine-tokens-${project.name}`}
+      control={
+        <Switch
+          aria-label={`Machine tokens for ${project.name}`}
+          checked={d?.machine_tokens ?? false}
+          disabled={!d?.can_edit || set.isPending}
+          onCheckedChange={(on) => set.mutate(on)}
+        />
+      }
+    />
   );
 }
 

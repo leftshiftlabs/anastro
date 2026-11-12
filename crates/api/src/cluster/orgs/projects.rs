@@ -3,8 +3,8 @@
 
 use anastro_api_types::Problem;
 use anastro_api_types::orgs::{
-    CreateProject, CreateProjectServiceAccount, Member, NotesSettings, Project, ProjectNotes,
-    RenameProject, ServiceAccount, SetProjectRole,
+    CreateProject, CreateProjectServiceAccount, Member, NotesSettings, Project, ProjectInference,
+    ProjectInferenceSettings, ProjectNotes, RenameProject, ServiceAccount, SetProjectRole,
 };
 use anastro_db::orgs::{self, Created, Delete, Remove, Rename, SetMember};
 use axum::extract::{Path, Query, State};
@@ -26,6 +26,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(list_projects, create_project))
         .routes(routes!(get_project, rename_project, delete_project))
         .routes(routes!(get_project_notes, update_project_notes))
+        .routes(routes!(get_project_inference, update_project_inference))
         .routes(routes!(list_project_members))
         .routes(routes!(set_project_member, remove_project_member))
         .routes(routes!(
@@ -272,6 +273,82 @@ async fn update_project_notes(
 ) -> Result<Json<NotesSettings>, ApiError> {
     anastro_db::notes::set_agent_access(db(&state)?, resource.id, req.agent_access).await?;
     Ok(Json(req))
+}
+
+/// Whether agents inside the project's machines may use the inference
+/// gateway (§17.4), and whether the cluster allows it at all.
+#[utoipa::path(
+    get,
+    path = "/v1/projects/{project}/inference",
+    tag = "projects",
+    operation_id = "get_project_inference",
+    extensions(
+        ("x-roles" = json!(["project:viewer"])),
+        ("x-resource" = json!({ "kind": "project", "path": "project" })),
+    ),
+    params(("project" = uuid::Uuid, Path)),
+    responses((status = 200, body = ProjectInference), (status = 404, body = Problem))
+)]
+async fn get_project_inference(
+    State(state): State<AppState>,
+    Extension(access): Extension<crate::auth::Access>,
+    Extension(resource): Extension<Resource>,
+) -> Result<Json<ProjectInference>, ApiError> {
+    let on = anastro_db::inference::project_machine_tokens(db(&state)?, resource.id)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such project"))?;
+    Ok(Json(ProjectInference {
+        machine_tokens: on,
+        cluster_allows: cluster_allows(&state),
+        can_edit: access.has("project:owner"),
+    }))
+}
+
+fn cluster_allows(state: &AppState) -> bool {
+    state
+        .inference
+        .as_ref()
+        .is_some_and(|i| i.machine_tokens_allowed())
+}
+
+/// Let agents inside the project's machines use the inference gateway with a
+/// machine token, or not. On, a machine gets one at its next start or
+/// within minutes; off, they stop working at their next request. Machine
+/// tokens also need the cluster's `inference.policy.allow_machine_tokens`.
+#[utoipa::path(
+    patch,
+    path = "/v1/projects/{project}/inference",
+    tag = "projects",
+    operation_id = "update_project_inference",
+    extensions(
+        ("x-roles" = json!(["project:owner"])),
+        ("x-resource" = json!({ "kind": "project", "path": "project" })),
+    ),
+    params(("project" = uuid::Uuid, Path)),
+    request_body = ProjectInferenceSettings,
+    responses((status = 200, body = ProjectInference), (status = 404, body = Problem))
+)]
+async fn update_project_inference(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(resource): Extension<Resource>,
+    Json(req): Json<ProjectInferenceSettings>,
+) -> Result<Json<ProjectInference>, ApiError> {
+    let set = anastro_db::inference::set_project_machine_tokens(
+        db(&state)?,
+        resource.id,
+        req.machine_tokens,
+        &principal.subject(),
+    )
+    .await?;
+    if !set {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "no such project"));
+    }
+    Ok(Json(ProjectInference {
+        machine_tokens: req.machine_tokens,
+        cluster_allows: cluster_allows(&state),
+        can_edit: true,
+    }))
 }
 
 #[utoipa::path(

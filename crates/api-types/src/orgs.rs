@@ -119,6 +119,29 @@ pub struct NotesSettings {
     pub agent_access: bool,
 }
 
+/// Whether agents inside the project's machines may call the inference
+/// gateway with a machine token (§17.4): `OPENAI_API_KEY` and
+/// `ANTHROPIC_API_KEY` in their environment, and the base URLs beside them.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ProjectInference {
+    /// The project lets its machines have machine tokens (off until an
+    /// owner turns it on).
+    pub machine_tokens: bool,
+    /// The cluster allows machine tokens at all
+    /// (`inference.policy.allow_machine_tokens`); without it the project's
+    /// setting does nothing.
+    pub cluster_allows: bool,
+    /// The caller may change `machine_tokens`: a project owner.
+    #[serde(default)]
+    pub can_edit: bool,
+}
+
+/// `PATCH /v1/projects/{project}/inference`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ProjectInferenceSettings {
+    pub machine_tokens: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct CreateProject {
     /// The org's ID or name.
