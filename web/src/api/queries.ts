@@ -342,3 +342,11 @@ export const opItemQuery = (org: string, connection: string, vault: string, item
     retry: false,
     staleTime: 60_000,
   });
+
+/** The org's git identity and branch policy (§19.2). */
+export const gitSettingsQuery = (org: string) =>
+  queryOptions({
+    queryKey: ["git", org],
+    queryFn: () => call(api.GET("/v1/orgs/{org}/git", { params: { path: { org } } })),
+    retry: false,
+  });

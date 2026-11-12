@@ -141,7 +141,8 @@ The value is scrubbed from the machine's output from that moment. The new item i
 
 Whether agents may save, and whether each save needs approval (the default), is a project setting:
 **Agents save secrets** on the project in **Settings → Secrets**, where saves waiting for approval
-show with the command that made them and **Save to 1Password** or **Reject**. Or:
+show with the command that made them and **Save to 1Password**, **Change** (to save it under another
+name or into another vault) or **Reject**. Or:
 
 ```sh
 anastroctl secrets settings api --allow-save true --save-approval always
@@ -154,8 +155,7 @@ anastroctl secrets approve-save api <save> --reject
 Rolling a thread back doesn't delete what it saved.
 
 :::note[Not yet]
-Renaming a save or sending it to another vault in the web UI (the CLI's `--name` and `--vault`),
-and a `secret_save` tool for the agent: it uses `anastro-secret` in a command.
+A `secret_save` tool for the agent: it uses `anastro-secret` in a command.
 :::
 
 ## Next

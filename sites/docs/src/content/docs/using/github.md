@@ -106,7 +106,8 @@ your GitHub account can reach.
 
 ## Commit identity and branches
 
-The org's git settings decide who commits appear to come from. Org owners and admins change them:
+The org's git settings decide who commits appear to come from. Org owners and admins change them
+under **Commit identity and branches** in **Settings → GitHub**, or:
 
 ```sh
 anastroctl git settings          # show them

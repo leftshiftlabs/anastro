@@ -70,3 +70,4 @@ export type SecretBinding = S["SecretBinding"];
 export type BindingApproval = S["BindingApproval"];
 export type SecretSave = S["SecretSave"];
 export type ProjectSecrets = S["ProjectSecrets"];
+export type GitSettings = S["GitSettings"];

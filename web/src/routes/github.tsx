@@ -4,7 +4,7 @@
 // from the app's manifest flow, an install and an account link.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useSearch } from "@tanstack/react-router";
-import { CircleAlert, CircleCheck, ExternalLink, FolderGit2, GitBranch, Plus, Power, Trash2, UserRound } from "lucide-react";
+import { CircleAlert, CircleCheck, ExternalLink, FolderGit2, GitBranch, GitCommitHorizontal, Plus, Power, Trash2, UserRound } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ApiError, api, call, errorMessage } from "@/api/client";
 import {
@@ -12,12 +12,13 @@ import {
   githubAppQuery,
   githubUserQuery,
   orgInstallationsQuery,
+  gitSettingsQuery,
   projectReposQuery,
   whoamiQuery,
 } from "@/api/queries";
-import type { GithubApp, GithubInstallation, Org, Project } from "@/api/types";
+import type { GitSettings as Git, GithubApp, GithubInstallation, Org, Project } from "@/api/types";
 import { Confirm } from "@/components/confirm";
-import { CodeBox } from "@/components/page";
+import { Choice, CodeBox } from "@/components/page";
 import { Field, SettingsEmpty, SettingsLoading, SettingsRow, SettingsSection } from "@/components/settings-layout";
 import { ErrorOrStepUp } from "@/components/step-up";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -93,6 +94,7 @@ export function GithubSettings() {
           )}
         </>
       )}
+      {org && <GitIdentity org={org} bot={app.data?.bot} />}
     </SettingsPage>
   );
 }
@@ -690,5 +692,136 @@ function Account({ app }: { app: GithubApp }) {
         />
       )}
     </SettingsSection>
+  );
+}
+
+const authors = [
+  ["user", "The person the machine acts for"],
+  ["bot", "The app's bot"],
+  ["fixed", "A fixed name and email"],
+] as const;
+const committers = [
+  ["bot", "The app's bot"],
+  ["author", "The author"],
+] as const;
+const signings = [
+  ["verified", "Verified, for commits made through GitHub"],
+  ["unsigned", "Unsigned"],
+] as const;
+
+/** The org's git identity and branch policy (§19.2): machines get them as environment variables. */
+function GitIdentity({ org, bot }: { org: Org; bot?: string }) {
+  const settings = useQuery(gitSettingsQuery(org.id));
+  return (
+    <SettingsSection
+      title="Commit identity and branches"
+      icon={<GitCommitHorizontal className="size-4 text-muted-foreground" />}
+      description={`Who commits from ${org.name}'s machines appear to come from, and the branch prefix agents use. Machines get them as GIT_AUTHOR_*, GIT_COMMITTER_*, ANASTRO_GIT_BRANCH_PREFIX and ANASTRO_GIT_TRAILERS.`}
+    >
+      {settings.isPending ? (
+        <SettingsLoading rows={2} />
+      ) : settings.isError ? (
+        <SettingsEmpty>{errorMessage(settings.error)}</SettingsEmpty>
+      ) : (
+        <GitForm key={JSON.stringify(settings.data)} org={org} saved={settings.data} bot={bot} />
+      )}
+    </SettingsSection>
+  );
+}
+
+function GitForm({ org, saved, bot }: { org: Org; saved: Git; bot?: string }) {
+  const qc = useQueryClient();
+  const admin = manages(org);
+  const [g, setG] = useState(saved);
+  const [trailers, setTrailers] = useState(saved.trailers.join("\n"));
+  const next: Git = {
+    ...g,
+    author_name: g.author === "fixed" ? g.author_name : null,
+    author_email: g.author === "fixed" ? g.author_email : null,
+    trailers: trailers
+      .split("\n")
+      .map((t) => t.trim())
+      .filter(Boolean),
+  };
+  const dirty = JSON.stringify(next) !== JSON.stringify({ ...saved, author_name: saved.author === "fixed" ? saved.author_name : null, author_email: saved.author === "fixed" ? saved.author_email : null });
+  const save = useMutation({
+    mutationFn: () => call(api.PUT("/v1/orgs/{org}/git", { params: { path: { org: org.id } }, body: next })),
+    onSuccess: (s) => qc.setQueryData(gitSettingsQuery(org.id).queryKey, s),
+  });
+  const set = (p: Partial<Git>) => {
+    setG({ ...g, ...p });
+    save.reset();
+  };
+  const bots = bot ?? "the app's bot";
+  return (
+    <>
+      <SettingsRow
+        title="Commit author"
+        description={g.author === "user" ? `Their linked GitHub name and no-reply email; ${bots} for anyone who hasn't linked.` : undefined}
+        control={<Choice label="Commit author" value={g.author} disabled={!admin} onChange={(author) => set({ author })} options={authors} />}
+      >
+        {g.author === "fixed" && (
+          <div className="mt-3 grid gap-3 sm:grid-cols-2">
+            <Field label="Author name">
+              <Input aria-label="Author name" disabled={!admin} value={g.author_name ?? ""} onChange={(e) => set({ author_name: e.target.value })} />
+            </Field>
+            <Field label="Author email">
+              <Input aria-label="Author email" type="email" disabled={!admin} value={g.author_email ?? ""} onChange={(e) => set({ author_email: e.target.value })} />
+            </Field>
+          </div>
+        )}
+      </SettingsRow>
+      <SettingsRow
+        title="Committer"
+        control={<Choice label="Committer" value={g.committer} disabled={!admin} onChange={(committer) => set({ committer })} options={committers} />}
+      />
+      <SettingsRow
+        title="Branch prefix"
+        description="Agents name their branches under it. Nothing enforces it yet: protect default branches with a GitHub ruleset."
+        control={
+          <Input aria-label="Branch prefix" font="mono" size="sm" className="w-40" disabled={!admin} value={g.branch_prefix} onChange={(e) => set({ branch_prefix: e.target.value })} />
+        }
+      />
+      <SettingsRow
+        title="Commit signing"
+        control={<Choice label="Commit signing" value={g.signing} disabled={!admin} onChange={(signing) => set({ signing })} options={signings} />}
+      />
+      <SettingsRow title="Trailers" description="One `Key: value` line each, added to commit messages: {user.name}, {user.github_email}, {thread.id}, {machine.name}.">
+        <Textarea
+          aria-label="Trailers"
+          className="mt-3 font-mono"
+          rows={2}
+          disabled={!admin}
+          placeholder="Co-authored-by: {user.name} <{user.github_email}>"
+          value={trailers}
+          onChange={(e) => {
+            setTrailers(e.target.value);
+            save.reset();
+          }}
+        />
+      </SettingsRow>
+      {admin && (dirty || save.isError) && (
+        <div className="space-y-3 px-3 py-3 sm:px-4">
+          <ErrorOrStepUp error={save.error} retry={() => save.mutate()} />
+          <div className="flex justify-end gap-2">
+            <Button
+              size="xs"
+              variant="ghost"
+              onClick={() => {
+                setG(saved);
+                setTrailers(saved.trailers.join("\n"));
+                save.reset();
+              }}
+            >
+              Discard
+            </Button>
+            <Button size="xs" disabled={save.isPending || !dirty} onClick={() => save.mutate()}>
+              {save.isPending && <Spinner />}
+              Save
+            </Button>
+          </div>
+        </div>
+      )}
+    </>
   );
 }

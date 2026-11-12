@@ -93,6 +93,9 @@ export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
   { id: "github-account", title: "Your GitHub account", to: "/settings/github", terms: ["link", "commits", "author"] },
   { id: "onepassword", title: "1Password connections", to: "/settings/secrets", terms: ["connect", "service account", "token", "vault", "write vault"] },
   { id: "secret-saves", title: "Agents save secrets", to: "/settings/secrets", terms: ["save", "approval", "1password"] },
+  { id: "git-author", title: "Commit author", to: "/settings/github", terms: ["git", "committer", "identity", "email", "bot"] },
+  { id: "git-branch-prefix", title: "Branch prefix", to: "/settings/github", terms: ["git", "branches", "anastro/"] },
+  { id: "git-trailers", title: "Commit trailers", to: "/settings/github", terms: ["git", "co-authored-by", "signing"] },
   { id: "secrets", title: "Secrets", to: "/settings/secrets", terms: ["bindings", "approvals", "vault", "1password"] },
 ];
 

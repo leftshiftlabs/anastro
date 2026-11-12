@@ -1,8 +1,8 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import type { GithubApp, GithubInstallation } from "@/api/types";
+import type { GitSettings, GithubApp, GithubInstallation } from "@/api/types";
 import { useUi } from "@/lib/store";
-import { type Call, fakeApi, ios, me, problem, renderApp, signedIn } from "@/test/fake-api";
+import { type Call, choose, fakeApi, ios, me, problem, renderApp, signedIn } from "@/test/fake-api";
 
 beforeEach(() => {
   useUi.setState({ org: "o2" });
@@ -26,6 +26,8 @@ function installation(over: Partial<GithubInstallation> = {}): GithubInstallatio
   return { id: 7, account: "acme", account_type: "Organization", repository_selection: "selected", org: "o2", suspended: false, removed: false, ...over };
 }
 
+const git: GitSettings = { author: "user", committer: "bot", trailers: [], branch_prefix: "anastro/", signing: "verified" };
+
 const configured = {
   ...signedIn,
   "GET /v1/integrations/github/app": app,
@@ -33,6 +35,7 @@ const configured = {
   "GET /v1/integrations/github/installations": [installation(), installation({ id: 8, account: "stray", account_type: "User", org: null })],
   "GET /v1/projects/:project/repos": [{ repo: "acme/ios", installation_id: 7, write: true, added_at: "2026-01-02T00:00:00Z" }],
   "GET /v1/integrations/github/user": () => problem(404, "no GitHub account linked"),
+  "GET /v1/orgs/:org/git": git,
 };
 
 test("shows the app, the org's installations, each project's repositories and your account", async () => {
@@ -137,4 +140,26 @@ test("says how to turn GitHub on when the cluster has it off", async () => {
   fakeApi({ ...signedIn, "GET /v1/integrations/github/app": () => problem(503, "GitHub isn't enabled on this cluster") });
   renderApp("/settings/github");
   expect(await screen.findByTestId("github-disabled")).toHaveTextContent("GitHub isn't enabled on this cluster");
+});
+
+test("an org admin sets a fixed commit author, the branch prefix and a trailer", async () => {
+  const fake = fakeApi({ ...configured, "PUT /v1/orgs/:org/git": (c: Call) => c.body });
+  renderApp("/settings/github");
+  await choose("Commit author", "A fixed name and email");
+  fireEvent.change(await screen.findByRole("textbox", { name: "Author name" }), { target: { value: "Acme Bot" } });
+  fireEvent.change(screen.getByRole("textbox", { name: "Author email" }), { target: { value: "bot@acme.dev" } });
+  fireEvent.change(screen.getByRole("textbox", { name: "Branch prefix" }), { target: { value: "agents/" } });
+  fireEvent.change(screen.getByRole("textbox", { name: "Trailers" }), { target: { value: "Co-authored-by: {user.name} <{user.github_email}>\n\n" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() =>
+    expect(fake.find("PUT", "/v1/orgs/o2/git")[0]?.body).toEqual({
+      ...git,
+      author: "fixed",
+      author_name: "Acme Bot",
+      author_email: "bot@acme.dev",
+      branch_prefix: "agents/",
+      trailers: ["Co-authored-by: {user.name} <{user.github_email}>"],
+    }),
+  );
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Save" })).toBeNull());
 });
