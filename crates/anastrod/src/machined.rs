@@ -667,7 +667,21 @@ async fn announce(endpoint: &iroh::Endpoint) {
     {
         tracing::debug!(error = %e, "writing the ticket to the console");
     }
+    // The getty that starts after us clears the console, so the banner is
+    // also its issue (the image's /etc/issue links here), and the gettys
+    // already running reprint it. The login prompt under it is no use: the
+    // image has no password to log in with.
+    // Without a config, nothing has made the run directory yet.
+    let issue = std::fs::create_dir_all(Path::new(ISSUE).parent().expect("a directory"))
+        .and_then(|()| std::fs::write(ISSUE, &banner))
+        .and_then(|()| std::fs::write("/run/agetty.reload", ""));
+    if let Err(e) = issue {
+        tracing::debug!(error = %e, "writing the ticket to the gettys' issue");
+    }
 }
+
+/// The image's `/etc/issue` (nix/modules/image.nix).
+const ISSUE: &str = "/run/anastro/issue";
 
 fn reachable(ip: IpAddr) -> bool {
     match ip {

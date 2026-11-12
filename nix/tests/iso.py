@@ -41,6 +41,8 @@ with subtest("maintenance mode, the store from the ISO's files through dm-verity
         "journalctl -u anastro-machined -o cat | grep -oE '[0-9a-f]{64}@[^ \"]+' | head -1"
     ).strip()
     node_id = ticket.split("@")[0]
+    # On the console's login screen too, which the getty would otherwise clear.
+    node1.succeed(f"grep -qF {ticket} /etc/issue")
     node1.succeed("[ \"$(findmnt -no SOURCE /run/anastro-iso)\" = /dev/sr0 ]")
     node1.succeed("grep -q '^CRYPT-VERITY-' /sys/dev/block/$(mountpoint -d /usr)/dm/uuid")
     # The ISO's two files as loop devices, by the names its UKI gives dm-verity.

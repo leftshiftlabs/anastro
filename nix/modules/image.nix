@@ -471,6 +471,11 @@ in
       pkgs.cryptsetup
     ];
 
+    # In maintenance mode machined writes its ticket here (with a QR code)
+    # for the gettys to show: the console, all a racked server's operator
+    # sees, otherwise ends at a login prompt with no password.
+    environment.etc.issue.source = lib.mkForce "/run/anastro/issue";
+
     boot.initrd.supportedFilesystems.ext4 = true;
     boot.initrd.availableKernelModules = [
       # /var's LUKS. dm_crypt needs encrypted_keys, whose init needs
