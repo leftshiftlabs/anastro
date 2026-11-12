@@ -28,10 +28,11 @@ const branches = [
 
 export function Network() {
   return (
-    <figure className="m-0">
+    <figure className="m-0 flex min-h-0 flex-1 flex-col">
       <svg
-        className="net block h-auto w-full"
+        className="net block min-h-0 w-full flex-1"
         viewBox="0 0 1100 240"
+        preserveAspectRatio="xMidYMid slice"
         fill="none"
         strokeLinecap="round"
         role="img"
@@ -43,7 +44,7 @@ export function Network() {
             d={b.d}
             className="grow"
             stroke={b.kind === "agent" ? "var(--an-agent)" : "var(--an-machine)"}
-            strokeWidth={1.6}
+            strokeWidth={1.3}
             strokeOpacity={0.35}
             pathLength={1}
             style={{ "--len": 1 } as React.CSSProperties}
@@ -51,18 +52,19 @@ export function Network() {
         ))}
         {lanes.map((lane, i) => (
           <g key={i} className={`lane lane-${i + 1}`}>
-            <path className="strand" d={lane.agent} stroke="var(--an-agent)" strokeWidth={2.4} />
-            <path className="strand" d={lane.machine} stroke="var(--an-machine)" strokeWidth={2.4} />
-            <path className="bridge" d={lane.bridge} stroke="var(--an-ink)" strokeWidth={4} />
+            <path className="strand" d={lane.agent} stroke="var(--an-agent)" strokeWidth={2} />
+            <path className="strand" d={lane.machine} stroke="var(--an-machine)" strokeWidth={2} />
+            <path className="bridge" d={lane.bridge} stroke="var(--an-ink)" strokeWidth={3.4} />
           </g>
         ))}
       </svg>
-      <figcaption className="mt-4 flex flex-wrap gap-x-6 gap-y-2 text-sm text-muted">
+      <figcaption className="mt-3 flex flex-wrap gap-x-6 gap-y-2 px-5 text-sm text-muted sm:px-8">
         <Key color="var(--an-agent)">Agents</Key>
         <Key color="var(--an-machine)">Machines</Key>
         <Key color="var(--an-ink)" thick>
           Joined for the work
         </Key>
+        <span className="sm:ml-auto">Early software: no releases yet; you build the image from source.</span>
       </figcaption>
     </figure>
   );

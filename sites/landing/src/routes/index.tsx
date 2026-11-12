@@ -63,11 +63,14 @@ const steps: { title: string; text: string; command: string }[] = [
 function Home() {
   return (
     <>
-      <section className="mx-auto max-w-6xl px-5 pt-12 pb-16 sm:px-8 lg:pt-20">
-        <h1 className="display m-0 max-w-[15ch] text-[2.6rem] sm:text-6xl lg:text-7xl">
+      <section className="mx-auto flex max-w-6xl flex-col px-5 pt-6 pb-6 sm:h-[clamp(36rem,calc(100svh-4.5rem),56rem)] sm:px-8 lg:pt-10">
+        <h1
+          className="display m-0 max-w-[20ch]"
+          style={{ fontSize: "clamp(2.4rem, min(6.2vw, 9svh), 4.75rem)" }}
+        >
           Agents reach the machines they need.
         </h1>
-        <div className="mt-8 grid gap-8 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] lg:items-end">
+        <div className="mt-6 grid gap-6 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] lg:items-end">
           <p className="prose-measure m-0 text-lg text-muted">
             Anastro runs coding agents on hardware you own. A thread joins the microVMs it needs,
             snapshots every step it takes in them, and lets go when the work is done.
@@ -87,12 +90,9 @@ function Home() {
             </a>
           </div>
         </div>
-        <div className="mt-14 -mx-5 sm:-mx-8">
+        <div className="-mx-5 mt-6 flex h-72 min-h-0 flex-col sm:-mx-8 sm:h-auto sm:flex-1">
           <Network />
         </div>
-        <p className="mt-10 text-sm text-muted">
-          Early software: there are no releases yet, and you build the image from source.
-        </p>
       </section>
 
       <section className="border-t border-rule">
