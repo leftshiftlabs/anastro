@@ -24,6 +24,7 @@
 #   cluster.sh start <node>     start a stopped node again
 #   cluster.sh ctl [args...]    anastroctl against the cluster
 #   cluster.sh ui               the web UI, signed in as this device
+#   cluster.sh dev              Vite's dev server (hot reload of web/src) on http://localhost:7482/, its API a running node's apid
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -320,6 +321,14 @@ ctl)
 ui)
   [ -f "$client" ] || die "no cluster; run 'just kvm-cluster up'"
   ANASTROCONFIG=$client ctl ui
+  ;;
+dev)
+  for node in "${nodes[@]}"; do
+    running "$node" && break
+  done
+  running "$node" || die "no running node; run 'just kvm-cluster up'"
+  log "web/src on http://localhost:7482/, the API from $node; sign in with 'just kvm-cluster ctl sessions approve <code>'"
+  cd "$root/web" && ANASTRO_API=http://127.0.0.1:$((8450 + $(num "$node"))) exec pnpm dev --port 7482 --strictPort
   ;;
 *) usage ;;
 esac

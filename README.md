@@ -95,6 +95,7 @@ in Colima (vmType `vz` with nested virtualization), like `just kvm-e2e`:
 ```sh
 just kvm-cluster up      # build, boot cp1..cp3, unseal; again to start stopped nodes
 just kvm-cluster ui      # the web UI, signed in as this Mac's device (the first admin)
+just kvm-cluster dev     # Vite on http://localhost:7482/ against the cluster's apid: web/src hot-reloads; sign in by code
 just kvm-cluster ctl whoami   # anastroctl against it; `ctl hosts list` shows the three workers
 just kvm-cluster deploy  # cross-build anastrod and anastroctl, build web/dist, share the sidecar's sources, restart them
 just kvm-cluster shell cp1 patronictl list
