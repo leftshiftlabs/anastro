@@ -102,6 +102,22 @@ bazel-check: db-up
 bazel-sync:
     scripts/bazel-sync.sh
 
+# A node image with anastrod and anastroctl cross-built by Bazel (static, musl, the UI embedded),
+# for a quick dev image: `just iso x86_64` (or aarch64; result-iso-<arch>). Needs a Linux builder of
+# that architecture for the rest of the image. Releases build the binaries with Nix (nix/package.nix).
+iso arch="x86_64":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    targets=(//crates/anastrod:anastrod_node //crates/anastroctl:anastroctl_node)
+    bazelisk build --config=linux_{{arch}} "${targets[@]}"
+    dir="{{justfile_directory()}}/.data/prebuilt-{{arch}}"
+    mkdir -p "$dir"
+    for b in anastrod anastroctl; do
+      cp -fL "$(bazelisk cquery --config=linux_{{arch}} --output=files //crates/$b:${b}_node 2>/dev/null)" "$dir/$b"
+    done
+    ANASTRO_PREBUILT="$dir" nix build --impure -L \
+      .#nixosConfigurations.node-{{arch}}.config.system.build.iso -o result-iso-{{arch}}
+
 check: db-up
     cargo fmt --all --check
     cargo clippy --workspace --all-targets -- -D warnings

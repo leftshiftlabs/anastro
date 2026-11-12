@@ -48,7 +48,18 @@
                 networking.hostName = "";
                 system.stateVersion = "25.11";
               }
-            ];
+            ]
+            # A dev image with Bazel's binaries (`just iso`, nix/prebuilt.nix):
+            # ANASTRO_PREBUILT names their directory, read with --impure. A
+            # pure evaluation sees it empty and builds nix/package.nix.
+            ++ nixpkgs.lib.optional (builtins.getEnv "ANASTRO_PREBUILT" != "") (
+              { pkgs, ... }:
+              {
+                services.anastro.package = pkgs.callPackage ./nix/prebuilt.nix {
+                  dir = /. + builtins.getEnv "ANASTRO_PREBUILT";
+                };
+              }
+            );
           }
         )
       );
@@ -123,6 +134,7 @@
             pkgs.oasdiff
             pkgs.vde2
             pkgs.cargo-zigbuild
+            pkgs.bazelisk # docs/bazel.md
             pkgs.zig
             pkgs.llvm # llvm-objcopy: the dev cluster's binaries, stripped
             postgresql
