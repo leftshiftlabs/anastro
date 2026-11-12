@@ -1,0 +1,111 @@
+---
+title: Networking
+description: How anastroctl and hosts reach nodes over iroh, the relays, who nodes let in, and which ports to open.
+sidebar:
+  order: 10
+---
+
+Everything that manages a cluster, and every host that runs machines, talks to nodes over
+[iroh](https://iroh.computer): QUIC connections authenticated by each end's key. Nodes need no
+public IP and no inbound port beyond iroh's. This page covers relays, which peers a node admits,
+the ports, and reaching the web UI.
+
+## How clients reach a node
+
+Your client file pins each node by its endpoint ID (see
+[the client file](/operate/config-repo/#the-client-file)). `anastroctl` dials that ID, trying the
+`addrs` you listed directly and the node's relay alongside, and upgrades to a direct path when it
+can. Addresses and relay URLs are only hints: the connection succeeds only if the node holds the
+pinned key.
+
+Each node has one endpoint, on UDP port 7444, owned by `machined`. It serves the node API itself and
+passes the cluster API to `apid`, so the node API keeps working when `apid` or Postgres is down.
+
+## Relays
+
+A relay carries traffic between two endpoints that can't reach each other directly. It sees only
+encrypted datagrams.
+
+```toml
+# anastro.toml
+[iroh]
+run_relay = true                        # each control-plane node runs a relay
+
+# nodes/cp1.toml
+[node.iroh]
+relay_url = "http://10.10.0.11:3340"    # this node's own relay
+```
+
+- With `run_relay`, every control-plane node runs a relay on its private address, port 3340, and
+  needs `network.private.cidr` and its own `relay_url`. No two nodes may share a relay URL.
+- A node's `relay_url` is its fixed home relay, so its address (endpoint ID plus relay) never
+  changes and needs no discovery. Put the same URL in the client file's `relay`.
+- A worker-only node's `relay_url` is one of the control-plane nodes' relays; its host agent
+  reaches every control-plane node through their relays when it can't connect directly.
+- Without `run_relay`, a `relay_url` must be listed in `iroh.relays`, for relays you run elsewhere.
+
+Public relays and iroh's public discovery are never used. Relays admit only endpoints the cluster
+knows.
+
+## Who a node admits
+
+A node refuses any peer right after the handshake unless it's one of:
+
+| Peer | Admitted because | Gets |
+|---|---|---|
+| Your operator key | It's in `cluster.operator_keys` of the config the node runs | Admin on the node API; on the cluster API, only listing, cordoning, draining and rebalancing hosts |
+| A signed-in device | A user approved it (`anastroctl login`) | What the user's roles allow |
+| Another node | It's registered, or named in the node's signed config | Cluster traffic |
+| A host agent | It registered, with its node's proof | The agent protocol only |
+
+Postgres holds the list of devices and nodes; every node keeps a copy, so enrolled peers still get
+in while Postgres is down. A revoked device is cut off within seconds.
+
+## Ports
+
+The image's firewall drops everything else.
+
+| Port | Protocol | From | For |
+|---|---|---|---|
+| 7444 | UDP | Anywhere | The node's iroh endpoint: node API, cluster API, peers |
+| 7445 | UDP | Anywhere | A host's agent: commands, terminals and live moves of its machines |
+| 5432 | TCP | `network.private.cidr` | Postgres |
+| 8008 | TCP | `network.private.cidr` | Patroni's API (3 or 5 nodes) |
+| 2379, 2380 | TCP | `network.private.cidr` | etcd client and peer (3 or 5 nodes) |
+| 5433, 8009 | TCP | `network.private.cidr` | The other Postgres major and its Patroni, during a [major upgrade](/operate/upgrades/#upgrade-postgres-to-a-new-major-version) |
+| 3340 | TCP | `network.private.cidr` | The node's relay, with `iroh.run_relay` |
+
+Outbound, nodes reach the backups and workspaces stores, the Cloudflare API (for R2 temporary
+credentials), your OTLP endpoint, the Nix caches hosts fetch machine environments from, and the
+model providers, GitHub and 1Password.
+
+Keep control-plane nodes on one private network with low latency between them: every commit waits
+for a replica.
+
+## Machines' network
+
+Each machine has its own address, the same on any host, and reaches the internet through NAT on its
+host. It can't reach other machines, its host, private and link-local ranges, the host's LAN, or any
+network the host routes to other than by its default route.
+
+## The web UI
+
+`anastroctl ui` opens the web UI in your browser, signed in as your device: it forwards the cluster
+API over iroh to a port on `localhost`. It needs a device the cluster knows (see
+[the first admin](/operate/install-nodes/#the-first-admin)).
+
+`anastroctl login` (a second device) and `anastroctl recover` go through the client file's
+`https_api` instead, which must be an `https://` URL that reaches `apid`. The image provides none:
+`apid` listens only on `127.0.0.1` on each node, so these need an HTTPS ingress you set up
+yourself.
+
+:::note[Not yet]
+Cloudflare Tunnel ingress. The image doesn't run `cloudflared`, and `[cloudflare]` is accepted but
+does nothing, so `api.public_hostname` and the relays' tunnel hostnames aren't served. WireGuard
+between sites (`[network.wireguard]`) and relay-only nodes (`roles = ["relay"]`) aren't built
+either.
+:::
+
+## Next
+
+[Recovery](/operate/recovery/).

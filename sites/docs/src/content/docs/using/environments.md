@@ -1,0 +1,150 @@
+---
+title: Environments
+description: What a machine boots with, how to add tools with Nix, and the workspace settings in .dwfs.toml.
+sidebar:
+  order: 4
+---
+
+Every machine boots the same small base image. You add tools in two ways: install them inside the
+machine with Nix, or boot the machine from a **Nix environment** that already has them. A
+`.dwfs.toml` file in the workspace then says what to keep out of snapshots, what to rebuild and what
+to run at boot.
+
+## The base image
+
+The base image is a read-only Linux root with:
+
+- `bash`, coreutils, `findutils`, `diffutils`, `grep`, `sed`, `gawk`, `tar`, `gzip`, `xz`, `less`,
+  `procps`, `which` and `ncurses`
+- `git` and `curl`, with CA certificates
+- Nix, single-user, with flakes on and `https://cache.nixos.org` as its cache
+- `git-credential-anastro` ([GitHub](/using/github/)) and `anastro-secret` ([Secrets](/using/secrets/))
+
+Commands run as root in `/workspace`. Changes outside the workspace go to the machine's own disk:
+they survive restarts and spin-downs, but they aren't in snapshots.
+
+## Install tools inside a machine
+
+Every machine has Nix, so you or the agent can add packages on the spot:
+
+```sh
+nix profile install nixpkgs#python3     # stays installed across restarts
+nix shell nixpkgs#nodejs_22 -c node -v  # just for one command
+nix develop                             # a flake's dev shell, from the workspace
+nix-shell -p jq
+```
+
+What Nix installs lives on the machine's disk, not in the workspace, so a rollback or fork doesn't
+bring it back. The first command that fetches nixpkgs can take several minutes; later ones are
+fast.
+
+## Boot from a Nix environment
+
+When every machine for a project should start with the same tools, build an environment: the base
+image with more packages in it. Anastro's flake provides `lib.guestEnvironment` for this.
+
+```nix
+# flake.nix in a repository of your own
+{
+  inputs.anastro.url = "github:leftshiftlabs/anastro";
+
+  outputs = { anastro, ... }:
+    let
+      python = system: anastro.lib.guestEnvironment {
+        inherit system;
+        name = "python";
+        packages = pkgs: [ pkgs.python3 pkgs.uv pkgs.ruff ];
+      };
+    in {
+      packages.x86_64-linux.python = python "x86_64-linux";
+      packages.aarch64-linux.python = python "aarch64-linux";
+    };
+}
+```
+
+Build it for the architecture of your cluster's hosts.
+
+### Build it in CI and push it to a cache
+
+Hosts never build environments: they only fetch them, already built, from the binary caches your
+operator lists in `[machines.nix]` (see [Configuration](/reference/configuration/)), signed by a key
+the cluster trusts. So build each environment in CI and push it there:
+
+```sh
+nix build .#python
+nix store sign --key-file cache-key.sec --recursive ./result
+nix copy --to 's3://acme-nix-cache' ./result
+```
+
+Ask your operator which cache to push to and which signing key the cluster trusts.
+
+### Use it
+
+In the web UI, pick **Nix flake** under **Environment** in **New machine** and enter the reference.
+From the CLI:
+
+```sh
+anastroctl machine create --project <project-id> --nix github:acme/envs#python
+```
+
+The agent's `machine_create` tool takes an environment too, so you can tell it which one to use.
+
+- A reference the host fetched within the last hour boots as it is. After that the host fetches it
+  again, so a branch that moved is picked up; if that fails, it boots the copy it has. Pin a commit
+  (`github:acme/envs/<rev>#python`) for the same environment every time.
+- A fetch that fails (not in a cache, an evaluation error) is the machine's error, retried with
+  backoff.
+- A reference into nixpkgs, such as `nixpkgs#python3`, is refused: it isn't a guest image. Leave
+  the environment unset and install the package inside the machine instead.
+
+:::note[Not yet]
+A default environment per project; for now, name it on each machine. Fetching an environment from a
+cache and booting it hasn't been run end to end on a real cluster yet.
+:::
+
+## Workspace settings
+
+A `.dwfs.toml` in the workspace root, committed with your code, configures the workspace:
+
+```toml
+format = 1
+
+[exclude]
+add     = ["coverage/", "*.log"]   # keep these out of snapshots
+include = ["dist/"]                # snapshot a directory that's excluded by default
+
+[[rebuild]]
+name    = "deps"
+when    = ["pnpm-lock.yaml"]
+run     = "pnpm install --frozen-lockfile"
+timeout = "10m"
+
+[[service]]
+name  = "web"
+run   = "pnpm dev"
+ready = { tcp = 3000 }
+
+[[secret]]
+name = "STRIPE_KEY"
+env  = "STRIPE_KEY"
+```
+
+| Section | What it does |
+|---|---|
+| `[exclude]` | Excluded paths stay on the machine but aren't snapshotted. By default: `node_modules/`, `.venv/`, `venv/`, `__pycache__/`, `target/`, `.next/`, `.turbo/`, `dist/`, `build/`, `.gradle/` and `DerivedData/`. |
+| `[[rebuild]]` | After each boot (create, resume, restore, rollback), runs the hook if its `when` files changed since it last succeeded. Commands wait for the hooks; terminals don't. |
+| `[[service]]` | Starts in the background after each boot, and waits up to 2 minutes for its `ready` check (`tcp` or `http`). Its log is `/var/log/anastro/<name>.log` in the machine. |
+| `[[secret]]` | Declares a secret the code needs ([Secrets](/using/secrets/)). |
+
+Because excluded directories aren't in snapshots, a restored or forked machine doesn't have them;
+a `[[rebuild]]` hook is how they come back.
+
+:::note[Not yet]
+Restarting a service that exits: it stays down until the machine boots again. Caching rebuilt
+directories between machines.
+:::
+
+## Next
+
+- [Machines](/using/machines/): create and use them.
+- The full design: [Layers, exclusions and `.dwfs.toml`](https://github.com/leftshiftlabs/anastro/blob/main/docs/spec.md#135-layers-exclusions-and-dwfstoml) in the spec.

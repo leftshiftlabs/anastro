@@ -1,0 +1,144 @@
+---
+title: Inference
+description: Link model accounts to your org, pick models and effort, watch usage, and use the gateway from your own tools.
+sidebar:
+  order: 7
+---
+
+Threads call models through the cluster's **inference gateway**, using the **inference accounts**
+linked to your org: a ChatGPT plan, or an OpenAI or Anthropic API key. Accounts are linked once per
+org, and every thread in the org can use them. Their credentials stay on the control plane; threads
+and machines get short-lived tokens for the gateway instead.
+
+## Account kinds
+
+| Kind | `anastroctl inference add` | What it is |
+|---|---|---|
+| ChatGPT (Codex) | `codex` | A ChatGPT plan, signed in the way the Codex CLI signs in: a link and a one-time code |
+| OpenAI API key | `openai` | An OpenAI key, or a key for another OpenAI-compatible API at its base URL |
+| Anthropic API key | `anthropic` | An Anthropic key for Claude models, or a key for an Anthropic-compatible API |
+
+Claude subscriptions (Free, Pro, Max) can't be linked: Anthropic's terms don't allow their sign-in
+in third-party tools. Use an Anthropic API key for Claude models.
+
+:::caution[ChatGPT plans]
+Linking a ChatGPT plan uses the same unofficial path as the Codex CLI and other community tools. It
+relies on a private OpenAI backend that has changed without notice. Those tools describe it as for
+personal use. In a personal org that's what it is; in a shared org, everyone in the org draws on
+that plan, which is the org's decision to make.
+:::
+
+## Link an account
+
+Org owners and admins link accounts. In the web UI, open **Settings → Inference** and add one:
+
+- **ChatGPT (Codex)** shows a link and a one-time code. Open the link on any device signed in to
+  ChatGPT and enter the code within 15 minutes. If the code is never accepted, turn on device code
+  sign-in in ChatGPT's **Settings → Security** (a workspace admin may have to allow it).
+- **OpenAI API key** and **Anthropic API key** take the key, and an optional **Base URL** for a
+  compatible API (`https://` only).
+
+From the CLI, which works the same over SSH:
+
+```sh
+anastroctl inference add codex --label "Team Pro"
+anastroctl inference add anthropic                 # reads the key from stdin or a prompt
+anastroctl inference add openai --base-url https://llm.example.com/v1 --label "Internal"
+```
+
+To move an existing Codex CLI login into the org instead:
+
+```sh
+anastroctl inference import codex --clear-local
+```
+
+Refresh tokens rotate, so the login is moved, not shared: afterwards the local Codex CLI has to sign
+in again. `--clear-local` deletes `~/.codex/auth.json` so the two can't clash.
+
+## Manage accounts
+
+```sh
+anastroctl inference list              # status, plan, limits, last refresh
+anastroctl inference test <id>         # a tiny streamed request (--model to pick one)
+anastroctl inference default <id>      # the org's default for new threads
+anastroctl inference set <id> --label "Team Pro" --budget 2000000
+anastroctl inference reauth <id>       # new credentials; same account, threads carry on
+anastroctl inference remove <id>
+```
+
+The UI has the same actions on each account: **Re-authenticate**, **Test**, **Set default** and
+**Remove**. The org's first account is its default.
+
+| Status | Meaning |
+|---|---|
+| `active` | Working |
+| `needs_reauth` | Its sign-in or key stopped working; re-authenticate it |
+| `limited` | The provider's usage limit was reached; requests resume after its reset time |
+| `revoked` | Removed; kept only so past usage still names it |
+
+`--budget` is a daily token budget for the account (per UTC day); once it's spent, requests are
+refused until the next day. `--budget 0` removes it.
+
+## Pick a model
+
+The composer's model picker (`⌘⇧M`) lists the models each account offers; star the ones you use.
+Beside it, `⌘⇧E` sets the effort and fast mode, for models that have them. Both apply from your next
+message and stay with the thread until you change them. **Settings → Defaults** sets the model new
+threads start with; otherwise they get the default account's model.
+
+## Usage
+
+**Settings → Usage** (`⌘U`) shows tokens and requests over the last day, week, 30 or 90 days, by
+account, by day and by model. Org owners and admins can switch to everyone's usage. The gateway
+records tokens, not prices.
+
+```sh
+anastroctl inference usage --since 2026-11-01T00:00:00Z
+anastroctl inference usage --all       # everyone's in the org (owners and admins)
+```
+
+## Use the gateway from your own tools
+
+To point an agent on your own computer (Pi, an OpenAI or Anthropic SDK) at your org's accounts, run
+the local proxy. It forwards to the gateway as your signed-in device, so there's no token to keep:
+
+```sh
+anastroctl inference proxy             # listens on 127.0.0.1:4141
+```
+
+| Provider | Base URL | API key |
+|---|---|---|
+| OpenAI-compatible | `http://127.0.0.1:4141/v1/inference` | anything |
+| Anthropic | `http://127.0.0.1:4141/v1/inference/anthropic` | anything |
+
+Where the proxy won't do, make a personal gateway token and use it as the API key against the
+cluster's HTTPS address (`https://<cluster>/v1/inference`):
+
+```sh
+anastroctl inference token --ttl 12h --model gpt-5
+anastroctl inference tokens
+anastroctl inference revoke-token <id>
+```
+
+## Agents inside machines
+
+A project can let programs inside its machines use the gateway too, for an agent you run in a
+terminal. A project owner turns it on under **Settings → Inference → Agents in machines**, or:
+
+```sh
+anastroctl project inference <project> --machine-tokens true
+```
+
+Your operator has to allow it for the cluster as well. Each machine then gets `OPENAI_BASE_URL`,
+`OPENAI_API_KEY`, `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY` in every command and terminal. The
+token works only from inside that machine, and its usage is recorded on the machine.
+
+:::note[Not yet]
+Bedrock and Vertex accounts, falling back to a paid account when a plan hits its limit, and budgets
+per thread.
+:::
+
+## Next
+
+- [GitHub](/using/github/): give machines access to your repositories.
+- The full design: [Inference](https://github.com/leftshiftlabs/anastro/blob/main/docs/spec.md#17-inference) in the spec.

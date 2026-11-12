@@ -1,0 +1,106 @@
+---
+title: Upgrades
+description: Roll a new OS release across the cluster with automatic rollback, and move Postgres to a new major version online.
+sidebar:
+  order: 8
+---
+
+Nodes upgrade by writing a new release into their spare OS slot and rebooting into it. A node that
+doesn't come back healthy falls back to the version it had. This page covers OS upgrades and
+Postgres major upgrades.
+
+## Upgrade the OS
+
+1. [Build and sign a release](/operate/build-images/#releases) with a later `version`, and the
+   same Secure Boot keys as the installer.
+
+2. Serve the release directory over HTTP or HTTPS from somewhere every node can reach, for
+   example:
+
+   ```sh
+   cd release-2 && python3 -m http.server 8000
+   ```
+
+3. Roll it out:
+
+   ```sh
+   anastroctl upgrade --url http://10.10.0.5:8000 --version 2
+   anastroctl upgrade --url http://10.10.0.5:8000 --version 2 -n cp3   # one node
+   ```
+
+`upgrade` goes one node at a time, the Postgres leader last, and skips nodes that already run the
+version. For each node it:
+
+1. Drains it: its machines live-move to other hosts (see [hosts](/operate/hosts/)). A node without
+   the worker role isn't drained, and a single node saves its machines across the reboot instead.
+2. Asks it to upgrade. The node downloads `SHA256SUMS`, `SHA256SUMS.sig` and the release's files,
+   and refuses the release unless one of its `cluster.operator_keys` signed it and every file
+   matches. It writes the release into its inactive slot, hands off the Postgres primary if it holds
+   it, and reboots.
+3. Waits for it to come back on a completed boot, uncordons it, and moves to the next node.
+
+If a node comes back on the old version, the rollout stops. `--allow-stop` lets a machine that
+can't move be stopped (it resumes on next use) rather than hold the rollout.
+
+### Health gating and rollback
+
+A new version boots with three tries. `machined` marks the boot good only once the node is healthy:
+every service up and, in a 3- or 5-node cluster, its etcd member sees a leader and its Postgres
+replicates without falling far behind (`etcd-member` and `postgres-replication` in
+`anastroctl status`). With `[node.boot] secure_boot = true`, it must also have booted with Secure
+Boot on. A node that isn't healthy within 5 minutes reboots; after three tries, systemd-boot boots
+the version before.
+
+Each node keeps two versions: the one it runs and the one before.
+
+### Downgrades
+
+Releases of the same `epoch` can replace each other. A release with a higher
+epoch can't be undone: once a node has booted it and found it healthy, it reseals `/var` so that no
+release of an earlier epoch opens it. Raise `anastro.image.epoch` for a release, such as a security
+fix, that older ones must never replace.
+
+:::note[Not yet]
+Releases come from a URL you serve; there's no registry, release channel, or automatic upgrade
+window. `[upgrade]` in `anastro.toml` is accepted but not used.
+:::
+
+## Upgrade Postgres to a new major version
+
+An image that offers a new Postgres major ships both versions. The upgrade runs the new major
+beside the old one, replicates into it, and moves writes over in a short cutover; the API stays up,
+and requests during the cutover wait rather than fail.
+
+```sh
+anastroctl postgres upgrade plan --to 18     # what would stop it
+anastroctl postgres upgrade start --to 18    # build the new major and replicate into it
+anastroctl postgres upgrade status           # tables copied, lag, row-count mismatches
+anastroctl postgres upgrade cutover          # move writes to the new major
+```
+
+After the cutover the old major follows the new one, so you can go back without losing anything
+written since:
+
+```sh
+anastroctl postgres upgrade rollback         # within postgres.upgrade.rollback_window
+anastroctl postgres upgrade finish           # drop the old major now
+anastroctl postgres upgrade abort            # before cutover: drop the new major
+```
+
+Each node finishes on its own once `rollback_window` (default `24h`) has passed since the cutover.
+Schema migrations are held back for the whole upgrade and run once it's over. If the new major
+doesn't catch up within 30 seconds at cutover, the old one takes writes again and you can retry.
+
+In a 3- or 5-node cluster, `anastroctl` runs each step on every node.
+
+:::note[Not yet]
+Single-node clusters upgrade from 17 to 18 fully. In a 3- or 5-node cluster, the new major isn't
+backed up until it takes writes, a restore can't go to a moment before the cutover, and a failover
+during the upgrade isn't handled. A cluster created with `wal_level = replica` needs moving to
+`logical` first; `plan` says how. `postgres.upgrade.max_write_pause` and `auto_cutover` aren't used
+yet.
+:::
+
+## Next
+
+[Hosts](/operate/hosts/): drains, cordons and live moves.

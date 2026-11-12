@@ -1,0 +1,138 @@
+---
+title: Object storage
+description: Configure the buckets for backups and workspaces, test them, and move between stores.
+sidebar:
+  order: 6
+---
+
+Anastro keeps two kinds of data in object storage: Postgres **backups**, and machines'
+**workspaces** (every snapshot of their files). Each goes to a named store under
+`[storage.<name>]`. This page covers configuring stores, testing them, workspace garbage collection,
+and moving to another store.
+
+## Stores
+
+A feature names the store it uses: `backup.store` and `filesystem.store` (and
+`pidurable.payload_store`). Backups and workspaces must use different buckets, and no two stores may
+overlap; validation refuses either.
+
+| Provider | Fields | Use |
+|---|---|---|
+| `r2` | `account_id`, `bucket`, `prefix`, credentials, `temp_credentials` | Cloudflare R2 |
+| `s3` | `endpoint`, `region`, `bucket`, `prefix`, `path_style`, credentials, `sts_role_arn` | AWS S3 and S3-compatible stores (Garage, SeaweedFS, MinIO) |
+| `local` | `path`, under `/var/lib/anastro-objects/` | Single-node clusters only: a directory on the node's disk |
+
+A `prefix` ends with `/`. For `s3`, `endpoint` defaults to AWS's for `region` (default
+`us-east-1`), and `path_style` defaults to `true`.
+
+### R2
+
+```toml
+[storage.backups]
+provider          = "r2"
+account_id        = "a1b2c3d4e5f6"
+bucket            = "anastro-prod-backups"
+prefix            = "pg/"
+access_key_id     = "secret:storage/backups/access_key_id"
+secret_access_key = "secret:storage/backups/secret_access_key"
+
+[storage.workspaces]
+provider          = "r2"
+account_id        = "a1b2c3d4e5f6"
+bucket            = "anastro-prod-workspaces"
+access_key_id     = "secret:storage/workspaces/access_key_id"
+secret_access_key = "secret:storage/workspaces/secret_access_key"
+temp_credentials  = { api_token = "secret:storage/workspaces/cf_api_token", max_ttl = "1h" }
+```
+
+Make two buckets and three tokens:
+
+| Token | Permission | Secrets |
+|---|---|---|
+| Backups | Object read and write on the backups bucket | `storage/backups/access_key_id`, `secret_access_key` |
+| Workspaces | Object read, write and delete on the workspaces bucket | `storage/workspaces/access_key_id`, `secret_access_key` |
+| Minting | A Cloudflare API token that may create R2 temporary credentials for the workspaces bucket | `storage/workspaces/cf_api_token` |
+
+Optionally, add a bucket lock rule on the backups bucket so a compromised control plane can't
+delete recent backups.
+
+### S3
+
+A workspaces store on S3 needs `sts_role_arn`: hosts get read-only credentials for it through STS
+`AssumeRole`.
+
+```toml
+[storage.workspaces]
+provider          = "s3"
+endpoint          = "https://s3.example.com"
+bucket            = "anastro-workspaces"
+access_key_id     = "secret:storage/workspaces/access_key_id"
+secret_access_key = "secret:storage/workspaces/secret_access_key"
+sts_role_arn      = "arn:aws:iam::123456789012:role/anastro-workspaces-read"
+```
+
+### Who gets which credentials
+
+The store's own credentials never leave the control plane. Hosts read workspaces with temporary,
+read-only credentials scoped to one org's prefix and valid for about as long as their lease, and
+write each new pack through a presigned URL that can store only that one object. Hosts can never
+delete or overwrite anything; only garbage collection deletes. The backups store's credentials go
+only to the Postgres primary's archiving.
+
+## Test a store
+
+```sh
+anastroctl storage test backups
+anastroctl storage test workspaces -n cp2
+```
+
+From a node, with its credentials: put, get, range-get, list and delete a probe object, and check
+the store's clock is within 5 minutes of the node's. For the workspaces store it also mints hosts'
+credentials and a presigned upload, and proves neither can delete, overwrite, or read outside its
+org's prefix. Run it after setting the secrets and `anastroctl unseal`.
+
+## Workspace garbage collection
+
+The `schedd` leader collects unreferenced workspace data on `[filesystem.gc] schedule`:
+
+```toml
+[filesystem.gc]
+schedule         = "daily 04:30"   # UTC
+grace            = "24h"           # protects uploads not yet committed
+delete_after     = "7d"            # how long unreferenced data waits before it's deleted
+orphan_retention = "30d"           # snapshots orphaned by a restore stay adoptable this long
+```
+
+Data a deleted workspace held alone is gone within about `grace` + `delete_after` + a day. With
+backups on, `backup.policy.pitr_window` must be no longer than `delete_after`, so a restore never
+points at deleted data.
+
+```sh
+anastroctl fs status        # the last pass, and whether GC waits for a reindex
+anastroctl fs gc            # the last pass in full
+anastroctl fs gc --now      # run a pass now and wait for it
+```
+
+## Move to another store
+
+To move a single-node cluster's workspaces from a `local` store to R2, or between buckets:
+
+```sh
+anastroctl storage migrate workspaces --to workspaces-r2
+anastroctl apply
+anastroctl storage migrate workspaces --to workspaces-r2
+```
+
+Define `[storage.workspaces-r2]` first, and `unseal` its secrets. `migrate` copies every object on a
+node (for a `local` store, the node that holds it), checking each one's BLAKE3 hash and skipping
+objects the target already has. It then edits `anastro.toml`: the features that used the old store
+now name the new one, and the old store gets `read_only = true`. Apply, then run it again to copy
+what was written before the nodes switched. Snapshot IDs don't change.
+
+:::note[Not yet]
+Reporting storage use per org, and an alert for an unreachable store.
+:::
+
+## Next
+
+[Backups](/operate/backups/).

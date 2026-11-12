@@ -1,0 +1,194 @@
+---
+title: Machines
+description: Create machines, run commands and terminals in them, and use their snapshots, from the UI or anastroctl.
+sidebar:
+  order: 3
+---
+
+A **machine** is a sandbox where commands run: a Linux microVM on one of the cluster's worker hosts,
+with its own disk and its own **workspace** at `/workspace`. Threads create machines as they need
+them, and you can create and use them yourself, with or without a thread. This page covers both.
+
+A machine belongs to a project and has an owner (whoever created it, or the person whose thread
+did). It's attached to at most one thread at a time, so its files have a single writer.
+
+## What's kept where
+
+| Where | Kept | In snapshots |
+|---|---|---|
+| `/workspace` | Follows the machine to any host | Yes: rollback, fork and restore bring it back |
+| Everything else (`/root`, `/nix`, installed tools) | On the machine's own disk, on its host, across restarts and spin-downs | No |
+
+Commands run as root, in `/workspace`. Keep anything you'd want back after a rollback in the
+workspace. Some regenerable directories inside it, such as `node_modules/` and `target/`, are kept
+out of snapshots too ([Environments](/using/environments/#workspace-settings)).
+
+## Lifecycle
+
+| State | Meaning |
+|---|---|
+| `pending`, `starting` | Waiting for a host, then booting |
+| `running` | Holds CPU and memory on a host |
+| `stopped` | Holds nothing but its latest snapshot and its disk; costs only storage |
+| `failed` | Didn't start; it's retried, and **Resume** tries again at once |
+| `destroyed` | Gone; its files remain only in the snapshots that are still kept |
+
+A running machine with no command, terminal or service activity for 15 minutes (your operator can
+change this) is snapshotted and stopped. The next command or terminal resumes it, possibly on
+another host; the thread shows "resuming *name* on *host*…" while it starts.
+
+## Create a machine
+
+In the web UI, open **Machines** and pick **New machine**. You choose the project, a name, the
+environment (the base image, or a Nix flake), CPUs, memory, disk, environment variables, a snapshot
+to start from, and optionally a thread to attach it to.
+
+From the CLI, with the project's ID from `anastroctl project list`:
+
+```sh
+anastroctl machine create --project <project-id> --name scratch \
+  --cpus 2 --memory 4GiB --disk 20GiB --env NODE_ENV=development
+```
+
+| Option | Effect |
+|---|---|
+| `--nix <flake>` | Boot a Nix environment instead of the base image ([Environments](/using/environments/)) |
+| `--from <fs_id>` | Start from a snapshot of another machine instead of an empty workspace |
+| `--thread <thread>` | Attach it to a thread |
+| `--env KEY=VALUE` | Add a variable to every command and terminal (repeat for more) |
+
+A machine's resources and environment are fixed once it's created; to change them, create another
+machine `--from` its latest snapshot.
+
+## Find machines
+
+The **Machines** page lists every machine in your projects with its state, host, environment,
+attached thread, owner, creator, last activity and running time. Filter it by project, attached or
+not, state, creator (a thread, or created directly) and owner.
+
+```sh
+anastroctl machine list --project <project-id> --state running
+anastroctl machine list --unattached
+anastroctl machine get <machine>      # by ID or name: workspace, branch, latest snapshot
+```
+
+## Run a command
+
+```sh
+anastroctl bash <machine> "pnpm test"
+```
+
+The command runs as `bash -lc` in `/workspace`. A stopped machine is resumed first. Output streams
+as it comes, and `anastroctl` exits with the command's exit code. Afterwards the workspace is
+snapshotted, and the snapshots before and after (`fs_before`, `fs_after`) are printed on stderr.
+
+- `--no-commit` skips the snapshot; changes are picked up by the next one.
+- `--idempotency-key <key>`: retrying with the same key returns the first run's result and never
+  runs the command twice.
+
+To stop what's running, send a signal (2, SIGINT, by default):
+
+```sh
+anastroctl machine signal <machine> 9
+```
+
+## Open a terminal
+
+In the web UI, `⌘J` opens the terminal drawer under the conversation, on the thread's machine (a
+picker chooses when it has several). You can open several terminals, split them side by side or
+stacked (`⌘D`, `⌘⇧D`; Ctrl+Alt+D and Ctrl+Alt+Shift+D off a Mac), and select output to
+**Add to chat**. The right panel's **Terminal** tab has terminals of its own. Shells keep running
+when you hide the drawer, and end when you leave the thread or the machine stops.
+
+From the CLI, on a running machine:
+
+```sh
+anastroctl terminal <machine>
+```
+
+Terminals get the same environment variables and secrets as commands. Changes you make in a
+terminal are snapshotted once it has been quiet for 30 seconds, and when it closes. If the machine
+is attached to a thread, each change is recorded in the thread's log, so the agent sees it at its
+next step and rollbacks include it.
+
+## Snapshots and history
+
+Every command that changes files snapshots the workspace. You can also take one by hand, list them,
+and go back to one:
+
+```sh
+anastroctl machine checkpoint <machine>
+anastroctl machine history <machine> --limit 20     # newest first, with each fs_id
+anastroctl machine restore <machine> <fs_id>
+```
+
+A restore puts the machine on a new branch from that snapshot and boots it again; the branch it was
+on is kept, so you can restore forward too. If the machine is attached to a thread, the restore is
+recorded in the thread's log.
+
+Read snapshots without a machine running:
+
+```sh
+anastroctl fs diff <from-fs_id> [<to-fs_id>]     # to defaults to the machine's latest
+anastroctl fs diff <from-fs_id> --name-status    # paths only: A, D, M or R
+anastroctl fs ls <fs_id> src/
+anastroctl fs cat <fs_id> src/auth.ts
+```
+
+A machine keeps its last 50 snapshots and everything from the last 30 days, plus any snapshot a
+thread's log still points to. The **Machine** tab in the right panel shows recent snapshots; click
+one to see its diff.
+
+:::note[Not yet]
+Restoring a snapshot, taking a checkpoint and moving a machine from the web UI. Use `anastroctl`.
+:::
+
+## Attach and detach
+
+| Where | Attach | Detach |
+|---|---|---|
+| Thread header | **Attach**, then pick an unattached machine | The machine chip's menu → **Detach from thread** |
+| Machines page | **Pick a thread** on the machine's row | **Detach** |
+| CLI | `anastroctl machine attach <machine> --thread <thread>` | `anastroctl machine detach <machine>` |
+
+A detached machine keeps running until it spins down, and stays in the project for any thread to
+attach. A machine attached to another thread must be detached there first; a project owner can take
+it with `machine attach --force`. Attaching, detaching, spinning down, resuming and destroying a
+thread's machine all appear in that thread's log.
+
+The chip's menu also has **Show in panel**, **Open terminal**, and **Spin down** or **Resume**.
+
+## Files and diffs
+
+The right panel's **Files** tab shows the workspace at a snapshot: browse or search it, and see
+Markdown, CSV, HTML, images and PDFs rendered. `⌘P` opens a file by name and `⌘⇧F` searches inside
+files.
+
+Text files can be edited in place and saved with `⌘S` to the running machine, which takes a
+snapshot at once. If a command or terminal changed the file since you opened it, the save is
+refused and offers **Overwrite** or **Reload**.
+
+The **Diff** tab shows a turn's changes, or the workspace's between two snapshots. Pick lines with
+the gutter's **+** to comment on them; the comment goes into your message draft.
+
+:::note[Not yet]
+Creating, renaming or deleting files from the Files tab.
+:::
+
+## Spin down, resume, move or destroy
+
+```sh
+anastroctl machine spin-down <machine>   # snapshot and stop; resumes on next use
+anastroctl machine resume <machine>
+anastroctl machine move <machine> [<host>]
+anastroctl machine destroy <machine>     # its disk goes; its files stay only in kept snapshots
+```
+
+A move keeps the machine running and carries its memory, disk and workspace to the other host in one
+short pause. Without a host, it goes to any other host with room. Spin down, resume and destroy are
+in the UI as well.
+
+## Next
+
+- [Environments](/using/environments/): give machines the tools your project needs.
+- [Secrets](/using/secrets/) and [GitHub](/using/github/): what a machine gets from the project.

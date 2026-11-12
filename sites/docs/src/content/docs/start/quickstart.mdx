@@ -1,0 +1,206 @@
+---
+title: Quickstart
+description: Install a single-node Anastro cluster and start your first thread.
+sidebar:
+  order: 4
+---
+
+import { Steps } from "@astrojs/starlight/components";
+
+This guide installs Anastro on one machine that runs everything: the control plane, Postgres and
+the microVMs agents work in. It takes about an hour, most of it building the image. Check the
+[requirements](/start/requirements/) first.
+
+:::tip[Just want to look around?]
+Contributors can run a whole cluster in local VMs with one command. See
+[Local clusters](/contributing/local-clusters/).
+:::
+
+## 1. Build the tools
+
+<Steps>
+
+1. Clone the repository and enter its dev shell:
+
+   ```sh
+   git clone https://github.com/leftshiftlabs/anastro
+   cd anastro
+   nix develop
+   ```
+
+2. Build `anastroctl` and put it on your `PATH`:
+
+   ```sh
+   cargo install --path crates/anastroctl
+   ```
+
+3. Build the installer for your node's architecture. The ISO boots from a USB stick or a
+   server's virtual media; `installer` is a raw disk image for a USB stick.
+
+   ```sh
+   nix build .#nixosConfigurations.node-x86_64.config.system.build.iso
+   # or: node-aarch64, and .installer for the raw USB image
+   ```
+
+   The result is in `./result`. To sign the image for Secure Boot, see
+   [Build images](/operate/build-images/).
+
+</Steps>
+
+## 2. Write the cluster's config
+
+A cluster is described by a config repository: `anastro.toml`, one file per node under `nodes/`,
+and `secrets.age`, the encrypted secrets bundle. Start from the single-node example.
+
+<Steps>
+
+1. Copy the example into a new repository:
+
+   ```sh
+   cp -r examples/single-node ~/my-cluster
+   cd ~/my-cluster && git init
+   ```
+
+2. Create your operator key, which signs every config you apply, and your age identity, which
+   decrypts the secrets bundle. Both are kept in `~/.config/anastro/`.
+
+   ```sh
+   anastroctl operator-key id     # prints the key's public half
+   anastroctl secret identity     # prints your age recipient
+   ```
+
+3. In `anastro.toml`, set `cluster.operator_keys` to the operator key, `[secrets] recipients`
+   to your age recipient, and `[network.private] cidr` to the node's LAN.
+
+4. Generate the cluster's own secrets (database passwords, encryption keys, the recovery key)
+   into `secrets.age`, and check the repository:
+
+   ```sh
+   anastroctl secret init
+   anastroctl validate
+   ```
+
+</Steps>
+
+Keep `~/.config/anastro/` safe and backed up: the operator key controls the cluster, and the age
+identity is the only way to open `secrets.age`.
+
+## 3. Install the node
+
+<Steps>
+
+1. Boot the node from the installer. It starts in **maintenance mode** and prints a ticket, a
+   line like `<endpoint id>@<address>`, on its console, with a QR code of it.
+
+2. Ask the node what it has. This lists its disks and network interfaces:
+
+   ```sh
+   anastroctl maintenance <ticket>
+   ```
+
+3. In `nodes/node1.toml`, set `install_disk` to the disk to install to, by its
+   `/dev/disk/by-id/…` path. To give the node a fixed address, add an interface; otherwise it
+   uses DHCP.
+
+   ```toml
+   [[node.network.interfaces]]
+   match     = { mac = "bc:24:11:00:00:01" }
+   dhcp      = false
+   addresses = ["10.10.0.11/24"]
+   gateway   = "10.10.0.1"
+   dns       = ["10.10.0.1"]
+   ```
+
+4. Hand the node its first config. It installs itself to `install_disk`, encrypts its data
+   partition with a key sealed to its TPM, and reboots into the installed system. Remove the
+   installer once it has.
+
+   ```sh
+   anastroctl apply -n node1 --maintenance <ticket>
+   ```
+
+</Steps>
+
+Anyone who can reach a node in maintenance mode can claim it this way, so keep new machines on a
+network you control until they're installed.
+
+## 4. Bring the cluster up
+
+<Steps>
+
+1. Tell `anastroctl` where the node is. `apply --maintenance` printed an entry for the node;
+   put it in `~/.config/anastro/config.toml`, which looks like this:
+
+   ```toml
+   current = "test"
+
+   [contexts.test]
+   nodes = [
+     { name = "node1", node_id = "<endpoint id>", addrs = ["10.10.0.11:7444"] },
+   ]
+   ```
+
+2. Send the node its secrets and wait until everything is running:
+
+   ```sh
+   anastroctl bootstrap
+   ```
+
+3. Check on it. `--as-operator` connects with your operator key, which every node trusts:
+
+   ```sh
+   anastroctl --as-operator status
+   ```
+
+</Steps>
+
+## 5. Sign in and start a thread
+
+The first person to sign in becomes the cluster's admin. The cluster makes the device named in
+its bootstrap-admin file the first admin, then ignores the file.
+
+:::caution[Not yet]
+An installed node has no supported way to write that file yet: nodes have no shell, and no
+command sets it. The [local VM clusters](/contributing/local-clusters/) set it for you. Until
+there is a command for it, an installed cluster can't get its first user.
+:::
+
+Once your device is an admin:
+
+<Steps>
+
+1. Open the web UI, already signed in as your device:
+
+   ```sh
+   anastroctl ui
+   ```
+
+   In **Settings**, add a passkey so you can sign in from a browser without the CLI.
+
+2. Link a model account to your org. A ChatGPT plan links with a one-time code; OpenAI and
+   Anthropic API keys are read from a prompt:
+
+   ```sh
+   anastroctl inference add codex
+   ```
+
+3. Create a project and start a thread, from the UI or the CLI:
+
+   ```sh
+   anastroctl project create demo
+   anastroctl project list                       # its ID
+   anastroctl thread create --project <project id> "Write a hello world web server in Go and run it"
+   ```
+
+   The agent creates a machine, works in it, and asks before running commands in supervised
+   mode. Follow along in the UI.
+
+</Steps>
+
+## Next steps
+
+- [Threads](/using/threads/): steering, approvals, rollback and forks.
+- [Machines](/using/machines/) and [environments](/using/environments/): give machines the tools
+  your project needs.
+- [Backups](/operate/backups/): turn them on before you keep anything important.
+- [Overview](/operate/overview/): grow to three nodes for high availability.

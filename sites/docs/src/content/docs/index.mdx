@@ -1,0 +1,56 @@
+---
+title: What is Anastro?
+description: Anastro runs coding agents on hardware you own, with durable threads, microVM machines and snapshotted workspaces.
+---
+
+import { Card, CardGrid, LinkCard } from "@astrojs/starlight/components";
+
+Anastro is a self-hosted platform for coding agents. You install it on one machine or three,
+and it gives your team a web UI and a CLI where agents work in **threads**: conversations that
+create and drive **machines**, isolated microVMs with their own files. Every command an agent
+runs is followed by a snapshot of the machine's workspace, so you can roll a thread back, and
+its files with it, to any earlier step.
+
+The cluster runs itself. Each node boots an immutable, signed OS image with Postgres, the
+scheduler and the agent runtime built in. You describe the cluster in a TOML file kept in git,
+sign it, and apply it. There is no SSH and nothing to install on the box.
+
+## What you get
+
+<CardGrid>
+  <Card title="Threads you can steer and rewind" icon="random">
+    Talk to the agent while it works. Approve risky commands, interrupt a long one, roll the
+    conversation back to any turn, or fork it to try another approach.
+  </Card>
+  <Card title="Machines that keep their state" icon="laptop">
+    Each machine is a Cloud Hypervisor microVM with its own workspace. Idle machines stop to free
+    their compute and resume where they left off, on any host.
+  </Card>
+  <Card title="A cluster that runs itself" icon="setting">
+    Built-in Postgres with automatic failover on three nodes, backups to S3 or R2, signed rolling
+    upgrades that roll back on their own, and live moves that keep machines running.
+  </Card>
+  <Card title="Credentials that stay put" icon="seti:lock">
+    Model subscriptions and API keys, GitHub access and 1Password secrets are linked once on the
+    control plane. Machines get short-lived, scoped tokens; the model never sees your secrets.
+  </Card>
+</CardGrid>
+
+## Who it's for
+
+Anastro is for teams that want agents working on their code without handing that code, or the
+credentials around it, to someone else's cloud. It suits a single server under a desk as well as
+a three-node cluster in a rack.
+
+:::caution[Early software]
+Anastro is under active development and has no published releases yet. You build the node image
+from source with Nix. Expect rough edges, and read [Requirements](/start/requirements/) before
+you start.
+:::
+
+## Next steps
+
+<CardGrid>
+  <LinkCard title="How it works" href="/start/how-it-works/" description="Threads, machines, workspaces and the cluster in five minutes." />
+  <LinkCard title="Quickstart" href="/start/quickstart/" description="Install a single-node cluster and run your first thread." />
+</CardGrid>

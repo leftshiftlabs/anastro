@@ -1,0 +1,155 @@
+---
+title: Secrets
+description: Give machines secrets from 1Password, approve their use, and let agents save new secrets without the model seeing them.
+sidebar:
+  order: 9
+---
+
+Project secrets (API keys, `.env` files) come from **1Password**. Your repository declares what it
+needs in `.dwfs.toml`, the project binds each name to a 1Password item, and machines get the values
+each time they start. Values are scrubbed from command output before the agent, the log or the UI
+see them, and they're never in a snapshot.
+
+## Connect 1Password
+
+An org owner or admin connects a 1Password **service account**, which can read only the vaults you
+give it. Service accounts can't read personal vaults, so make a vault for Anastro and put in it what
+agents may use.
+
+```sh
+op service-account create "Anastro acme" --vault "Anastro acme:read_items,write_items" \
+  | anastroctl secrets connect-1password --vault "Anastro acme" --write-vault "Anastro acme"
+```
+
+Piping the token keeps it off your screen; without a pipe, `connect-1password` prompts for it.
+`write_items` and `--write-vault` are only needed if agents may [save secrets](#agents-saving-secrets).
+
+| Option | Effect |
+|---|---|
+| `--vault` | The vaults the org may use (repeat); default: every vault the token sees |
+| `--write-vault` | Where agents save new secrets |
+| `--personal` | A connection only for your own threads and machines, instead of the org's |
+
+```sh
+anastroctl secrets connections
+anastroctl secrets connection <id> --vault "Anastro acme" --write-vault "Anastro acme"
+anastroctl secrets disconnect <id>     # its bindings go, and machines lose those secrets
+```
+
+:::note[Not yet]
+Connecting 1Password in the web UI, and reminders before a service account token expires.
+:::
+
+## Declare what the code needs
+
+In `.dwfs.toml` at the workspace root:
+
+```toml
+[[secret]]
+name = "STRIPE_KEY"     # an environment variable with this name
+env  = "STRIPE_KEY"
+
+[[secret]]
+name = "app-env"
+path = ".env"           # a file in the workspace, never snapshotted
+mode = "0600"
+```
+
+## Bind secrets to a project
+
+A project owner binds each name to a field of a 1Password item. Browse names and references (never
+values) to find it:
+
+```sh
+anastroctl secrets items <connection> "Anastro acme"
+anastroctl secrets fields <connection> "Anastro acme" "Stripe test"
+anastroctl secrets bind api STRIPE_KEY "op://Anastro acme/Stripe test/credential" --approval first-use
+anastroctl secrets list api       # bindings, when each was last read, and names still unbound
+anastroctl secrets unbind api STRIPE_KEY
+```
+
+`secrets list` and **Settings → Secrets** also show names a machine asked for that nothing is bound
+to ("this project needs …"). A machine also gets every binding in its project that its
+`.dwfs.toml` doesn't declare, as an environment variable of that name.
+
+| `--approval` | A project editor approves |
+|---|---|
+| `none` (default) | Never |
+| `first-use` | The first time each machine needs it |
+| `every-use` | Each time a machine boots and needs it |
+
+## Approve a machine's use
+
+Machines waiting for approval show in **Settings → Secrets**, with **Approve** and **Deny**. From
+the CLI:
+
+```sh
+anastroctl secrets approvals api
+anastroctl secrets approve api <approval>
+anastroctl secrets approve api <approval> --deny
+```
+
+Only people with the editor role can approve; an agent never can.
+
+## How secrets reach a machine
+
+- Each time a machine starts, its host asks the control plane for the machine's secrets, as the
+  person the machine acts for. 1Password is read once per boot; changes to bindings, approvals or
+  membership are picked up within about 30 seconds.
+- **Env secrets** are added to every command and terminal the machine runs. They aren't written to
+  any file.
+- **File secrets** are written into the workspace with their mode, kept out of snapshots, and
+  removed when the machine stops.
+- A value you rotate in 1Password reaches a machine at its next start. A machine whose person loses
+  access to the project loses its secrets at the next check.
+
+### Output scrubbing
+
+Before command output reaches the agent, the thread's log or the UI, every secret value is replaced
+with `[secret:NAME]`, including its base64 and URL-encoded forms and each line of a multi-line value.
+Terminal output is scrubbed as it streams, so a value split across two reads can slip through
+there. Values shorter than 6 characters aren't scrubbed.
+
+## Agents saving secrets
+
+Agents sometimes create secrets, such as a restricted API key. `anastro-secret`, in every machine,
+saves one to the org's write vault without the value appearing in any output:
+
+```sh
+stripe api_keys create --restricted ... --format json | jq -r .secret \
+  | anastro-secret save STRIPE_RESTRICTED_KEY --kind api-credential --host api.stripe.com --bind
+# saved STRIPE_RESTRICTED_KEY → op://Anastro acme/api · STRIPE_RESTRICTED_KEY/credential (pending approval)
+```
+
+| Option | Effect |
+|---|---|
+| `--kind` | `api-credential`, `password`, `secure-note` or `document` |
+| `--host` | The host the secret is for, shown to the approver |
+| `--bind` | Also bind the name in the project, so later machines get it |
+| `--replace` | Replace an item an earlier save created for this project; always needs approval |
+| `--from-file`, `--from-env` | Read the value from a file or a variable instead of stdin |
+
+The value is scrubbed from the machine's output from that moment. The new item is titled
+`<project> · <NAME>` and tagged with the project, machine and thread.
+
+Whether agents may save, and whether each save needs approval (the default), is a project setting:
+
+```sh
+anastroctl secrets settings api --allow-save true --save-approval always
+anastroctl secrets saves api                       # name, kind, host, vault, command; never the value
+anastroctl secrets approve-save api <save>
+anastroctl secrets approve-save api <save> --name STRIPE_KEY_RO --vault "Anastro acme"
+anastroctl secrets approve-save api <save> --reject
+```
+
+Rolling a thread back doesn't delete what it saved.
+
+:::note[Not yet]
+Approving saves in the web UI, and a `secret_save` tool for the agent: it uses `anastro-secret` in
+a command.
+:::
+
+## Next
+
+- [MCP servers](/using/mcp/): tools from Linear, Sentry and other services.
+- The full design: [Secrets come from 1Password](https://github.com/leftshiftlabs/anastro/blob/main/docs/spec.md#194-secrets-come-from-1password) in the spec.

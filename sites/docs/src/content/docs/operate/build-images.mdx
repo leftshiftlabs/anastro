@@ -1,0 +1,137 @@
+---
+title: Build images
+description: Build the installer, a release for upgrades, and the Secure Boot keys they're signed with.
+sidebar:
+  order: 2
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+There are no published images: you build the installer and every release from the Anastro
+repository with Nix, and sign releases with your operator key. This page covers what to build, how
+to sign it for Secure Boot, and what to keep safe.
+
+You need Nix with flakes and a Linux builder for the node's architecture (see
+[requirements](/start/requirements/)). The image is the same for every node of every cluster: it
+carries no config.
+
+## What you can build
+
+Each output is `nixosConfigurations.node-<arch>.config.system.build.<output>`, with `<arch>` either
+`x86_64` or `aarch64`.
+
+| Output | Gives | Use |
+|---|---|---|
+| `installer` | `anastro-installer.raw`, a disk image | Write it to a USB stick and boot the node from it |
+| `iso` | `anastro-installer_<version>.iso`, a hybrid ISO | BMC virtual media (iDRAC, iLO), or a USB stick |
+| `release` | A directory: the UKI, the store and hash images, `SHA256SUMS` | [Upgrading](/operate/upgrades/) installed nodes |
+| `image` | The installed disk image itself | VMs and tests |
+
+```sh
+nix build .#nixosConfigurations.node-x86_64.config.system.build.installer
+```
+
+The installer boots into maintenance mode, and installs itself to the disk the node's config names
+(see [install nodes](/operate/install-nodes/)). The ISO is the same installer for servers that
+present virtual media as a CD-ROM; it boots from a USB stick too.
+
+Write the raw installer to a stick, replacing `/dev/sdX` with the stick (this erases it):
+
+```sh
+sudo dd if=result/anastro-installer.raw of=/dev/sdX bs=4M conv=fsync
+```
+
+## Set the version, epoch and keys
+
+The flake's node configurations build version `1` without Secure Boot. To build with your own
+settings, extend the configuration from a small file kept outside the repository:
+
+```nix
+# node-image.nix
+{ arch ? "x86_64", version, keys ? null }:
+let
+  anastro = builtins.getFlake "git+file:///path/to/anastro";
+  node = anastro.nixosConfigurations."node-${arch}".extendModules {
+    modules = [ { anastro.image = { inherit version; secureBoot.keys = keys; }; } ];
+  };
+in
+node.config.system.build
+```
+
+```sh
+nix build --impure -f node-image.nix --argstr version 2 --arg keys /secure/anastro-keys installer
+nix build --impure -f node-image.nix --argstr version 2 --arg keys /secure/anastro-keys release
+```
+
+`git+file:` builds what's committed in your clone. The options under `anastro.image`:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `version` | `"1"` | The image's version: in the UKI's name and the partition labels, and what `anastroctl upgrade --version` names |
+| `epoch` | `1` | Raise it for a release that older ones must never replace, such as a security fix |
+| `secureBoot.keys` | none | A keys directory, below |
+| `secureBoot.enroll` | `"if-safe"` | When systemd-boot enrolls the keys: `off`, `manual`, `if-safe` or `force` |
+| `slotSize` | `"3G"` | Size of each of the two OS slots |
+
+## Secure Boot keys
+
+Secure Boot is optional, and recommended: with it, a node's data partition opens only when the
+firmware booted an image signed with your keys.
+
+<Steps>
+
+1. Make the keys, on Linux:
+
+   ```sh
+   nix run .#secureboot-keys -- /secure/anastro-keys
+   ```
+
+   This writes a PK, KEK and db (keys and certificates), the signed EFI variables that enroll them
+   (`PK.auth`, `KEK.auth`, `db.auth`), and the PCR signing key pair
+   (`tpm2-pcr-private-key.pem`, `tpm2-pcr-public-key.pem`).
+
+2. Build the installer and every release with `secureBoot.keys` set to that directory.
+
+3. On each node, put the firmware's Secure Boot into setup mode, boot the installer, and pick the
+   enroll entry in systemd-boot's menu (hold a key while it starts to see the menu). In a VM whose
+   firmware is in setup mode, systemd-boot enrolls the keys on its own and reboots.
+
+4. Set `secure_boot = true` under `[node.boot]` in the node's file. The node then reports
+   `secure-boot` failing unless the firmware booted it with Secure Boot on, so a release that boots
+   without it is never kept.
+
+</Steps>
+
+:::danger[Keep the keys and use the same ones forever]
+- Every release must be signed with the same keys as the installer. A node's data partition opens
+  only for images whose PCR key it was sealed to, and **the PCR key can't be rotated**. A release
+  signed with other keys fails to open it and the node falls back to the version before.
+- `db.key` and `tpm2-pcr-private-key.pem` are copied into the Nix store of the machine that builds
+  the image. Build on a machine kept for it. `PK.key` and `KEK.key` aren't needed to build; keep
+  them offline.
+:::
+
+Without keys, the data partition is sealed to the TPM's Secure Boot state alone (PCR 7).
+
+## Releases
+
+A release is what [`anastroctl upgrade`](/operate/upgrades/) installs on running nodes. Build it with
+a later `version` than the nodes run, then sign it with the operator key that's in
+`cluster.operator_keys`:
+
+```sh
+nix build --impure -f node-image.nix --argstr version 2 --arg keys /secure/anastro-keys release
+cp -rL result release-2 && chmod -R u+w release-2
+anastroctl release sign release-2
+```
+
+`release sign` writes `SHA256SUMS.sig` beside `SHA256SUMS`. Nodes take only a release whose
+signature is by one of their operator keys and whose files match the sums.
+
+:::note[Not yet]
+Releases aren't published to a registry or signed in CI. You build and sign each one yourself.
+:::
+
+## Next
+
+[Write the config repo](/operate/config-repo/), then [install nodes](/operate/install-nodes/).

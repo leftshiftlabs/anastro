@@ -1,0 +1,281 @@
+---
+title: Threads
+description: Start a thread, approve and steer its work, and roll it back or fork it with its machines.
+sidebar:
+  order: 2
+---
+
+import { Steps } from "@astrojs/starlight/components";
+
+A **thread** is a conversation with an agent in a project. It starts with no compute: when it needs
+somewhere to work, the agent creates a [machine](/using/machines/) or attaches one. Everyone in the
+project sees the thread; it acts as the person who started it.
+
+Viewers can read threads. Editors can do everything on this page, and project owners can also add
+"always allow" rules.
+
+## Start a thread
+
+In the web UI, press `⌘⇧O` (or **New thread** on a project's row) and write the first message.
+The composer's footer picks the model (`⌘⇧M`), the effort (`⌘⇧E`) and the access mode (`⌘⇧A`). You
+can attach images and text files by picker, paste or drop: up to 10 per message, images up to 5 MiB,
+text files up to 512 KiB.
+
+From the CLI, with the project's ID from `anastroctl project list`:
+
+```sh
+anastroctl thread create --project <project-id> --title "Fix flaky auth test" \
+  "The auth test fails about one run in ten. Find out why and fix it."
+anastroctl thread show <thread>      # state, machines, tasks, and the log with entry IDs
+anastroctl thread wait <thread>      # until it's idle; fails if the run failed
+```
+
+`thread create` also takes `--model` and `--access supervised|full`.
+
+## What the agent can do
+
+| Tools | What they do |
+|---|---|
+| `machine_create`, `machine_list`, `machine_attach`, `machine_detach`, `machine_spin_down`, `machine_move`, `machine_destroy` | Create, find, take, let go of, stop, move and destroy machines |
+| `bash` | Run a command in a machine; each one that changes files is snapshotted |
+| `fs_checkpoint`, `fs_diff`, `fs_restore` | Snapshot a machine, compare snapshots, go back to one |
+| `user_ask` | Ask you questions and wait for the answers |
+| `todo_update` | Keep a task list |
+| `agent_spawn`, `agent_wait` and the other `agent_*` tools | Hand work to [sub-agents](#sub-agents) |
+| `pull_request_open`, `pull_request_link` | Open or link a pull request ([GitHub](/using/github/)) |
+| `project_notes` | Read the project's notes, when an editor allows it |
+| `mcp__<server>__<tool>` | Tools of the org's [MCP servers](/using/mcp/) |
+
+## Access modes
+
+| Mode | Behavior |
+|---|---|
+| **Supervised** | Asks before commands and machine changes: every `bash` command, destroying a machine, restoring a snapshot, opening a pull request and every MCP tool call waits for a person's approval, unless an allow rule covers it. |
+| **Full access** | Runs all of these without asking. |
+
+New threads start in the cluster's default mode (supervised unless your operator changed it), or the
+one you set in **Settings → Defaults**. Switch a thread at any time from the composer's footer or
+with:
+
+```sh
+anastroctl thread access <thread> full
+```
+
+The next tool call goes by the new mode. A call already waiting for approval still waits.
+
+## Approve or decline
+
+A call waiting for approval shows over the composer: the kind of request, what it would run, and
+**Decline** and **Approve**. Under **⋯**, **Always allow in this project** approves it and allows
+that exact command (or, for an MCP tool, that tool) in the project from then on. Only project owners
+can add these rules.
+
+If you send a message while an approval waits, the call is declined with your message as the reason,
+and the agent goes on with what you wrote.
+
+From the CLI, `thread show` lists pending approvals as `approval <id> <tool>: <summary>`:
+
+```sh
+anastroctl thread approve <thread> <approval>
+anastroctl thread approve <thread> <approval> --deny
+anastroctl thread approve <thread> <approval> --remember   # also always allow it
+```
+
+An agent can never approve its own calls.
+
+## Answer questions
+
+The agent can stop and ask you one to four questions, each with options, in either mode. They show
+over the composer one at a time: pick an option (`1` to `9`), or write your own answer, then
+**Submit answer**. **×** dismisses them, and the agent goes on with its best judgment.
+
+:::note[Not yet]
+`anastroctl` can't answer questions. Answer them in the web UI.
+:::
+
+## Steer the work
+
+You can keep writing while the agent works. What happens to your message depends on how you send it:
+
+| Mode | In the UI | What happens |
+|---|---|---|
+| Next round | `↵` | The message joins the work after the current tool calls finish. |
+| Interrupt | `⌥↵` | Running commands get SIGINT, then SIGKILL after 5 seconds. What they left on disk is snapshotted, then the agent reads your message. |
+| Queue | `⌘↵` | The message waits until the current work is done. |
+
+**Settings → Interface → Follow-ups** swaps what `↵` and `⌘↵` do. Queued messages wait over the
+composer, where you can edit, reorder, remove them, or send one now as a steer.
+
+```sh
+anastroctl thread send <thread> "Also check the login test"          # starts work, or queues
+anastroctl thread steer <thread> "Stop, use the staging DB" --mode interrupt
+anastroctl thread abort <thread>    # stop the work and withdraw what was queued
+anastroctl thread retry <thread>    # continue a run that ended without an answer
+```
+
+In the UI, the composer has a **Stop** button while the agent works, and **Resume thread** after a
+run that stopped or failed.
+
+## Task lists
+
+For work with several steps, the agent keeps a task list. It shows as "Tasks updated" rows in the
+log and as a badge over the composer (for example "Tasks 3/5"); `thread show` prints it too. There's
+no separate planning mode, and nothing waits for a plan to be approved.
+
+## Roll back a thread
+
+Rolling back rewinds the conversation **and** the files of every machine it used, to how they were
+at that point.
+
+<Steps>
+
+1. Hover an answer and pick **Roll back to here**, or on one of your messages pick
+   **Edit from here**, which also puts the message back in the composer to change and resend.
+
+2. Confirm. The thread's current work stops, and each machine is checkpointed first, so the rollback
+   itself can be undone.
+
+3. The abandoned turns collapse into a side branch under the log. **Roll forward to here** on one
+   of them goes back.
+
+</Steps>
+
+| Machine at that point | Now | After the rollback |
+|---|---|---|
+| Attached | Still attached | Its files go back to that point, on a new branch |
+| Attached | Detached and free | Attached again, with its files from that point |
+| Attached | Attached to another thread, or destroyed | A new machine is made from that point's files; the other thread's machine is untouched |
+| Didn't exist yet | Exists | Spun down and detached, not destroyed |
+
+A machine whose files go back boots again, so its `.dwfs.toml` rebuild hooks and services run
+([Environments](/using/environments/#workspace-settings)).
+
+From the CLI, take an entry ID from `thread show`:
+
+```sh
+anastroctl thread rollback <thread> <entry>
+anastroctl thread show <thread> --branch <branch>              # read a side branch
+anastroctl thread rollback <thread> <entry> --branch <branch>  # roll forward onto it
+```
+
+:::caution
+Rollback can't undo what left the cluster: a `git push`, a pull request, a saved secret, a call to
+another service. It doesn't warn you about these yet.
+:::
+
+## Fork a thread
+
+A fork is a new thread from this one's log up to an entry, acting as you. Each machine attached at
+that point is copied as it was then, stopped, and starts only when the fork uses it. The original
+thread and its machines are untouched.
+
+Pick **Fork from here** on any entry, or **Fork thread** in the title's menu to fork from the newest
+point. From the CLI:
+
+```sh
+anastroctl thread fork <thread> <entry> --title "Try the other approach"
+```
+
+## Side chats
+
+A side chat asks a question beside a thread without disturbing it. It forks the thread's context at
+its latest stable point, with stopped copies of its machines, and answers while the thread keeps
+working.
+
+- Send `/side <question>` or `/btw <question>` as the whole message, or pick **Side chat** under
+  **+** in the right panel.
+- It opens in a side chat tab, with **Open as a thread** and **Delete**. Closing a side chat you
+  never asked anything in deletes it.
+- The thread's header lists its side chats ("Side chats · 1 running").
+
+```sh
+anastroctl thread side <thread> "Which test runner does this repo use?"
+anastroctl thread side-chats <thread>
+```
+
+A side chat can't start side chats of its own, and a thread needs its first message before it can
+have one.
+
+:::note[Not yet]
+Bringing a side chat's answer back into its thread.
+:::
+
+## Clear or compact the context
+
+`/clear` starts the thread over without leaving it: your next message starts a fresh context. The
+thread keeps its title, machines, task list and log, and the log shows a **New session** divider.
+Until you send that message, **Keep the current session** undoes it. Rolling back to before the
+divider brings the old context back.
+
+```sh
+anastroctl thread clear <thread>
+anastroctl thread clear <thread> --undo
+```
+
+`/compact` instead summarizes the older part of the conversation to free the model's context. The
+ring by the send button shows how full the context is; once it's 75% full, a toggle there makes your
+next send compact first.
+
+## Sub-agents
+
+The agent can hand self-contained parts of its work to **sub-agents**: threads of their own, each in
+a fresh context with only its task, on any model your org's accounts serve. Several can work at once.
+
+- Each gets stopped copies of the parent's machines, so its changes don't reach the parent's files,
+  unless the parent lends it machines for the duration.
+- It has the parent's access mode. Its pending approvals also show over the parent's composer
+  ("Approval needed from …"); its questions are answered in the sub-agent.
+- Sub-agents appear as rows in the parent's log. Open one to read it, steer it or answer it.
+- At most three levels deep, and six at work per thread at once.
+
+## Organize your thread list
+
+Pins, settles, snoozes and unread marks are yours alone; nobody else sees them.
+
+| Action | Effect |
+|---|---|
+| Pin | Keeps it at the top, in the order you drag them into |
+| Settle | Out of the way until its next activity |
+| Snooze | Hidden until a time you pick, or until it needs you |
+| Mark unread | Shows it as new again |
+
+Use the buttons on a row's hover, its right-click menu, or pick several with `⌘`-click or
+`⇧`-click. Unpinned threads idle for 7 days settle on their own; change that in
+**Settings → Threads**.
+
+```sh
+anastroctl thread pin <thread>
+anastroctl thread settle <thread>
+anastroctl thread snooze <thread> 3h
+anastroctl thread wake <thread>
+```
+
+## Archive or delete a thread
+
+**Archive thread** (in the title's menu or the row's right-click menu) stops its work and takes it
+out of the list. **Settings → Archived threads** lists them to unarchive or delete. A thread that's
+working can't be archived from the menu.
+
+**Delete thread** removes it for good. Its attached machines are detached and keep running in the
+project, unless you switch on destroying them. Its side chats are deleted with it; threads forked
+from it keep working.
+
+```sh
+anastroctl thread archive <thread>
+anastroctl thread unarchive <thread>
+anastroctl thread delete <thread> --destroy-machines
+```
+
+## Take over a thread
+
+A thread and its machines act as the person who started it: their project access, git permissions
+and secrets. Another editor can take it over, and from then on it acts as them:
+
+```sh
+anastroctl thread takeover <thread>
+```
+
+## Next
+
+- [Machines](/using/machines/): what the agent works in, and how to use one yourself.
+- The design, in full: [Threads and machines](https://github.com/leftshiftlabs/anastro/blob/main/docs/spec.md#14-threads-and-machines) in the spec.

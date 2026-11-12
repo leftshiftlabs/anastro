@@ -1,0 +1,158 @@
+---
+title: Install nodes
+description: Boot nodes into maintenance mode, give each its first config, and bring up a 3-node cluster.
+sidebar:
+  order: 4
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+A new node boots the installer into **maintenance mode** and waits for its first config. This page
+covers maintenance mode, the two ways to hand a node its config, what the install does, and a
+3-node bootstrap. For a single node, the [quickstart](/start/quickstart/) walks through the same
+steps.
+
+## Maintenance mode
+
+A node is in maintenance mode when it boots from the installer, or after a
+[reset](/operate/recovery/#reset-a-node). It makes its key and prints its **ticket** on the console,
+as text and as a QR code:
+
+```text
+<endpoint id>@10.10.0.11:7444,…
+```
+
+The ticket is the node's endpoint ID and the addresses it can be reached at. Every interface uses
+DHCP until the node has a config. From your workstation, on a network that reaches those addresses
+over UDP 7444:
+
+```sh
+anastroctl maintenance <ticket>
+```
+
+It prints the node's endpoint ID, version, memory, whether it has `/dev/kvm` (needed for the
+`worker` role), its disks with their `/dev/disk/by-id/` names, and its interfaces with their MAC
+addresses: what you need for its node file.
+
+:::caution
+Anyone who can reach a node in maintenance mode can give it a first config, and so claim it. Keep
+new machines on a network you control until they're installed.
+:::
+
+## Give a node its first config
+
+The usual way, over the network:
+
+```sh
+anastroctl apply -n cp1 --maintenance <ticket>
+```
+
+The first config vouches for itself: it must list the operator key that signs it in
+`cluster.operator_keys`. The node checks it against its hardware first: the worker role needs
+`/dev/kvm`, and `max_memory` plus Postgres's share must leave 2 GiB for the OS. `apply` then reports
+the disk the node installed to, or why it couldn't, and prints the node's entry for your
+[client file](/operate/config-repo/#the-client-file). Add it there.
+
+### Without a network: an ANASTROCFG disk
+
+For a node you can't reach yet, sign its config into a file and attach it on a disk labeled
+`ANASTROCFG`:
+
+```sh
+anastroctl config sign -n cp1 -o config.json
+mkfs.vfat -n ANASTROCFG /dev/sdX        # a USB stick, or a small virtual disk
+# copy config.json to the root of that filesystem
+```
+
+A node in maintenance mode takes `config.json` from that disk and installs as above. A config
+signed this way isn't pinned to the node's key, so its peers won't send it secrets: finish with
+`anastroctl unseal -n cp1` once it's reachable, then a normal `anastroctl apply`. After a
+[reset](/operate/recovery/#reset-a-node) that kept its key, a node ignores `ANASTROCFG` disks.
+
+## What the install does
+
+Booted from the installer, a node that gets a config:
+
+1. Writes the image to `node.install_disk`: a boot partition, OS slot A, an empty slot B, and an
+   encrypted `/var` whose key is sealed to this machine's TPM.
+2. Stores its key and its config on `/var`, so the installed node keeps the endpoint ID from the
+   ticket.
+3. Makes the installed disk first in the firmware's boot order, and reboots into it.
+
+It refuses to install to the disk it booted from, or to a partition. An installed node never uses an
+installer left plugged in. Once running, it starts the services its config names; if the config
+needs secrets it doesn't have yet, it stays **sealed** (see [secrets](/operate/secrets/)).
+
+:::caution[The TPM holds the only key]
+`/var` has no recovery key. If the TPM won't unseal it (a new TPM, or a firmware or Secure Boot
+database update that changes what it measures), the node must be reinstalled and rejoin; its data
+comes back from its peers and backups. On a single node, that means a [restore](/operate/backups/).
+:::
+
+## Bootstrap a 3-node cluster
+
+<Steps>
+
+1. **Write the config repo** with three control-plane node files, each with a static address on
+   `network.private.cidr` (see [the config repo](/operate/config-repo/)). Put your
+   `anastroctl operator-key id` in `cluster.operator_keys` and your `anastroctl secret identity` in
+   `[secrets] recipients`.
+
+2. **Make the secrets bundle:**
+
+   ```sh
+   anastroctl secret init
+   anastroctl secret set storage/backups/access_key_id       # one per secret your config references
+   anastroctl validate
+   ```
+
+3. **Boot all three nodes** from the [installer](/operate/build-images/). For each, read its
+   ticket from the console and run:
+
+   ```sh
+   anastroctl maintenance <ticket>                # fill in install_disk and the interface's mac
+   anastroctl apply -n cp1 --maintenance <ticket>
+   ```
+
+   Add each printed entry to your client file. Each node installs, reboots, and waits, sealed.
+
+4. **Bring the cluster up:**
+
+   ```sh
+   anastroctl bootstrap
+   ```
+
+   `bootstrap` sends every node the secrets its config needs, applies each node its config pinned
+   to the endpoints in your client file, and waits up to 15 minutes until no node reports a failing
+   check. etcd and Patroni form the cluster; one node becomes the Postgres primary.
+
+5. **Check it:**
+
+   ```sh
+   anastroctl status --as-operator
+   anastroctl postgres status --as-operator
+   ```
+
+</Steps>
+
+A 5-node cluster is the same with five node files. To add worker-only nodes, see
+[hosts](/operate/hosts/#add-a-worker-only-node).
+
+## The first admin
+
+`bootstrap` creates no user. Until someone is signed in, use your operator key with
+`--as-operator`: nodes admit it as an admin on every node's API (health, status, logs, backups,
+Postgres, etcd, upgrades), and on the cluster API for listing, cordoning and draining hosts.
+
+:::caution[Current gap]
+The first web and CLI admin is the device whose endpoint ID (`anastroctl device id`) is in
+`/var/lib/anastro-bootstrap/admin` on a control-plane node. The image has no shell or SSH, so on
+installed hardware there's no supported way to write that file yet. Signing in a second device
+(`anastroctl login`) also needs an `https://` API endpoint, which you'd have to put in front of the
+cluster yourself (see [networking](/operate/networking/)).
+:::
+
+## Next
+
+- [Secrets](/operate/secrets/): what the bundle holds, and sealed nodes.
+- [Object storage](/operate/storage/) and [backups](/operate/backups/).
