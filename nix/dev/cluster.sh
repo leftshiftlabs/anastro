@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local VM cluster built from a config repo in nix/clusters/<name> (see README).
+# Local VM cluster built from a config repo in nix/clusters/<name> (see docs: sites/docs/src/content/docs/contributing/local-clusters.md).
 # VMs run in the background; state persists in .data/cluster until `destroy`.
 set -euo pipefail
 
