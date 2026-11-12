@@ -19,7 +19,8 @@ export type SettingsPath =
   | "/settings/members"
   | "/settings/inference"
   | "/settings/mcp"
-  | "/settings/secrets";
+  | "/settings/secrets"
+  | "/settings/github";
 
 export const SETTINGS_SECTION_LABELS: Record<SettingsPath, string> = {
   "/settings": "Account",
@@ -39,6 +40,7 @@ export const SETTINGS_SECTION_LABELS: Record<SettingsPath, string> = {
   "/settings/inference": "Inference",
   "/settings/mcp": "MCP servers",
   "/settings/secrets": "Secrets",
+  "/settings/github": "GitHub",
 };
 
 export type SettingsSearchItem = { id: string; title: string; to: SettingsPath; terms?: string[] };
@@ -86,6 +88,9 @@ export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
   { id: "members", title: "Members", to: "/settings/members", terms: ["invite", "roles", "people"] },
   { id: "inference", title: "Inference accounts", to: "/settings/inference", terms: ["openai", "anthropic", "codex", "api key", "models"] },
   { id: "mcp", title: "MCP servers", to: "/settings/mcp", terms: ["tools", "integrations"] },
+  { id: "github-app", title: "GitHub App", to: "/settings/github", terms: ["git", "installations", "install", "clone", "push"] },
+  { id: "github-repos", title: "Repositories", to: "/settings/github", terms: ["github", "git", "repos", "read-write", "project"] },
+  { id: "github-account", title: "Your GitHub account", to: "/settings/github", terms: ["link", "commits", "author"] },
   { id: "secrets", title: "Secrets", to: "/settings/secrets", terms: ["bindings", "approvals", "vault", "1password"] },
 ];
 

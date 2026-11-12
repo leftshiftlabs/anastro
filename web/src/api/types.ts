@@ -59,3 +59,7 @@ export type ReviewVerdict = S["ReviewVerdict"];
 export type TimelineItem = S["TimelineItem"];
 export type ChecksState = S["ChecksState"];
 export type MergeMethod = S["MergeMethod"];
+export type GithubApp = S["GithubApp"];
+export type GithubInstallation = S["GithubInstallation"];
+export type GithubUserLink = S["GithubUserLink"];
+export type ProjectRepo = S["ProjectRepo"];

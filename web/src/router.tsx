@@ -17,6 +17,7 @@ import { Home, NewThread, NewThreadLink } from "./routes/home";
 import { Machines, type MachinesSearch } from "./routes/machines";
 import { Enroll } from "./routes/enroll";
 import { Fleet } from "./routes/ops";
+import { GithubSettings, type GithubSearch } from "./routes/github";
 import { InferenceSettings } from "./routes/inference";
 import { McpSettings, type McpSearch } from "./routes/mcp";
 import { MemberSettings } from "./routes/members";
@@ -145,6 +146,17 @@ const settingsPages = [
   createRoute({ getParentRoute: () => settingsRoute, path: "/usage", component: UsageSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/about", component: AboutSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/secrets", component: SecretSettings }),
+  // Where GitHub sends the browser back to (§19.1): the manifest flow's and
+  // an account link's code, or an install's installation.
+  createRoute({
+    getParentRoute: () => settingsRoute,
+    path: "/github",
+    validateSearch: (s: Record<string, unknown>): GithubSearch => {
+      const str = (v: unknown) => (typeof v === "string" || typeof v === "number" ? String(v) : undefined);
+      return { code: str(s.code), state: str(s.state), installation_id: str(s.installation_id), setup_action: str(s.setup_action) };
+    },
+    component: GithubSettings,
+  }),
   // Where an MCP server's authorization comes back to (§19.9), with how it went.
   createRoute({
     getParentRoute: () => settingsRoute,

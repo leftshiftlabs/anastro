@@ -10,12 +10,29 @@ accounts, each project picks the repositories it uses, and machines get a token 
 at a time, minted when git asks and gone within the hour. No long-lived GitHub credential is ever in
 a machine.
 
-A cluster admin registers the app once ([Running a cluster](/operate/overview/)). Everything below
-is for org admins, project owners and everyone who works in threads.
+All of it is in the web UI under **Settings → GitHub**, and in `anastroctl github`.
+
+## Register the app
+
+A cluster admin does this once. In **Settings → GitHub**, **Create GitHub App** opens GitHub with
+the app filled in (contents and pull requests read and write; checks, statuses and metadata read).
+Name it, optionally pick the GitHub organization that owns it, confirm on GitHub, and you're sent
+back with the app registered. From a terminal:
+
+```sh
+anastroctl github app create [--github-org acme] [--administration]
+anastroctl github app status
+```
+
+An app you made by hand on GitHub works too: **Use an existing app** (or
+`anastroctl github app import`) takes its ID and private key, and for account links and webhooks
+its client ID, client secret and webhook secret. Give it the callback URL the dialog shows.
 
 ## Install the app for your org
 
-An org owner or admin runs:
+In **Settings → GitHub**, an org owner or admin clicks **Install on GitHub**, picks the organization
+or account and its repositories, and GitHub sends them back with the installation linked to the
+org. Or from a terminal:
 
 ```sh
 anastroctl github install
@@ -29,12 +46,15 @@ anastroctl github installations         # the org's installations
 anastroctl github unlink <installation> # the org's projects lose its repositories
 ```
 
-If your cluster has no public address, GitHub can't send you back: ask a cluster admin to link the
-installation by its ID with `anastroctl github link <installation>`.
+GitHub sends you back to the cluster's public address, or to the web UI when the app was created
+from it. When it can't (no public address, and the app was made with `anastroctl`), a cluster admin
+links the installation: **Settings → GitHub** lists installations no org has, each with a
+**Link to** button, or `anastroctl github link <installation>`.
 
 ## Give a project its repositories
 
-A project owner picks repositories from the org's installations, read-only or read-write:
+A project owner picks repositories from the org's installations, read-only or read-write, under
+**Repositories** in **Settings → GitHub**, or:
 
 ```sh
 anastroctl project repos api add acme/api --write
@@ -71,7 +91,7 @@ The `gh` CLI in machines.
 
 ## Link your GitHub account
 
-Linking is optional but recommended:
+Linking is optional but recommended. **Link GitHub account** in **Settings → GitHub**, or:
 
 ```sh
 anastroctl github user link      # opens GitHub in a browser on this computer
@@ -135,7 +155,7 @@ GitHub account is linked, otherwise the app's bot, where the project has the rep
 Editors can act; viewers can read.
 
 :::note[Not yet]
-Managing the app and installations in the web UI, pull request status pushed from GitHub's webhooks
+Pull request status pushed from GitHub's webhooks
 (the tabs read GitHub every minute while open), and inline review comments.
 :::
 

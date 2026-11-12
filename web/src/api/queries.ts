@@ -276,3 +276,38 @@ export const mcpToolsQuery = (org: string, id: string) =>
     retry: false,
     staleTime: 60_000,
   });
+
+// The GitHub App and its installations (§19.1). A 409 says there's no app
+// yet and a 503 that GitHub is off, so neither is retried.
+export const githubAppQuery = queryOptions({
+  queryKey: ["github", "app"],
+  queryFn: () => call(api.GET("/v1/integrations/github/app")),
+  retry: false,
+});
+
+export const githubUserQuery = queryOptions({
+  queryKey: ["github", "user"],
+  queryFn: () => call(api.GET("/v1/integrations/github/user")),
+  retry: false,
+});
+
+export const orgInstallationsQuery = (org: string) =>
+  queryOptions({
+    queryKey: ["github", "installations", org],
+    queryFn: () => call(api.GET("/v1/orgs/{org}/github/installations", { params: { path: { org } } })),
+    retry: false,
+  });
+
+/** Every installation, as GitHub reports them (cluster admins). */
+export const allInstallationsQuery = queryOptions({
+  queryKey: ["github", "installations", "all"],
+  queryFn: () => call(api.GET("/v1/integrations/github/installations")),
+  retry: false,
+});
+
+export const projectReposQuery = (project: string) =>
+  queryOptions({
+    queryKey: ["project", project, "repos"],
+    queryFn: () => call(api.GET("/v1/projects/{project}/repos", { params: { path: { project } } })),
+    retry: false,
+  });
