@@ -2,7 +2,7 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { OpConnection, ProjectSecrets, SecretSave } from "@/api/types";
 import { useUi } from "@/lib/store";
-import { acme, choose, fakeApi, ios, problem, renderApp, signedIn } from "@/test/fake-api";
+import { acme, api, type Call, choose, fakeApi, ios, problem, renderApp, signedIn } from "@/test/fake-api";
 
 beforeEach(() => useUi.setState({ org: "o2" }));
 afterEach(() => vi.unstubAllGlobals());
@@ -54,12 +54,18 @@ const save: SecretSave = {
   created_at: "2026-01-04T00:00:00Z",
 };
 
+/** ios-app (acme's) has the secrets; api-server, in your personal org, has none. */
+const forIos = <T,>(body: T, otherwise: unknown) => (_: Call, p: Record<string, string>) => (p.project === ios.id ? body : otherwise);
+
 const routes = {
   ...signedIn,
-  "GET /v1/orgs/:org/secrets/connections": [connection(), connection({ id: "c2", label: "Mine", user: "u1", status: "broken", status_detail: "invalid token", write_vault: null })],
-  "GET /v1/projects/:project/secrets": secrets,
+  "GET /v1/orgs/:org/secrets/connections": (_: Call, p: Record<string, string>) =>
+    p.org === acme.id
+      ? [connection(), connection({ id: "c2", label: "Mine", user: "u1", status: "broken", status_detail: "invalid token", write_vault: null })]
+      : [],
+  "GET /v1/projects/:project/secrets": forIos(secrets, { bindings: [], needed: [], settings: { allow_save: false, save_approval: "always" } }),
   "GET /v1/projects/:project/secret-approvals": [],
-  "GET /v1/projects/:project/secret-saves": [save],
+  "GET /v1/projects/:project/secret-saves": forIos([save], []),
 };
 
 test("lists the org's connections, the project's bindings and what agents saved", async () => {
@@ -76,6 +82,28 @@ test("lists the org's connections, the project's bindings and what agents saved"
   const card = await screen.findByTestId("save-WEBHOOK_SECRET");
   expect(card).toHaveTextContent("for api.stripe.com");
   expect(card).toHaveTextContent("stripe listen --print-secret");
+  // Projects of your other orgs too, by org.
+  const other = await screen.findByRole("region", { name: `frank / ${api.name}` });
+  expect(other).toHaveTextContent("Connect 1Password for frank to bind some.");
+});
+
+test("approves a save under another name and in another vault", async () => {
+  const fake = fakeApi({
+    ...routes,
+    "GET /v1/orgs/:org/secrets/connections": (_: Call, p: Record<string, string>) =>
+      p.org === acme.id ? [connection({ vaults: connection().vaults.map((v) => ({ ...v, enabled: true })) })] : [],
+    "POST /v1/projects/:project/secret-saves/:save": { ...save, status: "queued" },
+  });
+  renderApp("/settings/secrets");
+  const card = await screen.findByTestId("save-WEBHOOK_SECRET");
+  fireEvent.click(within(card).getByRole("button", { name: "Change" }));
+  fireEvent.change(await screen.findByRole("textbox", { name: "Name" }), { target: { value: "STRIPE_WEBHOOK_SECRET" } });
+  await choose("Vault", "Shared");
+  const dialog = screen.getByRole("dialog");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save to 1Password" }));
+  await waitFor(() =>
+    expect(fake.find("POST", `/v1/projects/${ios.id}/secret-saves/s1`)[0]?.body).toEqual({ approve: true, name: "STRIPE_WEBHOOK_SECRET", vault: "v2" }),
+  );
 });
 
 test("connects a service account, then picks its vaults and write vault", async () => {
@@ -139,7 +167,7 @@ test("approves an agent's save and turns saving off", async () => {
   const card = await screen.findByTestId("save-WEBHOOK_SECRET");
   fireEvent.click(within(card).getByRole("button", { name: "Save to 1Password" }));
   await waitFor(() => expect(fake.find("POST", `/v1/projects/${ios.id}/secret-saves/s1`)[0]?.body).toEqual({ approve: true }));
-  fireEvent.click(screen.getByRole("switch", { name: "Agents save secrets" }));
+  fireEvent.click(within(screen.getByRole("region", { name: ios.name })).getByRole("switch", { name: "Agents save secrets" }));
   await waitFor(() =>
     expect(fake.find("PUT", `/v1/projects/${ios.id}/secret-settings`)[0]?.body).toEqual({ allow_save: false, save_approval: "always" }),
   );

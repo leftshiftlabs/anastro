@@ -7,7 +7,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { KeyRound, Link2, Pencil, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
-import { opConnectionsQuery, opItemQuery, opItemsQuery, projectsQuery } from "@/api/queries";
+import { opConnectionsQuery, opItemQuery, opItemsQuery, orgsQuery, projectsQuery } from "@/api/queries";
 import type { BindingApproval, OpConnection, Org, Project, ProjectSecrets as Secrets, SecretSave } from "@/api/types";
 import { Confirm } from "@/components/confirm";
 import { Choice, CodeBox } from "@/components/page";
@@ -37,8 +37,14 @@ const NO_VAULT = "-";
 export function SecretSettings() {
   const { org } = useCurrent();
   const projects = useQuery(projectsQuery);
-  const inOrg = (projects.data ?? []).filter((p) => p.org_id === org?.id);
-  const connections = useQuery({ ...opConnectionsQuery(org?.id ?? ""), enabled: !!org });
+  const orgs = useQuery(orgsQuery).data ?? [];
+  // Every project you can see, the current org's first.
+  const shown = (projects.data ?? [])
+    .flatMap((p) => {
+      const o = orgs.find((o) => o.id === p.org_id);
+      return o ? [{ project: p, org: o }] : [];
+    })
+    .sort((a, b) => Number(b.org.id === org?.id) - Number(a.org.id === org?.id));
   return (
     <SettingsPage title="Secrets">
       {org ? (
@@ -56,12 +62,12 @@ export function SecretSettings() {
         <SettingsSection title="Projects">
           <SettingsEmpty>{errorMessage(projects.error)}</SettingsEmpty>
         </SettingsSection>
-      ) : inOrg.length === 0 ? (
+      ) : shown.length === 0 ? (
         <SettingsSection title="Projects">
           <SettingsEmpty>No projects yet.</SettingsEmpty>
         </SettingsSection>
       ) : (
-        org && inOrg.map((p) => <ProjectSecrets key={p.id} org={org} project={p} connections={connections.data ?? []} />)
+        shown.map(({ project, org: o }) => <ProjectSecrets key={project.id} org={o} project={project} current={o.id === org?.id} />)
       )}
     </SettingsPage>
   );
@@ -334,8 +340,9 @@ function VaultsDialog({ org, connection: c, onClose }: { org: Org; connection: O
   );
 }
 
-function ProjectSecrets({ org, project, connections }: { org: Org; project: Project; connections: OpConnection[] }) {
+function ProjectSecrets({ org, project, current }: { org: Org; project: Project; current: boolean }) {
   const qc = useQueryClient();
+  const connections = useQuery(opConnectionsQuery(org.id)).data ?? [];
   const path = { params: { path: { project: project.id } } };
   const [binding, setBinding] = useState<{ name: string; reference?: string; approval?: BindingApproval; connection?: string }>();
   const secrets = useQuery({ queryKey: ["project", project.id, "secrets"], queryFn: () => call(api.GET("/v1/projects/{project}/secrets", path)), retry: false });
@@ -360,7 +367,7 @@ function ProjectSecrets({ org, project, connections }: { org: Org; project: Proj
   return (
     <>
       <SettingsSection
-        title={project.name}
+        title={current ? project.name : `${org.name} / ${project.name}`}
         description={pending.length ? `${pending.length} waiting for approval` : undefined}
         headerAction={
           <Button size="xs" variant="outline" disabled={connections.length === 0} onClick={() => setBinding({ name: "" })}>
@@ -400,7 +407,9 @@ function ProjectSecrets({ org, project, connections }: { org: Org; project: Proj
           <>
             {secrets.data.bindings.length === 0 && secrets.data.needed.length === 0 && pending.length === 0 && (
               <SettingsEmpty>
-                {connections.length === 0 ? "No secrets bound. Connect 1Password above to bind some." : "No secrets bound or asked for."}
+                {connections.length === 0
+                  ? `No secrets bound. Connect 1Password${current ? " above" : ` for ${org.name}`} to bind some.`
+                  : "No secrets bound or asked for."}
               </SettingsEmpty>
             )}
             {secrets.data.bindings.map((b) => (
@@ -469,7 +478,7 @@ function ProjectSecrets({ org, project, connections }: { org: Org; project: Proj
             <SaveSettings project={project} secrets={secrets.data} />
           </>
         )}
-        <Saves project={project} />
+        <Saves project={project} connections={connections} />
       </SettingsSection>
       {binding && <BindDialog org={org} project={project} connections={connections} initial={binding} onClose={() => setBinding(undefined)} />}
     </>
@@ -519,8 +528,9 @@ const saveStatus: Record<SecretSave["status"], { label: string; tone: "warning" 
 };
 
 /** The approval cards for what agents saved: name, kind, destination and the command, never the value. */
-function Saves({ project }: { project: Project }) {
+function Saves({ project, connections }: { project: Project; connections: OpConnection[] }) {
   const qc = useQueryClient();
+  const [changing, setChanging] = useState<SecretSave>();
   const saves = useQuery({
     queryKey: ["project", project.id, "secret-saves"],
     queryFn: () => call(api.GET("/v1/projects/{project}/secret-saves", { params: { path: { project: project.id } } })),
@@ -534,7 +544,7 @@ function Saves({ project }: { project: Project }) {
   });
   // What's waiting, and the last few others, newest first.
   const shown = (saves.data ?? []).filter((s, i) => s.status === "pending_approval" || s.status === "failed" || i < 5);
-  return shown.map((s) => {
+  const rows = shown.map((s) => {
     const st = saveStatus[s.status];
     return (
       <SettingsRow
@@ -574,6 +584,9 @@ function Saves({ project }: { project: Project }) {
               <Button size="xs" variant="outline" disabled={decide.isPending} onClick={() => decide.mutate({ save: s.id, approve: false })}>
                 Reject
               </Button>
+              <Button size="xs" variant="outline" onClick={() => setChanging(s)}>
+                <Pencil /> Change
+              </Button>
               <Button size="xs" disabled={decide.isPending} onClick={() => decide.mutate({ save: s.id, approve: true })}>
                 Save to 1Password
               </Button>
@@ -583,6 +596,86 @@ function Saves({ project }: { project: Project }) {
       />
     );
   });
+  return (
+    <>
+      {rows}
+      {changing && (
+        <ChangeSaveDialog
+          project={project}
+          save={changing}
+          connection={connections.find((c) => c.id === changing.connection)}
+          onClose={() => setChanging(undefined)}
+        />
+      )}
+    </>
+  );
+}
+
+/** Approve a save under another name, or into another enabled vault of its connection. */
+function ChangeSaveDialog({ project, save: s, connection, onClose }: { project: Project; save: SecretSave; connection?: OpConnection; onClose(): void }) {
+  const qc = useQueryClient();
+  const vaults = connection?.vaults.filter((v) => v.enabled) ?? [];
+  const [name, setName] = useState(s.name);
+  const [vault, setVault] = useState(vaults.find((v) => v.name === s.vault || v.id === s.vault)?.id ?? s.vault);
+  const approve = useMutation({
+    mutationFn: () =>
+      call(
+        api.POST("/v1/projects/{project}/secret-saves/{save}", {
+          params: { path: { project: project.id, save: s.id } },
+          body: {
+            approve: true,
+            name: name.trim() !== s.name ? name.trim() : undefined,
+            vault: vaults.some((v) => v.id === vault && v.name !== s.vault && v.id !== s.vault) ? vault : undefined,
+          },
+        }),
+      ),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["project", project.id] });
+      onClose();
+    },
+  });
+  const valid = /^[A-Za-z_][A-Za-z0-9_]*$/.test(name.trim());
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogPopup className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>Save {s.name} as…</DialogTitle>
+          <DialogDescription>
+            The item is titled {project.name} · {name.trim() || s.name}
+            {s.bind ? ", and the project binds that name to it" : ""}.
+          </DialogDescription>
+        </DialogHeader>
+        <form
+          className="flex min-h-0 flex-col"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (valid) approve.mutate();
+          }}
+        >
+          <DialogPanel className="space-y-4">
+            <Field label="Name" hint="Letters, digits and _, as an environment variable.">
+              <Input aria-label="Name" font="mono" value={name} onChange={(e) => setName(e.target.value)} />
+            </Field>
+            {vaults.length > 1 && (
+              <Field label="Vault">
+                <Choice label="Vault" value={vault} onChange={setVault} options={vaults.map((v) => [v.id, v.name] as const)} />
+              </Field>
+            )}
+            <ErrorOrStepUp error={approve.error} retry={() => approve.mutate()} />
+          </DialogPanel>
+          <DialogFooter variant="bare">
+            <Button variant="ghost" onClick={onClose}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={approve.isPending || !valid}>
+              {approve.isPending && <Spinner />}
+              Save to 1Password
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogPopup>
+    </Dialog>
+  );
 }
 
 /** Bind a name to a field: pick a vault, an item and a field (names only), or paste an op:// reference. */
