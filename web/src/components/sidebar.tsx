@@ -83,6 +83,7 @@ import { Button } from "./ui/button";
 import { Menu, MenuItem, MenuItemDetail, MenuPopup, MenuSeparator, MenuTrigger } from "./ui/menu";
 import { Rows } from "./ui/skeleton";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
+import { Mark } from "@/components/mark";
 
 const row =
   "flex w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-2.5 text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
@@ -127,6 +128,7 @@ export function Sidebar() {
       {...workspaceArea("sidebar", 0)}
     >
       <div className="flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 px-3">
+        <Mark className="ml-1" />
         {orgs.length > 1 ? (
           <select
             aria-label="Org"
@@ -227,7 +229,7 @@ export function Sidebar() {
       <div className="space-y-0.5 border-t px-2 py-2">
         <UndoNotice />
         <Link to="/machines" className={cn(row, "h-8 text-sidebar-muted-foreground hover:text-foreground")} activeProps={{ className: "bg-sidebar-row-active text-foreground" }}>
-          <HexagonIcon className="size-4" /> Machines
+          <HexagonIcon className="size-4 text-machine" /> Machines
         </Link>
         <Link to="/fleet" className={cn(row, "h-8 text-sidebar-muted-foreground hover:text-foreground")} activeProps={{ className: "bg-sidebar-row-active text-foreground" }}>
           <ServerIcon className="size-4" /> Fleet
@@ -1045,7 +1047,7 @@ function Machines({ project }: { project: Project }) {
         {list.map((m) => (
           <li key={m.id}>
             <button type="button" onClick={() => inspect("machine", m.id)} className={cn(row, "h-8 text-foreground/75 hover:text-foreground")}>
-              <HexagonIcon className="size-4 shrink-0 text-sidebar-muted-foreground" />
+              <HexagonIcon className="size-4 shrink-0 text-machine" />
               <span className="min-w-0 flex-1 truncate font-mono text-xs">{m.name}</span>
               <MachineDot state={m.state} />
             </button>

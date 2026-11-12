@@ -5,7 +5,7 @@ import { useEffect, useSyncExternalStore } from "react";
 import { type AppearanceMode, useSettings } from "./settings";
 import { useUi } from "./store";
 
-export const DEFAULT_SANS_FONT_STACK = '-apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif';
+export const DEFAULT_SANS_FONT_STACK = '"Hanken Grotesk Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif';
 export const DEFAULT_CODE_FONT_STACK = 'ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace';
 
 function quoteFamily(name: string): string {

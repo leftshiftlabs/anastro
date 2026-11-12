@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { Mark } from "@/components/mark";
 
 // T3 Code's standalone pages (standalone-page.tsx): one glass card, centred.
 
@@ -14,13 +15,13 @@ export function StandaloneHeader({ title, description, context }: { title: React
   return (
     <div>
       <div className="flex items-baseline justify-between gap-3 text-muted-foreground">
-        <span className="flex items-center gap-2 text-base font-semibold tracking-tight text-foreground">
-          <span aria-hidden className="size-2.5 rounded-full bg-primary shadow-[0_0_12px] shadow-primary/60" />
+        <span className="flex items-center gap-2 font-display text-base font-bold text-foreground">
+          <Mark className="size-6" />
           Anastro
         </span>
         {context && <span className="text-xs">{context}</span>}
       </div>
-      <h1 className="mt-6 text-xl leading-tight font-semibold">{title}</h1>
+      <h1 className="mt-6 font-display text-xl leading-tight font-bold">{title}</h1>
       {description && <p className="mt-2 text-sm text-muted-foreground">{description}</p>}
     </div>
   );
