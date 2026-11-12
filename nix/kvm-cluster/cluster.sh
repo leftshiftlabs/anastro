@@ -66,18 +66,34 @@ ctl() {
 
 # The binaries and the UI the nodes run, each put in place by a rename, so a
 # running one keeps its own file.
+# With Bazel (bazelisk on PATH, docs/bazel.md) from its shared cache, else
+# with cargo zigbuild and pnpm.
 build_bin() {
-  local arch=$1 b zig=(cargo zigbuild)
+  local arch=$1 b zig=(cargo zigbuild) bin ui
   log "building anastrod and anastroctl for $arch-unknown-linux-musl"
-  command -v cargo-zigbuild >/dev/null || zig=(nix develop "$root" -c cargo zigbuild)
-  (cd "$root" && "${zig[@]}" -q -p anastrod -p anastroctl --target "$arch-unknown-linux-musl")
   mkdir -p "$share/bin"
-  for b in anastrod anastroctl; do
-    cp "$cargo_target/$arch-unknown-linux-musl/debug/$b" "$share/bin/.$b.new"
-    mv -f "$share/bin/.$b.new" "$share/bin/$b"
-  done
-  (cd "$root/web" && pnpm build >/dev/null)
-  rm -rf "$share/.ui.new" && cp -R "$root/web/dist" "$share/.ui.new"
+  if command -v bazelisk >/dev/null; then
+    local targets=(//crates/anastrod:anastrod //crates/anastroctl:anastroctl //web:dist)
+    (cd "$root" && bazelisk build --config="linux_$arch" --noshow_progress --ui_event_filters=-info "${targets[@]}") ||
+      die "bazel failed to build ${targets[*]}"
+    bin=$root/bazel-out/linux_${arch}_musl-fastbuild/bin
+    ui=$bin/web/dist
+    for b in anastrod anastroctl; do
+      cp "$bin/crates/$b/$b" "$share/bin/.$b.new"
+      chmod u+w "$share/bin/.$b.new"
+      mv -f "$share/bin/.$b.new" "$share/bin/$b"
+    done
+  else
+    command -v cargo-zigbuild >/dev/null || zig=(nix develop "$root" -c cargo zigbuild)
+    (cd "$root" && "${zig[@]}" -q -p anastrod -p anastroctl --target "$arch-unknown-linux-musl")
+    for b in anastrod anastroctl; do
+      cp "$cargo_target/$arch-unknown-linux-musl/debug/$b" "$share/bin/.$b.new"
+      mv -f "$share/bin/.$b.new" "$share/bin/$b"
+    done
+    (cd "$root/web" && pnpm build >/dev/null)
+    ui=$root/web/dist
+  fi
+  rm -rf "$share/.ui.new" && cp -R "$ui" "$share/.ui.new" && chmod -R u+w "$share/.ui.new"
   rm -rf "$share/ui" && mv "$share/.ui.new" "$share/ui"
   rm -rf "$share/.agents.new" && mkdir -p "$share/.agents.new"
   cp -R "$root/agents/package.json" "$root/agents/src" "$share/.agents.new/"

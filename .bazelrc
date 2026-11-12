@@ -31,11 +31,16 @@ build --@rules_rust//rust/settings:pipelined_compilation=True
 # The Linux nodes' binaries, static against musl, cross-compiled with zig's
 # C toolchain from any host (bazel/platforms): what `cargo zigbuild
 # --target <arch>-unknown-linux-musl` makes.
-# zig's linker brings musl's start files, so rustc leaves out its own.
+# zig's linker brings musl's start files, so rustc leaves out its own. The
+# outputs go to a directory named for the platform: by default it would be
+# the host's (darwin_arm64-fastbuild), and a host build and a node build
+# would keep replacing each other's files.
 common:linux_x86_64 --platforms=//bazel/platforms:linux_x86_64_musl
 common:linux_x86_64 --@rules_rust//rust/settings:extra_rustc_flag=-Clink-self-contained=no
+common:linux_x86_64 --experimental_platform_in_output_dir
 common:linux_aarch64 --platforms=//bazel/platforms:linux_aarch64_musl
 common:linux_aarch64 --@rules_rust//rust/settings:extra_rustc_flag=-Clink-self-contained=no
+common:linux_aarch64 --experimental_platform_in_output_dir
 
 # #[sqlx::test]s make a scratch database per test in the database the
 # caller names (the justfile exports the local one, `just db-up`).
