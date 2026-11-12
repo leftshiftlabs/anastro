@@ -2,24 +2,26 @@
 @import "@anastro/brand/tokens.css";
 
 @theme inline {
-  --color-paper: var(--an-paper);
+  --color-bg: var(--an-bg);
   --color-panel: var(--an-panel);
+  --color-raised: var(--an-raised);
   --color-ink: var(--an-ink);
-  --color-graphite: var(--an-graphite);
+  --color-muted: var(--an-muted);
   --color-rule: var(--an-rule);
-  --color-cobalt: var(--an-cobalt);
-  --color-signal: var(--an-signal);
-  --color-signal-ink: var(--an-signal-ink);
+  --color-agent: var(--an-agent);
+  --color-machine: var(--an-machine);
+  --color-on-agent: var(--an-on-agent);
   --font-sans: var(--an-font);
+  --font-display: var(--an-display);
   --font-mono: var(--an-mono);
 }
 
 :root {
-  color-scheme: light dark;
+  color-scheme: dark;
 }
 
 html {
-  background: var(--an-paper);
+  background: var(--an-bg);
   color: var(--an-ink);
   font-family: var(--an-font);
   font-size: 106.25%;
@@ -34,33 +36,70 @@ body {
 }
 
 ::selection {
-  background: var(--an-signal);
-  color: var(--an-signal-ink);
+  background: var(--an-agent);
+  color: var(--an-on-agent);
 }
 
 :focus-visible {
-  outline: 2px solid var(--an-cobalt);
+  outline: 2px solid var(--an-agent);
   outline-offset: 3px;
   border-radius: 4px;
 }
 
-/* The nameplate: Archivo at its widest, the way equipment carries its name. */
-.nameplate {
-  font-stretch: 125%;
-  font-weight: 640;
-  letter-spacing: -0.025em;
-  line-height: 0.98;
+.display {
+  font-family: var(--an-display);
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  line-height: 1.02;
   text-wrap: balance;
-}
-
-.wide {
-  font-stretch: 118%;
-  font-weight: 600;
-  letter-spacing: -0.012em;
 }
 
 .prose-measure {
   max-width: 62ch;
+}
+
+/* The hero's network: hyphae from agents (left) and machines (right) join across the
+   gap, work, and let go, on a slow loop. Each lane keeps its own timing. */
+.net .strand {
+  transition: stroke-opacity 0.6s;
+}
+.net .bridge {
+  stroke-dasharray: 80;
+  stroke-dashoffset: 80;
+  opacity: 0;
+  animation: join 12s cubic-bezier(0.3, 0.7, 0.2, 1) infinite;
+}
+.net .lane-1 .bridge { animation-delay: 0.6s; }
+.net .lane-2 .bridge { animation-delay: 4.6s; }
+.net .lane-3 .bridge { animation-delay: 8.2s; }
+.net .lane .strand {
+  stroke-opacity: 0.5;
+  animation: wake 12s ease-in-out infinite;
+}
+.net .lane-1 .strand { animation-delay: 0.6s; }
+.net .lane-2 .strand { animation-delay: 4.6s; }
+.net .lane-3 .strand { animation-delay: 8.2s; }
+.net .grow {
+  stroke-dasharray: var(--len);
+  stroke-dashoffset: var(--len);
+  animation: grow 1.8s cubic-bezier(0.3, 0.7, 0.2, 1) forwards;
+}
+
+@keyframes grow {
+  to { stroke-dashoffset: 0; }
+}
+@keyframes join {
+  0% { stroke-dashoffset: 80; opacity: 0; }
+  6% { opacity: 1; }
+  12% { stroke-dashoffset: 0; opacity: 1; }
+  52% { stroke-dashoffset: 0; opacity: 1; }
+  62% { stroke-dashoffset: 0; opacity: 0; }
+  100% { stroke-dashoffset: 80; opacity: 0; }
+}
+@keyframes wake {
+  0%, 4% { stroke-opacity: 0.5; }
+  12%, 52% { stroke-opacity: 1; }
+  62%, 100% { stroke-opacity: 0.5; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -68,6 +107,10 @@ body {
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+  .net .grow { stroke-dashoffset: 0; }
+  .net .lane-1 .bridge { animation: none; stroke-dashoffset: 0; opacity: 1; }
+  .net .lane-1 .strand { animation: none; stroke-opacity: 1; }
 }

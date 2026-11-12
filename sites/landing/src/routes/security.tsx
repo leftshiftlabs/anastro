@@ -60,10 +60,10 @@ function Security() {
   return (
     <>
       <section className="mx-auto max-w-6xl px-5 pt-10 pb-14 sm:px-8 lg:pt-16">
-        <h1 className="nameplate m-0 max-w-4xl text-[2.4rem] sm:text-6xl">
+        <h1 className="display m-0 max-w-4xl text-[2.4rem] sm:text-6xl">
           Security from the first boot
         </h1>
-        <p className="prose-measure mt-7 text-lg text-graphite">
+        <p className="prose-measure mt-7 text-lg text-muted">
           Anastro runs code written by models next to your source and credentials. Each layer below
           assumes the one above it could fail.
         </p>
@@ -75,10 +75,10 @@ function Security() {
             key={layer.title}
             className="grid gap-4 border-t border-rule py-10 md:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] md:gap-12"
           >
-            <h2 className="wide m-0 text-2xl">{layer.title}</h2>
+            <h2 className="display m-0 text-2xl">{layer.title}</h2>
             <ul className="m-0 grid list-none gap-4 p-0">
               {layer.points.map((point) => (
-                <li key={point} className="prose-measure text-graphite">
+                <li key={point} className="prose-measure text-muted">
                   {point}
                 </li>
               ))}
@@ -86,9 +86,9 @@ function Security() {
           </div>
         ))}
 
-        <div className="grid gap-4 rounded-xl border border-signal/70 bg-signal/10 px-6 py-6 md:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] md:gap-12">
-          <h2 className="wide m-0 text-xl">Where it stops today</h2>
-          <div className="text-graphite">
+        <div className="grid gap-4 rounded-xl border border-machine/60 bg-machine/10 px-6 py-6 md:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] md:gap-12">
+          <h2 className="display m-0 text-xl">Where it stops today</h2>
+          <div className="text-muted">
             <p className="prose-measure m-0">
               On a node that runs both the control plane and machines, a VM escape would reach the
               database and the cluster's keys. Use such nodes for trusted work and testing, and
@@ -97,7 +97,7 @@ function Security() {
             </p>
             <a
               href={`${docsUrl}/reference/security/`}
-              className="mt-4 inline-block text-cobalt underline underline-offset-4"
+              className="mt-4 inline-block text-agent underline underline-offset-4"
             >
               Read the full security model
             </a>

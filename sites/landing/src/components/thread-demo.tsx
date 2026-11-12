@@ -55,12 +55,12 @@ export function ThreadDemo() {
     <figure className="m-0">
       <div className="overflow-hidden rounded-xl border border-rule bg-panel shadow-[0_1px_0_var(--an-rule),0_24px_48px_-32px_rgb(23_35_58/0.45)]">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-rule px-4 py-3">
-          <span className="wide text-[0.95rem]">Fix the flaky auth test</span>
+          <span className="display text-[0.95rem]">Fix the flaky auth test</span>
           <span
-            className="inline-flex items-center gap-2 rounded-full border border-rule px-2.5 py-0.5 font-mono text-xs text-graphite"
+            className="inline-flex items-center gap-2 rounded-full border border-rule px-2.5 py-0.5 font-mono text-xs text-muted"
             aria-live="polite"
           >
-            <span className="size-1.5 rounded-full bg-[#2f9e6b]" aria-hidden />
+            <span className="size-1.5 rounded-full bg-agent" aria-hidden />
             auth-repro
             {snapshot ? <span className="text-ink">{snapshot}</span> : null}
           </span>
@@ -76,16 +76,16 @@ export function ThreadDemo() {
             />
           ))}
           {branch.length > 0 && (
-            <li className="mt-2 border-l-2 border-dashed border-signal pl-3">
+            <li className="mt-2 border-l-2 border-dashed border-machine pl-3">
               <div className="flex flex-wrap items-center justify-between gap-2 py-1">
-                <p className="m-0 text-sm text-graphite">
+                <p className="m-0 text-sm text-muted">
                   Rolled back to <span className="font-mono text-ink">{snapshot}</span>. These{" "}
                   {branch.length} steps stay on a side branch.
                 </p>
                 <button
                   type="button"
                   onClick={() => setRolledTo(null)}
-                  className="rounded-md border border-rule bg-panel px-2.5 py-1 text-sm hover:border-graphite"
+                  className="rounded-md border border-rule bg-panel px-2.5 py-1 text-sm hover:border-muted"
                 >
                   Roll forward
                 </button>
@@ -99,7 +99,7 @@ export function ThreadDemo() {
           )}
         </ol>
       </div>
-      <figcaption className="mt-3 text-sm text-graphite">
+      <figcaption className="mt-3 text-sm text-muted">
         Roll back to any step, and the machine's files go back with the conversation.
       </figcaption>
     </figure>
@@ -118,12 +118,12 @@ function Row({
   return (
     <li className="group grid grid-cols-[5.25rem_1fr] gap-3 py-2">
       <div className="flex flex-col items-start gap-1 pt-0.5">
-        <span className="text-xs text-graphite">{entry.kind === "you" ? "you" : "agent"}</span>
+        <span className="text-xs text-muted">{entry.kind === "you" ? "you" : "agent"}</span>
         {canRollBack && (
           <button
             type="button"
             onClick={onRollBack}
-            className="-ml-1 rounded px-1 text-left text-xs leading-tight text-cobalt transition-opacity hover:underline sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
+            className="-ml-1 rounded px-1 text-left text-xs leading-tight text-agent transition-opacity hover:underline sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
           >
             Roll back here
           </button>
@@ -131,11 +131,11 @@ function Row({
       </div>
       <div className="min-w-0">
         {entry.kind === "tool" ? (
-          <div className="rounded-md bg-paper px-2.5 py-1.5 font-mono text-[0.78rem] leading-relaxed">
+          <div className="rounded-md bg-bg px-2.5 py-1.5 font-mono text-[0.78rem] leading-relaxed">
             <div className="break-words">
-              <span className="text-graphite">{entry.tool}</span> {entry.command}
+              <span className="text-muted">{entry.tool}</span> {entry.command}
             </div>
-            <div className="flex flex-wrap justify-between gap-x-3 text-graphite">
+            <div className="flex flex-wrap justify-between gap-x-3 text-muted">
               <span>{entry.result}</span>
               <span>
                 snapshot <span className="text-ink">{entry.snapshot}</span>

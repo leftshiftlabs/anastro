@@ -1,4 +1,5 @@
 import { Link, createFileRoute } from "@tanstack/react-router";
+import { Network } from "../components/network";
 import { ThreadDemo } from "../components/thread-demo";
 import { docsUrl, githubUrl } from "../links";
 
@@ -62,40 +63,56 @@ const steps: { title: string; text: string; command: string }[] = [
 function Home() {
   return (
     <>
-      <section className="mx-auto grid max-w-6xl gap-12 px-5 pt-10 pb-20 sm:px-8 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-14 lg:pt-16">
-        <div className="lg:pt-6">
-          <h1 className="nameplate m-0 text-[2.6rem] sm:text-6xl lg:text-[4.1rem]">
-            Coding agents on hardware you own.
-          </h1>
-          <p className="prose-measure mt-7 text-lg text-graphite">
-            Anastro turns a server, or three, into a cluster where agents work in isolated microVMs.
-            Every command snapshots the files it touched, so you can rewind a thread and its
-            machines together.
+      <section className="mx-auto max-w-6xl px-5 pt-12 pb-16 sm:px-8 lg:pt-20">
+        <h1 className="display m-0 max-w-[15ch] text-[2.6rem] sm:text-6xl lg:text-7xl">
+          Agents reach the machines they need.
+        </h1>
+        <div className="mt-8 grid gap-8 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] lg:items-end">
+          <p className="prose-measure m-0 text-lg text-muted">
+            Anastro runs coding agents on hardware you own. A thread joins the microVMs it needs,
+            snapshots every step it takes in them, and lets go when the work is done.
           </p>
-          <div className="mt-9 flex flex-wrap gap-3">
+          <div className="flex flex-wrap gap-3 lg:justify-end">
             <a
               href={`${docsUrl}/start/quickstart/`}
-              className="rounded-lg bg-ink px-5 py-2.5 font-medium text-paper hover:opacity-90"
+              className="rounded-lg bg-ink px-5 py-2.5 font-medium text-bg hover:opacity-90"
             >
               Read the quickstart
             </a>
             <a
               href={githubUrl}
-              className="rounded-lg border border-rule px-5 py-2.5 font-medium hover:border-graphite"
+              className="rounded-lg border border-rule px-5 py-2.5 font-medium hover:border-muted"
             >
               View on GitHub
             </a>
           </div>
-          <p className="mt-6 text-sm text-graphite">
-            Early software: there are no releases yet, and you build the image from source.
-          </p>
         </div>
-        <ThreadDemo />
+        <div className="mt-14 -mx-5 sm:-mx-8">
+          <Network />
+        </div>
+        <p className="mt-10 text-sm text-muted">
+          Early software: there are no releases yet, and you build the image from source.
+        </p>
       </section>
 
-      <section className="border-t border-rule bg-panel/60">
+      <section className="border-t border-rule">
+        <div className="mx-auto grid max-w-6xl gap-12 px-5 py-20 sm:px-8 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-14">
+          <div>
+            <h2 className="display m-0 text-3xl sm:text-4xl">Rewind a thread, and its machines with it</h2>
+            <p className="prose-measure mt-5 text-muted">
+              After every command that changes files, Anastro snapshots the machine's workspace and
+              records it beside the step. Roll the conversation back to any step and each machine
+              goes back to its files as they were; the steps after stay on a side branch you can
+              return to. Fork instead to try another approach on copies.
+            </p>
+          </div>
+          <ThreadDemo />
+        </div>
+      </section>
+
+      <section className="border-t border-rule bg-panel">
         <div className="mx-auto max-w-6xl px-5 py-20 sm:px-8">
-          <h2 className="wide m-0 text-3xl">What you get</h2>
+          <h2 className="display m-0 text-3xl">What you get</h2>
           <dl className="m-0 mt-10 grid gap-x-12 md:grid-cols-2">
             {specs.map(([label, text]) => (
               <div
@@ -103,7 +120,7 @@ function Home() {
                 className="grid grid-cols-[7rem_1fr] gap-4 border-t border-rule py-5 sm:grid-cols-[8.5rem_1fr]"
               >
                 <dt className="font-medium">{label}</dt>
-                <dd className="m-0 text-graphite">{text}</dd>
+                <dd className="m-0 text-muted">{text}</dd>
               </div>
             ))}
           </dl>
@@ -111,19 +128,19 @@ function Home() {
       </section>
 
       <section className="mx-auto max-w-6xl px-5 py-20 sm:px-8">
-        <h2 className="wide m-0 text-3xl">No SSH, no packages, no snowflakes</h2>
-        <p className="prose-measure mt-4 text-graphite">
+        <h2 className="display m-0 text-3xl">No SSH, no packages, no snowflakes</h2>
+        <p className="prose-measure mt-4 text-muted">
           Nodes are appliances. You never log in to one: you change the config in git, sign it, and
           apply it, and the node does the rest.
         </p>
         <ol className="m-0 mt-12 grid list-none gap-10 p-0 md:grid-cols-3 md:gap-8">
           {steps.map((step, i) => (
             <li key={step.title} className="flex flex-col">
-              <span className="wide text-4xl text-graphite/60" aria-hidden>
+              <span className="display text-4xl text-muted/60" aria-hidden>
                 {i + 1}
               </span>
               <h3 className="mt-3 mb-0 text-lg font-semibold">{step.title}</h3>
-              <p className="mt-2 mb-4 text-graphite">{step.text}</p>
+              <p className="mt-2 mb-4 text-muted">{step.text}</p>
               <code className="mt-auto block overflow-x-auto rounded-md border border-rule bg-panel px-3 py-2 font-mono text-[0.78rem] whitespace-nowrap">
                 {step.command}
               </code>
@@ -133,18 +150,18 @@ function Home() {
         <p className="mt-12">
           <a
             href={`${docsUrl}/start/quickstart/`}
-            className="text-cobalt underline underline-offset-4"
+            className="text-agent underline underline-offset-4"
           >
             Follow the full quickstart
           </a>
         </p>
       </section>
 
-      <section className="bg-ink text-paper">
+      <section className="bg-panel text-ink">
         <div className="mx-auto grid max-w-6xl gap-8 px-5 py-20 sm:px-8 md:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
-          <h2 className="wide m-0 text-3xl">Made to run code you didn't write</h2>
+          <h2 className="display m-0 text-3xl">Made to run code you didn't write</h2>
           <div>
-            <p className="prose-measure m-0 text-paper/75">
+            <p className="prose-measure m-0 text-muted">
               Each node boots a signed, verified, read-only image and opens its disk only with the
               key its TPM holds. Configs and releases are signed by your operator key. Machines
               can't reach your network or each other, and get git tokens that expire within the
@@ -152,7 +169,7 @@ function Home() {
             </p>
             <Link
               to="/security"
-              className="mt-6 inline-block rounded-lg border border-paper/30 px-5 py-2.5 font-medium hover:border-paper/70"
+              className="mt-6 inline-block rounded-lg border border-rule px-5 py-2.5 font-medium hover:border-muted"
             >
               How Anastro is secured
             </Link>

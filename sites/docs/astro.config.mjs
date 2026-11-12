@@ -8,8 +8,8 @@ export default defineConfig({
     starlight({
       title: "Anastro",
       description:
-        "Run coding agents on hardware you own: durable threads, microVM machines and snapshotted workspaces on a self-managing cluster.",
-      logo: { src: "./src/assets/mark.svg" },
+        "Coding agents that reach the machines they need, on hardware you own: durable threads, microVM machines and snapshotted workspaces.",
+      logo: { light: "./src/assets/mark-ink.svg", dark: "./src/assets/mark.svg" },
       favicon: "/favicon.svg",
       social: [
         { icon: "github", label: "GitHub", href: "https://github.com/leftshiftlabs/anastro" },

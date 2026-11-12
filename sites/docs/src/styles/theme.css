@@ -1,65 +1,63 @@
 @import "@anastro/brand/tokens.css";
 
-/* Starlight's dark theme is :root, its light theme [data-theme="light"]. */
+/* Starlight's dark theme is :root, its light theme [data-theme="light"].
+   Accent is verdigris (agents); tips and notes use spore lilac (machines). */
 :root {
   --sl-font: var(--an-font);
   --sl-font-mono: var(--an-mono);
 
-  --sl-color-accent-low: #1b2c55;
-  --sl-color-accent: #5f86f0;
-  --sl-color-accent-high: #c9d6ff;
+  --sl-color-accent-low: #163a30;
+  --sl-color-accent: #52bb9c;
+  --sl-color-accent-high: #b9ecd9;
 
-  --sl-color-white: #f3f6fa;
-  --sl-color-gray-1: #dfe5ee;
-  --sl-color-gray-2: #b9c3d1;
-  --sl-color-gray-3: #8794a7;
-  --sl-color-gray-4: #556175;
-  --sl-color-gray-5: #2a3749;
-  --sl-color-gray-6: #162131;
-  --sl-color-black: #0f1724;
+  --sl-color-white: #f5efe4;
+  --sl-color-gray-1: #ede6da;
+  --sl-color-gray-2: #cfc6b6;
+  --sl-color-gray-3: #a49a8a;
+  --sl-color-gray-4: #6e6556;
+  --sl-color-gray-5: #3a3229;
+  --sl-color-gray-6: #241f19;
+  --sl-color-black: #1b1712;
 
-  /* Tips use the brand's cobalt rather than Starlight's purple. */
-  --sl-color-purple-low: #1b2c55;
-  --sl-color-purple: #86a8ff;
-  --sl-color-purple-high: #d6e0ff;
+  --sl-color-purple-low: #2e2545;
+  --sl-color-purple: #b59de8;
+  --sl-color-purple-high: #e3d8fa;
 }
 
 :root[data-theme="light"] {
-  --sl-color-accent-low: #d9e3fb;
-  --sl-color-accent: #2a56c6;
-  --sl-color-accent-high: #17306f;
+  --sl-color-accent-low: #d3efe5;
+  --sl-color-accent: #1d7f64;
+  --sl-color-accent-high: #0f4637;
 
-  --sl-color-white: #17233a;
-  --sl-color-gray-1: #243149;
-  --sl-color-gray-2: #39465c;
-  --sl-color-gray-3: #5b6779;
-  --sl-color-gray-4: #8b96a6;
-  --sl-color-gray-5: #cdd3db;
-  --sl-color-gray-6: #e5e9ee;
-  --sl-color-gray-7: #f3f5f8;
-  --sl-color-black: #ffffff;
+  --sl-color-white: #1b1712;
+  --sl-color-gray-1: #2a241d;
+  --sl-color-gray-2: #3f382e;
+  --sl-color-gray-3: #5f574b;
+  --sl-color-gray-4: #8d8577;
+  --sl-color-gray-5: #d6d1c7;
+  --sl-color-gray-6: #e5e2db;
+  --sl-color-gray-7: #f4f2ee;
+  --sl-color-black: #fbfaf8;
 
-  --sl-color-purple-low: #e3eafb;
-  --sl-color-purple: #2a56c6;
-  --sl-color-purple-high: #17306f;
+  --sl-color-purple-low: #e9e2f8;
+  --sl-color-purple: #6d50b8;
+  --sl-color-purple-high: #3e2a75;
 }
 
 .site-title {
   color: var(--sl-color-white);
-  font-stretch: 112%;
-  font-weight: 650;
+  font-family: var(--an-display);
+  font-weight: 700;
   letter-spacing: -0.01em;
 }
 
-.sl-markdown-content h1,
-.sl-markdown-content h2,
-.sl-markdown-content h3,
+.sl-markdown-content :is(h1, h2, h3),
 h1#_top {
-  font-stretch: 108%;
-  letter-spacing: -0.015em;
+  font-family: var(--an-display);
+  font-weight: 700;
+  letter-spacing: -0.01em;
 }
 
-/* Asides marked "caution" use the brand's signal amber. */
-.starlight-aside--caution {
-  --sl-color-asides-text-accent: var(--an-signal);
+.sl-markdown-content :is(h4, h5, h6) {
+  font-family: var(--an-font);
 }

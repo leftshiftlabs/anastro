@@ -4,7 +4,7 @@ import { docsUrl, githubUrl } from "../links";
 
 export const Route = createRootRoute({
   component: Root,
-  head: () => ({ meta: [{ title: "Anastro: coding agents on hardware you own" }] }),
+  head: () => ({ meta: [{ title: "Anastro: agents reach the machines they need" }] }),
   notFoundComponent: NotFound,
 });
 
@@ -15,9 +15,9 @@ function Root() {
       <header className="mx-auto flex w-full max-w-6xl items-center justify-between gap-6 px-5 py-5 sm:px-8">
         <Link to="/" className="flex items-center gap-2.5 rounded-md">
           <img src={mark} alt="" width={28} height={28} />
-          <span className="wide text-lg">Anastro</span>
+          <span className="display text-lg">Anastro</span>
         </Link>
-        <nav className="-mr-2 flex items-center text-[0.95rem] text-graphite sm:gap-1">
+        <nav className="-mr-2 flex items-center text-[0.95rem] text-muted sm:gap-1">
           <a className="rounded-md px-2 py-1.5 hover:text-ink sm:px-3" href={docsUrl}>
             Docs
           </a>
@@ -37,7 +37,7 @@ function Root() {
         <Outlet />
       </main>
       <footer className="border-t border-rule">
-        <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-4 px-5 py-8 text-sm text-graphite sm:px-8">
+        <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-4 px-5 py-8 text-sm text-muted sm:px-8">
           <span className="flex items-center gap-2">
             <img src={mark} alt="" width={20} height={20} />
             Anastro is open source under the Apache 2.0 license.
@@ -62,14 +62,14 @@ function Root() {
 function NotFound() {
   return (
     <section className="mx-auto max-w-6xl px-5 py-24 sm:px-8">
-      <h1 className="nameplate text-4xl">No page here</h1>
-      <p className="mt-4 text-graphite">
+      <h1 className="display text-4xl">No page here</h1>
+      <p className="mt-4 text-muted">
         This address doesn't match a page.{" "}
-        <Link to="/" className="text-cobalt underline underline-offset-4">
+        <Link to="/" className="text-agent underline underline-offset-4">
           Go to the home page
         </Link>{" "}
         or{" "}
-        <a href={docsUrl} className="text-cobalt underline underline-offset-4">
+        <a href={docsUrl} className="text-agent underline underline-offset-4">
           search the docs
         </a>
         .
