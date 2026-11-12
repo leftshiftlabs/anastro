@@ -63,6 +63,14 @@ web:
 agents:
     cd agents && bun run dev
 
+# The docs site (sites/docs) on :4321.
+docs:
+    pnpm install && pnpm dev:docs
+
+# The landing page (sites/landing) on :5174.
+landing:
+    pnpm install && pnpm dev:landing
+
 # The UI's smoke test: Playwright against apid serving the built UI, with the agents sidecar
 # and a scratch database (web/e2e/stack.ts). Uses the installed Chrome (E2E_CHANNEL to change).
 web-e2e: db-up

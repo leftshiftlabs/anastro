@@ -11,4 +11,6 @@ export default defineConfig({
     tailwindcss(),
     cloudflare(),
   ],
+  // web/ (the product UI) has 5173.
+  server: { port: 5174 },
 });
