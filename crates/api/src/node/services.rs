@@ -1346,6 +1346,7 @@ pub async fn reconcile(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
             "start"
         };
         tracing::info!(unit, verb, "service");
+        reset_start_limit(unit).await;
         run(Command::new("systemctl").args([verb, "--no-block", unit])).await?;
     }
     Ok(())
@@ -1517,6 +1518,18 @@ async fn converge(cfg: &Config, plan: &Plan, layout: &Layout) -> anyhow::Result<
         }
     }
     Ok(())
+}
+
+/// Before a start (or restart) machined decides on: forget the unit's earlier
+/// starts, which systemd counts toward its start limit (for Postgres, 5 in
+/// about 10 minutes, from nixpkgs), so restores and an upgrade's cutovers in
+/// a row aren't refused. A unit that keeps failing by itself still reaches
+/// the limit, and `converge` starts it again once it has. It also zeroes the
+/// unit's restart count (`NRestarts`).
+pub(super) async fn reset_start_limit(unit: &str) {
+    if let Err(e) = run(Command::new("systemctl").args(["reset-failed", unit])).await {
+        tracing::debug!(unit, error = format!("{e:#}"), "resetting the start limit");
+    }
 }
 
 /// Patroni, `apid` and `schedd` don't run on a node held for a restore.

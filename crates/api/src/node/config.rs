@@ -580,12 +580,14 @@ async fn take_effect(
                 continue;
             }
             if !before.contains(&unit) {
+                services::reset_start_limit(unit).await;
                 run(Command::new("systemctl").args(["start", "--no-block", unit])).await?;
                 actions.push(format!("started {unit}"));
             } else if RESTARTED.contains(&unit)
                 && written.iter().any(|f| f.unit == Some(unit))
                 && active(unit).await
             {
+                services::reset_start_limit(unit).await;
                 run(Command::new("systemctl").args(["restart", "--no-block", unit])).await?;
                 actions.push(format!("restarted {unit} with its new settings"));
             }

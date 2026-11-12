@@ -357,6 +357,8 @@ async fn restore_ha(
         chown(&b.pgdata, Some(owner.uid()), Some(owner.gid())).map_err(internal)?;
         std::fs::set_permissions(&b.pgdata, std::fs::Permissions::from_mode(0o700))
             .map_err(internal)?;
+        // The start resets the restart count too: count from there.
+        services::reset_start_limit(PATRONI).await;
         let before = restarts(PATRONI).await?;
         systemctl("start", PATRONI).await?;
         // A failed bootstrap stops Patroni, and systemd starts it again.
@@ -633,6 +635,8 @@ async fn recover(
     own(&signal)?;
 
     let since = format!("@{}", OffsetDateTime::now_utc().unix_timestamp());
+    // The start resets the restart count too: count from there.
+    services::reset_start_limit(POSTGRESQL).await;
     let before = restarts(POSTGRESQL).await?;
     let failed = || async {
         ApiError::new(
@@ -673,6 +677,9 @@ fn pg_time(t: OffsetDateTime) -> String {
 }
 
 pub(super) async fn systemctl(verb: &str, unit: &str) -> Result<(), ApiError> {
+    if matches!(verb, "start" | "restart") {
+        services::reset_start_limit(unit).await;
+    }
     output(Command::new("systemctl").args([verb, unit]))
         .await
         .map(drop)
