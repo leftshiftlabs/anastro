@@ -2,7 +2,7 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { GithubApp, GithubInstallation } from "@/api/types";
 import { useUi } from "@/lib/store";
-import { fakeApi, ios, me, problem, renderApp, signedIn } from "@/test/fake-api";
+import { type Call, fakeApi, ios, me, problem, renderApp, signedIn } from "@/test/fake-api";
 
 beforeEach(() => {
   useUi.setState({ org: "o2" });
@@ -117,7 +117,7 @@ test("an install links to the org it began in, and an account link finishes", as
 test("a project owner adds and removes repositories", async () => {
   const fake = fakeApi({
     ...configured,
-    "POST /v1/projects/:project/repos": (c) => ({ ...(c.body as object), installation_id: 7, added_at: "2026-01-04T00:00:00Z" }),
+    "POST /v1/projects/:project/repos": (c: Call) => ({ ...(c.body as object), installation_id: 7, added_at: "2026-01-04T00:00:00Z" }),
     "DELETE /v1/projects/:project/repos/:owner/:name": undefined,
   });
   renderApp("/settings/github");
