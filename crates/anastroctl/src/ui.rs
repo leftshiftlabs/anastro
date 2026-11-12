@@ -43,9 +43,14 @@ type Body = Either<Incoming, Either<Full<Bytes>, Empty<Bytes>>>;
 pub async fn ui(
     client_file: &Path,
     context: Option<&str>,
-    listen: SocketAddr,
+    listen: Option<SocketAddr>,
     open: bool,
 ) -> anyhow::Result<()> {
+    // Asked for an address, that one; otherwise the usual port or the next free one.
+    let (listen, fixed) = match listen {
+        Some(l) => (l, true),
+        None => (SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_PORT)), false),
+    };
     if !listen.ip().is_loopback() {
         bail!("the UI listens on loopback only");
     }
@@ -79,7 +84,12 @@ pub async fn ui(
         bail!("this device isn't signed in as a user; run `anastroctl login`");
     };
 
-    let mut listeners = bind(listen).await?;
+    let mut listeners = if fixed {
+        bind(listen).await
+    } else {
+        bind_from(listen).await
+    }
+    .with_context(|| format!("binding {listen}"))?;
     let first = listeners.remove(0);
     let addr = first.local_addr()?;
     let proxy = Arc::new(Proxy::new(addr, connect, Some(client))?);
@@ -102,23 +112,40 @@ pub async fn ui(
     Ok(())
 }
 
-/// `listen`, and the same port on the other loopback address, if this host
-/// has it.
-async fn bind(listen: SocketAddr) -> anyhow::Result<Vec<TcpListener>> {
-    let first = TcpListener::bind(listen)
-        .await
-        .with_context(|| format!("binding {listen}"))?;
+/// The UI's port when `--listen` doesn't name one.
+const DEFAULT_PORT: u16 = 7480;
+
+/// `listen`, or the next port up that's free, as Vite does: another `ui`, or
+/// the dev cluster's UI, may hold the usual one.
+async fn bind_from(listen: SocketAddr) -> std::io::Result<Vec<TcpListener>> {
+    let mut port = listen.port();
+    loop {
+        match bind(SocketAddr::new(listen.ip(), port)).await {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AddrInUse
+                    && port < listen.port().saturating_add(100) =>
+            {
+                port += 1;
+            }
+            r => return r,
+        }
+    }
+}
+
+/// `listen`, and the same port on the other loopback address (which
+/// `localhost` also names), if this host has it.
+async fn bind(listen: SocketAddr) -> std::io::Result<Vec<TcpListener>> {
+    let first = TcpListener::bind(listen).await?;
     let port = first.local_addr()?.port();
     let other: IpAddr = if listen.is_ipv4() {
         Ipv6Addr::LOCALHOST.into()
     } else {
         Ipv4Addr::LOCALHOST.into()
     };
-    let other = SocketAddr::new(other, port);
-    match TcpListener::bind(other).await {
+    match TcpListener::bind(SocketAddr::new(other, port)).await {
         Ok(l) => Ok(vec![first, l]),
         Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => Ok(vec![first]),
-        Err(e) => Err(e).with_context(|| format!("binding {other}, which localhost also names")),
+        Err(e) => Err(e),
     }
 }
 
@@ -419,6 +446,23 @@ mod tests {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::WebSocketStream;
     use tokio_tungstenite::tungstenite::{Message, protocol::Role};
+
+    #[tokio::test]
+    async fn a_taken_port_moves_the_ui_to_the_next_one_up() {
+        // Taken, as the dev cluster's UI takes 7480.
+        let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let listeners = super::bind_from(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            .await
+            .unwrap();
+        let got = listeners[0].local_addr().unwrap().port();
+        assert!(got > port && got <= port + 100, "{port} then {got}");
+        // Asked for that port, it's an error instead.
+        let err = super::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+    }
 
     fn local() -> Options {
         Options {

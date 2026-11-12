@@ -199,8 +199,10 @@ enum Cmd {
     /// loopback, forwarded over iroh as this device (§15.1). Serves only the
     /// browser that opens the link it prints.
     Ui {
-        #[arg(long, default_value = "127.0.0.1:7480")]
-        listen: std::net::SocketAddr,
+        /// Where to serve it (loopback). Default: 127.0.0.1:7480, or the next
+        /// port up that's free.
+        #[arg(long)]
+        listen: Option<std::net::SocketAddr>,
         /// Print the link instead of opening a browser.
         #[arg(long)]
         no_open: bool,
