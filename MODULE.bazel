@@ -286,7 +286,7 @@ register_toolchains(
     "@zig_sdk//libc_aware/toolchain:linux_arm64_musl",
 )
 
-# The web UI (web/, docs/bazel.md "The web UI"): Node, and its packages from
+# The web UI (web/, docs/bazel.md): Node, and its packages from
 # web/pnpm-lock.yaml. Nothing is listed here by hand.
 bazel_dep(name = "aspect_rules_js", version = "3.5.1")
 bazel_dep(name = "rules_nodejs", version = "6.7.6")

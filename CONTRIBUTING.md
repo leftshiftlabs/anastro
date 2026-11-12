@@ -32,6 +32,10 @@ Whole clusters on your machine: `just cluster up ha` (QEMU VMs) or `just kvm-clu
   (`api/openapi/`, `api/policies/`, `schema/`, the TypeScript clients). CI fails on drift.
 - Before you push, run `just check`: formatting, clippy, the codegen drift check, and the Rust,
   web and sidecar tests, as CI does.
+- With Bazel installed (`bazelisk`, in the dev shell), `just bazel-test` and `just bazel-check`
+  run the Rust and web checks from a cache every worktree shares, and `just iso <arch>` makes a
+  dev image without the Nix build of the Rust. After changing a `Cargo.toml` or a lockfile, run
+  `just bazel-sync`. See [`docs/bazel.md`](docs/bazel.md).
 - If you changed what's built, update the matching "What's built so far" or "Not yet" note in
   [`docs/spec.md`](docs/spec.md).
 

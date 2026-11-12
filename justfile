@@ -87,6 +87,21 @@ codegen:
 test *args: db-up
     cargo test --workspace {{args}}
 
+# Bazel (docs/bazel.md): the Rust workspace's and the web UI's tests from the shared cache, in
+# parallel: `just bazel-test`, `just bazel-test //crates/api:machines`.
+bazel-test *targets="//...": db-up
+    bazelisk test {{targets}}
+
+# Bazel's twin of `just check` for Rust and the web UI: derived files, rustfmt, clippy, tests.
+bazel-check: db-up
+    scripts/bazel-sync.sh --check
+    bazelisk build --config=fmt --config=clippy //...
+    bazelisk test //...
+
+# Regenerate what Bazel derives from Cargo and pnpm; run after changing a Cargo.toml or a lockfile.
+bazel-sync:
+    scripts/bazel-sync.sh
+
 check: db-up
     cargo fmt --all --check
     cargo clippy --workspace --all-targets -- -D warnings

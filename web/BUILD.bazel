@@ -2,7 +2,7 @@ load("@bazel_lib//lib:copy_to_bin.bzl", "copy_to_bin")
 load("@npm_web//:defs.bzl", "npm_link_all_packages")
 load("//bazel/js:defs.bzl", "npm_script_build", "npm_script_test")
 
-# The web UI under Bazel (docs/bazel.md, "The web UI"): its package.json
+# The web UI under Bazel (docs/bazel.md): its package.json
 # scripts, run over the whole project with packages from pnpm-lock.yaml.
 
 npm_link_all_packages(name = "node_modules")

@@ -1,6 +1,6 @@
 # No dependency's install script runs (none of the locked packages has
 # one). Stated because Bazel's rules for pnpm projects require it
-# (docs/bazel.md, "The web UI").
+# (docs/bazel.md).
 allowBuilds: {}
 
 minimumReleaseAgeExclude:
