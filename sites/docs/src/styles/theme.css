@@ -1,0 +1,55 @@
+@import "@anastro/brand/tokens.css";
+
+/* Starlight's dark theme is :root, its light theme [data-theme="light"]. */
+:root {
+  --sl-font: var(--an-font);
+  --sl-font-mono: var(--an-mono);
+
+  --sl-color-accent-low: #1b2c55;
+  --sl-color-accent: #5f86f0;
+  --sl-color-accent-high: #c9d6ff;
+
+  --sl-color-white: #f3f6fa;
+  --sl-color-gray-1: #dfe5ee;
+  --sl-color-gray-2: #b9c3d1;
+  --sl-color-gray-3: #8794a7;
+  --sl-color-gray-4: #556175;
+  --sl-color-gray-5: #2a3749;
+  --sl-color-gray-6: #162131;
+  --sl-color-black: #0f1724;
+}
+
+:root[data-theme="light"] {
+  --sl-color-accent-low: #d9e3fb;
+  --sl-color-accent: #2a56c6;
+  --sl-color-accent-high: #17306f;
+
+  --sl-color-white: #17233a;
+  --sl-color-gray-1: #243149;
+  --sl-color-gray-2: #39465c;
+  --sl-color-gray-3: #5b6779;
+  --sl-color-gray-4: #8b96a6;
+  --sl-color-gray-5: #cdd3db;
+  --sl-color-gray-6: #e5e9ee;
+  --sl-color-gray-7: #f3f5f8;
+  --sl-color-black: #ffffff;
+}
+
+.site-title {
+  font-stretch: 112%;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.sl-markdown-content h1,
+.sl-markdown-content h2,
+.sl-markdown-content h3,
+h1#_top {
+  font-stretch: 108%;
+  letter-spacing: -0.015em;
+}
+
+/* Asides marked "caution" use the brand's signal amber. */
+.starlight-aside--caution {
+  --sl-color-asides-text-accent: var(--an-signal);
+}

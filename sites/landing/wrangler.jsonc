@@ -1,0 +1,11 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // A single-page app served from static assets; the Cloudflare Vite plugin
+  // builds it into dist/ for `wrangler deploy`.
+  "name": "anastro-landing",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "not_found_handling": "single-page-application"
+  },
+  "routes": [{ "pattern": "anastro.dev", "custom_domain": true }]
+}

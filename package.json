@@ -1,0 +1,14 @@
+{
+  "name": "anastro",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.9.0",
+  "scripts": {
+    "dev:docs": "pnpm --filter @anastro/docs dev",
+    "dev:landing": "pnpm --filter @anastro/landing dev",
+    "build": "pnpm -r build",
+    "check": "pnpm -r check",
+    "deploy:docs": "pnpm --filter @anastro/docs deploy",
+    "deploy:landing": "pnpm --filter @anastro/landing deploy"
+  }
+}

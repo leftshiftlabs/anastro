@@ -1,0 +1,9 @@
+# The public sites. web/ (the product UI, embedded in anastrod) and agents/ (Bun)
+# keep their own lockfiles: Nix builds them on their own (nix/web.nix, nix/agents.nix).
+packages:
+  - sites/*
+
+allowBuilds:
+  esbuild: true
+  sharp: true
+  workerd: true

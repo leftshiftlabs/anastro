@@ -1,0 +1,40 @@
+/* Anastro's shared palette and type, for the docs and the landing page.
+   Cool aluminium greys, a deep slate ink, cobalt for links and one signal amber,
+   the color of a status LED, used only where something forks or needs attention. */
+
+@import "@fontsource-variable/archivo/wdth.css";
+@import "@fontsource-variable/jetbrains-mono";
+
+:root {
+  --an-paper: #eef1f4;
+  --an-panel: #ffffff;
+  --an-ink: #17233a;
+  --an-graphite: #4c5869;
+  --an-rule: #cdd3db;
+  --an-cobalt: #2a56c6;
+  --an-signal: #f2b705;
+  --an-signal-ink: #3b2c00;
+
+  --an-font: "Archivo Variable", "Archivo", system-ui, sans-serif;
+  --an-mono: "JetBrains Mono Variable", ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --an-paper: #0f1724;
+    --an-panel: #162131;
+    --an-ink: #e6ebf2;
+    --an-graphite: #9aa6b7;
+    --an-rule: #2a3749;
+    --an-cobalt: #86a8ff;
+  }
+}
+
+:root[data-theme="dark"] {
+  --an-paper: #0f1724;
+  --an-panel: #162131;
+  --an-ink: #e6ebf2;
+  --an-graphite: #9aa6b7;
+  --an-rule: #2a3749;
+  --an-cobalt: #86a8ff;
+}

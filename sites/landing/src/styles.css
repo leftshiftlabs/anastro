@@ -1,0 +1,73 @@
+@import "tailwindcss";
+@import "@anastro/brand/tokens.css";
+
+@theme inline {
+  --color-paper: var(--an-paper);
+  --color-panel: var(--an-panel);
+  --color-ink: var(--an-ink);
+  --color-graphite: var(--an-graphite);
+  --color-rule: var(--an-rule);
+  --color-cobalt: var(--an-cobalt);
+  --color-signal: var(--an-signal);
+  --color-signal-ink: var(--an-signal-ink);
+  --font-sans: var(--an-font);
+  --font-mono: var(--an-mono);
+}
+
+:root {
+  color-scheme: light dark;
+}
+
+html {
+  background: var(--an-paper);
+  color: var(--an-ink);
+  font-family: var(--an-font);
+  font-size: 106.25%;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  margin: 0;
+  min-height: 100dvh;
+  line-height: 1.55;
+}
+
+::selection {
+  background: var(--an-signal);
+  color: var(--an-signal-ink);
+}
+
+:focus-visible {
+  outline: 2px solid var(--an-cobalt);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+
+/* The nameplate: Archivo at its widest, the way equipment carries its name. */
+.nameplate {
+  font-stretch: 125%;
+  font-weight: 640;
+  letter-spacing: -0.025em;
+  line-height: 0.98;
+  text-wrap: balance;
+}
+
+.wide {
+  font-stretch: 118%;
+  font-weight: 600;
+  letter-spacing: -0.012em;
+}
+
+.prose-measure {
+  max-width: 62ch;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -6,3 +6,6 @@ dist
 *.local
 /.direnv
 *.tsbuildinfo
+/.astro
+.astro/
+.wrangler/
