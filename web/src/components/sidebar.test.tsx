@@ -69,6 +69,16 @@ test("⌘⇧[ and ⌘⇧] move through the threads from anywhere, the composer t
   await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1/threads/t1"));
 });
 
+test("home opens the first project in the sidebar when you haven't been in one, with search and a new thread", async () => {
+  useUi.setState({ lastProject: undefined });
+  fakeApi({ ...signedIn, "GET /v1/threads": [thread({ id: "t1", title: "Fix flaky auth test" }).thread] });
+  renderApp("/");
+  const nav = await screen.findByRole("complementary", { name: "Navigation" });
+  expect(await within(nav).findByRole("link", { name: /Fix flaky auth test/ })).toBeInTheDocument();
+  expect(within(nav).getByRole("searchbox", { name: "Search threads" })).toBeInTheDocument();
+  expect(within(nav).getByRole("button", { name: "New thread" })).toBeInTheDocument();
+});
+
 test("⌘⇧O starts a thread: in the org's one project, or picked in the palette", async () => {
   const docs = { id: "p3", org_id: "o1", name: "docs", created_at: "2026-01-01T00:00:00Z" };
   fakeApi(signedIn);

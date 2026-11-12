@@ -36,3 +36,10 @@ export function useCurrent(): { org?: Org; orgs: Org[]; project?: Project; proje
   }, [org, picked, setOrg]);
   return { org, orgs, project, projects: all.filter((p) => p.org_id === org?.id) };
 }
+
+/** The project the sidebar opens: the one on screen, else the one you were last in, else the first, so it doesn't change shape between pages. */
+export function useSidebarProject(): Project | undefined {
+  const { project, projects } = useCurrent();
+  const last = useUi((s) => s.lastProject);
+  return project ?? projects.find((p) => p.id === last) ?? projects[0];
+}

@@ -40,7 +40,7 @@ import { MENTION_TYPE } from "@/lib/chat-context";
 import { threadMention, threadUrl } from "@/lib/composer-menu";
 import { useDrafts } from "@/lib/drafts";
 import { findOccurrences, requestFind } from "@/lib/find";
-import { useCurrent } from "@/lib/org";
+import { useCurrent, useSidebarProject } from "@/lib/org";
 import { matches, shortcutLabel } from "@/lib/keybindings";
 import { updateSettings } from "@/lib/settings";
 import { mod } from "@/lib/shortcuts";
@@ -96,10 +96,8 @@ const maxWidth = () => Math.max(MIN_SIDEBAR, window.innerWidth - MIN_MAIN);
 
 /** Projects, threads and machines on the left (§15.2), in T3 Code's sidebar. */
 export function Sidebar() {
-  const { org, orgs, project: routed, projects } = useCurrent();
-  // Machines, Fleet and Settings aren't in a project: the sidebar stays on the one you were last in.
-  const lastProject = useUi((s) => s.lastProject);
-  const project = routed ?? projects.find((p) => p.id === lastProject);
+  const { org, orgs, projects } = useCurrent();
+  const project = useSidebarProject();
   const navigate = useNavigate();
   const setOrg = useUi((s) => s.setOrg);
   const width = useUi((s) => s.sidebar.width);

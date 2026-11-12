@@ -4,7 +4,7 @@ import { PanelLeftIcon, SquarePenIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { threadQuery, threadsQuery } from "@/api/queries";
 import type { Thread } from "@/api/types";
-import { useCurrent, useTrackLastProject } from "@/lib/org";
+import { useSidebarProject, useTrackLastProject } from "@/lib/org";
 import { useApplyAppearance } from "@/lib/appearance";
 import { matches, shortcutLabel } from "@/lib/keybindings";
 import { useWorkspaceFocus, workspaceArea } from "@/lib/workspace-focus";
@@ -79,7 +79,7 @@ function useThreadShortcuts() {
 /** The sidebar, hidden: a rail to bring it back, and a new thread. */
 function SidebarRail() {
   const navigate = useNavigate();
-  const { project } = useCurrent();
+  const project = useSidebarProject();
   return (
     <div className="flex h-full w-10 shrink-0 flex-col items-center gap-1 border-r bg-sidebar py-2">
       <Tooltip>
