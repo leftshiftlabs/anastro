@@ -43,6 +43,10 @@ pub struct AppManifestRequest {
     /// Ask for administration: write, so Anastro can set up branch rulesets.
     #[serde(default)]
     pub administration: bool,
+    /// The UI's origin, when the UI starts the flow: GitHub sends installs
+    /// and users' account links back to its GitHub settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_url: Option<String>,
 }
 
 /// Post `manifest` (as the form field `manifest`) to `post_url` from a browser.

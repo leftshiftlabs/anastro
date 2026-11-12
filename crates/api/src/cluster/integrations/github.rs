@@ -173,7 +173,7 @@ async fn import_github_app(
     operation_id = "start_github_app_manifest",
     extensions(("x-roles" = json!(["cluster:admin"]))),
     request_body = AppManifestRequest,
-    responses((status = 200, body = AppManifest), (status = 503, body = Problem))
+    responses((status = 200, body = AppManifest), (status = 400, body = Problem), (status = 503, body = Problem))
 )]
 async fn start_github_app_manifest(
     State(state): State<AppState>,
@@ -181,6 +181,14 @@ async fn start_github_app_manifest(
     Json(req): Json<AppManifestRequest>,
 ) -> Result<Json<AppManifest>, ApiError> {
     let (i, db) = integrations(&state)?;
+    if let Some(ui) = &req.ui_url
+        && !url::Url::parse(ui).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "ui_url must be an http(s) URL",
+        ));
+    }
     let api = &i.github()?.api;
     let (state_text, hash) = new_state();
     store::create_state(
@@ -199,6 +207,7 @@ async fn start_github_app_manifest(
         &url,
         &req.redirect_url,
         i.public_url.as_deref(),
+        req.ui_url.as_deref(),
         req.administration,
     );
     Ok(Json(AppManifest {

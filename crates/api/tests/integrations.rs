@@ -330,6 +330,53 @@ async fn the_github_app_and_git_credentials(pool: PgPool) {
         "https://anastro.example.com/v1/integrations/github/webhook"
     );
     assert_eq!(m["manifest"]["default_permissions"]["contents"], "write");
+    // From the UI: at its own hostname, GitHub sends installs and account
+    // links back to it; on localhost, installs still go to apid's page.
+    let ui = |url: &'static str| {
+        let c = &c;
+        async move {
+            c.ok(
+                Method::POST,
+                "/v1/integrations/github/app/manifest",
+                c.alice,
+                Some(json!({ "redirect_url": format!("{url}/settings/github"), "ui_url": url })),
+            )
+            .await["manifest"]
+                .clone()
+        }
+    };
+    let hosted = ui("https://ui.example.com").await;
+    assert_eq!(
+        hosted["setup_url"],
+        "https://ui.example.com/settings/github"
+    );
+    assert_eq!(
+        hosted["callback_urls"],
+        json!([
+            "http://127.0.0.1/callback",
+            "https://ui.example.com/settings/github"
+        ])
+    );
+    let local = ui("http://localhost:7480").await;
+    assert_eq!(
+        local["setup_url"],
+        "https://anastro.example.com/v1/integrations/github/setup"
+    );
+    assert_eq!(
+        local["callback_urls"][1],
+        "http://localhost:7480/settings/github"
+    );
+    let (status, _) = c
+        .call(
+            Method::POST,
+            "/v1/integrations/github/app/manifest",
+            c.alice,
+            Some(
+                json!({ "redirect_url": "http://127.0.0.1:9/cb", "ui_url": "javascript:alert(1)" }),
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, _) = c
         .call(
             Method::POST,

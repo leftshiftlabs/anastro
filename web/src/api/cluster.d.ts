@@ -3620,6 +3620,11 @@ export interface components {
              *     or `anastroctl`'s loopback listener).
              */
             redirect_url: string;
+            /**
+             * @description The UI's origin, when the UI starts the flow: GitHub sends installs
+             *     and users' account links back to its GitHub settings.
+             */
+            ui_url?: string | null;
         };
         Approval: {
             args: Record<string, never>;
@@ -8870,6 +8875,14 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AppManifest"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
             503: {

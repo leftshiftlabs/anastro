@@ -215,6 +215,7 @@ pub fn manifest(
     url: &str,
     redirect_url: &str,
     public_url: Option<&str>,
+    ui_url: Option<&str>,
     administration: bool,
 ) -> Value {
     let mut permissions = json!({
@@ -247,7 +248,18 @@ pub fn manifest(
     }
     // `anastroctl github user link` listens on a loopback port: GitHub takes
     // any port for a loopback callback.
-    m["callback_urls"] = json!(["http://127.0.0.1/callback"]);
+    let mut callbacks = vec![json!("http://127.0.0.1/callback")];
+    if let Some(ui) = ui_url {
+        // The UI's GitHub settings finish installs and account links: at the
+        // UI's own hostname, ahead of `apid`'s setup page; on localhost only
+        // without a public hostname, as other admins' UIs are elsewhere.
+        let page = format!("{}/settings/github", ui.trim_end_matches('/'));
+        if ui.starts_with("https://") || public_url.is_none() {
+            m["setup_url"] = json!(page);
+        }
+        callbacks.push(json!(page));
+    }
+    m["callback_urls"] = json!(callbacks);
     m
 }
 
@@ -667,6 +679,34 @@ mod tests {
         );
         assert_eq!(parse_repo("acme"), None);
         assert_eq!(parse_repo("acme/../x"), None);
+    }
+
+    #[test]
+    fn manifests_without_a_public_hostname() {
+        let cli = manifest(
+            "A",
+            "https://github.com",
+            "http://127.0.0.1:9/callback",
+            None,
+            None,
+            false,
+        );
+        assert!(cli.get("setup_url").is_none());
+        assert_eq!(cli["callback_urls"], json!(["http://127.0.0.1/callback"]));
+        let ui = manifest(
+            "A",
+            "https://github.com",
+            "http://localhost:7480/settings/github",
+            None,
+            Some("http://localhost:7480"),
+            false,
+        );
+        assert_eq!(ui["setup_url"], "http://localhost:7480/settings/github");
+        assert_eq!(
+            ui["callback_urls"][1],
+            "http://localhost:7480/settings/github"
+        );
+        assert_eq!(ui["hook_attributes"]["active"], false);
     }
 
     #[test]

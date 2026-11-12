@@ -3626,6 +3626,15 @@
               }
             }
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "503": {
             "content": {
               "application/json": {
@@ -12828,6 +12837,13 @@
           "redirect_url": {
             "type": "string",
             "description": "Where GitHub sends the browser back with `code` and `state` (the UI,\nor `anastroctl`'s loopback listener)."
+          },
+          "ui_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The UI's origin, when the UI starts the flow: GitHub sends installs\nand users' account links back to its GitHub settings."
           }
         }
       },
