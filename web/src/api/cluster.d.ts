@@ -3774,7 +3774,7 @@ export interface components {
             signal?: number | null;
         };
         BindSecret: {
-            approval?: components["schemas"]["Approval"];
+            approval?: components["schemas"]["BindingApproval"];
             /**
              * Format: uuid
              * @description Which connection resolves it; default: the org's only one that has
@@ -3784,6 +3784,8 @@ export interface components {
             /** @description `op://vault/item[/section]/field`. */
             reference: string;
         };
+        /** @enum {string} */
+        BindingApproval: "none" | "first-use" | "every-use";
         Branch: {
             /** Format: int64 */
             conversation_id: number;
@@ -5479,7 +5481,7 @@ export interface components {
         };
         /** @description Where a declared secret comes from (§19.5). */
         SecretBinding: {
-            approval: components["schemas"]["Approval"];
+            approval: components["schemas"]["BindingApproval"];
             /** Format: uuid */
             connection: string;
             /** @description Bound to an item Anastro created when an agent saved it. */

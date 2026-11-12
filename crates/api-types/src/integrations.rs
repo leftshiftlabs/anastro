@@ -310,6 +310,7 @@ pub struct OpField {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "kebab-case")]
+#[schema(as = BindingApproval)]
 pub enum Approval {
     #[default]
     None,

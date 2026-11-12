@@ -13242,7 +13242,7 @@
         ],
         "properties": {
           "approval": {
-            "$ref": "#/components/schemas/Approval"
+            "$ref": "#/components/schemas/BindingApproval"
           },
           "connection": {
             "type": [
@@ -13257,6 +13257,14 @@
             "description": "`op://vault/item[/section]/field`."
           }
         }
+      },
+      "BindingApproval": {
+        "type": "string",
+        "enum": [
+          "none",
+          "first-use",
+          "every-use"
+        ]
       },
       "Branch": {
         "type": "object",
@@ -18011,7 +18019,7 @@
         ],
         "properties": {
           "approval": {
-            "$ref": "#/components/schemas/Approval"
+            "$ref": "#/components/schemas/BindingApproval"
           },
           "connection": {
             "type": "string",
