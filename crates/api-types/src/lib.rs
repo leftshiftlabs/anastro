@@ -241,6 +241,10 @@ pub struct SecretsStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SecretValues {
     pub values: BTreeMap<String, String>,
+    /// Secrets the node should forget: none its config needs. After a KEK
+    /// rekey, `secrets/kek_previous` (§8.3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove: Vec<String>,
 }
 
 /// A node with no config yet (§3.4): enough to write its node file.

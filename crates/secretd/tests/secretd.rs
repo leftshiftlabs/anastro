@@ -195,7 +195,7 @@ async fn another_kek_doesnt_open_and_a_rekey_moves_every_data_key(pool: PgPool) 
     assert_eq!(e.status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(e.detail.contains("KEK"), "{}", e.detail);
     let st = other.rekey("user:a").await.unwrap();
-    assert_eq!((st.rewrapped, st.remaining), (0, 300));
+    assert_eq!((st.rewrapped, st.remaining, st.previous), (0, 300, None));
 
     // With the old one as its previous KEK, it opens them and re-wraps them all.
     let (_, new) = start(&pool, &dir, "new.sock", kek("02"), Some(kek("01"))).await;
@@ -206,6 +206,10 @@ async fn another_kek_doesnt_open_and_a_rekey_moves_every_data_key(pool: PgPool) 
     let st = new.rekey("user:a").await.unwrap();
     assert_eq!((st.rewrapped, st.remaining), (300, 0));
     assert_eq!(st.kek, data_encoding::HEXLOWER.encode(&kek("02").id()));
+    assert_eq!(
+        st.previous,
+        Some(data_encoding::HEXLOWER.encode(&kek("01").id()))
+    );
     assert_eq!(
         other
             .reveal("user:a", &reveal("app/s299"))

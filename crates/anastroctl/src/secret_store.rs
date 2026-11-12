@@ -3,15 +3,20 @@
 //! set|ls|rm`) edit `secrets.age` in the config repo, which holds what nodes
 //! need before Postgres exists (§8.5); this is what lives in Postgres.
 
+use std::time::{Duration, Instant};
+
+use anastro_api_types::SecretsStatus;
 use anastro_api_types::secrets::{
-    RevealSecret, RotateSecret, SecretValue, SetSecret, StoredSecret,
+    RekeyStatus, RevealSecret, RotateSecret, SecretValue, SetSecret, StoredSecret,
 };
+use anastro_config::{Repo, Role, SECRETS_KEK, SECRETS_PREVIOUS_KEK};
 use anastro_iroh_transport::Method;
+use anyhow::{Context as _, bail};
 use clap::Subcommand;
 use time::format_description::well_known::Rfc3339;
 
 use crate::remote::Session;
-use crate::secrets::{check_path, read_value};
+use crate::secrets::{self, BUNDLE, check_path, read_value};
 
 #[derive(Subcommand)]
 pub enum StoreCmd {
@@ -145,5 +150,117 @@ pub async fn run(session: &Session, cmd: StoreCmd) -> anyhow::Result<()> {
             println!("removed {path}");
         }
     }
+    Ok(())
+}
+
+/// How long each node's `secretd` has to come back with the new KEK.
+const REKEY_WAIT: Duration = Duration::from_secs(300);
+
+/// `secret rekey --kek` (§8.3). A new `secrets/kek` goes into the bundle,
+/// the old one beside it as `secrets/kek_previous`, and every node gets both
+/// (`unseal`, as `operator`); each `secretd` restarts holding both and
+/// re-wraps the data keys the old one wrapped. Once every control-plane
+/// node is on the new KEK and nothing is left under the old one, it's
+/// dropped from the bundle and the nodes. Run again, it goes on with a
+/// rekey the bundle shows started.
+pub async fn rekey(
+    operator: &Session,
+    device: &Session,
+    repo: &Repo,
+    identity: &age::x25519::Identity,
+) -> anyhow::Result<()> {
+    let mut bundle = secrets::load(repo, identity)?;
+    if bundle.contains_key(SECRETS_PREVIOUS_KEK) {
+        eprintln!("{BUNDLE} holds {SECRETS_PREVIOUS_KEK}: going on with the rekey it started");
+    } else {
+        let old = bundle
+            .get(SECRETS_KEK)
+            .cloned()
+            .with_context(|| format!("{BUNDLE} has no {SECRETS_KEK}: `anastroctl secret init`"))?;
+        let mut new = [0u8; 32];
+        getrandom::fill(&mut new).map_err(|e| anyhow::anyhow!("random: {e}"))?;
+        bundle.insert(SECRETS_PREVIOUS_KEK.into(), old);
+        bundle.insert(SECRETS_KEK.into(), data_encoding::HEXLOWER.encode(&new));
+        // Before any node has it: whatever fails next, the bundle opens both.
+        secrets::save(repo, &bundle)?;
+        eprintln!(
+            "wrote {BUNDLE} with a new {SECRETS_KEK}, and the old one as {SECRETS_PREVIOUS_KEK}"
+        );
+    }
+    secrets::unseal(operator, repo, &bundle, &[]).await?;
+
+    let mut nodes = Vec::new();
+    for node in operator.nodes(&[])? {
+        let cfg = repo.node_config(&node.name)?;
+        let cp = cfg
+            .node
+            .as_ref()
+            .is_some_and(|n| n.roles.contains(&Role::Controlplane));
+        if cp && cfg.secrets.store {
+            nodes.push(node.name);
+        }
+    }
+    let Some(first) = nodes.first().cloned() else {
+        bail!("no control-plane node in the context runs the secret store");
+    };
+    let deadline = Instant::now() + REKEY_WAIT;
+    for node in &nodes {
+        loop {
+            match device
+                .call::<RekeyStatus>(Some(node), Method::POST, "/v1/cluster/secrets/rekey", None)
+                .await
+            {
+                // Holding the KEK before, it restarted with the new one.
+                Ok(st) if st.previous.is_some() => {
+                    println!(
+                        "{node}: on KEK {}; re-wrapped {} data keys",
+                        st.kek, st.rewrapped
+                    );
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) if Instant::now() >= deadline => return Err(e),
+                Err(_) => {}
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "{node}: secretd didn't come back with the new KEK in {} min; run `anastroctl secret rekey --kek` again",
+                    REKEY_WAIT.as_secs() / 60
+                );
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    }
+    // Once more, now that every node is on the new KEK: what a node still
+    // on the old one wrote meanwhile.
+    let st: RekeyStatus = device
+        .call(
+            Some(&first),
+            Method::POST,
+            "/v1/cluster/secrets/rekey",
+            None,
+        )
+        .await?;
+    if st.remaining > 0 {
+        bail!(
+            "{} secret versions are under a KEK none of {} holds; {SECRETS_PREVIOUS_KEK} stays until they're re-wrapped",
+            st.remaining,
+            nodes.join(", ")
+        );
+    }
+
+    bundle.remove(SECRETS_PREVIOUS_KEK);
+    secrets::save(repo, &bundle)?;
+    let forget = serde_json::json!({ "values": {}, "remove": [SECRETS_PREVIOUS_KEK] });
+    for node in &nodes {
+        let _: SecretsStatus = operator
+            .call_node(Some(node), Method::PUT, "/v1/secrets", Some(&forget))
+            .await?;
+    }
+    println!(
+        "every data key is under KEK {}; {SECRETS_PREVIOUS_KEK} is gone from {BUNDLE} and {}. Commit {BUNDLE}",
+        st.kek,
+        nodes.join(", ")
+    );
     Ok(())
 }

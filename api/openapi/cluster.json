@@ -17720,6 +17720,13 @@
             "type": "string",
             "description": "The KEK `secretd` wraps with, by ID (8 bytes derived from it, hex)."
           },
+          "previous": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The KEK before it, which `secretd` re-wraps from, if it holds one."
+          },
           "remaining": {
             "type": "integer",
             "format": "int64",

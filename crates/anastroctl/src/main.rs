@@ -718,6 +718,13 @@ enum SecretCmd {
     Ls,
     /// Remove a secret.
     Rm { path: String },
+    /// Rotate the cluster KEK (§8.3): a new one in the bundle, sent to every
+    /// node, every data key re-wrapped with it, and the old one dropped.
+    Rekey {
+        /// The KEK (the only key this rotates).
+        #[arg(long, required = true)]
+        kek: bool,
+    },
     /// The cluster secret store in Postgres (§8.3), through secretd. The
     /// commands above edit the bundle.
     Store {
@@ -837,12 +844,26 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
         }
+        Cmd::Secret {
+            cmd: SecretCmd::Rekey { .. },
+        } => {
+            let repo = Repo::load(&cli.dir)?;
+            let id = secrets::identity(&identity_path)?;
+            let operator = open(true).await?;
+            let device = open(cli.as_operator).await?;
+            let result = secret_store::rekey(&operator, &device, &repo, &id).await;
+            operator.close().await;
+            device.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
         Cmd::Secret { cmd } => {
             let repo = Repo::load(&cli.dir)?;
             let id = secrets::identity(&identity_path)?;
             let mut bundle = secrets::load(&repo, &id)?;
             match cmd {
-                SecretCmd::Identity | SecretCmd::Store { .. } => unreachable!(),
+                SecretCmd::Identity | SecretCmd::Store { .. } | SecretCmd::Rekey { .. } => {
+                    unreachable!()
+                }
                 SecretCmd::Init => {
                     let added = secrets::init(&mut bundle)?;
                     if added.is_empty() {

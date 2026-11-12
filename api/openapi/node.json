@@ -1063,7 +1063,7 @@
         "tags": [
           "secrets"
         ],
-        "summary": "Give the node secrets: kept sealed on the node and unsealed on every boot.\nA sealed node starts its services once it has every one its config needs.",
+        "summary": "Give the node secrets: kept sealed on the node and unsealed on every boot.\nA sealed node starts its services once it has every one its config needs.\n`remove` names secrets it should forget, none of which its config needs.",
         "operationId": "put_secrets",
         "requestBody": {
           "content": {
@@ -1086,7 +1086,7 @@
             }
           },
           "422": {
-            "description": "An invalid secret path",
+            "description": "An invalid secret path, or removing one the config needs",
             "content": {
               "application/json": {
                 "schema": {
@@ -2326,6 +2326,13 @@
           "values"
         ],
         "properties": {
+          "remove": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Secrets the node should forget: none its config needs. After a KEK\nrekey, `secrets/kek_previous` (§8.3)."
+          },
           "values": {
             "type": "object",
             "additionalProperties": {

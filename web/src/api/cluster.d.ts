@@ -5367,6 +5367,8 @@ export interface components {
         RekeyStatus: {
             /** @description The KEK `secretd` wraps with, by ID (8 bytes derived from it, hex). */
             kek: string;
+            /** @description The KEK before it, which `secretd` re-wraps from, if it holds one. */
+            previous?: string | null;
             /**
              * Format: int64
              * @description Versions still under another KEK: the previous one when `secretd`

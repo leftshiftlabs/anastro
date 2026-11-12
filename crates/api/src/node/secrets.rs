@@ -154,6 +154,22 @@ impl Secrets {
         self.write_plain(path, value.as_bytes())
     }
 
+    /// Forget `path`: its sealed copy and its plaintext.
+    fn forget(&self, path: &str) -> anyhow::Result<bool> {
+        let mut gone = false;
+        for file in [
+            self.sealed.join(format!("{}.cred", path.replace('/', "."))),
+            self.dir.join(path),
+        ] {
+            match std::fs::remove_file(&file) {
+                Ok(()) => gone = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).context(format!("removing {}", file.display())),
+            }
+        }
+        Ok(gone)
+    }
+
     fn write_plain(&self, path: &str, value: &[u8]) -> anyhow::Result<()> {
         let file = self.dir.join(path);
         let parent = file.parent().unwrap_or(&self.dir);
@@ -221,6 +237,7 @@ async fn secrets_status(State(state): State<NodeState>) -> Result<Json<SecretsSt
 
 /// Give the node secrets: kept sealed on the node and unsealed on every boot.
 /// A sealed node starts its services once it has every one its config needs.
+/// `remove` names secrets it should forget, none of which its config needs.
 #[utoipa::path(
     put,
     path = "/v1/secrets",
@@ -230,7 +247,7 @@ async fn secrets_status(State(state): State<NodeState>) -> Result<Json<SecretsSt
     request_body = SecretValues,
     responses(
         (status = 200, body = SecretsStatus),
-        (status = 422, description = "An invalid secret path", body = Problem),
+        (status = 422, description = "An invalid secret path, or removing one the config needs", body = Problem),
         (status = 503, description = "This node doesn't manage secrets", body = Problem),
     )
 )]
@@ -239,17 +256,39 @@ async fn put_secrets(
     Json(body): Json<SecretValues>,
 ) -> Result<Json<SecretsStatus>, ApiError> {
     let (secrets, cfg) = parts(&state)?;
-    if let Some(bad) = body.values.keys().find(|p| !valid_secret_path(p)) {
+    if let Some(bad) = body
+        .values
+        .keys()
+        .chain(&body.remove)
+        .find(|p| !valid_secret_path(p))
+    {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             format!("invalid secret path {bad:?}"),
+        ));
+    }
+    let required = required_secrets(&cfg);
+    if let Some(needed) = body.remove.iter().find(|p| required.contains(*p)) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("the node's config needs {needed}"),
         ));
     }
     let _storing = secrets.storing.lock().await;
     store_all(secrets, &body.values)
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    tracing::info!(paths = ?body.values.keys().collect::<Vec<_>>(), "stored secrets");
+    if !body.values.is_empty() {
+        tracing::info!(paths = ?body.values.keys().collect::<Vec<_>>(), "stored secrets");
+    }
+    for path in &body.remove {
+        let gone = secrets
+            .forget(path)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+        if gone {
+            tracing::info!(path, "forgot a secret");
+        }
+    }
     let status = status(secrets, &cfg);
     if !status.sealed {
         secrets.unsealed.notify_one();
@@ -262,4 +301,27 @@ async fn store_all(secrets: &Secrets, values: &BTreeMap<String, String>) -> anyh
         secrets.store(path, value).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forgets_a_secret_sealed_and_plain() {
+        let root = std::env::temp_dir().join(format!("anastro-secrets-{}", uuid::Uuid::now_v7()));
+        let secrets = Secrets::new(root.join("plain"), root.join("sealed"));
+        secrets.write_plain("secrets/kek_previous", b"k").unwrap();
+        std::fs::create_dir_all(root.join("sealed")).unwrap();
+        std::fs::write(root.join("sealed/secrets.kek_previous.cred"), "c").unwrap();
+        assert_eq!(secrets.read("secrets/kek_previous").as_deref(), Some("k"));
+        assert!(secrets.forget("secrets/kek_previous").unwrap());
+        assert!(secrets.read("secrets/kek_previous").is_none());
+        assert!(!root.join("sealed/secrets.kek_previous.cred").exists());
+        assert!(
+            !secrets.forget("secrets/kek_previous").unwrap(),
+            "already gone"
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
 }

@@ -305,6 +305,25 @@ with subtest("secret store: secretd holds the KEK; admins set, reveal and rotate
     node1.fail("runuser -u anastro -- cat /run/credentials/anastro-secretd.service/kek")
     node1.fail("runuser -u anastro -- cat /run/anastro-secrets/secrets/kek")
     node1.fail("grep -rq \"$(cat /run/anastro-secrets/secrets/kek)\" /run/anastro")
+
+with subtest("secret store: a KEK rekey re-wraps every data key, then drops the old KEK"):
+    kek_ids = f"{psql_anastro} \"select distinct encode(kek_id, 'hex') from secrets.secrets\""
+    before = node1.succeed(kek_ids).strip()
+    value = node1.succeed(f"{ctl} secret store get app/token --reveal").strip()
+    out = node1.succeed(f"{ctl} -C /var/lib/operator/repo secret rekey --kek")
+    print(out)
+    assert "is gone from secrets.age and node1" in out, out
+    after = node1.succeed(kek_ids).strip()
+    assert after != before and len(after.split()) == 1, (before, after)
+    assert node1.succeed(f"{ctl} secret store get app/token --reveal").strip() == value
+    node1.fail("test -e /run/anastro-secrets/secrets/kek_previous")
+    node1.fail("ls /var/lib/anastro-node/secrets | grep -q kek_previous")
+    node1.wait_until_succeeds(
+        "! grep -q previous-kek /run/systemd/system/anastro-secretd.service.d/50-anastro.conf", timeout=60
+    )
+    node1.wait_until_succeeds("systemctl is-active anastro-secretd.service", timeout=60)
+    bundle = node1.succeed(f"{ctl} -C /var/lib/operator/repo secret ls")
+    assert "secrets/kek\n" in bundle and "kek_previous" not in bundle, bundle
     node1.succeed(f"{ctl} secret store rm app/token")
     assert node1.succeed(f"{ctl} secret store ls").strip() == ""
 

@@ -94,6 +94,9 @@ impl std::fmt::Debug for SecretValue {
 pub struct RekeyStatus {
     /// The KEK `secretd` wraps with, by ID (8 bytes derived from it, hex).
     pub kek: String,
+    /// The KEK before it, which `secretd` re-wraps from, if it holds one.
+    #[serde(default)]
+    pub previous: Option<String>,
     /// Versions this pass re-wrapped from the previous KEK.
     pub rewrapped: u64,
     /// Versions still under another KEK: the previous one when `secretd`

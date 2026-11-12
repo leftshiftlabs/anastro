@@ -174,6 +174,7 @@ impl Secretd {
         }
         Ok(RekeyStatus {
             kek: hex(&id),
+            previous: self.previous.as_ref().map(|p| hex(&p.id())),
             rewrapped,
             remaining,
         })

@@ -199,7 +199,7 @@ impl Credentials {
         File {
             path: layout.unit_dir.join(format!("{}.d/{name}", self.unit)),
             content: format!(
-                "# Rendered by machined. Credentials digest: {}\n[Service]\n{}",
+                "{CREDENTIALS_HEADER}{}\n[Service]\n{}",
                 data_encoding::HEXLOWER.encode(&digest[..16]),
                 self.conf
             ),
@@ -213,6 +213,8 @@ impl Credentials {
 /// A unit's credentials drop-in, beside the drop-ins `machined` renders
 /// for other reasons.
 const CREDENTIALS_CONF: &str = "50-anastro-credentials.conf";
+/// How a drop-in with credentials starts.
+const CREDENTIALS_HEADER: &str = "# Rendered by machined. Credentials digest: ";
 
 /// The workspaces store for `apid` (credentials and presigned PUTs for
 /// runners, uploads checked) or `schedd` (GC, §13.12): `dwfs.json`, and the
@@ -1469,7 +1471,9 @@ async fn load_firewall(script: &str, layout: &Layout) -> anyhow::Result<()> {
 /// rendered files changed outside `machined`, reload the firewall table if
 /// something dropped it (restarting `nftables.service` does), and start units
 /// systemd gave up on. A unit someone stopped stays stopped, and a running unit
-/// isn't restarted for a file put back: it reads it on its next start.
+/// isn't restarted for a file put back: it reads it on its next start. But a
+/// running unit whose credentials changed (`anastroctl unseal` sent a new
+/// value) restarts to take them (§8.6).
 pub fn spawn_converge(state: super::NodeState) {
     let Some(layout) = state.layout.clone() else {
         return;
@@ -1591,11 +1595,29 @@ async fn converge(cfg: &Config, plan: &Plan, layout: &Layout) -> anyhow::Result<
         tracing::error!(error = format!("{e:#}"), "rendering the node's settings");
         Vec::new()
     });
+    let renewed: BTreeSet<&str> = written
+        .iter()
+        .filter(|f| f.content.starts_with(CREDENTIALS_HEADER))
+        .filter_map(|f| f.unit)
+        .collect();
     for f in &written {
-        tracing::warn!(path = %f.path.display(), "put back a rendered file changed outside machined");
+        if !f.content.starts_with(CREDENTIALS_HEADER) {
+            tracing::warn!(path = %f.path.display(), "put back a rendered file changed outside machined");
+        }
     }
     if written.iter().any(|f| f.path.starts_with(&layout.unit_dir)) {
         run(Command::new("systemctl").arg("daemon-reload")).await?;
+    }
+    for unit in renewed {
+        let active = Command::new("systemctl")
+            .args(["is-active", "--quiet", unit])
+            .status()
+            .await?
+            .success();
+        if active && !held(unit, layout) {
+            tracing::info!(unit, "restarting with its new credentials");
+            run(Command::new("systemctl").args(["restart", "--no-block", unit])).await?;
+        }
     }
     if let Some(script) = &plan.firewall {
         let present = Command::new("nft")

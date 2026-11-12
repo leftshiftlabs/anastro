@@ -64,7 +64,10 @@ async fn share(
         paths = ?values.keys().collect::<Vec<_>>(),
         "sent a sealed peer its secrets"
     );
-    Ok(Json(SecretValues { values }))
+    Ok(Json(SecretValues {
+        values,
+        remove: Vec::new(),
+    }))
 }
 
 fn check(

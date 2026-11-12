@@ -228,7 +228,10 @@ pub fn values(repo: &Repo, bundle: &Bundle, node: &str) -> anyhow::Result<Secret
         })
         .chain(recovery)
         .collect();
-    Ok(SecretValues { values })
+    Ok(SecretValues {
+        values,
+        remove: Vec::new(),
+    })
 }
 
 /// Send each node the secrets its config (from the repo) needs.
