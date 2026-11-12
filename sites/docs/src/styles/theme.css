@@ -17,6 +17,11 @@
   --sl-color-gray-5: #2a3749;
   --sl-color-gray-6: #162131;
   --sl-color-black: #0f1724;
+
+  /* Tips use the brand's cobalt rather than Starlight's purple. */
+  --sl-color-purple-low: #1b2c55;
+  --sl-color-purple: #86a8ff;
+  --sl-color-purple-high: #d6e0ff;
 }
 
 :root[data-theme="light"] {
@@ -33,9 +38,14 @@
   --sl-color-gray-6: #e5e9ee;
   --sl-color-gray-7: #f3f5f8;
   --sl-color-black: #ffffff;
+
+  --sl-color-purple-low: #e3eafb;
+  --sl-color-purple: #2a56c6;
+  --sl-color-purple-high: #17306f;
 }
 
 .site-title {
+  color: var(--sl-color-white);
   font-stretch: 112%;
   font-weight: 650;
   letter-spacing: -0.01em;
