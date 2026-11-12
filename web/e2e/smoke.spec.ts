@@ -26,7 +26,6 @@ test("sign in, make a project, a thread and a machine", async ({ page }) => {
   await page.getByRole("button", { name: "Skip for now" }).click();
   await expect(page).toHaveURL(/\/$/);
   await expect(page.getByRole("button", { name: /Sign out/ })).toBeVisible();
-  await expect(page.getByText("apid ok · db ok")).toBeVisible();
 
   // A project in the personal org.
   const nav = page.getByRole("complementary", { name: "Navigation" });

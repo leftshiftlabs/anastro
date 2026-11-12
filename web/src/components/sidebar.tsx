@@ -78,7 +78,6 @@ import { requestCustomSnooze } from "./custom-snooze";
 import { ConfirmDialog } from "./confirm";
 import { notify } from "./notices";
 import { MachineDot } from "./state";
-import { StatusBadge } from "./status-badge";
 import { ThreadMenuItems, useThreadActions } from "./thread-menu";
 import { Button } from "./ui/button";
 import { Menu, MenuItem, MenuItemDetail, MenuPopup, MenuSeparator, MenuTrigger } from "./ui/menu";
@@ -236,9 +235,8 @@ export function Sidebar() {
         <Link to="/settings" className={cn(row, "h-8 text-sidebar-muted-foreground hover:text-foreground")} activeProps={{ className: "bg-sidebar-row-active text-foreground" }}>
           <SettingsIcon className="size-4" /> Settings
         </Link>
-        <div className="space-y-1.5 px-2.5 pt-2">
+        <div className="px-2.5 pt-2">
           <Me />
-          <StatusBadge />
         </div>
       </div>
       <ResizeHandle />
