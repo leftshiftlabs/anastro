@@ -16,7 +16,9 @@
   dev ? false,
   seedDisks ? true,
   # Boot each node from the installer (nix/modules/image.nix) with an empty
-  # disk to install to, rather than from a copy of the installed image.
+  # disk to install to, rather than from a copy of the installed image: true
+  # for the USB stick's image, "iso" for the ISO as a CD-ROM (BMC virtual
+  # media).
   installer ? false,
   # Machines besides the cluster's nodes, numbered after them.
   extraNodes ? { },
@@ -189,14 +191,24 @@ pkgs.testers.runNixOSTest {
       import subprocess
 
 
-      INSTALLER = ${if installer then "True" else "False"}
+      INSTALLER: str | None = ${
+        if installer == "iso" then
+          ''"iso"''
+        else if installer then
+          ''"disk"''
+        else
+          "None"
+      }
+      # Machines that start without the installer from now on.
+      DETACHED: set[str] = set()
 
 
       def boot_from_image(machine):
           """Boot `machine` from its own copy-on-write copy of the node image,
           kept across restarts and reboots. With INSTALLER, its disk starts
-          empty and the installer is a second, read-only one, which the firmware
-          boots from until the first holds a system."""
+          empty and the installer is a second, read-only one (a CD-ROM for the
+          ISO), which the firmware boots from until the first holds a system;
+          once its name is in DETACHED, it starts without."""
           start = machine.start
 
           def start_from_image(*args, **kwargs):
@@ -231,11 +243,18 @@ pkgs.testers.runNixOSTest {
                   f"-chardev socket,id=tpm,path={tpm}/ctrl -tpmdev emulator,id=tpm,chardev=tpm"
                   " -device ${first.virtualisation.tpm.deviceModel},tpmdev=tpm"
               )
-              if INSTALLER:
+              if INSTALLER == "disk" and machine.name not in DETACHED:
                   os.environ["QEMU_OPTS"] += (
                       " -drive if=none,id=installer,format=raw,readonly=on,"
-                      "file=${lib.optionalString installer "${first.system.build.installer}/anastro-installer.raw"}"
+                      "file=${lib.optionalString (installer == true) "${first.system.build.installer}/anastro-installer.raw"}"
                       " -device virtio-blk-pci,drive=installer,bootindex=2"
+                  )
+              if INSTALLER == "iso" and machine.name not in DETACHED:
+                  os.environ["QEMU_OPTS"] += (
+                      " -drive if=none,id=installer,media=cdrom,format=raw,readonly=on,"
+                      "file=${lib.optionalString (installer == "iso") "${first.system.build.iso}/anastro-installer_${first.anastro.image.version}.iso"}"
+                      " -device virtio-scsi-pci,id=installer-scsi"
+                      " -device scsi-cd,bus=installer-scsi.0,drive=installer,bootindex=2"
                   )
               try:
                   start(*args, **kwargs)

@@ -15,6 +15,12 @@
 # partitions, block for block), an empty slot B and /var with the node's key
 # and config, so the installed node keeps the identity the operator saw.
 #
+# The installer ISO (system.build.iso) is for servers installed over BMC
+# virtual media, a CD-ROM whose partitions Linux doesn't see: its store and
+# hash tree are files on the ISO9660 filesystem, which the initrd attaches as
+# loop devices for dm-verity to check, and its ESP is El Torito's boot image
+# (and a GPT partition, so it boots from a USB stick too).
+#
 # With anastro.image.secureBoot.keys, systemd-boot and the UKIs are signed for
 # Secure Boot (§3.3), and the ESPs carry the keys for systemd-boot to enroll.
 # The installed UKI (not the installer's) also carries its PCR 11 values signed
@@ -119,6 +125,8 @@ let
       h=$(printf 'anastro-installer:%s' "$1" | sha256sum | cut -c1-32)
       echo "''${h:0:8}-''${h:8:4}-''${h:12:4}-''${h:16:4}-''${h:20:12}"
     }
+    # The ISO's volume ID, which its UKI finds it by: of this store alone.
+    isolabel=ANASTRO_$(echo "''${usrhash:0:16}" | tr a-f A-F)
   '';
 
   # What the installer writes to node.install_disk: systemd-repart definitions
@@ -231,6 +239,28 @@ let
       '';
     }
   );
+
+  # The ISO's filesystem, where the initrd mounts it (machined installs the
+  # ESP's files from it), and the loop devices it attaches its store and hash
+  # tree as, which dm-verity opens and machined copies slot A from.
+  isoMount = "/run/anastro-iso";
+  isoStore = "/dev/disk/anastro-installer/store";
+  isoVerity = "/dev/disk/anastro-installer/verity";
+  isoRules = ''
+    SUBSYSTEM=="block", KERNEL=="loop[0-9]*", ENV{ID_LOOP_BACKING_FILENAME}=="${isoMount}/store/store.raw", SYMLINK+="${lib.removePrefix "/dev/" isoStore}"
+    SUBSYSTEM=="block", KERNEL=="loop[0-9]*", ENV{ID_LOOP_BACKING_FILENAME}=="${isoMount}/store/verity.raw", SYMLINK+="${lib.removePrefix "/dev/" isoVerity}"
+  '';
+
+  # The ISO's UKI: the installer's, its store from the ISO with this volume ID
+  # (anastro.iso=) rather than from partitions.
+  isoUki = mkUki installerUkiFile "systemd.verity_usr_data=${isoStore} systemd.verity_usr_hash=${isoVerity} anastro.installer anastro.iso=$isolabel systemd.setenv=ANASTRO_INSTALL=${payload}" false;
+
+  # Shell that puts espFiles-style `files` under `dir`.
+  installFiles =
+    dir: files:
+    lib.concatStrings (
+      lib.mapAttrsToList (path: f: "install -D -m 0644 ${f.source} ${dir}${path}\n") files
+    );
 in
 {
   imports = [
@@ -386,6 +416,52 @@ in
           ln -s $img $out/anastro-installer.raw
         '';
 
+    # The installer as a hybrid ISO, for BMC virtual media (a CD-ROM) or a USB
+    # stick. Firmware boots the ESP (systemd-boot and the ISO's UKI): El
+    # Torito's boot image, which the GPT also names as an ESP. It's larger
+    # than El Torito's load size can say (32 MB), so the load size is 0, which
+    # firmware takes as up to the end of the ISO9660 volume (edk2: of its
+    # volume space size): the image is a file inside it, not a partition
+    # appended after it. The ISO9660 filesystem also holds the installed
+    # node's ESP under /anastro, as the installer ESP does, and slot A's store
+    # and hash tree (the release's images) under /store.
+    system.build.iso =
+      pkgs.runCommand "anastro-installer-${cfg.version}-iso"
+        {
+          nativeBuildInputs = [
+            pkgs.buildPackages.jq
+            pkgs.buildPackages.dosfstools
+            pkgs.buildPackages.mtools
+            pkgs.buildPackages.xorriso
+          ];
+        }
+        ''
+          ${verityVars}
+          ${installFiles "esp" (
+            espFiles ""
+            // {
+              "/EFI/Linux/${installerUkiFile}".source = "${isoUki}/${installerUkiFile}";
+            }
+          )}
+          truncate -s $(( $(du -sk --apparent-size esp | cut -f1) + 16384 ))K esp.img
+          mkfs.vfat --invariant -n INSTALLER esp.img
+          mcopy -s -i esp.img esp/* ::/
+          ${installFiles "iso" (
+            espFiles "/anastro"
+            // {
+              "/anastro/EFI/Linux/${ukiFile}".source = "${config.system.build.uki}/${ukiFile}";
+            }
+          )}
+          release=${config.system.build.release}
+          mkdir $out
+          xorriso -as mkisofs -o $out/anastro-installer_${cfg.version}.iso \
+            -iso-level 3 -rational-rock -volid "$isolabel" \
+            -e /esp.img -no-emul-boot -efi-boot-part --efi-boot-image \
+            -graft-points iso /esp.img=esp.img \
+            /store/store.raw=$release/anastro_${cfg.version}_$datauuid.store.raw \
+            /store/verity.raw=$release/anastro_${cfg.version}_$hashuuid.verity.raw
+        '';
+
     # The installer's machined writes the ESP and /var; a full reset
     # destroys /var's key slots (§9.4).
     systemd.services.anastro-machined.path = [
@@ -395,14 +471,64 @@ in
       pkgs.cryptsetup
     ];
 
-    # On the installer (anastro.installer on its kernel command line) nothing
-    # below happens: /var stays on the root's tmpfs, and its disk is left as is.
     boot.initrd.supportedFilesystems.ext4 = true;
     boot.initrd.availableKernelModules = [
+      # /var's LUKS.
       "dm_crypt"
       "xts"
+      # The ISO, on a CD-ROM or a BMC's virtual media (USB).
+      "isofs"
+      "usb_storage"
+      "uas"
     ];
+
+    # Booted from the ISO (anastro.iso=<volume ID> on the command line), the
+    # initrd mounts it by its volume ID and attaches its store and hash tree
+    # as loop devices, which these rules name for its UKI's
+    # systemd.verity_usr_{data,hash}=; dm-verity checks them against the
+    # root hash as it would partitions. Files, not partitions: Linux sees
+    # none on a CD-ROM, and a volume ID finds the ISO the same way on a
+    # CD-ROM and on a USB stick. Nothing else names them, so an installed
+    # node (finding its store by the root hash's UUIDs) never mounts its
+    # store from an ISO left attached. In the system too, so the names stay;
+    # by the name losetup gave the kernel (lo_file_name), since the backing
+    # file's path, from the initrd's mount, reads as /store/… there.
+    services.udev.extraRules = isoRules;
+    boot.initrd.services.udev.rules = isoRules;
+
     boot.initrd.systemd = {
+      services.anastro-iso = {
+        description = "Attach the store from the installer ISO";
+        requiredBy = [ "systemd-veritysetup@usr.service" ];
+        before = [ "systemd-veritysetup@usr.service" ];
+        after = [ "systemd-udev-trigger.service" ];
+        unitConfig = {
+          DefaultDependencies = false;
+          ConditionKernelCommandLine = "anastro.iso";
+        };
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+        };
+        script = ''
+          set -f
+          read -r cmdline </proc/cmdline
+          for w in $cmdline; do
+            case $w in anastro.iso=*) label=''${w#anastro.iso=} ;; esac
+          done
+          udevadm wait --timeout=120 "/dev/disk/by-label/$label"
+          mkdir -p ${isoMount}
+          mount -t iso9660 -o ro "/dev/disk/by-label/$label" ${isoMount}
+          losetup --read-only --find ${isoMount}/store/store.raw
+          losetup --read-only --find ${isoMount}/store/verity.raw
+        '';
+      };
+      extraBin.losetup = "${pkgs.util-linux}/bin/losetup";
+
+      # On the installer (anastro.installer on its kernel command line)
+      # nothing below happens: /var stays on the root's tmpfs, and its disk is
+      # left as is.
+
       # /var, from the partition the first boot makes.
       contents."/etc/systemd/system-generators/anastro-var".source =
         pkgs.writeScript "anastro-var-generator" ''

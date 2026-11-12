@@ -125,7 +125,7 @@ ctl *args:
     fi
     exec cargo run -q -p anastroctl -- {{args}}
 
-# Run a NixOS VM test from nix/tests (single, ha).
+# Run a NixOS VM test from nix/tests (single, iso, ha).
 # Each run has its own temp dir (VM state and the VLAN's sockets), so several
 # can run at once; the driver is rooted so a GC can't take it mid-run; and on
 # macOS the host stays awake, since VM clocks drift apart across a sleep.

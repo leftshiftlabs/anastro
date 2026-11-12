@@ -6,7 +6,8 @@
 //! the installer's own store and hash partitions, block for block, under the
 //! UUIDs the installed UKI finds them by; the ESP's files are the installer
 //! ESP's `/anastro`. It then makes the disk the first boot entry, and reboots
-//! into it.
+//! into it. Booted from the installer ISO, both come from the ISO instead: its
+//! store and hash tree as the initrd attached them, and its own `/anastro`.
 
 use std::path::{Path, PathBuf};
 
@@ -15,6 +16,9 @@ use anyhow::{Context as _, bail, ensure};
 use tokio::process::Command;
 
 use super::upgrade::{boot_disk, boot_partition};
+
+/// Where the installer ISO's initrd mounts its filesystem (nix/modules/image.nix).
+const ISO: &str = "/run/anastro-iso";
 
 /// Install to the config's `install_disk`; the disk it went to.
 pub async fn install(cfg: &Config, payload: &Path) -> anyhow::Result<PathBuf> {
@@ -60,25 +64,27 @@ pub async fn install(cfg: &Config, payload: &Path) -> anyhow::Result<PathBuf> {
         let entry = entry?;
         std::fs::copy(entry.path(), defs.join(entry.file_name()))?;
     }
-    let esp = work.join("esp");
-    std::fs::create_dir_all(&esp)?;
+    // The installer ESP, mounted below; or the ISO, which holds the same files.
+    let iso = Path::new(ISO);
+    let from_iso = iso.join("anastro").is_dir();
+    let esp = if from_iso {
+        iso.to_path_buf()
+    } else {
+        let esp = work.join("esp");
+        std::fs::create_dir_all(&esp)?;
+        esp
+    };
     append(
         &defs.join("00-esp.conf"),
         &format!("CopyFiles={}/anastro:/", esp.display()),
     )?;
     append(
         &defs.join("10-store-verity-a.conf"),
-        &format!(
-            "CopyBlocks=/dev/disk/by-partuuid/{}\nUUID={}",
-            slot.hash_from, slot.hash
-        ),
+        &format!("CopyBlocks={}\nUUID={}", slot.hash_from, slot.hash),
     )?;
     append(
         &defs.join("20-store-a.conf"),
-        &format!(
-            "CopyBlocks=/dev/disk/by-partuuid/{}\nUUID={}",
-            slot.data_from, slot.data
-        ),
+        &format!("CopyBlocks={}\nUUID={}", slot.data_from, slot.data),
     )?;
 
     // How /var's key is sealed: to PCR 7, and to the image's signed PCR 11
@@ -87,11 +93,13 @@ pub async fn install(cfg: &Config, payload: &Path) -> anyhow::Result<PathBuf> {
         .context("reading the payload's tpm2-args")?;
 
     tracing::warn!(disk = %disk.display(), "installing: erasing the disk");
-    run(Command::new("mount")
-        .args(["-o", "ro"])
-        .arg(boot_partition()?)
-        .arg(&esp))
-    .await?;
+    if !from_iso {
+        run(Command::new("mount")
+            .args(["-o", "ro"])
+            .arg(boot_partition()?)
+            .arg(&esp))
+        .await?;
+    }
     let written = run(Command::new("systemd-repart")
         .arg(format!("--definitions={}", defs.display()))
         .args(["--dry-run=no", "--empty=force", "--discard=no"])
@@ -105,15 +113,18 @@ pub async fn install(cfg: &Config, payload: &Path) -> anyhow::Result<PathBuf> {
         anyhow::Ok(())
     }
     .await;
-    run(Command::new("umount").arg(&esp)).await?;
+    if !from_iso {
+        run(Command::new("umount").arg(&esp)).await?;
+    }
     finished?;
     tracing::info!(disk = %disk.display(), "installed");
     Ok(disk)
 }
 
-/// Slot A's partitions: the store's (data) and its hash tree's, as the
-/// installer booted them (systemd.verity_usr_{data,hash}=PARTUUID=…) and with
-/// the UUIDs the installed UKI finds them by: its usrhash= halves.
+/// Slot A's devices: the store's (data) and its hash tree's, as the
+/// installer booted them (systemd.verity_usr_{data,hash}=: PARTUUID=… for the
+/// installer's partitions, the ISO's loop devices by path) and the UUIDs the
+/// installed UKI finds them by: its usrhash= halves.
 struct SlotA {
     data_from: String,
     hash_from: String,
@@ -146,9 +157,15 @@ impl SlotA {
                 &h[20..32]
             )
         };
+        let device = |key: &str| {
+            arg(key).map(|v| match v.strip_prefix("PARTUUID=") {
+                Some(uuid) => format!("/dev/disk/by-partuuid/{uuid}"),
+                None => v,
+            })
+        };
         Ok(Self {
-            data_from: arg("systemd.verity_usr_data=PARTUUID=")?,
-            hash_from: arg("systemd.verity_usr_hash=PARTUUID=")?,
+            data_from: device("systemd.verity_usr_data=")?,
+            hash_from: device("systemd.verity_usr_hash=")?,
             data: uuid(&usrhash[..32]),
             hash: uuid(&usrhash[32..]),
         })

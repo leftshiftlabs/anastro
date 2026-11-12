@@ -59,6 +59,16 @@ in
     };
   };
 
+  # The single node installed from the ISO as a CD-ROM (BMC virtual media).
+  iso = cluster {
+    inherit pkgs;
+    name = "iso";
+    configDir = ../clusters/single;
+    testScript = builtins.readFile ./iso.py;
+    seedDisks = false;
+    installer = "iso";
+  };
+
   ha = cluster {
     inherit pkgs;
     name = "ha";

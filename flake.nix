@@ -34,7 +34,7 @@
         };
 
       # The node image as it ships (§3.1), per architecture:
-      # .#nixosConfigurations.node-<arch>.config.system.build.{image,installer,release}.
+      # .#nixosConfigurations.node-<arch>.config.system.build.{image,installer,iso,release}.
       nixosConfigurations = nixpkgs.lib.genAttrs' [ "aarch64-linux" "x86_64-linux" ] (
         system:
         nixpkgs.lib.nameValuePair "node-${nixpkgs.lib.head (nixpkgs.lib.splitString "-" system)}" (
