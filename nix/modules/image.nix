@@ -493,6 +493,12 @@ in
       "isofs"
       "usb_storage"
       "uas"
+      # A node in a VM (Proxmox, KVM): its disk is virtio. Modules on
+      # x86_64, and NixOS's default initrd modules don't have them; the VM
+      # tests didn't notice because their VMs add them to the initrd.
+      "virtio_pci"
+      "virtio_blk"
+      "virtio_scsi"
     ];
 
     # Booted from the ISO (anastro.iso=<volume ID> on the command line), the
