@@ -26,6 +26,23 @@ pub struct Client {
 }
 
 impl Client {
+    /// Run a Messages generation through Claude Code's subscription runtime.
+    /// The token is sent only to the authenticated, node-local sidecar.
+    pub async fn claude_messages(
+        &self,
+        token: &str,
+        body: &serde_json::Value,
+    ) -> Result<reqwest::Response, Error> {
+        Ok(self
+            .http
+            .post(format!("{}/claude/messages", self.base))
+            .bearer_auth(&self.token)
+            .header("anastro-claude-token", token)
+            .json(body)
+            .send()
+            .await?)
+    }
+
     /// `base` is the sidecar's URL, `http://127.0.0.1:7445` by default.
     pub fn new(base: impl Into<String>, token: impl Into<String>) -> Self {
         let token = token.into();

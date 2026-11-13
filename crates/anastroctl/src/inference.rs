@@ -168,6 +168,8 @@ pub enum Kind {
     Openai,
     /// An Anthropic API key (anthropic-api-key).
     Anthropic,
+    /// A Claude subscription through Claude Code. Paste a token from `claude setup-token`.
+    Claude,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -181,6 +183,7 @@ impl Kind {
             Self::Codex => "codex-oauth",
             Self::Openai => "openai-api-key",
             Self::Anthropic => "anthropic-api-key",
+            Self::Claude => "claude-code",
         }
     }
 }
@@ -205,11 +208,18 @@ async fn account(session: &Session, cmd: AccountCmd) -> anyhow::Result<()> {
             budget,
         } => {
             let api_key = match kind {
-                Kind::Codex => None,
+                Kind::Codex | Kind::Claude => None,
                 _ => Some(crate::secrets::read_value("API key")?),
             };
+            let claude_token = if matches!(kind, Kind::Claude) {
+                Some(crate::secrets::read_value(
+                    "Claude subscription token (claude setup-token)",
+                )?)
+            } else {
+                None
+            };
             let body = json!({ "org": org, "kind": kind.api(), "label": label, "api_key": api_key,
-                               "base_url": base_url, "daily_token_budget": budget });
+                               "claude_token": claude_token, "base_url": base_url, "daily_token_budget": budget });
             let out: LinkOutcome = session
                 .call(None, Method::POST, "/v1/inference/accounts", Some(&body))
                 .await?;
@@ -262,6 +272,8 @@ async fn account(session: &Session, cmd: AccountCmd) -> anyhow::Result<()> {
                 .await?;
             let body = if account.kind == "codex-oauth" {
                 json!({})
+            } else if account.kind == "claude-code" {
+                json!({ "claude_token": crate::secrets::read_value("Claude subscription token (claude setup-token)")? })
             } else {
                 json!({ "api_key": crate::secrets::read_value("API key")? })
             };

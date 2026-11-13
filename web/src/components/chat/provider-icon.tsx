@@ -24,7 +24,7 @@ function ClaudeAI({ className, ...props }: SVGProps<SVGSVGElement>) {
 
 /** An inference account's mark: OpenAI's for Codex and OpenAI keys, Claude's for Anthropic's, else its label's initial. */
 export function ProviderIcon({ kind, label, className }: { kind: string; label: string; className?: string }) {
-  if (kind.startsWith("anthropic")) return <ClaudeAI aria-hidden className={cn("size-4 shrink-0", className)} />;
+  if (kind.startsWith("anthropic") || kind === "claude-code") return <ClaudeAI aria-hidden className={cn("size-4 shrink-0", className)} />;
   if (kind.startsWith("codex") || kind.startsWith("openai"))
     return <OpenAI aria-hidden className={cn("size-4 shrink-0 text-black dark:text-white", className)} />;
   return (

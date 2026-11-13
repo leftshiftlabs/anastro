@@ -537,7 +537,7 @@ fn dialect_of(a: &Account) -> Dialect {
         AccountKind::CodexOauth => Dialect::Responses,
         AccountKind::OpenaiApiKey if a.base_url.is_none() => Dialect::Responses,
         AccountKind::OpenaiApiKey => Dialect::ChatCompletions,
-        AccountKind::AnthropicApiKey => Dialect::Messages,
+        AccountKind::AnthropicApiKey | AccountKind::ClaudeCode => Dialect::Messages,
     }
 }
 
@@ -585,35 +585,63 @@ pub(super) async fn send(
     let (mut version, mut cred) = inf.credential(db, account).await?;
     let mut retried = false;
     loop {
-        let prepared = provider::prepare(
-            kind,
-            dialect,
-            account.base_url.as_deref(),
-            &inf.codex,
-            &cred,
-            body.clone(),
-            forwarded,
-            session,
-        )
-        .map_err(|e| Refused::new(StatusCode::BAD_REQUEST, "bad_request", e.to_string()))?;
-        super::reach::request_url(&prepared.url, inf.allow_http_base_urls).map_err(|e| {
-            Refused::new(
-                StatusCode::BAD_GATEWAY,
-                "upstream",
-                format!("refusing the provider URL: {e}"),
+        let (resp, prepared) = if let Credential::ClaudeCode { token } = &*cred {
+            let sidecar = inf.claude.as_ref().ok_or_else(|| {
+                Refused::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "upstream",
+                    "Claude Code needs the agents sidecar",
+                )
+            })?;
+            let resp = sidecar.claude_messages(token, &body).await.map_err(|_| {
+                Refused::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "upstream",
+                    "the Claude Code runtime is unavailable",
+                )
+            })?;
+            (
+                resp,
+                Prepared {
+                    url: "claude-code".into(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    model: body["model"].as_str().unwrap_or_default().to_owned(),
+                    client_stream: body["stream"] == true,
+                },
             )
-        })?;
-        let mut req = inf.http.post(&prepared.url).body(prepared.body.clone());
-        for (k, v) in &prepared.headers {
-            req = req.header(k, v);
-        }
-        let resp = req.send().await.map_err(|e| {
-            Refused::new(
-                StatusCode::BAD_GATEWAY,
-                "upstream",
-                format!("reaching the provider: {}", e.without_url()),
+        } else {
+            let prepared = provider::prepare(
+                kind,
+                dialect,
+                account.base_url.as_deref(),
+                &inf.codex,
+                &cred,
+                body.clone(),
+                forwarded,
+                session,
             )
-        })?;
+            .map_err(|e| Refused::new(StatusCode::BAD_REQUEST, "bad_request", e.to_string()))?;
+            super::reach::request_url(&prepared.url, inf.allow_http_base_urls).map_err(|e| {
+                Refused::new(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream",
+                    format!("refusing the provider URL: {e}"),
+                )
+            })?;
+            let mut req = inf.http.post(&prepared.url).body(prepared.body.clone());
+            for (k, v) in &prepared.headers {
+                req = req.header(k, v);
+            }
+            let resp = req.send().await.map_err(|e| {
+                Refused::new(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream",
+                    format!("reaching the provider: {}", e.without_url()),
+                )
+            })?;
+            (resp, prepared)
+        };
         let status = resp.status();
         let limits = provider::limit_headers(
             resp.headers()
@@ -711,11 +739,15 @@ impl Drop for Recorder {
                 )
             });
         let db = self.db.clone();
+        let needs_reauth = m.error_code.as_deref() == Some("authentication_error");
         let source = self.pause_context;
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
         rt.spawn(async move {
+            if needs_reauth && let Err(e) = store::mark(&db, record.account, "needs_reauth", Some("the provider rejected the account's credentials; re-authenticate the account"), None).await {
+                tracing::warn!(error = %e, "marking an account for re-authentication");
+            }
             if let (Some((until, _)), Some(thread), Some(source)) =
                 (&limited, record.thread, source)
                 && record.principal == format!("thread:{thread}")
@@ -1164,6 +1196,12 @@ async fn models_of(
     let kind = kind_of(account);
     if kind == AccountKind::CodexOauth {
         return Ok(codex_models(inf, db, account).await);
+    }
+    if kind == AccountKind::ClaudeCode {
+        return Ok(["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"]
+            .into_iter()
+            .map(|id| (id.to_owned(), models::capabilities(kind, id)))
+            .collect());
     }
     let v = provider_models(inf, db, account).await?;
     Ok(v["data"]

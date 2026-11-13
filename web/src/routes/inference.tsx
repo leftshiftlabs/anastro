@@ -454,10 +454,11 @@ function LinkDialog({ org, open, reauth, onClose }: { org: Org; open: boolean; r
   };
   const submit = useMutation({
     mutationFn: async (kind: AccountKind) => {
-      const apiKey = kind === "codex-oauth" ? undefined : key.trim();
+      const apiKey = kind === "codex-oauth" || kind === "claude-code" ? undefined : key.trim();
+      const claudeToken = kind === "claude-code" ? key.trim() : undefined;
       if (reauth)
         return call(
-          api.POST("/v1/inference/accounts/{id}/reauth", { params: { path: { id: reauth.id } }, body: apiKey ? { api_key: apiKey } : {} }),
+          api.POST("/v1/inference/accounts/{id}/reauth", { params: { path: { id: reauth.id } }, body: { api_key: apiKey, claude_token: claudeToken } }),
         );
       return call(
         api.POST("/v1/inference/accounts", {
@@ -466,7 +467,8 @@ function LinkDialog({ org, open, reauth, onClose }: { org: Org; open: boolean; r
             org: org.id,
             label: label.trim() || undefined,
             api_key: apiKey,
-            base_url: kind !== "codex-oauth" && baseUrl.trim() ? baseUrl.trim() : undefined,
+            claude_token: claudeToken,
+            base_url: kind !== "codex-oauth" && kind !== "claude-code" && baseUrl.trim() ? baseUrl.trim() : undefined,
           },
         }),
       );
@@ -509,10 +511,6 @@ function LinkDialog({ org, open, reauth, onClose }: { org: Org; open: boolean; r
                 <span className="text-xs text-muted-foreground">{k.description}</span>
               </button>
             ))}
-            <p className="pt-1 text-xs text-muted-foreground">
-              Claude subscriptions (Free, Pro, Max) can't be linked: Anthropic's terms don't allow their sign-in in other tools. Use an
-              Anthropic API key.
-            </p>
           </DialogPanel>
         )}
         {kind && (
@@ -543,24 +541,30 @@ function LinkDialog({ org, open, reauth, onClose }: { org: Org; open: boolean; r
                     <Field label="Label" hint="Shown in the model picker.">
                       <Input
                         aria-label="Label"
-                        placeholder={kind === "openai-api-key" ? "OpenAI" : "Anthropic"}
+                        placeholder={kind === "claude-code" ? "My Claude" : kind === "openai-api-key" ? "OpenAI" : "Anthropic"}
                         value={label}
                         onChange={(e) => setLabel(e.target.value)}
                       />
                     </Field>
                   )}
-                  <Field label={reauth ? "New API key" : "API key"} hint="Stored encrypted on the control plane; never shown again.">
+                  {kind === "claude-code" && (
+                    <p className="text-sm text-muted-foreground">
+                      Run <code>claude setup-token</code> on your computer, sign in with your Claude plan, and paste the token here.
+                      Requests use your subscription limits. Replace the token here when it expires.
+                    </p>
+                  )}
+                  <Field label={kind === "claude-code" ? "Subscription token" : reauth ? "New API key" : "API key"} hint="Stored encrypted on the control plane; never shown again.">
                     <Input
-                      aria-label="API key"
+                      aria-label={kind === "claude-code" ? "Subscription token" : "API key"}
                       type="password"
                       autoComplete="off"
                       font="mono"
-                      placeholder={kind === "openai-api-key" ? "sk-…" : "sk-ant-…"}
+                      placeholder={kind === "claude-code" ? "sk-ant-oat01-…" : kind === "openai-api-key" ? "sk-…" : "sk-ant-…"}
                       value={key}
                       onChange={(e) => setKey(e.target.value)}
                     />
                   </Field>
-                  {!reauth && (
+                  {!reauth && kind !== "claude-code" && (
                     <Field
                       label="Base URL (optional)"
                       hint={`For another ${kind === "openai-api-key" ? "OpenAI" : "Anthropic"}-compatible API. It must be https://; requests go there from inside the cluster.`}
@@ -590,7 +594,7 @@ function LinkDialog({ org, open, reauth, onClose }: { org: Org; open: boolean; r
               </Button>
               <Button type="submit" disabled={submit.isPending || (kind !== "codex-oauth" && !key.trim())}>
                 {submit.isPending && <Spinner />}
-                {kind === "codex-oauth" ? "Get a code" : reauth ? "Replace key" : "Link account"}
+                {kind === "codex-oauth" ? "Get a code" : reauth ? kind === "claude-code" ? "Replace token" : "Replace key" : "Link account"}
               </Button>
             </DialogFooter>
           </form>

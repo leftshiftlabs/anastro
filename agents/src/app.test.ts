@@ -21,6 +21,7 @@ test("thread routes reject unauthenticated callers", async () => {
   for (const [method, path] of [
     ["GET", `/threads/${crypto.randomUUID()}`],
     ["POST", "/threads"],
+    ["POST", "/claude/messages"],
   ]) {
     const res = await app.request(path, { method });
     expect(res.status).toBe(401);

@@ -91,8 +91,8 @@ anastroctl thread [OPTIONS] <COMMAND>
 
 | Command | Description |
 | --- | --- |
-| [`create`](#anastroctl-thread-create) | Start a thread in a project, on a message if given. |
-| [`list`](#anastroctl-thread-list) | A project's threads, newest first. |
+| [`create`](#anastroctl-thread-create) | Start a thread, using a one-off scope when no project is selected. |
+| [`list`](#anastroctl-thread-list) | A project's threads, or your one-off threads, newest first. |
 | [`get`](#anastroctl-thread-get) | A thread: its state, its machines and its log, oldest first. |
 | [`set`](#anastroctl-thread-set) | Change its title or access, or your own view of it: pinned, settled, snoozed. |
 | [`send`](#anastroctl-thread-send) | Send a message. |
@@ -113,7 +113,7 @@ anastroctl thread [OPTIONS] <COMMAND>
 
 ## anastroctl thread create
 
-Start a thread in a project, on a message if given.
+Start a thread, using a one-off scope when no project is selected.
 
 ```sh
 anastroctl thread create [OPTIONS] [MESSAGE]
@@ -126,13 +126,14 @@ anastroctl thread create [OPTIONS] [MESSAGE]
 | Option | Description |
 | --- | --- |
 | `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--one-off` | Start without a project, overriding the context's project. |
 | `--title <TITLE>` | Default: `""`. |
 | `--model <MODEL>` | The model to ask the inference gateway for. |
 | `--access <ACCESS>` | Default: `[threads] default_access`. One of `supervised`, `full`. |
 
 ## anastroctl thread list
 
-A project's threads, newest first.
+A project's threads, or your one-off threads, newest first.
 
 ```sh
 anastroctl thread list [OPTIONS]
@@ -141,6 +142,7 @@ anastroctl thread list [OPTIONS]
 | Option | Description |
 | --- | --- |
 | `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--one-off` | List one-off threads, overriding the context's project. |
 | `--archived` |  |
 
 ## anastroctl thread get
@@ -1915,7 +1917,7 @@ anastroctl inference account add [OPTIONS] <KIND>
 
 | Argument | Description |
 | --- | --- |
-| `<KIND>` | Possible values: - codex:     A ChatGPT plan, through the Codex backend (codex-oauth) - openai:    An OpenAI API key (openai-api-key) - anthropic: An Anthropic API key (anthropic-api-key). |
+| `<KIND>` | Possible values: - codex:     A ChatGPT plan, through the Codex backend (codex-oauth) - openai:    An OpenAI API key (openai-api-key) - anthropic: An Anthropic API key (anthropic-api-key) - claude:    A Claude subscription through Claude Code. Paste a token from `claude setup-token`. |
 
 | Option | Description |
 | --- | --- |

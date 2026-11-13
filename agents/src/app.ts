@@ -6,6 +6,7 @@ import type { MiddlewareHandler } from "hono";
 import { streamSSE } from "hono/streaming";
 import type { Approval } from "./approvals";
 import type { Question } from "./questions";
+import { ClaudeRequest, claudeMessages } from "./claude";
 import { run, type Commands } from "./commands";
 import { HeldElsewhere, HostError, type Host, type HostEvent, type ThreadState } from "./host";
 
@@ -550,6 +551,14 @@ export function createApp(host?: Host, commands?: Commands, credential?: string)
   };
   app.use("/threads", authenticate);
   app.use("/threads/*", authenticate);
+  app.use("/claude/*", authenticate);
+  app.post("/claude/messages", async (c) => {
+    const token = c.req.header("anastro-claude-token");
+    if (!token?.startsWith("sk-ant-oat01-")) return problem(400, "missing Claude Code subscription token");
+    const body = ClaudeRequest.safeParse(await c.req.json());
+    if (!body.success) return problem(400, "invalid Claude Code Messages request");
+    return claudeMessages(body.data, token, c.req.raw.signal);
+  });
   const dispatch = commands ?? { dispatch: (c: Parameters<typeof run>[1]) => run(host, c) };
 
   app.openapi(routes.create, async (c) => c.json(stateOut(await host.create(c.req.valid("json"))), 200));

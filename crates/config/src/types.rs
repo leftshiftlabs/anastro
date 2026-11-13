@@ -711,7 +711,12 @@ pub struct Inference {
 }
 
 /// The account kinds the gateway serves (§17.1).
-pub const INFERENCE_KINDS: [&str; 3] = ["codex-oauth", "openai-api-key", "anthropic-api-key"];
+pub const INFERENCE_KINDS: [&str; 4] = [
+    "codex-oauth",
+    "openai-api-key",
+    "anthropic-api-key",
+    "claude-code",
+];
 
 impl Inference {
     /// The longest personal gateway token (`token_ttl.personal_max`, 24 h).

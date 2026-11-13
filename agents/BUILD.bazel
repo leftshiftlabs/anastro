@@ -12,6 +12,7 @@ copy_to_bin(
     name = "files",
     srcs = glob(["src/**"]) + [
         "package.json",
+        "build.mjs",
         "tsconfig.json",
     ],
 )

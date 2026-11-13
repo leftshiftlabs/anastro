@@ -40,6 +40,7 @@ impl Dialect {
 pub enum Credential {
     ApiKey { key: String },
     Codex(CodexTokens),
+    ClaudeCode { token: String },
 }
 
 impl std::fmt::Debug for Credential {
@@ -47,6 +48,7 @@ impl std::fmt::Debug for Credential {
         match self {
             Self::ApiKey { .. } => f.write_str("ApiKey(..)"),
             Self::Codex(t) => t.fmt(f),
+            Self::ClaudeCode { .. } => f.write_str("ClaudeCode(..)"),
         }
     }
 }
@@ -286,7 +288,7 @@ pub fn models_request(
 /// (`anastroctl inference account test`).
 pub fn test_request(kind: AccountKind, model: &str) -> (Dialect, Value) {
     match kind {
-        AccountKind::AnthropicApiKey => (
+        AccountKind::AnthropicApiKey | AccountKind::ClaudeCode => (
             Dialect::Messages,
             json!({ "model": model, "max_tokens": 1, "stream": true,
                     "messages": [{ "role": "user", "content": "ping" }] }),
@@ -305,7 +307,7 @@ pub fn default_test_model(kind: AccountKind, codex: &CodexConfig) -> String {
     match kind {
         AccountKind::CodexOauth => codex.models.first().cloned().unwrap_or_default(),
         AccountKind::OpenaiApiKey => "gpt-5-mini".into(),
-        AccountKind::AnthropicApiKey => "claude-haiku-4-5".into(),
+        AccountKind::AnthropicApiKey | AccountKind::ClaudeCode => "claude-haiku-4-5".into(),
     }
 }
 

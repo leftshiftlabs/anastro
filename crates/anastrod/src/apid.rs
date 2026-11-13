@@ -243,6 +243,12 @@ fn inference(args: &Args) -> anyhow::Result<Option<std::sync::Arc<anastro_api::I
             anastro_inference::codex::CodexConfig::load(path).map_err(anyhow::Error::msg)?,
         );
     }
+    if let Some(url) = &args.agents_url {
+        inf = inf.with_claude(anastro_agents_client::Client::new(
+            url,
+            args.agents_token.as_deref().expect("required by clap"),
+        ));
+    }
     tracing::info!("inference gateway enabled");
     Ok(Some(std::sync::Arc::new(inf)))
 }

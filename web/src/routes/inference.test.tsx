@@ -282,6 +282,27 @@ test("linking asks to confirm it's you inside the dialog", async () => {
   expect(screen.getAllByRole("dialog")).toHaveLength(1);
 });
 
+test("links a Claude subscription using a masked setup token", async () => {
+  inAcme();
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/inference/accounts": [],
+    "GET /v1/inference/usage": [],
+    "POST /v1/inference/accounts": { state: "linked", account: account({ kind: "claude-code", label: "My Claude" }) },
+  });
+  renderApp("/settings/inference");
+  fireEvent.click(await screen.findByRole("button", { name: /Add account/ }));
+  fireEvent.click(await screen.findByRole("button", { name: /Claude Code subscription/ }));
+  expect(screen.getByText("claude setup-token")).toBeInTheDocument();
+  expect(screen.queryByLabelText("Base URL")).toBeNull();
+  expect(screen.getByLabelText("Subscription token")).toHaveAttribute("type", "password");
+  fireEvent.change(screen.getByLabelText("Label"), { target: { value: "My Claude" } });
+  fireEvent.change(screen.getByLabelText("Subscription token"), { target: { value: "sk-ant-oat01-test-subscription" } });
+  fireEvent.click(screen.getByRole("button", { name: "Link account" }));
+  expect(await screen.findByText(/My Claude is linked/)).toBeInTheDocument();
+  expect(api.find("POST", "/v1/inference/accounts")[0].body).toEqual({ kind: "claude-code", org: "o2", label: "My Claude", claude_token: "sk-ant-oat01-test-subscription" });
+});
+
 test("members see the accounts but can't change them", async () => {
   useUi.setState({ org: "o2" });
   fakeApi({

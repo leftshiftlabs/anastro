@@ -4685,7 +4685,7 @@ export interface components {
             email?: string | null;
             /** Format: uuid */
             id: string;
-            /** @description `codex-oauth`, `openai-api-key` or `anthropic-api-key`. */
+            /** @description `codex-oauth`, `openai-api-key`, `anthropic-api-key` or `claude-code`. */
             kind: string;
             label: string;
             /** Format: date-time */
@@ -4787,12 +4787,15 @@ export interface components {
         };
         /**
          * @description `POST /v1/inference/accounts`. API-key kinds need `api_key`; `codex-oauth`
-         *     starts a device-code login unless `codex_auth` imports one.
+         *     starts a device-code login unless `codex_auth` imports one; `claude-code`
+         *     takes `claude_token` from `claude setup-token`.
          */
         LinkAccount: {
             api_key?: string | null;
             /** @description For API-key kinds: another OpenAI- or Anthropic-compatible API (https). */
             base_url?: string | null;
+            /** @description A long-lived subscription token from `claude setup-token`, for `claude-code`. */
+            claude_token?: string | null;
             /** @description A Codex CLI login (`~/.codex/auth.json`) to move here. */
             codex_auth?: unknown;
             /** Format: int64 */
@@ -5553,11 +5556,13 @@ export interface components {
             message: string;
         };
         /**
-         * @description `POST /v1/inference/accounts/{id}/reauth`: a new API key, a Codex login to
-         *     import, or neither for a new device code.
+         * @description `POST /v1/inference/accounts/{id}/reauth`: a new API key, Claude subscription
+         *     token, Codex login to import, or no credential for a new Codex device code.
          */
         Reauth: {
             api_key?: string | null;
+            /** @description A replacement token from `claude setup-token`. */
+            claude_token?: string | null;
             codex_auth?: unknown;
         };
         /** @description `POST /v1/hosts/rebalance`. */

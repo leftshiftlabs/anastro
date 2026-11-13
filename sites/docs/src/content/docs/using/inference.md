@@ -6,7 +6,7 @@ sidebar:
 ---
 
 Threads call models through the cluster's **inference gateway**, using the **inference accounts**
-linked to your org: a ChatGPT plan, or an OpenAI or Anthropic API key. Accounts are linked once per
+linked to your org: a ChatGPT or Claude plan, or an OpenAI or Anthropic API key. Accounts are linked once per
 org, and every thread in the org can use them. Their credentials stay on the control plane; threads
 and machines get short-lived tokens for the gateway instead.
 
@@ -15,11 +15,12 @@ and machines get short-lived tokens for the gateway instead.
 | Kind | `anastroctl inference account add` | What it is |
 |---|---|---|
 | ChatGPT (Codex) | `codex` | A ChatGPT plan, signed in the way the Codex CLI signs in: a link and a one-time code |
+| Claude Code subscription | `claude` | A Claude plan through the official Claude Code runtime, using a token from `claude setup-token` |
 | OpenAI API key | `openai` | An OpenAI key, or a key for another OpenAI-compatible API at its base URL |
 | Anthropic API key | `anthropic` | An Anthropic key for Claude models, or a key for an Anthropic-compatible API |
 
-Claude subscriptions (Free, Pro, Max) can't be linked: Anthropic's terms don't allow their sign-in
-in third-party tools. Use an Anthropic API key for Claude models.
+Claude subscription requests run through Anthropic's Agent SDK and Claude Code. They draw from
+your plan's usage limits. See [Anthropic's subscription guidance](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan).
 
 :::caution[ChatGPT plans]
 Linking a ChatGPT plan uses the same unofficial path as the Codex CLI and other community tools. It
@@ -37,11 +38,16 @@ Org owners and admins link accounts. In the web UI, open **Settings → Inferenc
   sign-in in ChatGPT's **Settings → Security** (a workspace admin may have to allow it).
 - **OpenAI API key** and **Anthropic API key** take the key, and an optional **Base URL** for a
   compatible API (`https://` only).
+- **Claude Code subscription** takes the token printed by `claude setup-token` after you sign in
+  on your computer. The cluster stores it encrypted and uses it only with Claude Code. Generate
+  another token and re-authenticate the account when it expires. The cluster needs the agents
+  sidecar, which ships the matching Claude Code executable.
 
 From the CLI, which works the same over SSH:
 
 ```sh
 anastroctl inference account add codex --label "Team Pro"
+anastroctl inference account add claude --label "My Claude" # prompts for the setup token
 anastroctl inference account add anthropic                 # reads the key from stdin or a prompt
 anastroctl inference account add openai --base-url https://llm.example.com/v1 --label "Internal"
 ```

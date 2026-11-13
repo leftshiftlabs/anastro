@@ -148,6 +148,25 @@ fn check_key(key: Option<&str>) -> Result<String, ApiError> {
     }
 }
 
+fn claude_credential(token: Option<&str>) -> Result<Credential, ApiError> {
+    let token = token
+        .map(str::trim)
+        .filter(|t| {
+            t.starts_with("sk-ant-oat01-")
+                && t.len() > 32
+                && t.bytes().all(|b| b.is_ascii_graphic())
+        })
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "claude_token must be a subscription token from claude setup-token",
+            )
+        })?;
+    Ok(Credential::ClaudeCode {
+        token: token.to_owned(),
+    })
+}
+
 fn check_base_url(inf: &Inference, url: &str) -> Result<String, ApiError> {
     super::reach::base_url(url, inf.allow_http_base_urls)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))
@@ -158,6 +177,7 @@ fn default_label(kind: AccountKind) -> &'static str {
         AccountKind::CodexOauth => "ChatGPT",
         AccountKind::OpenaiApiKey => "OpenAI",
         AccountKind::AnthropicApiKey => "Anthropic",
+        AccountKind::ClaudeCode => "Claude Code",
     }
 }
 
@@ -232,6 +252,25 @@ async fn link_account(
         linked_by: Some(user),
     };
     let (profile, base_url, cred) = match kind {
+        AccountKind::ClaudeCode => {
+            if inf.claude.is_none() {
+                return Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Claude Code needs the agents sidecar",
+                ));
+            }
+            if req.api_key.is_some() || req.base_url.is_some() || req.codex_auth.is_some() {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "claude-code accounts take only claude_token credentials",
+                ));
+            }
+            (
+                Profile::default(),
+                None,
+                claude_credential(req.claude_token.as_deref())?,
+            )
+        }
         AccountKind::OpenaiApiKey | AccountKind::AnthropicApiKey => {
             let key = check_key(req.api_key.as_deref())?;
             let base = req
@@ -550,6 +589,10 @@ async fn reauth_account(
     let user = user_of(&principal)?;
     let account = managed(&db, user, id).await?;
     let (profile, cred) = match kind_of(&account) {
+        AccountKind::ClaudeCode => (
+            Profile::default(),
+            claude_credential(req.claude_token.as_deref())?,
+        ),
         AccountKind::CodexOauth => {
             let Some(auth) = &req.codex_auth else {
                 let login =

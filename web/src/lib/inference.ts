@@ -1,13 +1,18 @@
 // Inference accounts as the UI shows them (§17.1–§17.2).
 import type { AccountStatus, InferenceAccount, UsageEntry } from "@/api/types";
 
-export type AccountKind = "codex-oauth" | "openai-api-key" | "anthropic-api-key";
+export type AccountKind = "codex-oauth" | "openai-api-key" | "anthropic-api-key" | "claude-code";
 
 export const kinds: { kind: AccountKind; name: string; description: string }[] = [
   {
     kind: "codex-oauth",
     name: "ChatGPT (Codex)",
     description: "Sign in with a ChatGPT plan, the way the Codex CLI does: a link and a one-time code.",
+  },
+  {
+    kind: "claude-code",
+    name: "Claude Code subscription",
+    description: "Use your Claude Pro or Max plan through Claude Code with a token from claude setup-token.",
   },
   {
     kind: "openai-api-key",

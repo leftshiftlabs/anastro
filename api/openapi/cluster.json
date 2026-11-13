@@ -15980,7 +15980,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`codex-oauth`, `openai-api-key` or `anthropic-api-key`."
+            "description": "`codex-oauth`, `openai-api-key`, `anthropic-api-key` or `claude-code`."
           },
           "label": {
             "type": "string"
@@ -16242,7 +16242,7 @@
       },
       "LinkAccount": {
         "type": "object",
-        "description": "`POST /v1/inference/accounts`. API-key kinds need `api_key`; `codex-oauth`\nstarts a device-code login unless `codex_auth` imports one.",
+        "description": "`POST /v1/inference/accounts`. API-key kinds need `api_key`; `codex-oauth`\nstarts a device-code login unless `codex_auth` imports one; `claude-code`\ntakes `claude_token` from `claude setup-token`.",
         "required": [
           "kind"
         ],
@@ -16259,6 +16259,13 @@
               "null"
             ],
             "description": "For API-key kinds: another OpenAI- or Anthropic-compatible API (https)."
+          },
+          "claude_token": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A long-lived subscription token from `claude setup-token`, for `claude-code`."
           },
           "codex_auth": {
             "description": "A Codex CLI login (`~/.codex/auth.json`) to move here."
@@ -18413,13 +18420,20 @@
       },
       "Reauth": {
         "type": "object",
-        "description": "`POST /v1/inference/accounts/{id}/reauth`: a new API key, a Codex login to\nimport, or neither for a new device code.",
+        "description": "`POST /v1/inference/accounts/{id}/reauth`: a new API key, Claude subscription\ntoken, Codex login to import, or no credential for a new Codex device code.",
         "properties": {
           "api_key": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "claude_token": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A replacement token from `claude setup-token`."
           },
           "codex_auth": {}
         }

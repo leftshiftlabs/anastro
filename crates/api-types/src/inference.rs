@@ -21,7 +21,7 @@ pub enum AccountStatus {
 pub struct InferenceAccount {
     pub id: Uuid,
     pub org: Uuid,
-    /// `codex-oauth`, `openai-api-key` or `anthropic-api-key`.
+    /// `codex-oauth`, `openai-api-key`, `anthropic-api-key` or `claude-code`.
     pub kind: String,
     pub label: String,
     pub status: AccountStatus,
@@ -55,7 +55,8 @@ pub struct InferenceAccount {
 }
 
 /// `POST /v1/inference/accounts`. API-key kinds need `api_key`; `codex-oauth`
-/// starts a device-code login unless `codex_auth` imports one.
+/// starts a device-code login unless `codex_auth` imports one; `claude-code`
+/// takes `claude_token` from `claude setup-token`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct LinkAccount {
     /// Org ID or name; default: your personal org, or your only one.
@@ -66,6 +67,9 @@ pub struct LinkAccount {
     pub label: Option<String>,
     #[serde(default)]
     pub api_key: Option<String>,
+    /// A long-lived subscription token from `claude setup-token`, for `claude-code`.
+    #[serde(default)]
+    pub claude_token: Option<String>,
     /// For API-key kinds: another OpenAI- or Anthropic-compatible API (https).
     #[serde(default)]
     pub base_url: Option<String>,
@@ -76,10 +80,13 @@ pub struct LinkAccount {
     pub daily_token_budget: Option<i64>,
 }
 
-/// `POST /v1/inference/accounts/{id}/reauth`: a new API key, a Codex login to
-/// import, or neither for a new device code.
+/// `POST /v1/inference/accounts/{id}/reauth`: a new API key, Claude subscription
+/// token, Codex login to import, or no credential for a new Codex device code.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct Reauth {
+    /// A replacement token from `claude setup-token`.
+    #[serde(default)]
+    pub claude_token: Option<String>,
     #[serde(default)]
     pub api_key: Option<String>,
     #[serde(default)]

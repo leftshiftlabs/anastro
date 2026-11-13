@@ -23,6 +23,8 @@ use uuid::Uuid;
 
 const ANTHROPIC_KEY: &str = "sk-ant-test-0123456789";
 const OPENAI_KEY: &str = "sk-openai-test-0123456789";
+const CLAUDE_TOKEN: &str = "sk-ant-oat01-test-subscription-0123456789";
+const SIDECAR_TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
 /// What the fake provider saw and how it behaves.
 #[derive(Default)]
@@ -121,6 +123,30 @@ async fn anthropic(State(fake): State<Shared>, headers: HeaderMap, body: Bytes) 
                  "usage": { "input_tokens": 10, "output_tokens": 5 } }),
     )
     .into_response()
+}
+
+async fn claude(State(fake): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+    assert_eq!(
+        header(&headers, "authorization"),
+        format!("Bearer {SIDECAR_TOKEN}")
+    );
+    assert!(header(&headers, "anastro-claude-token").starts_with("sk-ant-oat01-"));
+    let v = record(&fake, "/claude/messages", &headers, &body).await;
+    if v["stream"] == true {
+        events(&[
+            (
+                "message_start",
+                json!({"type":"message_start","message":{"usage":{"input_tokens":12,"output_tokens":0}}}),
+            ),
+            (
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}),
+            ),
+            ("message_stop", json!({"type":"message_stop"})),
+        ])
+    } else {
+        Json(json!({"type":"message","model":v["model"],"content":[{"type":"text","text":"pong"}],"usage":{"input_tokens":12,"output_tokens":3}})).into_response()
+    }
 }
 
 use axum::Json;
@@ -268,6 +294,7 @@ async fn fake_provider() -> (String, Shared) {
     }));
     let router = Router::new()
         .route("/v1/messages", post(anthropic))
+        .route("/claude/messages", post(claude))
         .route("/v1/responses", post(openai_responses))
         .route("/v1/chat/completions", post(openai_chat))
         .route("/v1/models", get(openai_models))
@@ -305,6 +332,7 @@ impl Cluster {
             .map(|_| {
                 Arc::new(
                     Inference::new(kek.clone(), signer.clone())
+                        .with_claude(anastro_agents_client::Client::new(&base, SIDECAR_TOKEN))
                         .with_codex(codex.clone())
                         .with_http_base_urls(true),
                 )
@@ -696,6 +724,128 @@ async fn api_keys_link_serve_and_never_leak(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(n, 0);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn claude_subscriptions_use_the_native_sidecar_and_keep_tokens_sealed(pool: PgPool) {
+    let c = Cluster::new(pool.clone(), 1).await;
+    let owner = user(&pool, "claude-owner").await;
+    let member = user(&pool, "claude-member").await;
+    org(
+        &pool,
+        "claude-org",
+        &[(&owner, "owner"), (&member, "member")],
+    )
+    .await;
+    let link = json!({"org":"claude-org","kind":"claude-code","claude_token":CLAUDE_TOKEN});
+    let (status, _) = c
+        .call(
+            Method::POST,
+            "/v1/inference/accounts",
+            Some(member.key),
+            Some(link.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for extra in [
+        json!({"claude_token":"sk-ant-api-key"}),
+        json!({"base_url":"https://example.com"}),
+        json!({"api_key":"secret"}),
+    ] {
+        let mut invalid = link.clone();
+        invalid
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (status, _) = c
+            .call(
+                Method::POST,
+                "/v1/inference/accounts",
+                Some(owner.key),
+                Some(invalid),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let (status, linked) = c
+        .call(
+            Method::POST,
+            "/v1/inference/accounts",
+            Some(owner.key),
+            Some(link),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{linked}");
+    assert!(!linked.to_string().contains(CLAUDE_TOKEN));
+    let id = linked["account"]["id"].as_str().unwrap();
+    let (ciphertext,): (Vec<u8>,) =
+        sqlx::query_as("select ciphertext from inference.credentials where account_id = $1")
+            .bind(id.parse::<Uuid>().unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        !ciphertext
+            .windows(CLAUDE_TOKEN.len())
+            .any(|w| w == CLAUDE_TOKEN.as_bytes())
+    );
+    let (status, models) = c
+        .call(
+            Method::GET,
+            "/v1/inference/models?org=claude-org",
+            Some(owner.key),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{models}");
+    assert!(
+        models["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["account_kind"] == "claude-code" && m["id"] == "claude-haiku-4-5")
+    );
+    let (status, headers, response) = c.call_on(0, Method::POST, "/v1/inference/messages", Some(owner.key), &[("anastro-org", "claude-org"), ("anastro-account", id)],
+        Some(json!({"model":"claude-haiku-4-5","stream":true,"max_tokens":32,"messages":[{"role":"user","content":"ping"}]}))).await;
+    assert_eq!(status, StatusCode::OK, "{response:?}");
+    assert_eq!(header(&headers, "content-type"), "text/event-stream");
+    assert!(
+        sse_events(&response)
+            .iter()
+            .any(|e| e.event == "message_stop")
+    );
+    let calls = c.upstream("/claude/messages");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(header(&calls[0].0, "anastro-claude-token"), CLAUDE_TOKEN);
+    assert!(
+        c.upstream("/v1/messages").is_empty(),
+        "subscription tokens never reach the direct API adapter"
+    );
+    let usage = c.usage(1).await;
+    assert_eq!((usage[0].1, usage[0].2, usage[0].3.as_str()), (12, 3, "ok"));
+    let (status, tested) = c
+        .call(
+            Method::POST,
+            &format!("/v1/inference/accounts/{id}/test"),
+            Some(owner.key),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(tested["ok"], true, "{tested}");
+    let replacement = format!("{CLAUDE_TOKEN}-replacement");
+    let (status, reauthed) = c
+        .call(
+            Method::POST,
+            &format!("/v1/inference/accounts/{id}/reauth"),
+            Some(owner.key),
+            Some(json!({"claude_token":replacement})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reauthed}");
+    assert_eq!(reauthed["account"]["id"], id);
+    assert_eq!(reauthed["account"]["credential_version"], 2);
+    assert!(!reauthed.to_string().contains(&replacement));
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]

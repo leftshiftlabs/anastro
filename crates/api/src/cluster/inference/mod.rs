@@ -46,6 +46,7 @@ pub struct Inference {
     signer: Signer,
     codex: CodexConfig,
     http: reqwest::Client,
+    claude: Option<anastro_agents_client::Client>,
     personal_max: Duration,
     allow_machine_tokens: bool,
     /// The kinds orgs may link (`inference.account_kinds`); empty for all.
@@ -68,6 +69,7 @@ impl Inference {
             signer,
             codex: CodexConfig::pinned(),
             http: reach::client(false),
+            claude: None,
             personal_max: PERSONAL_MAX,
             allow_machine_tokens: false,
             kinds: Vec::new(),
@@ -79,6 +81,11 @@ impl Inference {
 
     pub fn with_codex(mut self, codex: CodexConfig) -> Self {
         self.codex = codex;
+        self
+    }
+
+    pub fn with_claude(mut self, sidecar: anastro_agents_client::Client) -> Self {
+        self.claude = Some(sidecar);
         self
     }
 
