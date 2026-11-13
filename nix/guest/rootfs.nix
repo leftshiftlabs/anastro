@@ -14,7 +14,6 @@
   cacert,
   dejavu_fonts,
   liberation_ttf,
-  makeFontsCache,
   makeFontsConf,
   noto-fonts-color-emoji,
   playwright-driver,
@@ -41,22 +40,6 @@
 }:
 
 let
-  # What the browser renders text with: fontconfig reads /etc/fonts, and
-  # finds the fonts' cache built (a cold start of the browser builds it
-  # otherwise, which takes seconds).
-  fontDirectories = [
-    dejavu_fonts
-    liberation_ttf
-    noto-fonts-color-emoji
-  ];
-  fontsConf = writeText "fonts.conf" ''
-    <?xml version="1.0"?>
-    <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
-    <fontconfig>
-      <include>${makeFontsConf { inherit fontDirectories; }}</include>
-      <cachedir>${makeFontsCache { fontDirectories = fontDirectories ++ [ dejavu_fonts.minimal ]; }}</cachedir>
-    </fontconfig>
-  '';
   # The machine's browser (§15.3), which the guest agent runs: Chromium's
   # headless shell, a third of the full browser's size.
   browser =
@@ -67,7 +50,6 @@ let
         withFirefox = false;
         withWebkit = false;
         withFfmpeg = false;
-        fontconfig_file = fontsConf;
       };
     in
     runCommand "anastro-browser" { } ''
@@ -75,6 +57,47 @@ let
       ln -s ${browsers}/chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell $out/bin/
       test -x $out/bin/chrome-headless-shell
     '';
+  # What it renders text with: fontconfig reads /etc/fonts (the guest agent
+  # sets FONTCONFIG_FILE to it).
+  fontsConfBase = makeFontsConf {
+    fontDirectories = [
+      dejavu_fonts
+      liberation_ttf
+      noto-fonts-color-emoji
+    ];
+  };
+  # The browser reads fonts with a fontconfig of its own, whose cache only it
+  # writes: made here by starting it once, so a machine's first start doesn't
+  # spend seconds building it.
+  fontCache = runCommand "anastro-browser-font-cache" { } ''
+    mkdir -p $out
+    cat > fonts.conf <<EOF
+    <?xml version="1.0"?>
+    <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+    <fontconfig>
+      <cachedir>$out</cachedir>
+      <include>${fontsConfBase}</include>
+    </fontconfig>
+    EOF
+    export HOME=$TMPDIR FONTCONFIG_FILE=$PWD/fonts.conf
+    ${browser}/bin/chrome-headless-shell --no-sandbox --disable-gpu --disable-dev-shm-usage \
+      --remote-debugging-port=0 --user-data-dir=$TMPDIR/profile about:blank >/dev/null 2>&1 &
+    for _ in $(seq 600); do
+      [ -s $TMPDIR/profile/DevToolsActivePort ] && break
+      sleep 0.2
+    done
+    kill $! || true
+    wait || true
+    ls $out/*.cache-*
+  '';
+  fontsConf = writeText "fonts.conf" ''
+    <?xml version="1.0"?>
+    <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+    <fontconfig>
+      <cachedir>${fontCache}</cachedir>
+      <include>${fontsConfBase}</include>
+    </fontconfig>
+  '';
   env = buildEnv {
     name = "anastro-guest-env";
     paths = [
