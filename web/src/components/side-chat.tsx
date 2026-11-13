@@ -231,6 +231,7 @@ export function SideChatPane({ thread }: { thread: string }) {
             positionKey={`side:${thread}`}
             pending={pendingApprovals}
             asking={pendingQuestions}
+            working={busy(t.status) && t.status !== "waiting"}
             active={busy(t.status) || t.status === "failed"}
             before={<p className="mb-4 text-center text-muted-foreground text-xs">Side chat from the thread at this point</p>}
           />

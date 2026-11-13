@@ -38,6 +38,7 @@ export type Row =
   | { kind: "todos"; id: string; entry: number; todos: TodosData }
   /** What a person did to one of the thread's machines from outside it (§14.5). */
   | { kind: "activity"; id: string; entry: number; activity: ActivityData; at?: number }
+  | { kind: "activities"; id: string; entry: number; entries: Extract<Row, { kind: "activity" }>[] }
   | { kind: "note"; id: string; entry: number; text: string; compaction?: { active?: boolean }; session?: true }
   /** Sub-agents the agent started (§14.16), consecutive ones together (T3 Code's subagent rows). */
   | { kind: "subagents"; id: string; entry: number; ids: string[] }
@@ -158,6 +159,35 @@ export function bursts(rows: Row[]): Row[] {
   });
 }
 
+/** Consecutive machine changes by one person share a disclosure, without crossing messages or tool calls. */
+export function groupActivities(rows: Row[]): Row[] {
+  const out: Row[] = [];
+  for (const row of rows) {
+    const last = out.at(-1);
+    const previous = last?.kind === "activities" ? last.entries.at(-1) : last?.kind === "activity" ? last : undefined;
+    if (row.kind !== "activity" || !previous || row.activity.by.id !== previous.activity.by.id || row.activity.by.kind !== previous.activity.by.kind) {
+      out.push(row);
+    } else if (last?.kind === "activities") {
+      out[out.length - 1] = { ...last, entries: [...last.entries, row] };
+    } else {
+      out[out.length - 1] = { kind: "activities", id: previous.id, entry: previous.entry, entries: [previous, row] };
+    }
+  }
+  return out;
+}
+
+export function activitySummary(entries: Extract<Row, { kind: "activity" }>[]): string {
+  const first = entries[0].activity;
+  const verbs: Partial<Record<ActivityData["action"], string>> = {
+    attached: "attached", detached: "detached", taken: "gave", spun_down: "spun down",
+    resumed: "resumed", moved: "moved", destroyed: "destroyed", restored: "restored",
+  };
+  const verb = entries.every((r) => r.activity.action === first.action) ? verbs[first.action] : undefined;
+  if (!verb) return `${first.by.name} made ${entries.length} machine changes`;
+  const suffix = first.action === "taken" ? " to another thread" : first.action === "moved" ? " to another host" : first.action === "restored" ? " to earlier snapshots" : "";
+  return `${first.by.name} ${verb} ${of(entries.length, "machine")}${suffix}`;
+}
+
 /** A message of yours as a draft again, for "Edit from here": its text, its images and files as attachments. */
 export function editDraft(row: Extract<Row, { kind: "user" }>): { text: string; files: DraftFile[] } {
   const images = row.images.flatMap((src, i) => {
@@ -180,6 +210,11 @@ const of = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one :
 const actions: Record<string, { label(n: number): string; priority: number }> = {
   bash: { label: (n) => `Ran ${of(n, "command")}`, priority: 0 },
   machine_create: { label: (n) => `Created ${of(n, "machine")}`, priority: 0 },
+  machine_attach: { label: (n) => `Attached ${of(n, "machine")}`, priority: 0 },
+  machine_detach: { label: (n) => `Detached ${of(n, "machine")}`, priority: 0 },
+  machine_spin_down: { label: (n) => `Spun down ${of(n, "machine")}`, priority: 0 },
+  machine_destroy: { label: (n) => `Destroyed ${of(n, "machine")}`, priority: 0 },
+  machine_move: { label: (n) => `Moved ${of(n, "machine")}`, priority: 0 },
   fs_checkpoint: { label: (n) => `Made ${of(n, "checkpoint")}`, priority: 0 },
   fs_diff: { label: (n) => `Read ${of(n, "diff")}`, priority: 1 },
   machine_list: { label: (n) => (n === 1 ? "Listed machines" : `Listed machines ${n} times`), priority: 1 },
@@ -339,6 +374,7 @@ export function turnFolds(rows: Row[], active: boolean): Map<string, TurnFold> {
       i !== terminal &&
       r.kind !== "plan" &&
       r.kind !== "activity" &&
+      r.kind !== "activities" &&
       r.kind !== "subagents" &&
       !(r.kind === "note" && r.session) &&
       !(i > terminal && r.kind === "work" && r.entries.some(failed)),

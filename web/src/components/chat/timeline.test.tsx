@@ -79,6 +79,73 @@ test("a finished turn's work folds behind how long it took, until you open it", 
   expect(screen.queryByRole("button", { name: /Worked for/ })).not.toBeInTheDocument();
 });
 
+test("a running turn's header ticks above its work, then becomes the finished disclosure", () => {
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(91_000);
+    const rows: Row[] = [
+      { kind: "user", id: "u", entry: 1, text: "fix it", images: [], files: [], at: 1_000 },
+      { kind: "work", id: "w", entry: 2, live: true, entries: [{ kind: "tool", id: "t", entry: 2, call: { ...call, result: undefined } }] },
+    ];
+    const { rerender } = renderTimeline(rows, { active: true, working: true });
+    const header = screen.getByText("Working for 1m 30s");
+    expect(header.compareDocumentPosition(screen.getByRole("button", { name: "pnpm test" })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    act(() => vi.advanceTimersByTime(1_000));
+    expect(screen.getByText("Working for 1m 31s")).toBeInTheDocument();
+    rerender(
+      <TooltipProvider>
+        <Timeline rows={[
+          rows[0],
+          { ...rows[1] as Extract<Row, { kind: "work" }>, live: false },
+          { kind: "text", id: "a", entry: 3, text: "Fixed.", streaming: false, at: 92_000 },
+        ]} pending={[]} />
+      </TooltipProvider>,
+    );
+    expect(screen.queryByText(/^Working for/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Worked for 1m 31s" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByText("Fixed.")).toBeInTheDocument();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a turn can show Working before its first response, using the supplied start time", () => {
+  renderTimeline([{ kind: "user", id: "u", entry: 1, text: "go", images: [], files: [] }], { workingSince: Date.now() - 12_000, active: true });
+  expect(screen.getByText("Working for 12s")).toBeInTheDocument();
+});
+
+test("many machine deletions collapse together and expand to their names and timestamps", () => {
+  const rows: Row[] = ["one", "two", "three"].map((name, i) => ({
+    kind: "activity", id: `activity-${i}`, entry: i, at: 10_000 + i * 1000,
+    activity: { action: "destroyed", by: { id: "alex", kind: "user", name: "Alex" }, machine: { id: name, name } },
+  }));
+  renderTimeline(rows);
+  const group = screen.getByRole("button", { name: /Alex destroyed 3 machines/ });
+  expect(group).toHaveAttribute("aria-expanded", "false");
+  expect(screen.queryByText("Alex destroyed one")).not.toBeInTheDocument();
+  fireEvent.click(group);
+  expect(group).toHaveAttribute("aria-expanded", "true");
+  const details = screen.getByRole("region", { name: "Tool calls" });
+  for (const row of rows) {
+    if (row.kind !== "activity") continue;
+    expect(within(details).getByText(`Alex destroyed ${row.activity.machine.name}`)).toBeInTheDocument();
+    expect(within(details).getAllByText(stamp(row.at!)).length).toBeGreaterThan(0);
+  }
+  fireEvent.click(group);
+  expect(screen.queryByRole("region", { name: "Tool calls" })).not.toBeInTheDocument();
+});
+
+test("a failed command remains visible in a collapsed machine changes summary", () => {
+  const activity = { action: "ran" as const, by: { id: "alex", kind: "user" as const, name: "Alex" }, machine: { id: "m", name: "machine" }, command: "make" };
+  renderTimeline([
+    { kind: "activity", id: "a", entry: 1, activity: { ...activity, exit_code: 0 } },
+    { kind: "activity", id: "b", entry: 2, activity: { ...activity, exit_code: 1 } },
+  ]);
+  expect(screen.getByLabelText("a command failed")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: /Alex made 2 machine changes/ }));
+  expect(screen.getByText("exit 1")).toBeInTheDocument();
+});
+
 test("work a steer cut off folds as a superseded attempt; an attempt that answered folds as usual", () => {
   const interrupted = { ...call, result: { ...call.result, details: { exit_code: 130, interrupted: true } } };
   const rows = (answer?: Row): Row[] => [

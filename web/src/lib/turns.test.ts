@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { Item, ToolCall } from "./entries";
-import { bursts, editDraft, liveThoughtLine, type Row, rows, summary, summaryKind, switchLabel, turnFolds, visibleRows, type WorkEntry } from "./turns";
+import { activitySummary, bursts, editDraft, groupActivities, liveThoughtLine, type Row, rows, summary, summaryKind, switchLabel, turnFolds, visibleRows, type WorkEntry } from "./turns";
 
 const bash = (id: string, command: string, done = true): ToolCall => ({
   callId: id,
@@ -44,6 +44,10 @@ test("a folded group says what it did", () => {
     "Ran 1 command, made 1 checkpoint, and performed 2 other actions",
   );
   expect(summary([tool("machine_list"), tool("machine_list")])).toBe("Listed machines 2 times");
+  for (const [name, verb] of [["machine_destroy", "Destroyed"], ["machine_detach", "Detached"], ["machine_attach", "Attached"], ["machine_move", "Moved"], ["machine_spin_down", "Spun down"]]) {
+    expect(summary([tool(name), tool(name)])).toBe(`${verb} 2 machines`);
+    expect(summaryKind([tool(name)])).toBe(name);
+  }
   expect(summary([thought])).toBe("Thought");
   expect(summary([thought, thought])).toBe("Thought (×2)");
   expect([[thought], [tool("bash"), tool("bash")], [tool("bash"), tool("fs_diff")], [tool("web_fetch")]].map(summaryKind)).toEqual([
@@ -52,6 +56,27 @@ test("a folded group says what it did", () => {
     "mixed",
     "other",
   ]);
+});
+
+test("consecutive machine changes group by person and stay outside a finished turn's fold", () => {
+  const activity = (id: string, action: "destroyed" | "detached" = "destroyed", by = "alex"): Extract<Row, { kind: "activity" }> => ({
+    kind: "activity", id, entry: 2,
+    activity: { action, by: { id: by, kind: "user", name: by }, machine: { id, name: id } },
+  });
+  const message: Row = { kind: "user", id: "u", entry: 1, text: "go", images: [], files: [] };
+  const answer: Row = { kind: "text", id: "t", entry: 3, text: "Done.", streaming: false };
+  const input = [message, activity("a"), activity("b"), answer, activity("c"), activity("d", "detached"), activity("e", "destroyed", "sam")];
+  const grouped = groupActivities(input);
+  expect(grouped.map((r) => r.kind)).toEqual(["user", "activities", "text", "activities", "activity"]);
+  const first = grouped[1] as Extract<Row, { kind: "activities" }>;
+  const mixed = grouped[3] as Extract<Row, { kind: "activities" }>;
+  expect(activitySummary(first.entries)).toBe("alex destroyed 2 machines");
+  expect(activitySummary(mixed.entries)).toBe("alex made 2 machine changes");
+  expect(turnFolds(grouped, false).size).toBe(0);
+  expect(groupActivities(grouped)).toEqual(grouped);
+  groupActivities([...grouped, activity("f", "destroyed", "sam"), activity("g", "destroyed", "sam")]);
+  expect(grouped.at(-1)?.kind).toBe("activity");
+  expect(input).toHaveLength(7);
 });
 
 const turn = (id: number, extra: Partial<Extract<Item, { kind: "assistant" }>> = {}): Item[] => [

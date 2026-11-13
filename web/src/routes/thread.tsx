@@ -146,13 +146,9 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
     [threadId, runOn, openDrawer],
   );
 
-  // When it started working, for "Working for 12s".
   const status = detail.data?.thread.status;
   useProactiveDiff(threadId, status, entries.data?.entries, attached);
   useAgentBrowser(threadId, entries.data?.entries, attached);
-  const since = useRef<number | undefined>(undefined);
-  if (status && busy(status)) since.current ??= Date.now();
-  else since.current = undefined;
 
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: ["thread", threadId] });
@@ -534,7 +530,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
               rows={shown}
               pending={pendingApprovals}
               asking={pendingQuestions}
-              workingSince={status && busy(status) && t.status !== "waiting" ? since.current : undefined}
+              working={busy(t.status) && t.status !== "waiting"}
               active={busy(t.status) || t.status === "failed"}
               changes={changes}
               handle={timeline}

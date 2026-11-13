@@ -50,7 +50,7 @@ import { progress } from "@/lib/plans";
 import { clearFind, FIND_FOLD, FIND_TEXT, findRanges, foldsHiding, paintFind, scrollToRange } from "@/lib/find";
 import { formatDuration, fullStamp, stamp, upcoming } from "@/lib/format";
 import { mcpTool } from "@/lib/mcp";
-import { at, liveThoughtLine, type Row, summary, switchLabel, visibleRows, summaryKind, type TurnFold, turnAnswers, turnFolds, type WorkEntry, failed } from "@/lib/turns";
+import { activitySummary, at, groupActivities, liveThoughtLine, type Row, summary, switchLabel, visibleRows, summaryKind, type TurnFold, turnAnswers, turnFolds, type WorkEntry, failed } from "@/lib/turns";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { observeVisibleAnimation } from "@/lib/visibleAnimation";
@@ -100,6 +100,8 @@ type Props = EntryActions & {
   asking?: Question[];
   /** Since when the thread has been working, for "Working for 12s". */
   workingSince?: number;
+  /** Show the live turn header, including before its first response arrives. */
+  working?: boolean;
   /** The last turn is still going (working, waiting or failed), so it doesn't fold. */
   active?: boolean;
   /** What each turn changed, by the entry of the message that started it. */
@@ -126,6 +128,7 @@ export function Timeline({
   pending,
   asking = [],
   workingSince,
+  working = workingSince !== undefined,
   active = false,
   changes,
   before,
@@ -140,7 +143,13 @@ export function Timeline({
   const toolCalls = useUi((s) => s.toolCalls);
   const finding = !!find?.query.trim();
   const visibility = finding && toolCalls === "zen" ? "hideAll" : toolCalls;
-  const rows = useMemo(() => visibleRows(all, visibility, active), [all, visibility, active]);
+  const rows = useMemo(() => visibleRows(groupActivities(all), visibility, active), [all, visibility, active]);
+  const started = useRef<number | undefined>(undefined);
+  if (working) started.current ??= Date.now();
+  else started.current = undefined;
+  const workingIndex = rows.findLastIndex((r) => r.kind === "user" && !r.pending) + 1;
+  const user = rows[workingIndex - 1];
+  const since = workingSince ?? (user?.kind === "user" ? user.at : undefined) ?? started.current;
   const scroller = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const spacer = useRef<HTMLDivElement>(null);
@@ -211,12 +220,13 @@ export function Timeline({
         <div ref={content} className="mx-auto w-full max-w-(--chat-content-max-width) px-5 pt-6 pb-8">
           {before}
           <ol className="flex flex-col gap-4">
-            {rows.map((row) => {
+            {rows.map((row, index) => {
               const fold = folds.get(row.id);
               const answering = answers.get(row.id);
               const foldedIn = collapsed.get(row.id);
               return (
                 <Fragment key={row.id}>
+                  {working && index === workingIndex && <li><Working since={since} /></li>}
                   {fold && (
                     <li>
                       <TurnFoldRow fold={fold} expanded={unfolded.has(fold.turn)} onToggle={() => toggleFold(fold.turn)} />
@@ -240,8 +250,8 @@ export function Timeline({
                 </Fragment>
               );
             })}
+            {working && workingIndex === rows.length && <li><Working since={since} /></li>}
           </ol>
-          {workingSince !== undefined && <Working since={workingSince} />}
           {after}
         </div>
         <div ref={spacer} aria-hidden />
@@ -378,6 +388,8 @@ function RowView({
       return <TodosUpdated todos={row.todos} />;
     case "activity":
       return <ActivityRow activity={row.activity} at={row.at} />;
+    case "activities":
+      return <ActivityGroup entries={row.entries} />;
     case "subagents":
       return (
         <div className="px-1 py-0.5">
@@ -434,6 +446,36 @@ function ActivityRow({ activity, at }: { activity: ActivityData; at?: number }) 
         ) : undefined
       }
     />
+  );
+}
+
+function ActivityGroup({ entries }: { entries: Extract<Row, { kind: "activity" }>[] }) {
+  const [open, setOpen] = useState(false);
+  const bad = entries.some(({ activity: a }) => a.action === "ran" && a.exit_code !== undefined && a.exit_code !== 0);
+  const Chevron = open ? ChevronDownIcon : ChevronRightIcon;
+  return (
+    <section aria-label="Machine changes" className="px-0.5">
+      <WorkLogButton
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        icon={<MonitorIcon className="size-4 text-icon-muted" />}
+        label={
+          <span className="flex items-center gap-1.5">
+            <span className="truncate">{activitySummary(entries)}</span>
+            {bad && <XIcon className="size-3 shrink-0 text-tool-error-icon" aria-label="a command failed" />}
+            <Chevron className="size-3.5 shrink-0" />
+          </span>
+        }
+        trailing={<RowStamp at={entries[0].at} />}
+      />
+      {open && (
+        <WorkLogScroller>
+          <WorkLogList>
+            {entries.map((row) => <ActivityRow key={row.id} activity={row.activity} at={row.at} />)}
+          </WorkLogList>
+        </WorkLogScroller>
+      )}
+    </section>
   );
 }
 
@@ -803,6 +845,11 @@ const toolIcons: Record<string, typeof WrenchIcon> = {
   bash: SquareTerminalIcon,
   machine_create: HexagonIcon,
   machine_list: ListIcon,
+  machine_attach: MonitorIcon,
+  machine_detach: MonitorIcon,
+  machine_spin_down: MonitorIcon,
+  machine_destroy: MonitorIcon,
+  machine_move: MonitorIcon,
   fs_diff: FileDiffIcon,
   fs_checkpoint: GitCommitHorizontalIcon,
 };
@@ -1086,18 +1133,20 @@ function ModelError({ error, at }: { error: string; at?: number }) {
   );
 }
 
-/** "Working for 12s", under the log while the thread works. */
-function Working({ since }: { since: number }) {
+/** The live turn's header uses the same divider as its finished "Worked" disclosure. */
+function Working({ since }: { since?: number }) {
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
   }, []);
-  const s = Math.max(0, Math.round((now - since) / 1000));
-  const label = s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+  const s = Math.max(0, Math.floor((now - (since ?? now)) / 1000));
+  const label = s < 60 ? `${s}s` : formatDuration(s * 1000);
   return (
-    <div className="mt-4 flex h-6 items-baseline gap-2 px-1 text-sm leading-relaxed text-muted-foreground tabular-nums">
-      <span className="live-tool-shine">Working for {label}</span>
+    <div className="border-b border-border/60 pt-1 pb-2">
+      <div className="flex h-6 items-baseline gap-2 px-1 text-sm leading-relaxed text-muted-foreground tabular-nums">
+        <span>{since === undefined ? "Working..." : `Working for ${label}`}</span>
+      </div>
     </div>
   );
 }
