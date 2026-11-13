@@ -7,7 +7,9 @@
 use std::path::Path;
 use std::time::Duration;
 
-use anastro_agent_proto::guest::{GuestEvent, GuestRequest, VSOCK_PORT, WORKSPACE_READ_MAX};
+use anastro_agent_proto::guest::{
+    GuestEvent, GuestRequest, MAX_FRAME, VSOCK_PORT, WORKSPACE_READ_CHUNK, WORKSPACE_READ_MAX,
+};
 use anastro_agent_proto::{FileWritten, WriteFile};
 use anyhow::{Context, bail};
 use serde::Serialize;
@@ -15,8 +17,11 @@ use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 
-/// Larger frames are refused rather than buffered.
-const MAX_FRAME: u32 = 16 << 20;
+/// Workspace control responses remain available even when no data bytes do.
+/// Guest errors are short, but leave room for paths and OS error messages.
+const WORKSPACE_CONTROL_FRAME_MAX: usize = 64 << 10;
+/// The serialized `WorkspaceDataChunk` envelope around its base64 string.
+const WORKSPACE_CHUNK_FRAME_OVERHEAD: usize = 50;
 
 /// A connection to the guest agent.
 pub async fn connect(socket: &Path) -> anyhow::Result<UnixStream> {
@@ -63,19 +68,75 @@ pub async fn send<W: AsyncWrite + Unpin, T: Serialize>(w: &mut W, frame: &T) -> 
 pub async fn recv<R: AsyncRead + Unpin, T: DeserializeOwned>(
     r: &mut R,
 ) -> anyhow::Result<Option<T>> {
+    recv_limited(r, MAX_FRAME).await
+}
+
+/// Read a frame only when its wire length fits this operation's budget.
+async fn recv_limited<R: AsyncRead + Unpin, T: DeserializeOwned>(
+    r: &mut R,
+    max_frame: usize,
+) -> anyhow::Result<Option<T>> {
     let mut len = [0u8; 4];
     match r.read_exact(&mut len).await {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e.into()),
     }
-    let len = u32::from_be_bytes(len);
-    if len > MAX_FRAME {
+    let len = u32::from_be_bytes(len) as usize;
+    if len > max_frame.min(MAX_FRAME) {
         bail!("guest frame of {len} bytes");
     }
-    let mut buf = vec![0u8; len as usize];
+    let mut buf = vec![0u8; len];
     r.read_exact(&mut buf).await?;
     Ok(Some(serde_json::from_slice(&buf).context("guest frame")?))
+}
+
+fn base64_encoded_len(decoded: usize) -> Option<usize> {
+    decoded.checked_add(2)?.checked_div(3)?.checked_mul(4)
+}
+
+fn workspace_response_frame_limit(remaining: usize) -> usize {
+    let decoded = remaining.min(WORKSPACE_READ_CHUNK);
+    let encoded = base64_encoded_len(decoded).expect("workspace chunk size fits usize");
+    WORKSPACE_CONTROL_FRAME_MAX.max(
+        WORKSPACE_CHUNK_FRAME_OVERHEAD
+            .checked_add(encoded)
+            .expect("workspace frame size fits usize"),
+    )
+}
+
+fn decode_workspace_chunk(chunk: &str, remaining: usize) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        !chunk.is_empty(),
+        "guest sent an empty workspace data chunk"
+    );
+    let encoded_max = base64_encoded_len(remaining)
+        .context("workspace data limit cannot be represented as base64")?;
+    anyhow::ensure!(
+        chunk.len() <= encoded_max,
+        "guest sent workspace data beyond the requested limit"
+    );
+
+    // Padded base64's allocation length can exceed its actual decoded length
+    // by two bytes. Bound both before allocating and after decoding.
+    let allocation_len = data_encoding::BASE64
+        .decode_len(chunk.len())
+        .context("guest workspace data isn't base64")?;
+    let allocation_max = remaining
+        .checked_add(2)
+        .context("workspace data limit overflow")?;
+    anyhow::ensure!(
+        allocation_len <= allocation_max,
+        "guest sent workspace data beyond the requested limit"
+    );
+    let chunk = data_encoding::BASE64
+        .decode(chunk.as_bytes())
+        .context("guest workspace data isn't base64")?;
+    anyhow::ensure!(
+        chunk.len() <= remaining,
+        "guest sent workspace data beyond the requested limit"
+    );
+    Ok(chunk)
 }
 
 /// The guest agent's version, once it answers.
@@ -507,7 +568,7 @@ pub mod fake {
                     });
                 match answer {
                     Ok(data) => {
-                        for data in data.chunks(256 << 10) {
+                        for data in data.chunks(anastro_agent_proto::guest::WORKSPACE_READ_CHUNK) {
                             if send(
                                 &mut w,
                                 &GuestEvent::WorkspaceDataChunk {
@@ -608,7 +669,121 @@ pub mod fake {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
+
+    fn frame<T: Serialize>(value: &T) -> Vec<u8> {
+        let json = serde_json::to_vec(value).unwrap();
+        let mut frame = Vec::with_capacity(4 + json.len());
+        frame.extend_from_slice(&u32::try_from(json.len()).unwrap().to_be_bytes());
+        frame.extend_from_slice(&json);
+        frame
+    }
+
+    #[tokio::test]
+    async fn one_byte_workspace_read_rejects_a_large_frame_from_its_header() {
+        let advertised = 14_666_718u32;
+        let mut wire = Cursor::new(advertised.to_be_bytes().to_vec());
+
+        let error = recv_limited::<_, GuestEvent>(&mut wire, workspace_response_frame_limit(1))
+            .await
+            .unwrap_err();
+
+        assert_eq!(wire.position(), 4, "the frame body must not be read");
+        assert_eq!(error.to_string(), "guest frame of 14666718 bytes");
+        assert_eq!(workspace_response_frame_limit(1), 64 << 10);
+    }
+
+    #[tokio::test]
+    async fn workspace_frame_limit_accepts_boundary_chunks_and_control_errors() {
+        let contents = vec![0xa5; WORKSPACE_READ_CHUNK];
+        let chunk = GuestEvent::WorkspaceDataChunk {
+            data: data_encoding::BASE64.encode(&contents),
+        };
+        assert_eq!(
+            serde_json::to_vec(&GuestEvent::WorkspaceDataChunk {
+                data: String::new(),
+            })
+            .unwrap()
+            .len(),
+            WORKSPACE_CHUNK_FRAME_OVERHEAD
+        );
+        let mut wire = Cursor::new(frame(&chunk));
+        let received: GuestEvent = recv_limited(
+            &mut wire,
+            workspace_response_frame_limit(WORKSPACE_READ_CHUNK),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let GuestEvent::WorkspaceDataChunk { data } = received else {
+            panic!("expected workspace data chunk")
+        };
+        assert_eq!(
+            decode_workspace_chunk(&data, WORKSPACE_READ_CHUNK).unwrap(),
+            contents
+        );
+
+        let error = GuestEvent::Error {
+            message: "old guest: bad request".into(),
+        };
+        let mut wire = Cursor::new(frame(&error));
+        assert!(matches!(
+            recv_limited(&mut wire, workspace_response_frame_limit(0))
+                .await
+                .unwrap(),
+            Some(GuestEvent::Error { message }) if message == "old guest: bad request"
+        ));
+    }
+
+    #[tokio::test]
+    async fn general_receiver_keeps_the_sixteen_mib_frame_limit() {
+        let event = GuestEvent::Error {
+            message: "x".repeat(1 << 20),
+        };
+        let mut wire = Cursor::new(frame(&event));
+        assert!(matches!(
+            recv(&mut wire).await.unwrap(),
+            Some(GuestEvent::Error { message }) if message.len() == 1 << 20
+        ));
+    }
+
+    #[test]
+    fn chunk_limits_cover_expansion_escapes_and_aggregate_length() {
+        assert_eq!(decode_workspace_chunk("YQ==", 1).unwrap(), b"a");
+        assert!(
+            decode_workspace_chunk("!!!!!!!!", 1)
+                .unwrap_err()
+                .to_string()
+                .contains("beyond the requested limit")
+        );
+        assert!(
+            decode_workspace_chunk("YWI=", 1)
+                .unwrap_err()
+                .to_string()
+                .contains("beyond the requested limit")
+        );
+        assert!(decode_workspace_chunk("", 1).is_err());
+        assert!(decode_workspace_chunk("\u{100}", 1).is_err());
+        assert_eq!(base64_encoded_len(usize::MAX), None);
+
+        let escaped =
+            br#"{"type":"workspace_data_chunk","body":{"data":"\u0059\u0051\u003d\u003d"}}"#;
+        let GuestEvent::WorkspaceDataChunk { data } =
+            serde_json::from_slice::<GuestEvent>(escaped).unwrap()
+        else {
+            panic!("expected workspace data chunk")
+        };
+        assert_eq!(decode_workspace_chunk(&data, 1).unwrap(), b"a");
+
+        let mut remaining = 3;
+        for encoded in ["YQ==", "Yg==", "Yw=="] {
+            remaining -= decode_workspace_chunk(encoded, remaining).unwrap().len();
+        }
+        assert_eq!(remaining, 0);
+        assert!(decode_workspace_chunk("ZA==", remaining).is_err());
+    }
 
     #[tokio::test]
     async fn pings_through_hybrid_vsock() {
@@ -688,15 +863,12 @@ pub async fn workspace_read(socket: &Path, path: &str, max: usize) -> anyhow::Re
     tokio::time::timeout(Duration::from_secs(60), async {
         let mut data = Vec::new();
         loop {
-            match recv(&mut stream).await? {
+            let remaining = max
+                .checked_sub(data.len())
+                .context("workspace response exceeded its limit")?;
+            match recv_limited(&mut stream, workspace_response_frame_limit(remaining)).await? {
                 Some(GuestEvent::WorkspaceDataChunk { data: chunk }) => {
-                    let chunk = data_encoding::BASE64
-                        .decode(chunk.as_bytes())
-                        .context("guest workspace data isn't base64")?;
-                    anyhow::ensure!(
-                        data.len().saturating_add(chunk.len()) <= max,
-                        "guest sent workspace data beyond the requested limit"
-                    );
+                    let chunk = decode_workspace_chunk(&chunk, remaining)?;
                     data.extend_from_slice(&chunk);
                 }
                 Some(GuestEvent::WorkspaceDataEnd) => return Ok(data),

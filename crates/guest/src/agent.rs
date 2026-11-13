@@ -357,8 +357,7 @@ async fn reply_error(w: &mut (impl AsyncWrite + Unpin), message: impl ToString) 
 async fn write_workspace_data(w: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> io::Result<()> {
     // Base64 keeps binary compact in JSON. Keep each frame well below the
     // protocol's 16 MiB ceiling.
-    const CHUNK: usize = 256 << 10;
-    for data in data.chunks(CHUNK) {
+    for data in data.chunks(anastro_agent_proto::guest::WORKSPACE_READ_CHUNK) {
         write_frame(
             w,
             &GuestEvent::WorkspaceDataChunk {
@@ -772,6 +771,17 @@ fn sync_all() -> io::Result<()> {
     Ok(())
 }
 
+/// The Mac checkpoint barrier flushes the whole dedicated Tart VM (§13.15).
+#[cfg(target_os = "macos")]
+fn sync_all() -> io::Result<()> {
+    let status = std::process::Command::new("/bin/sync").status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other("sync failed"))
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn power_off() {
     log("powering off");
@@ -783,17 +793,6 @@ fn power_off() {
     let _ = rustix::mount::unmount(WORKSPACE, rustix::mount::UnmountFlags::DETACH);
     if let Err(e) = rustix::system::reboot(rustix::system::RebootCommand::PowerOff) {
         log(format!("power off: {e}"));
-    }
-}
-
-/// The Mac checkpoint barrier flushes the whole dedicated Tart VM (§13.15).
-#[cfg(target_os = "macos")]
-fn sync_all() -> io::Result<()> {
-    let status = std::process::Command::new("/bin/sync").status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other("sync failed"))
     }
 }
 

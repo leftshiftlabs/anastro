@@ -160,6 +160,8 @@ pub enum GuestEvent {
 pub const MAX_FRAME: usize = 16 << 20;
 /// Largest supported bounded workspace read.
 pub const WORKSPACE_READ_MAX: usize = 64 << 20;
+/// Decoded bytes in each bounded workspace data frame.
+pub const WORKSPACE_READ_CHUNK: usize = 256 << 10;
 
 /// Cloud Hypervisor's host side of a guest's vsock is a Unix socket (hybrid
 /// vsock): a connection asks for a guest port with this line, and is answered
