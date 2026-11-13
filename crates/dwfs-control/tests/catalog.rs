@@ -544,7 +544,7 @@ async fn revoke_orders_after_an_in_flight_read_only_renewal(pool: PgPool) {
     let revoke_db = db.clone();
     let workspace = ws.workspace;
     let revoke = tokio::spawn(async move {
-        catalog::revoke_grant(&mut *revoke_db.write().await.unwrap(), workspace, "reader")
+        catalog::revoke_grant(&mut revoke_db.write().await.unwrap(), workspace, "reader")
             .await
             .unwrap()
     });

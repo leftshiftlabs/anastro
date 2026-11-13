@@ -323,7 +323,7 @@ async fn read_only_api_rechecks_expiry_and_revocation(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    let ws = catalog::create_workspace(&mut *db.write().await.unwrap(), org, "ro-api")
+    let ws = catalog::create_workspace(&mut db.write().await.unwrap(), org, "ro-api")
         .await
         .unwrap();
     let snapshot = SnapshotId::of(b"ro-api");
@@ -349,7 +349,7 @@ async fn read_only_api_rechecks_expiry_and_revocation(pool: PgPool) {
         .unwrap();
     let grant_expires = OffsetDateTime::now_utc() + time::Duration::seconds(30);
     catalog::grant(
-        &mut *db.write().await.unwrap(),
+        &mut db.write().await.unwrap(),
         ws.workspace,
         &runner.to_string(),
         LeaseMode::Ro,
@@ -391,7 +391,7 @@ async fn read_only_api_rechecks_expiry_and_revocation(pool: PgPool) {
     assert_eq!(status, StatusCode::OK, "a current grant renews normally");
 
     catalog::revoke_grant(
-        &mut *db.write().await.unwrap(),
+        &mut db.write().await.unwrap(),
         ws.workspace,
         &runner.to_string(),
     )
@@ -420,7 +420,7 @@ async fn read_only_api_rechecks_expiry_and_revocation(pool: PgPool) {
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     catalog::grant(
-        &mut *db.write().await.unwrap(),
+        &mut db.write().await.unwrap(),
         ws.workspace,
         &runner.to_string(),
         LeaseMode::Ro,
