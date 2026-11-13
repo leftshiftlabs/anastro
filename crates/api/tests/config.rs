@@ -220,7 +220,7 @@ async fn changes_it_cant_make_are_refused() {
 
     let rebooting = config(&[&k], "cp1", "").replace(
         "install_disk = \"/dev/vda\"\n",
-        "install_disk = \"/dev/vda\"\n[node.boot]\nsecure_boot = true\n",
+        "install_disk = \"/dev/vda\"\n[node.boot]\nsecure_boot = false\n",
     );
     let (status, body) = call(
         &n.app,
