@@ -423,7 +423,7 @@ Each node's own file, under `[node]`. A node with the `controlplane` role must b
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `secure_boot` | boolean | `false` |  |
+| `secure_boot` | boolean | `true` | Require Secure Boot for node health. Set false only for an explicit local development node. |
 
 ## [node.iroh]
 

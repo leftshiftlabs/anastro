@@ -1591,7 +1591,7 @@
         "boot": {
           "$ref": "#/$defs/NodeBoot",
           "default": {
-            "secure_boot": false
+            "secure_boot": true
           }
         },
         "iroh": {
@@ -1694,7 +1694,7 @@
       "properties": {
         "secure_boot": {
           "type": "boolean",
-          "default": false
+          "default": true
         }
       },
       "additionalProperties": false

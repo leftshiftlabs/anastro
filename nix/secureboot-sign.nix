@@ -18,6 +18,7 @@
   systemdBoot,
   uki,
   ukiFile,
+  epoch,
   version,
 }:
 
@@ -88,19 +89,32 @@ writeShellApplication {
       exit 1
     }
 
-    python3 - ${uki}/${ukiFile}.pcrs "$pcr_key" "$work/pcrs.json" <<'PY'
+    python3 - ${uki}/${ukiFile}.pcrs "$pcr_key" "$work/pcrs.json" ${toString epoch} <<'PY'
     import base64
     import json
     import subprocess
     import sys
 
-    source, private_key, output = sys.argv[1:]
+    source, private_key, output, epoch = sys.argv[1:]
+    epoch = int(epoch)
     with open(source, encoding="utf-8") as f:
         policies = json.load(f)
+    if set(policies) != {"sha256"}:
+        raise SystemExit("PCR policy must contain exactly the sha256 bank")
+    entries = policies["sha256"]
+    expected = {f"anastro-epoch-{value}" for value in range(1, epoch + 1)}
+    found = {entry.get("ref") for entry in entries}
+    if found != expected or len(entries) != len(expected):
+        raise SystemExit(
+            f"PCR policy references are missing or malformed: expected {sorted(expected)}, got {sorted(str(v) for v in found)}"
+        )
     for bank, entries in policies.items():
         for entry in entries:
             # systemd-measure includes the policy reference in this payload.
-            payload = base64.b16decode(entry["tbs"].upper())
+            try:
+                payload = base64.b16decode(entry["tbs"].upper(), casefold=True)
+            except (KeyError, TypeError, ValueError) as error:
+                raise SystemExit(f"malformed PCR policy for {entry.get('ref')}: {error}") from error
             signature = subprocess.run(
                 ["openssl", "dgst", f"-{bank}", "-sign", private_key],
                 input=payload,
@@ -212,6 +226,10 @@ writeShellApplication {
 
     copy_release() {
       [ -f "$source/${ukiFile}" ] || { echo "unsigned release is missing ${ukiFile}" >&2; exit 1; }
+      if [ ! -f "$source/UNSIGNED-SIGNING-INPUT" ]; then
+        echo "release is not a production Secure Boot signing input" >&2
+        exit 1
+      fi
       cmp -s "$source/${ukiFile}" ${uki}/${ukiFile} || {
         echo "unsigned release does not match this signing configuration" >&2
         exit 1
@@ -220,6 +238,11 @@ writeShellApplication {
       cp -aL "$source/." "$output/"
       chmod -R u+w "$output"
       install -m 0644 "$work/${ukiFile}" "$output/${ukiFile}"
+      rm -f "$output/UNSIGNED-SIGNING-INPUT" "$output/DEVELOPMENT-ONLY-UNSIGNED"
+      uki_sha256=$(sha256sum "$output/${ukiFile}" | cut -d' ' -f1)
+      cat >"$output/ANASTRO-SECURITY.json" <<EOF
+    {"format":1,"version":"${version}","secure_boot":true,"pcrs":[7,11],"epoch":${toString epoch},"policy_refs":[$(seq 1 ${toString epoch} | sed 's/.*/"anastro-epoch-&"/' | paste -sd,)],"uki":"${ukiFile}","uki_sha256":"$uki_sha256"}
+    EOF
       rm -f "$output/SHA256SUMS" "$output/SHA256SUMS.sig"
       (cd "$output" && sha256sum -- * >SHA256SUMS)
     }

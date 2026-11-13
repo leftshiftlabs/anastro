@@ -108,6 +108,9 @@ pub(super) async fn failing(state: &NodeState) -> Result<Vec<String>, ApiError> 
     {
         failing.push("secure-boot".into());
     }
+    if !super::services::image_security_ok() {
+        failing.push("image-security".into());
+    }
     // Sealed: nothing that needs a secret runs (§8.4).
     if let (Some(secrets), Some(cfg)) = (&state.secrets, state.config.config())
         && !secrets.missing(&cfg).is_empty()

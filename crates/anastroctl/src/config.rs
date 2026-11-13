@@ -9,7 +9,9 @@ use anastro_api_types::{
     SignedConfig, UpgradeRequest, UpgradeResult,
 };
 use anastro_config::Repo;
-use anastro_config::apply::{release_message, signed_message};
+use anastro_config::apply::{
+    RELEASE_SECURITY_FILE, release_message, signed_message, validate_release_security,
+};
 use anastro_iroh_transport::{Method, NODE_ALPN, SecretKey, parse_ticket};
 use anyhow::{Context as _, bail};
 
@@ -82,6 +84,14 @@ pub fn sign_release(key: &SecretKey, dir: &Path) -> anyhow::Result<()> {
     let sums_path = dir.join("SHA256SUMS");
     let sums =
         std::fs::read(&sums_path).with_context(|| format!("reading {}", sums_path.display()))?;
+    let security_path = dir.join(RELEASE_SECURITY_FILE);
+    let security = std::fs::read(&security_path).with_context(|| {
+        format!(
+            "reading {}; run the external Secure Boot signer before the operator release signer",
+            security_path.display()
+        )
+    })?;
+    validate_release_security(&sums, &security, None).map_err(anyhow::Error::msg)?;
     let sig = ReleaseSignature {
         signer: key.public().to_string(),
         signature: data_encoding::HEXLOWER.encode(&key.sign(&release_message(&sums)).to_bytes()),

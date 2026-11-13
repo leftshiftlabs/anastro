@@ -1066,11 +1066,30 @@ pub struct Interface {
     pub dns: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NodeBoot {
-    #[serde(default)]
+    #[serde(default = "yes")]
     pub secure_boot: bool,
+}
+
+impl Default for NodeBoot {
+    fn default() -> Self {
+        Self { secure_boot: true }
+    }
+}
+
+#[cfg(test)]
+mod node_boot_tests {
+    use super::NodeBoot;
+
+    #[test]
+    fn secure_boot_is_required_by_default() {
+        let boot: NodeBoot = toml::from_str("").unwrap();
+        assert!(boot.secure_boot);
+        let boot: NodeBoot = toml::from_str("secure_boot = false").unwrap();
+        assert!(!boot.secure_boot);
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

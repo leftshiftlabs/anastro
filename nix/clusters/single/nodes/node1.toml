@@ -3,6 +3,10 @@ name         = "node1"
 roles        = ["controlplane"]
 install_disk = "/dev/vda"
 
+[node.boot]
+# Local direct-boot development VM. Production defaults to true.
+secure_boot = false
+
 [[node.network.interfaces]]
 match     = { mac = "52:54:00:12:01:01" }
 dhcp      = false

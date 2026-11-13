@@ -4,8 +4,9 @@
 # (usrhash=). systemd mounts the store at /usr and /nix/store binds
 # /usr/nix/store. The root filesystem is a tmpfs; /var (STATE) is a partition
 # systemd-repart creates on first boot from the disk's free space, LUKS2 with
-# its key sealed by the TPM to the Secure Boot state (PCR 7) and, with Secure
-# Boot keys, to PCR 11 as measured by a UKI the image's PCR key signed.
+# its key sealed by the TPM to the Secure Boot state (PCR 7) and to PCR 11 as
+# measured by a UKI the image's PCR key signed. Production evaluation refuses
+# to build without the public Secure Boot and PCR policy material.
 #
 # The installer (system.build.installer) is the same store and hash
 # partitions with another ESP: a UKI that boots them with nothing kept (/var on
@@ -46,6 +47,7 @@ let
 
   legacyKeys = cfg.secureBoot.keys;
   suppliedPublicKeys = cfg.secureBoot.publicKeys;
+  production = !cfg.development;
   requiredPublicFiles = [
     "PK.auth"
     "KEK.auth"
@@ -73,6 +75,8 @@ let
   publicKeys =
     if legacyKeys != null then
       throw legacyKeysMessage
+    else if production && suppliedPublicKeys == null then
+      throw "production images require anastro.image.secureBoot.publicKeys; set anastro.image.development = true only for a local development or test image"
     else if !publicDirectorySafe then
       throw unsafePublicDirectoryMessage
     else if !publicFilesPresent then
@@ -299,6 +303,16 @@ in
   ];
 
   options.anastro.image = {
+    development = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Build an unsigned local development or test image. Such images have a
+        release refusal marker, use PCR 7 without a signed PCR 11 policy, and
+        cannot be signed by anastroctl or accepted by a production node.
+      '';
+    };
+
     version = lib.mkOption {
       type = lib.types.str;
       default = "1";
@@ -377,7 +391,20 @@ in
         assertion = publicDirectorySafe;
         message = unsafePublicDirectoryMessage;
       }
+      {
+        assertion = !production || suppliedPublicKeys != null;
+        message = "production images require anastro.image.secureBoot.publicKeys; set anastro.image.development = true only for a local development or test image";
+      }
+      {
+        assertion = production || suppliedPublicKeys == null;
+        message = "development images must not use production Secure Boot material; remove secureBoot.publicKeys or disable anastro.image.development";
+      }
     ];
+
+    warnings = lib.optional cfg.development ''
+      ANASTRO DEVELOPMENT IMAGE: Secure Boot and signed PCR 11 policy binding
+      are disabled. This image and its release output are not publishable.
+    '';
 
     system.image = {
       id = "anastro";
@@ -466,13 +493,78 @@ in
         imageFile = config.image.filePath;
         isoLabel = "${config.system.build.secureBootMetadata}/iso-label";
         uki = config.system.build.uki;
+        epoch = cfg.epoch;
         version = cfg.version;
       }
     );
 
+    # Deliberately named aliases for the weaker path. The ordinary derivations
+    # remain implementation inputs to NixOS and the external signer, but every
+    # unsigned release carries a marker that release tooling refuses.
+    system.build.developmentImage = lib.mkIf cfg.development config.system.build.image;
+    system.build.developmentInstaller = lib.mkIf cfg.development config.system.build.installer;
+    system.build.developmentIso = lib.mkIf cfg.development config.system.build.iso;
+    system.build.developmentRelease = lib.mkIf cfg.development config.system.build.release;
+
     fileSystems."/" = {
       fsType = "tmpfs";
       options = [ "mode=0755" ];
+    };
+
+    environment.etc."anastro/production-image" = lib.mkIf production {
+      text = "secure-boot=pcr7+pcr11\nepoch=${toString cfg.epoch}\n";
+    };
+
+    # A production boot is admissible only when firmware enforced Secure Boot,
+    # the UKI carries this epoch's signed PCR 11 policy, and /var's only TPM
+    # token is bound to PCR 7 plus that policy. PCR7-only nodes must reinstall.
+    systemd.services.anastro-image-security = lib.mkIf production {
+      description = "Verify the production image boot and /var PCR policy";
+      wantedBy = [ "multi-user.target" ];
+      before = [ "anastro-machined.service" ];
+      after = [
+        "local-fs.target"
+        "systemd-tmpfiles-setup.service"
+      ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      path = [
+        pkgs.coreutils
+        pkgs.cryptsetup
+        pkgs.jq
+      ];
+      script = ''
+        secure_boot=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
+        [ -r "$secure_boot" ] && [ "$(od -An -tu1 -j4 -N1 "$secure_boot" | tr -d ' ')" = 1 ] || {
+          echo "production image booted without Secure Boot" >&2
+          exit 1
+        }
+        ref=$(cryptsetup luksDump --dump-json-metadata /dev/disk/by-partlabel/var | jq -er --argjson epoch ${toString cfg.epoch} '
+          [.tokens[] | select(.type == "systemd-tpm2")] as $tokens
+          | select(($tokens | length) == 1)
+          | $tokens[0]
+          | select(
+            .["tpm2-pcrs"] == [7]
+            and .tpm2_pubkey_pcrs == [11]
+            and (.tpm2_pubkey_ref | test("^anastro-epoch-[1-9][0-9]*$")))
+          | .tpm2_pubkey_ref as $ref
+          | select(($ref | ltrimstr("anastro-epoch-") | tonumber) <= $epoch)
+          | $ref
+        ') || {
+          echo "/var is not bound to PCR 7 and a signed PCR 11 epoch policy accepted by this image; reinstall this PCR7-only or incompletely bound node" >&2
+          exit 1
+        }
+        jq -e --arg ref "$ref" '
+          (.sha256 // []) | any(.ref == $ref and (.sig | type == "string") and (.sig | length > 0))
+        ' /run/systemd/tpm2-pcr-signature.json >/dev/null || {
+          echo "UKI lacks the signed PCR 11 policy for $ref" >&2
+          exit 1
+        }
+        install -d -m 0755 /run/anastro
+        touch /run/anastro/image-security-ok
+      '';
     };
 
     boot.loader.grub.enable = false;
@@ -808,6 +900,7 @@ in
           ${verityVars}
           img=${config.system.build.intermediateImage}/${config.image.baseName}
           mkdir $out
+          touch $out/${if cfg.development then "DEVELOPMENT-ONLY-UNSIGNED" else "UNSIGNED-SIGNING-INPUT"}
           cp ${config.system.build.uki}/${ukiFile} $out/
           cp $img.store.raw $out/anastro_${cfg.version}_$datauuid.store.raw
           # The hash partition's image without the zeros after its hash tree,
@@ -840,6 +933,10 @@ in
         RemainAfterExit = true;
       };
       script = ''
+        if [ -e /etc/anastro/production-image ] && ! systemctl is-active --quiet anastro-image-security.service; then
+          echo "production image security verification failed" >&2
+          exit 1
+        fi
         for _ in $(seq 1 300); do
           [ -e /run/anastro/healthy ] && exit 0
           sleep 1
@@ -853,7 +950,6 @@ in
     # /var's key sealed for an earlier epoch is sealed again for this one,
     # which no earlier release's UKI is signed for. systemd-cryptenroll checks
     # the new slot opens with this UKI's signatures before the old one goes.
-    # Also moves a /var sealed to PCR 7 alone onto the signed policy.
     systemd.services.anastro-var-epoch = lib.mkIf secureBootEnabled {
       description = "Seal /var's key to this image's epoch";
       wantedBy = [ "multi-user.target" ];
@@ -887,6 +983,10 @@ in
           [.tokens[] | select(.type == "systemd-tpm2")
             | (.tpm2_pubkey_ref // "") | ltrimstr("anastro-epoch-") | tonumber? // 0]
           | min // 0')
+        if [ "$sealed" -eq 0 ]; then
+          echo "refusing to migrate PCR7-only /var in place; reinstall the node with a production image" >&2
+          exit 1
+        fi
         if [ "$sealed" -ge ${toString cfg.epoch} ]; then
           exit 0
         fi

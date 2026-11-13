@@ -10,7 +10,7 @@ use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
 
 use anastro_api_types::{Problem, ReleaseSignature, UpgradeRequest, UpgradeResult};
-use anastro_config::apply::release_message;
+use anastro_config::apply::{RELEASE_SECURITY_FILE, release_message, validate_release_security};
 use anyhow::Context as _;
 use axum::Json;
 use axum::extract::State;
@@ -55,6 +55,12 @@ async fn upgrade(
             "machined doesn't manage this node, so it can't upgrade it",
         )
     })?;
+    if !super::services::image_security_ok() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "this production node has not passed Secure Boot and PCR policy verification",
+        ));
+    }
     let version = ReleaseVersion::parse(&req.version).map_err(|message| {
         ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -256,6 +262,29 @@ impl ReleaseDirectory {
         )
         .with_context(|| format!("creating release artifact {name}"))?;
         Ok(fd.into())
+    }
+
+    fn read_file(&self, name: &str) -> anyhow::Result<Vec<u8>> {
+        use std::io::Read as _;
+
+        use rustix::fs::{Mode, OFlags};
+
+        anyhow::ensure!(
+            expected_release_file(&self.version, name).is_some(),
+            "{name:?} isn't an expected release artifact"
+        );
+        let fd = rustix::fs::openat(
+            &self.directory,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| format!("opening release artifact {name}"))?;
+        let mut file = std::fs::File::from(fd);
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents)
+            .with_context(|| format!("reading release artifact {name}"))?;
+        Ok(contents)
     }
 
     fn cleanup(self) -> anyhow::Result<()> {
@@ -569,6 +598,7 @@ async fn fetch(
         format!("anastro_{}.efi", version.as_str()),
         image("store"),
         image("verity"),
+        RELEASE_SECURITY_FILE.to_owned(),
     ] {
         let want = entries
             .iter()
@@ -595,7 +625,50 @@ async fn fetch(
             ));
         }
     }
+    let security = dir.read_file(RELEASE_SECURITY_FILE).map_err(internal)?;
+    validate_release_security(sums.as_bytes(), &security, Some(version.as_str())).map_err(
+        |error| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                format!("release image security: {error}"),
+            )
+        },
+    )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod release_security_tests {
+    use super::*;
+
+    #[test]
+    fn release_admission_rejects_unsigned_or_incomplete_images() {
+        let hash = "a".repeat(64);
+        let sums = format!(
+            "{hash}  anastro_4.efi\n{}  {RELEASE_SECURITY_FILE}\n",
+            "b".repeat(64)
+        );
+        let valid = format!(
+            r#"{{"format":1,"version":"4","secure_boot":true,"pcrs":[7,11],"epoch":2,"policy_refs":["anastro-epoch-1","anastro-epoch-2"],"uki":"anastro_4.efi","uki_sha256":"{hash}"}}"#
+        );
+        assert!(validate_release_security(sums.as_bytes(), valid.as_bytes(), Some("4")).is_ok());
+        assert!(
+            validate_release_security(
+                format!("{sums}{}  UNSIGNED-SIGNING-INPUT\n", "c".repeat(64)).as_bytes(),
+                valid.as_bytes(),
+                Some("4")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_release_security(
+                sums.as_bytes(),
+                valid.replace("[7,11]", "[7]").as_bytes(),
+                Some("4")
+            )
+            .is_err()
+        );
+    }
 }
 
 /// Write the checked release with systemd-sysupdate.

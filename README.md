@@ -38,7 +38,7 @@ Nix on your workstation. The [quickstart](https://docs.anastro.dev/start/quickst
 through it; in short:
 
 ```sh
-nix build .#nixosConfigurations.node-x86_64.config.system.build.iso   # the installer
+nix build .#nixosConfigurations.dev-node-x86_64.config.system.build.developmentIso   # unsigned local development installer
 cargo install --path crates/anastroctl                                # the CLI
 cp -r examples/single-node ~/my-cluster                               # a config repo
 cd ~/my-cluster
@@ -50,6 +50,11 @@ anastroctl cluster apply -n node1 --maintenance <ticket>                      # 
 anastroctl cluster bootstrap                                                  # start the cluster
 anastroctl ui                                                         # open the web UI
 ```
+
+That installer is deliberately limited to local development. Production image
+evaluation requires a public Secure Boot directory, and the external signer
+must add the db signature and signed PCR 11 epoch policy before packaging. The
+operator release signer and node upgrade API both reject unsigned build inputs.
 
 ## Documentation
 

@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory() as temporary:
     start = signer.index("<<'PY'\n") + len("<<'PY'\n")
     end = signer.index("\n    PY", start)
     subprocess.run(
-        [sys.executable, "-", str(source), str(private), str(signed)],
+        [sys.executable, "-", str(source), str(private), str(signed), "2"],
         input=textwrap.dedent(signer[start:end]), text=True, check=True,
     )
     actual = json.loads(signed.read_text())["sha256"]
@@ -58,6 +58,17 @@ with tempfile.TemporaryDirectory() as temporary:
 
     assert {entry["ref"] for entry in actual} == set(references)
     assert signatures(actual) == signatures(expected), "offline signatures differ from native signing"
+
+    malformed = json.loads(policies)
+    malformed["sha256"].pop()
+    source.write_text(json.dumps(malformed))
+    refused = subprocess.run(
+        [sys.executable, "-", str(source), str(private), str(signed), "2"],
+        input=textwrap.dedent(signer[start:end]), text=True, capture_output=True,
+    )
+    assert refused.returncode != 0
+    assert "missing or malformed" in refused.stderr
+
     assert subprocess.check_output([
         sys.executable, str(root / "nix/pcr-policy-digest.py"), measure,
         json.dumps(references), "--version",

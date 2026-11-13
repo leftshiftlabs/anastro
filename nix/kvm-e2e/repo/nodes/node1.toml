@@ -3,6 +3,10 @@ name         = "node1"
 roles        = ["controlplane", "worker"]
 install_disk = "/dev/vda"
 
+[node.boot]
+# Container-hosted development node. Production defaults to true.
+secure_boot = false
+
 # Docker's address for the container (e2e.sh runs it with --ip).
 [[node.network.interfaces]]
 match     = { name = "eth0" }

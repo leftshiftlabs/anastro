@@ -38,8 +38,9 @@ So `/var` opens only on the machine that sealed it, with Secure Boot on, booting
 with the image's keys. A new TPM, or a firmware or dbx update that changes PCR 7, leaves it
 locked: reinstall the node and let it rejoin; its data comes back from its peers and backups.
 
-Set `node.boot.secure_boot = true` and a node isn't healthy unless the firmware booted it with
-Secure Boot on, so an upgrade that boots without it rolls back.
+`node.boot.secure_boot` defaults to true. A production node also verifies the signed PCR 11 epoch
+policy and `/var` token before it becomes healthy, so an unsigned or incompletely bound upgrade
+rolls back. PCR7-only nodes must be reinstalled; the production image refuses in-place migration.
 
 :::caution
 Nix builds unsigned images from public certificates and a PCR public key. The local

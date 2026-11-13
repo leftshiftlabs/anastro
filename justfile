@@ -189,7 +189,7 @@ iso arch="x86_64":
       cp -fL "$(bazelisk cquery --config=linux_{{arch}} --output=files //crates/$b:${b}_node 2>/dev/null)" "$dir/$b"
     done
     ANASTRO_PREBUILT="$dir" nix build --impure -L \
-      .#nixosConfigurations.node-{{arch}}.config.system.build.iso -o result-iso-{{arch}}
+      .#nixosConfigurations.dev-node-{{arch}}.config.system.build.developmentIso -o result-iso-{{arch}}
 
 check: db-up
     cargo fmt --all --check

@@ -30,6 +30,7 @@ failing any service that isn't active, and:
 | `etcd-member` | Its etcd member sees no leader (3 or 5 nodes) |
 | `postgres-replication` | Its Postgres neither leads nor replicates close behind (3 or 5 nodes) |
 | `secure-boot` | `[node.boot] secure_boot` is set but it booted without Secure Boot |
+| `image-security` | A production image lacks its signed PCR 11 epoch policy or `/var` is not bound to PCR 7 and PCR 11 |
 
 This is what an [upgrade](/operate/upgrades/) waits for. Alerts are reported beside it but don't
 make a node unhealthy.

@@ -1533,6 +1533,10 @@ async fn mark_healthy(plan: &Plan, layout: &Layout, http: &reqwest::Client) -> a
         tracing::warn!("node.boot.secure_boot is set, but the node booted without Secure Boot");
         return Ok(());
     }
+    if !image_security_ok() {
+        tracing::warn!("production image security or PCR policy verification failed");
+        return Ok(());
+    }
     if let Some(url) = plan.patroni_url() {
         let failing = failing_ha(&url, http).await;
         if !failing.is_empty() {
@@ -1556,6 +1560,19 @@ pub(super) fn secure_boot_on() -> bool {
     // Four bytes of attributes, then 1 for on.
     std::fs::read("/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c")
         .is_ok_and(|v| v.get(4) == Some(&1))
+}
+
+fn image_security_ok_at(required: &std::path::Path, passed: &std::path::Path) -> bool {
+    !required.exists() || passed.exists()
+}
+
+/// Production images create the second marker only after checking Secure Boot,
+/// the signed PCR 11 epoch policy, and /var's TPM token.
+pub(super) fn image_security_ok() -> bool {
+    image_security_ok_at(
+        std::path::Path::new("/etc/anastro/production-image"),
+        std::path::Path::new("/run/anastro/image-security-ok"),
+    )
 }
 
 /// What an HA node needs beyond its units running: its etcd member healthy
@@ -1702,6 +1719,18 @@ pub fn gid(group: &str) -> anyhow::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn production_image_health_requires_completed_security_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let required = dir.path().join("production-image");
+        let passed = dir.path().join("image-security-ok");
+        assert!(image_security_ok_at(&required, &passed));
+        std::fs::write(&required, "secure-boot=pcr7+pcr11\n").unwrap();
+        assert!(!image_security_ok_at(&required, &passed));
+        std::fs::write(&passed, "").unwrap();
+        assert!(image_security_ok_at(&required, &passed));
+    }
 
     fn layout(secrets: &Path) -> Layout {
         Layout {

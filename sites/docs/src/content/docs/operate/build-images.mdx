@@ -69,14 +69,15 @@ nix build --impure -f node-image.nix --argstr version 2 \
 |---|---|---|
 | `version` | `"1"` | The image's version: in the UKI's name and the partition labels, and what `anastroctl cluster upgrade --version` names |
 | `epoch` | `1` | Raise it for a release that older ones must never replace, such as a security fix |
-| `secureBoot.publicKeys` | none | The public key directory, below. It must contain no private keys |
+| `development` | `false` | Explicit unsigned local development mode. Its named outputs cannot be published or accepted as releases |
+| `secureBoot.publicKeys` | required | The production public key directory, below. It must contain no private keys |
 | `secureBoot.enroll` | `"if-safe"` | When systemd-boot enrolls the keys: `off`, `manual`, `if-safe` or `force` |
 | `slotSize` | `"3G"` | Size of each of the two OS slots |
 
 ## Secure Boot keys
 
-Secure Boot is optional, and recommended: with it, a node's data partition opens only when the
-firmware booted an image signed with your keys.
+Secure Boot is required for production. A node's data partition opens only when the firmware
+booted an image signed with your keys and its signed PCR 11 epoch policy matches.
 
 <Steps>
 
@@ -117,9 +118,9 @@ firmware booted an image signed with your keys.
    enroll entry in systemd-boot's menu (hold a key while it starts to see the menu). In a VM whose
    firmware is in setup mode, systemd-boot enrolls the keys on its own and reboots.
 
-5. Set `secure_boot = true` under `[node.boot]` in the node's file. The node then reports
-   `secure-boot` failing unless the firmware booted it with Secure Boot on, so a release that boots
-   without it is never kept.
+5. Leave the default `secure_boot = true` in place. The node reports `secure-boot` or
+   `image-security` failing unless firmware enabled Secure Boot and `/var` is bound to PCR 7 plus
+   the signed PCR 11 epoch policy, so a weaker release is never kept.
 
 </Steps>
 
@@ -135,7 +136,10 @@ firmware booted an image signed with your keys.
   `db.key` and `tpm2-pcr-private-key.pem`.
 :::
 
-Without keys, the data partition is sealed to the TPM's Secure Boot state alone (PCR 7).
+Without keys, evaluation fails unless `anastro.image.development = true`. That explicit mode seals
+the data partition to PCR 7 alone, prints a warning, and emits `developmentImage`,
+`developmentInstaller`, `developmentIso`, and `developmentRelease`. Its release contains
+`DEVELOPMENT-ONLY-UNSIGNED`, which both release signing and node admission reject.
 
 ## Releases
 

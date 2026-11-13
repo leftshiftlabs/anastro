@@ -47,9 +47,12 @@ can't move be stopped (it resumes on next use) rather than hold the rollout.
 A new version boots with three tries. `machined` marks the boot good only once the node is healthy:
 every service up and, in a 3- or 5-node cluster, its etcd member sees a leader and its Postgres
 replicates without falling far behind (`etcd-member` and `postgres-replication` in
-`anastroctl node status`). With `[node.boot] secure_boot = true`, it must also have booted with Secure
-Boot on. A node that isn't healthy within 5 minutes reboots; after three tries, systemd-boot boots
-the version before.
+`anastroctl node status`). Secure Boot is required by default. Production images also require a
+signed PCR 11 epoch policy and a `/var` token bound to PCR 7 and PCR 11. A node that isn't healthy
+within 5 minutes reboots; after three tries, systemd-boot boots the version before.
+
+PCR7-only nodes cannot upgrade in place. Reinstall one replica at a time from a signed production
+installer, keep quorum, and let data return from peers and backups.
 
 Each node keeps two versions: the one it runs and the one before.
 

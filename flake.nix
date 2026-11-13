@@ -65,6 +65,32 @@
             );
           }
         )
+      )
+      // nixpkgs.lib.genAttrs' [ "aarch64-linux" "x86_64-linux" ] (
+        system:
+        nixpkgs.lib.nameValuePair "dev-node-${nixpkgs.lib.head (nixpkgs.lib.splitString "-" system)}" (
+          nixpkgs.lib.nixosSystem {
+            inherit system;
+            modules = [
+              ./nix/modules/anastro.nix
+              ./nix/modules/image.nix
+              {
+                anastro.image.development = true;
+                services.anastro.enable = true;
+                networking.hostName = "";
+                system.stateVersion = "25.11";
+              }
+            ]
+            ++ nixpkgs.lib.optional (builtins.getEnv "ANASTRO_PREBUILT" != "") (
+              { pkgs, ... }:
+              {
+                services.anastro.package = pkgs.callPackage ./nix/prebuilt.nix {
+                  dir = /. + builtins.getEnv "ANASTRO_PREBUILT";
+                };
+              }
+            );
+          }
+        )
       );
     }
     // flake-utils.lib.eachDefaultSystem (
