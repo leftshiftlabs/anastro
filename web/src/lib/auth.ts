@@ -1,5 +1,5 @@
 // Signing in and confirming it's you (§18.2): passkeys and OIDC providers.
-import { api, call, callWithSensitiveStateLease, waitWithSensitiveStateLease } from "@/api/client";
+import { api, callWithSensitiveStateLease, waitWithSensitiveStateLease } from "@/api/client";
 import { sensitiveStateLease } from "./account-generation";
 import { sameOriginPath } from "./same-origin-path";
 import { createPasskey, getPasskey } from "./webauthn";
@@ -25,8 +25,7 @@ export async function registerPasskey(name: string) {
 }
 
 /** Confirm it's you with one of your passkeys, for sensitive actions. */
-export async function reauthWithPasskey() {
-  const lease = sensitiveStateLease();
+export async function reauthWithPasskey(lease = sensitiveStateLease()) {
   const { challenge, options } = await callWithSensitiveStateLease(lease, () => api.POST("/v1/auth/passkeys/reauths"));
   const credential = await waitWithSensitiveStateLease(lease, getPasskey(options as Record<string, unknown>));
   return callWithSensitiveStateLease(lease, () =>
@@ -37,9 +36,9 @@ export async function reauthWithPasskey() {
 export type OidcPurpose = "sign-in" | "reauth" | "link";
 
 /** Go to an OIDC provider; it sends the browser back to `returnTo`. */
-export async function startOidc(provider: string, purpose: OidcPurpose, name: string, returnTo = "/") {
+export async function startOidc(provider: string, purpose: OidcPurpose, name: string, returnTo = "/", lease = sensitiveStateLease()) {
   const opts = { params: { path: { provider } }, body: { name, return_to: sameOriginPath(returnTo) } };
-  const { url } = await call(
+  const { url } = await callWithSensitiveStateLease(lease, () =>
     purpose === "sign-in"
       ? api.POST("/v1/auth/oidc/{provider}/sign-in", opts)
       : purpose === "reauth"

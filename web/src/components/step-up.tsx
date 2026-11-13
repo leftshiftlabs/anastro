@@ -2,10 +2,11 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CircleAlert, KeyRound } from "lucide-react";
 import { useState } from "react";
 import { create } from "zustand";
-import { errorMessage, isStepUp } from "@/api/client";
+import { AccountChangedError, errorMessage, isStepUp } from "@/api/client";
 import { methodsQuery } from "@/api/queries";
 import { providerLabel, reauthWithPasskey, startOidc } from "@/lib/auth";
 import { clearSensitiveAccountState } from "@/lib/account-storage";
+import { sensitiveStateLease, sensitiveStateLeaseIsCurrent } from "@/lib/account-generation";
 import { browserName } from "@/lib/browser";
 import { cancelled } from "@/lib/webauthn";
 import { Alert, AlertDescription } from "./ui/alert";
@@ -35,25 +36,39 @@ export function StepUpChoices({ onConfirmed }: { onConfirmed(): void }) {
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const passkey = async () => {
+    const lease = sensitiveStateLease();
+    let stale = false;
     setBusy(true);
     setError(undefined);
     try {
-      await reauthWithPasskey();
+      await reauthWithPasskey(lease);
+      if (!sensitiveStateLeaseIsCurrent(lease)) {
+        stale = true;
+        return;
+      }
       onConfirmed();
     } catch (e) {
+      if (e instanceof AccountChangedError) {
+        stale = true;
+        return;
+      }
+      if (!sensitiveStateLeaseIsCurrent(lease)) throw e;
       if (!cancelled(e)) {
         clearSensitiveAccountState();
         qc.clear();
         setError(errorMessage(e));
       }
     } finally {
-      setBusy(false);
+      if (!stale) setBusy(false);
     }
   };
   const oidc = (provider: string) => {
+    const lease = sensitiveStateLease();
     setError(undefined);
     const here = window.location.pathname + window.location.search;
-    startOidc(provider, "reauth", browserName(), here).catch((e) => {
+    startOidc(provider, "reauth", browserName(), here, lease).catch((e) => {
+      if (e instanceof AccountChangedError) return;
+      if (!sensitiveStateLeaseIsCurrent(lease)) throw e;
       clearSensitiveAccountState();
       qc.clear();
       setError(errorMessage(e));
