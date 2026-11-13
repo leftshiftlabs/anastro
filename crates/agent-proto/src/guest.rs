@@ -16,9 +16,17 @@ pub const VSOCK_PORT: u32 = 1024;
 pub enum GuestRequest {
     /// Answered by one [`GuestEvent::Ready`].
     Ping,
-    /// Host-only workspace metadata and file-secret delivery, bounded by MAX_FRAME.
+    /// Legacy unbounded workspace reads. New guests refuse these so an old
+    /// host cannot silently regain the old truncating behavior.
     WorkspaceRead {
         path: String,
+    },
+    /// Host-only workspace metadata, with a caller-selected byte limit.
+    /// The answer is zero or more [`GuestEvent::WorkspaceDataChunk`] frames
+    /// followed by [`GuestEvent::WorkspaceDataEnd`].
+    WorkspaceReadBounded {
+        path: String,
+        max: u64,
     },
     WorkspaceWrite {
         path: String,
@@ -127,6 +135,11 @@ pub enum GuestEvent {
     WorkspaceData {
         data: Vec<u8>,
     },
+    WorkspaceDataChunk {
+        /// Standard padded base64, keeping binary data compact in JSON.
+        data: String,
+    },
+    WorkspaceDataEnd,
     Written(crate::FileWritten),
     /// The file changed since the writer read it: the SHA-256 of what it
     /// holds now, null if it's gone.
@@ -145,6 +158,8 @@ pub enum GuestEvent {
 /// Frames larger than this are refused: a corrupt length shouldn't make
 /// either side allocate gigabytes.
 pub const MAX_FRAME: usize = 16 << 20;
+/// Largest supported bounded workspace read.
+pub const WORKSPACE_READ_MAX: usize = 64 << 20;
 
 /// Cloud Hypervisor's host side of a guest's vsock is a Unix socket (hybrid
 /// vsock): a connection asks for a guest port with this line, and is answered
@@ -233,6 +248,10 @@ mod tests {
                 signal: Some(9),
             }),
             GuestEvent::Done,
+            GuestEvent::WorkspaceDataChunk {
+                data: "Y2h1bms=".into(),
+            },
+            GuestEvent::WorkspaceDataEnd,
             GuestEvent::Browser {
                 path: "/devtools/browser/x".into(),
             },
@@ -267,5 +286,12 @@ mod tests {
             serde_json::from_str(&json).unwrap(),
             GuestRequest::Exec(_)
         ));
+        let bounded = serde_json::to_string(&GuestRequest::WorkspaceReadBounded {
+            path: "lock".into(),
+            max: 64 << 20,
+        })
+        .unwrap();
+        assert!(bounded.contains("workspace_read_bounded"));
+        assert!(!bounded.contains(r#"\"type\":\"workspace_read\""#));
     }
 }

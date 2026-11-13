@@ -364,18 +364,7 @@ impl Delivery {
     async fn refresh(&self, m: &Machine, d: &mut Delivered) {
         let id = m.id;
         let declared = if m.macos() {
-            #[derive(serde::Deserialize)]
-            struct File {
-                #[serde(default)]
-                secret: Vec<DeclaredSecret>,
-            }
-            crate::guest::workspace_read(&m.vsock(), ".dwfs.toml")
-                .await
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok())
-                .and_then(|s| toml::from_str::<File>(&s).ok())
-                .map(|f| f.secret)
-                .unwrap_or_default()
+            remote_declared(&m.vsock()).await
         } else {
             declared(&self.workspace(id))
         };
@@ -541,6 +530,21 @@ impl Delivery {
             }
         }
     }
+}
+
+async fn remote_declared(socket: &Path) -> Vec<DeclaredSecret> {
+    #[derive(serde::Deserialize)]
+    struct File {
+        #[serde(default)]
+        secret: Vec<DeclaredSecret>,
+    }
+    crate::guest::workspace_read(socket, ".dwfs.toml", crate::workspace_file::CONFIG_MAX)
+        .await
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|s| toml::from_str::<File>(&s).ok())
+        .map(|f| f.secret)
+        .unwrap_or_default()
 }
 
 fn credential_key(req: &GitCredentialRequest) -> String {
@@ -795,6 +799,28 @@ mod tests {
         let meta = std::fs::metadata(dir.path().join("config/.env")).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o640);
         assert!(write_file(dir.path(), "../x", 0o600, "").is_err());
+    }
+
+    #[tokio::test]
+    async fn remote_secret_declarations_use_the_config_limit() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("guest.sock");
+        let guest = crate::guest::fake::serve_direct(&socket, || {});
+        let workspace = crate::guest::fake::workspace(&socket);
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join(".dwfs.toml"), SECRET_CONFIG).unwrap();
+
+        let declarations = remote_declared(&socket).await;
+        assert_eq!(declarations.len(), 1);
+        assert_eq!(declarations[0].name, "K");
+        assert_eq!(
+            crate::guest::fake::workspace_reads(&socket),
+            [(
+                ".dwfs.toml".to_owned(),
+                crate::workspace_file::CONFIG_MAX as u64
+            )]
+        );
+        guest.abort();
     }
 
     #[cfg(unix)]

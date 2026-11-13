@@ -19,7 +19,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_proto::guest::{GuestEvent, GuestRequest, read_frame, write_frame};
+use agent_proto::guest::{GuestEvent, GuestRequest, WORKSPACE_READ_MAX, read_frame, write_frame};
 use agent_proto::{ExecEvent, ExecRequest};
 use anastro_agent_proto as agent_proto;
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -200,9 +200,26 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                 }
                 Err(e) => reply_error(&mut w, e).await,
             },
-            GuestRequest::WorkspaceRead { path } => {
-                match crate::workspace_io::read_file(Path::new(WORKSPACE), &path) {
-                    Ok(data) => write_frame(&mut w, &GuestEvent::WorkspaceData { data }).await,
+            GuestRequest::WorkspaceRead { .. } => {
+                reply_error(
+                    &mut w,
+                    "unbounded workspace reads are unsupported; restart the host agent",
+                )
+                .await
+            }
+            GuestRequest::WorkspaceReadBounded { path, max } => {
+                let max = match usize::try_from(max) {
+                    Ok(max) if max <= WORKSPACE_READ_MAX => max,
+                    Ok(_) | Err(_) => {
+                        return reply_error(&mut w, "workspace read limit is too large").await;
+                    }
+                };
+                let out = tokio::task::spawn_blocking(move || {
+                    crate::workspace_io::read_file(Path::new(WORKSPACE), &path, max)
+                })
+                .await?;
+                match out {
+                    Ok(data) => write_workspace_data(&mut w, &data).await,
                     Err(e) => reply_error(&mut w, e).await,
                 }
             }
@@ -249,6 +266,22 @@ async fn reply_error(w: &mut (impl AsyncWrite + Unpin), message: impl ToString) 
         },
     )
     .await
+}
+
+async fn write_workspace_data(w: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> io::Result<()> {
+    // Base64 keeps binary compact in JSON. Keep each frame well below the
+    // protocol's 16 MiB ceiling.
+    const CHUNK: usize = 256 << 10;
+    for data in data.chunks(CHUNK) {
+        write_frame(
+            w,
+            &GuestEvent::WorkspaceDataChunk {
+                data: data_encoding::BASE64.encode(data),
+            },
+        )
+        .await?;
+    }
+    write_frame(w, &GuestEvent::WorkspaceDataEnd).await
 }
 
 fn parse_signal(signal: i32) -> Result<Signal, String> {

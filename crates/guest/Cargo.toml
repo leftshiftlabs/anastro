@@ -39,5 +39,8 @@ rustix = { version = "1", features = ["fs", "mount", "process", "system", "termi
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio-vsock = "0.7"
 
+[dev-dependencies]
+tempfile = "3"
+
 [lints]
 workspace = true

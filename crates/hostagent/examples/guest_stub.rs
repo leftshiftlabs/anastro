@@ -152,6 +152,10 @@ fn main() {
         GuestRequest::AttachExec { .. }
         | GuestRequest::AttachTerminal { .. }
         | GuestRequest::Close { .. }
+        | GuestRequest::WorkspaceRead { .. }
+        | GuestRequest::WorkspaceReadBounded { .. }
+        | GuestRequest::WorkspaceWrite { .. }
+        | GuestRequest::WorkspaceRemove { .. }
         | GuestRequest::WriteFile(_)
         | GuestRequest::Browser => write(
             &out,

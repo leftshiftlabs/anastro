@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use anastro_agent_proto::guest::{GuestEvent, GuestRequest, VSOCK_PORT};
+use anastro_agent_proto::guest::{GuestEvent, GuestRequest, VSOCK_PORT, WORKSPACE_READ_MAX};
 use anastro_agent_proto::{FileWritten, WriteFile};
 use anyhow::{Context, bail};
 use serde::Serialize;
@@ -208,6 +208,8 @@ pub mod fake {
     /// machine's ID): the guest's memory, which a live move carries to the
     /// target host's socket.
     static GUESTS: LazyLock<Mutex<HashMap<String, Sessions>>> = LazyLock::new(Default::default);
+    static WORKSPACE_READS: LazyLock<Mutex<Vec<(std::path::PathBuf, String, u64)>>> =
+        LazyLock::new(Default::default);
 
     fn sessions(socket: &Path) -> Sessions {
         let key = socket
@@ -291,6 +293,44 @@ pub mod fake {
     /// Where the stand-in keeps its `/workspace`: beside its socket.
     pub fn workspace(socket: &Path) -> std::path::PathBuf {
         socket.with_file_name("fake-workspace")
+    }
+
+    /// Remove and return the bounded workspace reads sent to this fake.
+    pub fn workspace_reads(socket: &Path) -> Vec<(String, u64)> {
+        let workspace = workspace(socket);
+        let mut reads = WORKSPACE_READS.lock().unwrap();
+        let mut found = Vec::new();
+        reads.retain(|(seen, path, max)| {
+            if *seen == workspace {
+                found.push((path.clone(), *max));
+                false
+            } else {
+                true
+            }
+        });
+        found
+    }
+
+    fn fake_workspace_read(workspace: &Path, path: &str, max: usize) -> anyhow::Result<Vec<u8>> {
+        use std::io::Read;
+        use std::path::Component;
+
+        anyhow::ensure!(
+            Path::new(path)
+                .components()
+                .all(|component| matches!(component, Component::Normal(_))),
+            "path escapes workspace"
+        );
+        let path = workspace.join(path);
+        let metadata = std::fs::symlink_metadata(&path)?;
+        anyhow::ensure!(metadata.is_file(), "workspace input isn't a regular file");
+        anyhow::ensure!(metadata.len() <= max as u64, "workspace input is too large");
+        let mut data = Vec::with_capacity(metadata.len() as usize);
+        std::fs::File::open(path)?
+            .take(max as u64 + 1)
+            .read_to_end(&mut data)?;
+        anyhow::ensure!(data.len() <= max, "workspace input grew too large");
+        Ok(data)
     }
 
     async fn handle(
@@ -443,12 +483,49 @@ pub mod fake {
                     }
                 }
             }
-            GuestRequest::WorkspaceRead { path } => {
-                let answer = match anastro_guest::workspace_io::read_file(&workspace, &path) {
-                    Ok(data) => GuestEvent::WorkspaceData { data },
-                    Err(e) => error(e.to_string()),
-                };
-                send(&mut w, &answer).await.ok();
+            GuestRequest::WorkspaceRead { .. } => {
+                send(
+                    &mut w,
+                    &error("unbounded workspace reads are unsupported".into()),
+                )
+                .await
+                .ok();
+            }
+            GuestRequest::WorkspaceReadBounded { path, max } => {
+                WORKSPACE_READS
+                    .lock()
+                    .unwrap()
+                    .push((workspace.clone(), path.clone(), max));
+                let answer = usize::try_from(max)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|max| {
+                        anyhow::ensure!(
+                            max <= anastro_agent_proto::guest::WORKSPACE_READ_MAX,
+                            "workspace read limit is too large"
+                        );
+                        fake_workspace_read(&workspace, &path, max)
+                    });
+                match answer {
+                    Ok(data) => {
+                        for data in data.chunks(256 << 10) {
+                            if send(
+                                &mut w,
+                                &GuestEvent::WorkspaceDataChunk {
+                                    data: data_encoding::BASE64.encode(data),
+                                },
+                            )
+                            .await
+                            .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        send(&mut w, &GuestEvent::WorkspaceDataEnd).await.ok();
+                    }
+                    Err(e) => {
+                        send(&mut w, &error(e.to_string())).await.ok();
+                    }
+                }
             }
             GuestRequest::WorkspaceWrite {
                 path,
@@ -554,19 +631,82 @@ mod tests {
         });
         assert!(connect(&socket).await.is_err());
     }
+
+    #[tokio::test]
+    async fn bounded_workspace_reads_stream_and_legacy_reads_fail_closed() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("guest.sock");
+        let task = fake::serve_direct(&socket, || {});
+        let workspace = fake::workspace(&socket);
+        std::fs::create_dir_all(&workspace).unwrap();
+        let contents = vec![0xa5; (1 << 20) + 1];
+        std::fs::write(workspace.join("input"), &contents).unwrap();
+
+        assert_eq!(
+            workspace_read(&socket, "input", contents.len())
+                .await
+                .unwrap(),
+            contents
+        );
+        assert!(
+            workspace_read(&socket, "input", contents.len() - 1)
+                .await
+                .is_err()
+        );
+
+        let mut stream = connect(&socket).await.unwrap();
+        send(
+            &mut stream,
+            &GuestRequest::WorkspaceRead {
+                path: "input".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            recv(&mut stream).await.unwrap(),
+            Some(GuestEvent::Error { message }) if message.contains("unbounded")
+        ));
+        task.abort();
+    }
 }
 
-pub async fn workspace_read(socket: &Path, path: &str) -> anyhow::Result<Vec<u8>> {
+pub async fn workspace_read(socket: &Path, path: &str, max: usize) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        max <= WORKSPACE_READ_MAX,
+        "workspace read limit exceeds protocol maximum"
+    );
     let mut stream = connect(socket).await?;
     send(
         &mut stream,
-        &GuestRequest::WorkspaceRead { path: path.into() },
+        &GuestRequest::WorkspaceReadBounded {
+            path: path.into(),
+            max: max as u64,
+        },
     )
     .await?;
-    match tokio::time::timeout(Duration::from_secs(10), recv(&mut stream)).await?? {
-        Some(GuestEvent::WorkspaceData { data }) => Ok(data),
-        other => bail!("workspace read: {other:?}"),
-    }
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut data = Vec::new();
+        loop {
+            match recv(&mut stream).await? {
+                Some(GuestEvent::WorkspaceDataChunk { data: chunk }) => {
+                    let chunk = data_encoding::BASE64
+                        .decode(chunk.as_bytes())
+                        .context("guest workspace data isn't base64")?;
+                    anyhow::ensure!(
+                        data.len().saturating_add(chunk.len()) <= max,
+                        "guest sent workspace data beyond the requested limit"
+                    );
+                    data.extend_from_slice(&chunk);
+                }
+                Some(GuestEvent::WorkspaceDataEnd) => return Ok(data),
+                Some(GuestEvent::Error { message }) => bail!("workspace read: {message}"),
+                other => bail!("workspace read: {other:?}"),
+            }
+        }
+    })
+    .await
+    .context("workspace read timed out")?
 }
 pub async fn workspace_write(
     socket: &Path,

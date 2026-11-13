@@ -316,7 +316,7 @@ async fn run_inner(
     rebuilt: impl FnOnce(),
 ) -> Report {
     let cfg = match remote {
-        Some(socket) => guest::workspace_read(socket, ".dwfs.toml")
+        Some(socket) => guest::workspace_read(socket, ".dwfs.toml", CONFIG_MAX)
             .await
             .ok()
             .and_then(|b| String::from_utf8(b).ok())
@@ -326,7 +326,7 @@ async fn run_inner(
     };
     let mut report = Report::default();
     let mut done = match remote {
-        Some(socket) => guest::workspace_read(socket, NOTES)
+        Some(socket) => guest::workspace_read(socket, NOTES, NOTES_MAX)
             .await
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -340,7 +340,7 @@ async fn run_inner(
                 for w in &r.when {
                     h.update((w.len() as u64).to_be_bytes());
                     h.update(w.as_bytes());
-                    match guest::workspace_read(socket, w).await {
+                    match guest::workspace_read(socket, w, WHEN_MAX).await {
                         Ok(b) => {
                             h.update([1]);
                             h.update((b.len() as u64).to_be_bytes());
@@ -737,6 +737,33 @@ env  = "X"
             run(empty.path(), &Fake::default(), || {}).await,
             Report::default()
         );
+    }
+
+    #[tokio::test]
+    async fn remote_reads_wire_config_notes_and_hook_input_limits() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("guest.sock");
+        let guest = crate::guest::fake::serve_direct(&socket, || {});
+        let workspace = crate::guest::fake::workspace(&socket);
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            workspace.join(".dwfs.toml"),
+            "format = 1\n[[rebuild]]\nname = \"deps\"\nwhen = [\"lock\"]\nrun = \"true\"\n",
+        )
+        .unwrap();
+        std::fs::write(workspace.join("lock"), b"locked").unwrap();
+
+        let report = run_remote(&socket, &Fake::default(), || {}).await;
+        assert_eq!(report.rebuilt, ["deps"]);
+        assert_eq!(
+            crate::guest::fake::workspace_reads(&socket),
+            [
+                (".dwfs.toml".to_owned(), CONFIG_MAX as u64),
+                (NOTES.to_owned(), NOTES_MAX as u64),
+                ("lock".to_owned(), WHEN_MAX as u64),
+            ]
+        );
+        guest.abort();
     }
 
     #[tokio::test]
