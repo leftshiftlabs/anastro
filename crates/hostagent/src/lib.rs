@@ -33,6 +33,7 @@ pub mod supervise;
 pub mod tart;
 pub mod upstream;
 pub mod vm;
+mod workspace_file;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;

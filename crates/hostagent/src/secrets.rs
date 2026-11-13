@@ -563,7 +563,11 @@ pub fn declared(workspace: &Path) -> Vec<DeclaredSecret> {
         #[serde(default)]
         secret: Vec<DeclaredSecret>,
     }
-    let Ok(text) = std::fs::read_to_string(workspace.join(".dwfs.toml")) else {
+    let Ok(text) = crate::workspace_file::read_string(
+        workspace,
+        ".dwfs.toml",
+        crate::workspace_file::CONFIG_MAX,
+    ) else {
         return Vec::new();
     };
     match toml::from_str::<File>(&text) {
@@ -771,6 +775,8 @@ async fn host_port(listener: tokio::net::UnixListener, m: Arc<Machine>, delivery
 mod tests {
     use super::*;
 
+    const SECRET_CONFIG: &str = "format = 1\n[[secret]]\nname = \"K\"\nenv = \"K\"\n";
+
     #[test]
     fn declarations_and_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -789,6 +795,28 @@ mod tests {
         let meta = std::fs::metadata(dir.path().join("config/.env")).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o640);
         assert!(write_file(dir.path(), "../x", 0o600, "").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn declarations_reject_symlinked_and_oversized_config() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside.toml");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(&outside, SECRET_CONFIG).unwrap();
+
+        let input = workspace.join(".dwfs.toml");
+        symlink(&outside, &input).unwrap();
+        assert!(declared(&workspace).is_empty());
+
+        std::fs::remove_file(&input).unwrap();
+        let file = std::fs::File::create(&input).unwrap();
+        file.set_len(crate::workspace_file::CONFIG_MAX as u64 + 1)
+            .unwrap();
+        assert!(declared(&workspace).is_empty());
     }
 
     #[test]
