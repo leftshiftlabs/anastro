@@ -303,6 +303,56 @@ test("links a Claude subscription using a masked setup token", async () => {
   expect(api.find("POST", "/v1/inference/accounts")[0].body).toEqual({ kind: "claude-code", org: "o2", label: "My Claude", claude_token: "sk-ant-oat01-test-subscription" });
 });
 
+test("a phone can reach Claude subscription setup from the settings menu", async () => {
+  vi.stubGlobal("matchMedia", vi.fn((query: string) => ({
+    matches: query === "(max-width: 767px)" || query === "(max-width: 980px)",
+    media: query,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  })));
+  inAcme();
+  fakeApi({
+    ...signedIn,
+    "GET /v1/auth/methods": { passkeys: true, oidc: [] },
+    "GET /v1/auth/passkeys": [],
+    "GET /v1/auth/identities": [],
+    "GET /v1/inference/accounts": [],
+    "GET /v1/inference/usage": [],
+  });
+  const { router } = renderApp("/settings");
+  await choose("Settings section", "Inference");
+  await waitFor(() => expect(router.state.location.pathname).toBe("/settings/inference"));
+  fireEvent.click(await screen.findByRole("button", { name: /Add account/ }));
+  fireEvent.click(await screen.findByRole("button", { name: /Claude Code subscription/ }));
+  expect(screen.getByText("claude setup-token")).toBeInTheDocument();
+  expect(screen.getByLabelText("Subscription token")).toHaveAttribute("type", "password");
+  expect(screen.getByRole("button", { name: "Link account" })).toBeDisabled();
+});
+
+test("replaces a Claude subscription token on the existing account", async () => {
+  inAcme();
+  const claude = account({ kind: "claude-code", label: "My Claude", status: "needs_reauth" });
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/inference/accounts": [claude],
+    "GET /v1/inference/usage": [],
+    "POST /v1/inference/accounts/:id/reauth": { state: "linked", account: { ...claude, status: "active", credential_version: 2 } },
+  });
+  renderApp("/settings/inference");
+  const row = await screen.findByTestId("account-My Claude");
+  fireEvent.click(within(row).getByRole("button", { name: "Re-authenticate" }));
+  expect(await screen.findByRole("dialog")).toHaveTextContent("Re-authenticate My Claude");
+  expect(screen.queryByLabelText("API key")).toBeNull();
+  expect(screen.queryByLabelText("Base URL")).toBeNull();
+  const replace = screen.getByRole("button", { name: "Replace token" });
+  expect(replace).toBeDisabled();
+  fireEvent.change(screen.getByLabelText("Subscription token"), { target: { value: "  sk-ant-oat01-replacement  " } });
+  fireEvent.click(replace);
+  expect(await screen.findByText("My Claude is re-authenticated.")).toBeInTheDocument();
+  expect(api.find("POST", "/v1/inference/accounts/a1/reauth")[0].body).toEqual({ claude_token: "sk-ant-oat01-replacement" });
+  expect(api.find("POST", "/v1/inference/accounts")).toHaveLength(0);
+});
+
 test("members see the accounts but can't change them", async () => {
   useUi.setState({ org: "o2" });
   fakeApi({

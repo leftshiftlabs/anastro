@@ -10,6 +10,9 @@ import { choose, fakeApi, renderApp, signedIn } from "@/test/fake-api";
 test("settings search finds a setting by its words and opens its page", async () => {
   expect(searchSettings("contrast")[0]?.to).toBe("/settings/appearance");
   expect(searchSettings("supervised")[0]?.id).toBe("default-access");
+  for (const query of ["Claude", "Claude subscription", "setup-token"]) {
+    expect(searchSettings(query)[0]?.to).toBe("/settings/inference");
+  }
   expect(searchSettings("nothing like this")).toEqual([]);
   fakeApi({ ...signedIn, "GET /v1/auth/methods": { passkeys: true, oidc: [] }, "GET /v1/auth/passkeys": [], "GET /v1/auth/identities": [] });
   const { router } = renderApp("/settings");
