@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none" stroke-linecap="round">
+  <!-- The brand mark (sites/brand/favicon.svg) on macOS's icon grid: an 824 px tile. -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="#1b1712"/>
+  <g transform="translate(232 232) scale(11.667)">
+    <path d="M11 42C13.5 30 17 17 21.5 7" stroke="#52bb9c" stroke-width="5.2"/>
+    <path d="M37 42C34.5 30 31 17 26.5 7" stroke="#b59de8" stroke-width="5.2"/>
+    <path d="M15.6 28C20 25 28 25 32.4 28" stroke="#ede6da" stroke-width="5.8"/>
+  </g>
+</svg>

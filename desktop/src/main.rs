@@ -1,0 +1,320 @@
+//! Anastro's desktop app: the cluster's web UI in a window, signed in as this
+//! device over iroh (as `anastroctl ui` does, in-process), with native
+//! notifications, a tray icon counting the threads that wait on you, and
+//! `anastro://` links.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod cluster;
+mod notify;
+mod tray;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anastroctl_lib::remote;
+use tauri::ipc::CapabilityBuilder;
+use tauri::webview::{NewWindowResponse, PageLoadEvent};
+use tauri::{
+    AppHandle, Manager as _, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
+use tauri_plugin_deep_link::DeepLinkExt as _;
+use tauri_plugin_opener::OpenerExt as _;
+
+use cluster::{Cluster, Status};
+
+fn main() {
+    let app = tauri::Builder::default()
+        // First, so a second launch (or a link opened while running) goes to this one.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            show_window(app);
+        }))
+        .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_opener::init())
+        .invoke_handler(tauri::generate_handler![
+            status,
+            retry,
+            take_link,
+            notify,
+            set_waiting
+        ])
+        .setup(|app| {
+            setup(app.handle())?;
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("building the app");
+    app.run(|app, event| match event {
+        // Clicking the Dock icon with the window closed.
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => show_window(app),
+        RunEvent::WindowEvent {
+            label,
+            event: WindowEvent::CloseRequested { api, .. },
+            ..
+        } if label == "main" => {
+            // Closing hides: threads keep notifying, and the tray brings it back.
+            api.prevent_close();
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.hide();
+            }
+        }
+        _ => {}
+    });
+}
+
+fn setup(app: &AppHandle) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    let _ = notify_rust::set_application(&app.config().identifier);
+
+    let client_file = std::env::var_os("ANASTROCONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(remote::default_path);
+    let context = std::fs::read_to_string(context_file(app)?)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let cluster = tauri::async_runtime::block_on(Cluster::bind(client_file, context))?;
+    // The cluster's UI, from its origin: notifications, the count, links. Nothing else.
+    app.add_capability(
+        CapabilityBuilder::new("cluster-ui")
+            .remote(format!("{}/*", cluster.origin()))
+            .window("main")
+            .permission("allow-take-link")
+            .permission("allow-notify")
+            .permission("allow-set-waiting"),
+    )?;
+    app.manage(cluster.clone());
+
+    window(app, &cluster)?;
+    tray::create(app)?;
+
+    #[cfg(target_os = "linux")]
+    let _ = app.deep_link().register_all();
+    let handle = app.clone();
+    app.deep_link().on_open_url(move |event| {
+        for url in event.urls() {
+            open_link(&handle, &url);
+        }
+    });
+    if let Ok(Some(urls)) = app.deep_link().get_current() {
+        for url in urls {
+            open_link(app, &url);
+        }
+    }
+
+    tauri::async_runtime::spawn(cluster.connect(app.clone()));
+    Ok(())
+}
+
+fn window(app: &AppHandle, cluster: &Arc<Cluster>) -> tauri::Result<()> {
+    let origin = cluster.origin();
+    let nav = app.clone();
+    let popup = app.clone();
+    let loaded = app.clone();
+    WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("Anastro")
+        .inner_size(1440.0, 900.0)
+        .min_inner_size(800.0, 560.0)
+        // Hidden or in the background, the UI still watches threads to notify.
+        .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
+        // The app's pages and the cluster's; any other link opens in the browser.
+        .on_navigation(move |url| {
+            if is_app(url) || url.as_str().starts_with(&format!("{origin}/")) {
+                return true;
+            }
+            open_outside(&nav, url);
+            false
+        })
+        .on_new_window(move |url, _| {
+            open_outside(&popup, &url);
+            NewWindowResponse::Deny
+        })
+        .on_page_load(move |_, payload| {
+            if payload.event() == PageLoadEvent::Finished {
+                tray::update(&loaded);
+            }
+        })
+        .build()?;
+    Ok(())
+}
+
+fn is_app(url: &Url) -> bool {
+    url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost") || url.scheme() == "about"
+}
+
+fn open_outside(app: &AppHandle, url: &Url) {
+    if matches!(url.scheme(), "http" | "https" | "mailto") {
+        let _ = app.opener().open_url(url.as_str(), None::<&str>);
+    }
+}
+
+fn context_file(app: &AppHandle) -> anyhow::Result<PathBuf> {
+    Ok(app.path().app_config_dir()?.join("context"))
+}
+
+pub fn cluster(app: &AppHandle) -> Arc<Cluster> {
+    app.state::<Arc<Cluster>>().inner().clone()
+}
+
+pub fn show_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// While connecting, or when that failed: the app's own page saying so.
+pub fn show_start_page(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    if window.url().is_ok_and(|u| is_app(&u)) {
+        return;
+    }
+    if let Ok(url) = app_url(app, "index.html") {
+        let _ = window.navigate(url);
+    }
+}
+
+fn app_url(app: &AppHandle, path: &str) -> anyhow::Result<Url> {
+    let base = if cfg!(windows) {
+        "http://tauri.localhost/"
+    } else {
+        "tauri://localhost/"
+    };
+    // `tauri dev` serves the pages from its dev server instead.
+    let base = app
+        .config()
+        .build
+        .dev_url
+        .as_ref()
+        .filter(|_| cfg!(debug_assertions))
+        .map_or_else(|| base.to_owned(), |u| u.to_string());
+    Ok(Url::parse(&base)?.join(path)?)
+}
+
+/// Sign the window in again (after it signed out), or retry connecting.
+pub fn reload(app: &AppHandle) {
+    let cluster = cluster(app);
+    if let (Status::Ready { .. }, Some(link)) = (cluster.status(), cluster.relink())
+        && let (Some(window), Ok(url)) = (app.get_webview_window("main"), link.parse())
+    {
+        let _ = window.navigate(url);
+        return;
+    }
+    tauri::async_runtime::spawn(cluster.connect(app.clone()));
+}
+
+pub fn use_context(app: &AppHandle, name: String) {
+    if let Ok(file) = context_file(app) {
+        let _ = std::fs::create_dir_all(file.parent().unwrap_or(&file));
+        let _ = std::fs::write(file, &name);
+    }
+    let cluster = cluster(app);
+    cluster.set_context(name);
+    tauri::async_runtime::spawn(cluster.connect(app.clone()));
+}
+
+/// `anastro://projects/<p>/threads/<t>` → `/projects/<p>/threads/<t>`.
+fn link_path(url: &Url) -> Option<String> {
+    if url.scheme() != "anastro" {
+        return None;
+    }
+    let path = format!("/{}{}", url.host_str().unwrap_or(""), url.path());
+    let path = path.trim_end_matches('/');
+    let safe = path.split('/').skip(1).all(|seg| {
+        !seg.is_empty()
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    });
+    match path {
+        "" | "/open" => Some("/".to_owned()),
+        _ if safe => Some(path.to_owned()),
+        _ => None,
+    }
+}
+
+fn open_link(app: &AppHandle, url: &Url) {
+    if let Some(path) = link_path(url) {
+        go(app, path);
+    }
+}
+
+/// Show `path` in the web UI: it takes it once it's up, or now if it is.
+pub fn go(app: &AppHandle, path: String) {
+    show_window(app);
+    cluster(app).put_link(path);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.eval("window.dispatchEvent(new Event('anastro:link'))");
+    }
+}
+
+#[tauri::command]
+fn status(app: AppHandle) -> serde_json::Value {
+    let cluster = cluster(&app);
+    let mut v = serde_json::to_value(cluster.status()).unwrap_or_default();
+    v["context"] = cluster.context().into();
+    v["client_file"] = cluster.client_file.display().to_string().into();
+    v
+}
+
+#[tauri::command]
+fn retry(app: AppHandle) {
+    reload(&app);
+}
+
+#[tauri::command]
+fn take_link(app: AppHandle) -> Option<String> {
+    cluster(&app).take_link()
+}
+
+#[tauri::command]
+fn notify(app: AppHandle, title: String, body: String, path: Option<String>) {
+    notify::show(app, title, body, path);
+}
+
+#[tauri::command]
+fn set_waiting(app: AppHandle, count: u32) {
+    if cluster(&app).set_waiting(count) {
+        tray::update(&app);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path(s: &str) -> Option<String> {
+        link_path(&Url::parse(s).unwrap())
+    }
+
+    #[test]
+    fn links_name_a_page_of_the_ui() {
+        assert_eq!(
+            path("anastro://projects/p1/threads/t-2").as_deref(),
+            Some("/projects/p1/threads/t-2")
+        );
+        assert_eq!(path("anastro://open").as_deref(), Some("/"));
+        assert_eq!(path("anastro://").as_deref(), Some("/"));
+        assert_eq!(
+            path("anastro://projects/p1/").as_deref(),
+            Some("/projects/p1")
+        );
+    }
+
+    #[test]
+    fn links_go_nowhere_else() {
+        // The URL parser resolves `..` first: the link stays a page of the UI.
+        assert_eq!(
+            path("anastro://projects/../v1/auth").as_deref(),
+            Some("/projects/v1/auth")
+        );
+        assert_eq!(path("anastro://projects//x"), None);
+        assert_eq!(path("anastro://projects/a%2Fb"), None);
+        assert_eq!(path("https://projects/p1"), None);
+    }
+}

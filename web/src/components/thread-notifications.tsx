@@ -4,6 +4,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef } from "react";
 import { threadQuery, threadsQuery } from "@/api/queries";
 import type { Thread, ThreadDetail } from "@/api/types";
+import { desktop as app } from "@/lib/desktop";
 import { useCurrent } from "@/lib/org";
 import { useSettings } from "@/lib/settings";
 import { useUi } from "@/lib/store";
@@ -80,6 +81,7 @@ export function ThreadNotifications() {
   const waiting = badge ? threads.filter((t) => t.status === "waiting").length : 0;
   useEffect(() => {
     document.title = badgedTitle(document.title, waiting);
+    app?.setWaiting(waiting);
   }, [waiting]);
 
   useEffect(() => {
@@ -101,6 +103,10 @@ export function ThreadNotifications() {
     }
     const away = document.visibilityState !== "visible" || !document.hasFocus();
     const show = (t: Thread, title: string) => {
+      if (app) {
+        app.notify(title, t.title || "Untitled", `/projects/${t.project}/threads/${t.id}`);
+        return;
+      }
       try {
         shown.current.get(t.id)?.close();
         const n = new Notification(title, { body: t.title || "Untitled", tag: t.id });
@@ -118,7 +124,7 @@ export function ThreadNotifications() {
       if (toasts) showToast(title, t.title || "Untitled");
       if (!away) return;
       if (sound) chime();
-      if (desktop && typeof Notification !== "undefined" && Notification.permission === "granted") show(t, title);
+      if (desktop && (app || (typeof Notification !== "undefined" && Notification.permission === "granted"))) show(t, title);
     };
     for (const t of threads) {
       const title = threadNotice(seen.current.get(t.id), t.status);

@@ -21,6 +21,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { showCopiedNotice } from "@/components/ui/toast";
 import { DEFAULT_CODE_FONT_STACK, DEFAULT_SANS_FONT_STACK } from "@/lib/appearance";
+import { desktop as inDesktop } from "@/lib/desktop";
 import {
   type Command,
   COMMANDS,
@@ -243,7 +244,7 @@ export function NotificationSettings() {
   const [message, setMessage] = useState<string | null>(null);
   const choose = async (next: NotificationMode) => {
     setMessage(null);
-    if (next === "notifications" || next === "notifications-and-sound") {
+    if ((next === "notifications" || next === "notifications-and-sound") && !inDesktop) {
       if (typeof Notification === "undefined") {
         setMessage("Notifications need a supported browser over HTTPS. Sound only is still available.");
         return;
@@ -263,7 +264,7 @@ export function NotificationSettings() {
         <SettingsRow
           id="thread-notifications"
           title="Thread notifications"
-          description={message ?? "Alerts when a thread finishes, fails, or needs input or approval while this tab is in the background."}
+          description={message ?? `Alerts when a thread finishes, fails, or needs input or approval while ${inDesktop ? "Anastro" : "this tab"} is in the background.`}
           control={<Choice label="Thread notifications" className="w-full sm:w-56" value={mode} options={NOTIFICATION_MODES} onChange={(v) => void choose(v)} />}
         />
         <SettingsRow
@@ -274,9 +275,13 @@ export function NotificationSettings() {
         />
         <SettingsRow
           id="title-badge"
-          title="Tab title badge"
-          description="Count the threads waiting for your approval or answer in the tab's title."
-          control={<Switch aria-label="Tab title badge" checked={badge} onCheckedChange={(on) => updateSettings({ titleBadge: !!on })} />}
+          title={inDesktop ? "Badge" : "Tab title badge"}
+          description={
+            inDesktop
+              ? "Count the threads waiting for your approval or answer on Anastro's icon and in the menu bar."
+              : "Count the threads waiting for your approval or answer in the tab's title."
+          }
+          control={<Switch aria-label={inDesktop ? "Badge" : "Tab title badge"} checked={badge} onCheckedChange={(on) => updateSettings({ titleBadge: !!on })} />}
         />
       </SettingsSection>
     </SettingsPage>

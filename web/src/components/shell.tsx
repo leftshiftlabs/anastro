@@ -17,6 +17,7 @@ import { AddProjectHost } from "./add-project";
 import { CommandPalette } from "./command-palette";
 import { FileSearch } from "./file-search";
 import { CustomSnoozeHost } from "./custom-snooze";
+import { DesktopLinks } from "./desktop-links";
 import { Inspector, useInspectorShortcuts } from "./inspector";
 import { Notices, notify } from "./notices";
 import { Sidebar } from "./sidebar";
@@ -167,6 +168,7 @@ export function Shell() {
           <AddProjectHost />
           <CustomSnoozeHost />
           <ThreadNotifications />
+          <DesktopLinks />
         </div>
       </ToastProvider>
     </TooltipProvider>

@@ -63,6 +63,17 @@ web:
 agents:
     cd agents && bun run dev
 
+# The desktop app (desktop/, Tauri) on the client file's cluster. `just desktop web` serves the UI
+# from a local build (web/dist) instead of the cluster's, with only the API from the cluster.
+desktop ui="":
+    {{ if ui == "web" { "cd web && pnpm build" } else { "true" } }}
+    cd desktop && {{ if ui == "web" { "ANASTRO_DESKTOP_UI=" + justfile_directory() / "web/dist" } else { "" } }} cargo run
+
+# The desktop app bundled (`cargo install tauri-cli`): Anastro.app and a .dmg on macOS, a .deb and
+# an AppImage on Linux, in desktop/target/release/bundle.
+desktop-bundle:
+    cd desktop && cargo tauri build
+
 # The docs site (sites/docs) on :4321.
 docs:
     pnpm install && pnpm dev:docs

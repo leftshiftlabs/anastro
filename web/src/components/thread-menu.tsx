@@ -23,6 +23,7 @@ import { api, call, errorMessage } from "@/api/client";
 import { threadsQuery } from "@/api/queries";
 import type { Thread } from "@/api/types";
 import { threadMention, threadUrl } from "@/lib/composer-menu";
+import { desktop } from "@/lib/desktop";
 import { requestFind } from "@/lib/find";
 import {
   type ThreadActionId,
@@ -214,7 +215,8 @@ export function useThreadActions({ onRename, onFork }: { onRename?(t: Thread): v
         onRename?.(t);
         return;
       case "copy-link":
-        return copy(threadUrl(window.location.origin, t.project, t.id), "Thread link");
+        // In the desktop app, a link that opens it (anastro://projects/…), not its loopback port.
+        return copy(threadUrl(desktop ? "anastro:/" : window.location.origin, t.project, t.id), "Thread link");
       case "copy-id":
         return copy(t.id, "Thread ID");
       case "copy-reference":

@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Anastro</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --background: #f3f1ec;
+        --foreground: #1b1712;
+        --muted: #6b6356;
+        --card: #fbfaf7;
+        --border: #e2ddd3;
+        --accent: #1d7f64;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --background: #1b1712;
+          --foreground: #ede6da;
+          --muted: #a39a8b;
+          --card: #221d17;
+          --border: #332c24;
+          --accent: #52bb9c;
+        }
+      }
+      * { box-sizing: border-box; }
+      html, body { height: 100%; margin: 0; }
+      body {
+        background: var(--background);
+        color: var(--foreground);
+        font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+        display: grid;
+        place-items: center;
+        -webkit-user-select: none;
+        user-select: none;
+        cursor: default;
+      }
+      main { width: min(440px, 100% - 48px); text-align: center; }
+      svg { width: 56px; height: 56px; }
+      h1 { font-size: 15px; font-weight: 600; margin: 20px 0 4px; }
+      p { margin: 0; color: var(--muted); }
+      .connecting svg { animation: breathe 1.6s ease-in-out infinite; }
+      @keyframes breathe { 50% { opacity: 0.45; } }
+      pre {
+        margin: 16px 0 0;
+        padding: 10px 12px;
+        text-align: left;
+        white-space: pre-wrap;
+        word-break: break-word;
+        font: 12px/1.5 ui-monospace, "SF Mono", Menlo, monospace;
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        -webkit-user-select: text;
+        user-select: text;
+      }
+      code { font: 12px ui-monospace, "SF Mono", Menlo, monospace; }
+      button {
+        margin-top: 16px;
+        padding: 6px 14px;
+        font: inherit;
+        font-weight: 500;
+        color: var(--foreground);
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        cursor: pointer;
+      }
+      button:hover { border-color: var(--accent); }
+      [hidden] { display: none !important; }
+    </style>
+  </head>
+  <body>
+    <main id="main" class="connecting">
+      <svg viewBox="0 0 48 48" fill="none" stroke-linecap="round" aria-hidden="true">
+        <path d="M11 42C13.5 30 17 17 21.5 7" stroke="#52bb9c" stroke-width="5.2" />
+        <path d="M37 42C34.5 30 31 17 26.5 7" stroke="#b59de8" stroke-width="5.2" />
+        <path d="M15.6 28C20 25 28 25 32.4 28" stroke="currentColor" stroke-width="5.8" />
+      </svg>
+      <h1 id="title">Connecting…</h1>
+      <p id="detail"></p>
+      <pre id="error" hidden></pre>
+      <p id="hint" hidden></p>
+      <button id="retry" type="button" hidden>Try again</button>
+    </main>
+    <script>
+      const invoke = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
+      const $ = (id) => document.getElementById(id);
+
+      function hint(message, file) {
+        if (/no such file|reading .*config\.toml/i.test(message))
+          return `No client file at <code>${file.replace(/[&<]/g, (c) => (c === "&" ? "&amp;" : "&lt;"))}</code>. Add a cluster with <code>anastroctl</code> first.`;
+        if (/isn't signed in|doesn't know this device|not enrolled/i.test(message))
+          return "Sign this device in with <code>anastroctl login</code>, then try again.";
+        if (/no `current` context/i.test(message))
+          return "Pick a cluster from the menu bar icon, or set <code>current</code> in the client file.";
+        return "";
+      }
+
+      async function poll() {
+        let s;
+        try {
+          s = await invoke("status");
+        } catch {
+          return setTimeout(poll, 500);
+        }
+        const at = s.context ?? "the cluster";
+        $("main").className = s.state;
+        if (s.state === "failed") {
+          $("title").textContent = `Couldn't reach ${at}`;
+          $("detail").textContent = "";
+          $("error").textContent = s.message;
+          $("error").hidden = false;
+          const h = hint(s.message, s.client_file);
+          $("hint").innerHTML = h;
+          $("hint").hidden = !h;
+          $("retry").hidden = false;
+        } else {
+          $("title").textContent = s.state === "ready" ? "Opening…" : "Connecting…";
+          $("detail").textContent = s.state === "ready" ? `as ${s.user}` : `to ${at}, over iroh`;
+          $("error").hidden = $("hint").hidden = $("retry").hidden = true;
+        }
+        setTimeout(poll, s.state === "failed" ? 2000 : 400);
+      }
+
+      $("retry").addEventListener("click", () => {
+        $("retry").hidden = true;
+        invoke("retry");
+      });
+      poll();
+    </script>
+  </body>
+</html>

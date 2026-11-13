@@ -1,0 +1,246 @@
+//! The cluster the window shows: a context from the client file, reached over
+//! iroh as this device through `anastroctl ui`'s proxy, on a loopback port the
+//! app holds for its whole life, so the web UI's origin (and what it keeps in
+//! local storage) stays the same across launches and clusters.
+
+use std::convert::Infallible;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use anastroctl_lib::remote::{self, As, Session};
+use anastroctl_lib::ui::{self, Proxy};
+use http_body_util::{Either, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::{Request, Response, StatusCode, header};
+use hyper_util::rt::TokioIo;
+use serde::Serialize;
+use tauri::{AppHandle, Manager as _};
+use tokio::net::TcpListener;
+
+/// The port the app asks for first; `anastroctl ui` takes 7480.
+const PORT: u16 = 7490;
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum Status {
+    Connecting,
+    Ready { user: String },
+    Failed { message: String },
+}
+
+pub struct Cluster {
+    pub client_file: PathBuf,
+    pub addr: SocketAddr,
+    local_ui: Option<PathBuf>,
+    inner: Mutex<Inner>,
+}
+
+struct Inner {
+    /// The context picked in the tray, if any; else the client file's `current`.
+    context: Option<String>,
+    status: Status,
+    proxy: Option<Arc<Proxy>>,
+    /// Bumped by each connect, so a slow one that lost the race is dropped.
+    attempt: u64,
+    /// A thread a link or notification asked for, until the web UI takes it.
+    link: Option<String>,
+    waiting: u32,
+}
+
+impl Cluster {
+    /// Hold the port, serving whichever proxy is current.
+    pub async fn bind(client_file: PathBuf, context: Option<String>) -> anyhow::Result<Arc<Self>> {
+        let mut listeners = ui::bind_from(SocketAddr::from((Ipv4Addr::LOCALHOST, PORT))).await?;
+        let addr = listeners[0].local_addr()?;
+        let cluster = Arc::new(Self {
+            client_file,
+            addr,
+            local_ui: std::env::var_os("ANASTRO_DESKTOP_UI").map(PathBuf::from),
+            inner: Mutex::new(Inner {
+                context,
+                status: Status::Connecting,
+                proxy: None,
+                attempt: 0,
+                link: None,
+                waiting: 0,
+            }),
+        });
+        for listener in listeners.drain(..) {
+            tauri::async_runtime::spawn(serve(cluster.clone(), listener));
+        }
+        Ok(cluster)
+    }
+
+    /// The web UI's origin.
+    pub fn origin(&self) -> String {
+        format!("http://localhost:{}", self.addr.port())
+    }
+
+    pub fn status(&self) -> Status {
+        self.inner.lock().unwrap().status.clone()
+    }
+
+    /// The context in use: the one picked, or the client file's `current`.
+    pub fn context(&self) -> Option<String> {
+        let picked = self.inner.lock().unwrap().context.clone();
+        picked.or_else(|| remote::contexts(&self.client_file).ok()?.1)
+    }
+
+    /// The client file's contexts, for the tray.
+    pub fn contexts(&self) -> Vec<String> {
+        remote::contexts(&self.client_file)
+            .map(|(names, _)| names)
+            .unwrap_or_default()
+    }
+
+    pub fn set_context(&self, name: String) {
+        self.inner.lock().unwrap().context = Some(name);
+    }
+
+    pub fn waiting(&self) -> u32 {
+        self.inner.lock().unwrap().waiting
+    }
+
+    pub fn set_waiting(&self, n: u32) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        std::mem::replace(&mut inner.waiting, n) != n
+    }
+
+    pub fn put_link(&self, path: String) {
+        self.inner.lock().unwrap().link = Some(path);
+    }
+
+    pub fn take_link(&self) -> Option<String> {
+        self.inner.lock().unwrap().link.take()
+    }
+
+    fn proxy(&self) -> Option<Arc<Proxy>> {
+        self.inner.lock().unwrap().proxy.clone()
+    }
+
+    /// A fresh sign-in link for the window, once connected.
+    pub fn relink(&self) -> Option<String> {
+        self.proxy()?.relink().ok()
+    }
+
+    /// Connect to the context in use, then sign the window in.
+    pub async fn connect(self: Arc<Self>, app: AppHandle) {
+        let attempt = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.attempt += 1;
+            inner.status = Status::Connecting;
+            inner.proxy = None;
+            inner.waiting = 0;
+            inner.attempt
+        };
+        crate::show_start_page(&app);
+        crate::tray::update(&app);
+        let context = self.context();
+        let result = async {
+            let session =
+                Arc::new(Session::open(&self.client_file, context.as_deref(), As::Device).await?);
+            let connect = ui::connector(session);
+            let client = connect().await?;
+            let user = ui::user(&client).await?;
+            let proxy = Arc::new(Proxy::new(self.addr, connect, Some(client))?);
+            anyhow::Ok((user, proxy))
+        }
+        .await;
+        let link = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.attempt != attempt {
+                return;
+            }
+            match result {
+                Ok((user, proxy)) => {
+                    let link = proxy.link();
+                    inner.status = Status::Ready { user };
+                    inner.proxy = Some(proxy);
+                    Some(link)
+                }
+                Err(e) => {
+                    inner.status = Status::Failed {
+                        message: format!("{e:#}"),
+                    };
+                    None
+                }
+            }
+        };
+        if let (Some(link), Some(window)) = (link, app.get_webview_window("main"))
+            && let Ok(url) = link.parse()
+        {
+            let _ = window.navigate(url);
+        }
+        crate::tray::update(&app);
+    }
+}
+
+async fn serve(cluster: Arc<Cluster>, listener: TcpListener) {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let cluster = cluster.clone();
+        tauri::async_runtime::spawn(async move {
+            let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                let proxy = cluster.proxy();
+                let local = cluster
+                    .local_ui
+                    .as_deref()
+                    .and_then(|dir| local_ui(dir, req.uri().path()));
+                async move {
+                    Ok::<_, Infallible>(match (local, proxy) {
+                        (Some(page), Some(_)) => page,
+                        (None, Some(p)) => p.handle(req).await,
+                        (_, None) => {
+                            ui::page(StatusCode::SERVICE_UNAVAILABLE, "Not connected yet.")
+                        }
+                    })
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .with_upgrades()
+                .await;
+        });
+    }
+}
+
+/// With `ANASTRO_DESKTOP_UI` naming a built UI (`web/dist`), its pages come
+/// from there and only the API from the cluster: for working on the UI
+/// against a cluster that serves another build.
+fn local_ui(dir: &Path, path: &str) -> Option<Response<ui::Body>> {
+    let api = ["/v1/", "/api/", "/healthz", "/.anastroctl/"];
+    if api.iter().any(|p| path.starts_with(p)) {
+        return None;
+    }
+    let rel = path.trim_start_matches('/');
+    if rel
+        .split('/')
+        .any(|seg| seg == ".." || seg.starts_with('.'))
+    {
+        return None;
+    }
+    // A route of the app, not a file: its index, as apid serves it.
+    let file = Some(dir.join(rel))
+        .filter(|f| !rel.is_empty() && f.is_file())
+        .unwrap_or_else(|| dir.join("index.html"));
+    let bytes = std::fs::read(&file).ok()?;
+    let kind = match file.extension().and_then(|e| e.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json" | "map") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("woff2") => "font/woff2",
+        Some("wasm") => "application/wasm",
+        _ => "application/octet-stream",
+    };
+    Response::builder()
+        .header(header::CONTENT_TYPE, kind)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Either::Right(Either::Left(Full::new(Bytes::from(bytes)))))
+        .ok()
+}

@@ -1,0 +1,33 @@
+/**
+ * The desktop app (desktop/), when the UI runs in it: native notifications,
+ * the count of threads waiting on you on its icon and in the menu bar, and
+ * `anastro://` links. In a browser, `desktop` is null.
+ */
+type Invoke = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+
+const internals = (globalThis as { __TAURI_INTERNALS__?: { invoke: Invoke } }).__TAURI_INTERNALS__;
+
+export const desktop = internals
+  ? {
+      /** A system notification; clicking it shows the app at `path`. */
+      notify(title: string, body: string, path?: string) {
+        void internals.invoke("notify", { title, body, path }).catch(() => {});
+      },
+      /** How many threads wait on you, for the app's icon and the menu bar. */
+      setWaiting(count: number) {
+        void internals.invoke("set_waiting", { count }).catch(() => {});
+      },
+      /** Calls `go` with each page a link or notification opens, now and as they come. */
+      onLink(go: (path: string) => void): () => void {
+        const take = () =>
+          void internals.invoke("take_link").then(
+            (path) => typeof path === "string" && go(path),
+            () => {},
+          );
+        window.addEventListener("anastro:link", take);
+        take();
+        return () => window.removeEventListener("anastro:link", take);
+      },
+    }
+  : null;
+

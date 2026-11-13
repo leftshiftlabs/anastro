@@ -4,6 +4,7 @@
 // what the thread details card shows.
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { desktop } from "./desktop";
 
 export type AppearanceMode = "system" | "light" | "dark";
 export type NotificationMode = "off" | "notifications" | "sound" | "notifications-and-sound";
@@ -60,7 +61,8 @@ export const DEFAULT_SETTINGS: Settings = {
   fontCode: "",
   fontTerminal: "",
   effortDisplay: "label",
-  notificationMode: "off",
+  // A browser asks permission first; the desktop app needn't.
+  notificationMode: desktop ? "notifications" : "off",
   inAppNotifications: false,
   titleBadge: true,
   defaultModel: null,

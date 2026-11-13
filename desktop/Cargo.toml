@@ -1,0 +1,41 @@
+[package]
+name = "anastro-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Its own workspace, so the main one (Nix, Bazel, `cargo clippy --workspace`)
+# never needs GTK or WebKit.
+[workspace]
+
+[dependencies]
+anastroctl = { path = "../crates/anastroctl" }
+anyhow = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+notify-rust = "4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-deep-link = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+tokio = { version = "1", features = ["net", "sync", "rt-multi-thread", "macros"] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[patch.crates-io]
+# As the main workspace patches it (../Cargo.toml).
+netwatch = { path = "../crates/netwatch" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+# Stripped, proc macros fail to load on macOS 27 ("mis-aligned LINKEDIT
+# string pool"); the app itself is still stripped.
+[profile.release.build-override]
+strip = false

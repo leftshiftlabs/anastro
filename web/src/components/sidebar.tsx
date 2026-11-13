@@ -38,6 +38,7 @@ import { machinesQuery, threadQuery, threadsQuery, whoamiQuery } from "@/api/que
 import type { Project, Thread, ThreadMatch } from "@/api/types";
 import { MENTION_TYPE } from "@/lib/chat-context";
 import { threadMention, threadUrl } from "@/lib/composer-menu";
+import { desktop } from "@/lib/desktop";
 import { useDrafts } from "@/lib/drafts";
 import { findOccurrences, requestFind } from "@/lib/find";
 import { useNavDrawer } from "@/lib/compact";
@@ -1120,12 +1121,13 @@ function Me() {
         {me.name.slice(0, 1)}
       </span>
       <span className="min-w-0 flex-1 truncate">{me.name}</span>
-      <Tooltip>
+      {/* The desktop app is signed in as its device: nothing to sign out of. */}
+      {!desktop && <Tooltip>
         <TooltipTrigger render={<Button variant="ghost-muted" size="icon-micro" aria-label="Sign out" onClick={() => signOut.mutate()} />}>
           <LogOutIcon />
         </TooltipTrigger>
         <TooltipPopup>Sign out</TooltipPopup>
-      </Tooltip>
+      </Tooltip>}
     </div>
   );
 }
