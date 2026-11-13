@@ -1035,6 +1035,154 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     assert_error check("#{base_workflow}large: #{scalar}\n"), "exceeds YAML source limit"
   end
 
+  def test_repository_check_accepts_a_clean_committed_checkout
+    with_git_repository do |root|
+      assert_empty RepositoryWorkflowSecurityChecker.new(root).check
+    end
+  end
+
+  def test_repository_check_rejects_risky_worktree_with_safe_head_and_index
+    with_git_repository do |root|
+      write_yaml(root, ".github/workflows/fixture.yml", EVIL_WORKFLOW)
+
+      errors = RepositoryWorkflowSecurityChecker.new(root).check
+
+      assert_error errors, "worktree differs from the Git index under .github"
+      assert_error errors, "uses pull_request_target"
+    end
+  end
+
+  def test_repository_check_rejects_safe_worktree_with_risky_index
+    with_git_repository do |root|
+      write_yaml(root, ".github/workflows/fixture.yml", EVIL_WORKFLOW)
+      git(root, "add", "--", ".github/workflows/fixture.yml")
+      write_yaml(root, ".github/workflows/fixture.yml", base_workflow)
+
+      errors = RepositoryWorkflowSecurityChecker.new(root).check
+
+      assert_error errors, "Git index differs from HEAD under .github"
+      assert_error errors, "worktree differs from the Git index under .github"
+    end
+  end
+
+  def test_repository_check_reads_risky_head_after_attacker_rewrites_worktree_safe
+    with_git_repository(workflow: EVIL_WORKFLOW) do |root|
+      write_yaml(root, ".github/workflows/fixture.yml", base_workflow)
+
+      errors = RepositoryWorkflowSecurityChecker.new(root).check
+
+      assert_error errors, ".github/workflows/fixture.yml uses pull_request_target"
+      assert_error errors, "worktree differs from the Git index under .github"
+    end
+  end
+
+  def test_repository_check_rejects_untracked_hidden_workflow_with_unusual_name
+    with_git_repository do |root|
+      write_yaml(root, ".github/workflows/.hidden\nname.yml", base_workflow)
+
+      errors = RepositoryWorkflowSecurityChecker.new(root).check
+
+      assert_error errors, "worktree contains untracked files under .github"
+    end
+  end
+
+  def test_repository_check_rejects_deleted_workflow
+    with_git_repository do |root|
+      File.unlink(File.join(root, ".github/workflows/fixture.yml"))
+
+      errors = RepositoryWorkflowSecurityChecker.new(root).check
+
+      assert_error errors, "worktree differs from the Git index under .github"
+      assert_error errors, ".github/workflows contains no workflow files"
+    end
+  end
+
+  def test_repository_check_rejects_committed_symlink
+    with_git_repository do |root|
+      write_yaml(root, "outside.yml", base_workflow)
+      File.symlink("../../outside.yml", File.join(root, ".github/workflows/linked.yml"))
+      git_commit(root)
+
+      errors = RepositoryWorkflowSecurityChecker.new(root).check
+
+      assert_error errors, ".github/workflows/linked.yml\" has unsupported Git mode 120000"
+      assert_error errors, ".github/workflows/linked.yml is a symlink"
+    end
+  end
+
+  def test_repository_check_rejects_committed_gitlink
+    with_git_repository do |root|
+      head = git(root, "rev-parse", "HEAD").strip
+      git(root, "update-index", "--add", "--cacheinfo", "160000,#{head},.github/vendor")
+      git(root, "commit", "--quiet", "-m", "add gitlink")
+
+      errors = RepositoryWorkflowSecurityChecker.new(root).check
+
+      assert_error errors, ".github/vendor\" has unsupported Git mode 160000 and type commit"
+    end
+  end
+
+  def test_repository_check_rejects_sparse_checkout
+    with_git_repository do |root|
+      git(root, "config", "core.sparseCheckout", "true")
+
+      errors = RepositoryWorkflowSecurityChecker.new(root).check
+
+      assert_error errors, "sparse checkout is not supported"
+    end
+  end
+
+  def test_repository_check_ignores_alternate_index_environment
+    with_git_repository do |root|
+      alternate_index = File.join(root, "safe-index")
+      FileUtils.cp(File.join(root, ".git/index"), alternate_index)
+      write_yaml(root, ".github/workflows/fixture.yml", EVIL_WORKFLOW)
+      git(root, "add", "--", ".github/workflows/fixture.yml")
+      write_yaml(root, ".github/workflows/fixture.yml", base_workflow)
+
+      original_index = ENV["GIT_INDEX_FILE"]
+      ENV["GIT_INDEX_FILE"] = alternate_index
+      errors = RepositoryWorkflowSecurityChecker.new(root).check
+
+      assert_error errors, "Git index differs from HEAD under .github"
+    ensure
+      ENV["GIT_INDEX_FILE"] = original_index
+    end
+  end
+
+  def test_repository_check_rejects_repository_root_replacement
+    with_git_repository do |root|
+      moved = "#{root}-moved"
+      checker = RepositoryWorkflowSecurityChecker.new(root)
+      trace = TracePoint.new(:call) do |event|
+        next unless event.defined_class == RepositoryWorkflowSecurityChecker
+        next unless event.method_id == :committed_yaml_sources
+
+        trace.disable
+        File.rename(root, moved)
+        Dir.mkdir(root)
+      end
+
+      errors = trace.enable { checker.check }
+
+      assert_error errors, "repository root changed or was replaced"
+    ensure
+      trace&.disable
+      FileUtils.rm_rf(root) if File.exist?(root)
+      File.rename(moved, root) if moved && File.exist?(moved)
+    end
+  end
+
+  def test_ci_runs_immutable_workflow_check_before_pr_controlled_tests
+    ci = File.read(File.join(__dir__, "..", ".github/workflows/ci.yml"))
+    workflow_security = ci[/^  workflow-security:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\z)/m, 1]
+    refute_nil workflow_security
+
+    run_steps = workflow_security.scan(/^      - run: (.+)$/).flatten
+    assert_equal "./scripts/check-github-actions.sh", run_steps.first
+    assert_equal "ruby scripts/test-check-github-actions.rb", run_steps.fetch(1)
+  end
+
   private
 
   def base_workflow(on: "push", permissions: "{ contents: read }")
@@ -1055,6 +1203,37 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       yield root
       return WorkflowSecurityChecker.new(root).check
     end
+  end
+
+  def with_git_repository(workflow: base_workflow)
+    Dir.mktmpdir("workflow-security-repository") do |root|
+      git(root, "init", "--quiet")
+      write_yaml(root, ".github/workflows/fixture.yml", workflow)
+      git_commit(root)
+      yield root
+    end
+  end
+
+  def git_commit(root)
+    git(root, "add", "--all")
+    git(root, "commit", "--quiet", "-m", "fixture")
+  end
+
+  def git(root, *arguments)
+    stdout, stderr, status = Open3.capture3(
+      { "LC_ALL" => "C", "PATH" => "/usr/bin:/bin" },
+      RepositoryWorkflowSecurityChecker::GIT,
+      "-C", root,
+      "-c", "core.hooksPath=/dev/null",
+      "-c", "user.name=Workflow Security Test",
+      "-c", "user.email=workflow-security@example.invalid",
+      *arguments,
+      unsetenv_others: true,
+      binmode: true
+    )
+    raise "git #{arguments.join(' ')} failed: #{stderr}" unless status.success?
+
+    stdout
   end
 
   def check_with_trace(root, method_name)

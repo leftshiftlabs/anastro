@@ -6,6 +6,7 @@
 # executable code. Parser documentation: https://ruby-doc.org/stdlib/libdoc/psych/rdoc/Psych.html
 
 require "fiddle"
+require "open3"
 require "pathname"
 require "psych"
 
@@ -747,7 +748,9 @@ class WorkflowSecurityChecker
     "dtolnay/rust-toolchain" => ["toolchain", "Rust toolchain"]
   }.freeze
 
-  attr_reader :errors
+  attr_reader :errors, :scanned_sources
+
+  SourceFile = Struct.new(:path, :label, :source, :workflow, keyword_init: true)
 
   def initialize(root)
     @root = Pathname(root).expand_path
@@ -756,6 +759,17 @@ class WorkflowSecurityChecker
 
   def check
     files = discover_yaml_sources(@root.join(".github"))
+    @scanned_sources = files
+    check_sources(files)
+    validate_pinned_tree(files)
+
+    errors
+  ensure
+    @directories&.reverse_each { |directory| close_directory(directory.stream) }
+    close_directory(@root_directory) if @root_directory
+  end
+
+  def check_sources(files)
     workflows = files.select(&:workflow)
 
     add_error(".github/workflows contains no workflow files") if workflows.empty?
@@ -768,12 +782,7 @@ class WorkflowSecurityChecker
       check_workflow(parsed) if file.workflow
     end
 
-    validate_pinned_tree(files)
-
     errors
-  ensure
-    @directories&.reverse_each { |directory| close_directory(directory.stream) }
-    close_directory(@root_directory) if @root_directory
   end
 
   private
@@ -1480,9 +1489,291 @@ class WorkflowSecurityChecker
   end
 end
 
+# GitHub selects workflow files from the checked-out commit. The index and
+# worktree are mutable process state, so the repository check parses blobs from
+# HEAD first, then requires the real index and the descriptor-pinned worktree
+# scan to agree with that commit.
+class RepositoryWorkflowSecurityChecker
+  GIT = "/usr/bin/git"
+  GIT_PATHSPEC = ":(literal).github"
+  SAFE_ENV = {
+    "GIT_CONFIG_NOSYSTEM" => "1",
+    "GIT_CONFIG_GLOBAL" => "/dev/null",
+    "GIT_OPTIONAL_LOCKS" => "0",
+    "GIT_NO_REPLACE_OBJECTS" => "1",
+    "GIT_TERMINAL_PROMPT" => "0",
+    "LANG" => "C",
+    "LC_ALL" => "C",
+    "PATH" => "/usr/bin:/bin"
+  }.freeze
+  GIT_CONFIG = [
+    "-c", "core.attributesFile=/dev/null",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.preloadIndex=false",
+    "-c", "core.untrackedCache=false",
+    "-c", "diff.external=",
+    "-c", "diff.trustExitCode=false"
+  ].freeze
+
+  attr_reader :errors
+
+  def initialize(root)
+    @root = Pathname(root).expand_path
+    @errors = []
+  end
+
+  def check
+    pin_repository_root
+    return errors unless prepare_repository
+
+    sources = committed_yaml_sources
+    if sources
+      committed_checker = WorkflowSecurityChecker.new(@root)
+      errors.concat(committed_checker.check_sources(sources))
+    end
+
+    check_index_agreement
+    worktree_checker = WorkflowSecurityChecker.new(@root)
+    errors.concat(worktree_checker.check)
+    compare_worktree_sources(sources, worktree_checker.scanned_sources) if sources
+    validate_repository_root
+    errors.uniq!
+    errors
+  rescue SystemCallError => error
+    errors << "repository could not be inspected safely: #{error.message}"
+    errors
+  ensure
+    @root_directory&.close
+  end
+
+  private
+
+  def pin_repository_root
+    root_lstat = @root.lstat
+    if root_lstat.symlink?
+      errors << "repository root is a symlink"
+      return
+    end
+    unless root_lstat.directory?
+      errors << "repository root is not a directory"
+      return
+    end
+
+    @root_directory = Dir.open(@root.to_s)
+    @root_fingerprint = fingerprint(directory_stat(@root_directory))
+    errors << "repository root changed while it was opened" unless fingerprint(root_lstat) == @root_fingerprint
+  end
+
+  def prepare_repository
+    return false unless @root_directory && errors.empty?
+    unless File.executable?(GIT)
+      errors << "trusted Git executable is unavailable at #{GIT}"
+      return false
+    end
+
+    git_dir_output, status = initial_git("rev-parse", "--absolute-git-dir")
+    return git_failure("locate Git directory", git_dir_output, status) unless status.success?
+
+    @git_dir = Pathname(git_dir_output.chomp).expand_path
+    head_output, status = git("rev-parse", "--verify", "HEAD^{commit}")
+    return git_failure("resolve HEAD commit", head_output, status) unless status.success?
+
+    @head = head_output.chomp
+    unless /\A[0-9a-f]{40,64}\z/.match?(@head)
+      errors << "Git returned an invalid HEAD object name"
+      return false
+    end
+    true
+  end
+
+  def committed_yaml_sources
+    output, status = git("ls-tree", "-r", "-z", "--full-tree", @head, "--", GIT_PATHSPEC)
+    return git_failure("read the HEAD .github tree", output, status) unless status.success?
+
+    sources = []
+    output.split("\0", -1).each do |record|
+      next if record.empty?
+
+      match = /\A([0-7]{6}) ([a-z]+) ([0-9a-f]{40,64})\t(.*)\z/m.match(record)
+      unless match
+        errors << "HEAD contains an unparseable .github tree entry"
+        next
+      end
+
+      mode, type, object, path = match.captures
+      unless path == ".github" || path.start_with?(".github/")
+        errors << "HEAD returned an entry outside .github: #{path.dump}"
+        next
+      end
+      unless type == "blob" && %w[100644 100755].include?(mode)
+        errors << "#{path.dump} has unsupported Git mode #{mode} and type #{type}"
+        next
+      end
+      next unless path.end_with?(".yaml", ".yml")
+
+      source = read_blob(object, path)
+      next unless source
+
+      components = path.split("/", -1)
+      sources << WorkflowSecurityChecker::SourceFile.new(
+        path: @root.join(path),
+        label: path,
+        source: source,
+        workflow: components.length == 3 && components[0] == ".github" && components[1] == "workflows"
+      )
+    end
+    sources.sort_by { |source| source.label.b }
+  end
+
+  def read_blob(object, path)
+    size_output, status = git("cat-file", "-s", object)
+    return git_failure("read #{path.dump} blob size", size_output, status) unless status.success?
+
+    size = Integer(size_output, 10)
+    if size > WorkflowSecurityChecker::MAX_SOURCE_BYTES
+      return "x" * (WorkflowSecurityChecker::MAX_SOURCE_BYTES + 1)
+    end
+
+    output, status = git("cat-file", "blob", object)
+    return git_failure("read #{path.dump} from HEAD", output, status) unless status.success?
+    unless output.bytesize == size
+      errors << "#{path.dump} changed while its HEAD blob was read"
+      return
+    end
+    output
+  rescue ArgumentError
+    errors << "Git returned an invalid blob size for #{path.dump}"
+    nil
+  end
+
+  def check_index_agreement
+    check_clean_command(
+      "Git index differs from HEAD under .github",
+      "diff-index", "--cached", "--quiet", "--no-ext-diff", "--no-textconv",
+      "--ignore-submodules=none", @head, "--", GIT_PATHSPEC
+    )
+    check_clean_command(
+      "worktree differs from the Git index under .github",
+      "diff-files", "--quiet", "--no-ext-diff", "--no-textconv",
+      "--ignore-submodules=none", "--", GIT_PATHSPEC
+    )
+
+    output, status = git("ls-files", "--others", "-z", "--", GIT_PATHSPEC)
+    if !status.success?
+      git_failure("find untracked .github files", output, status)
+    elsif !output.empty?
+      errors << "worktree contains untracked files under .github"
+    end
+
+    output, status = git("ls-files", "--unmerged", "-z", "--", GIT_PATHSPEC)
+    if !status.success?
+      git_failure("find unmerged .github entries", output, status)
+    elsif !output.empty?
+      errors << "Git index contains unmerged entries under .github"
+    end
+
+    sparse_output, sparse_status = git("config", "--bool", "--get", "core.sparseCheckout")
+    if sparse_status.success? && sparse_output.chomp == "true"
+      errors << "sparse checkout is not supported by the workflow security check"
+    elsif !sparse_status.success? && sparse_status.exitstatus != 1
+      git_failure("read sparse-checkout configuration", sparse_output, sparse_status)
+    end
+
+    check_index_flags("-v", "assume-unchanged")
+    check_index_flags("-f", "fsmonitor-valid")
+  end
+
+  def compare_worktree_sources(committed, worktree)
+    committed_manifest = committed.to_h { |source| [source.label.b, source.source.b] }
+    worktree_manifest = worktree.to_h { |source| [source.label.b, source.source.b] }
+    return if committed_manifest == worktree_manifest
+
+    errors << "descriptor-pinned worktree YAML under .github does not match HEAD"
+  end
+
+  def check_index_flags(flag, label)
+    output, status = git("ls-files", flag, "-z")
+    return git_failure("inspect Git index flags", output, status) unless status.success?
+
+    entries = output.split("\0", -1)
+    if entries.any? { |entry| !entry.empty? && entry.getbyte(0).between?(97, 122) }
+      errors << "Git index uses #{label} entries; a full checkout is required"
+    end
+    if entries.any? { |entry| entry.start_with?("S ", "s ") }
+      errors << "Git index contains skip-worktree entries; sparse checkout is not supported"
+    end
+  end
+
+  def check_clean_command(message, *arguments)
+    output, status = git(*arguments)
+    if status.exitstatus == 1
+      errors << message
+    elsif !status.success?
+      git_failure(message, output, status)
+    end
+  end
+
+  def validate_repository_root
+    current = @root.lstat
+    opened = directory_stat(@root_directory)
+    unless fingerprint(current) == @root_fingerprint && fingerprint(opened) == @root_fingerprint
+      errors << "repository root changed or was replaced during workflow security check"
+    end
+  rescue Errno::ENOENT
+    errors << "repository root disappeared during workflow security check"
+  end
+
+  def initial_git(*arguments)
+    run_git("-C", @root.to_s, *arguments)
+  end
+
+  def git(*arguments)
+    run_git("--git-dir=#{@git_dir}", "--work-tree=#{@root}", *arguments)
+  end
+
+  def run_git(*arguments)
+    stdout, stderr, status = Open3.capture3(
+      SAFE_ENV,
+      GIT,
+      "--no-pager",
+      *GIT_CONFIG,
+      *arguments,
+      unsetenv_others: true,
+      binmode: true
+    )
+    [stdout, status.success? ? status : CommandStatus.new(status, stderr)]
+  end
+
+  CommandStatus = Struct.new(:status, :stderr) do
+    def success?
+      status.success?
+    end
+
+    def exitstatus
+      status.exitstatus
+    end
+  end
+
+  def git_failure(action, output, status)
+    detail = status.respond_to?(:stderr) ? status.stderr : output
+    detail = detail.to_s.lines.first.to_s.strip
+    errors << "could not #{action}: Git exited #{status.exitstatus}#{detail.empty? ? "" : ": #{detail}"}"
+    nil
+  end
+
+  def directory_stat(directory)
+    IO.new(directory.fileno, autoclose: false).stat
+  end
+
+  def fingerprint(stat)
+    [stat.dev, stat.ino, stat.ftype, stat.mode, stat.size, stat.mtime.to_i, stat.mtime.nsec, stat.ctime.to_i, stat.ctime.nsec]
+  end
+end
+
 if $PROGRAM_NAME == __FILE__
   root = ARGV.empty? ? Pathname(__dir__).parent : Pathname(ARGV.fetch(0))
-  checker = WorkflowSecurityChecker.new(root)
+  checker = RepositoryWorkflowSecurityChecker.new(root)
   errors = checker.check
 
   if errors.empty?
