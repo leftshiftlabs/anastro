@@ -1268,7 +1268,7 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
             match cmd {
                 KeyCmd::Operator => println!(
                     "{}",
-                    anastro_iroh_transport::load_or_create_key(&ctx.operator_key)?.public()
+                    config::load_or_create_operator_key(&ctx.operator_key)?.public()
                 ),
                 KeyCmd::Age => println!("{}", secrets::identity_recipient(&ctx.identity)?),
             }

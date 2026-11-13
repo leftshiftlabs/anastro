@@ -14,5 +14,8 @@ thiserror.workspace = true
 time = { workspace = true, features = ["macros"] }
 toml.workspace = true
 
+[dev-dependencies]
+anastro-iroh-transport.workspace = true
+
 [lints]
 workspace = true

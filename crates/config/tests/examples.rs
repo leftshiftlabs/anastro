@@ -1,4 +1,5 @@
-use anastro_config::{Config, Repo, validate, validate_nodes};
+use anastro_config::{Config, OPERATOR_KEY_SENTINEL, Repo, validate, validate_nodes};
+use anastro_iroh_transport::SecretKey;
 
 fn examples() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples")
@@ -13,14 +14,51 @@ fn example_repos_are_valid() {
         "../nix/clusters/single",
     ] {
         let repo = Repo::load(examples().join(name)).unwrap();
-        let issues = validate(&repo.cluster_config().unwrap());
+        let mut cluster = repo.cluster_config().unwrap();
+        assert_eq!(cluster.cluster.operator_keys, [OPERATOR_KEY_SENTINEL]);
+        cluster.cluster.operator_keys = vec![SecretKey::generate().public().to_string()];
+        let issues = validate(&cluster);
         assert!(issues.is_empty(), "{name}: {issues:?}");
         for node in repo.node_names().unwrap() {
-            let cfg = repo.node_config(&node).unwrap();
+            let mut cfg = repo.node_config(&node).unwrap();
+            assert_eq!(cfg.cluster.operator_keys, [OPERATOR_KEY_SENTINEL]);
+            cfg.cluster.operator_keys = vec![SecretKey::generate().public().to_string()];
             let issues = validate(&cfg);
             assert!(issues.is_empty(), "{name}/{node}: {issues:?}");
         }
     }
+}
+
+#[test]
+fn published_operator_keys_are_rejected_in_every_format() {
+    let issues = |key: &str| {
+        let toml = format!(
+            "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"a\"]\noperator_keys = [\"{key}\"]\n"
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        validate(&cfg)
+    };
+    for key in anastro_config::INSECURE_OPERATOR_KEYS {
+        for variant in [key.to_string(), key.to_ascii_uppercase()] {
+            let found = issues(&variant);
+            assert_eq!(found.len(), 1, "{variant}: {found:?}");
+            assert!(found[0].message.contains("publicly known test key"));
+        }
+        let spaced = format!(" {key} ");
+        let found = issues(&spaced);
+        assert_eq!(found.len(), 1, "{spaced:?}: {found:?}");
+        assert!(found[0].message.contains("64 hex characters"));
+    }
+}
+
+#[test]
+fn a_generated_operator_key_is_valid() {
+    let key = SecretKey::generate().public().to_string();
+    let toml = format!(
+        "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"a\"]\noperator_keys = [\"{key}\"]\n"
+    );
+    let cfg: Config = toml::from_str(&toml).unwrap();
+    assert!(validate(&cfg).is_empty());
 }
 
 #[test]
@@ -244,7 +282,9 @@ fn relay_rules() {
 #[test]
 fn workers_learn_the_control_plane_relays() {
     let repo = Repo::load(examples().join("prod")).unwrap();
-    let w1 = repo.node_config("w1").unwrap();
+    let operator = SecretKey::generate().public().to_string();
+    let mut w1 = repo.node_config("w1").unwrap();
+    w1.cluster.operator_keys = vec![operator.clone()];
     assert_eq!(
         w1.iroh.control_plane_relays.get("cp2").map(String::as_str),
         Some("https://relay-2.anastro.example.com")
@@ -260,7 +300,8 @@ fn workers_learn_the_control_plane_relays() {
         ["node.iroh.relay_url"]
     );
     // A worker shares a control-plane node's relay without running it.
-    let cp1 = repo.node_config("cp1").unwrap();
+    let mut cp1 = repo.node_config("cp1").unwrap();
+    cp1.cluster.operator_keys = vec![operator];
     assert!(validate_nodes([("cp1", &cp1), ("w1", &w1)]).is_empty());
 }
 

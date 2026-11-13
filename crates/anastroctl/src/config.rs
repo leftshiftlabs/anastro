@@ -25,7 +25,24 @@ pub fn operator_key(path: &Path) -> anyhow::Result<SecretKey> {
             path.display()
         );
     }
-    anastro_iroh_transport::load_or_create_key(path)
+    let key = anastro_iroh_transport::load_or_create_key(path)?;
+    safe_operator_key(path, key)
+}
+
+/// Load or create an operator key, refusing keys published as test fixtures.
+pub fn load_or_create_operator_key(path: &Path) -> anyhow::Result<SecretKey> {
+    let key = anastro_iroh_transport::load_or_create_key(path)?;
+    safe_operator_key(path, key)
+}
+
+fn safe_operator_key(path: &Path, key: SecretKey) -> anyhow::Result<SecretKey> {
+    if anastro_config::insecure_operator_key(&key.public().to_string()) {
+        bail!(
+            "refusing the publicly known test operator key at {}; remove it and run `anastroctl cluster key operator` to generate a unique key",
+            path.display()
+        );
+    }
+    Ok(key)
 }
 
 /// A node's config from the repo, validated and signed: what `ANASTROCFG`
@@ -494,13 +511,48 @@ pub async fn apply_maintenance(
 mod tests {
     use super::*;
 
+    #[test]
+    fn published_private_operator_key_is_refused() {
+        let path = std::env::temp_dir().join(format!(
+            "anastro-published-operator-{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::write(&path, [0; 32]).unwrap();
+        let err = operator_key(&path).unwrap_err();
+        assert!(err.to_string().contains("publicly known test operator key"));
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// A worker's config is pinned to it and names the control plane; a
     /// control-plane node's names the workers too (§2.3).
     #[test]
     fn signed_endpoints() {
-        let repo =
-            Repo::load(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/prod")).unwrap();
         let key = SecretKey::generate();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/prod");
+        let root = std::env::temp_dir().join(format!("anastro-example-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(root.join("nodes")).unwrap();
+        let replace = |path: &Path| {
+            std::fs::read_to_string(path).unwrap().replace(
+                anastro_config::OPERATOR_KEY_SENTINEL,
+                &key.public().to_string(),
+            )
+        };
+        std::fs::write(
+            root.join("anastro.toml"),
+            replace(&source.join("anastro.toml")),
+        )
+        .unwrap();
+        for entry in std::fs::read_dir(source.join("nodes")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "toml") {
+                std::fs::write(
+                    root.join("nodes").join(path.file_name().unwrap()),
+                    replace(&path),
+                )
+                .unwrap();
+            }
+        }
+        let repo = Repo::load(&root).unwrap();
         let endpoints: BTreeMap<String, String> = ["cp1", "cp2", "cp3", "w1", "w2"]
             .iter()
             .map(|n| (n.to_string(), format!("id-{n}")))
@@ -514,5 +566,6 @@ mod tests {
         };
         assert_eq!(names("w1"), ["cp1", "cp2", "cp3", "w1"]);
         assert_eq!(names("cp2"), ["cp1", "cp2", "cp3", "w1", "w2"]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

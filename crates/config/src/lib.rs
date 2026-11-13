@@ -19,6 +19,24 @@ pub use secrets::{
 
 /// Where `local` stores (§12.1) live: a directory the image lets Postgres write.
 pub const LOCAL_STORE_ROOT: &str = "/var/lib/anastro-objects/";
+/// Placeholder used by copyable config examples. It is deliberately not a key.
+pub const OPERATOR_KEY_SENTINEL: &str = "GENERATE_WITH_ANASTROCTL_CLUSTER_KEY_OPERATOR";
+/// Public operator keys whose private halves have been published with the source tree.
+/// They must never grant access to a node.
+pub const INSECURE_OPERATOR_KEYS: &[&str] = &[
+    // Ed25519 public key derived from an all-zero 32-byte seed.
+    "3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29",
+    // The former deterministic VM/development operator key.
+    "f99e63e0e652e379aa0a3f117db9bf052340efaa532e9a93ff3046f75b23aa77",
+];
+
+/// Whether `key` is a published, test-only operator key.
+pub fn insecure_operator_key(key: &str) -> bool {
+    INSECURE_OPERATOR_KEYS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(key))
+}
+
 pub use types::*;
 pub use validate::{Issue, validate, validate_nodes};
 

@@ -131,16 +131,18 @@ root_image() {
   rmdir "$empty"
 }
 
-# The dev operator key (cluster.operator_keys), next to the client file where
-# anastroctl looks for it, and each node's first config signed with it. This
-# machine's device key becomes the first admin (§18.3).
+# A new operator key for this test cluster, and each node's first config signed
+# with it. This machine's device key becomes the first admin (§18.3).
 seed() {
-  local node
-  printf '%s' 12120cf9a51739ba3610e8db086f453293ea695bcf8a4c50119d6e7a4ac1e8a6 | xxd -r -p >"$state/operator.key"
-  chmod 600 "$state/operator.key"
+  local node public
+  public=$(ctl --operator-key "$state/operator.key" cluster key operator)
+  rm -rf "${share:?}/repo"
+  cp -R "$repo" "$share/repo"
+  sed -i.bak "s/GENERATE_WITH_ANASTROCTL_CLUSTER_KEY_OPERATOR/$public/" "$share/repo/anastro.toml"
+  rm "$share/repo/anastro.toml.bak"
   mkdir -p "$share/seeds"
   for node in "${nodes[@]}"; do
-    ctl -C "$repo" --operator-key "$state/operator.key" cluster config sign -n "$node" -o "$share/seeds/$node.json" >/dev/null
+    ctl -C "$share/repo" --operator-key "$state/operator.key" cluster config sign -n "$node" -o "$share/seeds/$node.json" >/dev/null
   done
   ctl --anastroconfig "$client" account device id >"$share/bootstrap-admin"
 }
@@ -209,7 +211,6 @@ unseal() {
     ids+=("{ name = \"$node\", node_id = \"$(node_id "$node")\", addrs = [\"$(node_ip "$node"):7444\"] }")
   done
   write_client
-  rm -rf "${share:?}/repo" && cp -R "$repo" "$share/repo"
   cp "$state/operator.key" "$share/operator.key"
   cp "$root/nix/dev/age.key" "$share/age.key"
   docker exec -i "$(container cp1)" sh -c '

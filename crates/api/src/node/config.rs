@@ -52,10 +52,19 @@ impl ConfigStore {
                 serde_json::from_str::<SignedConfig>(&text)
                     .map_err(anyhow::Error::from)
                     .and_then(|signed| {
-                        Ok(Active {
-                            config: toml::from_str(&signed.config)?,
-                            signed,
-                        })
+                        let config: Config = toml::from_str(&signed.config)?;
+                        let issues = anastro_config::validate(&config);
+                        if !issues.is_empty() {
+                            anyhow::bail!(
+                                "invalid stored config: {}",
+                                issues
+                                    .iter()
+                                    .map(ToString::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join("; ")
+                            );
+                        }
+                        Ok(Active { config, signed })
                     })
                     .map_err(|e| e.context(format!("reading {}", path.display())))?,
             ),
@@ -152,7 +161,12 @@ impl ConfigStore {
 
 fn operator_set(active: Option<&Active>) -> EndpointSet {
     let keys = active.map_or(&[][..], |a| &a.config.cluster.operator_keys[..]);
-    std::sync::Arc::new(keys.iter().filter_map(|k| k.parse().ok()).collect())
+    std::sync::Arc::new(
+        keys.iter()
+            .filter(|k| !anastro_config::insecure_operator_key(k))
+            .filter_map(|k| k.parse().ok())
+            .collect(),
+    )
 }
 
 pub fn router() -> OpenApiRouter<NodeState> {
@@ -389,6 +403,12 @@ pub(super) fn verify_signature(
     message: &[u8],
     what: &str,
 ) -> Result<(), ApiError> {
+    if anastro_config::insecure_operator_key(signer) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "a publicly known test key cannot sign configs or releases",
+        ));
+    }
     if trusted.is_empty() {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,

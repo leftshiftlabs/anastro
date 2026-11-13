@@ -61,16 +61,20 @@ and `secrets.age`, the encrypted secrets bundle. Start from the single-node exam
    cd ~/my-cluster && git init
    ```
 
-2. Create your operator key, which signs every config you apply, and your age identity, which
-   decrypts the secrets bundle. Both are kept in `~/.config/anastro/`.
+2. Create a unique operator key, put its public half into the copied config, and create your age
+   identity. The example contains an invalid placeholder, so no node can start from an unedited
+   copy. The private keys stay in `~/.config/anastro/`.
 
    ```sh
-   anastroctl cluster key operator     # prints the key's public half
-   anastroctl cluster key age     # prints your age recipient
+   operator_key="$(anastroctl cluster key operator)"
+   sed -i.bak "s/GENERATE_WITH_ANASTROCTL_CLUSTER_KEY_OPERATOR/$operator_key/" anastro.toml
+   rm anastro.toml.bak
+   anastroctl cluster key age          # prints your age recipient
    ```
 
-3. In `anastro.toml`, set `cluster.operator_keys` to the operator key, `[secrets] recipients`
-   to your age recipient, and `[network.private] cidr` to the node's LAN.
+3. In `anastro.toml`, set `[secrets] recipients` to your age recipient and
+   `[network.private] cidr` to the node's LAN. Do not copy an operator key from documentation or
+   another cluster.
 
 4. Generate the cluster's own secrets (database passwords, encryption keys, the recovery key)
    into `secrets.age`, and check the repository:

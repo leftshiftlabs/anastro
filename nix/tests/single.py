@@ -4,8 +4,6 @@ import re
 import shlex
 import time
 
-# The dev operator key (cluster.operator_keys in nix/clusters/*): publicly known, VMs only.
-OPERATOR_KEY = "12120cf9a51739ba3610e8db086f453293ea695bcf8a4c50119d6e7a4ac1e8a6"
 ctl = "anastroctl --anastroconfig /var/lib/operator/client.toml --identity /etc/anastro-dev/age.key"
 
 

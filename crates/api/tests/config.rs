@@ -287,6 +287,29 @@ fn a_first_config_vouches_for_itself() {
     std::fs::remove_file(path).ok();
 }
 
+#[test]
+fn published_test_operator_keys_are_refused_on_adopt_and_startup() {
+    let key = SecretKey::from_bytes(&[0; 32]);
+    assert_eq!(
+        key.public().to_string(),
+        anastro_config::INSECURE_OPERATOR_KEYS[0]
+    );
+    let path = std::env::temp_dir().join(format!("anastro-config-{}.json", uuid::Uuid::now_v7()));
+    let store = ConfigStore::open(path.clone()).unwrap();
+    let signed = sign(&key, config(&[&key], "cp1", ""), 0);
+    let err = store.adopt(signed.clone()).unwrap_err();
+    assert!(err.to_string().contains("publicly known test key"), "{err}");
+    assert!(store.config().is_none());
+
+    std::fs::write(&path, serde_json::to_vec(&signed).unwrap()).unwrap();
+    let err = ConfigStore::open(path.clone()).err().unwrap();
+    assert!(
+        format!("{err:#}").contains("publicly known test key"),
+        "{err:#}"
+    );
+    std::fs::remove_file(path).ok();
+}
+
 #[tokio::test]
 async fn operator_keys_are_admins_without_the_database() {
     let (k1, k2) = (SecretKey::generate(), SecretKey::generate());

@@ -114,10 +114,6 @@ def block_direct_udp(m):
     )
 
 
-# The dev operator key (cluster.operator_keys in nix/clusters/*): publicly known, VMs only.
-OPERATOR_KEY = "12120cf9a51739ba3610e8db086f453293ea695bcf8a4c50119d6e7a4ac1e8a6"
-
-
 def write_operator_key(m, path):
     raw = "".join(f"\\x{OPERATOR_KEY[i:i + 2]}" for i in range(0, 64, 2))
     m.succeed(f"printf '{raw}' > {path} && chmod 600 {path}")

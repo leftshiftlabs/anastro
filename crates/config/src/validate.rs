@@ -42,10 +42,21 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
     }
 
     for (i, key) in cfg.cluster.operator_keys.iter().enumerate() {
-        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let path = format!("cluster.operator_keys[{i}]");
+        if key == crate::OPERATOR_KEY_SENTINEL {
             err(
-                &format!("cluster.operator_keys[{i}]"),
+                &path,
+                "replace the example placeholder with the unique key printed by `anastroctl cluster key operator`".into(),
+            );
+        } else if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            err(
+                &path,
                 format!("{key:?} is not a public key (64 hex characters)"),
+            );
+        } else if crate::insecure_operator_key(key) {
+            err(
+                &path,
+                "this publicly known test key cannot be an operator key; generate a unique key with `anastroctl cluster key operator`".into(),
             );
         }
     }

@@ -5,7 +5,7 @@ name          = "test"
 id            = "c_test"   # any stable ID; it can't change once the cluster exists
 control_plane = ["node1"]
 # Who may sign configs: `anastroctl cluster key operator`.
-operator_keys = ["3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29"]
+operator_keys = ["GENERATE_WITH_ANASTROCTL_CLUSTER_KEY_OPERATOR"]
 
 [network.private]
 cidr = "10.10.0.0/24"    # the LAN the node is on

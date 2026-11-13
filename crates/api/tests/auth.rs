@@ -486,7 +486,9 @@ async fn operator_keys_only_drain_nodes(pool: PgPool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
     let signed = anastro_api_types::SignedConfig {
-        config: format!("[cluster]\nname = \"c\"\noperator_keys = [\"{operator}\"]\n"),
+        config: format!(
+            "[cluster]\nname = \"c\"\nid = \"c_test\"\ncontrol_plane = [\"cp1\"]\noperator_keys = [\"{operator}\"]\n"
+        ),
         issued_at: 0,
         signer: operator.to_string(),
         signature: String::new(),

@@ -50,13 +50,21 @@ let
       )
     );
 
-  # The dev operator key (cluster.operator_keys in nix/clusters/*): publicly
-  # known, VMs only.
-  operatorKey = "12120cf9a51739ba3610e8db086f453293ea695bcf8a4c50119d6e7a4ac1e8a6";
+  # A deterministic seed scoped to this NixOS test. Production config
+  # validation rejects the old published fixture keys.
+  operatorKey = builtins.hashString "sha256" "anastro-vm-test-operator:${name}";
   operatorKeyBytes = lib.concatMapStrings (i: "\\x" + lib.substring (i * 2) 2 operatorKey) (
     lib.range 0 31
   );
   anastroctl = lib.getExe' (pkgs.callPackage ./package.nix { }).ctl "anastroctl";
+  testConfigDir = pkgs.runCommand "anastro-test-config-${name}" { } ''
+    cp -R ${configDir} $out
+    chmod -R u+w $out
+    printf '${operatorKeyBytes}' > operator.key
+    public=$(${anastroctl} --operator-key operator.key cluster key operator)
+    substituteInPlace $out/anastro.toml \
+      --replace-fail GENERATE_WITH_ANASTROCTL_CLUSTER_KEY_OPERATOR "$public"
+  '';
   seedDisk =
     node:
     pkgs.runCommand "anastrocfg-${name}-${node}"
@@ -68,7 +76,7 @@ let
       }
       ''
         printf '${operatorKeyBytes}' > operator.key
-        ${anastroctl} -C ${configDir} --operator-key operator.key \
+        ${anastroctl} -C ${testConfigDir} --operator-key operator.key \
           cluster config sign -n ${node} --issued-at 1 -o config.json
         truncate -s 4M $out
         mkfs.vfat -n ANASTROCFG $out
@@ -124,9 +132,6 @@ let
       # machined configures eth1 from the node file, not the test framework.
       networking.interfaces = lib.mkForce { };
 
-      # The operator's checkout, for tests that edit and apply it.
-      environment.etc."anastro-repo".source = configDir;
-
       virtualisation.qemu.options = lib.optionals (!dev && seedDisks) [
         "-drive if=none,id=anastrocfg,format=raw,readonly=on,file=${seedDisk node}"
         "-device virtio-blk-pci,drive=anastrocfg"
@@ -164,6 +169,9 @@ pkgs.testers.runNixOSTest {
         pkgs.cryptsetup
         pkgs.openssl
       ];
+
+      # The operator's checkout, with a key created only for this test.
+      environment.etc."anastro-repo".source = if dev then configDir else testConfigDir;
     };
 
   nodes =
@@ -338,6 +346,9 @@ pkgs.testers.runNixOSTest {
       RELEASES = {${
         lib.concatStringsSep ", " (lib.mapAttrsToList (v: _: ''"${v}": "${signedReleases.${v}}"'') releases)
       }}
+
+      # Only the generated NixOS test script receives this deterministic seed.
+      OPERATOR_KEY = "${operatorKey}"
 
     ''
     + testScript;

@@ -57,9 +57,6 @@ node_ip() {
   node2) echo 172.31.213.11 ;;
   esac
 }
-# The dev operator key, trusted by repo/anastro.toml: publicly known.
-operator_key=12120cf9a51739ba3610e8db086f453293ea695bcf8a4c50119d6e7a4ac1e8a6
-
 die() {
   echo "e2e: $*" >&2
   exit 1
@@ -137,12 +134,13 @@ root_image() {
 # filesystem.store names the directory instead; test.sh reads which from
 # /anastro-e2e/store.
 seed() {
-  local store=$1 node
+  local store=$1 node public
   mkdir -p "$share/seeds"
-  printf '%s' "$operator_key" | xxd -r -p >"$state/operator.key"
-  chmod 600 "$state/operator.key"
+  public=$(host_ctl --operator-key "$state/operator.key" cluster key operator)
   rm -rf "${share:?}/repo"
   cp -R "$here/repo" "$share/repo"
+  sed -i.bak "s/GENERATE_WITH_ANASTROCTL_CLUSTER_KEY_OPERATOR/$public/" "$share/repo/anastro.toml"
+  rm "$share/repo/anastro.toml.bak"
   if [ "$store" = local ]; then
     sed -i.bak 's/^store   = "workspaces"$/store   = "local-workspaces"/' "$share/repo/anastro.toml"
     rm "$share/repo/anastro.toml.bak"

@@ -106,11 +106,18 @@ write_bootstrap_admin() {
   (cd "$root" && cargo run -q -p anastroctl -- --anastroconfig "$state/anastroconfig.toml" account device id) >"$dev/bootstrap-admin"
 }
 
-# The dev operator key, trusted by nix/clusters/* (cluster.operator_keys): publicly
-# known, VMs only. Next to the client file, where anastroctl looks for it.
+# A per-cluster operator key, next to the client file where anastroctl looks for it.
 write_operator_key() {
-  printf '%s' 12120cf9a51739ba3610e8db086f453293ea695bcf8a4c50119d6e7a4ac1e8a6 | xxd -r -p >"$state/operator.key"
-  chmod 600 "$state/operator.key"
+  (cd "$root" && cargo run -q -p anastroctl -- --operator-key "$state/operator.key" cluster key operator) >/dev/null
+}
+
+prepare_repo() {
+  local source=$1 public
+  rm -rf "$state/repo"
+  cp -R "$source" "$state/repo"
+  public=$(cd "$root" && cargo run -q -p anastroctl -- --operator-key "$state/operator.key" cluster key operator)
+  sed -i.bak "s/GENERATE_WITH_ANASTROCTL_CLUSTER_KEY_OPERATOR/$public/" "$state/repo/anastro.toml"
+  rm "$state/repo/anastro.toml.bak"
 }
 
 # Each node's first config, signed with the dev operator key. machined adopts it
@@ -174,10 +181,12 @@ cmd_up() {
     die "state for cluster '$(cat "$state/name")' exists; run 'just cluster destroy' first"
   fi
   mkdir -p "$state"
+  write_operator_key
+  prepare_repo "$cfg"
+  cfg=$state/repo
   (cd "$root" && cargo run -q -p anastroctl -- -C "$cfg" cluster validate)
   build_bin
   write_bootstrap_admin
-  write_operator_key
   write_seeds "$cfg"
   nix build "$root#devClusters.$name" -o "$state/vms"
   echo "$name" >"$state/name"

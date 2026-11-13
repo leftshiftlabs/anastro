@@ -7,8 +7,8 @@
 name          = "kvm"
 id            = "c_local_kvm"
 control_plane = ["cp1", "cp2", "cp3"]
-# The dev operator key: publicly known, VMs and containers only.
-operator_keys = ["f99e63e0e652e379aa0a3f117db9bf052340efaa532e9a93ff3046f75b23aa77"]
+# Test setup replaces this before signing a config.
+operator_keys = ["GENERATE_WITH_ANASTROCTL_CLUSTER_KEY_OPERATOR"]
 
 [network.private]
 cidr = "172.31.214.0/24"   # the containers' Docker network (cluster.sh)

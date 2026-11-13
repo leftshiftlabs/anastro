@@ -54,7 +54,7 @@ The sections an operator sets most often:
 name          = "prod"
 id            = "c_prod"                   # any stable ID; it can't change later
 control_plane = ["cp1", "cp2", "cp3"]       # 1, 3 or 5 node names
-operator_keys = ["3b6a27bc…"]              # anastroctl cluster key operator
+operator_keys = ["GENERATE_WITH_ANASTROCTL_CLUSTER_KEY_OPERATOR"] # replace before validation
 
 [network.private]
 cidr = "10.10.0.0/24"                      # where Postgres, etcd and the relays listen

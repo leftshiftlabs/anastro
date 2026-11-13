@@ -70,27 +70,13 @@ pub struct AppState {
 pub fn follow_operator_keys(
     path: PathBuf,
 ) -> tokio::sync::watch::Receiver<anastro_iroh_transport::EndpointSet> {
-    let read = |path: &std::path::Path| -> anyhow::Result<anastro_iroh_transport::EndpointSet> {
-        let signed: anastro_api_types::SignedConfig =
-            serde_json::from_str(&std::fs::read_to_string(path)?)?;
-        let config: toml::Table = toml::from_str(&signed.config)?;
-        let keys = config
-            .get("cluster")
-            .and_then(|c| c.get("operator_keys"))
-            .and_then(|k| k.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|k| k.as_str()?.parse().ok())
-            .collect();
-        Ok(Arc::new(keys))
-    };
-    let (tx, rx) = tokio::sync::watch::channel(read(&path).unwrap_or_default());
+    let (tx, rx) = tokio::sync::watch::channel(read_operator_keys(&path).unwrap_or_default());
     tokio::spawn(async move {
         let mut last = None;
         while !tx.is_closed() {
             let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
             if stamp != last {
-                match read(&path) {
+                match read_operator_keys(&path) {
                     Ok(keys) => {
                         tx.send_replace(keys);
                         last = stamp;
@@ -100,10 +86,45 @@ pub fn follow_operator_keys(
                     }
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            tokio::time::sleep(operator_reload_interval()).await;
         }
     });
     rx
+}
+
+fn operator_reload_interval() -> std::time::Duration {
+    #[cfg(test)]
+    return std::time::Duration::from_millis(10);
+    #[cfg(not(test))]
+    return std::time::Duration::from_secs(2);
+}
+
+fn read_operator_keys(
+    path: &std::path::Path,
+) -> anyhow::Result<anastro_iroh_transport::EndpointSet> {
+    let signed: anastro_api_types::SignedConfig =
+        serde_json::from_str(&std::fs::read_to_string(path)?)?;
+    let config: anastro_config::Config = toml::from_str(&signed.config)?;
+    let issues = anastro_config::validate(&config);
+    if !issues.is_empty() {
+        anyhow::bail!(
+            "invalid config: {}",
+            issues
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+    }
+    Ok(Arc::new(
+        config
+            .cluster
+            .operator_keys
+            .iter()
+            .filter(|key| !anastro_config::insecure_operator_key(key))
+            .filter_map(|key| key.parse().ok())
+            .collect(),
+    ))
 }
 
 pub struct ServeOptions {
@@ -235,4 +256,57 @@ pub fn policies_with_rules(
         auth::policy::schema(&ops, source),
         auth::policy::policies_with_rules(&ops, source, rules),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anastro_api_types::SignedConfig;
+    use anastro_iroh_transport::SecretKey;
+
+    fn stored_config(key: &str) -> Vec<u8> {
+        serde_json::to_vec(&SignedConfig {
+            config: format!(
+                "[cluster]\nname = \"test\"\nid = \"c_test\"\ncontrol_plane = [\"cp1\"]\noperator_keys = [\"{key}\"]\n"
+            ),
+            issued_at: 1,
+            signer: key.into(),
+            signature: String::new(),
+            endpoints: Default::default(),
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn operator_key_reload_keeps_the_last_safe_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let first = SecretKey::generate().public();
+        std::fs::write(&path, stored_config(&first.to_string())).unwrap();
+        let mut keys = follow_operator_keys(path.clone());
+        assert!(keys.borrow().contains(&first));
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            &path,
+            stored_config(anastro_config::INSECURE_OPERATOR_KEYS[0]),
+        )
+        .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), keys.changed())
+                .await
+                .is_err()
+        );
+        assert!(keys.borrow().contains(&first));
+
+        let second = SecretKey::generate().public();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, stored_config(&second.to_string())).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), keys.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(keys.borrow().contains(&second));
+        assert!(!keys.borrow().contains(&first));
+    }
 }

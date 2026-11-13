@@ -9,8 +9,8 @@
 name          = "kvm-e2e"
 id            = "c_local_kvm_e2e"
 control_plane = ["node1"]
-# The dev operator key: publicly known, VMs and containers only (nix/dev/cluster.sh).
-operator_keys = ["f99e63e0e652e379aa0a3f117db9bf052340efaa532e9a93ff3046f75b23aa77"]
+# Test setup replaces this before signing a config.
+operator_keys = ["GENERATE_WITH_ANASTROCTL_CLUSTER_KEY_OPERATOR"]
 
 [network.private]
 cidr = "172.31.213.0/24"   # the container's Docker network (nix/kvm-e2e/e2e.sh)

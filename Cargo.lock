@@ -241,6 +241,7 @@ dependencies = [
 name = "anastro-config"
 version = "0.1.0"
 dependencies = [
+ "anastro-iroh-transport",
  "humantime",
  "schemars 1.2.3",
  "serde",
