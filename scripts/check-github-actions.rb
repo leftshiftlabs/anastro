@@ -5,8 +5,33 @@
 # Ubuntu runner image includes Ruby, so this checker does not install or fetch
 # executable code. Parser documentation: https://ruby-doc.org/stdlib/libdoc/psych/rdoc/Psych.html
 
+require "fiddle"
 require "pathname"
 require "psych"
+
+# The checker runs on GitHub's Ubuntu runner. Use the POSIX openat(2) API,
+# which is also available on macOS, so every entry beneath .github is opened
+# relative to an already pinned directory descriptor. O_NOFOLLOW makes the
+# final component atomic with respect to symlink replacement.
+module PosixOpenAt
+  FUNCTION = Fiddle::Function.new(
+    Fiddle::Handle::DEFAULT["openat"],
+    [Fiddle::TYPE_INT, Fiddle::TYPE_VOIDP, Fiddle::TYPE_INT, Fiddle::TYPE_INT],
+    Fiddle::TYPE_INT
+  )
+  FLAGS = File::RDONLY | File::NONBLOCK | File::NOFOLLOW
+
+  module_function
+
+  def open(directory_fd, name)
+    fd = FUNCTION.call(directory_fd, name, FLAGS, 0)
+    raise SystemCallError.new("openat #{name.dump}", Fiddle.last_error) if fd == -1
+
+    io = IO.new(fd, "rb", autoclose: true)
+    io.close_on_exec = true
+    io
+  end
+end
 
 class RunCommandScanner
   Word = Struct.new(:parts, :raw, :unsafe_reasons, keyword_init: true) do
@@ -534,56 +559,272 @@ class WorkflowSecurityChecker
   end
 
   def check
-    github = @root.join(".github")
-    files = discover_yaml_files(github)
-    workflows = files.select { |path| path.dirname == github.join("workflows") }
+    files = discover_yaml_sources(@root.join(".github"))
+    workflows = files.select(&:workflow)
 
     add_error(".github/workflows contains no workflow files") if workflows.empty?
 
-    files.each do |path|
-      parsed = parse(path)
+    files.each do |file|
+      parsed = parse(file.path, file.source)
       next unless parsed
 
       check_common(parsed)
-      check_workflow(parsed) if workflows.include?(path)
+      check_workflow(parsed) if file.workflow
     end
 
+    validate_pinned_tree(files)
+
     errors
+  ensure
+    @directories&.reverse_each { |directory| close_directory(directory.stream) }
+    close_directory(@root_directory) if @root_directory
   end
 
   private
 
   ParsedYaml = Struct.new(:path, :label, :source, :lines, :root, keyword_init: true)
+  Directory = Struct.new(:path, :label, :components, :stream, :parent, :name, :fingerprint, keyword_init: true)
+  YamlFile = Struct.new(:path, :label, :components, :parent, :name, :fingerprint, :source, :workflow, keyword_init: true)
 
-  def discover_yaml_files(github)
-    stat = github.lstat
-    if stat.symlink?
-      add_error(".github is a symlink; symlinked directories are not allowed")
-      return []
-    end
-    return [] unless stat.directory?
-
+  def discover_yaml_sources(github)
+    @directories = []
+    # The caller-selected repository root is the trust boundary. Pin it once;
+    # every .github component is then opened relative to this descriptor.
+    @root_directory = Dir.open(@root.to_s)
+    @root_fingerprint = fingerprint(directory_stat(@root_directory))
     files = []
-    walk_directory(github, files)
-    files.sort
-  rescue Errno::ENOENT
-    []
+    root = Directory.new(path: @root, label: ".", components: [], stream: @root_directory)
+    github_directory = open_directory(root, ".github", github, [], missing_ok: true)
+    walk_directory(github, github_directory, files) if github_directory
+    files.sort_by { |file| file.label.b }
   end
 
-  def walk_directory(directory, files)
-    Dir.each_child(directory).sort.each do |name|
+  # Retain the path-only discovery interface for callers that audit the
+  # checker's coverage. The checker itself uses the pinned sources above.
+  def discover_yaml_files(github)
+    discover_yaml_sources(github).map(&:path)
+  ensure
+    @directories&.reverse_each { |directory| close_directory(directory.stream) }
+    close_directory(@root_directory) if @root_directory
+  end
+
+  def walk_directory(directory, handle, files)
+    handle.stream.each_child.to_a.sort_by(&:b).each do |name|
+      components = handle.components + [name]
       path = directory.join(name)
-      stat = path.lstat
+      stat = lstat_entry(path, label_for(components))
+      next unless stat
 
       if stat.symlink?
-        label = path.relative_path_from(@root)
-        add_error("#{label} is a symlink; symlinks under .github are not allowed")
+        report_symlink(label_for(components))
       elsif stat.directory?
-        walk_directory(path, files)
-      elsif stat.file? && YAML_EXTENSIONS.include?(path.extname)
-        files << path
+        child = open_directory(handle, name, path, components, expected: stat)
+        walk_directory(path, child, files) if child
+      elsif stat.file?
+        next unless YAML_EXTENSIONS.include?(File.extname(name))
+
+        file = open_yaml_file(handle, name, path, components, stat)
+        files << file if file
+      else
+        add_error("#{label_for(components)} has unsupported file type #{stat.ftype.inspect}")
       end
     end
+  rescue SystemCallError => error
+    report_filesystem_error(handle.label, error)
+  end
+
+  def open_directory(parent, name, path, components, expected: nil, missing_ok: false)
+    label = components.empty? ? ".github" : label_for(components)
+    expected ||= lstat_entry(path, label, missing_ok: missing_ok)
+    return unless expected
+    if expected.symlink?
+      report_symlink(label)
+      return
+    end
+    unless expected.directory?
+      add_error("#{label} is not a directory")
+      return
+    end
+
+    io = open_relative(parent, name, path, label, expected)
+    return unless io
+
+    stream = Dir.open(path.to_s)
+    stream_stat = directory_stat(stream)
+    current = path.lstat
+    unless same_object?(expected, stream_stat) && same_object?(current, stream_stat)
+      add_error("#{label} changed or was replaced while it was opened")
+      stream.close
+      return
+    end
+
+    directory = Directory.new(
+      path: path,
+      label: label,
+      components: components,
+      stream: stream,
+      parent: parent,
+      name: name,
+      fingerprint: fingerprint(stream_stat)
+    )
+    @directories << directory
+    keep_stream = true
+    directory
+  rescue Errno::ENOENT
+    add_error("#{label} changed or disappeared during scan") unless missing_ok
+    nil
+  rescue SystemCallError => error
+    report_filesystem_error(label, error)
+    nil
+  ensure
+    io&.close unless io&.closed?
+    close_directory(stream) if stream && !keep_stream
+  end
+
+  def open_yaml_file(parent, name, path, components, expected)
+    label = label_for(components)
+    io = open_relative(parent, name, path, label, expected)
+    return unless io
+
+    opened = io.stat
+    source = read_yaml_file(path, io, opened)
+    return unless source
+
+    YamlFile.new(
+      path: path,
+      label: label,
+      components: components,
+      parent: parent,
+      name: name,
+      fingerprint: fingerprint(opened),
+      source: source,
+      workflow: components.length == 2 && components.first == "workflows"
+    )
+  rescue SystemCallError => error
+    report_filesystem_error(label, error)
+    nil
+  ensure
+    io&.close unless io&.closed?
+  end
+
+  def open_relative(parent, name, _path, label, expected)
+    io = PosixOpenAt.open(parent.stream.fileno, name)
+    opened = io.stat
+    unless same_object?(expected, opened)
+      add_error("#{label} changed or was replaced while it was opened")
+      io.close
+      return
+    end
+    keep_io = true
+    io
+  rescue Errno::ELOOP
+    report_symlink(label)
+    nil
+  rescue SystemCallError => error
+    report_filesystem_error(label, error)
+    nil
+  ensure
+    io&.close if io && !keep_io && !io.closed?
+  end
+
+  def read_yaml_file(path, io, opened)
+    source = io.read(MAX_SOURCE_BYTES + 1)
+    unless fingerprint(io.stat) == fingerprint(opened)
+      label = path.relative_path_from(@root).to_s
+      report_symlink(label) if path.lstat.symlink?
+      add_error("#{label} changed while it was read")
+      return
+    end
+    source
+  rescue Errno::ENOENT
+    add_error("#{path.relative_path_from(@root)} changed or disappeared while it was read")
+    nil
+  end
+
+  def validate_pinned_tree(files)
+    files.each { |file| validate_pinned_entry(file) }
+    @directories.reverse_each { |directory| validate_pinned_entry(directory) }
+    if fingerprint(directory_stat(@root_directory)) != @root_fingerprint
+      add_error("repository root changed during .github scan")
+    end
+  end
+
+  def validate_pinned_entry(entry)
+    current = entry.path.lstat
+    if current.symlink?
+      report_symlink(entry.label)
+      return
+    end
+
+    io = PosixOpenAt.open(entry.parent.stream.fileno, entry.name)
+    if fingerprint(current) != entry.fingerprint || fingerprint(io.stat) != entry.fingerprint
+      add_error("#{entry.label} changed or was replaced during scan")
+    end
+  rescue Errno::ELOOP
+    report_symlink(entry.label)
+  rescue Errno::ENOENT
+    add_error("#{entry.label} changed or disappeared during scan")
+  rescue SystemCallError => error
+    report_filesystem_error(entry.label, error)
+  ensure
+    io&.close unless io&.closed?
+  end
+
+  def lstat_entry(path, label, missing_ok: false)
+    path.lstat
+  rescue Errno::ENOENT
+    add_error("#{label} changed or disappeared during scan") unless missing_ok
+    nil
+  rescue SystemCallError => error
+    report_filesystem_error(label, error)
+    nil
+  end
+
+  def directory_stat(directory)
+    IO.new(directory.fileno, autoclose: false).stat
+  end
+
+  def close_directory(directory)
+    directory.close
+  rescue IOError
+    nil
+  end
+
+  def fingerprint(stat)
+    [
+      stat.dev,
+      stat.ino,
+      stat.ftype,
+      stat.mode,
+      stat.size,
+      stat.mtime.to_i,
+      stat.mtime.nsec,
+      stat.ctime.to_i,
+      stat.ctime.nsec
+    ]
+  end
+
+  def same_object?(left, right)
+    fingerprint(left) == fingerprint(right)
+  end
+
+  def label_for(components)
+    File.join(".github", *components)
+  end
+
+  def report_symlink(label)
+    message = if label == ".github"
+                ".github is a symlink; symlinked directories are not allowed"
+              else
+                "#{label} is a symlink; symlinks under .github are not allowed"
+              end
+    add_error(message)
+  end
+
+  def report_filesystem_error(label, error)
+    raise error if error.is_a?(Errno::EACCES) || error.is_a?(Errno::EPERM)
+
+    add_error("#{label} could not be inspected safely: #{error.message}")
   end
 
   class YamlResourceLimitError < StandardError
@@ -673,9 +914,8 @@ class WorkflowSecurityChecker
     end
   end
 
-  def parse(path)
+  def parse(path, source)
     label = path.relative_path_from(@root).to_s
-    source = path.open("rb") { |file| file.read(MAX_SOURCE_BYTES + 1) }
     if source.bytesize > MAX_SOURCE_BYTES
       add_error("#{label} exceeds YAML source limit of #{MAX_SOURCE_BYTES} bytes")
       return

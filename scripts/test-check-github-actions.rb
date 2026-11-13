@@ -9,6 +9,16 @@ require_relative "check-github-actions"
 class WorkflowSecurityCheckerTest < Minitest::Test
   SHA = "a" * 40
   DIGEST = "b" * 64
+  EVIL_WORKFLOW = <<~YAML.freeze
+    name: hidden
+    on: pull_request_target
+    permissions: { contents: write }
+    jobs:
+      test:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+  YAML
 
   def test_accepts_quoted_keys_and_preceding_version_annotation
     errors = check(<<~YAML)
@@ -518,6 +528,220 @@ class WorkflowSecurityCheckerTest < Minitest::Test
 
     assert_equal [".github/workflows contains no workflow files"], errors
   end
+
+  def test_accepts_unusual_workflow_filenames_without_skipping_them
+    names = [
+      "-leading-dash.yml",
+      "space name.yaml",
+      "unicode-工作-é.yml",
+      "tab\tname.yaml",
+      "line\nname.yml"
+    ]
+
+    errors = check_tree do |root|
+      names.each { |name| write_yaml(root, File.join(".github/workflows", name), "uses: actions/checkout@v4\n") }
+    end
+
+    names.each do |name|
+      assert_error errors, "#{File.join('.github/workflows', name)}:1 action reference must be a full commit SHA"
+    end
+  end
+
+  def test_rejects_symlink_chains_without_following_them
+    errors = check_tree do |root|
+      write_yaml(root, ".github/workflows/safe.yml", base_workflow)
+      target = File.join(root, "outside.yml")
+      write_yaml(root, "outside.yml", "uses: actions/checkout@v4\n")
+      second = File.join(root, ".github", "second.yml")
+      File.symlink(target, second)
+      File.symlink(second, File.join(root, ".github", "first.yml"))
+    end
+
+    assert_error errors, ".github/first.yml is a symlink"
+    assert_error errors, ".github/second.yml is a symlink"
+    refute errors.any? { |error| error.include?("first.yml:1 action reference") }
+  end
+
+  def test_rejects_github_replacement_between_lstat_and_descriptor_open
+    Dir.mktmpdir("workflow-security-github-race") do |root|
+      github = File.join(root, ".github")
+      write_yaml(root, ".github/workflows/evil.yml", EVIL_WORKFLOW)
+      replacement = File.join(root, "replacement")
+      write_yaml(root, "replacement/workflows/safe.yml", base_workflow)
+
+      errors, triggered = check_with_trace(root, :open_relative) do |event|
+        next false unless event.binding.local_variable_get(:label) == ".github"
+
+        File.rename(github, File.join(root, "original-github"))
+        File.symlink(replacement, github)
+        true
+      end
+
+      assert triggered
+      assert_error errors, ".github is a symlink"
+    end
+  end
+
+  def test_rejects_workflow_symlink_swap_between_lstat_and_descriptor_open
+    Dir.mktmpdir("workflow-security-file-open-race") do |root|
+      victim = File.join(root, ".github/workflows/victim.yml")
+      safe = File.join(root, "safe.yml")
+      write_yaml(root, "safe.yml", base_workflow)
+      write_yaml(root, ".github/workflows/victim.yml", EVIL_WORKFLOW)
+
+      errors, triggered = check_with_trace(root, :open_relative) do |event|
+        next false unless event.binding.local_variable_get(:label) == ".github/workflows/victim.yml"
+
+        File.rename(victim, File.join(root, "original.yml"))
+        File.symlink(safe, victim)
+        true
+      end
+
+      assert triggered
+      assert_error errors, ".github/workflows/victim.yml is a symlink"
+    end
+  end
+
+  def test_reads_opened_file_descriptor_when_path_becomes_a_symlink
+    Dir.mktmpdir("workflow-security-file-read-race") do |root|
+      victim = File.join(root, ".github/workflows/victim.yml")
+      safe = File.join(root, "safe.yml")
+      write_yaml(root, "safe.yml", base_workflow)
+      write_yaml(root, ".github/workflows/victim.yml", EVIL_WORKFLOW)
+
+      errors, triggered = check_with_trace(root, :read_yaml_file) do |event|
+        next false unless event.binding.local_variable_get(:path) == Pathname(victim)
+
+        File.rename(victim, File.join(root, "original.yml"))
+        File.symlink(safe, victim)
+        true
+      end
+
+      assert triggered
+      assert_error errors, ".github/workflows/victim.yml is a symlink"
+      assert_error errors, ".github/workflows/victim.yml changed while it was read"
+    end
+  end
+
+  def test_reads_opened_file_descriptor_when_path_becomes_another_file
+    Dir.mktmpdir("workflow-security-file-swap") do |root|
+      victim = File.join(root, ".github/workflows/victim.yml")
+      safe = File.join(root, "safe.yml")
+      write_yaml(root, "safe.yml", base_workflow)
+      write_yaml(root, ".github/workflows/victim.yml", EVIL_WORKFLOW)
+
+      errors, triggered = check_with_trace(root, :read_yaml_file) do |event|
+        next false unless event.binding.local_variable_get(:path) == Pathname(victim)
+
+        File.rename(victim, File.join(root, "original.yml"))
+        File.rename(safe, victim)
+        true
+      end
+
+      assert triggered
+      assert_error errors, ".github/workflows/victim.yml changed while it was read"
+    end
+  end
+
+  def test_rejects_in_place_changes_during_file_read
+    Dir.mktmpdir("workflow-security-file-change") do |root|
+      victim = File.join(root, ".github/workflows/victim.yml")
+      write_yaml(root, ".github/workflows/victim.yml", EVIL_WORKFLOW)
+
+      errors, triggered = check_with_trace(root, :read_yaml_file) do |event|
+        next false unless event.binding.local_variable_get(:path) == Pathname(victim)
+
+        File.binwrite(victim, base_workflow)
+        true
+      end
+
+      assert triggered
+      assert_error errors, ".github/workflows/victim.yml changed while it was read"
+    end
+  end
+
+  def test_walks_pinned_directory_when_workflows_is_replaced
+    Dir.mktmpdir("workflow-security-directory-swap") do |root|
+      workflows = File.join(root, ".github/workflows")
+      replacement = File.join(root, "replacement-workflows")
+      write_yaml(root, ".github/workflows/evil.yml", EVIL_WORKFLOW)
+      write_yaml(root, "replacement-workflows/safe.yml", base_workflow)
+
+      errors, triggered = check_with_trace(root, :walk_directory) do |event|
+        next false unless event.binding.local_variable_get(:directory) == Pathname(workflows)
+
+        File.rename(workflows, File.join(root, "original-workflows"))
+        File.rename(replacement, workflows)
+        true
+      end
+
+      assert triggered
+      assert_error errors, ".github/workflows/evil.yml changed or disappeared during scan"
+      assert_error errors, ".github/workflows changed or was replaced during scan"
+    end
+  end
+
+  def test_rejects_file_type_change_between_classification_and_open
+    Dir.mktmpdir("workflow-security-type-race") do |root|
+      victim = File.join(root, ".github/workflows/victim.yml")
+      write_yaml(root, ".github/workflows/victim.yml", EVIL_WORKFLOW)
+
+      errors, triggered = check_with_trace(root, :open_relative) do |event|
+        next false unless event.binding.local_variable_get(:label) == ".github/workflows/victim.yml"
+
+        File.rename(victim, File.join(root, "original.yml"))
+        Dir.mkdir(victim)
+        true
+      end
+
+      assert triggered
+      assert_error errors, ".github/workflows/victim.yml changed or was replaced while it was opened"
+    end
+  end
+
+  def test_rejects_workflow_disappearance_after_discovery
+    Dir.mktmpdir("workflow-security-disappearance") do |root|
+      victim = File.join(root, ".github/workflows/victim.yml")
+      write_yaml(root, ".github/workflows/victim.yml", EVIL_WORKFLOW)
+
+      errors, triggered = check_with_trace(root, :parse) do |event|
+        next false unless event.binding.local_variable_get(:path) == Pathname(victim)
+
+        File.unlink(victim)
+        true
+      end
+
+      assert triggered
+      assert_error errors, ".github/workflows/victim.yml uses pull_request_target"
+      assert_error errors, ".github/workflows/victim.yml changed or disappeared during scan"
+    end
+  end
+
+  def test_directory_permission_errors_fail_closed
+    Dir.mktmpdir("workflow-security-directory-permissions") do |root|
+      locked_directory = File.join(root, ".github", "locked")
+      write_yaml(root, ".github/workflows/safe.yml", base_workflow)
+      write_yaml(root, ".github/locked/config.yml", "uses: actions/checkout@v4\n")
+      File.chmod(0, locked_directory)
+
+      assert_raises(Errno::EACCES) { WorkflowSecurityChecker.new(root).check }
+    ensure
+      File.chmod(0o700, locked_directory) if File.exist?(locked_directory)
+    end
+  end
+
+  def test_file_permission_errors_fail_closed
+    Dir.mktmpdir("workflow-security-file-permissions") do |root|
+      locked_file = File.join(root, ".github/workflows/locked.yml")
+      write_yaml(root, ".github/workflows/locked.yml", base_workflow)
+      File.chmod(0, locked_file)
+
+      assert_raises(Errno::EACCES) { WorkflowSecurityChecker.new(root).check }
+    ensure
+      File.chmod(0o600, locked_file) if File.exist?(locked_file)
+    end
+  end
+
   def test_accepts_an_ordinary_workflow_within_resource_limits
     assert_empty check(base_workflow)
   end
@@ -586,6 +810,22 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       yield root
       return WorkflowSecurityChecker.new(root).check
     end
+  end
+
+  def check_with_trace(root, method_name)
+    triggered = false
+    trace = nil
+    trace = TracePoint.new(:call) do |event|
+      next unless event.defined_class == WorkflowSecurityChecker && event.method_id == method_name
+      next if triggered
+
+      trace.disable { triggered = yield event }
+    end
+
+    errors = trace.enable { WorkflowSecurityChecker.new(root).check }
+    [errors, triggered]
+  ensure
+    trace&.disable
   end
 
   def write_yaml(root, relative_path, contents)
