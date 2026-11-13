@@ -4432,7 +4432,8 @@
           "path": "id"
         },
         "x-roles": [
-          "project:editor"
+          "project:editor",
+          "thread"
         ]
       },
       "x-websocket": {

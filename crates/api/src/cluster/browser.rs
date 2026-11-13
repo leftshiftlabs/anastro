@@ -55,7 +55,7 @@ pub fn router() -> OpenApiRouter<AppState> {
     tag = "machines",
     operation_id = "machine_browser",
     extensions(
-        ("x-roles" = json!(["project:editor"])),
+        ("x-roles" = json!(["project:editor", "thread"])),
         ("x-resource" = json!({ "kind": "machine", "path": "id" })),
     ),
     params(("id" = Uuid, Path)),

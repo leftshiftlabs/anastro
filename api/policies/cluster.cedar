@@ -586,6 +586,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"machine_browser", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("machine_browser:thread:project:editor")
+permit (principal is Thread, action == Action::"machine_browser", resource)
+when { resource has project_editor && principal in resource.project_editor };
+
 @id("machine_diff:project:viewer")
 permit (principal, action == Action::"machine_diff", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
