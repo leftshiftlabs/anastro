@@ -128,9 +128,10 @@ fn setup(app: &AppHandle) -> anyhow::Result<()> {
 /// on a desktop, anastroctl's device key beside the client file.
 pub fn identity() -> anyhow::Result<remote::As> {
     #[cfg(target_os = "ios")]
-    return Ok(remote::As::Key(Box::new(keychain::load()?.ok_or_else(
-        || anyhow::anyhow!("this phone isn't signed in to a cluster yet"),
-    )?)));
+    return Ok(remote::As::Key(Box::new(
+        keychain::load(keychain::DEVICE)?
+            .ok_or_else(|| anyhow::anyhow!("this phone isn't signed in to a cluster yet"))?,
+    )));
     #[cfg(not(target_os = "ios"))]
     Ok(remote::As::Device)
 }

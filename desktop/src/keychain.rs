@@ -14,17 +14,21 @@ use security_framework::passwords::{
 };
 
 const SERVICE: &str = "com.leftshift.anastro.device-key";
-const ACCOUNT: &str = "device";
+/// The key the app connects with.
+pub const DEVICE: &str = "device";
+/// A key made while pairing, until the cluster takes it: a spent or expired
+/// code leaves the working key alone.
+pub const PENDING: &str = "pending";
 /// `errSecItemNotFound`.
 const NOT_FOUND: i32 = -25300;
 
-fn options() -> PasswordOptions {
-    PasswordOptions::new_generic_password(SERVICE, ACCOUNT)
+fn options(account: &str) -> PasswordOptions {
+    PasswordOptions::new_generic_password(SERVICE, account)
 }
 
-/// The device key, if this phone has one.
-pub fn load() -> anyhow::Result<Option<SecretKey>> {
-    match generic_password(options()) {
+/// The key kept as `account`, if there is one.
+pub fn load(account: &str) -> anyhow::Result<Option<SecretKey>> {
+    match generic_password(options(account)) {
         Ok(bytes) => {
             let bytes: [u8; 32] = bytes
                 .try_into()
@@ -36,14 +40,19 @@ pub fn load() -> anyhow::Result<Option<SecretKey>> {
     }
 }
 
-/// Keep `key` as the device key, in place of any other.
-pub fn store(key: &SecretKey) -> anyhow::Result<()> {
-    match delete_generic_password_options(options()) {
-        Ok(()) => {}
-        Err(e) if e.code() == NOT_FOUND => {}
-        Err(e) => return Err(e).context("replacing the device key in the Keychain"),
+/// Forget the key kept as `account`, if any.
+pub fn delete(account: &str) -> anyhow::Result<()> {
+    match delete_generic_password_options(options(account)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.code() == NOT_FOUND => Ok(()),
+        Err(e) => Err(e).context("removing a key from the Keychain"),
     }
-    let mut options = options();
+}
+
+/// Keep `key` as `account`, in place of any other.
+pub fn store(account: &str, key: &SecretKey) -> anyhow::Result<()> {
+    delete(account)?;
+    let mut options = options(account);
     options.set_access_control(
         SecAccessControl::create_with_protection(
             Some(ProtectionMode::AccessibleAfterFirstUnlockThisDeviceOnly),

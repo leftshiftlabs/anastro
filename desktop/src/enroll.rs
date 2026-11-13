@@ -84,9 +84,10 @@ async fn pair(app: &tauri::AppHandle, url: &tauri::Url) -> anyhow::Result<String
     };
     write_private(&file, toml::to_string(&client)?.as_bytes())?;
 
-    // Kept first: once the pairing key is spent, this is the only way in.
+    // Kept before the swap, since once the pairing key is spent it's the only
+    // way in; but aside, so a spent or expired code leaves a working key be.
     let own = SecretKey::generate();
-    crate::keychain::store(&own)?;
+    crate::keychain::store(crate::keychain::PENDING, &own)?;
     let pairing = SecretKey::from_bytes(&seed);
     let session = Session::open(&file, Some(&context), As::Key(Box::new(pairing))).await?;
     let swapped: anyhow::Result<serde_json::Value> = session
@@ -98,9 +99,14 @@ async fn pair(app: &tauri::AppHandle, url: &tauri::Url) -> anyhow::Result<String
         )
         .await;
     session.close().await;
-    swapped.context(
-        "swapping in this phone's own key (is the code more than ten minutes old, or used?)",
-    )?;
+    if let Err(e) = swapped {
+        let _ = crate::keychain::delete(crate::keychain::PENDING);
+        return Err(e.context(
+            "swapping in this phone's own key (is the code more than ten minutes old, or used?)",
+        ));
+    }
+    crate::keychain::store(crate::keychain::DEVICE, &own)?;
+    crate::keychain::delete(crate::keychain::PENDING)?;
 
     // The nodes admit the new key within seconds of the swap.
     let session = Session::open(&file, Some(&context), As::Key(Box::new(own))).await?;
