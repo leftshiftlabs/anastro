@@ -104,6 +104,15 @@ impl Client {
         )
         .await
     }
+    pub async fn pin_consumer_rollout(&self, node: &str) -> Result<bool, Error> {
+        self.call(
+            Method::POST,
+            "/v1/consumer-rollout/pin",
+            None,
+            Some(json(&node)),
+        )
+        .await
+    }
     pub async fn release_consumer_rollout(&self, node: &str) -> Result<(), Error> {
         self.call(
             Method::DELETE,

@@ -131,7 +131,7 @@ async fn sync_from(
                 }
             }
             anyhow::ensure!(
-                client.claim_consumer_rollout(node).await?,
+                client.pin_consumer_rollout(node).await?,
                 "consumer rollout claim expired"
             );
             systemctl(command, &["daemon-reload"]).await?;
@@ -141,7 +141,8 @@ async fn sync_from(
         }
         .await;
         // A failed or timed-out systemctl may leave a restart job in flight.
-        // Keep the claim for this node's retry; only success releases it early.
+        // The pinned claim survives long jobs and process failure. Only the
+        // owning node's successful retry or explicit recovery releases it.
         result?;
         client.release_consumer_rollout(node).await?;
     }

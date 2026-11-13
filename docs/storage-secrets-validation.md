@@ -21,13 +21,17 @@ Work is isolated in `t3-b5f5fcba`, based on main `7b56dfc8`. Migrations 0046,
   that guard and reports only transitions that actually succeeded.
 - Unmount and daemon shutdown detach the frontend before the final seal, so
   writes accepted during detach enter the checkpoint. Failed detach retains
-  the writer for retry. An incomplete upload drain does not release a lease
+  the writer for retry. Parent review also makes daemon shutdown wait and
+  retry while any frontend remains attached, so returning from the runner's
+  shutdown pass cannot prematurely end that writer. An incomplete upload drain does not release a lease
   as though handover succeeded. Peer handoff stages and fsyncs required data
   before lease release and can inherit blocked source upload duty.
 - Snapshot pin insertion takes the GC advisory lock before checking retention,
   preventing collection from racing a successful pin. Root rekey terminates
   when the supplied previous root is already current. A failed secret-consumer
-  restart keeps its rollout claim while retrying, avoiding overlapping rolls.
+  restart keeps its rollout claim while retrying. Parent review pins that
+  claim without expiry before invoking systemd, so a long restart cannot
+  overlap another node's reload. The same node can retry and release it.
 - The macOS daemon entrypoint now selects the NFS frontend. Its private API
   and authenticated peer listeners use the same runner as Linux. A process
   lock and durable mount intents fence crash recovery. Per-VM proxies scope
@@ -106,3 +110,10 @@ Kernel NFS/FSEvents, a real Tart/Softnet boot, physical GPU/USB/KVM and a live
 S3 fleet remain unverified hardware/service gates. Contract tests do not replace
 those checks. No live cluster, main checkout, reference checkout or account was
 modified, and nothing was pushed or published.
+
+If a node permanently disappears during a consumer restart, verify its
+systemd restart jobs have ended before releasing its pinned reservation.
+On a control-plane node, an operator with root access can send
+`DELETE /v1/consumer-rollout` to `/run/anastro-secretd/secretd.sock`, with
+the owning node name as a JSON string. Claims acquired before a restart
+begins still expire after two minutes.

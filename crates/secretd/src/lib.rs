@@ -212,6 +212,7 @@ pub fn app(secretd: Arc<Secretd>) -> Router {
             "/v1/consumer-rollout",
             post(claim_rollout).delete(release_rollout),
         )
+        .route("/v1/consumer-rollout/pin", post(pin_rollout))
         .with_state(secretd)
 }
 
@@ -421,9 +422,17 @@ async fn claim_rollout(
     if node.is_empty() || node.len() > 200 {
         return Err(Error::new(StatusCode::BAD_REQUEST, "invalid node"));
     }
-    let claimed = sqlx::query("insert into secrets.consumer_rollout (node, expires_at) values ($1, now() + interval '2 minutes') on conflict (singleton) do update set node=excluded.node, expires_at=excluded.expires_at where secrets.consumer_rollout.expires_at < now() or secrets.consumer_rollout.node=excluded.node")
+    let claimed = sqlx::query("insert into secrets.consumer_rollout (node, expires_at) values ($1, now() + interval '2 minutes') on conflict (singleton) do update set node=excluded.node, expires_at=greatest(secrets.consumer_rollout.expires_at, excluded.expires_at) where secrets.consumer_rollout.expires_at < now() or secrets.consumer_rollout.node=excluded.node")
         .bind(node).execute(&mut *s.db.write().await?).await?.rows_affected() > 0;
     Ok(Json(claimed))
+}
+async fn pin_rollout(
+    State(s): State<Arc<Secretd>>,
+    Json(node): Json<String>,
+) -> Result<Json<bool>, Error> {
+    let pinned = sqlx::query("update secrets.consumer_rollout set expires_at='infinity'::timestamptz where node=$1 and expires_at>now()")
+        .bind(node).execute(&mut *s.db.write().await?).await?.rows_affected() > 0;
+    Ok(Json(pinned))
 }
 async fn release_rollout(
     State(s): State<Arc<Secretd>>,

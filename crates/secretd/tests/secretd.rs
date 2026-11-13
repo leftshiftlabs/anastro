@@ -244,5 +244,21 @@ async fn consumer_reload_is_serialized_across_nodes_and_recovers_after_expiry(po
         .execute(&pool)
         .await
         .unwrap();
+    assert!(!b.pin_consumer_rollout("node-b").await.unwrap());
     assert!(a.claim_consumer_rollout("node-a").await.unwrap());
+    assert!(a.pin_consumer_rollout("node-a").await.unwrap());
+    assert!(a.claim_consumer_rollout("node-a").await.unwrap());
+    let pinned: bool = sqlx::query_scalar(
+        "select expires_at='infinity'::timestamptz from secrets.consumer_rollout",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        pinned,
+        "retry must preserve the non-expiring restart reservation"
+    );
+    assert!(!b.claim_consumer_rollout("node-b").await.unwrap());
+    a.release_consumer_rollout("node-a").await.unwrap();
+    assert!(b.claim_consumer_rollout("node-b").await.unwrap());
 }
