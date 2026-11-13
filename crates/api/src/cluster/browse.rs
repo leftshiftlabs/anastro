@@ -329,7 +329,7 @@ async fn pin_snapshot(
     Path((id, fs_id)): Path<(Uuid, String)>,
     Json(req): Json<anastro_api_types::dwfs::UserPin>,
 ) -> Result<StatusCode, ApiError> {
-    if p.user().is_none() {
+    if p.user().is_none() || p.api_token().is_some() {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "pins belong to people",
@@ -362,7 +362,7 @@ async fn unpin_snapshot(
     Extension(p): Extension<Principal>,
     Path((id, fs_id)): Path<(Uuid, String)>,
 ) -> Result<StatusCode, ApiError> {
-    if p.user().is_none() {
+    if p.user().is_none() || p.api_token().is_some() {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "pins belong to people",
@@ -391,7 +391,7 @@ async fn list_snapshot_pins(
     Extension(p): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<anastro_api_types::dwfs::SnapshotPin>>, ApiError> {
-    if p.user().is_none() {
+    if p.user().is_none() || p.api_token().is_some() {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "pins belong to people",
@@ -421,7 +421,7 @@ async fn mount_snapshot(
     Path(id): Path<Uuid>,
     Json(req): Json<anastro_api_types::dwfs::MountSnapshot>,
 ) -> Result<StatusCode, ApiError> {
-    if p.user().is_none() {
+    if p.user().is_none() || p.api_token().is_some() {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "workstation mounts require a user device",

@@ -1364,6 +1364,7 @@ struct DeleteQuery {
     responses(
         (status = 200, body = DeletedThread),
         (status = 404, body = Problem),
+        (status = 409, description = "A machine requires workstation recovery", body = Problem),
         (status = 503, body = Problem),
     )
 )]

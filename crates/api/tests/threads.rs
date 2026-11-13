@@ -2883,3 +2883,121 @@ async fn workstation_conflict_preserves_the_thread_log_for_retry(pool: PgPool) {
     assert_eq!(deleted["destroyed"], json!([machine]));
     assert_eq!(api.calls("delete"), [json!(thread)]);
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn org_shredding_requires_its_owner_and_the_exact_confirmation(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (owner, user) = person(&pool, "owner").await;
+    let project = project(&pool, &[(user, "owner")]).await;
+    let org: Uuid = sqlx::query_scalar("select org_id from auth.projects where id=$1")
+        .bind(project)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let path = format!("/v1/fs/orgs/{org}/shred");
+    let confirmed = json!({"confirmation":format!("shred {org}")});
+    // Project owners cannot destroy their org's other projects.
+    assert_eq!(
+        api.call(Method::POST, &path, owner.clone(), Some(confirmed.clone()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("insert into auth.org_members(org_id,user_id,role) values($1,$2,'admin')")
+        .bind(org)
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        api.call(Method::POST, &path, owner.clone(), Some(confirmed))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("update auth.org_members set role='owner' where org_id=$1 and user_id=$2")
+        .bind(org)
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for confirmation in ["yes".to_owned(), format!("shred {}", Uuid::new_v4())] {
+        assert_eq!(
+            api.call(
+                Method::POST,
+                &path,
+                owner.clone(),
+                Some(json!({"confirmation":confirmation}))
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    // All refusals happen before calling keyd; no live org keys are touched.
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from keyd.org_keks where org_id=$1")
+            .bind(org)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn bearer_tokens_cannot_manage_human_pins_or_workstation_mounts(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (owner, user) = person(&pool, "owner").await;
+    let project = project(&pool, &[(user, "owner")]).await;
+    let (status, machine) = api
+        .call(
+            Method::POST,
+            "/v1/machines",
+            owner.clone(),
+            Some(json!({"project":project,"name":"human-storage"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{machine}");
+    let machine = machine["id"].as_str().unwrap();
+    let (status, token) = api
+        .call(
+            Method::POST,
+            "/v1/auth/tokens",
+            owner,
+            Some(json!({"name":"storage-test","ttl_seconds":3600})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{token}");
+    let who = Who::Token(token["token"].as_str().unwrap().to_owned());
+    for (method, suffix, body) in [
+        (Method::GET, "pins".to_owned(), None),
+        (Method::PUT, "pins/test".to_owned(), Some(json!({}))),
+        (Method::DELETE, "pins/test".to_owned(), None),
+        (
+            Method::POST,
+            "mount".to_owned(),
+            Some(json!({"snapshot":"test"})),
+        ),
+        (
+            Method::PUT,
+            "mount/writable".to_owned(),
+            Some(json!({"confirmation":format!("take over {machine}")})),
+        ),
+        (Method::DELETE, "mount/writable".to_owned(), None),
+    ] {
+        let (status, response) = api
+            .call(
+                method.clone(),
+                &format!("/v1/machines/{machine}/{suffix}"),
+                who.clone(),
+                body,
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{method} {suffix}: {response}"
+        );
+    }
+}

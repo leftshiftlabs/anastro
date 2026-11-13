@@ -11157,6 +11157,16 @@
               }
             }
           },
+          "409": {
+            "description": "A machine requires workstation recovery",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "503": {
             "content": {
               "application/json": {

@@ -1210,6 +1210,7 @@ forbid (
     Action::"unlink_oidc_identity",
     Action::"create_invite",
     Action::"create_recovery_link",
+    Action::"fs_org_shred",
     Action::"reveal_cluster_secret"
   ],
   resource
@@ -1247,6 +1248,24 @@ forbid (
     Action::"finish_passkey_reauth",
     Action::"start_oidc_link",
     Action::"start_oidc_reauth"
+  ],
+  resource
+)
+when { context.auth_method == "api_token" };
+
+// Pins belong to people, and workstation mounts require their enrolled device.
+// Reject bearer tokens before extracting the transport's authenticated peer.
+@id("api-tokens-manage-no-human-storage")
+forbid (
+  principal,
+  action in [
+    Action::"pin_snapshot",
+    Action::"unpin_snapshot",
+    Action::"list_snapshot_pins",
+    Action::"mount_snapshot",
+    Action::"takeover_mount",
+    Action::"release_workstation_mount",
+    Action::"fs_org_shred"
   ],
   resource
 )

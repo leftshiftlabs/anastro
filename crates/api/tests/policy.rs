@@ -296,6 +296,68 @@ fn roles_stay_with_their_resource() {
 /// Sensitive actions need a recent strong sign-in; new credentials a recent
 /// one of any kind (§18.2). Devices prove themselves on every request.
 #[test]
+fn human_storage_actions_reject_api_tokens_and_shredding_requires_step_up() {
+    use anastro_api::auth::policy::{Freshness, Verdict};
+    use std::time::Duration;
+    let policies = Policies::from_spec_with_rules(&cluster_openapi(), CLUSTER_RULES).unwrap();
+    let alice = user(None);
+    let machine = resource(Kind::Machine, true);
+    let owner = Access {
+        org: Some("owner".into()),
+        project: None,
+        in_project: true,
+    };
+    let scope = Scope {
+        resource: &machine,
+        access: &owner,
+    };
+    let auth = |method: &str, age: u64| Freshness {
+        method: method.into(),
+        age: Duration::from_secs(age),
+        step_up: Duration::from_secs(300),
+    };
+    for operation in [
+        "pin_snapshot",
+        "unpin_snapshot",
+        "list_snapshot_pins",
+        "mount_snapshot",
+        "takeover_mount",
+        "release_workstation_mount",
+    ] {
+        assert_eq!(
+            policies.verdict(&alice, operation, Some(scope), &auth("device_key", 0)),
+            Verdict::Allow,
+            "{operation}"
+        );
+        assert_ne!(
+            policies.verdict(&alice, operation, Some(scope), &auth("api_token", 0)),
+            Verdict::Allow,
+            "{operation}"
+        );
+    }
+    let org = resource(Kind::Org, false);
+    let scope = Scope {
+        resource: &org,
+        access: &owner,
+    };
+    for (method, age, expected) in [
+        ("device_key", 0, Verdict::Allow),
+        ("passkey", 299, Verdict::Allow),
+        ("passkey", 300, Verdict::StepUp),
+        ("device_code", 0, Verdict::StepUp),
+    ] {
+        assert_eq!(
+            policies.verdict(&alice, "fs_org_shred", Some(scope), &auth(method, age)),
+            expected
+        );
+    }
+    assert_ne!(
+        policies.verdict(&alice, "fs_org_shred", Some(scope), &auth("api_token", 0)),
+        Verdict::Allow
+    );
+}
+
+#[test]
 fn sensitive_actions_need_fresh_auth() {
     use anastro_api::auth::policy::{Freshness, Verdict};
     use std::time::Duration;
