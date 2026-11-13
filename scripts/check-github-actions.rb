@@ -59,15 +59,28 @@ class RunCommandScanner
   UNSAFE_ERROR = "cannot safely interpret run command"
   CONTROL_PREFIXES = %w[! do elif else if then until while { }].freeze
   STATIC_ASSIGNMENT_BUILTINS = %w[declare export local readonly typeset].freeze
+  SHELL_EXECUTABLES = %w[
+    ash bash bash.exe cmd cmd.exe csh dash elvish fish ksh mksh nu oil osh
+    powershell powershell.exe pwsh pwsh.exe sh sh.exe tcsh xonsh yash zsh
+  ].freeze
   UNSUPPORTED_SHELL_FORMS = %w[alias builtin case coproc for function select source trap unalias .].freeze
   UNSUPPORTED_COMMAND_RUNNERS = %w[
     autoload busybox chroot chrt doas enable find hash ionice nice numactl
     parallel runuser setsid stdbuf su systemd-run taskset timeout toybox watch xargs
   ].freeze
-  SUDO_OPTIONS_WITH_ARGUMENTS = %w[
-    -C -D -R -T -a -c -g -h -p -r -t -u
-    --askpass --chdir --chroot --close-from --group --host --prompt
-    --role --type --user
+  SUDO_SHORT_OPTIONS_WITH_ARGUMENTS = %w[C D R T U a c g h p r t u].freeze
+  SUDO_SHORT_OPTIONS_WITHOUT_ARGUMENTS = %w[A B E H K P S b k n].freeze
+  SUDO_LONG_OPTIONS_WITH_ARGUMENTS = %w[
+    --chdir --chroot --close-from --command-timeout --group --host --other-user
+    --prompt --role --type --user
+  ].freeze
+  SUDO_LONG_OPTIONS_WITHOUT_ARGUMENTS = %w[
+    --askpass --background --bell --non-interactive --preserve-env
+    --preserve-groups --remove-timestamp --reset-timestamp --set-home --stdin
+  ].freeze
+  SUDO_UNSAFE_MODES = %w[--edit --login --shell].freeze
+  SUDO_TERMINAL_OPTIONS = %w[
+    --help --list --validate --version
   ].freeze
   DOCKER_OPTIONS_WITH_ARGUMENTS = %w[
     -H -c -l --config --context --host --log-level --tlscacert --tlscert --tlskey
@@ -400,11 +413,8 @@ class RunCommandScanner
       analyze_docker(words, values, index + 1, findings)
     when "eval"
       findings << "#{UNSAFE_ERROR}: eval constructs commands at runtime"
-    when "sh", "bash", "dash", "ksh", "zsh"
-      arguments = values[(index + 1)..] || []
-      if arguments.any? { |argument| shell_command_option?(argument) }
-        findings << "#{UNSAFE_ERROR}: shell -c constructs commands at runtime"
-      end
+    when *SHELL_EXECUTABLES
+      findings << "#{UNSAFE_ERROR}: shell execution from command text, a file, or standard input is outside the static command policy"
     end
   end
 
@@ -432,22 +442,15 @@ class RunCommandScanner
       when "env"
         index = skip_env_prefix(words, values, index + 1, findings)
       when "command"
-        index += 1
-        inspection = false
-        while index < words.length && values[index]&.start_with?("-")
-          inspection ||= %w[-v -V].include?(values[index])
-          index += 1
-        end
-        return if inspection
+        index = skip_command_prefix(values, index + 1, findings)
       when "sudo"
-        index = skip_options(values, index + 1, SUDO_OPTIONS_WITH_ARGUMENTS)
+        index = skip_sudo_prefix(values, index + 1, findings)
       when "exec"
-        index += 1
-        index += 2 if values[index] == "-a"
-        index += 1 while %w[-c -l --].include?(values[index])
-      when "nohup", "time"
-        index += 1
-        index += 1 while values[index]&.start_with?("-")
+        index = skip_exec_prefix(values, index + 1, findings)
+      when "nohup"
+        index = skip_nohup_prefix(values, index + 1, findings)
+      when "time"
+        index = skip_time_prefix(values, index + 1, findings)
       else
         return index
       end
@@ -460,25 +463,214 @@ class RunCommandScanner
   def skip_env_prefix(words, values, index, findings)
     while index < words.length
       value = values[index]
-      return index unless value
+      return reject_wrapper(findings, "env", "has a dynamic or malformed option") unless value
       return index + 1 if value == "--"
-      if value == "-S" || value == "--split-string"
+      return index + 1 if value == "-"
+      if value == "-S" || value.start_with?("-S") || value == "--split-string"
         findings << "#{UNSAFE_ERROR}: env split-string constructs arguments at runtime"
         return
       end
       if value.start_with?("--split-string=")
         findings << "#{UNSAFE_ERROR}: env split-string constructs arguments at runtime"
         return
-      end
-      if %w[-u -C --unset --chdir].include?(value)
-        index += 2
-      elsif value.start_with?("-") || assignment?(value)
+      elsif %w[--ignore-environment --null --debug].include?(value)
+        index += 1
+      elsif %w[--unset --chdir --argv0].include?(value)
+        index = require_option_argument(values, index, "env", value, findings)
+      elsif /\A--(?:unset|chdir|argv0)=/.match?(value)
+        index += 1
+      elsif value.start_with?("--")
+        return reject_wrapper(findings, "env", "uses unsupported option #{value.inspect}")
+      elsif value.start_with?("-")
+        index = skip_env_short_options(values, index, findings)
+      elsif assignment?(value)
         index += 1
       else
         return index
       end
+      return unless index
     end
     index
+  end
+
+  def skip_env_short_options(values, index, findings)
+    option = values[index]
+    characters = option[1..]
+    return index if characters.empty?
+
+    characters.each_char.with_index do |character, offset|
+      if %w[i 0 v].include?(character)
+        next
+      elsif %w[u C a].include?(character)
+        return index + 1 if offset + 1 < characters.length
+
+        return require_option_argument(values, index, "env", "-#{character}", findings)
+      else
+        return reject_wrapper(findings, "env", "uses unsupported option -#{character}")
+      end
+    end
+    index + 1
+  end
+
+  def skip_command_prefix(values, index, findings)
+    inspection = false
+    while index < values.length
+      value = values[index]
+      return reject_wrapper(findings, "command", "has a dynamic or malformed option") unless value
+      return inspection ? nil : index + 1 if value == "--"
+      return inspection ? nil : index unless value.start_with?("-") && value != "-"
+
+      value[1..].each_char do |character|
+        unless %w[p v V].include?(character)
+          return reject_wrapper(findings, "command", "uses unsupported option -#{character}")
+        end
+        inspection = true if %w[v V].include?(character)
+      end
+      index += 1
+    end
+    index
+  end
+
+  def skip_sudo_prefix(values, index, findings)
+    while index < values.length
+      value = values[index]
+      return reject_wrapper(findings, "sudo", "has a dynamic or malformed option") unless value
+      return index + 1 if value == "--"
+      return index unless value.start_with?("-") && value != "-"
+
+      if value.start_with?("--")
+        name = value.split("=", 2).first
+        if SUDO_UNSAFE_MODES.include?(name)
+          return reject_wrapper(findings, "sudo", "mode #{name} invokes or selects commands outside the static policy")
+        end
+        return if SUDO_TERMINAL_OPTIONS.include?(name)
+        if SUDO_LONG_OPTIONS_WITH_ARGUMENTS.include?(name)
+          index = value.include?("=") ? index + 1 : require_option_argument(values, index, "sudo", name, findings)
+        elsif SUDO_LONG_OPTIONS_WITHOUT_ARGUMENTS.include?(name) || value.start_with?("--preserve-env=")
+          index += 1
+        else
+          return reject_wrapper(findings, "sudo", "uses unsupported option #{value.inspect}")
+        end
+      else
+        index = skip_sudo_short_options(values, index, findings)
+      end
+      return unless index
+    end
+    index
+  end
+
+  def skip_sudo_short_options(values, index, findings)
+    option = values[index]
+    characters = option[1..]
+    return index if characters.empty?
+
+    characters.each_char.with_index do |character, offset|
+      if %w[e i s].include?(character)
+        return reject_wrapper(findings, "sudo", "mode -#{character} invokes or selects commands outside the static policy")
+      end
+      return if %w[l V v].include?(character)
+      if SUDO_SHORT_OPTIONS_WITHOUT_ARGUMENTS.include?(character)
+        next
+      elsif SUDO_SHORT_OPTIONS_WITH_ARGUMENTS.include?(character)
+        return index + 1 if offset + 1 < characters.length
+
+        return require_option_argument(values, index, "sudo", "-#{character}", findings)
+      else
+        return reject_wrapper(findings, "sudo", "uses unsupported option -#{character}")
+      end
+    end
+    index + 1
+  end
+
+  def skip_exec_prefix(values, index, findings)
+    while index < values.length
+      value = values[index]
+      return reject_wrapper(findings, "exec", "has a dynamic or malformed option") unless value
+      return index + 1 if value == "--"
+      return index unless value.start_with?("-") && value != "-"
+
+      characters = value[1..]
+      characters.each_char.with_index do |character, offset|
+        if %w[c l].include?(character)
+          next
+        elsif character == "a"
+          return index + 1 if offset + 1 < characters.length
+
+          return require_option_argument(values, index, "exec", "-a", findings)
+        else
+          return reject_wrapper(findings, "exec", "uses unsupported option -#{character}")
+        end
+      end
+      index += 1
+    end
+    index
+  end
+
+  def skip_nohup_prefix(values, index, findings)
+    value = values[index]
+    return index unless value
+    return index + 1 if value == "--"
+    return if %w[--help --version].include?(value)
+    return index unless value.start_with?("-") && value != "-"
+
+    reject_wrapper(findings, "nohup", "uses unsupported option #{value.inspect}")
+  end
+
+  def skip_time_prefix(values, index, findings)
+    while index < values.length
+      value = values[index]
+      return reject_wrapper(findings, "time", "has a dynamic or malformed option") unless value
+      return index + 1 if value == "--"
+      return index unless value.start_with?("-") && value != "-"
+
+      if value.start_with?("--")
+        name = value.split("=", 2).first
+        return if %w[--help --version].include?(name)
+        if %w[--output --format].include?(name)
+          index = value.include?("=") ? index + 1 : require_option_argument(values, index, "time", name, findings)
+        elsif %w[--append --portability --quiet --verbose].include?(name)
+          index += 1
+        else
+          return reject_wrapper(findings, "time", "uses unsupported option #{value.inspect}")
+        end
+      else
+        index = skip_time_short_options(values, index, findings)
+      end
+      return unless index
+    end
+    index
+  end
+
+  def skip_time_short_options(values, index, findings)
+    option = values[index]
+    characters = option[1..]
+    return index if characters.empty?
+
+    characters.each_char.with_index do |character, offset|
+      return if character == "V"
+      if %w[a p q v].include?(character)
+        next
+      elsif %w[f o].include?(character)
+        return index + 1 if offset + 1 < characters.length
+
+        return require_option_argument(values, index, "time", "-#{character}", findings)
+      else
+        return reject_wrapper(findings, "time", "uses unsupported option -#{character}")
+      end
+    end
+    index + 1
+  end
+
+  def require_option_argument(values, index, wrapper, option, findings)
+    if index + 1 >= values.length
+      return reject_wrapper(findings, wrapper, "option #{option} is missing its argument")
+    end
+    index + 2
+  end
+
+  def reject_wrapper(findings, wrapper, reason)
+    findings << "#{UNSAFE_ERROR}: #{wrapper} #{reason}"
+    nil
   end
 
   def skip_options(values, index, options_with_arguments)
@@ -532,9 +724,6 @@ class RunCommandScanner
     value.split("/").last
   end
 
-  def shell_command_option?(argument)
-    argument == "--command" || /\A-[^-]*c/.match?(argument)
-  end
 end
 
 class WorkflowSecurityChecker

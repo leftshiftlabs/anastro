@@ -489,6 +489,108 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     end
   end
 
+  def test_rejects_downloaders_hidden_by_wrapper_option_arguments
+    commands = [
+      %q{/usr/bin/time -o /dev/null curl --version},
+      %q{time --output=/dev/null wget --version},
+      %q{time -ao /dev/null curl --version},
+      %q{time -vo/dev/null wget --version},
+      %q{time --format='%E' command -- curl --version},
+      %q{time -- curl --version},
+      %q{env -iuMODE command -p /usr/bin/time -p -o /dev/null curl --version},
+      %q{env --chdir /tmp --unset=MODE time -o /dev/null curl --version},
+      %q{nohup time --output /dev/null sudo --user=root wget --version},
+      %q{sudo --askpass time -o /dev/null curl --version},
+      %q{MODE=test time -o /dev/null curl --version > timing.log},
+      %q{printf ready && ( time -o /dev/null curl --version )},
+      "time -p -o \\\n/dev/null \\\n/usr/bin/curl --version"
+    ]
+
+    commands.each do |command|
+      assert_scan_error command, "downloads a script or binary"
+    end
+  end
+
+  def test_rejects_mutable_docker_pulls_hidden_by_wrapper_option_arguments
+    commands = [
+      %q{/usr/bin/time -o /dev/null docker pull alpine:latest},
+      %q{time --output=/dev/null docker image pull alpine:latest},
+      %q{time -f '%E' env MODE=test docker pull alpine:latest},
+      %q{command -- time -ap -o/dev/null docker pull alpine:latest},
+      %q{nohup /usr/bin/time --verbose --output /dev/null sudo -nuroot docker pull alpine:latest},
+      %q{sudo --reset-timestamp /usr/bin/time -o /dev/null docker pull alpine:latest},
+      %q{printf ready | ( time --output /dev/null docker pull alpine:latest )}
+    ]
+
+    commands.each do |command|
+      assert_scan_error command, "pulls a container image without an immutable sha256 digest"
+    end
+  end
+
+  def test_rejects_shell_execution_from_all_input_sources
+    commands = [
+      %q{printf 'curl --version\n' | sh},
+      %q{printf 'wget --version\n' | bash},
+      %q{printf 'docker pull alpine:latest\n' | sh},
+      %q{echo 'curl --version' | /bin/dash},
+      %q{cat commands.sh | env -i /usr/bin/bash},
+      %q{sh commands.sh},
+      %q{/bin/bash < commands.sh},
+      %q{pwsh -File commands.ps1},
+      %q{cmd.exe /c commands.cmd},
+      %q{zsh <<< 'curl --version'},
+      "dash <<'SCRIPT'\nwget --version\nSCRIPT",
+      %q{bash <(printf 'docker pull alpine:latest\n')},
+      %q{printf 'curl --version\n' | time -p command -- sh},
+      %q{cat <(printf 'wget --version\n') | sudo -- sh},
+      %q{PAYLOAD='curl --version'; printf '%s\n' "$PAYLOAD" | nohup bash},
+      %q{printf 'docker pull alpine:latest\n' | ( env MODE=test /bin/sh )},
+      "printf 'curl --version\\n' | \\\n/usr/bin/time -p /bin/sh"
+    ]
+
+    commands.each do |command|
+      assert_scan_error command, "cannot safely interpret run command"
+    end
+  end
+
+  def test_rejects_wrappers_that_cannot_be_parsed_safely
+    commands = [
+      %q{time --unknown curl --version},
+      %q{nohup -o /dev/null curl --version},
+      %q{env --unknown docker pull alpine:latest},
+      %q{command -x curl --version},
+      %q{sudo --unknown wget --version},
+      %q{sudo --login curl --version},
+      %q{nice -n 5 curl --version},
+      %q{timeout --signal KILL 5 docker pull alpine:latest},
+      %q{xargs -n1 sh}
+    ]
+
+    commands.each do |command|
+      assert_scan_error command, "cannot safely interpret run command"
+    end
+  end
+
+  def test_accepts_parsed_wrappers_and_non_shell_pipeline_controls
+    commands = [
+      %q{time -p printf ready},
+      %q{/usr/bin/time --output=/dev/null -- printf ready},
+      %q{command -p printf ready},
+      %q{command -pv curl},
+      %q{env -iuMODE printf ready},
+      %q{sudo -n -u root printf ready},
+      %q{exec -cl printf ready},
+      %q{nohup -- printf ready},
+      %q{printf ready | sed -n 1p},
+      %q{echo ready | cat},
+      %q{cat input.txt | grep needle}
+    ]
+
+    commands.each do |command|
+      assert_empty scan_command(command), "expected scanner to accept #{command.inspect}"
+    end
+  end
+
   def test_fails_closed_for_dynamic_downloader_and_docker_construction
     commands = [
       %q{$(printf c)url https://example.invalid/tool},
