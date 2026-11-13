@@ -315,7 +315,11 @@ async fn authorize(
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(|v| {
+            v.split_once(' ')
+                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+                .map(|(_, token)| token)
+        })
         // Anthropic SDKs send a thread's token as `x-api-key` (§17.4).
         .or_else(|| {
             req.headers()
@@ -340,6 +344,27 @@ async fn authorize(
     } else {
         authenticate(gate, bearer, peer, cookie).await?
     };
+    if let Some(t) = principal.api_token()
+        && req
+            .extensions()
+            .get::<crate::mcp_server::McpDispatch>()
+            .is_none()
+        && let Identities::Db(db) = &gate.identities
+    {
+        let mut conn = db.read().await?;
+        let mcp: bool = sqlx::query_scalar(
+            "select exists(select from auth.mcp_access_tokens where token_id=$1)",
+        )
+        .bind(t.id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if mcp {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "this OAuth token is only for the MCP resource",
+            ));
+        }
+    }
     let public = op.roles.iter().any(|r| r == policy::PUBLIC);
     if principal == Principal::Anonymous && !public {
         tracing::info!(operation = op.id, "denied anonymous");

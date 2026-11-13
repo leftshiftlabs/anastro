@@ -40,6 +40,7 @@ const DEFAULT_DISK: u64 = 20 * GIB;
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(create_machine, list_machines))
+        .routes(routes!(list_project_machines))
         .routes(routes!(get_machine, destroy_machine))
         .routes(routes!(spin_down_machine))
         .routes(routes!(resume_machine))
@@ -274,6 +275,7 @@ async fn fork_source(
     tag = "machines",
     operation_id = "create_machine",
     extensions(
+        ("x-mcp" = json!(true)),
         ("x-roles" = json!(["project:editor", "thread"])),
         ("x-resource" = json!({ "kind": "project", "body": "project" })),
     ),
@@ -460,6 +462,7 @@ async fn list_machines(
     tag = "machines",
     operation_id = "get_machine",
     extensions(
+        ("x-mcp" = json!(true)),
         ("x-roles" = json!(["project:viewer", "thread"])),
         ("x-resource" = json!({ "kind": "machine", "path": "id" })),
     ),
@@ -1065,4 +1068,18 @@ mod tests {
             assert!(!valid_name(bad), "{bad}");
         }
     }
+}
+
+/// List machines in one project, for clients with project-limited credentials.
+#[utoipa::path(get,path="/v1/projects/{project}/machines",tag="machines",operation_id="list_project_machines",
+    extensions(("x-mcp"=json!(true)),("x-roles"=json!(["project:viewer"])),("x-resource"=json!({"kind":"project","path":"project"}))),
+    params(("project"=Uuid,Path),MachineQuery),responses((status=200,body=Vec<Machine>)))]
+async fn list_project_machines(
+    state: State<AppState>,
+    principal: Extension<Principal>,
+    Path(project): Path<Uuid>,
+    Query(mut q): Query<MachineQuery>,
+) -> Result<Json<Vec<Machine>>, ApiError> {
+    q.project = Some(project);
+    list_machines(state, principal, Query(q)).await
 }

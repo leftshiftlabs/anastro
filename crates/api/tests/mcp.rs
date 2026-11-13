@@ -100,6 +100,13 @@ impl Cluster {
         }
         let state = AppState {
             db: Some(db.clone()),
+            inference: Some(Arc::new(
+                anastro_api::cluster::inference::Inference::new(
+                    anastro_inference::Kek::generate(),
+                    anastro_inference::Signer::generate(),
+                )
+                .with_http_base_urls(true),
+            )),
             integrations: Some(Arc::new(
                 Integrations::new(Kek::generate(PURPOSE)).with_mcp_http(),
             )),
@@ -753,5 +760,750 @@ async fn a_browser_finishes_the_authorization_it_started(pool: PgPool) {
     assert!(
         cookie(&headers, "anastro_mcp_oauth").is_some_and(|c| c == "anastro_mcp_oauth="),
         "the binding is dropped"
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn edits_preserve_identity_and_scope_and_per_user_headers(pool: PgPool) {
+    let c = Cluster::new(pool).await;
+    let fake = FakeMcp::start(Auth::Header("Bearer alice-key".into())).await;
+    let s = c
+        .ok(
+            Method::POST,
+            &format!("/v1/orgs/{}/mcp-servers", c.org),
+            c.alice,
+            Some(json!({"name":"private","url":fake.mcp_url(),"auth":"user_header"})),
+        )
+        .await;
+    let id = s["id"].as_str().unwrap();
+    assert_eq!(s["status"], "not_connected");
+    let endpoint = format!("/v1/mcp-servers/{id}");
+    assert_eq!(
+        c.call(
+            Method::PATCH,
+            &endpoint,
+            c.bob.1,
+            Some(json!({"name":"stolen"}))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    c.ok(
+        Method::PUT,
+        &format!("{endpoint}/connection"),
+        c.bob.1,
+        Some(json!({"name":"Authorization","value":"Bearer alice-key"})),
+    )
+    .await;
+    let (_, token) = c.thread(c.project, c.bob.0).await;
+    let (thread, _) = c.thread(c.project, c.carol.0).await;
+    let own = c.ok(Method::GET, &endpoint, c.bob.1, None).await;
+    assert_eq!(own["status"], "connected");
+    assert_eq!(
+        c.ok(Method::GET, &endpoint, c.carol.1, None).await["status"],
+        "not_connected"
+    );
+    let renamed = c
+        .ok(
+            Method::PATCH,
+            &endpoint,
+            c.alice,
+            Some(json!({"name":"renamed","projects":[c.project]})),
+        )
+        .await;
+    assert_eq!(renamed["id"], s["id"]);
+    assert_eq!(renamed["created_at"], s["created_at"]);
+    assert_eq!(
+        c.ok(Method::GET, &endpoint, c.bob.1, None).await["status"],
+        "connected"
+    );
+    let (status, _) = c
+        .as_thread(
+            Method::PUT,
+            &format!("{endpoint}/connection"),
+            &token,
+            Some(json!({"name":"Authorization","value":"x"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let status = c
+        .ok(
+            Method::GET,
+            &format!("/v1/threads/{thread}/mcp/status"),
+            c.carol.1,
+            None,
+        )
+        .await;
+    assert_eq!(status[0]["name"], "renamed");
+    assert_eq!(status[0]["status"], "not_connected");
+    let encrypted: Vec<u8> = sqlx::query_scalar(
+        "select ciphertext from integrations.mcp_connections where server_id=$1",
+    )
+    .bind(Uuid::parse_str(id).unwrap())
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    assert!(!String::from_utf8_lossy(&encrypted).contains("alice-key"));
+}
+
+impl Cluster {
+    async fn form(&self, path: &str, values: &[(&str, &str)]) -> (StatusCode, Value) {
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(values.iter().copied())
+            .finish();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header("host", HOST)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap();
+        let res = self.api.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn inbound_mcp_oauth_pkce_scopes_tenancy_and_revocation(pool: PgPool) {
+    let c = Cluster::new(pool).await;
+    let rpc = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}});
+    let (status, headers, _) = c
+        .send(
+            Method::POST,
+            "/mcp",
+            Call {
+                body: Some(rpc.clone()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(
+        headers["www-authenticate"]
+            .to_str()
+            .unwrap()
+            .contains("oauth-protected-resource")
+    );
+    let (status,_,client)=c.send(Method::POST,"/v1/mcp/register",Call{body:Some(json!({"client_name":"editor","redirect_uris":["http://localhost:9999/callback"]})),..Default::default()}).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let client_id = client["client_id"].as_str().unwrap();
+    let verifier = "v".repeat(43);
+    let challenge = anastro_integrations::mcp::oauth::challenge(&verifier);
+    let path = format!(
+        "/v1/mcp/authorize?client_id={client_id}&redirect_uri=http%3A%2F%2Flocalhost%3A9999%2Fcallback&response_type=code&code_challenge_method=S256&code_challenge={challenge}&resource=http%3A%2F%2F{HOST}%2Fmcp&scope=get_project&state=client-state"
+    );
+    let (status, headers, _) = c.send(Method::GET, &path, Call::default()).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let id = headers["location"]
+        .to_str()
+        .unwrap()
+        .split("request=")
+        .nth(1)
+        .unwrap();
+    let back = c
+        .ok(
+            Method::POST,
+            &format!("/v1/mcp/consent/{id}"),
+            c.bob.1,
+            Some(json!({"approve":true,"projects":[c.project],"scopes":["get_project"]})),
+        )
+        .await;
+    let back = url::Url::parse(back["redirect_uri"].as_str().unwrap()).unwrap();
+    let query: std::collections::HashMap<_, _> = back.query_pairs().into_owned().collect();
+    assert_eq!(query["state"], "client-state");
+    assert_eq!(
+        c.call(
+            Method::POST,
+            &format!("/v1/mcp/consent/{id}"),
+            c.bob.1,
+            Some(json!({"approve":true,"projects":[c.project],"scopes":["get_project"]}))
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let fields = [
+        ("grant_type", "authorization_code"),
+        ("client_id", client_id),
+        ("code", query["code"].as_str()),
+        ("redirect_uri", "http://localhost:9999/callback"),
+        ("resource", &format!("http://{HOST}/mcp")),
+        ("code_verifier", verifier.as_str()),
+    ];
+    let (status, issued) = c.form("/v1/mcp/token", &fields).await;
+    assert_eq!(status, StatusCode::OK, "{issued}");
+    assert_eq!(
+        c.form("/v1/mcp/token", &fields).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    // A wrong PKCE proof consumes the code and can never mint a token on retry.
+    let (_, headers, _) = c.send(Method::GET, &path, Call::default()).await;
+    let request = headers["location"]
+        .to_str()
+        .unwrap()
+        .split("request=")
+        .nth(1)
+        .unwrap();
+    let back = c
+        .ok(
+            Method::POST,
+            &format!("/v1/mcp/consent/{request}"),
+            c.bob.1,
+            Some(json!({"approve":true,"projects":[c.project],"scopes":["get_project"]})),
+        )
+        .await;
+    let callback = url::Url::parse(back["redirect_uri"].as_str().unwrap()).unwrap();
+    let bad_code = callback
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+    let mut bad_fields = fields;
+    bad_fields[2] = ("code", &bad_code);
+    let wrong = "w".repeat(43);
+    bad_fields[5] = ("code_verifier", &wrong);
+    assert_eq!(
+        c.form("/v1/mcp/token", &bad_fields).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    bad_fields[5] = ("code_verifier", &verifier);
+    assert_eq!(
+        c.form("/v1/mcp/token", &bad_fields).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let bearer = issued["access_token"].as_str().unwrap();
+    let (status, _, init) = c
+        .send(
+            Method::POST,
+            "/mcp",
+            Call {
+                body: Some(rpc),
+                bearer: Some(bearer),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(init["result"]["serverInfo"]["name"], "anastro");
+    let call = |project| json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_project","arguments":{"project":project}}});
+    let (_, _, result) = c
+        .send(
+            Method::POST,
+            "/mcp",
+            Call {
+                body: Some(call(c.project)),
+                bearer: Some(bearer),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    let (_, _, result) = c
+        .send(
+            Method::POST,
+            "/mcp",
+            Call {
+                body: Some(call(c.other_project)),
+                bearer: Some(bearer),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(result["result"]["isError"], true, "{result}");
+    let (_, _, tools) = c
+        .send(
+            Method::POST,
+            "/mcp",
+            Call {
+                body: Some(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"})),
+                bearer: Some(bearer),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 1);
+    // A resource-bound MCP token cannot be used directly at REST endpoints.
+    assert_eq!(
+        c.send(
+            Method::GET,
+            &format!("/v1/projects/{}", c.project),
+            Call {
+                bearer: Some(bearer),
+                ..Default::default()
+            }
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("delete from auth.project_members where user_id=$1")
+        .bind(c.bob.0)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let (_, _, result) = c
+        .send(
+            Method::POST,
+            "/mcp",
+            Call {
+                body: Some(call(c.project)),
+                bearer: Some(bearer),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        result["result"]["isError"], true,
+        "membership is rechecked: {result}"
+    );
+    sqlx::query("delete from auth.api_tokens where user_id=$1")
+        .bind(c.bob.0)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        c.send(
+            Method::POST,
+            "/mcp",
+            Call {
+                body: Some(json!({"jsonrpc":"2.0","id":1,"method":"ping"})),
+                bearer: Some(bearer),
+                ..Default::default()
+            }
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn resources_prompts_and_remote_elicitation_keep_the_person_boundary(pool: PgPool) {
+    let c = Cluster::new(pool).await;
+    let fake = FakeMcp::start(Auth::None).await;
+    let s = c
+        .ok(
+            Method::POST,
+            &format!("/v1/orgs/{}/mcp-servers", c.org),
+            c.alice,
+            Some(json!({"name":"reference","url":fake.mcp_url(),"projects":[c.project]})),
+        )
+        .await;
+    let server = s["id"].as_str().unwrap();
+    let (thread, token) = c.thread(c.project, c.bob.0).await;
+    let path = format!("/v1/threads/{thread}/mcp/request");
+    for (method, params, field) in [
+        ("resources/list", json!({}), "resources"),
+        ("resources/templates/list", json!({}), "resourceTemplates"),
+        ("resources/read", json!({"uri":"fake://notice"}), "contents"),
+        ("prompts/list", json!({}), "prompts"),
+        (
+            "prompts/get",
+            json!({"name":"greet","arguments":{"name":"Alice"}}),
+            "messages",
+        ),
+    ] {
+        let (status, result) = c
+            .as_thread(
+                Method::POST,
+                &path,
+                &token,
+                Some(json!({"server":"reference","method":method,"params":params})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert!(result[field].is_array(), "{result}");
+    }
+    assert_eq!(
+        c.as_thread(
+            Method::POST,
+            &path,
+            &token,
+            Some(json!({"server":"reference","method":"sampling/createMessage","params":{}}))
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (foreign, foreign_token) = c.thread(c.other_project, c.bob.0).await;
+    assert_eq!(
+        c.as_thread(
+            Method::POST,
+            &format!("/v1/threads/{foreign}/mcp/request"),
+            &foreign_token,
+            Some(json!({"server":"reference","method":"resources/list"}))
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    fake.state.lock().unwrap().server_request = Some((
+        "elicitation/create".into(),
+        json!({"message":"Your preferred label","requestedSchema":{"type":"object","properties":{"label":{"type":"string"}},"required":["label"]}}),
+    ));
+    let api = c.api.clone();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/v1/threads/{thread}/mcp/call"))
+        .header("host", HOST)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from(
+            json!({"server":"reference","tool":"echo","arguments":{"text":"finished"}}).to_string(),
+        ))
+        .unwrap();
+    let call = tokio::spawn(async move { api.oneshot(req).await.unwrap() });
+    let pending = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let v = c
+                .ok(
+                    Method::GET,
+                    &format!("/v1/threads/{thread}/mcp/interactions"),
+                    c.bob.1,
+                    None,
+                )
+                .await;
+            if let Some(row) = v.as_array().and_then(|a| a.first()) {
+                break row.clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!call.is_finished(), "remote tool waits for the person");
+    assert_eq!(pending["server"], "reference");
+    let interaction = pending["id"].as_str().unwrap();
+    let reply = format!("/v1/threads/{thread}/mcp/interactions/{interaction}");
+    assert_eq!(
+        c.as_thread(
+            Method::POST,
+            &reply,
+            &token,
+            Some(json!({"action":"accept","content":{"label":"agent"}}))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        c.call(
+            Method::POST,
+            &reply,
+            c.carol.1,
+            Some(json!({"action":"accept","content":{"label":"another person"}}))
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        c.call(
+            Method::POST,
+            &reply,
+            c.bob.1,
+            Some(json!({"action":"accept","content":{}}))
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    c.ok(
+        Method::POST,
+        &reply,
+        c.bob.1,
+        Some(json!({"action":"accept","content":{"label":"person chose"}})),
+    )
+    .await;
+    let res = tokio::time::timeout(std::time::Duration::from_secs(3), call)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        fake.state.lock().unwrap().replies[0]["result"]["content"]["label"],
+        "person chose"
+    );
+    assert_eq!(
+        c.call(
+            Method::POST,
+            &reply,
+            c.bob.1,
+            Some(json!({"action":"cancel"}))
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    // A tool-list notification in a response invalidates apid's cached catalog.
+    fake.state.lock().unwrap().server_request = None;
+    c.ok(
+        Method::GET,
+        &format!("/v1/mcp-servers/{server}/tools"),
+        c.bob.1,
+        None,
+    )
+    .await;
+    let before = fake.state.lock().unwrap().lists;
+    fake.state.lock().unwrap().notify_tools = true;
+    c.as_thread(
+        Method::POST,
+        &format!("/v1/threads/{thread}/mcp/call"),
+        &token,
+        Some(json!({"server":"reference","tool":"echo","arguments":{"text":"again"}})),
+    )
+    .await;
+    c.ok(
+        Method::GET,
+        &format!("/v1/mcp-servers/{server}/tools"),
+        c.bob.1,
+        None,
+    )
+    .await;
+    assert!(fake.state.lock().unwrap().lists > before);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn sampling_requires_prompt_consent_and_output_review_and_records_usage(pool: PgPool) {
+    use axum::{
+        Json,
+        routing::{get, post},
+    };
+    use std::sync::Mutex;
+    let c = Cluster::new(pool).await;
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured = requests.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let provider=Router::new().route("/v1/models",get(||async{Json(json!({"data":[{"id":"sample-test","object":"model"}]}))})).route("/v1/chat/completions",post(move |Json(body):Json<Value>|{let captured=captured.clone();async move{
+        captured.lock().unwrap().push(body);
+        Json(json!({"id":"sample-1","model":"sample-test","choices":[{"message":{"role":"assistant","content":"Model response"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}))
+    }}));
+    tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+    c.ok(Method::POST,"/v1/inference/accounts",c.alice,Some(json!({"org":c.org,"kind":"openai-api-key","label":"Local fake","api_key":"fake-key","base_url":format!("http://{addr}/v1")}))).await;
+    // Linking may probe the provider; consent below must precede a generation.
+    requests.lock().unwrap().clear();
+    let fake = FakeMcp::start(Auth::None).await;
+    c.ok(
+        Method::POST,
+        &format!("/v1/orgs/{}/mcp-servers", c.org),
+        c.alice,
+        Some(json!({"name":"sample","url":fake.mcp_url()})),
+    )
+    .await;
+    fake.state.lock().unwrap().server_request = Some((
+        "sampling/createMessage".into(),
+        json!({"messages":[{"role":"user","content":{"type":"text","text":"Original prompt"}}],"systemPrompt":"External system prompt","maxTokens":12,"includeContext":"none"}),
+    ));
+    let (thread, token) = c.thread(c.project, c.bob.0).await;
+    let api = c.api.clone();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/v1/threads/{thread}/mcp/call"))
+        .header("host", HOST)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from(
+            json!({"server":"sample","tool":"echo","arguments":{"text":"done"}}).to_string(),
+        ))
+        .unwrap();
+    let call = tokio::spawn(async move { api.oneshot(req).await.unwrap() });
+    let c_ref = &c;
+    let interaction = move |method: &'static str| async move {
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            loop {
+                let pending = c_ref
+                    .ok(
+                        Method::GET,
+                        &format!("/v1/threads/{thread}/mcp/interactions"),
+                        c_ref.bob.1,
+                        None,
+                    )
+                    .await;
+                if let Some(row) = pending
+                    .as_array()
+                    .and_then(|list| list.iter().find(|r| r["method"] == method))
+                {
+                    break row.clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let prompt = interaction("sampling/createMessage").await;
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "no generation before consent"
+    );
+    assert!(!call.is_finished());
+    c.ok(Method::POST,&format!("/v1/threads/{thread}/mcp/interactions/{}",prompt["id"].as_str().unwrap()),c.bob.1,Some(json!({"action":"accept","content":{"messages":[{"role":"user","content":{"type":"text","text":"Edited prompt"}}],"systemPrompt":"Reviewed system","maxTokens":10,"includeContext":"none"}}))).await;
+    let review = interaction("sampling/review").await;
+    assert_eq!(review["params"]["model"], "sample-test");
+    assert_eq!(review["params"]["content"]["text"], "Model response");
+    assert!(!call.is_finished());
+    assert!(fake.state.lock().unwrap().replies.is_empty());
+    let sent = requests.lock().unwrap()[0].clone();
+    assert_eq!(sent["max_tokens"], 10);
+    assert_eq!(sent["messages"][0]["content"], "Reviewed system");
+    assert!(sent.to_string().contains("Edited prompt"));
+    assert!(!sent.to_string().contains("Original prompt"));
+    c.ok(
+        Method::POST,
+        &format!(
+            "/v1/threads/{thread}/mcp/interactions/{}",
+            review["id"].as_str().unwrap()
+        ),
+        c.bob.1,
+        Some(json!({"action":"accept","content":"Reviewed response"})),
+    )
+    .await;
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(4), call)
+            .await
+            .unwrap()
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fake.state.lock().unwrap().replies[0]["result"]["content"]["text"],
+        "Reviewed response"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let count: i64 = sqlx::query_scalar(
+                "select count(*) from inference.usage where thread_id=$1 and user_id=$2",
+            )
+            .bind(thread)
+            .bind(c.bob.0)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+            if count > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn removing_or_replacing_a_server_revokes_grants_and_invalidates_pending_oauth(pool: PgPool) {
+    let c = Cluster::new(pool).await;
+    for remove in [false, true] {
+        let fake = FakeMcp::start(Auth::OAuth).await;
+        let s = c
+            .ok(
+                Method::POST,
+                &format!("/v1/orgs/{}/mcp-servers", c.org),
+                c.alice,
+                Some(json!({"name":if remove{"removed"}else{"replaced"},"url":fake.mcp_url()})),
+            )
+            .await;
+        let id = s["id"].as_str().unwrap();
+        let path = format!("/v1/mcp-servers/{id}");
+        let auth = c
+            .ok(
+                Method::POST,
+                &format!("{path}/connect"),
+                c.bob.1,
+                Some(json!({})),
+            )
+            .await;
+        let back = authorize(auth["authorization_url"].as_str().unwrap()).await;
+        let (_, headers, _) = c.send(Method::GET, &back, Call::default()).await;
+        assert!(location(&headers).contains("mcp_connected="));
+        let old = anastro_db::mcp::server(&c.db, Uuid::parse_str(id).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let connection = anastro_db::mcp::connection(&c.db, old.id, c.bob.0)
+            .await
+            .unwrap()
+            .unwrap();
+        let auth = c
+            .ok(
+                Method::POST,
+                &format!("{path}/connect"),
+                c.carol.1,
+                Some(json!({})),
+            )
+            .await;
+        let pending = authorize(auth["authorization_url"].as_str().unwrap()).await;
+        if remove {
+            c.ok(Method::DELETE, &path, c.alice, None).await;
+        } else {
+            let replacement = FakeMcp::start(Auth::None).await;
+            c.ok(
+                Method::PATCH,
+                &path,
+                c.alice,
+                Some(json!({"url":replacement.mcp_url(),"auth":"none"})),
+            )
+            .await;
+        }
+        assert_eq!(fake.state.lock().unwrap().revoked.len(), 2);
+        assert!(fake.state.lock().unwrap().access.is_empty());
+        assert!(fake.state.lock().unwrap().refresh.is_empty());
+        assert!(
+            !anastro_db::mcp::save_connection(&c.db, &old, &connection)
+                .await
+                .unwrap(),
+            "a stale callback cannot restore a grant"
+        );
+        let (_, headers, _) = c.send(Method::GET, &pending, Call::default()).await;
+        assert!(location(&headers).contains("mcp_error="));
+        assert!(
+            anastro_db::mcp::connection(&c.db, old.id, c.bob.0)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn public_mcp_registration_uses_transport_source_admission(pool: PgPool) {
+    let c = Cluster::new(pool).await;
+    for n in 0..11 {
+        let (status,_,_)=c.send(Method::POST,"/v1/mcp/register",Call {body:Some(json!({"client_name":format!("client {n}"),"redirect_uris":["http://localhost/callback"]})),..Default::default()}).await;
+        assert_eq!(
+            status,
+            if n < 10 {
+                StatusCode::CREATED
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            }
+        );
+    }
+    let accepted: i64 = sqlx::query_scalar("select count(*) from auth.mcp_clients")
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+    assert_eq!(accepted, 10);
+    sqlx::query("update auth.mcp_public_admission set expires_at=now()-interval '1 second'")
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        c.send(
+            Method::POST,
+            "/v1/mcp/register",
+            Call {
+                body: Some(json!({"redirect_uris":["http://localhost/callback"]})),
+                ..Default::default()
+            }
+        )
+        .await
+        .0,
+        StatusCode::CREATED
     );
 }

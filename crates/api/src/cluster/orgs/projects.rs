@@ -156,7 +156,7 @@ async fn create_project(
     path = "/v1/projects/{project}",
     tag = "projects",
     operation_id = "get_project",
-    extensions(
+    extensions(("x-mcp" = json!(true)),
         ("x-roles" = json!(["project:viewer"])),
         ("x-resource" = json!({ "kind": "project", "path": "project" })),
     ),

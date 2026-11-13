@@ -11,6 +11,8 @@ pub mod oauth;
 pub mod reach;
 
 use std::error::Error as StdError;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +21,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use reach::{Blocked, Reach};
+
+/// Server requests are handled only inside the user interaction boundary supplied by the host.
+/// No handler means no sampling or elicitation capability is advertised.
+pub type RequestHandler =
+    Arc<dyn Fn(String, Value) -> Pin<Box<dyn Future<Output = Result<Value>> + Send>> + Send + Sync>;
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 const SESSION_HEADER: &str = "mcp-session-id";
@@ -143,6 +150,15 @@ impl McpClient {
     /// Initialize a session with the server at `url`, sending `auth` (a
     /// header name and value) with every request.
     pub async fn connect(&self, url: &str, auth: Option<(&str, &str)>) -> Result<Session> {
+        self.connect_with_handler(url, auth, None).await
+    }
+
+    pub async fn connect_with_handler(
+        &self,
+        url: &str,
+        auth: Option<(&str, &str)>,
+        handler: Option<RequestHandler>,
+    ) -> Result<Session> {
         self.reach
             .check_url(url)
             .map_err(|e| McpError::Unreachable(e.to_string()))?;
@@ -157,6 +173,7 @@ impl McpClient {
             })
             .transpose()?;
         let mut session = Session {
+            limits: self.limits,
             http: self.http.clone(),
             url: url.to_owned(),
             auth,
@@ -164,18 +181,71 @@ impl McpClient {
             version: None,
             next: 0,
             info: ServerInfo::default(),
-            limits: self.limits,
+            legacy: None,
+            handler,
+            tools_changed: false,
+            inbound: None,
+            background_changed: Arc::default(),
         };
-        let init = session
-            .request(
-                "initialize",
-                json!({
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": { "name": "anastro", "version": env!("CARGO_PKG_VERSION") },
-                }),
-            )
-            .await?;
+        let params = json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": if session.handler.is_some() { json!({"sampling": {}, "elicitation": {"form": {}}}) } else { json!({}) },
+            "clientInfo": { "name": "anastro", "version": env!("CARGO_PKG_VERSION") },
+        });
+        let init = match session.request("initialize", params.clone()).await {
+            Err(McpError::Status {
+                status: 404 | 405, ..
+            }) => {
+                // Only retry initialization, never a tool call. The legacy endpoint is
+                // untrusted server input and must stay on the credential's origin.
+                let mut req = self.http.get(url).header(ACCEPT, "text/event-stream");
+                if let Some((k, v)) = &session.auth {
+                    req = req.header(k.clone(), v.clone());
+                }
+                let res = req
+                    .send()
+                    .await
+                    .map_err(|e| McpError::Unreachable(without_url(e)))?;
+                if res.status() == reqwest::StatusCode::UNAUTHORIZED {
+                    return Err(unauthorized(res.headers()));
+                }
+                if !res.status().is_success() {
+                    return Err(McpError::Status {
+                        status: res.status().as_u16(),
+                        body: "legacy SSE connection failed".into(),
+                    });
+                }
+                let mut reader = SseReader::new(res, self.limits);
+                loop {
+                    let (event, data) = reader.event().await?;
+                    if event != "endpoint" {
+                        continue;
+                    }
+                    let base =
+                        reqwest::Url::parse(url).map_err(|e| McpError::Invalid(e.to_string()))?;
+                    let endpoint = base
+                        .join(&data)
+                        .map_err(|e| McpError::Invalid(e.to_string()))?;
+                    if endpoint.origin() != base.origin()
+                        || !endpoint.username().is_empty()
+                        || endpoint.password().is_some()
+                        || endpoint.fragment().is_some()
+                    {
+                        return Err(McpError::Invalid(
+                            "legacy endpoint must have the server's origin".into(),
+                        ));
+                    }
+                    self.reach
+                        .check_url(endpoint.as_str())
+                        .map_err(|e| McpError::Unreachable(e.to_string()))?;
+                    session.url = endpoint.to_string();
+                    session.legacy = Some(reader);
+                    break;
+                }
+                session.request("initialize", params).await?
+            }
+            other => other?,
+        };
         let version = init["protocolVersion"]
             .as_str()
             .unwrap_or(PROTOCOL_VERSION)
@@ -189,6 +259,7 @@ impl McpClient {
         session
             .notify("notifications/initialized", json!({}))
             .await?;
+        session.listen_for_requests();
         Ok(session)
     }
 }
@@ -196,20 +267,86 @@ impl McpClient {
 /// One session with a server.
 pub struct Session {
     http: reqwest::Client,
+    limits: TransportLimits,
     url: String,
     auth: Option<(HeaderName, HeaderValue)>,
     id: Option<String>,
     version: Option<String>,
     next: i64,
     pub info: ServerInfo,
-    limits: TransportLimits,
+    legacy: Option<SseReader>,
+    handler: Option<RequestHandler>,
+    pub tools_changed: bool,
+    inbound: Option<tokio::task::AbortHandle>,
+    background_changed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Session {
+    fn operation_timeout(&self) -> Duration {
+        if self.handler.is_some() {
+            self.limits.request_timeout.max(Duration::from_secs(300))
+        } else {
+            self.limits.request_timeout
+        }
+    }
+    fn listen_for_requests(&mut self) {
+        if self.handler.is_none() || self.legacy.is_some() {
+            return;
+        }
+        let mut reader_session = Session {
+            http: self.http.clone(),
+            limits: self.limits,
+            url: self.url.clone(),
+            auth: self.auth.clone(),
+            id: self.id.clone(),
+            version: self.version.clone(),
+            next: 0,
+            info: self.info.clone(),
+            legacy: None,
+            handler: self.handler.clone(),
+            tools_changed: false,
+            inbound: None,
+            background_changed: self.background_changed.clone(),
+        };
+        let task = tokio::spawn(async move {
+            let mut req = reader_session
+                .http
+                .get(&reader_session.url)
+                .header(ACCEPT, "text/event-stream");
+            if let Some((k, v)) = &reader_session.auth {
+                req = req.header(k.clone(), v.clone());
+            }
+            if let Some(id) = &reader_session.id {
+                req = req.header(SESSION_HEADER, id);
+            }
+            if let Some(version) = &reader_session.version {
+                req = req.header(VERSION_HEADER, version);
+            }
+            let Ok(res) = req.send().await else {
+                return;
+            };
+            if !res.status().is_success() {
+                return;
+            }
+            let mut events = SseReader::new(res, reader_session.limits);
+            while let Ok((_, data)) = events.event().await {
+                let Ok(message) = serde_json::from_str::<Value>(&data) else {
+                    break;
+                };
+                if message.get("method").is_some()
+                    && reader_session.message(message, -1).await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.inbound = Some(task.abort_handle());
+    }
     fn post(&self, body: &Value) -> reqwest::RequestBuilder {
         let mut req = self
             .http
             .post(&self.url)
+            .timeout(self.operation_timeout())
             .header(ACCEPT, "application/json, text/event-stream")
             .json(body);
         if let Some((k, v)) = &self.auth {
@@ -253,41 +390,142 @@ impl Session {
         Ok(res)
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+    /// Make a protocol request. Host callers restrict the allowed methods and resources.
+    pub async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         self.next += 1;
         let id = self.next;
-        let mut res = self
-            .send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
+        let res = self
+            .send(&json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))
             .await?;
         let sse = res
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/event-stream"));
-        let answer = if sse {
-            read_sse_answer(&mut res, id, method, self.limits).await?
+        let mut stream = if self.legacy.is_none() && sse {
+            Some(SseReader::new(res, self.limits))
         } else {
-            let bytes = read_bytes(res, self.limits.response_bytes)
-                .await
-                .map_err(mcp_body_error)?;
-            let value: Value =
-                serde_json::from_slice(&bytes).map_err(|e| McpError::Invalid(e.to_string()))?;
-            let mut messages = match value {
-                Value::Array(batch) => batch,
-                value => vec![value],
-            };
-            messages
-                .drain(..)
-                .find(|m| is_answer(m, id))
-                .ok_or_else(|| McpError::Invalid(format!("no answer to {method}")))?
+            if self.legacy.is_none() {
+                let bytes = read_bytes(res, self.limits.response_bytes)
+                    .await
+                    .map_err(mcp_body_error)?;
+                let value: Value =
+                    serde_json::from_slice(&bytes).map_err(|e| McpError::Invalid(e.to_string()))?;
+                let messages = match value {
+                    Value::Array(a) => a,
+                    v => vec![v],
+                };
+                for message in messages {
+                    if let Some(answer) = self.message(message, id).await? {
+                        return answer;
+                    }
+                }
+                return Err(McpError::Invalid(format!("no answer to {method}")));
+            }
+            None
         };
-        if let Some(e) = answer.get("error") {
-            return Err(McpError::Rpc {
-                code: e["code"].as_i64().unwrap_or(0),
-                message: e["message"].as_str().unwrap_or("error").to_owned(),
-            });
+        tokio::time::timeout(self.operation_timeout(), async {
+            loop {
+                let reader = match &mut stream {
+                    Some(r) => r,
+                    None => self.legacy.as_mut().expect("legacy stream"),
+                };
+                let (_, data) = reader.event().await?;
+                let message =
+                    serde_json::from_str(&data).map_err(|e| McpError::Invalid(e.to_string()))?;
+                if let Some(answer) = self.message(message, id).await? {
+                    return answer;
+                }
+            }
+        })
+        .await
+        .map_err(|_| McpError::Unreachable("MCP request timed out".into()))?
+    }
+
+    async fn message(&mut self, m: Value, id: i64) -> Result<Option<Result<Value>>> {
+        if m["jsonrpc"] != "2.0" {
+            return Ok(None);
         }
-        Ok(answer["result"].clone())
+        if let Some(method) = m["method"].as_str() {
+            if let Some(request_id) = m.get("id") {
+                let result = match (&self.handler, method) {
+                    (Some(h), "sampling/createMessage" | "elicitation/create") => {
+                        h(method.to_owned(), m["params"].clone()).await
+                    }
+                    _ => Err(McpError::Rpc {
+                        code: -32601,
+                        message: "client method not supported".into(),
+                    }),
+                };
+                let response = match result {
+                    Ok(result) => json!({"jsonrpc":"2.0", "id":request_id, "result":result}),
+                    Err(e) => {
+                        json!({"jsonrpc":"2.0", "id":request_id, "error":{"code":-32603,"message":e.to_string()}})
+                    }
+                };
+                self.send(&response).await?;
+            } else if method == "notifications/tools/list_changed" {
+                self.tools_changed = true;
+                self.background_changed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Ok(None);
+        }
+        if m["id"] != id {
+            return Ok(None);
+        }
+        if let Some(e) = m.get("error") {
+            return Ok(Some(Err(McpError::Rpc {
+                code: e["code"].as_i64().unwrap_or(-32603),
+                message: e["message"].as_str().unwrap_or("error").into(),
+            })));
+        }
+        Ok(m.get("result").cloned().map(Ok))
+    }
+
+    /// Follow every page or fail rather than silently returning a truncated catalog.
+    pub async fn list(&mut self, method: &str, field: &str) -> Result<Vec<Value>> {
+        let mut all = Vec::new();
+        let mut retained_bytes = 0usize;
+        let mut cursor = None;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..50 {
+            let page = self
+                .request(
+                    method,
+                    cursor
+                        .as_ref()
+                        .map_or(json!({}), |c: &String| json!({"cursor":c})),
+                )
+                .await?;
+            let list = page[field]
+                .as_array()
+                .ok_or_else(|| McpError::Invalid(format!("missing {field}")))?;
+            let retained = serde_json::to_vec(list)
+                .map_err(|e| McpError::Invalid(e.to_string()))?
+                .len();
+            retained_bytes = retained_bytes
+                .checked_add(retained)
+                .filter(|n| *n <= self.limits.response_bytes)
+                .ok_or_else(|| {
+                    McpError::Invalid(format!(
+                        "catalog exceeds the {}-byte retained-data limit",
+                        self.limits.response_bytes
+                    ))
+                })?;
+            if all.len().saturating_add(list.len()) > 4096 {
+                return Err(McpError::Invalid(
+                    "catalog exceeds the 4096-item limit".into(),
+                ));
+            }
+            all.extend(list.iter().cloned());
+            match page["nextCursor"].as_str().filter(|c| !c.is_empty()) {
+                Some(c) if seen.insert(c.to_owned()) => cursor = Some(c.to_owned()),
+                Some(_) => return Err(McpError::Invalid("repeated catalog cursor".into())),
+                None => return Ok(all),
+            }
+        }
+        Err(McpError::Invalid("catalog exceeds 50 pages".into()))
     }
 
     async fn notify(&mut self, method: &str, params: Value) -> Result<()> {
@@ -298,39 +536,14 @@ impl Session {
 
     /// Every tool, following `nextCursor`.
     pub async fn list_tools(&mut self) -> Result<Vec<Tool>> {
-        const MAX_TOOLS: usize = 4096;
-        let mut tools = Vec::new();
-        let mut retained_bytes = 0usize;
-        let mut cursor: Option<String> = None;
-        for _ in 0..50 {
-            let params = match &cursor {
-                Some(c) => json!({ "cursor": c }),
-                None => json!({}),
-            };
-            let page = self.request("tools/list", params).await?;
-            let list: Vec<Tool> = serde_json::from_value(page["tools"].clone())
-                .map_err(|e| McpError::Invalid(format!("tools: {e}")))?;
-            retained_bytes = retained_bytes
-                .checked_add(serde_json::to_vec(&list).map_or(usize::MAX, |v| v.len()))
-                .filter(|bytes| *bytes <= self.limits.response_bytes)
-                .ok_or_else(|| {
-                    McpError::Invalid(format!(
-                        "tool list exceeds the {}-byte retained-data limit",
-                        self.limits.response_bytes
-                    ))
-                })?;
-            if tools.len().saturating_add(list.len()) > MAX_TOOLS {
-                return Err(McpError::Invalid(format!(
-                    "tool list exceeds the {MAX_TOOLS}-tool limit"
-                )));
-            }
-            tools.extend(list);
-            match page["nextCursor"].as_str() {
-                Some(c) if !c.is_empty() => cursor = Some(c.to_owned()),
-                _ => break,
-            }
-        }
-        Ok(tools)
+        let list = match self.list("tools/list", "tools").await {
+            Ok(list) => list,
+            // A resource- or prompt-only server is still a usable integration.
+            Err(McpError::Rpc { code: -32601, .. }) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        serde_json::from_value(Value::Array(list))
+            .map_err(|e| McpError::Invalid(format!("tools: {e}")))
     }
 
     /// Call a tool: its `CallToolResult` (`content`, `structuredContent`,
@@ -343,14 +556,79 @@ impl Session {
         .await
     }
 
+    /// Listen for tool catalog invalidation during the cache lifetime. The session
+    /// stays alive until the listener ends; legacy uses its already-open stream.
+    pub async fn watch_tools(mut self, changed: impl Fn() + Send) {
+        let listen = async {
+            if self.legacy.is_none() {
+                let mut req = self.http.get(&self.url).header(ACCEPT, "text/event-stream");
+                if let Some((k, v)) = &self.auth {
+                    req = req.header(k.clone(), v.clone());
+                }
+                if let Some(id) = &self.id {
+                    req = req.header(SESSION_HEADER, id);
+                }
+                if let Some(version) = &self.version {
+                    req = req.header(VERSION_HEADER, version);
+                }
+                let res = req
+                    .send()
+                    .await
+                    .map_err(|e| McpError::Unreachable(without_url(e)))?;
+                if !res.status().is_success() {
+                    return Ok::<_, McpError>(());
+                }
+                self.legacy = Some(SseReader::new(res, self.limits));
+            }
+            loop {
+                let (_, data) = self
+                    .legacy
+                    .as_mut()
+                    .expect("notification stream")
+                    .event()
+                    .await?;
+                if let Ok(v) = serde_json::from_str::<Value>(&data)
+                    && v["method"] == "notifications/tools/list_changed"
+                {
+                    changed();
+                    break;
+                }
+            }
+            Ok(())
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(60), listen).await;
+        self.close().await;
+    }
+
+    pub fn catalog_changed(&self) -> bool {
+        self.tools_changed
+            || self
+                .background_changed
+                .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// End the session on the server, if it keeps one.
-    pub async fn close(self) {
+    pub async fn close(mut self) {
+        if let Some(task) = self.inbound.take() {
+            task.abort();
+        }
         let Some(id) = &self.id else { return };
         let mut req = self.http.delete(&self.url).header(SESSION_HEADER, id);
         if let Some((k, v)) = &self.auth {
             req = req.header(k.clone(), v.clone());
         }
+        if let Some(version) = &self.version {
+            req = req.header(VERSION_HEADER, version);
+        }
         let _ = req.send().await;
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(task) = &self.inbound {
+            task.abort();
+        }
     }
 }
 
@@ -433,61 +711,8 @@ pub(crate) async fn read_text(
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
-fn is_answer(message: &Value, id: i64) -> bool {
-    message["id"] == json!(id)
-        && (message.get("result").is_some() || message.get("error").is_some())
-}
-
-async fn read_sse_answer(
-    res: &mut reqwest::Response,
-    id: i64,
-    method: &str,
-    limits: TransportLimits,
-) -> Result<Value> {
-    if declared_too_large(res, limits.response_bytes) {
-        return Err(McpError::Invalid(format!(
-            "response exceeds the {}-byte limit",
-            limits.response_bytes
-        )));
-    }
-    let mut total = 0usize;
-    let mut events = 0usize;
-    let mut parser = SseParser::new(limits.event_bytes);
-    while let Some(chunk) = res
-        .chunk()
-        .await
-        .map_err(|e| McpError::Unreachable(without_url(e)))?
-    {
-        total = total
-            .checked_add(chunk.len())
-            .filter(|n| *n <= limits.response_bytes)
-            .ok_or_else(|| {
-                McpError::Invalid(format!(
-                    "response exceeds the {}-byte limit",
-                    limits.response_bytes
-                ))
-            })?;
-        for byte in chunk {
-            if let Some(data) = parser.push(byte).map_err(McpError::Invalid)? {
-                events += 1;
-                if events > limits.events_per_response {
-                    return Err(McpError::Invalid(format!(
-                        "SSE response exceeds the {}-event limit",
-                        limits.events_per_response
-                    )));
-                }
-                if let Ok(message) = serde_json::from_slice::<Value>(&data)
-                    && is_answer(&message, id)
-                {
-                    return Ok(message);
-                }
-            }
-        }
-    }
-    Err(McpError::Invalid(format!("no answer to {method}")))
-}
-
 /// An incremental SSE parser with one bounded line and one bounded event.
+#[cfg(test)]
 struct SseParser {
     line: Vec<u8>,
     data: Vec<u8>,
@@ -496,6 +721,7 @@ struct SseParser {
     saw_data: bool,
 }
 
+#[cfg(test)]
 impl SseParser {
     fn new(limit: usize) -> Self {
         Self {
@@ -644,5 +870,102 @@ mod tests {
             .map(|event| String::from_utf8(event).unwrap())
             .collect();
         assert_eq!(events, vec!["{\"a\":1}", "{\"b\":\n2}"]);
+    }
+}
+
+struct SseReader {
+    response: reqwest::Response,
+    pending: Vec<u8>,
+    limits: TransportLimits,
+    total: usize,
+    events: usize,
+}
+impl SseReader {
+    fn new(response: reqwest::Response, limits: TransportLimits) -> Self {
+        Self {
+            response,
+            pending: Vec::new(),
+            limits,
+            total: 0,
+            events: 0,
+        }
+    }
+    async fn event(&mut self) -> Result<(String, String)> {
+        if declared_too_large(&self.response, self.limits.response_bytes) {
+            return Err(McpError::Invalid(format!(
+                "response exceeds the {}-byte limit",
+                self.limits.response_bytes
+            )));
+        }
+        loop {
+            if let Some((end, delimiter)) = [
+                self.pending
+                    .windows(2)
+                    .position(|w| w == b"\n\n")
+                    .map(|n| (n, 2)),
+                self.pending
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|n| (n, 4)),
+            ]
+            .into_iter()
+            .flatten()
+            .min_by_key(|(end, _)| *end)
+            {
+                if end + delimiter > self.limits.event_bytes {
+                    return Err(McpError::Invalid(format!(
+                        "SSE event exceeds the {}-byte limit",
+                        self.limits.event_bytes
+                    )));
+                }
+                let frame: Vec<_> = self.pending.drain(..end + delimiter).collect();
+                let frame =
+                    std::str::from_utf8(&frame).map_err(|e| McpError::Invalid(e.to_string()))?;
+                let mut event = "message".to_owned();
+                let mut data = Vec::new();
+                for line in frame.lines() {
+                    if let Some(v) = line.strip_prefix("event:") {
+                        event = v.trim_start().into();
+                    }
+                    if let Some(v) = line.strip_prefix("data:") {
+                        data.push(v.strip_prefix(' ').unwrap_or(v));
+                    }
+                }
+                if !data.is_empty() {
+                    self.events += 1;
+                    if self.events > self.limits.events_per_response {
+                        return Err(McpError::Invalid(format!(
+                            "SSE response exceeds the {}-event limit",
+                            self.limits.events_per_response
+                        )));
+                    }
+                    return Ok((event, data.join("\n")));
+                }
+                continue;
+            }
+            if self.pending.len() > self.limits.event_bytes {
+                return Err(McpError::Invalid(format!(
+                    "SSE event exceeds the {}-byte limit",
+                    self.limits.event_bytes
+                )));
+            }
+            let chunk = self
+                .response
+                .chunk()
+                .await
+                .map_err(|e| McpError::Unreachable(without_url(e)))?
+                .ok_or_else(|| McpError::Invalid("SSE stream ended before the response".into()))?;
+            self.total = self
+                .total
+                .checked_add(chunk.len())
+                .filter(|n| *n <= self.limits.response_bytes)
+                .ok_or_else(|| {
+                    McpError::Invalid(format!(
+                        "response exceeds the {}-byte limit",
+                        self.limits.response_bytes
+                    ))
+                })?;
+            self.pending.extend_from_slice(&chunk);
+        }
     }
 }

@@ -4,6 +4,7 @@ pub mod agent;
 pub mod auth;
 pub mod cluster;
 pub mod dwfs;
+mod mcp_server;
 pub mod node;
 mod problem;
 mod ui;
@@ -205,8 +206,10 @@ pub fn app(state: AppState, opts: ServeOptions) -> Router {
     let router = router.route_layer(axum::middleware::from_fn_with_state(gate, auth::gate));
     let spec_json = serde_json::to_string_pretty(&spec).expect("spec serializes");
 
-    let app = router
-        .with_state(state)
+    let backend = router.with_state(state.clone());
+    let app = backend
+        .clone()
+        .merge(mcp_server::router(state, backend, &spec))
         .route(
             "/api/openapi/cluster.json",
             axum::routing::get(move || async move {

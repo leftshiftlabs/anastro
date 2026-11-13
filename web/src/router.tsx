@@ -1,3 +1,4 @@
+import { McpConsentPage } from "./routes/mcp-consent";
 import { MutationCache, QueryCache, QueryClient, useQuery } from "@tanstack/react-query";
 import {
   type RouterHistory,
@@ -44,6 +45,8 @@ import { activateAccountStorage, clearSensitiveAccountState } from "./lib/accoun
 type Context = { queryClient: QueryClient };
 
 const rootRoute = createRootRouteWithContext<Context>()({ component: Outlet });
+
+const mcpConsentRoute = createRoute({ getParentRoute: () => rootRoute, path: "/mcp/consent", validateSearch: (s: Record<string, unknown>): { request?: string } => ({ request: typeof s.request === "string" ? s.request : undefined }), component: McpConsentPage });
 
 const signInRoute = createRoute({
   getParentRoute: () => rootRoute,
@@ -213,6 +216,7 @@ function Failed({ error }: { error: unknown }) {
 }
 
 const routeTree = rootRoute.addChildren([
+  mcpConsentRoute,
   signInRoute,
   signInFinishRoute,
   enrollRoute,

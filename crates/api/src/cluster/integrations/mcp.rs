@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anastro_api_types::Problem;
 use anastro_api_types::mcp::{
     AddMcpServer, CallMcpTool, ConnectMcpServer, McpAuthorization, McpCallResult, McpHeader,
-    McpProbe, McpServer, McpTool, McpUnavailable, ProbeMcpServer, ThreadMcpTools,
+    McpProbe, McpServer, McpTool, McpUnavailable, ProbeMcpServer, ThreadMcpTools, UpdateMcpServer,
 };
 use anastro_api_types::redirect::SameOriginPath;
 use anastro_db::Db;
@@ -30,6 +30,8 @@ use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
+mod interactions;
+
 use super::{Integrations, integrations, new_state, now, state_hash};
 use crate::auth::resource::require;
 use crate::auth::{Kind, Principal, Resource, session};
@@ -37,11 +39,16 @@ use crate::{ApiError, AppState};
 
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
+        .merge(interactions::router())
         .routes(routes!(list_mcp_servers, add_mcp_server))
         .routes(routes!(probe_mcp_server))
-        .routes(routes!(get_mcp_server, remove_mcp_server))
+        .routes(routes!(
+            get_mcp_server,
+            remove_mcp_server,
+            update_mcp_server
+        ))
         .routes(routes!(connect_mcp_server))
-        .routes(routes!(disconnect_mcp_server))
+        .routes(routes!(disconnect_mcp_server, set_mcp_header))
         .routes(routes!(list_mcp_server_tools))
         .routes(routes!(mcp_oauth_callback))
         .routes(routes!(list_thread_mcp_tools))
@@ -64,7 +71,7 @@ pub struct Mcp {
     client: McpClient,
     /// Plain `http://` servers, for tests and local development.
     allow_http: bool,
-    tools: Mutex<ToolCache>,
+    tools: Arc<Mutex<ToolCache>>,
 }
 
 impl Mcp {
@@ -72,7 +79,7 @@ impl Mcp {
         Self {
             client: McpClient::new(reach),
             allow_http,
-            tools: Mutex::default(),
+            tools: Arc::default(),
         }
     }
 
@@ -114,6 +121,8 @@ struct Grant {
 /// An authorization in progress.
 #[derive(Serialize, Deserialize)]
 struct Pending {
+    #[serde(default)]
+    server_revision: Vec<u8>,
     verifier: String,
     redirect_uri: String,
     token_endpoint: String,
@@ -216,6 +225,17 @@ fn check_header(h: &McpHeader) -> Result<(String, String), ApiError> {
     if axum::http::HeaderName::from_bytes(name.as_bytes()).is_err()
         || HeaderValue::from_str(&h.value).is_err()
         || h.value.is_empty()
+        || [
+            "host",
+            "content-length",
+            "content-type",
+            "accept",
+            "connection",
+            "transfer-encoding",
+            "mcp-session-id",
+            "mcp-protocol-version",
+        ]
+        .contains(&name.to_ascii_lowercase().as_str())
     {
         return Err(bad("header needs a valid name and a value"));
     }
@@ -301,6 +321,21 @@ impl Integrations {
                     .header
                     .ok_or_else(|| upstream(s, "its header is missing"))?;
                 Ok(Credential::Header(name, value))
+            }
+            "user_header" => {
+                let user = user.ok_or_else(|| needs_connection(s))?;
+                let c = store::connection(db, s.id, user)
+                    .await?
+                    .ok_or_else(|| needs_connection(s))?;
+                if c.status != "connected" {
+                    return Err(needs_reconnect(s));
+                }
+                let h: McpHeader = self.open_row(
+                    &connection_context(s.id, user),
+                    (&c.wrapped_dek, &c.ciphertext),
+                )?;
+                let (n, v) = check_header(&h)?;
+                Ok(Credential::Header(n, v))
             }
             "oauth" => {
                 let user = user.ok_or_else(|| needs_connection(s))?;
@@ -396,12 +431,13 @@ impl Integrations {
     }
 
     /// List or call, as `user`; a 401 gets one refresh and a second try.
-    async fn run(
+    async fn run_with_handler(
         &self,
         db: &Db,
         s: &Server,
         user: Option<Uuid>,
         op: Op<'_>,
+        handler: Option<anastro_integrations::mcp::RequestHandler>,
     ) -> Result<Out, ApiError> {
         let mut retried = false;
         loop {
@@ -416,14 +452,44 @@ impl Integrations {
                 }
             };
             let result = async {
-                let mut session = self.mcp.client.connect(&s.url, auth).await?;
+                let mut session = self
+                    .mcp
+                    .client
+                    .connect_with_handler(&s.url, auth, handler.clone())
+                    .await?;
                 let out = match &op {
                     Op::List => Out::Tools(session.list_tools().await?),
+                    Op::Request(method, params) => {
+                        Out::Result(session.request(method, (*params).clone()).await?)
+                    }
                     Op::Call(tool, args) => {
                         Out::Result(session.call_tool(tool, (*args).clone()).await?)
                     }
                 };
-                session.close().await;
+                if session.catalog_changed() {
+                    self.mcp.forget(
+                        s.id,
+                        if matches!(s.auth.as_str(), "oauth" | "user_header") {
+                            user
+                        } else {
+                            None
+                        },
+                    );
+                }
+                if matches!(&op, Op::List) {
+                    let cache = self.mcp.tools.clone();
+                    let key = (
+                        s.id,
+                        matches!(s.auth.as_str(), "oauth" | "user_header")
+                            .then_some(user)
+                            .flatten(),
+                    );
+                    tokio::spawn(session.watch_tools(move || {
+                        cache.lock().expect("tool cache").remove(&key);
+                    }));
+                } else {
+                    session.close().await;
+                }
                 Ok::<_, McpError>(out)
             }
             .await;
@@ -441,6 +507,21 @@ impl Integrations {
                     self.mcp.forget(s.id, Some(u));
                     return Err(needs_reconnect(s));
                 }
+                (Err(McpError::Unauthorized { .. }), Credential::Header(..), Some(user))
+                    if s.auth == "user_header" =>
+                {
+                    let mut conn = db.write().await?;
+                    store::needs_auth(
+                        &mut conn,
+                        s.id,
+                        user,
+                        s.org_id,
+                        "the server refused your header",
+                    )
+                    .await?;
+                    self.mcp.forget(s.id, Some(user));
+                    return Err(needs_reconnect(s));
+                }
                 (Err(McpError::Unauthorized { .. }), Credential::Header(..), _) => {
                     return Err(upstream(s, "the server refused the org's header"));
                 }
@@ -452,13 +533,28 @@ impl Integrations {
         }
     }
 
+    async fn run(
+        &self,
+        db: &Db,
+        s: &Server,
+        user: Option<Uuid>,
+        op: Op<'_>,
+    ) -> Result<Out, ApiError> {
+        self.run_with_handler(db, s, user, op, None).await
+    }
+
     async fn tools(
         &self,
         db: &Db,
         s: &Server,
         user: Option<Uuid>,
     ) -> Result<Arc<Vec<Tool>>, ApiError> {
-        let key = (s.id, (s.auth == "oauth").then_some(user).flatten());
+        let key = (
+            s.id,
+            matches!(s.auth.as_str(), "oauth" | "user_header")
+                .then_some(user)
+                .flatten(),
+        );
         if let Some((at, tools)) = self.mcp.tools.lock().expect("tool cache").get(&key)
             && at.elapsed() < TOOLS_TTL
         {
@@ -514,6 +610,7 @@ enum Credential {
 enum Op<'a> {
     List,
     Call(&'a str, &'a Value),
+    Request(&'a str, &'a Value),
 }
 
 enum Out {
@@ -534,12 +631,12 @@ enum ProbeOutcome {
 fn view(s: &Server, c: Option<&Connection>) -> McpServer {
     let probed: Probed = serde_json::from_value(s.probe.clone()).unwrap_or_default();
     let (status, detail, at) = match (s.auth.as_str(), c) {
-        ("oauth", Some(c)) => (
+        ("oauth" | "user_header", Some(c)) => (
             c.status.clone(),
             c.status_detail.clone(),
             Some(c.connected_at),
         ),
-        ("oauth", None) => ("not_connected".into(), None, None),
+        ("oauth" | "user_header", None) => ("not_connected".into(), None, None),
         _ => ("ready".into(), None, None),
     };
     McpServer {
@@ -740,8 +837,8 @@ async fn add_mcp_server(
     }
     let probe = i.probe(&url, header.as_ref()).await;
     let auth = match req.auth.as_deref() {
-        Some(a @ ("none" | "header" | "oauth")) => a,
-        Some(_) => return Err(bad("auth is none, header or oauth")),
+        Some(a @ ("none" | "header" | "user_header" | "oauth")) => a,
+        Some(_) => return Err(bad("auth is none, header, user_header or oauth")),
         None if header.is_some() => "header",
         None if client_id.is_some() => "oauth",
         None if matches!(probe, ProbeOutcome::Unauthorized { .. }) => "oauth",
@@ -777,6 +874,7 @@ async fn add_mcp_server(
             probed.resource_metadata = resource_metadata;
             probed.scope = scope;
         }
+        ("user_header", ProbeOutcome::Unauthorized { .. }) => {}
         ("header", ProbeOutcome::Unauthorized { .. }) => {
             return Err(bad("the server refused the header"));
         }
@@ -789,7 +887,7 @@ async fn add_mcp_server(
     }
     let id = Uuid::now_v7();
     let secrets = ServerSecrets {
-        header,
+        header: if auth == "user_header" { None } else { header },
         client_id,
         client_secret: req.client_secret.filter(|s| !s.is_empty()),
     };
@@ -858,7 +956,8 @@ async fn remove_mcp_server(
 ) -> Result<StatusCode, ApiError> {
     let (i, db) = integrations(&state)?;
     let s = server_for(db, &principal, id, "org:admin").await?;
-    store::remove_server(db, s.id, principal.user()).await?;
+    let grants = store::remove_server(db, s.id, principal.user()).await?;
+    i.revoke_connections(&s, grants).await;
     i.mcp.forget(s.id, None);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -957,6 +1056,7 @@ async fn connect_mcp_server(
     let (state_text, hash) = new_state();
     let binding = principal.web_session().map(|_| new_state());
     let pending = Pending {
+        server_revision: s.ciphertext.clone(),
         verifier: pkce.verifier,
         redirect_uri: redirect_uri.clone(),
         token_endpoint: d.server.token_endpoint.clone(),
@@ -1234,6 +1334,12 @@ async fn finish(
             (&p.wrapped_dek, &p.ciphertext),
         )
         .map_err(|_| fail(&to, "couldn't read the authorization"))?;
+    if s.auth != "oauth"
+        || (pending.server_revision.is_empty() && pending.resource != s.url)
+        || (!pending.server_revision.is_empty() && pending.server_revision != s.ciphertext)
+    {
+        return Err(fail(&to, "the server changed; connect again"));
+    }
     let t = i
         .mcp
         .client
@@ -1268,15 +1374,13 @@ async fn finish(
         connected_at: now(),
         updated_at: now(),
     };
-    let saved = async {
-        let mut conn = db.write().await?;
-        let mut tx = conn.begin().await?;
-        store::save_tokens(&mut tx, &row, s.org_id, true).await?;
-        tx.commit().await
-    };
-    saved
+    if !store::save_connection(db, &s, &row)
         .await
-        .map_err(|_| fail(&to, "couldn't save the connection"))?;
+        .map_err(|_| fail(&to, "couldn't save the connection"))?
+    {
+        i.revoke(&s, grant).await;
+        return Err(fail(&to, "the server changed; connect again"));
+    }
     i.mcp.forget(s.id, Some(p.user_id));
     tracing::info!(server = %s.id, user = %p.user_id, "connected an MCP server");
     Ok((to, s.name))
@@ -1323,6 +1427,7 @@ async fn list_thread_mcp_tools(
     let lists =
         futures::future::join_all(servers.iter().map(|s| i.tools(db, s, Some(acting_as)))).await;
     let mut out = ThreadMcpTools {
+        servers: servers.iter().map(|s| s.name.clone()).collect(),
         tools: Vec::new(),
         unavailable: Vec::new(),
     };
@@ -1387,7 +1492,18 @@ async fn call_thread_mcp_tool(
         req.arguments
     };
     let result = i
-        .run(db, &s, Some(acting_as), Op::Call(&req.tool, &arguments))
+        .run_with_handler(
+            db,
+            &s,
+            Some(acting_as),
+            Op::Call(&req.tool, &arguments),
+            Some(interactions::handler(
+                state.clone(),
+                s.clone(),
+                id,
+                acting_as,
+            )),
+        )
         .await;
     let outcome = match &result {
         Ok(Out::Result(r)) if r["isError"] == json!(true) => "error",
@@ -1442,4 +1558,184 @@ mod tests {
         );
         assert_eq!(suggest_name("http://127.0.0.1:9/mcp", None), "mcp");
     }
+}
+
+impl Integrations {
+    async fn revoke_connections(&self, s: &Server, connections: Vec<Connection>) {
+        if s.auth != "oauth" {
+            return;
+        }
+        futures::future::join_all(connections.into_iter().map(|c| async move {
+            if let Ok(g) = self.open_row::<Grant>(
+                &connection_context(s.id, c.user_id),
+                (&c.wrapped_dek, &c.ciphertext),
+            ) {
+                self.revoke(s, g).await;
+            }
+        }))
+        .await;
+    }
+}
+
+/// Edit a server, keeping its ID and creation metadata. Identity changes discard grants.
+#[utoipa::path(patch, path="/v1/mcp-servers/{id}", tag="mcp", operation_id="update_mcp_server",
+    extensions(("x-roles" = json!(["authenticated"]))), params(("id"=Uuid, Path)),
+    request_body=UpdateMcpServer, responses((status=200, body=McpServer), (status=409, body=Problem)))]
+async fn update_mcp_server(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpdateMcpServer>,
+) -> Result<Json<McpServer>, ApiError> {
+    let (i, db) = integrations(&state)?;
+    let old = server_for(db, &principal, id, "org:admin").await?;
+    let mut s = old.clone();
+    let mut secrets = if req.url.as_ref().is_some_and(|u| u != &s.url) {
+        ServerSecrets::default()
+    } else {
+        i.server_secrets(&s)?
+    };
+    let reset = req.url.as_ref().is_some_and(|u| u != &s.url)
+        || req.auth.as_ref().is_some_and(|a| a != &s.auth)
+        || req.client_id.is_some()
+        || req.client_secret.is_some();
+    if let Some(name) = req.name {
+        check_name(&name)?;
+        s.name = name;
+    }
+    if let Some(url) = req.url {
+        s.url = check_url(&i.mcp, &url)?;
+    }
+    if let Some(auth) = req.auth {
+        if !["none", "header", "user_header", "oauth"].contains(&auth.as_str()) {
+            return Err(bad("invalid authentication mode"));
+        }
+        s.auth = auth;
+    }
+    if let Some(h) = req.header {
+        secrets.header = Some(check_header(&h)?);
+    }
+    if let Some(c) = req.client_id {
+        secrets.client_id = (!c.is_empty()).then_some(c);
+    }
+    if let Some(c) = req.client_secret {
+        secrets.client_secret = (!c.is_empty()).then_some(c);
+    }
+    if s.auth != "header" {
+        secrets.header = None;
+    }
+    if s.auth != "oauth" {
+        secrets.client_id = None;
+        secrets.client_secret = None;
+    }
+    if s.auth == "header" && secrets.header.is_none() {
+        return Err(bad("a shared header is required"));
+    }
+    if let Some(projects) = req.projects {
+        s.projects.clear();
+        for p in projects {
+            s.projects.push(
+                store::org_project(db, s.org_id, &p)
+                    .await?
+                    .ok_or_else(|| bad(format!("no project {p} in this org")))?,
+            );
+        }
+    }
+    // Probe changes before committing them; never send an old credential to a new host.
+    if reset || secrets.header != i.server_secrets(&old)?.header {
+        match i.probe(&s.url, secrets.header.as_ref()).await {
+            ProbeOutcome::Ok(info) => {
+                s.probe = json!({"server_name":info.name,"server_version":info.version});
+            }
+            ProbeOutcome::Unauthorized { discovery, .. } if s.auth == "oauth" => {
+                let d = discovery.map_err(bad)?;
+                if d.server.registration_endpoint.is_none() && secrets.client_id.is_none() {
+                    return Err(bad(
+                        "its authorization server requires a registered client_id",
+                    ));
+                }
+                s.probe = json!({});
+            }
+            ProbeOutcome::Unauthorized { .. } if s.auth == "user_header" => {
+                s.probe = json!({});
+            }
+            ProbeOutcome::Unauthorized { .. } => {
+                return Err(bad("the server refused authentication"));
+            }
+            ProbeOutcome::Failed(e) => return Err(bad(e)),
+        }
+    }
+    let sealed = i.seal(&server_context(s.id), &secrets);
+    s.wrapped_dek = sealed.wrapped_dek;
+    s.ciphertext = sealed.ciphertext;
+    let grants = match store::update_server(db, &old, &s, reset, principal.user()).await {
+        Ok(Some(grants)) => grants,
+        Ok(None) => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "server changed while editing; reload it",
+            ));
+        }
+        Err(e)
+            if e.as_database_error()
+                .is_some_and(|e| e.is_unique_violation()) =>
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "a server has that name",
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    i.mcp.forget(s.id, None);
+    i.revoke_connections(&old, grants).await;
+    let c = match principal.user() {
+        Some(u) => store::connection(db, s.id, u).await?,
+        None => None,
+    };
+    Ok(Json(view(&s, c.as_ref())))
+}
+
+/// Store only the caller's header. A thread cannot set credentials for its acting-as user.
+#[utoipa::path(put, path="/v1/mcp-servers/{id}/connection", tag="mcp", operation_id="set_mcp_header",
+    extensions(("x-roles" = json!(["authenticated"]))), params(("id"=Uuid, Path)),
+    request_body=McpHeader, responses((status=204), (status=400, body=Problem)))]
+async fn set_mcp_header(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Json(h): Json<McpHeader>,
+) -> Result<StatusCode, ApiError> {
+    let (i, db) = integrations(&state)?;
+    let user = user_of(&principal)?;
+    let s = server_for(db, &principal, id, "org:viewer").await?;
+    if s.auth != "user_header" {
+        return Err(bad("this server does not take per-user headers"));
+    }
+    let header = check_header(&h)?;
+    match i.probe(&s.url, Some(&header)).await {
+        ProbeOutcome::Ok(_) => {}
+        _ => return Err(bad("the server did not accept your header")),
+    }
+    let sealed = i.seal(&connection_context(s.id, user), &h);
+    let c = Connection {
+        server_id: s.id,
+        user_id: user,
+        status: "connected".into(),
+        status_detail: None,
+        wrapped_dek: sealed.wrapped_dek,
+        ciphertext: sealed.ciphertext,
+        expires_at: None,
+        scope: None,
+        connected_at: now(),
+        updated_at: now(),
+    };
+    if !store::save_connection(db, &s, &c).await? {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "server changed while checking your header; try again",
+        ));
+    }
+    i.mcp.forget(s.id, Some(user));
+    Ok(StatusCode::NO_CONTENT)
 }

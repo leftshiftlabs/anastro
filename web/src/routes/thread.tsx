@@ -1,3 +1,4 @@
+import { McpInteractions } from "@/components/chat/mcp-interactions";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SubagentApprovals, SubagentBar, SubagentOf, SubagentsNeedYou } from "@/components/chat/subagents";
 import { useNavigate } from "@tanstack/react-router";
@@ -628,7 +629,8 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
                   deciding={decide.isPending}
                   decide={(approval, decision, remember) => decide.mutate({ approval, decision, remember })}
                 />
-                <QuestionPanel
+                <McpInteractions thread={threadId} />
+              <QuestionPanel
                   pending={pendingQuestions}
                   answering={respond.isPending}
                   answer={(question, answers) => respond.mutate({ question, answers })}

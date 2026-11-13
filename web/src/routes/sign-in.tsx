@@ -24,20 +24,21 @@ const POLL_MS = 2_000;
  * Signing in (§18.2): a passkey, a configured OIDC provider, or a code one
  * of your devices approves, the way a new device is approved (§18.3).
  */
-export function SignIn({ error }: { error?: string }) {
+export function SignIn({ error, returnTo }: { error?: string; returnTo?: string }) {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const m = useQuery(methodsQuery).data;
   const signedIn = () => {
     // Everything cached so far was read signed out.
     qc.removeQueries();
-    void navigate({ to: "/" });
+    if (returnTo) window.location.assign(sameOriginPath(returnTo));
+    else void navigate({ to: "/" });
   };
   const passkey = useMutation({
     mutationFn: () => signInWithPasskey(browserName()),
     onSuccess: signedIn,
   });
-  const oidc = useMutation({ mutationFn: (provider: string) => startOidc(provider, "sign-in", browserName()) });
+  const oidc = useMutation({ mutationFn: (provider: string) => startOidc(provider, "sign-in", browserName(), returnTo) });
   const viaAccess = () => call(api.POST("/v1/auth/cloudflare-access/sign-in", { body: { name: browserName() } }));
   const access = useMutation({ mutationFn: viaAccess, onSuccess: signedIn });
   // Behind Cloudflare Access, try it once by itself, quietly.

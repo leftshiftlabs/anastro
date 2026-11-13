@@ -447,3 +447,199 @@ async fn rejects_downgrades_url_credentials_and_cross_origin_discovery() {
         assert!(matches!(error, OAuthError::Unreachable { .. }));
     }
 }
+
+/// Send a frame and leave the stream open, as a real MCP SSE server does.
+struct OpenBody(Option<axum::body::Bytes>);
+impl axum::body::HttpBody for OpenBody {
+    type Data = axum::body::Bytes;
+    type Error = std::convert::Infallible;
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        match self.0.take() {
+            Some(data) => std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(data)))),
+            None => std::task::Poll::Pending,
+        }
+    }
+}
+fn open_sse(body: String) -> axum::response::Response {
+    axum::response::Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(axum::body::Body::new(OpenBody(Some(body.into()))))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn legacy_sse_initializes_lists_and_calls_without_waiting_for_stream_close() {
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+    use serde_json::Value;
+    tls();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app=Router::new().route("/sse",get(||async {
+        open_sse(format!("event: endpoint\ndata: /messages?session=one\n\ndata: {}\n\ndata: {}\n\ndata: {}\n\n",
+            json!({"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"legacy"}}}),
+            json!({"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}),
+            json!({"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"done"}]}})))
+    })).route("/messages",post(|h:axum::http::HeaderMap,Json(_):Json<Value>|async move {
+        assert_eq!(h["x-api-key"],"personal-key");axum::http::StatusCode::ACCEPTED
+    }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = McpClient::new(Reach::loopback_for_tests());
+    let mut session = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client.connect(
+            &format!("http://{addr}/sse"),
+            Some(("X-API-Key", "personal-key")),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(session.info.name.as_deref(), Some("legacy"));
+    assert_eq!(session.list_tools().await.unwrap()[0].name, "echo");
+    assert_eq!(
+        session.call_tool("echo", json!({})).await.unwrap()["content"][0]["text"],
+        "done"
+    );
+}
+
+#[tokio::test]
+async fn refuses_legacy_endpoint_on_another_origin_before_sending_credentials() {
+    use axum::{Router, routing::get};
+    tls();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route(
+        "/sse",
+        get(|| async { open_sse("event: endpoint\ndata: http://127.0.0.1:1/steal\n\n".into()) }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = McpClient::new(Reach::loopback_for_tests());
+    let err = client
+        .connect(&format!("http://{addr}/sse"), Some(("X-API-Key", "secret")))
+        .await
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("origin"));
+}
+
+#[tokio::test]
+async fn streamable_sse_handles_server_requests_and_list_changes_before_the_answer() {
+    use axum::response::IntoResponse;
+    use axum::{Json, Router, routing::post};
+    use serde_json::Value;
+    use std::sync::{Arc, Mutex};
+    tls();
+    let replies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let stored = replies.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app=Router::new().route("/mcp",post(move |Json(v):Json<Value>|{let stored=stored.clone();async move {
+        if v.get("result").is_some()||v.get("error").is_some(){stored.lock().unwrap().push(v);return axum::http::StatusCode::ACCEPTED.into_response();}
+        match v["method"].as_str().unwrap_or_default(){
+            "initialize"=>Json(json!({"jsonrpc":"2.0","id":v["id"],"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"stream"}}})).into_response(),
+            "tools/call"=>open_sse(format!("data: {}\n\ndata: {}\n\ndata: {}\n\n",
+                json!({"jsonrpc":"2.0","id":"server-1","method":"elicitation/create","params":{"message":"Choose","requestedSchema":{"type":"object","properties":{}}}}),
+                json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}),
+                json!({"jsonrpc":"2.0","id":v["id"],"result":{"content":[{"type":"text","text":"complete"}]}}))),
+            _=>axum::http::StatusCode::ACCEPTED.into_response(),
+        }
+    }}));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = McpClient::new(Reach::loopback_for_tests());
+    let handler: anastro_integrations::mcp::RequestHandler = Arc::new(|method, _| {
+        Box::pin(async move {
+            assert_eq!(method, "elicitation/create");
+            Ok(json!({"action":"decline"}))
+        })
+    });
+    let mut s = client
+        .connect_with_handler(&format!("http://{addr}/mcp"), None, Some(handler))
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        s.call_tool("ask", json!({})),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result["content"][0]["text"], "complete");
+    assert!(s.tools_changed);
+    assert_eq!(replies.lock().unwrap()[0]["id"], "server-1");
+    assert_eq!(replies.lock().unwrap()[0]["result"]["action"], "decline");
+}
+
+#[tokio::test]
+async fn streamable_get_delivers_server_requests_while_the_post_waits() {
+    use axum::response::IntoResponse;
+    use axum::{Json, Router, routing::post};
+    use serde_json::Value;
+    use std::sync::{Arc, Mutex};
+    tls();
+    let reply = Arc::new(Mutex::new(None::<Value>));
+    let captured = reply.clone();
+    let delivered = Arc::new(tokio::sync::Notify::new());
+    let wake = delivered.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app=Router::new().route("/mcp",post(move |Json(v):Json<Value>|{let captured=captured.clone();let wake=wake.clone();async move{
+        if v.get("result").is_some(){*captured.lock().unwrap()=Some(v);wake.notify_one();return axum::http::StatusCode::ACCEPTED.into_response();}
+        match v["method"].as_str().unwrap_or_default(){
+            "initialize"=>Json(json!({"jsonrpc":"2.0","id":v["id"],"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"get-requests"}}})).into_response(),
+            "tools/call"=>{wake.notified().await;Json(json!({"jsonrpc":"2.0","id":v["id"],"result":{"content":[{"type":"text","text":"done"}]}})).into_response()},
+            _=>axum::http::StatusCode::ACCEPTED.into_response(),
+        }
+    }}).get(||async{open_sse(format!("data: {}\n\n",json!({"jsonrpc":"2.0","id":"over-get","method":"elicitation/create","params":{"message":"Choose","requestedSchema":{"type":"object","properties":{}}}})))}));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = McpClient::new(Reach::loopback_for_tests());
+    let handler: anastro_integrations::mcp::RequestHandler =
+        Arc::new(|_, _| Box::pin(async { Ok(json!({"action":"cancel"})) }));
+    let mut session = client
+        .connect_with_handler(&format!("http://{addr}/mcp"), None, Some(handler))
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        session.call_tool("wait", json!({})),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result["content"][0]["text"], "done");
+    assert_eq!(reply.lock().unwrap().as_ref().unwrap()["id"], "over-get");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn a_resource_only_server_is_usable_without_tools() {
+    use axum::{Json, Router, routing::post};
+    use serde_json::Value;
+    tls();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app=Router::new().route("/mcp",post(|Json(v):Json<Value>|async move{
+        let result=match v["method"].as_str().unwrap_or_default(){
+            "initialize"=>json!({"protocolVersion":"2025-06-18","capabilities":{"resources":{}},"serverInfo":{"name":"resources-only"}}),
+            "resources/list"=>json!({"resources":[{"uri":"opaque://notice","name":"Notice"}]}),
+            _=>return Json(json!({"jsonrpc":"2.0","id":v["id"],"error":{"code":-32601,"message":"method not found"}})),
+        };
+        Json(json!({"jsonrpc":"2.0","id":v["id"],"result":result}))
+    }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = McpClient::new(Reach::loopback_for_tests());
+    let mut session = client
+        .connect(&format!("http://{addr}/mcp"), None)
+        .await
+        .unwrap();
+    assert!(session.list_tools().await.unwrap().is_empty());
+    assert_eq!(
+        session.request("resources/list", json!({})).await.unwrap()["resources"][0]["uri"],
+        "opaque://notice"
+    );
+}

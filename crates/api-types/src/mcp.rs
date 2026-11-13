@@ -16,7 +16,7 @@ pub struct McpServer {
     /// Tools are `mcp__<name>__<tool>`.
     pub name: String,
     pub url: String,
-    /// `none`, `header` or `oauth`.
+    /// `none`, `header`, `user_header` or `oauth`.
     pub auth: String,
     /// The projects that may use it; empty for all of the org's.
     pub projects: Vec<Uuid>,
@@ -63,9 +63,9 @@ impl std::fmt::Debug for McpHeader {
 pub struct AddMcpServer {
     /// 1–32 lowercase letters, digits and inner dashes.
     pub name: String,
-    /// The server's Streamable HTTP endpoint (`https://…`).
+    /// The server's Streamable HTTP or legacy HTTP+SSE endpoint (`https://…`).
     pub url: String,
-    /// `none`, `header` or `oauth`; default: `header` with a header, `oauth`
+    /// `none`, `header`, `user_header` or `oauth`; default: `header` with a header, `oauth`
     /// with a client ID or when the server asks for authorization, else
     /// `none`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,6 +162,9 @@ pub struct McpUnavailable {
 /// `GET /v1/threads/{id}/mcp/tools`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ThreadMcpTools {
+    /// Server names, including servers which offer only resources or prompts.
+    #[serde(default)]
+    pub servers: Vec<String>,
     pub tools: Vec<McpTool>,
     pub unavailable: Vec<McpUnavailable>,
 }
@@ -188,4 +191,62 @@ pub struct McpCallResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_content: Option<Value>,
     pub is_error: bool,
+}
+
+/// Change a server without replacing its identity. Credentials are kept when omitted.
+/// Changing its URL, authentication or OAuth client invalidates existing connections.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct UpdateMcpServer {
+    pub name: Option<String>,
+    pub url: Option<String>,
+    pub auth: Option<String>,
+    pub header: Option<McpHeader>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub projects: Option<Vec<String>>,
+}
+
+/// A pending request from an external MCP client, to display on the consent screen.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct McpConsent {
+    pub id: Uuid,
+    pub client_name: String,
+    pub redirect_uri: String,
+    pub scopes: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DecideMcpConsent {
+    pub approve: bool,
+    #[serde(default)]
+    pub projects: Vec<Uuid>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct McpRedirect {
+    pub redirect_uri: String,
+}
+
+/// A remote server's human interaction. Only its acting-as user may answer.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct McpInteraction {
+    pub id: Uuid,
+    pub server: String,
+    pub method: String,
+    pub params: Value,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct McpInteractionReply {
+    /// accept, decline or cancel. Sampling accepts only after reviewing its output.
+    pub action: String,
+    #[serde(default)]
+    pub content: Option<Value>,
+}
+/// A bounded set of MCP operations, called with the thread's acting-as credential.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct McpRequest {
+    pub server: String,
+    pub method: String,
+    #[serde(default = "empty_object")]
+    pub params: Value,
 }

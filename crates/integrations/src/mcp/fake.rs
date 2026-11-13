@@ -48,6 +48,9 @@ pub struct McpState {
     /// `tools/call`s, by tool name, as `(name, arguments, subject)`.
     pub calls: Vec<(String, Value, Option<String>)>,
     pub lists: u32,
+    pub server_request: Option<(String, Value)>,
+    pub replies: Vec<Value>,
+    pub notify_tools: bool,
     pub resources: Vec<String>,
     counter: u64,
 }
@@ -79,6 +82,9 @@ impl FakeMcp {
             revoked: Vec::new(),
             calls: Vec::new(),
             lists: 0,
+            server_request: None,
+            replies: Vec::new(),
+            notify_tools: false,
             resources: Vec::new(),
             counter: 0,
         }));
@@ -155,6 +161,11 @@ async fn mcp(State(s): State<Shared>, headers: HeaderMap, Json(body): Json<Value
             }
         }
     };
+    if body.get("method").is_none() && (body.get("result").is_some() || body.get("error").is_some())
+    {
+        st.replies.push(body);
+        return StatusCode::ACCEPTED.into_response();
+    }
     let method = body["method"].as_str().unwrap_or_default().to_owned();
     let id = body["id"].clone();
     if id.is_null() {
@@ -164,11 +175,26 @@ async fn mcp(State(s): State<Shared>, headers: HeaderMap, Json(body): Json<Value
     let result = match method.as_str() {
         "initialize" => json!({
             "protocolVersion": "2025-06-18",
-            "capabilities": { "tools": {} },
+            "capabilities": { "tools": {}, "resources": {}, "prompts": {} },
             "serverInfo": { "name": "fake-mcp", "version": "1.0.0" },
         }),
         _ if !session => {
             return (StatusCode::BAD_REQUEST, "no session").into_response();
+        }
+        "resources/list" => {
+            json!({"resources":[{"uri":"fake://notice","name":"Notice","mimeType":"text/plain"}]})
+        }
+        "resources/templates/list" => {
+            json!({"resourceTemplates":[{"uriTemplate":"fake://notice/{id}","name":"Notice by ID"}]})
+        }
+        "resources/read" => {
+            json!({"contents":[{"uri":body["params"]["uri"],"text":"Untrusted resource content"}]})
+        }
+        "prompts/list" => {
+            json!({"prompts":[{"name":"greet","arguments":[{"name":"name","required":true}]}]})
+        }
+        "prompts/get" => {
+            json!({"messages":[{"role":"user","content":{"type":"text","text":format!("Hello {}",body["params"]["arguments"]["name"].as_str().unwrap_or("person"))}}]})
         }
         "tools/list" => {
             st.lists += 1;
@@ -204,13 +230,26 @@ async fn mcp(State(s): State<Shared>, headers: HeaderMap, Json(body): Json<Value
                 }
             };
             let event = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+            let mut prefix = String::new();
+            if let Some((method, params)) = &st.server_request {
+                prefix.push_str(&format!(
+                    "data: {}\n\n",
+                    json!({"jsonrpc":"2.0","id":"human-request","method":method,"params":params})
+                ));
+            }
+            if st.notify_tools {
+                prefix.push_str(&format!(
+                    "data: {}\n\n",
+                    json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"})
+                ));
+            }
             return (
                 [
                     (header::CONTENT_TYPE, "text/event-stream"),
                     (header::CACHE_CONTROL, "no-cache"),
                 ],
                 format!(
-                    "event: message\ndata: {}\n\nevent: message\ndata: {event}\n\n",
+                    "{prefix}event: message\ndata: {}\n\nevent: message\ndata: {event}\n\n",
                     json!({ "jsonrpc": "2.0", "method": "notifications/message", "params": { "level": "info", "data": "working" } })
                 ),
             )

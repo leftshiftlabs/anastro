@@ -25,6 +25,9 @@ pub enum Cmd {
         /// 1–32 lowercase letters, digits and dashes; its tools are
         /// mcp__<name>__<tool>.
         name: String,
+        /// Authentication: none, header, user_header or oauth.
+        #[arg(long)]
+        auth: Option<String>,
         /// Its Streamable HTTP endpoint (https://…).
         url: String,
         /// A header everyone in the org shares, `Name: value`; `Name: -`
@@ -42,11 +45,43 @@ pub enum Cmd {
         #[arg(short = 'p', long = "project")]
         projects: Vec<String>,
     },
+    /// Edit a server in place. Omitted fields keep their current values.
+    Edit {
+        name: String,
+        #[arg(long)]
+        new_name: Option<String>,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        auth: Option<String>,
+        #[arg(long)]
+        header: Option<String>,
+        #[arg(long)]
+        client_id: Option<String>,
+        #[arg(long)]
+        client_secret_file: Option<std::path::PathBuf>,
+        /// Replace the allowed projects. Use --all-projects to clear restrictions.
+        #[arg(short = 'p', long = "project", conflicts_with = "all_projects")]
+        projects: Vec<String>,
+        #[arg(long)]
+        all_projects: bool,
+    },
+    /// Browse resources and prompts, or read/get one, using your own credential.
+    Request {
+        name: String,
+        /// resources/list, resources/templates/list, resources/read, prompts/list, prompts/get.
+        method: String,
+        #[arg(long, default_value = "{}")]
+        params: String,
+    },
     /// Connect your account: prints the authorization URL to open.
     ///
     /// The authorization server sends the browser back to the cluster's UI.
     Connect {
         name: String,
+        /// Set your own header credential: `Name: value` or `Name: -` for stdin.
+        #[arg(long)]
+        header: Option<String>,
         /// Don't try to open a browser.
         #[arg(long)]
         no_open: bool,
@@ -122,6 +157,7 @@ pub async fn run(session: &Session, flag: Option<&str>, cmd: Cmd) -> anyhow::Res
         }
         Cmd::Add {
             name,
+            auth,
             url,
             header: h,
             client_id,
@@ -143,6 +179,7 @@ pub async fn run(session: &Session, flag: Option<&str>, cmd: Cmd) -> anyhow::Res
                     &format!("/v1/orgs/{}/mcp-servers", o.id),
                     Some(&json!({
                         "name": name,
+                        "auth": auth,
                         "url": url,
                         "header": h.as_deref().map(header).transpose()?,
                         "client_id": client_id,
@@ -159,8 +196,67 @@ pub async fn run(session: &Session, flag: Option<&str>, cmd: Cmd) -> anyhow::Res
                 );
             }
         }
-        Cmd::Connect { name, no_open } => {
+        Cmd::Edit {
+            name,
+            new_name,
+            url,
+            auth,
+            header: h,
+            client_id,
+            client_secret_file,
+            projects,
+            all_projects,
+        } => {
             let s = server(session, flag, &name).await?;
+            let client_secret = client_secret_file
+                .map(std::fs::read_to_string)
+                .transpose()?
+                .map(|s| s.trim().to_owned());
+            let projects = if all_projects {
+                Some(Vec::new())
+            } else if projects.is_empty() {
+                None
+            } else {
+                Some(projects)
+            };
+            let s: McpServer = session.call(None, Method::PATCH, &format!("/v1/mcp-servers/{}",s.id), Some(&json!({"name":new_name,"url":url,"auth":auth,"header":h.as_deref().map(header).transpose()?,"client_id":client_id,"client_secret":client_secret,"projects":projects}))).await?;
+            println!("updated {} ({})", s.name, s.auth);
+        }
+        Cmd::Request {
+            name,
+            method,
+            params,
+        } => {
+            let s = server(session, flag, &name).await?;
+            let params: Value = serde_json::from_str(&params).context("--params must be JSON")?;
+            let result: Value = session
+                .call(
+                    None,
+                    Method::POST,
+                    &format!("/v1/mcp-servers/{}/catalog", s.id),
+                    Some(&json!({"server":s.name,"method":method,"params":params})),
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Cmd::Connect {
+            name,
+            no_open,
+            header: h,
+        } => {
+            let s = server(session, flag, &name).await?;
+            if let Some(h) = h {
+                session
+                    .call::<Value>(
+                        None,
+                        Method::PUT,
+                        &format!("/v1/mcp-servers/{}/connection", s.id),
+                        Some(&header(&h)?),
+                    )
+                    .await?;
+                println!("connected to {}", s.name);
+                return Ok(());
+            }
             let a: McpAuthorization = session
                 .call(
                     None,

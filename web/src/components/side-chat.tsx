@@ -1,3 +1,4 @@
+import { McpInteractions } from "./chat/mcp-interactions";
 // Side chats (§14.14), after T3 Code's (MIT; see THIRD_PARTY_NOTICES.md):
 // useSideChat, which forks the thread's latest stable point and sends the
 // question there, SideChatPane, the right panel's side chat tab, its
@@ -253,6 +254,7 @@ export function SideChatPane({ thread }: { thread: string }) {
                 deciding={decide.isPending}
                 decide={(approval, decision, remember) => decide.mutate({ approval, decision, remember })}
               />
+              <McpInteractions thread={thread} />
               <QuestionPanel pending={pendingQuestions} answering={respond.isPending} answer={(question, answers) => respond.mutate({ question, answers })} />
             </>
           }

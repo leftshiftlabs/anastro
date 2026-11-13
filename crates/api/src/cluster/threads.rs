@@ -665,6 +665,7 @@ async fn restore_machines(
     tag = "threads",
     operation_id = "create_thread",
     extensions(
+        ("x-mcp" = json!(true)),
         ("x-roles" = json!(["project:editor"])),
         ("x-resource" = json!({ "kind": "project", "body": "project" })),
     ),
@@ -773,6 +774,7 @@ struct ListQuery {
     tag = "threads",
     operation_id = "list_threads",
     extensions(
+        ("x-mcp" = json!(true)),
         ("x-roles" = json!(["project:viewer"])),
         ("x-resource" = json!({ "kind": "project", "query": "project" })),
     ),
@@ -898,6 +900,7 @@ fn excerpt(text: &str, q: &str) -> Option<String> {
     tag = "threads",
     operation_id = "search_threads",
     extensions(
+        ("x-mcp" = json!(true)),
         ("x-roles" = json!(["project:viewer"])),
         ("x-resource" = json!({ "kind": "project", "query": "project" })),
     ),
@@ -967,6 +970,7 @@ async fn search_threads(
     tag = "threads",
     operation_id = "get_thread",
     extensions(
+        ("x-mcp" = json!(true)),
         ("x-roles" = json!(["project:viewer"])),
         ("x-resource" = json!({ "kind": "thread", "path": "id" })),
     ),
@@ -1451,6 +1455,7 @@ async fn remove(
     tag = "threads",
     operation_id = "send_message",
     extensions(
+        ("x-mcp" = json!(true)),
         ("x-roles" = json!(["project:editor"])),
         ("x-resource" = json!({ "kind": "thread", "path": "id" })),
     ),
@@ -1491,6 +1496,7 @@ async fn send_message(
     tag = "threads",
     operation_id = "steer_thread",
     extensions(
+        ("x-mcp" = json!(true)),
         ("x-roles" = json!(["project:editor"])),
         ("x-resource" = json!({ "kind": "thread", "path": "id" })),
     ),
@@ -2394,6 +2400,7 @@ struct EntriesQuery {
     tag = "threads",
     operation_id = "thread_entries",
     extensions(
+        ("x-mcp" = json!(true)),
         ("x-roles" = json!(["project:viewer"])),
         ("x-resource" = json!({ "kind": "thread", "path": "id" })),
     ),

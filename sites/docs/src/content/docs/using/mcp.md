@@ -20,13 +20,14 @@ anastroctl mcp add internal https://mcp.example.com/mcp --header 'Authorization:
 anastroctl mcp add sentry https://mcp.sentry.dev/mcp --project api --project web
 ```
 
-The server must speak MCP's Streamable HTTP transport over `https://`, at a public address. Adding
+The server must speak MCP's Streamable HTTP or legacy HTTP+SSE transport over `https://`, at a public address. Adding
 it checks first that it answers, and whether it describes OAuth.
 
 | Authentication | Who it acts as |
 |---|---|
 | No authentication | Nobody in particular |
 | Shared header | One header (`Authorization: Bearer …`, `X-API-Key: …`) that everyone in the org shares |
+| Header, per user | Each person supplies their own header; threads use the acting-as person's credential |
 | OAuth | Each person connects their own account, and threads act as that person |
 
 For an OAuth server whose authorization server doesn't register clients itself, pass a client you
@@ -66,11 +67,35 @@ anastroctl mcp disconnect linear
 - Every call is in the audit log with the server, tool, thread and person, but never the arguments
   or results.
 
-:::note[Not yet]
-Anastro as an MCP server for your own MCP clients; servers that only speak the older HTTP+SSE
-transport; editing a server in place (remove it and add it again); and a shared header per person
-rather than per org.
-:::
+## Edit servers and use your own key
+
+Pick **Edit** on a server in Settings to change its name, URL, authentication or project access.
+Changing its URL or OAuth identity disconnects existing accounts. Credentials are never shown
+back to the browser.
+
+```sh
+anastroctl mcp edit linear --new-name issues --project api
+anastroctl mcp add private https://mcp.example.com/sse --auth user_header
+anastroctl mcp connect private --header 'Authorization: -'
+```
+
+## Resources, prompts and server questions
+
+Expand a server's tools in Settings to browse its resources and prompt templates. Agents can also
+browse and read them through `mcp_request`. A remote prompt is returned as data for review.
+
+A remote server may ask you for information or request a model response. Its request appears above
+the thread's composer with the server's name. Only the person the thread acts as can answer it.
+Never provide passwords or API tokens through these forms. Sampling asks you to review the prompt
+before generation and the response before sharing it, even in full-access threads. It uses your
+org's default model and shares no conversation context automatically.
+
+## Use Anastro from an MCP client
+
+Add your cluster's HTTPS UI address followed by `/mcp` to the client, such as
+`https://anastro.example.com/mcp`. Sign in to Anastro and choose the projects and tools to grant.
+Access lasts one hour; revoke it earlier in **Settings → API tokens**. Calls use your current
+project roles. A client cannot grant itself credentials or bypass an approval through MCP.
 
 ## Next
 

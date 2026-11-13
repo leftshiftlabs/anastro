@@ -4,6 +4,54 @@
  */
 
 export interface paths {
+    "/.well-known/oauth-authorization-server": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["mcp_authorization_metadata"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/.well-known/oauth-protected-resource": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["mcp_resource_metadata"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/.well-known/oauth-protected-resource/mcp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["mcp_resource_metadata_at_path"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/healthz": {
         parameters: {
             query?: never;
@@ -1917,6 +1965,23 @@ export interface paths {
         delete: operations["remove_mcp_server"];
         options?: never;
         head?: never;
+        /** Edit a server, keeping its ID and creation metadata. Identity changes discard grants. */
+        patch: operations["update_mcp_server"];
+        trace?: never;
+    };
+    "/v1/mcp-servers/{id}/catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["browse_mcp_catalog"];
+        delete?: never;
+        options?: never;
+        head?: never;
         patch?: never;
         trace?: never;
     };
@@ -1948,7 +2013,8 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
-        put?: never;
+        /** Store only the caller's header. A thread cannot set credentials for its acting-as user. */
+        put: operations["set_mcp_header"];
         post?: never;
         /**
          * Disconnect your account: your tokens for the server are deleted, and
@@ -1971,6 +2037,38 @@ export interface paths {
         get: operations["list_mcp_server_tools"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp/authorize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["authorize_mcp_client"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp/consent/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_mcp_consent"];
+        put?: never;
+        post: operations["decide_mcp_consent"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2071,6 +2169,38 @@ export interface paths {
         get: operations["operations_version"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp/register": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["register_mcp_client"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp/token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["exchange_mcp_code"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2516,6 +2646,23 @@ export interface paths {
          *     tokens also need the cluster's `inference.policy.allow_machine_tokens`.
          */
         patch: operations["update_project_inference"];
+        trace?: never;
+    };
+    "/v1/projects/{project}/machines": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List machines in one project, for clients with project-limited credentials. */
+        get: operations["list_project_machines"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/projects/{project}/members": {
@@ -3180,6 +3327,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/threads/{id}/mcp/interactions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_mcp_interactions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/mcp/interactions/{interaction}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["reply_mcp_interaction"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/mcp/request": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["request_thread_mcp"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/mcp/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["thread_mcp_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/threads/{id}/mcp/tools": {
         parameters: {
             query?: never;
@@ -3801,7 +4012,7 @@ export interface components {
         /** @description `POST /v1/orgs/{org}/mcp-servers`. */
         AddMcpServer: {
             /**
-             * @description `none`, `header` or `oauth`; default: `header` with a header, `oauth`
+             * @description `none`, `header`, `user_header` or `oauth`; default: `header` with a header, `oauth`
              *     with a client ID or when the server asks for authorization, else
              *     `none`.
              */
@@ -3817,7 +4028,7 @@ export interface components {
             name: string;
             /** @description Projects (IDs or names) that may use it; empty for all. */
             projects?: string[];
-            /** @description The server's Streamable HTTP endpoint (`https://…`). */
+            /** @description The server's Streamable HTTP or legacy HTTP+SSE endpoint (`https://…`). */
             url: string;
         };
         AddRepo: {
@@ -4302,6 +4513,11 @@ export interface components {
             decision: components["schemas"]["Decision"];
             /** @description Always allow this command (or action) in the project. Project owners only. */
             remember?: boolean;
+        };
+        DecideMcpConsent: {
+            approve: boolean;
+            projects?: string[];
+            scopes?: string[];
         };
         /** @description Approve (optionally renamed, or to another enabled write vault) or reject. */
         DecideSave: {
@@ -5140,11 +5356,32 @@ export interface components {
             is_error: boolean;
             structured_content?: unknown;
         };
+        /** @description A pending request from an external MCP client, to display on the consent screen. */
+        McpConsent: {
+            client_name: string;
+            /** Format: uuid */
+            id: string;
+            redirect_uri: string;
+            scopes: string[];
+        };
         /** @description A static header sent with every request to the server. */
         McpHeader: {
             /** @description `Authorization`, `X-API-Key`, … */
             name: string;
             value: string;
+        };
+        /** @description A remote server's human interaction. Only its acting-as user may answer. */
+        McpInteraction: {
+            /** Format: uuid */
+            id: string;
+            method: string;
+            params: unknown;
+            server: string;
+        };
+        McpInteractionReply: {
+            /** @description accept, decline or cancel. Sampling accepts only after reviewing its output. */
+            action: string;
+            content?: unknown;
         };
         /** @description What a server said to an `initialize`. */
         McpProbe: {
@@ -5165,9 +5402,18 @@ export interface components {
             /** @description A name for it, from what it calls itself or its host. */
             suggested_name: string;
         };
+        McpRedirect: {
+            redirect_uri: string;
+        };
+        /** @description A bounded set of MCP operations, called with the thread's acting-as credential. */
+        McpRequest: {
+            method: string;
+            params?: unknown;
+            server: string;
+        };
         /** @description A server, and where the caller stands with it. */
         McpServer: {
-            /** @description `none`, `header` or `oauth`. */
+            /** @description `none`, `header`, `user_header` or `oauth`. */
             auth: string;
             /** Format: date-time */
             connected_at?: string | null;
@@ -6376,6 +6622,8 @@ export interface components {
         };
         /** @description `GET /v1/threads/{id}/mcp/tools`. */
         ThreadMcpTools: {
+            /** @description Server names, including servers which offer only resources or prompts. */
+            servers?: string[];
             tools: components["schemas"]["McpTool"][];
             unavailable: components["schemas"]["McpUnavailable"][];
         };
@@ -6504,6 +6752,19 @@ export interface components {
             id: string;
             /** @description Changes the caller's snooze, independently of auto-resume. */
             snooze?: boolean | null;
+        };
+        /**
+         * @description Change a server without replacing its identity. Credentials are kept when omitted.
+         *     Changing its URL, authentication or OAuth client invalidates existing connections.
+         */
+        UpdateMcpServer: {
+            auth?: string | null;
+            client_id?: string | null;
+            client_secret?: string | null;
+            header?: components["schemas"]["McpHeader"] | null;
+            name?: string | null;
+            projects?: string[] | null;
+            url?: string | null;
         };
         /** @description What `PATCH /v1/threads/{id}` changes; what's left out stays as it is. */
         UpdateThread: {
@@ -6694,6 +6955,63 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    mcp_authorization_metadata: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    mcp_resource_metadata: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    mcp_resource_metadata_at_path: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
     health: {
         parameters: {
             query?: never;
@@ -10979,6 +11297,64 @@ export interface operations {
             };
         };
     };
+    update_mcp_server: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateMcpServer"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpServer"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    browse_mcp_catalog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
     connect_mcp_server: {
         parameters: {
             query?: never;
@@ -11019,6 +11395,37 @@ export interface operations {
                 };
             };
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    set_mcp_header: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpHeader"];
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -11092,6 +11499,77 @@ export interface operations {
                 };
             };
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    authorize_mcp_client: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            303: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_mcp_consent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpConsent"];
+                };
+            };
+        };
+    };
+    decide_mcp_consent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DecideMcpConsent"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpRedirect"];
+                };
+            };
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -11251,6 +11729,54 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["NodeVersion"];
+                };
+            };
+        };
+    };
+    register_mcp_client: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": unknown;
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    exchange_mcp_code: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/x-www-form-urlencoded": {
+                    [key: string]: string;
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
         };
@@ -12495,6 +13021,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_project_machines: {
+        parameters: {
+            query?: {
+                /** @description Only this project's machines. Default: every project you can see. */
+                project?: string;
+                /** @description Only attached (`true`) or unattached (`false`) machines. */
+                attached?: boolean;
+                state?: components["schemas"]["MachineState"];
+                /** @description Only machines attached to this thread. */
+                thread?: string;
+                /** @description Only the machine whose workspace holds this snapshot. */
+                fs_id?: string;
+            };
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Machine"][];
                 };
             };
         };
@@ -14049,6 +14606,105 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_mcp_interactions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpInteraction"][];
+                };
+            };
+        };
+    };
+    reply_mcp_interaction: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                interaction: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpInteractionReply"];
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    request_thread_mcp: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    thread_mcp_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpServer"][];
                 };
             };
         };

@@ -1004,6 +1004,20 @@ pub(crate) async fn complete(
     system: &str,
     prompt: &str,
 ) -> Result<String, Refused> {
+    sample(inf, db, on, system, prompt, 1024)
+        .await
+        .map(|(_, text)| text)
+}
+
+/// A bounded, isolated MCP sampling call with its actual selected model.
+pub(crate) async fn sample(
+    inf: &Inference,
+    db: &Db,
+    on: OnBehalf,
+    system: &str,
+    prompt: &str,
+    max_tokens: u64,
+) -> Result<(String, String), Refused> {
     let s = serving(inf, db, on.org, None).await?.ok_or_else(|| {
         Refused::new(
             StatusCode::NOT_FOUND,
@@ -1020,9 +1034,11 @@ pub(crate) async fn complete(
             "instructions": system,
             "input": [{ "role": "user", "content": prompt }],
             "store": false,
+            "max_output_tokens": max_tokens,
         }),
         Dialect::ChatCompletions => serde_json::json!({
             "model": s.model,
+            "max_tokens": max_tokens,
             "messages": [
                 { "role": "system", "content": system },
                 { "role": "user", "content": prompt },
@@ -1030,7 +1046,7 @@ pub(crate) async fn complete(
         }),
         Dialect::Messages => serde_json::json!({
             "model": s.model,
-            "max_tokens": 1024,
+            "max_tokens": max_tokens,
             "system": system,
             "messages": [{ "role": "user", "content": prompt }],
         }),
@@ -1065,7 +1081,7 @@ pub(crate) async fn complete(
     let v = collect(resp, &mut recorder, codex)
         .await
         .map_err(upstream)?;
-    Ok(answer_text(s.dialect, &v))
+    Ok((s.model, answer_text(s.dialect, &v)))
 }
 
 /// The text of a whole response, in any of the dialects.

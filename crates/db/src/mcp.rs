@@ -69,7 +69,7 @@ pub async fn add_server(db: &Db, s: &Server) -> Result<bool, sqlx::Error> {
     let mut tx = conn.begin().await?;
     let added = sqlx::query(
         "insert into integrations.mcp_servers (id, org_id, name, url, auth, projects, wrapped_dek, \
-         ciphertext, probe, created_by) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+         ciphertext, probe, created_by, created_at) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
          on conflict (org_id, name) do nothing",
     )
     .bind(s.id)
@@ -82,6 +82,7 @@ pub async fn add_server(db: &Db, s: &Server) -> Result<bool, sqlx::Error> {
     .bind(&s.ciphertext)
     .bind(&s.probe)
     .bind(s.created_by)
+    .bind(s.created_at)
     .execute(&mut *tx)
     .await?
     .rows_affected()
@@ -100,9 +101,19 @@ pub async fn add_server(db: &Db, s: &Server) -> Result<bool, sqlx::Error> {
 }
 
 /// Remove a server, its clients and everyone's connections to it.
-pub async fn remove_server(db: &Db, id: Uuid, by: Option<Uuid>) -> Result<bool, sqlx::Error> {
+pub async fn remove_server(
+    db: &Db,
+    id: Uuid,
+    by: Option<Uuid>,
+) -> Result<Vec<Connection>, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
+    sqlx::query("select id from integrations.mcp_servers where id=$1 for update")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let grants = sqlx::query_as("delete from integrations.mcp_connections where server_id=$1 returning server_id,user_id,status,status_detail,wrapped_dek,ciphertext,expires_at,scope,connected_at,updated_at")
+        .bind(id).fetch_all(&mut *tx).await?;
     let row: Option<(Uuid, String)> =
         sqlx::query_as("delete from integrations.mcp_servers where id = $1 returning org_id, name")
             .bind(id)
@@ -118,7 +129,7 @@ pub async fn remove_server(db: &Db, id: Uuid, by: Option<Uuid>) -> Result<bool, 
         .await?;
     }
     tx.commit().await?;
-    Ok(row.is_some())
+    Ok(grants)
 }
 
 /// A client registered for a server at a redirect URI, and the issuer it's
@@ -434,4 +445,101 @@ pub async fn org_project(db: &Db, org: Uuid, key: &str) -> Result<Option<Uuid>, 
     .bind(key)
     .fetch_optional(&mut *conn)
     .await
+}
+
+/// Compare-and-swap an edit so a concurrent administrator cannot overwrite credentials.
+pub async fn update_server(
+    db: &Db,
+    old: &Server,
+    s: &Server,
+    reset: bool,
+    by: Option<Uuid>,
+) -> Result<Option<Vec<Connection>>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let changed = sqlx::query("update integrations.mcp_servers set name=$2, url=$3, auth=$4, projects=$5, wrapped_dek=$6, ciphertext=$7, probe=$8 where id=$1 and ciphertext=$9 and name=$10 and projects=$11")
+        .bind(s.id).bind(&s.name).bind(&s.url).bind(&s.auth).bind(&s.projects)
+        .bind(&s.wrapped_dek).bind(&s.ciphertext).bind(&s.probe).bind(&old.ciphertext)
+        .bind(&old.name).bind(&old.projects).execute(&mut *tx).await?.rows_affected() == 1;
+    let mut grants = Vec::new();
+    if changed {
+        if reset {
+            grants=sqlx::query_as("delete from integrations.mcp_connections where server_id=$1 returning server_id,user_id,status,status_detail,wrapped_dek,ciphertext,expires_at,scope,connected_at,updated_at")
+                .bind(s.id).fetch_all(&mut *tx).await?;
+            for statement in [
+                "delete from integrations.mcp_oauth_clients where server_id=$1",
+                "delete from integrations.mcp_oauth_states where server_id=$1",
+                "delete from integrations.mcp_interactions where server_id=$1",
+            ] {
+                sqlx::query(statement).bind(s.id).execute(&mut *tx).await?;
+            }
+        }
+        emit_event(
+            &mut *tx,
+            "mcp.server_updated",
+            &format!("mcp_server:{}", s.id),
+            json!({"org":s.org_id,"server":s.id,"name":s.name,"by":by,"connections_reset":reset}),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(changed.then_some(grants))
+}
+
+/// Prevent an authorization or header probe in flight from restoring a grant
+/// after an administrator changes or removes the server.
+pub async fn save_connection(db: &Db, s: &Server, c: &Connection) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let current: Option<Vec<u8>> =
+        sqlx::query_scalar("select ciphertext from integrations.mcp_servers where id=$1 for share")
+            .bind(s.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if current.as_deref() != Some(s.ciphertext.as_slice()) {
+        return Ok(false);
+    }
+    save_tokens(&mut tx, c, s.org_id, true).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Source keys come only from the transport admission middleware, never a
+/// client-supplied forwarding header. Serialize the global storage bound too.
+pub async fn admit_public_flow(
+    db: &Db,
+    source: crate::admission::Source,
+    flow: &str,
+    limit: i32,
+) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('mcp.public-admission',0))")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("delete from auth.mcp_public_admission where expires_at<=now()")
+        .execute(&mut *tx)
+        .await?;
+    let existing: Option<i32> = sqlx::query_scalar(
+        "select attempts from auth.mcp_public_admission where source_hash=$1 and flow=$2",
+    )
+    .bind(source.bytes())
+    .bind(flow)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if existing.is_some_and(|n| n >= limit) {
+        return Ok(false);
+    }
+    if existing.is_none() {
+        let count: i64 = sqlx::query_scalar("select count(*) from auth.mcp_public_admission")
+            .fetch_one(&mut *tx)
+            .await?;
+        if count >= 10_000 {
+            return Ok(false);
+        }
+    }
+    sqlx::query("insert into auth.mcp_public_admission(source_hash,flow,attempts,expires_at) values($1,$2,1,now()+interval '10 minutes') on conflict(source_hash,flow) do update set attempts=auth.mcp_public_admission.attempts+1")
+        .bind(source.bytes()).bind(flow).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(true)
 }

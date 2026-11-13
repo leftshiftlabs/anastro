@@ -46,6 +46,9 @@ when { resource has project_editor && principal in resource.project_editor };
 @id("auth_methods:public")
 permit (principal, action == Action::"auth_methods", resource);
 
+@id("authorize_mcp_client:public")
+permit (principal, action == Action::"authorize_mcp_client", resource);
+
 @id("bash:project:editor")
 permit (principal, action == Action::"bash", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -57,6 +60,10 @@ when { resource has project_editor && principal in resource.project_editor };
 @id("bind_secret:project:owner")
 permit (principal, action == Action::"bind_secret", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
+
+@id("browse_mcp_catalog:authenticated")
+permit (principal, action == Action::"browse_mcp_catalog", resource)
+when { principal is User || principal is ServiceAccount };
 
 @id("call_thread_mcp_tool:project:editor")
 permit (principal, action == Action::"call_thread_mcp_tool", resource)
@@ -185,6 +192,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"decide_approval", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("decide_mcp_consent:authenticated")
+permit (principal, action == Action::"decide_mcp_consent", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("decide_secret_approval:project:editor")
 permit (principal, action == Action::"decide_secret_approval", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -251,6 +262,9 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"enroll_device", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("exchange_mcp_code:public")
+permit (principal, action == Action::"exchange_mcp_code", resource);
+
 @id("finish_enrollment:public")
 permit (principal, action == Action::"finish_enrollment", resource);
 
@@ -314,6 +328,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("get_machine:thread:project:viewer")
 permit (principal is Thread, action == Action::"get_machine", resource)
 when { resource has project_viewer && principal in resource.project_viewer };
+
+@id("get_mcp_consent:authenticated")
+permit (principal, action == Action::"get_mcp_consent", resource)
+when { principal is User || principal is ServiceAccount };
 
 @id("get_mcp_server:authenticated")
 permit (principal, action == Action::"get_mcp_server", resource)
@@ -478,6 +496,10 @@ when { principal is User || principal is ServiceAccount };
 @id("list_machines:thread")
 permit (principal in Role::"thread", action == Action::"list_machines", resource);
 
+@id("list_mcp_interactions:project:viewer")
+permit (principal, action == Action::"list_mcp_interactions", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
 @id("list_mcp_server_tools:authenticated")
 permit (principal, action == Action::"list_mcp_server_tools", resource)
 when { principal is User || principal is ServiceAccount };
@@ -520,6 +542,10 @@ when { principal is User || principal is ServiceAccount };
 @id("list_passkeys:authenticated")
 permit (principal, action == Action::"list_passkeys", resource)
 when { principal is User || principal is ServiceAccount };
+
+@id("list_project_machines:project:viewer")
+permit (principal, action == Action::"list_project_machines", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
 @id("list_project_members:project:viewer")
 permit (principal, action == Action::"list_project_members", resource)
@@ -645,8 +671,17 @@ when { resource has project_viewer && principal in resource.project_viewer };
 permit (principal, action == Action::"machine_terminal", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("mcp_authorization_metadata:public")
+permit (principal, action == Action::"mcp_authorization_metadata", resource);
+
 @id("mcp_oauth_callback:public")
 permit (principal, action == Action::"mcp_oauth_callback", resource);
+
+@id("mcp_resource_metadata:public")
+permit (principal, action == Action::"mcp_resource_metadata", resource);
+
+@id("mcp_resource_metadata_at_path:public")
+permit (principal, action == Action::"mcp_resource_metadata_at_path", resource);
 
 @id("message_subagent:project:editor")
 permit (principal, action == Action::"message_subagent", resource)
@@ -742,6 +777,9 @@ permit (principal in Role::"cluster:operator", action == Action::"rebalance_host
 permit (principal, action == Action::"regenerate_thread_title", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("register_mcp_client:public")
+permit (principal, action == Action::"register_mcp_client", resource);
+
 @id("rekey_cluster_secrets:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"rekey_cluster_secrets", resource);
 
@@ -793,6 +831,18 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("replace_device:authenticated")
 permit (principal, action == Action::"replace_device", resource)
 when { principal is User || principal is ServiceAccount };
+
+@id("reply_mcp_interaction:project:editor")
+permit (principal, action == Action::"reply_mcp_interaction", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("request_thread_mcp:project:editor")
+permit (principal, action == Action::"request_thread_mcp", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("request_thread_mcp:thread:project:editor")
+permit (principal is Thread, action == Action::"request_thread_mcp", resource)
+when { resource has project_editor && principal in resource.project_editor };
 
 @id("restore_machine:project:editor")
 permit (principal, action == Action::"restore_machine", resource)
@@ -877,6 +927,10 @@ permit (principal in Role::"cluster:admin", action == Action::"set_cluster_secre
 
 @id("set_default_inference_account:authenticated")
 permit (principal, action == Action::"set_default_inference_account", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("set_mcp_header:authenticated")
+permit (principal, action == Action::"set_mcp_header", resource)
 when { principal is User || principal is ServiceAccount };
 
 @id("set_org_member:org:admin")
@@ -999,6 +1053,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"thread_events", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
+@id("thread_mcp_status:project:viewer")
+permit (principal, action == Action::"thread_mcp_status", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
 @id("unarchive_thread:project:editor")
 permit (principal, action == Action::"unarchive_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -1041,6 +1099,10 @@ when { principal is User || principal is ServiceAccount };
 @id("update_limit_recovery:project:editor")
 permit (principal, action == Action::"update_limit_recovery", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("update_mcp_server:authenticated")
+permit (principal, action == Action::"update_mcp_server", resource)
+when { principal is User || principal is ServiceAccount };
 
 @id("update_op_connection:org:member")
 permit (principal, action == Action::"update_op_connection", resource)
