@@ -13,6 +13,9 @@ class WorkflowSecurityChecker
   SHA_40 = /\A[0-9a-fA-F]{40}\z/
   SHA_256_IMAGE = /@sha256:[0-9a-fA-F]{64}\z/
   EXACT_VERSION = /\A[0-9]+\.[0-9]+\.[0-9]+\z/
+  # The comment names the upstream ref represented by the pinned SHA. Accept
+  # exact SemVer-style tags and conventional default branches, not prose.
+  ACTION_VERSION_ANNOTATION = /\A(?:v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?|main|master)\z/
   BLOCK_SCALAR_STYLES = [Psych::Nodes::Scalar::LITERAL, Psych::Nodes::Scalar::FOLDED].freeze
 
   attr_reader :errors
@@ -282,23 +285,29 @@ class WorkflowSecurityChecker
   def version_annotation?(parsed, key, value)
     previous_line = key.start_line - 1
     if previous_line >= 0
-      text = parsed.lines.fetch(previous_line, "").strip
-      return true if text.start_with?("#") && !text.delete_prefix("#").strip.empty?
+      current_indent = parsed.lines.fetch(key.start_line, "")[/\A */].length
+      text = parsed.lines.fetch(previous_line, "").delete_suffix("\n").delete_suffix("\r")
+      match = /\A( *)#(.*)\z/.match(text)
+      return true if match && match[1].length == current_indent && version_annotation_text?(match[2])
     end
 
-    line_numbers = [key.start_line, value.start_line]
-    line_numbers << value.end_line unless BLOCK_SCALAR_STYLES.include?(value.style)
-    line_numbers.uniq.any? do |line_number|
-      comment = yaml_comment(parsed.lines.fetch(line_number, ""))
-      comment && !comment.strip.empty?
+    line_positions = [[key.start_line, 0], [value.start_line, 0]]
+    line_positions << [value.end_line, value.end_column] unless BLOCK_SCALAR_STYLES.include?(value.style)
+    line_positions.uniq.any? do |line_number, start_column|
+      comment = yaml_comment(parsed.lines.fetch(line_number, ""), start_column)
+      comment && version_annotation_text?(comment)
     end
   end
 
-  def yaml_comment(line)
+  def version_annotation_text?(text)
+    ACTION_VERSION_ANNOTATION.match?(text.strip)
+  end
+
+  def yaml_comment(line, start_column = 0)
     single_quoted = false
     double_quoted = false
     escaped = false
-    index = 0
+    index = start_column
 
     while index < line.length
       character = line[index]

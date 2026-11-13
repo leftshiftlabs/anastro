@@ -10,7 +10,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   SHA = "a" * 40
   DIGEST = "b" * 64
 
-  def test_accepts_quoted_keys_flow_maps_and_folded_pinned_action
+  def test_accepts_quoted_keys_and_preceding_version_annotation
     errors = check(<<~YAML)
       name: secure
       "on": { "push": null }
@@ -24,6 +24,27 @@ class WorkflowSecurityCheckerTest < Minitest::Test
             - "uses": >-
                 actions/checkout@#{SHA}
             - { "uses": "docker://alpine@sha256:#{DIGEST}" }
+    YAML
+
+    assert_empty errors
+  end
+
+  def test_accepts_inline_annotations_in_block_flow_and_folded_yaml
+    errors = check(<<~YAML)
+      name: secure
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: actions/checkout@#{SHA} # v4.4.0
+            - { name: "literal # is quoted", "uses": "actions/cache@#{SHA}" } # v2.9.3
+            - "uses": >- # master
+                dtolnay/rust-toolchain@#{SHA}
+              with: { "toolchain": "1.82.0" }
+            - "uses": "actions/checkout@\\
+                #{SHA}" # v1.2.3-rc.1+build.5
     YAML
 
     assert_empty errors
@@ -99,6 +120,50 @@ class WorkflowSecurityCheckerTest < Minitest::Test
           runs-on: ubuntu-latest
           steps:
             - "uses": "actions/checkout@#{SHA}"
+    YAML
+
+    assert_error errors, "pinned action needs an adjacent version comment"
+  end
+
+  def test_rejects_invalid_version_annotation_text
+    invalid_annotations = [
+      "this-is-not-a-version",
+      "",
+      "#123",
+      "release #{SHA} is pinned",
+      SHA,
+      "v4.4"
+    ]
+
+    invalid_annotations.each do |annotation|
+      errors = check(<<~YAML)
+        name: annotation
+        on: push
+        permissions: { contents: read }
+        jobs:
+          test:
+            runs-on: ubuntu-latest
+            steps:
+              - uses: actions/checkout@#{SHA} # #{annotation}
+      YAML
+
+      assert_error errors, "pinned action needs an adjacent version comment"
+    end
+  end
+
+  def test_does_not_borrow_comments_from_another_yaml_element
+    errors = check(<<~YAML)
+      name: annotation
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - name: "quoted # v4.4.0"
+              run: echo previous # v4.4.0
+              # v4.4.0
+            - uses: actions/checkout@#{SHA}
     YAML
 
     assert_error errors, "pinned action needs an adjacent version comment"
