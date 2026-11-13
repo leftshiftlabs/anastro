@@ -10,7 +10,7 @@
 //! portability arrives later). A forced move resumes from the last Portable
 //! snapshot, which is how far back that lag reaches.
 //!
-//! An unmount checkpoints, takes the mount away and keeps the lease until
+//! An unmount takes the mount away, checkpoints and keeps the lease until
 //! the uploads are done (at most [`DRAIN`]), so a graceful move never loses
 //! work; mounting the same branch again meanwhile takes the volume back.
 //! After a restart, a runner's local state for the branch resumes where it
@@ -805,15 +805,7 @@ impl Runner {
         let handed_over = m.handed_over.load(Ordering::SeqCst);
         // Stop the kernel client before the last seal. A checkpoint before
         // detach can omit writes accepted while the kernel unmounts.
-        if let Some(a) = m.attached() {
-            tokio::task::spawn_blocking(move || {
-                a.sync()?;
-                a.detach()
-            })
-            .await?
-            .map_err(|e| RunError::internal(format!("unmounting: {e:#}")))?;
-            *m.attached.lock().expect("attached") = None;
-        }
+        self.detach(m).await?;
         let out = if checkpoint && !handed_over && !m.fenced.load(Ordering::SeqCst) {
             match self.checkpoint_locked(m, None).await {
                 Ok(c) => Some(c),
@@ -840,6 +832,19 @@ impl Runner {
             self.drain(m.clone());
         }
         Ok(out)
+    }
+
+    async fn detach(&self, m: &Mounted) -> Result<(), RunError> {
+        if let Some(a) = m.attached() {
+            tokio::task::spawn_blocking(move || {
+                a.sync()?;
+                a.detach()
+            })
+            .await?
+            .map_err(|e| RunError::internal(format!("unmounting: {e:#}")))?;
+            *m.attached.lock().expect("attached") = None;
+        }
+        Ok(())
     }
 
     /// Release the lease once the volume's uploads are done.
@@ -1126,8 +1131,8 @@ impl Runner {
         self.cp.mark_portable(&s.to_string(), lease).await
     }
 
-    /// At shutdown: seal and commit what each mount has (no guest flush:
-    /// the host agent isn't asking), then unmount. Leases stay: a restarted
+    /// At shutdown: detach, then seal and commit what each mount has (no guest
+    /// flush: the host agent isn't asking). Leases stay: a restarted
     /// runner takes them up again.
     pub async fn shutdown(self: &Arc<Self>) {
         let mounts: Vec<_> = self
@@ -1140,18 +1145,16 @@ impl Runner {
         for m in mounts {
             let machine = *m.machine.lock().expect("machine");
             let _op = self.lock(machine).await;
+            if let Err(e) = self.detach(&m).await {
+                tracing::warn!(%machine, error = %e, "unmounting at shutdown; keeping writer alive for retry");
+                continue;
+            }
             match tokio::time::timeout(Duration::from_secs(20), self.checkpoint_locked(&m, None))
                 .await
             {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => tracing::warn!(%machine, error = %e, "checkpoint at shutdown"),
                 Err(_) => tracing::warn!(%machine, "checkpoint at shutdown timed out"),
-            }
-            let attached = m.attached.lock().expect("attached").take();
-            if let Some(a) = attached
-                && let Err(e) = a.detach()
-            {
-                tracing::warn!(%machine, error = format!("{e:#}"), "unmounting at shutdown");
             }
             m.stop_tasks();
         }

@@ -309,17 +309,20 @@ async fn writes_pause_while_the_lease_cant_be_renewed() {
 /// Emulate a final kernel write during detach, after the earlier flush barrier.
 /// It must be in the final seal, and a failed detach must retain the live mount.
 #[tokio::test(flavor = "multi_thread")]
-async fn unmount_seals_writes_accepted_during_detach() {
+async fn unmount_and_shutdown_preserve_failed_detaches_and_final_writes() {
     use anastro_dwfsd::runner::{Attached, Frontend};
     use std::path::Path;
     struct LastWrite;
-    struct Client(Arc<Volume>);
+    struct Client(Arc<Volume>, std::sync::atomic::AtomicBool);
     impl Frontend for LastWrite {
         fn prepare(&self, _: &Path) -> anyhow::Result<()> {
             Ok(())
         }
         fn attach(&self, v: Arc<Volume>, _: &Path, _: &str) -> anyhow::Result<Arc<dyn Attached>> {
-            Ok(Arc::new(Client(v)))
+            Ok(Arc::new(Client(
+                v,
+                std::sync::atomic::AtomicBool::new(true),
+            )))
         }
     }
     impl Attached for Client {
@@ -327,6 +330,9 @@ async fn unmount_seals_writes_accepted_during_detach() {
             Ok(())
         }
         fn detach(&self) -> anyhow::Result<()> {
+            if self.1.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("mount is busy");
+            }
             let ino = self.0.create(ROOT_INO, b"last", Kind::File, 0o600)?.ino;
             self.0.write(ino, 0, b"accepted before detach finished")?;
             Ok(())
@@ -341,6 +347,9 @@ async fn unmount_seals_writes_accepted_during_detach() {
     );
     let id = Uuid::new_v4();
     runner.mount(id, req(&fake, dir.path())).await.unwrap();
+    assert!(runner.unmount(id, true).await.is_err());
+    assert!(runner.get(id).is_some(), "failed detach keeps the writer");
+    write(runner.volume(id).unwrap(), "retry", b"still writable").await;
     runner.unmount(id, true).await.unwrap();
     runner.finish_uploads(fake.branch).await.unwrap();
     let reader = Runner::new(
@@ -353,7 +362,31 @@ async fn unmount_seals_writes_accepted_during_detach() {
         read(reader.volume(id).unwrap(), "last").await,
         b"accepted before detach finished"
     );
+    assert_eq!(
+        read(reader.volume(id).unwrap(), "retry").await,
+        b"still writable"
+    );
     reader.shutdown().await;
+
+    let fake = Fake::new(&dir.path().join("shutdown-bucket"));
+    let state = dir.path().join("shutdown-writer");
+    let runner = Runner::new(fake.clone(), Arc::new(LastWrite), settings(&state));
+    runner.mount(id, req(&fake, dir.path())).await.unwrap();
+    runner.shutdown().await;
+    write(runner.volume(id).unwrap(), "retry", b"still writable").await;
+    runner.shutdown().await;
+    assert!(fake.head().is_some(), "shutdown commits the final seal");
+    let recovered = Runner::new(fake.clone(), Arc::new(Direct), settings(&state));
+    recovered.mount(id, req(&fake, dir.path())).await.unwrap();
+    assert_eq!(
+        read(recovered.volume(id).unwrap(), "last").await,
+        b"accepted before detach finished"
+    );
+    assert_eq!(
+        read(recovered.volume(id).unwrap(), "retry").await,
+        b"still writable"
+    );
+    recovered.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
