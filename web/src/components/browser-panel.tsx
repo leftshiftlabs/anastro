@@ -206,9 +206,9 @@ export function BrowserPanel({ machine }: { machine: Machine }) {
           <Overlay>
             {state?.status === "closed" ? (
               <>
-                <p>The browser connection was lost.</p>
+                <p>Can't reach {machine.name}'s browser. Still trying…</p>
                 <Button size="xs" variant="outline" onClick={() => v?.reconnect()}>
-                  Reconnect
+                  Reconnect now
                 </Button>
               </>
             ) : (

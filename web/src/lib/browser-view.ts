@@ -130,6 +130,7 @@ export class BrowserView {
       this.pending.clear();
       this.session = undefined;
       if (this.disposed || this.ws !== ws) return;
+      // A restart of apid, or a move, takes a while: past the first tries it says so, and goes on trying.
       const wait = RETRY_MS[Math.min(this.attempt++, RETRY_MS.length - 1)]!;
       this.set({ status: this.attempt > RETRY_MS.length ? "closed" : "reconnecting" });
       this.retry = setTimeout(() => this.connect(), wait);
