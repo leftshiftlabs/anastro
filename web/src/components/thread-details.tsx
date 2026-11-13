@@ -234,7 +234,7 @@ export function ThreadDetails({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.repeat || !matches("thread.details", e)) return;
-      if (e.target instanceof Element && e.target.closest(".xterm")) return;
+      if (e.target instanceof Element && e.target.closest("[data-terminal-id]")) return;
       e.preventDefault();
       setOpen((o) => !o);
     };

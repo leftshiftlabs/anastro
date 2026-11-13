@@ -55,7 +55,7 @@ import { Rows } from "./ui/skeleton";
 import { Toggle } from "./ui/toggle";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 
-// xterm.js and Pierre's views are most of the bundle: load them when their tab opens.
+// Load the terminal and Pierre's views when their tab opens.
 const Terminal = lazy(() => import("./terminal").then((m) => ({ default: m.Terminal })));
 const DiffPanel = lazy(() => import("./diff-panel").then((m) => ({ default: m.DiffPanel })));
 const FilesPanel = lazy(() => import("./files-panel").then((m) => ({ default: m.FilesPanel })));

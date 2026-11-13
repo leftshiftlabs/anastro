@@ -48,7 +48,7 @@ export function TraitsPicker({
     if (!shown) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.repeat || !matches("composer.traits", e)) return;
-      if (e.target instanceof Element && e.target.closest(".xterm, [data-command-palette]")) return;
+      if (e.target instanceof Element && e.target.closest("[data-terminal-id], [data-command-palette]")) return;
       e.preventDefault();
       setOpen(!open);
     };

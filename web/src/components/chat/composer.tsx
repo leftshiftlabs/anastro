@@ -607,7 +607,7 @@ export function Composer({
     const el = input.current;
     const target = e.target instanceof Element ? e.target : null;
     if (!el || el.disabled || e.defaultPrevented || !e.clipboardData) return;
-    if (target?.closest("input, textarea, select, [contenteditable], .xterm, [role=dialog]")) return;
+    if (target?.closest("input, textarea, select, [contenteditable], [data-terminal-id], [role=dialog]")) return;
     const pasted = e.clipboardData.files;
     const plain = e.clipboardData.getData("text/plain");
     if (pasted.length === 0 && !plain) return;
@@ -641,7 +641,7 @@ export function Composer({
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if ((e.code !== "Period" && e.code !== "Comma") || !(isMac ? e.metaKey : e.ctrlKey) || !e.shiftKey || e.altKey) return;
-      if (e.target instanceof Element && e.target.closest(".xterm")) return;
+      if (e.target instanceof Element && e.target.closest("[data-terminal-id]")) return;
       if (onEffortKey.current(e)) e.preventDefault();
     };
     window.addEventListener("keydown", key, true);
@@ -656,7 +656,7 @@ export function Composer({
     const key = (e: KeyboardEvent) => {
       if (e.key.toLowerCase() !== "s" || !(isMac ? e.metaKey : e.ctrlKey) || e.shiftKey || e.altKey) return;
       // A file being edited saves instead.
-      if (e.target instanceof Element && e.target.closest(".xterm, [data-file-editor]")) return;
+      if (e.target instanceof Element && e.target.closest("[data-terminal-id], [data-file-editor]")) return;
       // Always the stash's, so the browser's save dialog never opens.
       e.preventDefault();
       e.stopPropagation();
@@ -692,7 +692,7 @@ export function Composer({
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (e.code !== "KeyD" || !(isMac ? e.metaKey : e.ctrlKey) || !e.shiftKey || e.altKey || !speechRecognition()) return;
-      if (e.target instanceof Element && e.target.closest(".xterm")) return;
+      if (e.target instanceof Element && e.target.closest("[data-terminal-id]")) return;
       e.preventDefault();
       e.stopPropagation();
       if (!e.repeat) onDictationKey.current();

@@ -17,7 +17,7 @@ import { Rows } from "./ui/skeleton";
 import { Toggle } from "./ui/toggle";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 
-// xterm.js is much of the bundle: load it when the drawer opens.
+// Load the renderer when the drawer opens.
 const Terminal = lazy(() => import("./terminal").then((m) => ({ default: m.Terminal })));
 
 

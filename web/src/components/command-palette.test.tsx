@@ -30,6 +30,14 @@ test("⌘K opens the palette: actions, recent threads, and a search across proje
   setup();
   const { router } = renderApp("/projects/p1");
   await screen.findByRole("textbox", { name: "Message" });
+  const terminal = document.createElement("div");
+  terminal.dataset.terminalId = "term-1";
+  const input = document.createElement("textarea");
+  terminal.append(input);
+  document.body.append(terminal);
+  press(input);
+  expect(screen.queryByRole("dialog", { name: "Command palette" })).not.toBeInTheDocument();
+  terminal.remove();
   press();
   const dialog = await palette();
   expect(within(dialog).getByText("Actions")).toBeInTheDocument();
@@ -38,11 +46,11 @@ test("⌘K opens the palette: actions, recent threads, and a search across proje
   const recent = await within(dialog).findAllByRole("option", { name: /Release notes|Fix flaky/ });
   expect(recent.map((o) => o.textContent)).toEqual([expect.stringContaining("Release notes"), expect.stringContaining("Fix flaky auth test")]);
 
-  const input = within(dialog).getByRole("combobox");
-  fireEvent.change(input, { target: { value: "flaky" } });
+  const query = within(dialog).getByRole("combobox");
+  fireEvent.change(query, { target: { value: "flaky" } });
   expect(within(dialog).getByText("Threads")).toBeInTheDocument();
   expect(within(dialog).queryByText("Release notes")).not.toBeInTheDocument();
-  fireEvent.keyDown(input, { key: "Enter" });
+  fireEvent.keyDown(query, { key: "Enter" });
   await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1/threads/t1"));
   expect(screen.queryByRole("dialog", { name: "Command palette" })).not.toBeInTheDocument();
 

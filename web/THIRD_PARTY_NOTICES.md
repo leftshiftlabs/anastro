@@ -3,6 +3,7 @@
 The UI's look, tokens and several components (`src/components/ui/*`, the chat
 timeline, composer and right panel: its tabs, diff, file browser, terminal and
 pull request tabs;
+the Ghostty browser adapter in `src/terminal/ghostty/` and its build scripts;
 the command palette, thread find, model and traits pickers, context window
 meter, thread notifications, plan cards and task lists)
 are adapted from T3 Code (https://github.com/pingdotgg/t3code), under the MIT
@@ -53,3 +54,9 @@ subject to the following conditions:
   liability, whether in an action of contract, tort or otherwise, arising from,
   out of or in connection with the Software or the use or other dealings in the
   Software.
+
+`src/terminal/ghostty/vendor/ghostty-vt.wasm` is Ghostty, pinned by the
+accompanying `VERSION`, under the MIT license in `vendor/LICENSE`.
+The bundled Symbols Nerd Font Mono is under the MIT license in
+`src/terminal/ghostty/fonts/LICENSE`. These license files are also included in
+the built UI alongside the WASM and font assets.

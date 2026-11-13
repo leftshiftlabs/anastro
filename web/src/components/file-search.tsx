@@ -58,7 +58,7 @@ export function FileSearch() {
     const onKey = (e: KeyboardEvent) => {
       const next = matches("filePicker.open", e) ? "files" : matches("projectSearch.open", e) ? "contents" : null;
       if (!next || e.defaultPrevented) return;
-      if (e.target instanceof Element && e.target.closest(".xterm")) return;
+      if (e.target instanceof Element && e.target.closest("[data-terminal-id]")) return;
       e.preventDefault();
       e.stopPropagation();
       setView((v) => (v === next ? null : next));

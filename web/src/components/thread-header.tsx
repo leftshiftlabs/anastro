@@ -134,7 +134,7 @@ export function ThreadHeader({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.repeat || !matches("thread.copyReference", e)) return;
-      if (e.target instanceof Element && e.target.closest(".xterm")) return;
+      if (e.target instanceof Element && e.target.closest("[data-terminal-id]")) return;
       // Copying a selection keeps the browser's ⌘C; this has Shift too, but a field's selection is still yours.
       e.preventDefault();
       copyThreadReference(t);

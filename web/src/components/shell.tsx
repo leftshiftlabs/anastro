@@ -32,7 +32,7 @@ import { Sheet, SheetPopup } from "./ui/sheet";
 import { ToastProvider } from "./ui/toast";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "./ui/tooltip";
 
-const editable = (t: EventTarget | null) => t instanceof Element && !!t.closest("input, textarea, select, [contenteditable], .xterm");
+const editable = (t: EventTarget | null) => t instanceof Element && !!t.closest("input, textarea, select, [contenteditable], [data-terminal-id]");
 
 /**
  * T3 Code's sidebar.toggle (mod+B), thread.undo (mod+Z outside text fields),
@@ -62,7 +62,7 @@ function useThreadShortcuts() {
         return;
       }
       const pin = matches("thread.pin", e);
-      if ((!pin && !matches("thread.settle", e)) || (e.target instanceof Element && e.target.closest(".xterm"))) return;
+      if ((!pin && !matches("thread.settle", e)) || (e.target instanceof Element && e.target.closest("[data-terminal-id]"))) return;
       const current = threadId ? qc.getQueryData(threadQuery(threadId).queryKey)?.thread : undefined;
       const all = current ? (qc.getQueryData(threadsQuery(current.project).queryKey) ?? []) : qc.getQueriesData<Thread[]>({ queryKey: ["threads"] }).flatMap(([, l]) => l ?? []);
       const picked = useThreadSelection.getState().ids;

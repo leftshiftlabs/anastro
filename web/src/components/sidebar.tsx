@@ -124,7 +124,7 @@ export function Sidebar({ drawer = false }: { drawer?: boolean }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.repeat || !matches("chat.new", e)) return;
-      if (e.target instanceof Element && e.target.closest(".xterm, [data-command-palette]")) return;
+      if (e.target instanceof Element && e.target.closest("[data-terminal-id], [data-command-palette]")) return;
       e.preventDefault();
       e.stopPropagation();
       if (projects.length === 0 || project?.one_off_for) void navigate({ to: "/one-off" });
@@ -536,7 +536,7 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
         return;
       }
       if (e.key === "Escape" && useThreadSelection.getState().ids.length) clearSelection();
-      if (e.metaKey || e.ctrlKey || e.altKey || t.closest("input, textarea, select, [contenteditable], .xterm")) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || t.closest("input, textarea, select, [contenteditable], [data-terminal-id]")) return;
       if (e.key !== "j" && e.key !== "k") return;
       go(order[e.key === "j" ? i + 1 : i <= 0 ? 0 : i - 1]?.thread);
     };

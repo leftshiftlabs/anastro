@@ -438,7 +438,7 @@ export function PullRequestPanel({ thread, repo, number }: { thread: string; rep
   const onKey = useEffectEvent((e: KeyboardEvent) => {
     if (!isCopyNumber(e, isMac) || e.defaultPrevented) return;
     const target = e.composedPath()[0] ?? e.target;
-    if (target instanceof Element && target.closest(".xterm")) return;
+    if (target instanceof Element && target.closest("[data-terminal-id]")) return;
     e.preventDefault();
     e.stopPropagation();
     if (!e.repeat) copyNumber(number);

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
@@ -6,7 +7,19 @@ import { defineConfig } from "vitest/config";
 const apid = process.env.ANASTRO_API ?? "http://127.0.0.1:7443";
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  assetsInclude: ["**/*.wasm"],
+  plugins: [react(), tailwindcss(), {
+    name: "terminal-licenses",
+    generateBundle() {
+      for (const [name, path] of [
+        ["t3-code", "LICENSE"],
+        ["ghostty", "vendor/LICENSE"],
+        ["symbols-nerd-font", "fonts/LICENSE"],
+      ]) {
+        this.emitFile({ type: "asset", fileName: `licenses/${name}.txt`, source: readFileSync(new URL(`./src/terminal/ghostty/${path}`, import.meta.url), "utf8") });
+      }
+    },
+  }],
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   server: {
     proxy: {

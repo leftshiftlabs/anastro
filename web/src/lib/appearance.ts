@@ -55,7 +55,7 @@ export function useApplyAppearance() {
       ["--font-sans", s.fontSans, DEFAULT_SANS_FONT_STACK],
       ["--font-mono", s.fontCode, DEFAULT_CODE_FONT_STACK],
       ["--font-prompt", s.fontPrompt, "var(--font-sans)"],
-      // xterm takes the list as it is, so not through a variable.
+      // The canvas renderer needs the resolved font list.
       ["--font-terminal", s.fontTerminal, fontStack(s.fontCode, DEFAULT_CODE_FONT_STACK) ?? DEFAULT_CODE_FONT_STACK],
     ];
     for (const [name, custom, fallback] of fonts) {

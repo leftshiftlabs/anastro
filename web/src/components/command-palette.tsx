@@ -66,7 +66,7 @@ export function CommandPalette() {
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (!matches("commandPalette.toggle", e)) return;
-      if (e.target instanceof Element && e.target.closest(".xterm")) return;
+      if (e.target instanceof Element && e.target.closest("[data-terminal-id]")) return;
       e.preventDefault();
       e.stopPropagation();
       setView(undefined);

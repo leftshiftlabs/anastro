@@ -1,7 +1,6 @@
-import { FitAddon } from "@xterm/addon-fit";
-import { WebLinksAddon } from "@xterm/addon-web-links";
-import { type ITheme, Terminal as XTerm } from "@xterm/xterm";
-import "@xterm/xterm/css/xterm.css";
+import type { GhosttyColor, GhosttyTheme } from "@/terminal/ghostty/core";
+import { GhosttyTerminalSurface } from "@/terminal/ghostty/surface";
+import { TerminalMetadata } from "@/terminal/metadata";
 import { Plus, RotateCw, Square, SquareSplitHorizontal, SquareSplitVertical, TerminalSquare, Trash2 } from "lucide-react";
 import { type MouseEvent as ReactMouseEvent, type ReactNode, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
 import { addToDraft, codeContext } from "@/lib/chat-context";
@@ -42,9 +41,8 @@ const PALETTES = {
   light: ["#000000", "#cd3131", "#107c10", "#949800", "#0451a5", "#bc05bc", "#0598bc", "#555555", "#666666", "#cd3131", "#14ce14", "#b5ba00", "#0451a5", "#bc05bc", "#0598bc", "#a5a5a5"],
   dark: ["#000000", "#cd3131", "#0dbc79", "#e5e510", "#2472c8", "#bc3fbc", "#11a8cd", "#e5e5e5", "#666666", "#f14c4c", "#23d18b", "#f5f543", "#3b8eea", "#d670d6", "#29b8db", "#e5e5e5"],
 };
-const ANSI = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"] as const;
 
-/** A CSS color (oklch, color-mix, …) as `rgba()`, which xterm parses; the fallback where there's no canvas. */
+/** Resolve CSS colors through the browser, including oklch and color-mix. */
 function rgba(value: string, fallback: string): string {
   const ctx = (() => {
     try {
@@ -61,21 +59,21 @@ function rgba(value: string, fallback: string): string {
   return `rgba(${r}, ${g}, ${b}, ${+(a / 255).toFixed(3)})`;
 }
 
-/** The `--terminal-*` tokens where the terminal sits, as xterm's theme. */
-export function terminalTheme(el: HTMLElement | null, dark: boolean): ITheme {
+function color(value: string): GhosttyColor {
+  const [r, g, b] = value.match(/[\d.]+/g)!.map(Number);
+  return { r, g, b };
+}
+
+/** The `--terminal-*` tokens where the terminal sits, as Ghostty's theme. */
+export function terminalTheme(el: HTMLElement | null, dark: boolean): GhosttyTheme {
   const styles = getComputedStyle(el ?? document.documentElement);
   const v = (name: string) => styles.getPropertyValue(name);
   const palette = PALETTES[dark ? "dark" : "light"];
-  const colors: Record<string, string> = {};
-  ANSI.forEach((name, i) => {
-    colors[name] = palette[i];
-    colors[`bright${name[0].toUpperCase()}${name.slice(1)}`] = palette[i + 8];
-  });
   return {
-    ...colors,
-    background: rgba(v("--terminal-background"), dark ? "rgb(0, 0, 0)" : "rgb(252, 252, 252)"),
-    foreground: rgba(v("--terminal-foreground"), dark ? "rgb(237, 241, 247)" : "rgb(28, 33, 41)"),
-    cursor: rgba(v("--terminal-cursor"), dark ? "rgb(180, 203, 255)" : "rgb(38, 56, 78)"),
+    palette: palette.map((hex) => ({ r: parseInt(hex.slice(1, 3), 16), g: parseInt(hex.slice(3, 5), 16), b: parseInt(hex.slice(5, 7), 16) })),
+    background: color(rgba(v("--terminal-background"), dark ? "rgb(0, 0, 0)" : "rgb(252, 252, 252)")),
+    foreground: color(rgba(v("--terminal-foreground"), dark ? "rgb(237, 241, 247)" : "rgb(28, 33, 41)")),
+    cursor: color(rgba(v("--terminal-cursor"), dark ? "rgb(180, 203, 255)" : "rgb(38, 56, 78)")),
     selectionBackground: rgba(v("--terminal-selection-background"), dark ? "rgba(180, 203, 255, 0.25)" : "rgba(37, 63, 99, 0.2)"),
   };
 }
@@ -147,17 +145,20 @@ export const exited = (e: Pick<CloseEvent, "code" | "reason">) => e.code === 100
 /**
  * A login shell in a machine over apid's WebSocket: keystrokes go as binary
  * messages, resizes as `{"type":"resize"}` text, output comes back binary.
- * It and its xterm outlive the view that shows it (see `lib/terminals`).
+ * It and its Ghostty renderer outlive the view that shows it (see `lib/terminals`).
  * When the shell exits it says so and closes, as T3 Code's do; a
  * connection that's lost can be reconnected, to a new shell.
  */
 class Session {
   readonly host = document.createElement("div");
-  readonly term: XTerm;
+  term?: GhosttyTerminalSurface;
+  error?: string;
+  private loading = false;
+  private readonly fontFamily: string;
+  private metadata?: TerminalMetadata;
   status: Status = "connecting";
   /** The terminal's shortcuts, to whoever shows it. */
   onAction?: (action: TerminalAction) => void;
-  private readonly fit = new FitAddon();
   private ws?: WebSocket;
   private readonly listeners = new Set<() => void>();
   private readonly encoder = new TextEncoder();
@@ -170,43 +171,58 @@ class Session {
     private readonly panel: boolean,
     parent: HTMLElement,
   ) {
-    this.host.className = "h-full w-full";
+    this.host.className = "relative h-full w-full";
     parent.appendChild(this.host);
     const root = getComputedStyle(document.documentElement);
     const mono = (root.getPropertyValue("--font-terminal") || root.getPropertyValue("--font-mono")).trim();
-    this.term = new XTerm({
-      fontFamily: mono || "ui-monospace, monospace",
-      fontSize: useUi.getState().terminalFontSize,
-      lineHeight: 1.2,
-      cursorBlink: true,
-      scrollback: 5_000,
-      theme: terminalTheme(parent, useUi.getState().theme === "dark"),
-    });
-    this.term.loadAddon(this.fit);
-    this.term.loadAddon(new WebLinksAddon((_, uri) => openTerminalLink(uri)));
-    this.term.open(this.host);
-    this.refit();
-    this.term.attachCustomKeyEventHandler((e) => {
-      const clear = isTerminalClearShortcut(e);
-      const action = clear ? undefined : terminalShortcut(e);
-      if (!clear && !action) return true;
-      e.preventDefault();
-      e.stopPropagation();
-      if (e.type === "keydown" && clear) this.send("\x0c");
-      else if (e.type === "keydown" && action && !e.repeat) this.onAction?.(action);
-      return false;
-    });
-    this.term.onData((d) => this.send(d));
-    this.term.onResize(() => this.resize());
-    this.term.onTitleChange((title) => setTerminalTitle(this.thread, this.machine, this.id, title, this.panel));
-    this.term.parser.registerOscHandler(PROCESS_OSC, (name) => {
-      setTerminalProcess(this.thread, this.machine, this.id, name || undefined, this.panel);
-      return true;
-    });
+    this.fontFamily = mono || "ui-monospace, monospace";
     this.connect();
   }
 
   connect() {
+    if (this.disposed || this.loading) return;
+    this.error = undefined;
+    if (!this.term) {
+      this.loading = true;
+      this.set("connecting");
+      void GhosttyTerminalSurface.create(this.host, {
+        theme: terminalTheme(this.host, useUi.getState().theme === "dark"),
+        font: { family: this.fontFamily, size: useUi.getState().terminalFontSize },
+        onData: (data) => this.send(data),
+        onResize: (cols, rows) => this.resize(rows, cols),
+        onSelectionChange: () => {},
+        onLinkActivate: (uri) => openTerminalLink(uri),
+        canActivateLink: (uri) => /^https?:\/\//i.test(uri),
+        beforeKey: (e) => {
+          const clear = isTerminalClearShortcut(e);
+          const action = clear ? undefined : terminalShortcut(e);
+          if (!clear && !action) return true;
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.type === "keydown" && clear) this.send("\x0c");
+          else if (e.type === "keydown" && action && !e.repeat) this.onAction?.(action);
+          return false;
+        },
+      }).then((term) => {
+        this.loading = false;
+        if (this.disposed) return term.dispose();
+        this.term = term;
+        term.setVisible(this.host.isConnected);
+        term.setTheme(terminalTheme(this.host, useUi.getState().theme === "dark"));
+        void term.setFont({ family: this.fontFamily, size: useUi.getState().terminalFontSize });
+        this.connect();
+      }).catch((error: unknown) => {
+        this.loading = false;
+        if (this.disposed) return;
+        this.error = `Unable to start terminal: ${error instanceof Error ? error.message : String(error)}`;
+        this.set("closed");
+      });
+      return;
+    }
+    this.metadata = new TerminalMetadata((code, value) => {
+      if (code === PROCESS_OSC) setTerminalProcess(this.thread, this.machine, this.id, value || undefined, this.panel);
+      else setTerminalTitle(this.thread, this.machine, this.id, value, this.panel);
+    });
     if (this.ws) {
       this.ws.onclose = null;
       this.ws.close();
@@ -220,13 +236,17 @@ class Session {
       this.resize();
       if (this.queued) ws.send(this.encoder.encode(this.queued));
       this.queued = "";
-      if (this.focusOnOpen && this.host.isConnected) this.term.focus();
+      if (this.focusOnOpen && this.host.isConnected) this.term?.focus();
     };
-    ws.onmessage = (e) => this.term.write(typeof e.data === "string" ? e.data : new Uint8Array(e.data as ArrayBuffer));
+    ws.onmessage = (e) => {
+      const data = typeof e.data === "string" ? e.data : new Uint8Array(e.data as ArrayBuffer);
+      this.metadata?.write(data);
+      this.term?.write(data);
+    };
     ws.onclose = (e) => {
       setTerminalProcess(this.thread, this.machine, this.id, undefined, this.panel);
       if (!exited(e)) return this.set("closed");
-      this.term.write("\r\n[terminal] Process exited\r\n");
+      this.term?.write("\r\n[terminal] Process exited\r\n");
       this.set("exited");
       setTimeout(() => closeTerminal(this.thread, this.machine, this.id, this.panel), 0);
     };
@@ -244,33 +264,37 @@ class Session {
   /** Show it in `parent`, sized to it; focused, unless it's beside the one you're in. */
   attach(parent: HTMLElement, focus = true) {
     if (this.host.parentElement !== parent) parent.appendChild(this.host);
+    this.term?.setVisible(true);
     this.refit();
     this.focusOnOpen = focus;
-    if (focus && this.status === "open") this.term.focus();
+    if (focus && this.status === "open") this.term?.focus();
   }
 
   focus() {
     this.focusOnOpen = true;
-    if (this.status === "open") this.term.focus();
+    if (this.status === "open") this.term?.focus();
   }
 
   detach() {
+    this.term?.setVisible(false);
     this.host.remove();
   }
 
   /** What's selected, without the blank lines around it; none if that's nothing. */
   selection(): TerminalSelection | null {
-    const position = this.term.hasSelection() ? this.term.getSelectionPosition() : undefined;
-    const text = this.term.getSelection().replace(/\r\n/g, "\n").replace(/^\n+|\n+$/g, "");
+    const position = this.term?.hasSelection() ? this.term?.getSelectionPosition() : undefined;
+    const text = (this.term?.getSelection() ?? "").replace(/\r\n/g, "\n").replace(/^\n+|\n+$/g, "");
     if (!position || !text) return null;
     const lineStart = position.start.y + 1;
     return { text, lineStart, lineEnd: Math.max(lineStart, position.end.y + 1) };
   }
 
   setFontSize(px: number) {
-    if (this.term.options.fontSize === px) return;
-    this.term.options.fontSize = px;
-    this.refit();
+    void this.term?.setFont({ family: this.fontFamily, size: px });
+  }
+
+  setTheme(dark: boolean) {
+    this.term?.setTheme(terminalTheme(this.host, dark));
   }
 
   private send(data: string) {
@@ -278,11 +302,7 @@ class Session {
   }
 
   refit() {
-    try {
-      this.fit.fit();
-    } catch {
-      // Not laid out yet (hidden tab, tests): keep xterm's size.
-    }
+    this.term?.fit();
   }
 
   subscribe = (fn: () => void) => {
@@ -298,7 +318,7 @@ class Session {
       this.ws.onclose = null;
       this.ws.close();
     }
-    this.term.dispose();
+    this.term?.dispose();
     this.host.remove();
     this.disposed = true;
     this.set("closed");
@@ -309,9 +329,9 @@ class Session {
     for (const fn of this.listeners) fn();
   }
 
-  private resize() {
-    if (this.ws?.readyState === WebSocket.OPEN)
-      this.ws.send(JSON.stringify({ type: "resize", rows: this.term.rows, cols: this.term.cols }));
+  private resize(rows = this.term?.rows, cols = this.term?.cols) {
+    if (rows && cols && this.ws?.readyState === WebSocket.OPEN)
+      this.ws.send(JSON.stringify({ type: "resize", rows, cols }));
   }
 }
 
@@ -385,7 +405,7 @@ function TerminalViewport({
     setMenuOpen(false);
     if (!session) return;
     void Promise.resolve(fn(session))
-      .catch((err: unknown) => session.term.write(`\r\n[terminal] ${err instanceof Error ? err.message : String(err)}\r\n`))
+      .catch((err: unknown) => session.term?.write(`\r\n[terminal] ${err instanceof Error ? err.message : String(err)}\r\n`))
       .finally(() => session.focus());
   };
 
@@ -395,10 +415,7 @@ function TerminalViewport({
     s.attach(parent, focus());
     s.onAction = (a) => act(a);
     setSession(s);
-    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(() => s.refit());
-    observer?.observe(parent);
     return () => {
-      observer?.disconnect();
       s.onAction = undefined;
       s.detach();
     };
@@ -413,7 +430,7 @@ function TerminalViewport({
   // Follow the app's theme, once the page has its new colors.
   useEffect(() => {
     const frame = requestAnimationFrame(() => {
-      if (session) session.term.options.theme = terminalTheme(el.current, dark);
+      if (session) session.setTheme(dark);
     });
     return () => cancelAnimationFrame(frame);
   }, [dark, session]);
@@ -431,7 +448,7 @@ function TerminalViewport({
                   onClick={run((s) => {
                     if (!menu.selection) return;
                     addToChat(thread, name, menu.selection);
-                    s.term.clearSelection();
+                    s.term?.clearSelection();
                   })}
                 >
                   Add to chat
@@ -442,9 +459,9 @@ function TerminalViewport({
               </MenuItem>
               {menu.kind === "context" && (
                 <>
-                  <MenuItem onClick={run(async (s) => s.term.paste(await navigator.clipboard.readText()))}>Paste</MenuItem>
-                  <MenuItem onClick={run((s) => s.term.selectAll())}>Select all</MenuItem>
-                  <MenuItem onClick={run((s) => s.term.scrollToBottom())}>Jump to latest</MenuItem>
+                  <MenuItem onClick={run((s) => s.term?.pasteFromClipboard(() => navigator.clipboard.readText()))}>Paste</MenuItem>
+                  <MenuItem onClick={run((s) => s.term?.selectAll())}>Select all</MenuItem>
+                  <MenuItem onClick={run((s) => s.term?.scrollToBottom())}>Jump to latest</MenuItem>
                 </>
               )}
             </>
@@ -465,7 +482,7 @@ function TerminalViewport({
                 aria-hidden
                 className={cn("size-1.5 rounded-full", status === "closed" ? "bg-warning" : "animate-status-pulse bg-muted-foreground")}
               />
-              {status}
+              {session?.error ?? status}
             </span>
             {status === "closed" && (
               <>

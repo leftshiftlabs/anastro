@@ -86,7 +86,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
       setFind((f) => ({ ...f, open: true, focus: f.focus + 1, ...(query !== undefined && { query, index: 0 }) }));
     const onKey = (e: KeyboardEvent) => {
       if (!pressed("chat.find", e)) return;
-      if (e.target instanceof Element && e.target.closest(".xterm")) return;
+      if (e.target instanceof Element && e.target.closest("[data-terminal-id]")) return;
       e.preventDefault();
       open();
     };
@@ -207,7 +207,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!pressed("thread.steerQueuedMessage", e)) return;
-      if (e.target instanceof Element && e.target.closest(".xterm")) return;
+      if (e.target instanceof Element && e.target.closest("[data-terminal-id]")) return;
       if (queue.current?.steerNext(e.repeat)) e.preventDefault();
     };
     window.addEventListener("keydown", onKey, true);
