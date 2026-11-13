@@ -11,6 +11,7 @@ mod fs;
 mod hosts;
 pub mod inference;
 pub mod integrations;
+pub mod limit_recovery;
 mod machines;
 mod nodes;
 mod notes_doc;

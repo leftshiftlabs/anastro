@@ -1002,6 +1002,197 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect((user!.model as unknown as { content: unknown }[])[0]!.content).toEqual(expected);
   });
 
+  it("hands active context to another model when apid requests it, keeping the old log", async () => {
+    const thread = crypto.randomUUID();
+    const prompts: string[] = [];
+    const h = host(new FakeAnastrod(), new Map(), {
+      provider: (t, model) => {
+        const faux = fauxProvider({ provider: providerId(t), models: [{ id: model }] });
+        faux.setResponses([(ctx) => {
+          prompts.push(JSON.stringify(ctx.messages));
+          return fauxAssistantMessage(model === "test-model" ? "Found the broken parser" : "Fixed it");
+        }]);
+        return faux.provider;
+      },
+    });
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "Fix login" });
+    await settled(h, thread);
+    await h.submit(thread, { message: "continue", mode: "queue", model: "other-model", handoff: true });
+    await until(async () => prompts.length === 2 ? true : undefined, "the new model's request");
+    await settled(h, thread);
+    expect(prompts[1]).toContain("Context handoff");
+    expect(prompts[1]).toContain("Fix login");
+    expect(prompts[1]).toContain("Found the broken parser");
+    expect(prompts[1]).toContain("continue");
+    expect((await kinds(h, thread)).filter((k) => k === "pi.reset")).toHaveLength(1);
+    expect((await log(h, thread)).filter((e) => e.kind === "pi.assistant")).toHaveLength(2);
+    // /clear takes precedence and doesn't carry the earlier conversation.
+    await h.clear(thread);
+    await h.submit(thread, { message: "new task", mode: "queue", model: "third-model", handoff: true });
+    await until(async () => prompts.length === 3 ? true : undefined, "the cleared request");
+    expect(prompts[2]).not.toContain("Fix login");
+  });
+
+  it.each(["steer", "promote"] as const)("restarts a provider-changing %s after graceful cancellation and preserves older queued messages", async (mode) => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const box = { id: crypto.randomUUID(), name: "box", project: PROJECT, state: "running", thread };
+    fake.machines.set(box.id, box);
+    let started!: () => void;
+    const running = new Promise<void>((resolve) => { started = resolve; });
+    let aborted = false;
+    fake.bash = (_cmd, signal) => new Promise((_resolve, reject) => {
+      started();
+      signal?.addEventListener("abort", () => { aborted = true; reject(new Error("interrupted for handoff")); });
+    });
+    const prompts: { model: string; text: string }[] = [];
+    const providers = new Map<string, ReturnType<typeof fauxProvider>>();
+    const h = host(fake, new Map(), {
+      provider: (t, model) => {
+        let faux = providers.get(model);
+        if (!faux) {
+          faux = fauxProvider({ provider: providerId(t), models: [{ id: model }] });
+          faux.setResponses(model === "test-model" ? [
+            fauxAssistantMessage(fauxToolCall("bash", { machine: box.id, command: "long task" }), { stopReason: "toolUse" }),
+            (ctx) => { prompts.push({ model, text: JSON.stringify(ctx.messages) }); return fauxAssistantMessage("queued work done"); },
+          ] : [(ctx) => {
+            expect(aborted).toBe(true);
+            prompts.push({ model, text: JSON.stringify(ctx.messages) });
+            return fauxAssistantMessage("replacement work done");
+          }]);
+          providers.set(model, faux);
+        }
+        return faux.provider;
+      },
+    });
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "original task" });
+    await running;
+    await h.submit(thread, { message: "older follow-up", mode: "queue", model: "test-model", handoff: true });
+    const request = { message: "switch providers now", mode: "next_round" as const, model: "replacement", handoff: true, request_id: "switch" };
+    const sent = mode === "steer" ? await h.submit(thread, request) : await h.steerQueued(thread,
+      (await h.submit(thread, { ...request, mode: "queue" })).submission_id);
+    await until(async () => prompts.length === 2 ? true : undefined, "both replacement and queued answers");
+    await settled(h, thread);
+    expect(prompts.map((p) => p.model)).toEqual(["replacement", "test-model"]);
+    expect(prompts[0]!.text).toContain("Context handoff");
+    expect(prompts[0]!.text).toContain("original task");
+    expect(prompts[0]!.text).toContain("switch providers now");
+    expect(prompts[0]!.text).not.toContain("older follow-up");
+    expect(prompts[1]!.text).toContain("older follow-up");
+    expect(fake.executions).toBe(1);
+    expect((await h.state(thread)).queued).toHaveLength(0);
+    if (mode === "steer") expect(await h.submit(thread, request)).toEqual(sent);
+    expect(prompts).toHaveLength(2);
+  });
+
+  it("applies each queued model at its own turn boundary, carrying the completed tool output", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const box = { id: crypto.randomUUID(), name: "box", project: PROJECT, state: "running", thread };
+    fake.machines.set(box.id, box);
+    let finish!: () => void;
+    let started!: () => void;
+    const running = new Promise<void>((resolve) => { started = resolve; });
+    let aborted = false;
+    fake.bash = (_cmd, signal) => new Promise((resolve) => {
+      let finished = false;
+      signal?.addEventListener("abort", () => { if (!finished) aborted = true; });
+      finish = () => { finished = true; resolve({ exit_code: 0, output: "important final tool output" }); };
+      started();
+    });
+    const prompts: { model: string; text: string }[] = [];
+    const providers = new Map<string, ReturnType<typeof fauxProvider>>();
+    const h = host(fake, new Map(), {
+      provider: (t, model) => {
+        let faux = providers.get(model);
+        if (!faux) {
+          faux = fauxProvider({ provider: providerId(t), models: [{ id: model }] });
+          const answer = (text: string): FauxResponseStep => (ctx) => {
+            prompts.push({ model, text: JSON.stringify(ctx.messages) });
+            return fauxAssistantMessage(text);
+          };
+          faux.setResponses(model === "test-model" ? [
+            fauxAssistantMessage(fauxToolCall("bash", { machine: box.id, command: "long task" }), { stopReason: "toolUse" }),
+            answer("original run completed"), answer("back on original model"),
+          ] : [answer("queued replacement completed")]);
+          providers.set(model, faux);
+        }
+        return faux.provider;
+      },
+    });
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "original task" });
+    await running;
+    await h.submit(thread, { message: "queued replacement", mode: "queue", model: "replacement", handoff: true });
+    await h.submit(thread, { message: "queued original", mode: "queue", model: "test-model", handoff: true });
+    const [before] = await db.sql<{ model: string }[]>`select model from pi.threads where thread_id = ${thread}`;
+    expect(before!.model).toBe("test-model");
+    expect(prompts).toHaveLength(0);
+    expect(aborted).toBe(false);
+    finish();
+    await until(async () => prompts.length === 3 ? true : undefined, "the original run and both queued selections");
+    await settled(h, thread);
+    expect(prompts.map((p) => p.model)).toEqual(["test-model", "replacement", "test-model"]);
+    expect(prompts[1]!.text).toContain("important final tool output");
+    expect(prompts[1]!.text).toContain("original run completed");
+    expect(prompts[1]!.text).toContain("Context handoff");
+    expect(prompts[1]!.text).toContain("queued replacement");
+    expect(prompts[1]!.text).not.toContain("queued original");
+    expect(prompts[2]!.text).toContain("queued replacement completed");
+    expect(prompts[2]!.text).toContain("queued original");
+    expect(aborted).toBe(false);
+  });
+
+  it("changes models within one account on the next round without interrupting its tools", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const box = { id: crypto.randomUUID(), name: "box", project: PROJECT, state: "running", thread };
+    fake.machines.set(box.id, box);
+    let finish!: () => void;
+    let started!: () => void;
+    const running = new Promise<void>((resolve) => { started = resolve; });
+    let interrupted = false;
+    fake.bash = (_cmd, signal) => new Promise((resolve) => {
+      let finished = false;
+      signal?.addEventListener("abort", () => { if (!finished) interrupted = true; });
+      finish = () => { finished = true; resolve({ exit_code: 0, output: "model-switch result" }); };
+      started();
+    });
+    let prompt = "";
+    const h = host(fake, new Map(), {
+      provider: (t, model) => {
+        const faux = fauxProvider({ provider: providerId(t), models: [{ id: model }] });
+        faux.setResponses(model === "test-model" ? [
+          fauxAssistantMessage(fauxToolCall("bash", { machine: box.id, command: "long task" }), { stopReason: "toolUse" }),
+        ] : [(ctx) => { prompt = JSON.stringify(ctx.messages); return fauxAssistantMessage("done"); }]);
+        return faux.provider;
+      },
+    });
+    const account = crypto.randomUUID();
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "original task", account, dialect: "responses" });
+    await running;
+    await h.submit(thread, { message: "use the other model", mode: "next_round", model: "other-model", account, dialect: "responses", handoff: true });
+    expect(interrupted).toBe(false);
+    expect(prompt).toBe("");
+    finish();
+    await until(async () => prompt ? true : undefined, "the next model request");
+    await settled(h, thread);
+    expect(prompt).toContain("model-switch result");
+    expect(prompt).toContain("use the other model");
+    expect(interrupted).toBe(false);
+    expect(await kinds(h, thread)).not.toContain("pi.reset");
+  });
+
+  it("refuses a reset timer after a newer entry or a rollback", async () => {
+    const thread = crypto.randomUUID();
+    const h = host(new FakeAnastrod(), new Map([[thread, [fauxAssistantMessage("done")]]]));
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "hi" });
+    await settled(h, thread);
+    const state = await h.state(thread);
+    const latest = (await h.entries(thread, { limit: 1 })).entries[0]!.entry.id;
+    await expect(h.retry(thread, { expected_conversation: state.conversation_id, expected_entry: latest - 1 })).rejects.toMatchObject({ status: 409 });
+    await expect(h.retry(thread, { expected_conversation: state.conversation_id + 1, expected_entry: latest })).rejects.toMatchObject({ status: 409 });
+  });
+
   it("switches a thread's model from a message on", async () => {
     const thread = crypto.randomUUID();
     const h = host(new FakeAnastrod(), new Map([[thread, [fauxAssistantMessage("one")]]]));
@@ -1197,8 +1388,14 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
       expect((await settled(h, thread)).status).toBe("failed");
       expect(paths.at(-1)!.path).toBe("/v1/inference/chat/completions");
 
-      await h.retry(thread, { dialect: "responses", account: codex });
+      const failed = await h.state(thread);
+      const latest = (await h.entries(thread, { limit: 1 })).entries[0]!.entry.id;
+      const resumed = await h.retry(thread, {
+        dialect: "responses", account: codex, request_id: "reset-recovery",
+        expected_entry: latest, expected_conversation: failed.conversation_id,
+      });
       expect((await settled(h, thread)).status).toBe("idle");
+      expect(await h.retry(thread, { request_id: "reset-recovery" })).toEqual(resumed);
       expect(paths.at(-1)).toEqual({ path: "/v1/inference/responses", account: codex });
       const [row] = await db.sql<{ dialect: string; account: string }[]>`select dialect, account from pi.threads where thread_id = ${thread}`;
       expect(row).toEqual({ dialect: "responses", account: codex });
@@ -1396,6 +1593,7 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
 
     // A stalls past its lease (a partition, a frozen process): B takes the session over, and A's
     // storage refuses A's writes from then on.
+    await a.submit(thread, { message: "continue on the replacement", mode: "queue", model: "recovery-model", effort: "high", fast: true, handoff: true });
     const session = (await a.state(thread)).session_id;
     await db.sql`update pi.leases set expires_at = now() - interval '1 second' where session_id = ${session}`;
     b.startRecovery(200);
@@ -1405,6 +1603,10 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
       return s.status === "idle" ? s : undefined;
     }, "b to take over and finish");
     expect(state.status).toBe("idle");
+    expect(state.queued).toHaveLength(0);
+    const [selection] = await db.sql<{ model: string; effort: string; fast: boolean }[]>`
+      select model, effort, fast from pi.threads where thread_id = ${thread}`;
+    expect(selection).toEqual({ model: "recovery-model", effort: "high", fast: true });
     expect(fake.executions).toBe(1);
     const result = (await log(b, thread)).find((e) => e.kind === "pi.tool-result")!;
     expect(JSON.stringify(result)).toMatch(/interrupt/i);

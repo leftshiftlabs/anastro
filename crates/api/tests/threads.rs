@@ -135,6 +135,13 @@ async fn sidecar(fake: Shared) -> String {
             }),
         )
         .route(
+            "/threads/{id}/retry",
+            post(|State(f): State<Shared>, Json(b): Json<Value>| async move {
+                record(&f, "retry", b);
+                Json(json!({ "submission_id": 9 }))
+            }),
+        )
+        .route(
             "/threads/{id}/compact",
             post(
                 |State(f): State<Shared>, Path(id): Path<Uuid>, Json(b): Json<Value>| async move {
@@ -348,6 +355,7 @@ async fn sidecar(fake: Shared) -> String {
 struct Api {
     app: Router,
     fake: Shared,
+    state: AppState,
 }
 
 impl Api {
@@ -360,18 +368,16 @@ impl Api {
     fn with(pool: PgPool, url: Option<String>, fake: Shared) -> Self {
         // reqwest's TLS is built without a provider, as in anastrod (which installs ring).
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let app = app(
-            AppState {
-                db: Some(pool.into()),
-                agents: url.map(|url| Agents {
-                    client: anastro_agents_client::Client::new(url),
-                    default_access: ThreadAccess::Supervised,
-                }),
-                ..Default::default()
-            },
-            ServeOptions { ui_dir: None },
-        );
-        Self { app, fake }
+        let state = AppState {
+            db: Some(pool.into()),
+            agents: url.map(|url| Agents {
+                client: anastro_agents_client::Client::new(url),
+                default_access: ThreadAccess::Supervised,
+            }),
+            ..Default::default()
+        };
+        let app = app(state.clone(), ServeOptions { ui_dir: None });
+        Self { app, fake, state }
     }
 
     async fn call(
@@ -2525,4 +2531,286 @@ async fn a_threads_agent_starts_sub_agents_on_other_models_and_reads_their_answe
             );
         }
     }
+}
+
+async fn limited_thread(pool: &PgPool, api: &Api, who: Who, project: Uuid) -> (Uuid, String, Uuid) {
+    let (_, created) = api
+        .call(
+            Method::POST,
+            "/v1/threads",
+            who,
+            Some(json!({"project": project, "model": "test-model"})),
+        )
+        .await;
+    let id = created["thread"]["id"].as_str().unwrap();
+    placed(pool, id, project, &[(11, said("user", "fix login"))]).await;
+    sqlx::query(
+        "update pi.threads set model = 'test-model', status = 'failed' where thread_id = $1::uuid",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+    let thread: Uuid = id.parse().unwrap();
+    anastro_db::limit_recovery::record(
+        api.state.db.as_ref().unwrap(),
+        thread,
+        Uuid::now_v7(),
+        "test-model",
+        time::OffsetDateTime::now_utc() + time::Duration::hours(1),
+        anastro_db::limit_recovery::Context {
+            conversation: 1,
+            input: Some(11),
+        },
+    )
+    .await
+    .unwrap();
+    let recovery: Uuid =
+        sqlx::query_scalar("select id from threads.limit_recovery where thread_id = $1")
+            .bind(thread)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    (thread, format!("/v1/threads/{id}/limit-recovery"), recovery)
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn usage_limit_recovery_is_authorized_bound_to_a_failure_and_persistent(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, a) = person(&pool, "alice").await;
+    let (viewer, v) = person(&pool, "viewer").await;
+    let project = project(&pool, &[(a, "editor"), (v, "viewer")]).await;
+    let (id, path, recovery) = limited_thread(&pool, &api, alice.clone(), project).await;
+    let arm = json!({"id": recovery, "auto_resume": true, "snooze": true});
+    assert_eq!(
+        api.call(Method::PATCH, &path, viewer, Some(arm.clone()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        api.call(
+            Method::PATCH,
+            &path,
+            alice.clone(),
+            Some(json!({"id": Uuid::now_v7(), "auto_resume": true}))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let (status, body) = api
+        .call(Method::PATCH, &path, alice.clone(), Some(arm))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["usage_limit"]["auto_resume"], true);
+    assert_eq!(body["snoozed_until"], body["usage_limit"]["reset_at"]);
+    // A new apid sees the saved timer. Nothing dispatches before reset.
+    let restarted = Api::new(pool.clone()).await;
+    anastro_api::cluster::limit_recovery::deliver_due(&restarted.state)
+        .await
+        .unwrap();
+    assert!(restarted.calls("retry").is_empty());
+    sqlx::query("update threads.limit_recovery set reset_at = now() - interval '1 second' where thread_id = $1")
+        .bind(id).execute(&pool).await.unwrap();
+    // A person's later snooze holds auto-resume past reset.
+    anastro_api::cluster::limit_recovery::deliver_due(&restarted.state)
+        .await
+        .unwrap();
+    assert!(restarted.calls("retry").is_empty());
+    sqlx::query("update threads.thread_user_state set snoozed_until = null where thread_id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    anastro_api::cluster::limit_recovery::deliver_due(&restarted.state)
+        .await
+        .unwrap();
+    let calls = restarted.calls("retry");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["request_id"], format!("limit-resume:{recovery}"));
+    assert_eq!(calls[0]["expected_entry"], 11);
+    assert_eq!(calls[0]["expected_conversation"], 1);
+    anastro_api::cluster::limit_recovery::deliver_due(&restarted.state)
+        .await
+        .unwrap();
+    assert_eq!(restarted.calls("retry").len(), 1);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn usage_limit_recovery_cancels_on_new_work_settle_and_clear(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, a) = person(&pool, "alice").await;
+    let project = project(&pool, &[(a, "editor")]).await;
+    for action in [
+        "new entry",
+        "rollback",
+        "settle",
+        "clear",
+        "archive",
+        "model switch",
+    ] {
+        let (id, path, recovery) = limited_thread(&pool, &api, alice.clone(), project).await;
+        let (status, body) = api
+            .call(
+                Method::PATCH,
+                &path,
+                alice.clone(),
+                Some(json!({"id": recovery, "auto_resume": true})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        match action {
+            "new entry" => add_entry(&pool, &id.to_string(), 12, said("user", "new work")).await,
+            "rollback" => {
+                sqlx::query("update pi.threads set conversation_id = 2 where thread_id = $1")
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            "settle" => {
+                sqlx::query("insert into threads.thread_user_state (user_id, thread_id, settled_at) values ($1, $2, now())").bind(a).bind(id).execute(&pool).await.unwrap();
+            }
+            "clear" => {
+                sqlx::query("update pi.threads set clear_pending = true where thread_id = $1")
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            "archive" => {
+                sqlx::query("update threads.threads set archived_at = now() where id = $1")
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                sqlx::query("update pi.threads set model = 'new-model' where thread_id = $1")
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        }
+        sqlx::query("update threads.limit_recovery set reset_at = now() - interval '1 second' where thread_id = $1").bind(id).execute(&pool).await.unwrap();
+        anastro_api::cluster::limit_recovery::deliver_due(&api.state)
+            .await
+            .unwrap();
+        assert!(api.calls("retry").is_empty(), "{action} revived old work");
+    }
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn control_plane_requests_handoffs_for_changes_and_queued_selections(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, a) = person(&pool, "alice").await;
+    let project = project(&pool, &[(a, "editor")]).await;
+    let (id, _, _) = limited_thread(&pool, &api, alice.clone(), project).await;
+    let path = format!("/v1/threads/{id}/messages");
+    let (status, body) = api
+        .call(
+            Method::POST,
+            &path,
+            alice.clone(),
+            Some(json!({"message": "continue", "model": "other-model"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(api.calls("submit").last().unwrap()["handoff"], true);
+    let (status, body) = api
+        .call(Method::POST, &path, alice, Some(json!({"message": "next"})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(api.calls("submit").last().unwrap()["handoff"], true);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn late_usage_limit_failures_cannot_pause_new_work_or_a_rollback(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, a) = person(&pool, "alice").await;
+    let project = project(&pool, &[(a, "editor")]).await;
+    let db = api.state.db.as_ref().unwrap();
+    for rollback in [false, true] {
+        let (id, _, _) = limited_thread(&pool, &api, alice.clone(), project).await;
+        let source = anastro_db::limit_recovery::context(db, id)
+            .await
+            .unwrap()
+            .unwrap();
+        anastro_db::limit_recovery::cancel(db, id).await.unwrap();
+        if rollback {
+            sqlx::query("update pi.threads set conversation_id = 2 where thread_id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        } else {
+            add_entry(&pool, &id.to_string(), 12, said("user", "a new task")).await;
+        }
+        anastro_db::limit_recovery::record(
+            db,
+            id,
+            Uuid::now_v7(),
+            "test-model",
+            time::OffsetDateTime::now_utc() + time::Duration::hours(1),
+            source,
+        )
+        .await
+        .unwrap();
+        let exists: bool = sqlx::query_scalar(
+            "select exists (select 1 from threads.limit_recovery where thread_id = $1)",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!exists, "a late failure created a pause for new work");
+    }
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_queued_model_is_reported_only_after_its_turn_starts(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, a) = person(&pool, "alice").await;
+    let project = project(&pool, &[(a, "editor")]).await;
+    let (id, _, _) = limited_thread(&pool, &api, alice.clone(), project).await;
+    sqlx::query("update pi.threads set status = 'running' where thread_id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, body) = api
+        .call(
+            Method::POST,
+            &format!("/v1/threads/{id}/messages"),
+            alice,
+            Some(json!({"message": "next task", "model": "queued-model"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let db = api.state.db.as_ref().unwrap();
+    assert_eq!(
+        anastro_db::threads::get(db, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("test-model")
+    );
+    sqlx::query("update pi.threads set model = 'queued-model' where thread_id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        anastro_db::threads::get(db, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("queued-model")
+    );
 }

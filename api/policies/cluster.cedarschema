@@ -308,6 +308,7 @@ action "abort_thread",
   "unarchive_thread",
   "undo_clear",
   "unlink_thread_pull_request",
+  "update_limit_recovery",
   "update_thread",
   "update_thread_state",
   "withdraw_queued" appliesTo {

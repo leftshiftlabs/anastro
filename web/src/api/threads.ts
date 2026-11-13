@@ -66,7 +66,8 @@ export function useThreadEvents(id: string, after: number | undefined, enabled: 
       qc.setQueryData<ThreadDetail>(["thread", id], (d) =>
         d && {
           ...d,
-          thread: { ...d.thread, status: s.status ?? d.thread.status },
+          thread: { ...d.thread, status: s.status ?? d.thread.status,
+            ...(s.status && s.status !== "failed" ? { usage_limit: null } : {}) },
           conversation_id: s.conversation_id ?? d.conversation_id,
           pending_approvals: s.pending_approvals ?? d.pending_approvals,
           pending_questions: s.pending_questions ?? d.pending_questions,
@@ -81,6 +82,7 @@ export function useThreadEvents(id: string, after: number | undefined, enabled: 
       if (before && s.conversation_id !== undefined && s.conversation_id !== before.conversation_id)
         void qc.invalidateQueries({ queryKey: ["thread", id] });
       if (s.status !== "running") setLive(undefined);
+      if (s.status === "failed" && before?.thread.status !== "failed") void qc.invalidateQueries({ queryKey: ["thread", id] });
       void qc.invalidateQueries({ queryKey: ["threads"] });
     });
     return () => events.close();

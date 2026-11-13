@@ -62,6 +62,7 @@ export const threadQuery = (id: string) =>
   queryOptions({
     queryKey: ["thread", id],
     queryFn: () => call(api.GET("/v1/threads/{id}", { params: { path: { id } } })),
+    refetchInterval: (q) => q.state.data?.thread.status === "failed" ? 3_000 : false,
   });
 
 /** A thread's sub-agents (§14.16), oldest first, polled while any is at work. */

@@ -163,3 +163,28 @@ test("the tab's title counts the threads waiting on you", async () => {
   await waitFor(() => expect(document.title).toBe("(1) Anastro"));
   expect(badgedTitle("(3) Anastro", 0)).toBe("Anastro");
 });
+
+test("a usage limit popup says when the thread is paused until", async () => {
+  let limited = false;
+  const reset = new Date(Date.now() + 3_600_000).toISOString();
+  fakeApi({
+    ...signedIn,
+    "GET /v1/threads": (c: { query: URLSearchParams }) => c.query.get("project") === "p1" ? [thread({
+      status: limited ? "failed" : "running",
+      usage_limit: limited ? { id: "limit", reset_at: reset, auto_resume: false } : null,
+    }).thread] : [],
+  });
+  useUi.getState().setNotifications(true);
+  const focus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+  const { queryClient } = renderApp("/settings");
+  await waitFor(() => expect(queryClient.getQueryData(["threads", { project: "p1" }])).toBeDefined());
+  limited = true;
+  await act(() => queryClient.invalidateQueries({ queryKey: ["threads"] }));
+  await waitFor(() => expect(FakeNotification.shown).toHaveLength(1));
+  expect(FakeNotification.shown[0].title).toBe("Usage limit reached");
+  expect(FakeNotification.shown[0].options.body).toContain("Paused until");
+  expect(FakeNotification.shown[0].options.body).toContain("when the usage limit resets");
+  await act(() => queryClient.invalidateQueries({ queryKey: ["threads"] }));
+  expect(FakeNotification.shown).toHaveLength(1);
+  focus.mockRestore();
+});

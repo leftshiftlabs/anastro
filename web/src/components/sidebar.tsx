@@ -666,6 +666,7 @@ const STATUS_ICONS: Record<RowStatus["label"], typeof CircleDashedIcon> = {
   Approval: ShieldQuestionIcon,
   Input: MessageCircleQuestionIcon,
   Failed: CircleAlertIcon,
+  Paused: ClockIcon,
   Woke: AlarmClockIcon,
   Done: CircleCheckIcon,
 };

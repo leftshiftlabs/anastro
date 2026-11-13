@@ -89,6 +89,29 @@ pub struct Thread {
     pub auto_settle: bool,
     /// It has entries newer than the ones you saw.
     pub unread: bool,
+    /// The gateway paused this conversation for a usage limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_limit: Option<UsageLimit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UsageLimit {
+    pub id: Uuid,
+    #[serde(with = "time::serde::rfc3339")]
+    pub reset_at: OffsetDateTime,
+    pub auto_resume: bool,
+    /// Includes a later snooze by the person who armed auto-resume.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub resume_at: Option<OffsetDateTime>,
+}
+
+/// Changes apply only to the limit identified by `id`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct UpdateLimitRecovery {
+    pub id: Uuid,
+    pub auto_resume: Option<bool>,
+    /// Changes the caller's snooze, independently of auto-resume.
+    pub snooze: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

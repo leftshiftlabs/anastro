@@ -987,6 +987,10 @@ when { principal is User || principal is ServiceAccount };
 permit (principal, action == Action::"update_inference_account", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("update_limit_recovery:project:editor")
+permit (principal, action == Action::"update_limit_recovery", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("update_op_connection:org:member")
 permit (principal, action == Action::"update_op_connection", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_member && principal in resource.org_member };

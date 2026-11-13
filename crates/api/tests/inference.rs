@@ -135,6 +135,14 @@ async fn openai_responses(State(fake): State<Shared>, headers: HeaderMap, body: 
             .into_response();
     }
     let model = v["model"].as_str().unwrap_or_default();
+    if model == "stream-limited" {
+        return events(&[(
+            "response.failed",
+            json!({"type": "response.failed", "response": {"error": {
+                "code": "usage_limit_reached", "message": "Usage limit reached", "resets_in_seconds": 120
+            }}}),
+        )]);
+    }
     if model == "limited" {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -1866,5 +1874,109 @@ async fn a_thread_is_named_from_its_first_messages(pool: PgPool) {
     assert_eq!(
         (used[0].0.as_str(), used[0].3.as_str(), used[0].4),
         ("gpt-test", "ok", Some(thread))
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn the_gateway_records_thread_pauses_for_http_and_stream_limits(pool: PgPool) {
+    let c = Cluster::new(pool.clone(), 1).await;
+    let owner = user(&pool, "owner").await;
+    let org = org(&pool, "acme", &[(&owner, "owner")]).await;
+    let (_, body) = c.call(Method::POST, "/v1/inference/accounts", Some(owner.key),
+        Some(json!({"kind": "openai-api-key", "api_key": OPENAI_KEY, "base_url": format!("{}/v1", c.base)}))).await;
+    let account: Uuid = body["account"]["id"].as_str().unwrap().parse().unwrap();
+    let project = Uuid::now_v7();
+    sqlx::query("insert into auth.projects (id, org_id, name) values ($1, $2, 'api')")
+        .bind(project)
+        .bind(org)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let db = Db::from(pool.clone());
+    let thread = anastro_db::threads::create(
+        &db,
+        anastro_db::threads::NewThread {
+            project_id: project,
+            title: "t",
+            user: owner.id,
+            access: "full",
+            model: Some("limited"),
+            forked_from: None,
+            side_of: None,
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    let session = Uuid::now_v7();
+    sqlx::query("insert into pi.sessions (id) values ($1)")
+        .bind(session)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("insert into pi.threads (thread_id, session_id, conversation_id, project_id, access, model, status) values ($1, $2, 1, $3, 'full', 'limited', 'running')")
+        .bind(thread).bind(session).bind(project).execute(&pool).await.unwrap();
+    let (token, _) = anastro_db::threads::mint_token(&db, thread)
+        .await
+        .unwrap()
+        .unwrap();
+    let (status, _, _) = c
+        .gateway(
+            "/v1/inference/responses",
+            &token,
+            &[],
+            json!({"model": "limited", "stream": true, "input": "hi"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let (stored_account, reset, armed): (Uuid, time::OffsetDateTime, bool) = sqlx::query_as(
+        "select account, reset_at, auto_resume from threads.limit_recovery where thread_id = $1",
+    )
+    .bind(thread)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored_account, account);
+    assert!(reset > time::OffsetDateTime::now_utc() + time::Duration::seconds(100));
+    assert!(!armed);
+    // Reset and trigger the same failure inside an otherwise successful SSE response.
+    sqlx::query("update inference.accounts set status = 'active', limited_until = null")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("update pi.threads set model = 'stream-limited' where thread_id = $1")
+        .bind(thread)
+        .execute(&pool)
+        .await
+        .unwrap();
+    anastro_db::limit_recovery::cancel(&db, thread)
+        .await
+        .unwrap();
+    let (status, _, _) = c
+        .gateway(
+            "/v1/inference/responses",
+            &token,
+            &[],
+            json!({"model": "stream-limited", "stream": true, "input": "hi"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut found = false;
+    for _ in 0..50 {
+        let model: Option<String> =
+            sqlx::query_scalar("select model from threads.limit_recovery where thread_id = $1")
+                .bind(thread)
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        if model.as_deref() == Some("stream-limited") {
+            found = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        found,
+        "a mid-stream limit must create a persistent thread pause"
     );
 }

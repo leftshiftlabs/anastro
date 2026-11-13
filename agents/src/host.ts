@@ -13,12 +13,15 @@ import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/cho
 import { createModels, type MutableModels, type Provider } from "@earendil-works/pi-ai/models";
 import {
   createRegistry,
+  configure as configureAgent,
+  defineDoc,
   defineExtension,
   GenerationTask,
   Harness,
   hook,
   InboxDoc,
   LiveDoc,
+  ResetEntry,
   section,
   type Conversation,
   type ConversationId,
@@ -29,6 +32,7 @@ import {
   type Registry,
   type Report,
   type SubmissionId,
+  type SubmissionDraft,
   type UserInput,
 } from "@earendil-works/pi-durable";
 import type { Cluster } from "./anastrod/client";
@@ -47,6 +51,7 @@ import { pullRequestTools } from "./pulls";
 import { notesTools } from "./notes";
 import { subagentTools, SUBAGENTS_PROMPT } from "./subagents";
 import { todoTools, TodosDoc, type Todos, type TodosState } from "./todos";
+import { handoffText } from "./handoff";
 
 export type ThreadStatus = "idle" | "running" | "waiting" | "failed" | "archived";
 export type Access = "supervised" | "full";
@@ -56,6 +61,8 @@ export type Effort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "
 
 /** What a thread runs with besides its access (§14.6): unset fields stay as they are. */
 export type Settings = {
+  /** apid requests a portable context when changing the model or provider. */
+  handoff?: boolean;
   model?: string;
   effort?: Effort;
   fast?: boolean;
@@ -176,6 +183,19 @@ type Row = {
   status: ThreadStatus;
   clear_pending: boolean;
 };
+
+type Selection = Pick<Row, "model" | "effort" | "fast" | "context_window" | "dialect" | "account">;
+type SelectionsState = {
+  current?: Selection;
+  queued: { id: number; selection: Selection; handoff: boolean }[];
+};
+
+// A queued message keeps its selection until it runs, including after lease
+// takeover. A fork gets no pending messages from its source.
+const SelectionsDoc = defineDoc<SelectionsState>({
+  kind: "anastro.selections", version: 1, scope: "conversation", history: "latest", fork: "initial",
+  initial: () => ({ queued: [] }), checkpointWhen: () => true,
+});
 
 export class HostError extends Error {
   constructor(
@@ -342,6 +362,11 @@ export class Host {
         name: "anastro-fast",
         hooks: [
           hook(GenerationTask, {
+            afterRun: async (_run, api) => {
+              const thread = session.byConversation.get(api.conversationId);
+              const row = thread === undefined ? undefined : session.threads.get(thread);
+              if (row) await this.applyQueuedSelection(session, row);
+            },
             beforeProviderRequest: ({ model, payload }, api) => {
               const thread = session.byConversation.get(api.conversationId);
               const row = thread === undefined ? undefined : session.threads.get(thread);
@@ -369,8 +394,12 @@ export class Host {
     session = new OpenSession(id, harness, models, fence, registry, deps);
     for (const row of await sql<Row[]>`
       select ${sql.unsafe(COLUMNS)} from pi.threads where session_id = ${id}`) {
+      const selected = (await harness.snapshot(SelectionsDoc, row.conversation_id as ConversationId, context)) as SelectionsState | undefined;
+      const restore = selected?.current && this.selectionChanged(row, selected.current);
+      if (restore) Object.assign(row, selected.current);
       session.add(row);
       this.register(session, row);
+      if (restore) await this.persistSelection(row);
     }
     session.renewTimer = setInterval(
       () =>
@@ -681,28 +710,109 @@ export class Host {
     };
   }
 
-  /** Make these the thread's from now on: the conversation's next model call goes by them. */
-  private async configure(session: OpenSession, row: Row, conversation: Conversation, change: Settings) {
-    const previous = this.gatewayModel(row);
-    const model = change.model ?? previous.id;
-    const same = model === previous.id;
-    const effort = change.effort ?? row.effort;
-    const fast = change.fast ?? row.fast;
-    // A new model's window, dialect and account are what apid knows of it, if anything.
-    const window = change.context_window ?? (same ? row.context_window : null);
-    const dialect = change.dialect ?? (same ? row.dialect : null);
-    const account = change.account ?? (same ? row.account : null);
-    const unchanged =
-      same && effort === row.effort && fast === row.fast && window === row.context_window && dialect === row.dialect && account === row.account;
-    if (unchanged) return;
-    const agentChanged = !same || effort !== row.effort;
-    Object.assign(row, { model, effort, fast, context_window: window, dialect, account });
-    session.models.setProvider(this.providerFor(row, previous));
-    if (agentChanged) await conversation.configure(this.agentOf(row), context);
+  private selection(row: Row, change: Settings = {}): Selection {
+    const model = change.model ?? row.model ?? this.opts.defaultModel;
+    const same = model === (row.model ?? this.opts.defaultModel);
+    return {
+      model, effort: change.effort ?? row.effort, fast: change.fast ?? row.fast,
+      context_window: change.context_window ?? (same ? row.context_window : null),
+      dialect: change.dialect ?? (same ? row.dialect : null),
+      account: change.account ?? (same ? row.account : null),
+    };
+  }
+
+  private selectionChanged(row: Row, next: Selection): boolean {
+    return Object.entries(next).some(([key, value]) => row[key as keyof Selection] !== value);
+  }
+
+  private needsHandoff(row: Row, next: Selection): boolean {
+    const sameAccount = row.account !== null && row.account === next.account;
+    const sameDialect = (row.dialect ?? "chat_completions") === (next.dialect ?? "chat_completions");
+    return row.account !== next.account || !sameDialect || (!sameAccount && row.model !== next.model);
+  }
+
+  private async persistSelection(row: Row) {
     await this.opts.sql`
-      update pi.threads set model = ${model}, effort = ${effort}, fast = ${fast}, context_window = ${window},
-                            dialect = ${dialect}, account = ${account}, updated_at = now()
+      update pi.threads set model = ${row.model}, effort = ${row.effort}, fast = ${row.fast}, context_window = ${row.context_window},
+                            dialect = ${row.dialect}, account = ${row.account}, updated_at = now()
       where thread_id = ${row.thread_id}`;
+  }
+
+  /** Only at an idle or completed-turn boundary. This doesn't drain the inbox. */
+  private async applySelection(session: OpenSession, row: Row, next: Selection, handoff: boolean, queuedId?: number): Promise<boolean> {
+    const changed = this.selectionChanged(row, next);
+    if (!changed && queuedId === undefined) return true;
+    const conversation = await this.conversation(session, row);
+    const view = changed && handoff && this.needsHandoff(row, next) && !row.clear_pending ? await conversation.context(context) : undefined;
+    const applied = await conversation.commit(async (tx) => {
+      if (queuedId !== undefined) {
+        const inbox = await tx.doc(InboxDoc, conversation.id);
+        const first = inbox.items.find((i) => i.mode === "steer") ?? inbox.items.find((i) => i.mode === "followUp");
+        if (first?.id !== queuedId) return false;
+      }
+      if (!changed) return true;
+      const live = await tx.doc(LiveDoc, conversation.id);
+      if (view?.messages.length && live.run && !live.run.afterRun) throw new HostError(409, "the thread started another turn; retry the message");
+      const selected = await tx.doc(SelectionsDoc, conversation.id);
+      selected.current = next;
+      await configureAgent(tx, conversation.id, this.agentOf({ ...row, ...next }));
+      if (view?.messages.length) {
+        await tx.appendEntry(ResetEntry, conversation.id, {
+          head: "self", model: [{ role: "user", content: handoffText(view.messages, next.context_window ?? undefined), timestamp: this.now() }],
+        });
+      }
+      return true;
+    }, context);
+    if (!applied || !changed) return applied;
+    const previous = this.gatewayModel(row);
+    Object.assign(row, next);
+    session.models.setProvider(this.providerFor(row, previous));
+    await this.persistSelection(row);
+    return true;
+  }
+
+  private async configure(session: OpenSession, row: Row, change: Settings) {
+    await this.applySelection(session, row, this.selection(row, change), change.handoff === true);
+  }
+
+  /** The native final boundary places these messages after the handoff. */
+  private async applyQueuedSelection(session: OpenSession, row: Row): Promise<boolean> {
+    const conversation = await this.conversation(session, row);
+    for (;;) {
+      const inbox = (await session.harness.snapshot(InboxDoc, conversation.id, context)) as InboxState | undefined;
+      const selections = (await session.harness.snapshot(SelectionsDoc, conversation.id, context)) as SelectionsState | undefined;
+      const first = inbox?.items.find((i) => i.mode === "steer") ?? inbox?.items.find((i) => i.mode === "followUp");
+      const selected = selections?.queued.find((q) => q.id === first?.id);
+      if (!selected) return false;
+      // Keep the selection until placement so takeover can repeat it. Recheck
+      // its position in the commit, since the person can reorder or withdraw it.
+      if (await this.applySelection(session, row, selected.selection, selected.handoff, selected.id)) return true;
+    }
+  }
+
+  /** Stop this turn, preserving queued input and independent background work. */
+  private async stopRun(session: OpenSession, conversation: Conversation): Promise<boolean> {
+    let stopped = false;
+    for (;;) {
+      const live = (await session.harness.snapshot(LiveDoc, conversation.id, context)) as LiveState | undefined;
+      if (!live?.run) return stopped;
+      const task = live.run.taskId;
+      await session.harness.abortTask(task, context);
+      await session.harness.waitForTask(task, context);
+      stopped = true;
+    }
+  }
+
+  /** A restarted steer runs first; existing follow-ups keep their place. */
+  private async admit(conversation: Conversation, draft: SubmissionDraft, restart = false): Promise<number> {
+    return conversation.commit(async (tx) => {
+      const inbox = await tx.doc(InboxDoc, conversation.id);
+      const saved = restart ? JSON.parse(JSON.stringify(inbox.items)) as InboxState["items"] : [];
+      if (restart) inbox.items = [];
+      const id = await conversation.submit(tx, draft);
+      if (restart) inbox.items.push(...saved);
+      return id;
+    }, context);
   }
 
   private async conversation(session: OpenSession, row: Row): Promise<Conversation> {
@@ -718,45 +828,68 @@ export class Host {
   /**
    * Send a message (§14.6). `queue` runs after the current work (or now, when idle); `next_round` joins the running
    * work after the current tool round; `interrupt` also aborts the tool calls running now, so a running `bash` is
-   * interrupted and recorded as such, then delivers the message. `model` switches the thread's model first.
+   * interrupted and recorded as such, then delivers the message. Queued selections apply at their own turn;
+   * a provider-changing steer cancels the active turn and hands its context to the replacement.
    */
   async submit(thread: string, req: Submit): Promise<{ submission_id: number }> {
     const { session, row } = await this.sessionOf(thread);
     this.notArchived(row);
     const conversation = await this.conversation(session, row);
-    await this.configure(session, row, conversation, req);
-    // A pending `/clear` is taken once, by the message it was waiting for: the reset goes first, so the message
-    // starts the new context. A compaction would summarize what the reset hides, so it's skipped.
-    const fresh = await this.takeClear(row);
-    if (fresh) await conversation.reset(undefined, context);
-    else if (req.compact) await this.compacted(session, conversation);
-    // Not waited for: a slow MCP server shouldn't hold the message up; the next model request sees what it installs.
-    void this.refreshMcp(session).catch(() => undefined);
-    // A follow-up may wait in the inbox: note what its queue entry shows first, under its request ID. A steer's
-    // request ID says it is one, for the log to show (`entries`).
-    const requestId =
-      req.mode === "queue" ? (req.request_id ?? crypto.randomUUID()) : `${STEER}${req.request_id ?? crypto.randomUUID()}`;
+    const requestId = req.mode === "queue" ? (req.request_id ?? crypto.randomUUID()) : `${STEER}${req.request_id ?? crypto.randomUUID()}`;
+    const draft: SubmissionDraft = {
+      type: "input", content: content(req.message, req.attachments),
+      whenBusy: req.mode === "queue" ? "followUp" : "steer", requestId,
+    };
+    const existing = await conversation.commit((tx) => tx.submissionByRequest(conversation.id, requestId), context);
+    if (existing) return { submission_id: existing.id };
+    let compacted = false;
+    if (req.mode === "queue" && req.compact && !row.clear_pending) {
+      const live = (await session.harness.snapshot(LiveDoc, conversation.id, context)) as LiveState | undefined;
+      if (live?.run) { await this.compacted(session, conversation); compacted = true; }
+    }
     if (req.mode === "queue") {
       const names = (req.attachments ?? []).map((a) => ({ name: a.name, media_type: a.media_type }));
       await this.opts.sql`
         insert into pi.queued (thread_id, request_id, attachments)
-        values (${thread}, ${requestId!}, ${JSON.stringify(names)}::text::jsonb) on conflict do nothing`;
+        values (${thread}, ${requestId}, ${JSON.stringify(names)}::text::jsonb) on conflict do nothing`;
+      for (;;) {
+        const admitted = await conversation.commit(async (tx) => {
+          const live = await tx.doc(LiveDoc, conversation.id);
+          if (!live.run) return { status: "idle" as const };
+          // afterRun may have already inspected the inbox. Wait for that final
+          // boundary instead of admitting a selection too late for it to apply.
+          if (live.run.afterRun) return { status: "finishing" as const };
+          const id = await conversation.submit(tx, draft);
+          const selected = await tx.doc(SelectionsDoc, conversation.id);
+          const inbox = await tx.doc(InboxDoc, conversation.id);
+          const ids = new Set(inbox.items.map((i) => i.id as number));
+          selected.queued = selected.queued.filter((q) => ids.has(q.id) && q.id !== id);
+          selected.queued.push({ id, selection: this.selection(row, req), handoff: req.handoff === true });
+          return { status: "queued" as const, id };
+        }, context);
+        if (admitted.status === "idle") break;
+        if (admitted.status === "finishing") {
+          await conversation.waitForIdle(context);
+          continue;
+        }
+        session.lastBusy = Date.now();
+        return { submission_id: admitted.id };
+      }
     }
-    const submission = await conversation.submit(
-      {
-        type: "input",
-        content: content(req.message, req.attachments),
-        whenBusy: req.mode === "queue" ? "followUp" : "steer",
-        requestId,
-      },
-      context,
-    );
-    if (req.mode === "interrupt") await this.interruptTools(session, row);
-    // A steer redirects a run waiting on approval (T3 Code): the calls waiting are denied, with the message as the
-    // reason, and the run goes on with the message, already in the inbox.
-    if (req.mode !== "queue") await this.declinePending(session, row, conversation, req.message, req.sent_by);
+    // T3 restarts an active turn for a provider-changing steer. Native task
+    // cancellation records partial output and tool results before the handoff.
+    const restart = req.mode !== "queue" && req.handoff === true && this.needsHandoff(row, this.selection(row, req))
+      ? await this.stopRun(session, conversation) : false;
+    await this.configure(session, row, req);
+    const fresh = await this.takeClear(row);
+    if (fresh) await conversation.reset(undefined, context);
+    else if (req.compact && !compacted) await this.compacted(session, conversation);
+    void this.refreshMcp(session).catch(() => undefined);
+    const submission = await this.admit(conversation, draft, restart);
+    if (req.mode === "interrupt" && !restart) await this.interruptTools(session, row);
+    if (req.mode !== "queue" && !restart) await this.declinePending(session, row, conversation, req.message, req.sent_by);
     session.lastBusy = Date.now();
-    return { submission_id: submission.id };
+    return { submission_id: submission };
   }
 
   /**
@@ -949,17 +1082,19 @@ export class Host {
     const inbox = (await session.harness.snapshot(InboxDoc, row.conversation_id as ConversationId, context)) as InboxState | undefined;
     // Items only leave the inbox from here on: one not there now is refused below, as it isn't queued.
     const item = inbox?.items.find((i) => i.id === id);
+    const selections = (await session.harness.snapshot(SelectionsDoc, row.conversation_id as ConversationId, context)) as SelectionsState | undefined;
+    const selected = selections?.queued.find((q) => q.id === id);
     if (item?.mode === "write") throw new HostError(409, `${id} isn't a message`);
     await this.unqueue(session, row, id);
     if (item === undefined) throw new HostError(409, `message ${id} isn't queued any more`);
     const conversation = await this.conversation(session, row);
-    const submission = await conversation.submit(
-      { type: "input", content: item.content as UserInput, whenBusy: "steer", requestId: `${STEER}${id}` },
-      context,
-    );
+    const restart = selected?.handoff && this.needsHandoff(row, selected.selection) ? await this.stopRun(session, conversation) : false;
+    if (selected) await this.applySelection(session, row, selected.selection, selected.handoff);
+    const submission = await this.admit(conversation,
+      { type: "input", content: item.content as UserInput, whenBusy: "steer", requestId: `${STEER}${id}` }, restart);
     session.lastBusy = Date.now();
     await this.refresh(session, thread);
-    return { submission_id: submission.id };
+    return { submission_id: submission };
   }
 
   private async unqueue(session: OpenSession, row: Row, id: number) {
@@ -976,13 +1111,21 @@ export class Host {
   }
 
   /** Continue a run that ended without an answer (`/retry`), first taking what apid configures it with now. */
-  async retry(thread: string, settings: Settings = {}): Promise<{ submission_id: number }> {
+  async retry(thread: string, settings: Settings & { request_id?: string; expected_entry?: number; expected_conversation?: number } = {}): Promise<{ submission_id: number }> {
     const { session, row } = await this.sessionOf(thread);
     this.notArchived(row);
     const conversation = await this.conversation(session, row);
-    await this.configure(session, row, conversation, settings);
+    const live = (await session.harness.snapshot(LiveDoc, conversation.id, context)) as LiveState | undefined;
+    if (live?.run) throw new HostError(409, "the thread is busy");
+    if (settings.expected_entry !== undefined) {
+      const latest = (await conversation.entries({}, 1, undefined, context)).items[0]?.id;
+      const live = (await session.harness.snapshot(LiveDoc, conversation.id, context)) as LiveState | undefined;
+      if (row.conversation_id !== settings.expected_conversation || latest !== settings.expected_entry || !live?.runFailure || live.run !== undefined || row.clear_pending)
+        throw new HostError(409, "the failed conversation has changed");
+    }
+    if (!(await this.applyQueuedSelection(session, row))) await this.configure(session, row, settings);
     try {
-      const submission = await conversation.submit({ type: "continue" }, context);
+      const submission = await conversation.submit({ type: "continue", requestId: settings.request_id }, context);
       return { submission_id: submission.id };
     } catch (error) {
       if ((error as Error).name === "ConversationBusy") throw new HostError(409, "the thread is busy");

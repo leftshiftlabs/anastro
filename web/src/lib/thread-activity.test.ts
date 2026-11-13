@@ -22,3 +22,9 @@ test("it says how the work ended: done, stopped or failed; not that it started",
   expect(announcement(at("idle"), at("working"))).toBeNull();
   expect(announcement(at("failed"), at("idle"))).toBeNull();
 });
+
+test("usage limits announce a pause and don't announce a completed task when recovery starts", () => {
+  expect(announcement(at("working"), at("paused"))).toBe("Paused for usage limit");
+  expect(announcement(at("paused"), at("paused"))).toBeNull();
+  expect(announcement(at("paused"), at("idle"))).toBeNull();
+});

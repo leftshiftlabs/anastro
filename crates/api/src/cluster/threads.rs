@@ -44,6 +44,7 @@ use crate::{ApiError, AppState};
 
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
+        .merge(super::limit_recovery::router())
         .routes(routes!(create_thread, list_threads))
         .routes(routes!(thread_defaults))
         .routes(routes!(search_threads))
@@ -316,7 +317,7 @@ fn person(principal: &Principal) -> Result<Uuid, ApiError> {
 }
 
 /// The thread the gate resolved, and the person calling.
-async fn thread_for(
+pub(super) async fn thread_for(
     state: &AppState,
     principal: &Principal,
     id: Uuid,
@@ -388,12 +389,16 @@ pub(super) fn thread(t: &db_threads::Thread, live: Option<&str>) -> Thread {
         snoozed_until: None,
         auto_settle: true,
         unread: false,
+        usage_limit: t
+            .usage_limit
+            .clone()
+            .and_then(|v| serde_json::from_value(v).ok()),
     }
 }
 
 /// The thread as the person with this state of it sees it (§14.13): a
 /// settle or un-settle holds until the thread's next activity.
-fn with_state(t: Thread, s: &db_threads::UserState) -> Thread {
+pub(super) fn with_state(t: Thread, s: &db_threads::UserState) -> Thread {
     let since = |at: Option<OffsetDateTime>| at.filter(|at| *at >= t.last_activity_at);
     Thread {
         pinned: s.pinned_at.is_some(),
@@ -716,6 +721,7 @@ pub(super) async fn start(
     let created = sidecar
         .client
         .create_thread(&agents::CreateThread {
+            handoff: None,
             thread_id: t.id,
             project_id: t.project_id,
             access: match access {
@@ -1272,6 +1278,7 @@ async fn archive_thread(
     Path(id): Path<Uuid>,
 ) -> Result<Json<ThreadDetail>, ApiError> {
     let (_, user) = thread_for(&state, &principal, id).await?;
+    anastro_db::limit_recovery::cancel(db(&state)?, id).await?;
     let db = db(&state)?;
     db_threads::archive(db, id, user).await?;
     let live = sidecar(&state)?
@@ -1557,11 +1564,16 @@ pub(super) async fn submit(
     mode: SteerMode,
 ) -> Result<Json<Submitted>, ApiError> {
     let (model, serves) = settings(state, id, message.model).await?;
+    let handoff = needs_handoff(state, id, model.as_deref(), serves.as_ref()).await?;
+    let recovery = anastro_db::limit_recovery::disarm(db(state)?, id).await?;
     let r = sidecar(state)?
         .client
         .submit(
             &id,
             &agents::Submit {
+                // A queued selection may run after another queued model. Let
+                // the sidecar apply the handoff at that message's boundary.
+                handoff: (handoff || matches!(mode, SteerMode::Queue)).then_some(true),
                 message: message.text,
                 mode: match mode {
                     SteerMode::NextRound => agents::SubmitMode::NextRound,
@@ -1583,6 +1595,7 @@ pub(super) async fn submit(
         .await
         .map_err(from_agents)?;
     // The sidecar has switched; the thread's record follows.
+    anastro_db::limit_recovery::dismiss(db(state)?, id, recovery).await?;
     if let Some(model) = &model {
         db_threads::set_model(db(state)?, id, model).await?;
     }
@@ -1861,6 +1874,7 @@ async fn rollback_thread(
     Json(req): Json<Rollback>,
 ) -> Result<Json<RolledBack>, ApiError> {
     let (t, ..) = thread_for(&state, &principal, id).await?;
+    anastro_db::limit_recovery::cancel(db(&state)?, id).await?;
     let r = sidecar(&state)?
         .client
         .rollback(
@@ -2165,6 +2179,7 @@ async fn clear_thread(
     Path(id): Path<Uuid>,
 ) -> Result<Json<ThreadDetail>, ApiError> {
     let (t, ..) = thread_for(&state, &principal, id).await?;
+    anastro_db::limit_recovery::cancel(db(&state)?, id).await?;
     let s = sidecar(&state)?
         .client
         .clear(&id)
@@ -2224,6 +2239,7 @@ async fn abort_thread(
     Path(id): Path<Uuid>,
 ) -> Result<Json<ThreadDetail>, ApiError> {
     let (t, ..) = thread_for(&state, &principal, id).await?;
+    anastro_db::limit_recovery::cancel(db(&state)?, id).await?;
     let s = sidecar(&state)?
         .client
         .abort(&id)
@@ -2294,11 +2310,17 @@ async fn retry_thread(
     // With what a message would configure it with: a thread that failed for
     // its account or dialect takes the current ones.
     let (model, serves) = settings(&state, id, None).await?;
+    let handoff = needs_handoff(&state, id, model.as_deref(), serves.as_ref()).await?;
+    let recovery = anastro_db::limit_recovery::disarm(db(&state)?, id).await?;
     let r = sidecar(&state)?
         .client
         .retry(
             &id,
             &agents::Retry {
+                handoff: handoff.then_some(true),
+                request_id: None,
+                expected_entry: None,
+                expected_conversation: None,
                 context_window: context_window(model.as_deref()),
                 dialect: serves.as_ref().map(|s| agents_dialect(s.dialect)),
                 account: serves.map(|s| s.account),
@@ -2307,6 +2329,7 @@ async fn retry_thread(
         )
         .await
         .map_err(from_agents)?;
+    anastro_db::limit_recovery::dismiss(db(&state)?, id, recovery).await?;
     if let Some(model) = &model {
         db_threads::set_model(db(&state)?, id, model).await?;
     }
@@ -2468,4 +2491,63 @@ async fn mint_thread_token(
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such thread"))?;
     Ok(Json(ThreadToken { token, expires_at }))
+}
+
+/// apid owns the trigger; the sidecar only performs the requested reset.
+async fn needs_handoff(
+    state: &AppState,
+    id: Uuid,
+    model: Option<&str>,
+    serves: Option<&Serving>,
+) -> Result<bool, ApiError> {
+    let mut conn = db(state)?.read().await?;
+    let current: Option<(Option<String>, Option<String>, Option<Uuid>)> =
+        sqlx::query_as("select model, dialect, account from pi.threads where thread_id = $1")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((old_model, old_dialect, old_account)) = current else {
+        return Ok(false);
+    };
+    Ok(serves.map_or_else(
+        || model.is_some_and(|m| old_model.as_deref() != Some(m)),
+        |s| {
+            old_dialect.as_deref().unwrap_or("chat_completions")
+                != match s.dialect {
+                    Dialect::Responses => "responses",
+                    Dialect::ChatCompletions => "chat_completions",
+                    Dialect::Messages => "messages",
+                }
+                || old_account != Some(s.account)
+        },
+    ))
+}
+
+pub(super) async fn resume_limit(
+    state: &AppState,
+    id: Uuid,
+    recovery: Uuid,
+    conversation: i64,
+    entry: i64,
+) -> Result<(), ApiError> {
+    let (model, serves) = settings(state, id, None).await?;
+    let handoff = needs_handoff(state, id, model.as_deref(), serves.as_ref()).await?;
+    sidecar(state)?
+        .client
+        .retry(
+            &id,
+            &agents::Retry {
+                model: model.clone(),
+                context_window: context_window(model.as_deref()),
+                dialect: serves.as_ref().map(|s| agents_dialect(s.dialect)),
+                account: serves.map(|s| s.account),
+                handoff: handoff.then_some(true),
+                request_id: Some(format!("limit-resume:{recovery}")),
+                expected_entry: Some(entry),
+                expected_conversation: Some(conversation),
+            },
+        )
+        .await
+        .map_err(from_agents)?;
+    Ok(())
 }

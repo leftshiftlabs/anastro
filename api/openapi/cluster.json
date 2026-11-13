@@ -10522,6 +10522,72 @@
         ]
       }
     },
+    "/v1/threads/{id}/limit-recovery": {
+      "patch": {
+        "tags": [
+          "threads"
+        ],
+        "operationId": "update_limit_recovery",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateLimitRecovery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Thread"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "This usage limit is no longer current",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
     "/v1/threads/{id}/mcp/call": {
       "post": {
         "tags": [
@@ -19373,6 +19439,17 @@
             "format": "date-time",
             "description": "When you un-settled it, until its next activity: meanwhile it isn't\nsettled for being inactive."
           },
+          "usage_limit": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UsageLimit",
+                "description": "The gateway paused this conversation for a usage limit."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "waiting_on": {
             "oneOf": [
               {
@@ -19949,6 +20026,32 @@
           }
         }
       },
+      "UpdateLimitRecovery": {
+        "type": "object",
+        "description": "Changes apply only to the limit identified by `id`.",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "auto_resume": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "snooze": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Changes the caller's snooze, independently of auto-resume."
+          }
+        }
+      },
       "UpdateThread": {
         "type": "object",
         "description": "What `PATCH /v1/threads/{id}` changes; what's left out stays as it is.",
@@ -20081,6 +20184,35 @@
               "null"
             ],
             "format": "uuid"
+          }
+        }
+      },
+      "UsageLimit": {
+        "type": "object",
+        "required": [
+          "id",
+          "reset_at",
+          "auto_resume"
+        ],
+        "properties": {
+          "auto_resume": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "reset_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "resume_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Includes a later snooze by the person who armed auto-resume."
           }
         }
       },

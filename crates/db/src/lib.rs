@@ -7,6 +7,7 @@ pub mod enrollments;
 pub mod inference;
 pub mod integrations;
 pub mod leader;
+pub mod limit_recovery;
 pub mod machines;
 pub mod mcp;
 pub mod notes;

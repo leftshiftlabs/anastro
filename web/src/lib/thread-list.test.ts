@@ -98,3 +98,9 @@ test("a custom snooze is a time ahead", () => {
   expect(customSnooze({ mode: "date", date: "2026-11-09", time: "09:30" }, now)).toBeNull();
   expect(customSnooze({ mode: "date", date: "2026-02-30", time: "09:30" }, now)).toBeNull();
 });
+
+test("a usage-limit pause can be snoozed while other failures still need attention", () => {
+  const paused = t({ status: "failed", snoozed_until: later(DAY), usage_limit: { id: "limit", reset_at: later(DAY), auto_resume: false } });
+  expect(sectionOf(paused, NOW, 7)).toBe("snoozed");
+  expect(rowStatus(paused, NOW)?.label).toBe("Paused");
+});

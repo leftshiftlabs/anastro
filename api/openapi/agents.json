@@ -376,6 +376,10 @@
           "model": {
             "type": "string"
           },
+          "handoff": {
+            "type": "boolean",
+            "description": "apid requests portable context before a model or provider switch"
+          },
           "effort": {
             "$ref": "#/components/schemas/AgentsEffort"
           },
@@ -493,6 +497,10 @@
             "type": "string",
             "description": "Switch the thread to this model first"
           },
+          "handoff": {
+            "type": "boolean",
+            "description": "apid requests portable context before a model or provider switch"
+          },
           "effort": {
             "$ref": "#/components/schemas/AgentsEffort"
           },
@@ -582,6 +590,19 @@
       "AgentsRetry": {
         "type": "object",
         "properties": {
+          "handoff": {
+            "type": "boolean",
+            "description": "apid requests portable context before a model or provider switch"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "expected_entry": {
+            "type": "integer"
+          },
+          "expected_conversation": {
+            "type": "integer"
+          },
           "model": {
             "type": "string",
             "description": "Switch the thread to this model first"

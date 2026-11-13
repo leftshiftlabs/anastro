@@ -357,7 +357,7 @@ export function items(entries: RawEntry[], live?: Live): Item[] {
         break;
       }
       case "pi.reset":
-        out.push({ kind: "note", id: e.id, text: "New session", session: true });
+        out.push({ kind: "note", id: e.id, text: text(m?.content).startsWith("Context handoff") ? "Context handed off" : "New session", session: true });
         break;
       default:
         break;

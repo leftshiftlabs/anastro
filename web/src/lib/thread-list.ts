@@ -31,7 +31,7 @@ export function woke(t: Thread, now: number): boolean {
 
 /** Snoozed for now: until its time, unless it needs you or failed meanwhile. */
 export function snoozed(t: Thread, now: number): boolean {
-  return at(t.snoozed_until) > now && t.status !== "waiting" && t.status !== "failed";
+  return at(t.snoozed_until) > now && t.status !== "waiting" && (t.status !== "failed" || !!t.usage_limit);
 }
 
 /** Settled by you, or for being idle `days` days (T3 Code's auto-settle); never when pinned, or kept active. */
@@ -68,7 +68,7 @@ export function shelve(threads: Thread[], now: number, days: number | null): She
 }
 
 export type RowStatus = {
-  label: "Working" | "Waiting" | "Approval" | "Input" | "Failed" | "Woke" | "Done";
+  label: "Working" | "Waiting" | "Approval" | "Input" | "Failed" | "Paused" | "Woke" | "Done";
   tone: string;
 };
 
@@ -83,6 +83,7 @@ export function rowStatus(t: Thread, now: number): RowStatus | null {
     if (t.waiting_on === "question") return { label: "Input", tone: "text-indigo-600 dark:text-indigo-300" };
     return { label: "Waiting", tone: "text-muted-foreground" };
   }
+  if (t.status === "failed" && t.usage_limit) return { label: "Paused", tone: "text-warning-foreground" };
   if (t.status === "failed") return { label: "Failed", tone: "text-destructive-foreground" };
   if (woke(t, now)) return { label: "Woke", tone: "text-warning-foreground" };
   if (t.unread) return { label: "Done", tone: "text-success-foreground" };

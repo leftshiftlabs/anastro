@@ -3020,6 +3020,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/threads/{id}/limit-recovery": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["update_limit_recovery"];
+        trace?: never;
+    };
     "/v1/threads/{id}/mcp/call": {
         parameters: {
             query?: never;
@@ -5965,6 +5981,7 @@ export interface components {
              *     settled for being inactive.
              */
             unsettled_at?: string | null;
+            usage_limit?: components["schemas"]["UsageLimit"] | null;
             waiting_on?: components["schemas"]["WaitingOn"] | null;
         };
         /** @enum {string} */
@@ -6153,6 +6170,14 @@ export interface components {
              */
             commit_email?: string | null;
         };
+        /** @description Changes apply only to the limit identified by `id`. */
+        UpdateLimitRecovery: {
+            auto_resume?: boolean | null;
+            /** Format: uuid */
+            id: string;
+            /** @description Changes the caller's snooze, independently of auto-resume. */
+            snooze?: boolean | null;
+        };
         /** @description What `PATCH /v1/threads/{id}` changes; what's left out stays as it is. */
         UpdateThread: {
             access?: components["schemas"]["ThreadAccess"] | null;
@@ -6206,6 +6231,18 @@ export interface components {
             thread?: string | null;
             /** Format: uuid */
             user?: string | null;
+        };
+        UsageLimit: {
+            auto_resume: boolean;
+            /** Format: uuid */
+            id: string;
+            /** Format: date-time */
+            reset_at: string;
+            /**
+             * Format: date-time
+             * @description Includes a later snooze by the person who armed auto-resume.
+             */
+            resume_at?: string | null;
         };
         UsePasskey: {
             /** Format: uuid */
@@ -13313,6 +13350,48 @@ export interface operations {
                 };
             };
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_limit_recovery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateLimitRecovery"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Thread"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description This usage limit is no longer current */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

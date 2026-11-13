@@ -1524,3 +1524,34 @@ describe("sub-agents (§14.16)", () => {
     await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1/threads/t1"));
   });
 });
+
+test("usage-limit recovery shows a warning and saves resume and snooze on the control plane", async () => {
+  const reset = new Date(Date.now() + 3_600_000).toISOString();
+  let limit = { id: "limit-1", reset_at: reset, auto_resume: false };
+  let snoozed: string | null = null;
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/threads/:id": () => thread({ status: "failed", usage_limit: limit, snoozed_until: snoozed }, { run_failure: "model_error" }),
+    "GET /v1/threads/:id/entries": entries,
+    "PATCH /v1/threads/:id/limit-recovery": (c: { body: { auto_resume?: boolean; snooze?: boolean } }) => {
+      if (c.body.auto_resume !== undefined) limit = { ...limit, auto_resume: c.body.auto_resume };
+      if (c.body.snooze !== undefined) snoozed = c.body.snooze ? reset : null;
+      return thread({ status: "failed", usage_limit: limit, snoozed_until: snoozed }).thread;
+    },
+  });
+  renderApp("/projects/p1/threads/t1");
+  const resume = await screen.findByRole("button", { name: "Resume at reset" });
+  expect(screen.getByText(/Paused until .*when the usage limit resets/)).toBeInTheDocument();
+  expect(screen.getByText("Usage limit reached").closest("[data-slot=alert]")).toHaveAttribute("data-variant", "warning");
+  fireEvent.click(resume);
+  expect(await screen.findByRole("button", { name: "Cancel auto-resume" })).toBeInTheDocument();
+  expect(screen.getByText(/Resumes .*Limit resets/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Snooze until reset" }));
+  expect(await screen.findByRole("button", { name: "Wake now" })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel auto-resume" }));
+  expect(await screen.findByRole("button", { name: "Resume at reset" })).toBeInTheDocument();
+  expect(api.find("PATCH", "/v1/threads/t1/limit-recovery").map((c) => c.body)).toEqual([
+    { id: "limit-1", auto_resume: true }, { id: "limit-1", snooze: true }, { id: "limit-1", auto_resume: false },
+  ]);
+  expect(api.find("POST", "/v1/threads/t1/retry")).toHaveLength(0);
+});

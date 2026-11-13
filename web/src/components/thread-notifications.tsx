@@ -9,6 +9,7 @@ import { useCurrent } from "@/lib/org";
 import { useSettings } from "@/lib/settings";
 import { useUi } from "@/lib/store";
 import { showToast } from "./ui/toast";
+import { limitDescription } from "./chat/usage-limit-banner";
 
 /** What became of a thread worth telling you, from its status before and now; nothing for its first. */
 export function threadNotice(before: Thread["status"] | undefined, now: Thread["status"]): string | null {
@@ -76,6 +77,7 @@ export function ThreadNotifications() {
   });
   const threads = on ? lists.flatMap((l) => l.data ?? []) : [];
   const seen = useRef(new Map<string, Thread["status"]>());
+  const limits = useRef(new Map<string, string>());
   // Projects whose list has loaded once: a thread that turns up in one after that is new.
   const loaded = useRef(new Set<string>());
   const shown = useRef(new Map<string, Notification>());
@@ -101,18 +103,19 @@ export function ThreadNotifications() {
   useEffect(() => {
     if (!on) {
       seen.current.clear();
+      limits.current.clear();
       loaded.current.clear();
       return;
     }
     const away = document.visibilityState !== "visible" || !document.hasFocus();
-    const show = (t: Thread, title: string) => {
+    const show = (t: Thread, title: string, description = t.title || "Untitled") => {
       if (app) {
-        app.notify(title, t.title || "Untitled", `/projects/${t.project}/threads/${t.id}`);
+        app.notify(title, description, `/projects/${t.project}/threads/${t.id}`);
         return;
       }
       try {
         shown.current.get(t.id)?.close();
-        const n = new Notification(title, { body: t.title || "Untitled", tag: t.id });
+        const n = new Notification(title, { body: description, tag: t.id });
         shown.current.set(t.id, n);
         n.addEventListener("click", () => {
           n.close();
@@ -123,11 +126,11 @@ export function ThreadNotifications() {
         // Some browsers have Notification but won't show one from a page.
       }
     };
-    const tell = (t: Thread, title: string) => {
-      if (toasts) showToast(title, t.title || "Untitled");
+    const tell = (t: Thread, title: string, description = t.title || "Untitled") => {
+      if (toasts) showToast(title, description);
       if (!away) return;
       if (sound) chime();
-      if (desktop && (app || (typeof Notification !== "undefined" && Notification.permission === "granted"))) show(t, title);
+      if (desktop && (app || (typeof Notification !== "undefined" && Notification.permission === "granted"))) show(t, title, description);
     };
     const firstLoad = new Set<string>();
     projects.forEach((p, i) => {
@@ -140,11 +143,15 @@ export function ThreadNotifications() {
       // One started since the list loaded (elsewhere: the CLI, a teammate, a
       // sub-agent) may already wait, have failed or be done by the next poll.
       const before = seen.current.get(t.id) ?? (firstLoad.has(t.project) ? undefined : "starting");
-      const title = threadNotice(before, t.status);
+      const limit = t.usage_limit?.id;
+      const newLimit = limit !== undefined && limits.current.get(t.id) !== limit;
+      if (limit) limits.current.set(t.id, limit);
+      const title = newLimit && before !== undefined ? "Usage limit reached" : threadNotice(before, t.status);
       seen.current.set(t.id, t.status);
       if (!title || (!away && !toasts) || (mode === "off" && !toasts)) continue;
       if (t.status !== "waiting") {
-        tell(t, title);
+        if (t.usage_limit) tell(t, "Usage limit reached", `${t.title || "Untitled"}. ${limitDescription(t)}`);
+        else tell(t, title);
         continue;
       }
       // The list says it waits; the thread says what for.

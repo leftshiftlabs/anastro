@@ -123,6 +123,7 @@ const Effort = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"
 const Dialect = z.enum(["responses", "chat_completions", "messages"]).openapi("AgentsDialect");
 
 const settings = {
+  handoff: z.boolean().optional().openapi({ description: "apid requests portable context before a model or provider switch" }),
   effort: Effort.optional().openapi({ description: "Pi's thinking level for the model's requests" }),
   fast: z.boolean().optional().openapi({ description: "Ask for the model's fast mode" }),
   context_window: z.number().int().positive().optional().openapi({ description: "The model's context window, when apid knows it" }),
@@ -163,6 +164,10 @@ const Submit = z
 
 const Retry = z
   .object({
+    handoff: settings.handoff,
+    request_id: z.string().optional(),
+    expected_entry: z.number().int().optional(),
+    expected_conversation: z.number().int().optional(),
     model: z.string().optional().openapi({ description: "Switch the thread to this model first" }),
     context_window: settings.context_window,
     dialect: settings.dialect,

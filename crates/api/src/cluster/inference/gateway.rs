@@ -666,6 +666,7 @@ fn stamp(t: OffsetDateTime) -> String {
 /// off, failed, or dropped by the caller mid-stream.
 struct Recorder {
     db: Db,
+    pause_context: Option<anastro_db::limit_recovery::Context>,
     record: UsageRecord,
     meter: Meter,
     /// The upstream body ended.
@@ -702,10 +703,26 @@ impl Drop for Recorder {
                 )
             });
         let db = self.db.clone();
+        let source = self.pause_context;
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
         rt.spawn(async move {
+            if let (Some((until, _)), Some(thread), Some(source)) =
+                (&limited, record.thread, source)
+                && record.principal == format!("thread:{thread}")
+                && let Err(e) = anastro_db::limit_recovery::record(
+                    &db,
+                    thread,
+                    record.account,
+                    &record.model,
+                    *until,
+                    source,
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "recording a thread's usage-limit pause");
+            }
             if let Some((until, detail)) = limited
                 && let Err(e) = store::mark(
                     &db,
@@ -779,12 +796,34 @@ async fn serve(
         .filter_map(|h| Some((h.to_string(), headers.get(*h)?.to_str().ok()?.to_owned())))
         .collect();
     let session = caller.thread.unwrap_or_else(Uuid::now_v7).to_string();
-    let (resp, prepared) = send(inf, db, &account, dialect, body, &forwarded, &session).await?;
+    let pause_context = match caller.thread {
+        Some(thread) if caller.principal == format!("thread:{thread}") => {
+            anastro_db::limit_recovery::context(db, thread).await?
+        }
+        _ => None,
+    };
+    let (resp, prepared) = match send(inf, db, &account, dialect, body, &forwarded, &session).await
+    {
+        Ok(sent) => sent,
+        Err(refused) => {
+            if let (Some(thread), Some(reset_at), Some(source)) =
+                (caller.thread, refused.reset_at, pause_context)
+                && caller.principal == format!("thread:{thread}")
+            {
+                anastro_db::limit_recovery::record(
+                    db, thread, account.id, &model, reset_at, source,
+                )
+                .await?;
+            }
+            return Err(refused);
+        }
+    };
 
     let status = resp.status();
     let codex = kind_of(&account) == AccountKind::CodexOauth;
     let mut recorder = Recorder {
         db: db.clone(),
+        pause_context,
         record: UsageRecord {
             org: caller.org,
             account: account.id,
@@ -962,6 +1001,7 @@ pub(crate) async fn complete(
     let codex = kind_of(&account) == AccountKind::CodexOauth;
     let mut recorder = Recorder {
         db: db.clone(),
+        pause_context: None,
         record: UsageRecord {
             org: on.org,
             account: account.id,

@@ -4,7 +4,7 @@
 
 /** Where the open thread is: working, waiting on you (an approval or a question), or settled. */
 export type Activity = {
-  status: "working" | "approval" | "input" | "idle" | "failed";
+  status: "working" | "approval" | "input" | "idle" | "failed" | "paused";
   /** The approval or question waiting, when one is. */
   request: string | null;
   /** The last answer was stopped (by you, or a steer that interrupted it). */
@@ -23,7 +23,8 @@ export function announcement(previous: Activity | null, next: Activity): string 
   if (previous === null) return null;
   if (next.status === "approval" && next.request !== previous.request) return STATUS_TEXT.approval;
   if (next.status === "input" && next.request !== previous.request) return STATUS_TEXT.input;
-  if (previous.status === next.status || previous.status === "idle" || previous.status === "failed") return null;
+  if (next.status === "paused" && previous.status !== "paused") return "Paused for usage limit";
+  if (previous.status === next.status || previous.status === "idle" || previous.status === "failed" || previous.status === "paused") return null;
   if (next.status === "failed") return STATUS_TEXT.failed;
   if (next.status === "idle") return next.stopped ? STATUS_TEXT.stopped : STATUS_TEXT.done;
   return null;

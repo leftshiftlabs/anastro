@@ -11,6 +11,7 @@ import type { Approval, Branch, Machine, Question, QueuedMessage, ThreadDetail }
 import { type Access, AccessPicker } from "@/components/chat/access-picker";
 import { ApprovalPanel } from "@/components/chat/approval-panel";
 import { ClearBanner } from "@/components/chat/clear-banner";
+import { UsageLimitBanner } from "@/components/chat/usage-limit-banner";
 import { ChatDropZone, Composer, type Message } from "@/components/chat/composer";
 import { TasksBanner } from "@/components/chat/plan";
 import { QuestionPanel } from "@/components/chat/question-panel";
@@ -39,7 +40,7 @@ import { isClearCommand, parseSideCommand } from "@/lib/composer-menu";
 import { machineCalls, type TurnChange, turnChanges } from "@/lib/diff-scopes";
 import { bashDetails, contextTokens, type RawEntry, items as toItems, type ToolCall } from "@/lib/entries";
 import { onFindRequest, stepFindIndex } from "@/lib/find";
-import { runFailureText } from "@/lib/model-errors";
+import { runFailureText, usageLimit } from "@/lib/model-errors";
 import { ago } from "@/lib/format";
 import { useAgentBrowser } from "@/lib/agent-browser";
 import { useProactiveDiff } from "@/lib/proactive-diff";
@@ -477,7 +478,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
         onFork={!archived && latest > 0 ? () => fork.mutate(latest) : undefined}
         onRename={archived ? undefined : (title) => update.mutate({ title })}
       >
-        <StatusPill status={t.status} asking={pendingQuestions.length > 0 && pendingApprovals.length === 0} />
+        <StatusPill status={t.status} paused={!!t.usage_limit} asking={pendingQuestions.length > 0 && pendingApprovals.length === 0} />
         <ThreadMachines machines={attached} projectId={projectId} threadId={threadId} archived={archived} />
         {t.status === "failed" && (
           <Button variant="outline" size="xs" onClick={() => control.mutate("retry")}>
@@ -494,7 +495,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
         <ThreadActivityAnnouncer
           status={
             t.status === "failed"
-              ? "failed"
+              ? t.usage_limit ? "paused" : "failed"
               : pendingApprovals.length > 0
                 ? "approval"
                 : pendingQuestions.length > 0
@@ -507,7 +508,9 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
           stopped={!!rows.findLast((r) => r.kind === "text" || r.kind === "work")?.stopped}
         />
         <div className="relative flex min-h-0 flex-1 flex-col">
-          {t.status === "failed" && d.run_failure && <RunFailureBanner threadId={threadId} failure={d.run_failure} error={lastError} />}
+          {t.status === "failed" && (t.usage_limit
+            ? <UsageLimitBanner thread={t} />
+            : d.run_failure && <RunFailureBanner threadId={threadId} failure={d.run_failure} error={lastError} />)}
           {find.open && (
             <ThreadFindBar
               query={find.query}
@@ -666,7 +669,7 @@ function RunFailureBanner({ threadId, failure, error }: { threadId: string; fail
   return (
     <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex flex-col">
       <div className="pointer-events-auto mx-auto w-fit max-w-[min(48rem,calc(100%-2rem))] pt-3">
-        <Alert variant="error" surface="glass" controlAlignment="first-line">
+        <Alert variant={error && usageLimit(error) ? "warning" : "error"} surface="glass" controlAlignment="first-line">
           <CircleAlertIcon />
           <AlertDescription>
             <Tooltip>
@@ -703,8 +706,9 @@ const pills: Partial<Record<ThreadDetail["thread"]["status"], [string, string]>>
   archived: ["Archived", "text-muted-foreground"],
 };
 
-function StatusPill({ status, asking }: { status: ThreadDetail["thread"]["status"]; asking?: boolean }) {
-  const pill = status === "waiting" && asking ? (["Waiting for your answer", "text-info-foreground"] as const) : pills[status];
+function StatusPill({ status, asking, paused }: { status: ThreadDetail["thread"]["status"]; asking?: boolean; paused?: boolean }) {
+  const pill = status === "failed" && paused ? (["Paused for usage limit", "text-warning-foreground"] as const)
+    : status === "waiting" && asking ? (["Waiting for your answer", "text-info-foreground"] as const) : pills[status];
   if (!pill) return null;
   return (
     <Tooltip>

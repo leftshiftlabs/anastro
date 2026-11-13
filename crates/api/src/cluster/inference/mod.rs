@@ -341,6 +341,7 @@ pub struct Refused {
     code: &'static str,
     detail: String,
     retry_after: Option<u64>,
+    reset_at: Option<OffsetDateTime>,
 }
 
 impl Refused {
@@ -350,6 +351,7 @@ impl Refused {
             code,
             detail: detail.into(),
             retry_after: None,
+            reset_at: None,
         }
     }
 
@@ -368,6 +370,7 @@ impl Refused {
         let secs = (until - OffsetDateTime::now_utc()).whole_seconds().max(1) as u64;
         Self {
             retry_after: Some(secs),
+            reset_at: Some(until),
             ..Self::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "limited",
