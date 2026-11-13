@@ -56,7 +56,9 @@ pub fn run() {
             retry,
             take_link,
             notify,
-            set_waiting
+            set_waiting,
+            sign_in,
+            cancel_sign_in
         ])
         .setup(|app| {
             setup(app.handle())?;
@@ -106,6 +108,7 @@ fn setup(app: &AppHandle) -> anyhow::Result<()> {
             .permission("allow-set-waiting"),
     )?;
     app.manage(cluster.clone());
+    app.manage(SignIn::default());
 
     window(app, &cluster)?;
     #[cfg(desktop)]
@@ -288,11 +291,19 @@ fn link_path(url: &Url) -> Option<String> {
 }
 
 fn open_link(app: &AppHandle, url: &Url) {
-    // A phone takes the key and nodes a signed-in browser's QR code carries;
-    // a desktop has anastroctl's client file, which a link doesn't replace.
+    // A phone takes the key and nodes a signed-in browser's QR code carries
+    // at once. On a desktop, where any web page can open a link, the start
+    // page asks first.
     if url.scheme() == "anastro" && url.host_str() == Some("enroll") {
         #[cfg(target_os = "ios")]
         enroll::take(app, url);
+        #[cfg(not(target_os = "ios"))]
+        {
+            *app.state::<SignIn>().0.lock().unwrap() = Some(url.clone());
+            cluster(app).show(Status::Connecting);
+            show_start_page(app);
+            show_window(app);
+        }
         return;
     }
     if let Some(path) = link_path(url) {
@@ -309,14 +320,40 @@ pub fn go(app: &AppHandle, path: String) {
     }
 }
 
+/// A sign-in link opened on a desktop, until the start page confirms or drops it.
+#[derive(Default)]
+struct SignIn(std::sync::Mutex<Option<Url>>);
+
 #[tauri::command]
 fn status(app: AppHandle) -> serde_json::Value {
     let cluster = cluster(&app);
     let mut v = serde_json::to_value(cluster.status()).unwrap_or_default();
+    let proposed = app.state::<SignIn>().0.lock().unwrap().clone();
+    v["sign_in"] = proposed.and_then(|u| enroll::cluster_of(&u).ok()).into();
     v["context"] = cluster.context().into();
     v["client_file"] = cluster.client_file.display().to_string().into();
     v["mobile"] = cfg!(mobile).into();
     v
+}
+
+/// Sign in with a pasted link, or the one opened and now confirmed.
+#[tauri::command]
+fn sign_in(app: AppHandle, link: Option<String>) -> Result<(), String> {
+    let proposed = app.state::<SignIn>().0.lock().unwrap().take();
+    let url = match link {
+        Some(l) => Url::parse(l.trim())
+            .map_err(|_| "that isn't a sign-in link (anastro://enroll#…)".to_owned())?,
+        None => proposed.ok_or("no sign-in link to confirm")?,
+    };
+    enroll::cluster_of(&url).map_err(|e| format!("{e:#}"))?;
+    enroll::take(&app, &url);
+    Ok(())
+}
+
+#[tauri::command]
+fn cancel_sign_in(app: AppHandle) {
+    app.state::<SignIn>().0.lock().unwrap().take();
+    reload(&app);
 }
 
 #[tauri::command]

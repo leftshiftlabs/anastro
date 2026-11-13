@@ -6,6 +6,7 @@ import { enrollLink, newDeviceKey, qrPath, reachableNodes } from "@/lib/phone-li
 import { Button } from "./ui/button";
 import { Dialog, DialogDescription, DialogFooter, DialogHeader, DialogPopup, DialogTitle } from "./ui/dialog";
 import { Spinner } from "./ui/spinner";
+import { showCopiedNotice } from "./ui/toast";
 
 type State = { step: "making" } | { step: "ready"; link: string } | { step: "failed"; message: string };
 
@@ -13,7 +14,8 @@ type State = { step: "making" } | { step: "ready"; link: string } | { step: "fai
  * A QR code that signs the Anastro app on a phone in as you (§15.7): a
  * pairing key made in this browser, good for ten minutes and only to swap in
  * a key the phone makes, with the nodes to reach. Scanning it with the
- * Camera opens the app with both.
+ * Camera opens the app with both. The desktop app takes the same link,
+ * opened or pasted on its start page (§15.6).
  */
 export function ConnectPhone() {
   const qc = useQueryClient();
@@ -26,7 +28,7 @@ export function ConnectPhone() {
     try {
       if (!crypto.subtle) throw new Error("this browser can't make keys here (it needs HTTPS or localhost)");
       const { seed, endpointId } = await newDeviceKey();
-      const name = "Phone";
+      const name = "Anastro app";
       const enrolled = await call(api.POST("/v1/auth/devices", { body: { endpoint_id: endpointId, name, pairing: true } }));
       void qc.invalidateQueries({ queryKey: ["devices"] });
       const nodes = await reachableNodes(enrolled.nodes);
@@ -42,13 +44,15 @@ export function ConnectPhone() {
   return (
     <>
       <Button variant="outline" size="sm" onClick={() => void start()}>
-        <Smartphone /> Connect a phone
+        <Smartphone /> Connect a device
       </Button>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogPopup className="max-w-sm">
           <DialogHeader>
-            <DialogTitle>Connect a phone</DialogTitle>
-            <DialogDescription>Scan this with your phone's Camera. It opens the Anastro app, signed in as you.</DialogDescription>
+            <DialogTitle>Connect a phone or computer</DialogTitle>
+            <DialogDescription>
+              Scan this with your phone's Camera, or give the link to the Anastro app on a computer. It signs the app in as you.
+            </DialogDescription>
           </DialogHeader>
           <div className="flex flex-col items-center gap-3 px-6 pb-2">
             {state.step === "making" && (
@@ -63,13 +67,22 @@ export function ConnectPhone() {
               </p>
             )}
             {state.step === "ready" && (
-              <a href={state.link} className="text-xs font-medium text-primary underline-offset-4 hover:underline">
-                Open in the app on this phone
-              </a>
+              <div className="flex items-center gap-3 text-xs font-medium">
+                <a href={state.link} className="text-primary underline-offset-4 hover:underline">
+                  Open in the app on this device
+                </a>
+                <button
+                  type="button"
+                  className="text-primary underline-offset-4 hover:underline"
+                  onClick={() => void navigator.clipboard.writeText(state.link).then(() => showCopiedNotice("Sign-in link"))}
+                >
+                  Copy link
+                </button>
+              </div>
             )}
             {state.step === "ready" && (
               <p className="text-center text-xs text-muted-foreground">
-                It works once, for ten minutes: the phone swaps it for a key of its own, kept in its Keychain. Whoever scans it first is signed in as you, so keep it to yourself.
+                It works once, for ten minutes: the app swaps it for a key of its own. Whoever uses it first is signed in as you, so keep it to yourself.
               </p>
             )}
           </div>
@@ -88,7 +101,7 @@ function QrCode({ text }: { text: string }) {
   return (
     <svg
       role="img"
-      aria-label="QR code to connect a phone"
+      aria-label="QR code to connect a phone or computer"
       viewBox={`${-quiet} ${-quiet} ${size + quiet * 2} ${size + quiet * 2}`}
       className="size-64 rounded-lg bg-white"
       shapeRendering="crispEdges"

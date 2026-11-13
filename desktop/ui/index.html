@@ -68,6 +68,22 @@
         cursor: pointer;
       }
       button:hover { border-color: var(--accent); }
+      .row { display: flex; gap: 8px; margin-top: 12px; justify-content: center; }
+      .row button { margin-top: 0; }
+      input {
+        flex: 1;
+        min-width: 0;
+        padding: 6px 10px;
+        font: 12px ui-monospace, "SF Mono", Menlo, monospace;
+        color: var(--foreground);
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+      }
+      input:focus { outline: none; border-color: var(--accent); }
+      button.primary { background: var(--accent); border-color: var(--accent); color: var(--background); }
+      section { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border); }
+      #signin-error { margin-top: 8px; color: #d9534f; }
       [hidden] { display: none !important; }
     </style>
   </head>
@@ -83,6 +99,27 @@
       <pre id="error" hidden></pre>
       <p id="hint" hidden></p>
       <button id="retry" type="button" hidden>Try again</button>
+      <section id="signin" hidden>
+        <p>
+          To sign this computer in, open <b>Settings → Devices → Connect a device</b> in a browser that's signed in,
+          then open its link here, or paste it:
+        </p>
+        <form id="signin-form" class="row">
+          <input id="link" placeholder="anastro://enroll#…" autocomplete="off" spellcheck="false" />
+          <button class="primary" type="submit">Sign in</button>
+        </form>
+        <p id="signin-error" hidden></p>
+      </section>
+      <section id="confirm" hidden>
+        <p>
+          Sign this computer in to <b id="confirm-cluster"></b> as you? Only if you opened this link yourself, from
+          your own browser: whoever made it gets this computer signed in to their cluster.
+        </p>
+        <div class="row">
+          <button id="confirm-no" type="button">Cancel</button>
+          <button id="confirm-yes" class="primary" type="button">Sign in</button>
+        </div>
+      </section>
     </main>
     <script>
       const invoke = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
@@ -94,11 +131,15 @@
         if (/no such file|reading .*config\.toml/i.test(message))
           return `No client file at <code>${file.replace(/[&<]/g, (c) => (c === "&" ? "&amp;" : "&lt;"))}</code>. Add a cluster with <code>anastroctl</code> first.`;
         if (/isn't signed in|doesn't know this device|not enrolled/i.test(message))
-          return "Sign this device in with <code>anastroctl login</code>, then try again.";
+          return "This computer isn't signed in to it yet.";
         if (/no `current` context/i.test(message))
           return "Pick a cluster from the menu bar icon, or set <code>current</code> in the client file.";
         return "";
       }
+
+      // Not signed in to this cluster, or to any: what a sign-in link fixes.
+      const signedOut = (message) =>
+        /no such file|reading .*config\.toml|isn't signed in|doesn't know this device|not enrolled|no `current` context|no context/i.test(message);
 
       async function poll() {
         let s;
@@ -109,6 +150,14 @@
         }
         const at = s.context ?? "the cluster";
         $("main").className = s.state;
+        $("confirm").hidden = !s.sign_in;
+        if (s.sign_in) {
+          $("confirm-cluster").textContent = s.sign_in;
+          $("title").textContent = "Sign in?";
+          $("detail").textContent = "";
+          $("error").hidden = $("hint").hidden = $("retry").hidden = $("signin").hidden = true;
+          return setTimeout(poll, 1000);
+        }
         if (s.state === "failed") {
           $("title").textContent = `Couldn't reach ${at}`;
           $("detail").textContent = "";
@@ -118,14 +167,28 @@
           $("hint").innerHTML = h;
           $("hint").hidden = !h;
           $("retry").hidden = false;
+          $("signin").hidden = s.mobile || !signedOut(s.message);
         } else {
           $("title").textContent = s.state === "ready" ? "Opening…" : "Connecting…";
           $("detail").textContent = s.state === "ready" ? `as ${s.user}` : `to ${at}, over iroh`;
-          $("error").hidden = $("hint").hidden = $("retry").hidden = true;
+          $("error").hidden = $("hint").hidden = $("retry").hidden = $("signin").hidden = true;
         }
         setTimeout(poll, s.state === "failed" ? 2000 : 400);
       }
 
+      $("signin-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        $("signin-error").hidden = true;
+        try {
+          await invoke("sign_in", { link: $("link").value });
+          $("link").value = "";
+        } catch (err) {
+          $("signin-error").textContent = String(err);
+          $("signin-error").hidden = false;
+        }
+      });
+      $("confirm-yes").addEventListener("click", () => invoke("sign_in", { link: null }));
+      $("confirm-no").addEventListener("click", () => invoke("cancel_sign_in"));
       $("retry").addEventListener("click", () => {
         $("retry").hidden = true;
         invoke("retry");
