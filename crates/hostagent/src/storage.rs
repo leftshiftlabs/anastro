@@ -3,7 +3,11 @@
 //! clusters only), a fixed-size filesystem image on `EPHEMERAL`, which caps
 //! what machines can take from the node's own disk.
 
-use std::{collections::HashSet, os::unix::ffi::OsStrExt, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    os::unix::ffi::OsStrExt,
+    path::Path,
+};
 
 use anyhow::{Context, bail, ensure};
 use tokio::process::Command;
@@ -97,14 +101,99 @@ async fn mkfs(target: &Path) -> anyhow::Result<()> {
 
 /// Whether `dir` is a mount point, and if so whether that mount is `nodev`.
 fn mount_nodev(dir: &Path) -> anyhow::Result<Option<bool>> {
-    let dir = dir.canonicalize()?;
+    let pinned = PinnedDirectory::open(dir)
+        .with_context(|| format!("opening {} for mount verification", dir.display()))?;
+    let canonical = dir.canonicalize()?;
+    let canonical_pin = PinnedDirectory::open(&canonical)?;
+    ensure!(
+        pinned.identity == canonical_pin.identity,
+        "{} changed while resolving its canonical path",
+        dir.display()
+    );
+
     let info = std::fs::read("/proc/self/mountinfo")?;
-    parse_mount_nodev(&info, &dir)
+    let nodev = parse_mount_nodev(&info, &canonical, pinned.identity.mount_id)?;
+
+    // Catch an overmount or path replacement during the mountinfo read.
+    // mount(8) remains path-based, so no descriptor can make the later
+    // remount atomic with this check. In production the target and its
+    // configuration are root-controlled; changing the mount after this
+    // check also requires CAP_SYS_ADMIN.
+    let recheck = PinnedDirectory::open(dir)?;
+    ensure!(
+        pinned.identity == recheck.identity,
+        "{} changed during mount verification",
+        dir.display()
+    );
+    Ok(nodev)
 }
 
-fn parse_mount_nodev(info: &[u8], target: &Path) -> anyhow::Result<Option<bool>> {
-    let mut mount_ids = HashSet::new();
-    let mut matches = Vec::new();
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DirectoryIdentity {
+    mount_id: u64,
+    device_major: u32,
+    device_minor: u32,
+    inode: u64,
+}
+
+struct PinnedDirectory {
+    _fd: std::os::fd::OwnedFd,
+    identity: DirectoryIdentity,
+}
+
+impl PinnedDirectory {
+    fn open(path: &Path) -> anyhow::Result<Self> {
+        use rustix::fs::{AtFlags, Mode, OFlags, StatxFlags};
+
+        let fd = rustix::fs::open(
+            path,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?;
+        let stat = rustix::fs::statx(
+            &fd,
+            "",
+            AtFlags::EMPTY_PATH,
+            StatxFlags::MNT_ID | StatxFlags::BASIC_STATS,
+        )?;
+        let mask = StatxFlags::from_bits_retain(stat.stx_mask);
+        ensure!(
+            mask.contains(StatxFlags::MNT_ID),
+            "kernel does not support statx STATX_MNT_ID (Linux 5.8 or newer required)"
+        );
+        ensure!(
+            mask.contains(StatxFlags::INO),
+            "kernel statx response omitted the directory inode"
+        );
+        Ok(Self {
+            _fd: fd,
+            identity: DirectoryIdentity {
+                mount_id: stat.stx_mnt_id,
+                device_major: stat.stx_dev_major,
+                device_minor: stat.stx_dev_minor,
+                inode: stat.stx_ino,
+            },
+        })
+    }
+}
+
+#[derive(Debug)]
+struct MountRecord {
+    parent_id: u64,
+    mount_point: Vec<u8>,
+    nodev: bool,
+}
+
+fn parse_mount_nodev(
+    info: &[u8],
+    target: &Path,
+    resolved_mount_id: u64,
+) -> anyhow::Result<Option<bool>> {
+    ensure!(
+        target.is_absolute(),
+        "mount verification target must be absolute"
+    );
+    let mut mounts = HashMap::new();
 
     ensure!(!info.is_empty(), "malformed mountinfo: empty file");
     let info = info.strip_suffix(b"\n").unwrap_or(info);
@@ -137,11 +226,6 @@ fn parse_mount_nodev(info: &[u8], target: &Path) -> anyhow::Result<Option<bool>>
         let mount_id = parse_mount_id(fields[0], line_number, "mount ID")?;
         let parent_id = parse_mount_id(fields[1], line_number, "parent ID")?;
         validate_device(fields[2], line_number)?;
-        ensure!(
-            mount_ids.insert(mount_id),
-            "ambiguous mountinfo line {line_number}: duplicate mount ID"
-        );
-
         let root = decode_mountinfo_path(fields[3], line_number)?;
         let mount_point = decode_mountinfo_path(fields[4], line_number)?;
         ensure!(
@@ -156,37 +240,65 @@ fn parse_mount_nodev(info: &[u8], target: &Path) -> anyhow::Result<Option<bool>>
             "malformed mountinfo line {line_number}: empty mount option"
         );
 
-        if mount_point == target.as_os_str().as_bytes() {
-            matches.push((
-                mount_id,
-                parent_id,
-                options
-                    .split(|byte| *byte == b',')
-                    .any(|option| option == b"nodev"),
-            ));
-        }
+        ensure!(
+            mounts
+                .insert(
+                    mount_id,
+                    MountRecord {
+                        parent_id,
+                        mount_point,
+                        nodev: options
+                            .split(|byte| *byte == b',')
+                            .any(|option| option == b"nodev"),
+                    },
+                )
+                .is_none(),
+            "ambiguous mountinfo line {line_number}: duplicate mount ID"
+        );
     }
 
-    if matches.is_empty() {
-        return Ok(None);
-    }
-
-    // An overmount's parent is the mount it covers. The visible mount is the
-    // only matching mount that no other matching mount covers.
-    let covered = matches
-        .iter()
-        .map(|(_, parent_id, _)| *parent_id)
-        .collect::<HashSet<_>>();
-    let mut visible = matches
-        .iter()
-        .filter(|(mount_id, _, _)| !covered.contains(mount_id));
-    let nodev = visible.next().map(|(_, _, nodev)| *nodev);
+    validate_mount_graph(&mounts)?;
+    let resolved = mounts.get(&resolved_mount_id).with_context(|| {
+        format!(
+            "mount ID {resolved_mount_id} for {} is absent from mountinfo",
+            target.display()
+        )
+    })?;
+    let target = target.as_os_str().as_bytes();
     ensure!(
-        nodev.is_some() && visible.next().is_none(),
-        "ambiguous mountinfo: no unique topmost mount for {}",
-        target.display()
+        path_is_at_or_below(target, &resolved.mount_point),
+        "mount ID {resolved_mount_id} has mount point inconsistent with the target"
     );
-    Ok(nodev)
+    Ok((resolved.mount_point == target).then_some(resolved.nodev))
+}
+
+fn validate_mount_graph(mounts: &HashMap<u64, MountRecord>) -> anyhow::Result<()> {
+    let mut complete = HashSet::new();
+    for &start in mounts.keys() {
+        let mut chain = HashSet::new();
+        let mut current = start;
+        while !complete.contains(&current) {
+            ensure!(
+                chain.insert(current),
+                "malformed mountinfo: parent cycle containing mount ID {current}"
+            );
+            let record = &mounts[&current];
+            if record.parent_id == current || !mounts.contains_key(&record.parent_id) {
+                break;
+            }
+            current = record.parent_id;
+        }
+        complete.extend(chain);
+    }
+    Ok(())
+}
+
+fn path_is_at_or_below(path: &[u8], ancestor: &[u8]) -> bool {
+    ancestor == b"/"
+        || path == ancestor
+        || path
+            .strip_prefix(ancestor)
+            .is_some_and(|suffix| suffix.starts_with(b"/"))
 }
 
 fn parse_mount_id(field: &[u8], line_number: usize, name: &str) -> anyhow::Result<u64> {
@@ -261,36 +373,76 @@ mod tests {
     }
 
     #[test]
-    fn stacked_mount_uses_visible_top_entry() {
+    fn kernel_mount_id_selects_visible_exact_stack_entry() {
         let info = b"29 1 8:1 / / rw,relatime - ext4 /dev/root rw\n\
                      30 29 8:2 / /srv/vms rw,nodev - ext4 /dev/lower rw\n\
                      31 30 8:3 / /srv/vms rw,relatime - ext4 /dev/visible rw,nodev\n";
 
         assert_eq!(
-            parse_mount_nodev(info, Path::new("/srv/vms")).unwrap(),
+            parse_mount_nodev(info, Path::new("/srv/vms"), 31).unwrap(),
             Some(false)
         );
     }
 
     #[test]
-    fn duplicate_mountpoints_keep_the_final_mount_options() {
+    fn three_layer_exact_stack_uses_kernel_selected_mount() {
         let info = b"40 1 0:40 / /srv/vms rw - tmpfs tmpfs rw,nodev\n\
                      41 40 0:41 / /srv/vms rw - tmpfs tmpfs rw,nodev\n\
                      42 41 0:42 / /srv/vms rw,nodev - tmpfs tmpfs rw\n";
 
         assert_eq!(
-            parse_mount_nodev(info, Path::new("/srv/vms")).unwrap(),
+            parse_mount_nodev(info, Path::new("/srv/vms"), 42).unwrap(),
             Some(true)
         );
     }
 
     #[test]
-    fn decodes_all_mountinfo_path_escapes() {
-        let info =
-            b"50 1 0:50 / /vm\\040dir\\011tab\\012line\\134slash rw,nodev - tmpfs tmpfs rw\n";
-        let path = target(b"/vm dir\ttab\nline\\slash");
+    fn hidden_descendant_cannot_attest_visible_ancestor() {
+        let info = b"1 1 8:1 / / rw - ext4 /dev/root rw\n\
+                     10 1 0:10 / /srv rw - tmpfs lower rw\n\
+                     11 10 0:11 / /srv/vms rw,nodev - tmpfs hidden rw\n\
+                     12 10 0:12 / /srv rw - tmpfs visible rw\n";
 
-        assert_eq!(parse_mount_nodev(info, path).unwrap(), Some(true));
+        assert_eq!(
+            parse_mount_nodev(info, Path::new("/srv/vms"), 12).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn target_on_ancestor_mount_is_not_a_mountpoint() {
+        let info = b"1 1 8:1 / / rw,nodev - ext4 /dev/root rw\n\
+                     10 1 0:10 / /srv rw,nodev - tmpfs tmpfs rw\n";
+
+        assert_eq!(
+            parse_mount_nodev(info, Path::new("/srv/vms"), 10).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn accepts_root_self_parent_and_chroot_missing_parent() {
+        let root = b"1 1 8:1 / / rw,nodev - ext4 /dev/root rw\n";
+        assert_eq!(
+            parse_mount_nodev(root, Path::new("/"), 1).unwrap(),
+            Some(true)
+        );
+
+        let chroot = b"10 999 8:1 /jail / rw - ext4 /dev/root rw\n\
+                       11 10 0:11 / /vms rw,nodev - tmpfs tmpfs rw\n";
+        assert_eq!(
+            parse_mount_nodev(chroot, Path::new("/vms"), 11).unwrap(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn decodes_non_utf8_and_all_mountinfo_path_escapes() {
+        let info =
+            b"50 1 0:50 / /vm\\040dir\\011tab\\012line\\134slash\xff rw,nodev - tmpfs tmpfs rw\n";
+        let path = target(b"/vm dir\ttab\nline\\slash\xff");
+
+        assert_eq!(parse_mount_nodev(info, path, 50).unwrap(), Some(true));
     }
 
     #[test]
@@ -310,7 +462,7 @@ mod tests {
 
         for info in malformed {
             assert!(
-                parse_mount_nodev(info, Path::new("/srv/vms")).is_err(),
+                parse_mount_nodev(info, Path::new("/srv/vms"), 60).is_err(),
                 "accepted malformed mountinfo: {}",
                 String::from_utf8_lossy(info)
             );
@@ -322,24 +474,26 @@ mod tests {
         let info = b"70 1 8:1 / /srv/vms rw,nodev - ext4 /dev/sda rw\n\
                      070 1 8:2 / /srv/vms rw - ext4 /dev/sdb rw\n";
 
-        assert!(parse_mount_nodev(info, Path::new("/srv/vms")).is_err());
+        assert!(parse_mount_nodev(info, Path::new("/srv/vms"), 70).is_err());
     }
 
     #[test]
-    fn rejects_mountpoint_stacks_without_a_unique_top() {
-        let info = b"75 1 8:1 / /srv/vms rw,nodev - ext4 /dev/sda rw\n\
-                     76 1 8:2 / /srv/vms rw - ext4 /dev/sdb rw\n";
+    fn rejects_missing_overflowed_and_inconsistent_kernel_mount_ids() {
+        let info = b"75 75 8:1 / / rw - ext4 /dev/sda rw\n\
+                     76 75 8:2 / /srv rw - ext4 /dev/sdb rw\n";
+        assert!(parse_mount_nodev(info, Path::new("/srv/vms"), 77).is_err());
+        assert!(parse_mount_nodev(info, Path::new("/other"), 76).is_err());
 
-        assert!(parse_mount_nodev(info, Path::new("/srv/vms")).is_err());
+        let overflow = b"18446744073709551616 1 8:1 / / rw - ext4 /dev/sda rw\n";
+        assert!(parse_mount_nodev(overflow, Path::new("/"), u64::MAX).is_err());
     }
 
     #[test]
-    fn matches_only_the_exact_mountpoint() {
-        let info = b"80 1 0:80 / /srv/vm-old rw,nodev - tmpfs tmpfs rw\n\
-                     81 1 0:81 / /backup/srv/vm rw,nodev - tmpfs tmpfs rw\n\
-                     82 1 0:82 / /srv/vm/child rw,nodev - tmpfs tmpfs rw\n";
+    fn rejects_malformed_parent_graph() {
+        let cycle = b"80 81 0:80 / /a rw - tmpfs tmpfs rw\n\
+                      81 80 0:81 / /b rw - tmpfs tmpfs rw\n";
 
-        assert_eq!(parse_mount_nodev(info, Path::new("/srv/vm")).unwrap(), None);
+        assert!(parse_mount_nodev(cycle, Path::new("/a"), 80).is_err());
     }
 
     #[test]
@@ -348,11 +502,11 @@ mod tests {
         let superblock = b"91 1 8:1 / /srv/vms rw,dev - ext4 /dev/sda rw,nodev\n";
 
         assert_eq!(
-            parse_mount_nodev(per_mount, Path::new("/srv/vms")).unwrap(),
+            parse_mount_nodev(per_mount, Path::new("/srv/vms"), 90).unwrap(),
             Some(true)
         );
         assert_eq!(
-            parse_mount_nodev(superblock, Path::new("/srv/vms")).unwrap(),
+            parse_mount_nodev(superblock, Path::new("/srv/vms"), 91).unwrap(),
             Some(false)
         );
     }
@@ -364,12 +518,77 @@ mod tests {
                      52 25 8:17 /var/lib/vms /var/lib/anastro\\040host/vms rw,relatime - ext4 /dev/nvme0n1p1 rw,errors=remount-ro\n";
 
         assert_eq!(
-            parse_mount_nodev(info, Path::new("/run/user/1000")).unwrap(),
+            parse_mount_nodev(info, Path::new("/run/user/1000"), 36).unwrap(),
             Some(true)
         );
         assert_eq!(
-            parse_mount_nodev(info, Path::new("/var/lib/anastro host/vms")).unwrap(),
+            parse_mount_nodev(info, Path::new("/var/lib/anastro host/vms"), 52).unwrap(),
             Some(false)
         );
+    }
+
+    #[test]
+    fn linux_namespace_hidden_ancestor_uses_visible_mount_id() {
+        const CHILD: &str = "ANASTRO_MOUNT_ID_NAMESPACE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let temp = tempfile::tempdir().unwrap();
+            let lower = temp.path().join("lower");
+            let upper = temp.path().join("upper");
+            std::fs::create_dir_all(&lower).unwrap();
+            std::fs::create_dir_all(&upper).unwrap();
+            mount(&["-t", "tmpfs", "-o", "dev", "tmpfs"], &lower);
+            assert_eq!(super::mount_nodev(&lower).unwrap(), Some(false));
+            std::fs::create_dir(lower.join("vms")).unwrap();
+            mount(&["-t", "tmpfs", "-o", "nodev", "tmpfs"], &lower.join("vms"));
+            assert_eq!(super::mount_nodev(&lower.join("vms")).unwrap(), Some(true));
+            mount(&["-t", "tmpfs", "-o", "dev", "tmpfs"], &upper);
+            std::fs::create_dir(upper.join("vms")).unwrap();
+            mount(&["--bind", upper.to_str().unwrap()], &lower);
+
+            assert_eq!(super::mount_nodev(&lower).unwrap(), Some(false));
+            assert_eq!(super::mount_nodev(&lower.join("vms")).unwrap(), None);
+            return;
+        }
+
+        let output = match std::process::Command::new("unshare")
+            .args(["--user", "--map-root-user", "--mount"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "storage::tests::linux_namespace_hidden_ancestor_uses_visible_mount_id",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipping mount namespace test: unshare is unavailable");
+                return;
+            }
+            Err(error) => panic!("starting unshare: {error}"),
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success()
+            && (stderr.contains("Operation not permitted") || stderr.contains("Permission denied"))
+        {
+            eprintln!("skipping mount namespace test: {}", stderr);
+            return;
+        }
+        assert!(
+            output.status.success(),
+            "namespace child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn mount(arguments: &[&str], target: &Path) {
+        let status = std::process::Command::new("mount")
+            .args(arguments)
+            .arg(target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mount {arguments:?} {target:?} failed");
     }
 }
