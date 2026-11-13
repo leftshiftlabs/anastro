@@ -3,6 +3,7 @@ import type { JsonObject } from "@earendil-works/pi-durable";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { Commands } from "./commands";
 import { HeldElsewhere, Host, type HostOptions, type ThreadState } from "./host";
 import { providerId } from "./models";
 import { FakeAnastrod } from "./testing/fake-anastrod";
@@ -218,6 +219,44 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
       "pi.tool-result",
       "pi.assistant",
     ]);
+  });
+
+  it("takes a decision sent to another sidecar, which forwards it to the holder", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const box = { id: crypto.randomUUID(), name: "box", project: PROJECT, state: "running", thread };
+    fake.machines.set(box.id, box);
+    const script = new Map([
+      [
+        thread,
+        [
+          fauxAssistantMessage(fauxToolCall("bash", { machine: box.id, command: "rm -rf build" }), { stopReason: "toolUse" }),
+          fauxAssistantMessage("cleaned"),
+        ],
+      ],
+    ]);
+    const a = host(fake, script);
+    const b = host(fake, script);
+    const viaA = new Commands(db.sql, a, 5_000);
+    const viaB = new Commands(db.sql, b, 5_000);
+    await viaA.start();
+    await viaB.start();
+    try {
+      await a.create({ thread_id: thread, project_id: PROJECT, access: "supervised", message: "clean up" });
+      const waiting = await until(async () => {
+        const s = await a.state(thread);
+        return s.status === "waiting" ? s : undefined;
+      }, "an approval");
+      const approval = waiting.pending_approvals[0]!;
+
+      const decided = await viaB.dispatch({ op: "decide", thread, approval: approval.id, args: { decision: "approved", decided_by: "user:alice" } });
+      expect(decided).toMatchObject({ id: approval.id, status: "approved", decidedBy: "user:alice" });
+      await settled(a, thread);
+      expect(fake.executions).toBe(1);
+    } finally {
+      await viaA.stop();
+      await viaB.stop();
+    }
   });
 
   it("takes an archived thread out of the archive, idle", async () => {

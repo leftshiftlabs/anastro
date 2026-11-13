@@ -161,6 +161,8 @@ export class Commands {
         try {
           result = JSON.stringify((await run(this.host, c)) ?? null);
         } catch (e) {
+          // The caller sees only the message: what went wrong unexpectedly is told here.
+          if (!(e instanceof HostError)) console.error(`commands: ${c.op} ${c.thread}:`, e);
           const status = e instanceof HostError ? e.status : 500;
           error = JSON.stringify({ status, message: (e as Error).message } satisfies Failure);
         }

@@ -128,18 +128,24 @@ export async function decide(
     if (item === undefined) throw new UnknownApproval(`no approval ${id}`);
     if (item.status !== "pending") {
       if (item.status !== decision) throw new UnknownApproval(`approval ${id} is already ${item.status}`);
-      return { ...item };
+      return plain(item);
     }
     item.status = decision;
     item.decidedBy = by;
     item.decidedAt = now;
     if (reason !== undefined) item.reason = reason;
+    const decided = plain(item);
     await tx.appendEntry(conversation.id, {
       kind: "anastro.approval-decision",
       data: { id, decision, by, ...(reason !== undefined ? { reason } : {}) } as JsonValue,
     });
-    return { ...item };
+    return decided;
   }, context);
+}
+
+/** A copy that outlives the commit: `{ ...item }` would keep `args` a view into the settled document. */
+function plain(item: Approval): Approval {
+  return JSON.parse(JSON.stringify(item)) as Approval;
 }
 
 /** Pending approvals, oldest first. */
