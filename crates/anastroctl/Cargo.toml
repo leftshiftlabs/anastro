@@ -11,7 +11,10 @@ name = "anastroctl_lib"
 
 [dependencies]
 yrs.workspace = true
-age = { version = "0.12.1", features = ["armor"] }
+# age 0.12.1 on crates.io still uses the vulnerable crypto-bigint 0.5 line.
+# Upstream main has migrated to the fixed RustCrypto stack but has not released
+# that work yet, so keep the source pinned to an exact commit.
+age = { git = "https://github.com/str4d/rage.git", rev = "b5b68c4f4f7ea5c368bc060f6fe0237549c3a13f", version = "0.12.1", features = ["armor"] }
 anastro-api-types.workspace = true
 anastro-config.workspace = true
 anastro-iroh-transport.workspace = true

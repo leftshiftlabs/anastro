@@ -57,6 +57,16 @@ test("math typesets only when it's turned on", async () => {
   await waitFor(() => expect(formula.querySelector(".katex")).not.toBeNull());
 });
 
+test("math ignores a processor inherited from Object.prototype", async () => {
+  Object.defineProperty(Object.prototype, "processor", { configurable: true, value: () => true });
+  try {
+    const { typeset } = await import("./math-typeset");
+    expect(typeset(String.raw`\href{javascript:alert(1)}{click}`, false)).not.toContain("<a href=");
+  } finally {
+    Reflect.deleteProperty(Object.prototype, "processor");
+  }
+});
+
 test("a Mermaid block is drawn once the answer is whole, its code a click away", async () => {
   const text = "```mermaid\ngraph TD; A-->B\n```";
   const { rerender } = show(text, true);

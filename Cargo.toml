@@ -73,3 +73,9 @@ codegen-units = 1
 # netwatch 0.19.3 with one change (src/udp.rs): a failed rebind marks the socket
 # broken, so the next send or receive binds it again instead of it staying closed.
 netwatch = { path = "crates/netwatch" }
+# webauthn-rs depends on crypto-glue 0.2, whose release still requests an RSA
+# release-candidate feature removed in RSA 0.10 final.
+crypto-glue = { git = "https://github.com/Profiidev/crypto-glue.git", rev = "030f4c3f82083318ef048d205c5f87bb213d3966" }
+# openidconnect's RustCrypto update depends on the matching unreleased oauth2
+# update. Pin the reviewed commit rather than a moving branch.
+oauth2 = { git = "https://github.com/baloo/oauth2-rs.git", rev = "89585f4a280afd7b285eaf1c9be0068874e03d22" }

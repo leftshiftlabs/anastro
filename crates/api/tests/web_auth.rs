@@ -20,6 +20,7 @@ use data_encoding::BASE64URL_NOPAD as B64;
 use http_body_util::BodyExt;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
+use p256::elliptic_curve::Generate;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
@@ -357,7 +358,7 @@ struct Authenticator {
 impl Authenticator {
     fn new() -> Self {
         Self {
-            key: SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng),
+            key: SigningKey::generate(),
             cred_id: uuid::Uuid::new_v4().as_bytes().to_vec(),
             user_handle: Vec::new(),
             counter: 0,
@@ -377,7 +378,7 @@ impl Authenticator {
         self.user_handle = B64
             .decode(pk["user"]["id"].as_str().unwrap().as_bytes())
             .unwrap();
-        let point = self.key.verifying_key().to_encoded_point(false);
+        let point = self.key.verifying_key().to_sec1_point(false);
         let mut cose = Vec::new();
         cbor_head(5, 5, &mut cose);
         for (k, v) in [(1, 2), (3, -7), (-1, 1)] {
@@ -800,9 +801,7 @@ impl Issuer {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let issuer = Self {
             url,
-            key: Arc::new(SigningKey::random(
-                &mut p256::elliptic_curve::rand_core::OsRng,
-            )),
+            key: Arc::new(SigningKey::generate()),
             pending: Default::default(),
         };
         let i = issuer.clone();
@@ -829,7 +828,7 @@ impl Issuer {
                 axum::routing::get({
                     let i = i.clone();
                     move || async move {
-                        let p = i.key.verifying_key().to_encoded_point(false);
+                        let p = i.key.verifying_key().to_sec1_point(false);
                         axum::Json(json!({ "keys": [{
                             "kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig", "alg": "ES256",
                             "x": B64.encode(p.x().unwrap()), "y": B64.encode(p.y().unwrap()),
@@ -2049,7 +2048,7 @@ async fn invites_accepted_with_oidc(pool: PgPool) {
 
 struct AccessTeam {
     url: String,
-    key: Arc<rsa::RsaPrivateKey>,
+    key: Arc<rsa::PrivateKey>,
 }
 
 impl AccessTeam {
@@ -2058,10 +2057,8 @@ impl AccessTeam {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let key = Arc::new(
-            rsa::RsaPrivateKey::new(&mut p256::elliptic_curve::rand_core::OsRng, 1024).unwrap(),
-        );
-        let (n, e) = (key.n().to_bytes_be(), key.e().to_bytes_be());
+        let key = Arc::new(rsa::PrivateKey::new(&mut rand::rng(), 1024).unwrap());
+        let (n, e) = (key.n_bytes(), key.e_bytes());
         let app = Router::new().route(
             "/cdn-cgi/access/certs",
             axum::routing::get(move || async move {
@@ -2083,7 +2080,7 @@ impl AccessTeam {
     }
 
     /// An assertion with `claims` over the defaults, signed by `key`.
-    fn assertion(&self, claims: Value, key: Option<&rsa::RsaPrivateKey>) -> String {
+    fn assertion(&self, claims: Value, key: Option<&rsa::PrivateKey>) -> String {
         use rsa::signature::{SignatureEncoding, Signer};
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let mut c = json!({
@@ -2100,7 +2097,7 @@ impl AccessTeam {
         );
         let input = format!("{header}.{}", B64.encode(c.to_string().as_bytes()));
         let signer =
-            rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(key.unwrap_or(&self.key).clone());
+            rsa::pkcs1v15::SigningKey::<sha2_11::Sha256>::new(key.unwrap_or(&self.key).clone());
         format!(
             "{input}.{}",
             B64.encode(&signer.sign(input.as_bytes()).to_bytes())
@@ -2165,8 +2162,7 @@ async fn cloudflare_access_signs_in_by_email(pool: PgPool) {
     assert_eq!(api.whoami(&first).await["kind"], "anonymous");
     assert_eq!(api.whoami(&second).await["name"], "admin");
 
-    let other_key =
-        rsa::RsaPrivateKey::new(&mut p256::elliptic_curve::rand_core::OsRng, 1024).unwrap();
+    let other_key = rsa::PrivateKey::new(&mut rand::rng(), 1024).unwrap();
     for (what, assertion) in [
         ("none", None),
         (

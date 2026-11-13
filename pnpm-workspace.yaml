@@ -7,6 +7,11 @@ packages:
   - agents
   - sites/*
 
+# remark-math and Mermaid still accept only older KaTeX ranges. Keep every
+# runtime path on the first release containing GHSA-238p-pmpm-9mq7's fix.
+overrides:
+  katex: 0.18.2
+
 # Whose install scripts run: the sites' esbuild, sharp and workerd fetch or
 # check their native binaries. The sidecar's providers need none of theirs.
 allowBuilds:
