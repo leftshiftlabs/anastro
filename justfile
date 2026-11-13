@@ -2,6 +2,7 @@
 
 pgdata := justfile_directory() / ".data/pg"
 db_url := "postgres:///anastro?host=" + pgdata + "&user=anastro"
+bin_dir := env("BIN_DIR", home_directory() / ".local/bin")
 
 # Database tests (`#[sqlx::test]`) create a scratch database per test here.
 export DATABASE_URL := env("DATABASE_URL", db_url)
@@ -86,6 +87,29 @@ desktop-bundle:
         xcrun stapler staple "$dmg"
       done
     fi
+
+# Rebuild anastroctl and install it in ~/.local/bin (or $BIN_DIR).
+cli:
+    cargo build --release -p anastroctl
+    install -d "{{bin_dir}}"
+    install target/release/anastroctl "{{bin_dir}}/anastroctl"
+
+# Rebuild the desktop app (unsigned), install it in ~/Applications and restart it (macOS).
+app:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd desktop
+    cargo tauri build --bundles app
+    pkill -x anastro && while pgrep -x anastro >/dev/null; do sleep 0.2; done || true
+    mkdir -p ~/Applications
+    rm -rf ~/Applications/Anastro.app
+    cp -R target/release/bundle/macos/Anastro.app ~/Applications/
+    # Launch Services can refuse the launch (-600) while the old one is still going away.
+    for _ in 1 2 3 4 5; do open ~/Applications/Anastro.app 2>/dev/null && exit; sleep 1; done
+    open ~/Applications/Anastro.app
+
+# Rebuild and install both the CLI and the desktop app.
+local: cli app
 
 # The iOS app (desktop/gen/apple): `just ios` in a simulator, `just ios build` for one. Needs Xcode
 # and a simulator runtime matching its SDK (`cargo install tauri-cli`).
