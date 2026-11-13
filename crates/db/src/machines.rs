@@ -2574,6 +2574,24 @@ pub async fn remove_host(
             "{leases} live filesystem leases remain; stop the runner and wait for release or expiry"
         )));
     }
+    // A stopped runner can still own the only copy of a sealed checkpoint.
+    // Detaching it would let the scheduler resume elsewhere and abandon that
+    // copy. An empty branch needs no upload; every nonempty head must be portable.
+    let local_heads: i64 = sqlx::query_scalar(
+        "select count(*) from machines.machines m \
+         join dwfs.branches b on b.id = m.branch_id \
+         join dwfs.snapshots s on s.id = b.head \
+         where m.host_id = $1 and m.state <> 'destroyed' \
+         and (s.portable_at is null or s.state <> 'portable')",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if local_heads != 0 {
+        return Ok(Err(format!(
+            "{local_heads} filesystem checkpoints are not portable; finish uploading them before removing the host"
+        )));
+    }
     sqlx::query(
         "insert into machines.removed_hosts (node, endpoint_id, removed_by) values ($1, $2, $3)",
     )

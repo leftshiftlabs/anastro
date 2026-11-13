@@ -107,7 +107,8 @@ anastroctl cluster host remove w1
 
 Removal refuses active machines, moves involving the host, and unexpired filesystem leases.
 Stop the runner and wait for lease release or expiry. If stopped machines have DWFS workspaces,
-`remove w1 --detach-stopped` permits them to resume elsewhere. Machines whose files exist only on
+`remove w1 --detach-stopped` permits them to resume elsewhere once their head checkpoints are portable.
+Unuploaded checkpoints block removal even after their leases expire. Machines whose files exist only on
 the host's local disks must be preserved or deliberately destroyed before removal.
 
 The host's filesystem grants and agent enrollment are revoked. Old signed config cannot register

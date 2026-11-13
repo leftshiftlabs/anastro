@@ -3786,6 +3786,28 @@ async fn host_removal_waits_for_leases_then_detaches_durable_stopped_machines(po
     .execute(&c.pool)
     .await
     .unwrap();
+    let snapshot = "a".repeat(64);
+    sqlx::query("insert into dwfs.snapshots (id, org_id, lineage_id, workspace_id, branch_id, epoch, state, format_version, manifest_key) \
+        select $1, w.org_id, w.lineage_id, w.id, b.id, b.epoch, 'sealed', '1', 'local-manifest' \
+        from machines.machines m join dwfs.workspaces w on w.id = m.workspace_id join dwfs.branches b on b.id = m.branch_id where m.id = $2")
+        .bind(&snapshot).bind(mid).execute(&c.pool).await.unwrap();
+    sqlx::query("update dwfs.branches set head = $1 where id = (select branch_id from machines.machines where id = $2)")
+        .bind(&snapshot).bind(mid).execute(&c.pool).await.unwrap();
+    let (status, problem) = remove(true).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        problem["detail"].as_str().unwrap().contains("not portable"),
+        "{problem}"
+    );
+    assert!(
+        !c.machine(&m["id"]).await["host"].is_null(),
+        "the only checkpoint copy stays attached to its host"
+    );
+    sqlx::query("update dwfs.snapshots set portable_at = now(), state = 'portable' where id = $1")
+        .bind(&snapshot)
+        .execute(&c.pool)
+        .await
+        .unwrap();
     assert_eq!(remove(true).await.0, StatusCode::NO_CONTENT);
     let machine = c.machine(&m["id"]).await;
     assert!(machine["host"].is_null());
