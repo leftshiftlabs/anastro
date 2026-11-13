@@ -53,6 +53,8 @@ use crate::tree::{self, ChildRef, Node, NodeSource, PackSlot};
 use crate::workspace::{self, Rules, WorkspaceConfig};
 
 pub const DEFAULT_COMPACT_AT: u64 = 64 << 20;
+/// `.dwfs.toml` is bounded to the same size accepted by hostagent.
+const WORKSPACE_CONFIG_MAX: u64 = 1 << 20;
 /// Files can't grow past this (`EFBIG`).
 pub const MAX_FILE_SIZE: u64 = 1 << 50;
 const SYMLINK_MAX: usize = 4096;
@@ -360,6 +362,17 @@ impl State {
         }
     }
 
+    fn read_workspace_config_size(size: u64) -> Result<usize> {
+        if size > WORKSPACE_CONFIG_MAX {
+            return Err(Error::Other(format!(
+                ".dwfs.toml exceeds the {WORKSPACE_CONFIG_MAX}-byte configuration limit"
+            )));
+        }
+        usize::try_from(size).map_err(|_| {
+            Error::Other(".dwfs.toml size cannot be represented on this target".into())
+        })
+    }
+
     pub fn log(&mut self, r: Rec) {
         if let Some(j) = &self.journal {
             j.lock().append(&r);
@@ -640,6 +653,14 @@ impl State {
         Ok(out)
     }
 
+    /// Reads `.dwfs.toml` only after verifying its inode size is within the
+    /// hostagent configuration limit. The caller holds the volume state lock,
+    /// so the file cannot grow between the check and block traversal.
+    fn read_workspace_config(&self, c: &Ctx, ino: Ino, i: &Inode) -> Result<Vec<u8>> {
+        Self::read_workspace_config_size(i.size)?;
+        self.read_file(c, ino, i)
+    }
+
     /// Makes block `idx` dirty: its current contents go into the data file,
     /// except what the write `[cover.0, cover.1)` is about to replace.
     fn make_dirty(
@@ -746,12 +767,10 @@ impl State {
         {
             return Ok(r.clone());
         }
-        let text = self.read_file(c, d.ino, &i)?;
-        let rules = match std::str::from_utf8(&text)
-            .map_err(|e| Error::Other(e.to_string()))
-            .and_then(WorkspaceConfig::parse)
-            .and_then(|cfg| Rules::new(&cfg))
-        {
+        let rules = match self.read_workspace_config(c, d.ino, &i).and_then(|text| {
+            let text = std::str::from_utf8(&text).map_err(|e| Error::Other(e.to_string()))?;
+            WorkspaceConfig::parse(text).and_then(|cfg| Rules::new(&cfg))
+        }) {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(%e, "ignoring .dwfs.toml; using the default rules");
@@ -2120,5 +2139,20 @@ impl Drop for Volume {
         {
             tracing::error!(%e, "syncing the journal at unmount");
         }
+    }
+}
+
+#[cfg(test)]
+mod config_read_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_config_rejects_huge_declared_size_before_reading() {
+        let error = State::read_workspace_config_size(u64::MAX).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("1048576-byte configuration limit")
+        );
     }
 }

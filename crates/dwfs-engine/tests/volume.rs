@@ -10,6 +10,7 @@ use anastro_dwfs_engine::remote::{LocationIndex, ObjectKey, ObjectSink};
 
 use anastro_dwfs_engine::model::{BLOCK_SIZE, Kind, Layer, ROOT_INO};
 use anastro_dwfs_engine::snapshot::SnapshotObject;
+use anastro_dwfs_engine::volume::MAX_FILE_SIZE;
 use anastro_dwfs_engine::{Errno, Error, RenameFlags, SetAttr, XattrSet};
 use common::{Env, dump, read_all, resolve};
 use uuid::Uuid;
@@ -287,6 +288,87 @@ fn layers_follow_the_rules_and_never_reach_snapshots() {
     assert_eq!(
         read_all(&r2, resolve(&r2, b"keep/a.txt").unwrap()),
         b"moved"
+    );
+}
+
+#[test]
+fn workspace_config_size_limit_is_inclusive_and_oversize_fails_closed() {
+    const CONFIG_MAX: u64 = 1 << 20;
+    let env = Env::new();
+    let v = env.rw("config-bound", Uuid::new_v4(), 1, None);
+    let config = v
+        .create(ROOT_INO, b".dwfs.toml", Kind::File, 0o644)
+        .unwrap()
+        .ino;
+    let mut valid = b"format = 1\n[exclude]\nadd = [\"*.bounded\"]\n#".to_vec();
+    valid.resize(CONFIG_MAX as usize, b'x');
+    v.write(config, 0, &valid).unwrap();
+    assert_eq!(
+        v.create(ROOT_INO, b"at-limit.bounded", Kind::File, 0o644)
+            .unwrap()
+            .layer,
+        Layer::Local,
+        "a config exactly at the inclusive limit is parsed"
+    );
+
+    // The appended byte remains part of a TOML comment, so only the size
+    // limit makes the configuration invalid.
+    v.write(config, CONFIG_MAX, b"x").unwrap();
+    assert_eq!(v.getattr(config).unwrap().size, CONFIG_MAX + 1);
+    assert_eq!(
+        v.create(ROOT_INO, b"over-limit.bounded", Kind::File, 0o644)
+            .unwrap()
+            .layer,
+        Layer::Shared,
+        "oversize config falls back to defaults"
+    );
+
+    v.setattr(
+        config,
+        SetAttr {
+            size: Some(CONFIG_MAX),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        v.create(ROOT_INO, b"back-at-limit.bounded", Kind::File, 0o644)
+            .unwrap()
+            .layer,
+        Layer::Local,
+        "shrinking the config invalidates the cached default rules"
+    );
+}
+
+#[test]
+fn huge_sparse_external_workspace_config_is_rejected_from_metadata() {
+    let env = Env::new();
+    let v = env.rw("huge-config", Uuid::new_v4(), 1, None);
+    let config = v
+        .create(ROOT_INO, b".dwfs.toml", Kind::File, 0o644)
+        .unwrap()
+        .ino;
+    v.write(config, 0, b"format = 1\n[exclude]\nadd = [\"*.bounded\"]\n")
+        .unwrap();
+    v.setattr(
+        config,
+        SetAttr {
+            size: Some(MAX_FILE_SIZE),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Sealing converts a file this large to external block metadata. Almost
+    // all blocks are sparse, and rule loading must not walk any of them.
+    v.checkpoint().unwrap();
+    assert_eq!(v.getattr(config).unwrap().size, MAX_FILE_SIZE);
+    assert_eq!(
+        v.create(ROOT_INO, b"huge.bounded", Kind::File, 0o644)
+            .unwrap()
+            .layer,
+        Layer::Shared,
+        "huge external config falls back to defaults"
     );
 }
 
