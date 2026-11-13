@@ -217,7 +217,7 @@ export function Timeline({
   const open = new Set([...pending.map((a) => a.id), ...asking.map((q) => q.id)]);
   return (
     <div className="relative min-h-0 flex-1">
-      <div ref={scroller} className="h-full overflow-y-auto overscroll-y-contain [overflow-anchor:none] [scrollbar-gutter:stable]">
+      <div ref={scroller} className="h-full overflow-x-hidden overflow-y-auto overscroll-x-none overscroll-y-contain [overflow-anchor:none] [scrollbar-gutter:stable]">
         <div ref={content} className="mx-auto w-full max-w-(--chat-content-max-width) px-5 pt-6 pb-8">
           {before}
           <ol className="flex flex-col gap-4">

@@ -9,12 +9,14 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, ApiError, call } from "@/api/client";
 import type { InferenceModel } from "@/api/types";
 import { kindName } from "@/lib/inference";
+import { useCompact } from "@/lib/compact";
 import { matches } from "@/lib/keybindings";
 import { mod, MOD, SHIFT } from "@/lib/shortcuts";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { Button } from "../ui/button";
 import { Combobox, ComboboxItem, ComboboxList, ComboboxSearchInput } from "../ui/combobox";
+import { Dialog, DialogHeader, DialogPopup, DialogTitle, DialogTrigger } from "../ui/dialog";
 import { Kbd } from "../ui/kbd";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
@@ -77,6 +79,8 @@ export function ModelPicker({
   onOpenChange?(open: boolean): void;
 }) {
   const [own, setOwn] = useState(false);
+  const popup = useRef<HTMLDivElement>(null);
+  const compact = useCompact();
   const open = shown ?? own;
   const setOpen = onOpenChange ?? setOwn;
   useEffect(() => {
@@ -89,45 +93,61 @@ export function ModelPicker({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [open, setOpen]);
-  return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <PopoverTrigger
-              render={
-                <button
-                  type="button"
-                  aria-label="Model"
-                  className="flex h-11 min-w-0 max-w-56 flex-1 items-center md:h-7 md:flex-initial gap-1.5 rounded-(--control-radius) px-2 text-sm text-muted-foreground hover:bg-accent hover:text-foreground data-popup-open:bg-accent data-popup-open:text-foreground"
-                />
-              }
-            />
-          }
-        >
-          <SparklesIcon className="size-3.5 shrink-0" />
-          <span className="truncate">{model ?? "Default model"}</span>
-          <ChevronDownIcon className="size-3 shrink-0 opacity-70" />
-        </TooltipTrigger>
-        <TooltipPopup side="top">Model ({MODEL_PICKER_SHORTCUT})</TooltipPopup>
-      </Tooltip>
-      <PopoverPopup side="top" align="start" padding="none">
-        {open && (
-          <ModelPickerContent
-            model={model}
-            onModel={(m) => {
-              onModel(m);
-              setOpen(false);
-            }}
-            onClose={() => setOpen(false)}
+  const Trigger = compact ? DialogTrigger : PopoverTrigger;
+  const trigger = (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Trigger
+            render={
+              <button
+                type="button"
+                aria-label="Model"
+                className="flex h-11 min-w-0 max-w-56 flex-1 items-center md:h-7 md:flex-initial gap-1.5 rounded-(--control-radius) px-2 text-sm text-muted-foreground hover:bg-accent hover:text-foreground data-popup-open:bg-accent data-popup-open:text-foreground"
+              />
+            }
           />
-        )}
+        }
+      >
+        <SparklesIcon className="size-3.5 shrink-0" />
+        <span className="truncate">{model ?? "Default model"}</span>
+        <ChevronDownIcon className="size-3 shrink-0 opacity-70" />
+      </TooltipTrigger>
+      <TooltipPopup side="top">Model ({MODEL_PICKER_SHORTCUT})</TooltipPopup>
+    </Tooltip>
+  );
+  const content = open && (
+    <ModelPickerContent
+      compact={compact}
+      model={model}
+      onModel={(m) => {
+        onModel(m);
+        setOpen(false);
+      }}
+      onClose={() => setOpen(false)}
+    />
+  );
+  return compact ? (
+    <Dialog open={open} onOpenChange={setOpen}>
+      {trigger}
+      <DialogPopup ref={popup} initialFocus={popup} className="overflow-hidden pb-[env(safe-area-inset-bottom)]">
+        <DialogHeader className="shrink-0 py-4">
+          <DialogTitle>Choose model</DialogTitle>
+        </DialogHeader>
+        {content}
+      </DialogPopup>
+    </Dialog>
+  ) : (
+    <Popover open={open} onOpenChange={setOpen}>
+      {trigger}
+      <PopoverPopup side="top" align="start" padding="none">
+        {content}
       </PopoverPopup>
     </Popover>
   );
 }
 
-function ModelPickerContent({ model, onModel, onClose }: { model: string | null; onModel(model: string): void; onClose(): void }) {
+function ModelPickerContent({ model, onModel, onClose, compact }: { model: string | null; onModel(model: string): void; onClose(): void; compact: boolean }) {
   const models = useQuery(modelsQuery);
   const list = models.data?.data ?? [];
   const accounts = accountsOf(list);
@@ -184,14 +204,15 @@ function ModelPickerContent({ model, onModel, onClose }: { model: string | null;
   const showSidebar = !searching && accounts.length > 0;
   return (
     <TooltipProvider delay={0}>
-      <div className="relative flex max-h-86.5 w-screen max-w-90 flex-row overflow-hidden" data-model-picker-content>
+      <div className={cn("relative flex min-h-0 max-h-86.5 w-screen max-w-90 flex-row overflow-hidden", compact && "h-[min(65dvh,30rem)] max-h-full w-full max-w-none flex-col")} data-model-picker-content>
         {showSidebar && (
           <ProviderSidebar
+            compact={compact}
             accounts={accounts}
             shown={shown}
             onShow={(id) => {
               setPicked(id);
-              search.current?.focus();
+              if (!compact) search.current?.focus();
             }}
           />
         )}
@@ -207,10 +228,10 @@ function ModelPickerContent({ model, onModel, onClose }: { model: string | null;
             if (m) onModel(m.id);
           }}
         >
-          <div className={cn("flex min-h-0 flex-1 flex-col overflow-hidden bg-muted/40", showSidebar && "border-l border-border/70")}>
+          <div className={cn("flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-muted/40", showSidebar && (compact ? "border-t border-border/70" : "border-l border-border/70"))}>
             <ComboboxSearchInput
               ref={search}
-              autoFocus
+              autoFocus={!compact}
               aria-label="Search models"
               placeholder="Search models..."
               value={query}
@@ -251,7 +272,7 @@ function ModelPickerContent({ model, onModel, onClose }: { model: string | null;
                       </div>
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5">
-                      {i < 9 && <Kbd>{`${MOD}${i + 1}`}</Kbd>}
+                      {!compact && i < 9 && <Kbd>{`${MOD}${i + 1}`}</Kbd>}
                       <Tooltip>
                         <TooltipTrigger
                           render={
@@ -290,15 +311,16 @@ const SIDE_BUTTON =
   "relative isolate flex aspect-square w-full cursor-pointer items-center justify-center rounded-md transition-colors hover:bg-foreground/10 focus-visible:bg-foreground/10 focus-visible:outline-none aria-pressed:bg-background";
 
 /** Favorites, then an icon per account (T3 Code's ModelPickerSidebar). */
-function ProviderSidebar({ accounts, shown, onShow }: { accounts: Account[]; shown: string; onShow(id: string): void }) {
+function ProviderSidebar({ accounts, shown, onShow, compact }: { accounts: Account[]; shown: string; onShow(id: string): void; compact: boolean }) {
   const item = (id: string, label: string, icon: React.ReactNode) => (
-    <div key={id} className="relative w-full" data-model-picker-provider={id}>
-      {shown === id && <div className="pointer-events-none absolute top-1/2 -right-1 z-10 h-5 w-0.75 -translate-y-1/2 rounded-l-full bg-primary" />}
+    <div key={id} className={compact ? "relative shrink-0" : "relative w-full"} data-model-picker-provider={id}>
+      {!compact && shown === id && <div className="pointer-events-none absolute top-1/2 -right-1 z-10 h-5 w-0.75 -translate-y-1/2 rounded-l-full bg-primary" />}
       <Tooltip>
         <TooltipTrigger
           render={
-            <Toolbar.Button className={SIDE_BUTTON} type="button" aria-label={label} aria-pressed={shown === id} onClick={() => onShow(id)}>
+            <Toolbar.Button className={compact ? "flex min-h-11 items-center gap-2 rounded-md px-3 text-sm whitespace-nowrap aria-pressed:bg-accent" : SIDE_BUTTON} type="button" aria-label={label} aria-pressed={shown === id} onClick={() => onShow(id)}>
               {icon}
+              {compact && <span>{label}</span>}
             </Toolbar.Button>
           }
         />
@@ -309,11 +331,11 @@ function ProviderSidebar({ accounts, shown, onShow }: { accounts: Account[]; sho
     </div>
   );
   return (
-    <Toolbar.Root className="w-11 shrink-0 overflow-hidden bg-muted/30" data-model-picker-sidebar aria-label="Providers" orientation="vertical">
-      <div className="h-full overflow-y-auto overscroll-contain [scrollbar-width:none]">
-        <div className="relative flex min-h-full flex-col gap-1 p-1">
+    <Toolbar.Root className={cn("shrink-0 overflow-hidden bg-muted/30", compact ? "w-full" : "w-11")} data-model-picker-sidebar aria-label="Providers" orientation={compact ? "horizontal" : "vertical"}>
+      <div className={cn("overscroll-contain [scrollbar-width:none]", compact ? "overflow-x-auto" : "h-full overflow-y-auto")}>
+        <div className={cn("relative flex gap-1 p-1", compact ? "w-max min-w-full" : "min-h-full flex-col")}>
           {item("favorites", "Favorites", <StarIcon className="size-5 shrink-0 fill-current" aria-hidden />)}
-          <div className="border-b border-border/70" aria-hidden="true" />
+          {!compact && <div className="border-b border-border/70" aria-hidden="true" />}
 
           {accounts.map((a) => item(a.id, `${a.label} (${kindName(a.kind)})`, <ProviderIcon kind={a.kind} label={a.label} className="size-5" />))}
         </div>

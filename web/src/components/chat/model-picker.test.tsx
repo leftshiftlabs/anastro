@@ -29,6 +29,25 @@ function renderPicker(model: string | null) {
 const open = () => fireEvent.keyDown(window, { key: "M", code: "KeyM", ctrlKey: true, shiftKey: true });
 const jump = (n: number) => fireEvent.keyDown(window, { key: String(n), code: `Digit${n}`, ctrlKey: true });
 
+test("on a phone the model chooser keeps the keyboard closed while browsing providers", async () => {
+  vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+  const onModel = renderPicker("gpt-5");
+  fireEvent.click(screen.getByRole("button", { name: "Model" }));
+  const dialog = await screen.findByRole("dialog", { name: "Choose model" });
+  const search = within(dialog).getByRole("combobox", { name: "Search models" });
+  expect(search).not.toHaveFocus();
+  const providers = await within(dialog).findByRole("toolbar", { name: "Providers" });
+  expect(providers).toHaveAttribute("aria-orientation", "horizontal");
+  fireEvent.click(await within(providers).findByRole("button", { name: "work (Anthropic API key)" }));
+  expect(search).not.toHaveFocus();
+  const option = await within(dialog).findByRole("option", { name: /claude-opus/ });
+  fireEvent.click(within(option).getByRole("button", { name: "Add to favorites" }));
+  expect(onModel).not.toHaveBeenCalled();
+  fireEvent.click(option);
+  expect(onModel).toHaveBeenCalledExactlyOnceWith("claude-opus");
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Choose model" })).not.toBeInTheDocument());
+});
+
 test("lists an account's favorites first, every account's in a search, and favorites alone", () => {
   const favorites = new Set(["a1/gpt-5-mini"]);
   const ids = (shown: string, q = "") => visibleModels(models, shown, q, favorites).map((m) => m.id);
