@@ -3948,6 +3948,65 @@
         "x-roles": [
           "authenticated"
         ]
+      },
+      "patch": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Choose the address your commits use: one of your verified GitHub emails,\nchecked with GitHub now, or null for the no-reply address.",
+        "operationId": "update_github_user",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateGithubUser"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubUserLink"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The app can't read emails",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
       }
     },
     "/v1/integrations/github/user/authorize": {
@@ -3978,6 +4037,51 @@
             }
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/integrations/github/user/emails": {
+      "get": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "The addresses your commits can use: the no-reply address first, then your\nverified GitHub emails, primary first.",
+        "operationId": "list_github_user_emails",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/GithubCommitEmail"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The app can't read emails",
             "content": {
               "application/json": {
                 "schema": {
@@ -14987,6 +15091,28 @@
           }
         }
       },
+      "GithubCommitEmail": {
+        "type": "object",
+        "description": "An address a linked account's commits can use.",
+        "required": [
+          "email",
+          "noreply",
+          "primary"
+        ],
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "noreply": {
+            "type": "boolean",
+            "description": "The account's no-reply address."
+          },
+          "primary": {
+            "type": "boolean",
+            "description": "The account's primary email on GitHub."
+          }
+        }
+      },
       "GithubInstallation": {
         "type": "object",
         "required": [
@@ -15036,12 +15162,13 @@
           "login",
           "github_id",
           "email",
+          "noreply_email",
           "linked_at"
         ],
         "properties": {
           "email": {
             "type": "string",
-            "description": "The account's no-reply address, used as the commit email."
+            "description": "The address commits use (§19.2): the one chosen, else the no-reply\naddress."
           },
           "github_id": {
             "type": "integer",
@@ -15053,6 +15180,10 @@
           },
           "login": {
             "type": "string"
+          },
+          "noreply_email": {
+            "type": "string",
+            "description": "The account's no-reply address."
           }
         }
       },
@@ -19802,6 +19933,19 @@
               "null"
             ],
             "description": "Name or ID; empty to have none."
+          }
+        }
+      },
+      "UpdateGithubUser": {
+        "type": "object",
+        "description": "Change a linked account.",
+        "properties": {
+          "commit_email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The address commits use: one of the account's verified GitHub emails.\nNull, or the no-reply address, means the no-reply address."
           }
         }
       },

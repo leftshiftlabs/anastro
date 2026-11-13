@@ -441,6 +441,10 @@ when { principal is User || principal is ServiceAccount };
 @id("list_github_installations:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"list_github_installations", resource);
 
+@id("list_github_user_emails:authenticated")
+permit (principal, action == Action::"list_github_user_emails", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("list_hosts:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"list_hosts", resource);
 
@@ -974,6 +978,10 @@ when { principal is User || principal is ServiceAccount };
 @id("unlink_thread_pull_request:project:editor")
 permit (principal, action == Action::"unlink_thread_pull_request", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("update_github_user:authenticated")
+permit (principal, action == Action::"update_github_user", resource)
+when { principal is User || principal is ServiceAccount };
 
 @id("update_inference_account:authenticated")
 permit (principal, action == Action::"update_inference_account", resource)

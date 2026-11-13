@@ -58,6 +58,13 @@ pub struct GithubState {
     pub pulls: BTreeMap<(String, u64), FakePull>,
     /// What tokens did to pull requests, in order.
     pub acted: Vec<Acted>,
+    /// The linked user's `/user` answer, if not Alice's account.
+    pub user: Option<Value>,
+    /// The linked user's `/user/emails` answer, if not Alice's addresses.
+    pub emails: Option<Vec<Value>>,
+    /// Answer `/user/emails` as GitHub does when the app lacks "Email
+    /// addresses: read".
+    pub emails_refused: bool,
 }
 
 /// A pull request and what GitHub lists of it.
@@ -142,6 +149,7 @@ impl FakeGithub {
             .route("/graphql", post(graphql))
             .route("/login/oauth/access_token", post(oauth))
             .route("/user", get(user))
+            .route("/user/emails", get(user_emails))
             .with_state(state.clone());
         Self {
             url: serve(router).await,
@@ -391,7 +399,7 @@ async fn oauth(Form(form): Form<BTreeMap<String, String>>) -> Response {
     .into_response()
 }
 
-async fn user(h: HeaderMap) -> Response {
+async fn user(State(s): State<Arc<Mutex<GithubState>>>, h: HeaderMap) -> Response {
     if bearer(&h) != "ghu_usertoken" {
         return (
             StatusCode::UNAUTHORIZED,
@@ -399,8 +407,33 @@ async fn user(h: HeaderMap) -> Response {
         )
             .into_response();
     }
-    Json(json!({ "login": "alice-gh", "id": 583231, "name": "Alice Liddell", "type": "User" }))
-        .into_response()
+    let user = s.lock().unwrap().user.clone().unwrap_or_else(
+        || json!({ "login": "alice-gh", "id": 583231, "name": "Alice Liddell", "type": "User" }),
+    );
+    Json(user).into_response()
+}
+
+async fn user_emails(State(s): State<Arc<Mutex<GithubState>>>, h: HeaderMap) -> Response {
+    if bearer(&h) != "ghu_usertoken" {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "message": "Bad credentials" })),
+        )
+            .into_response();
+    }
+    let s = s.lock().unwrap();
+    if s.emails_refused {
+        return forbidden();
+    }
+    let emails = s.emails.clone().unwrap_or_else(|| {
+        vec![
+            json!({ "email": "alice@work.example", "verified": true, "primary": false, "visibility": null }),
+            json!({ "email": "alice@example.com", "verified": true, "primary": true, "visibility": "public" }),
+            json!({ "email": "alice@old.example", "verified": false, "primary": false, "visibility": null }),
+            json!({ "email": "583231+alice-gh@users.noreply.github.com", "verified": true, "primary": false, "visibility": null }),
+        ]
+    });
+    Json(emails).into_response()
 }
 
 async fn user_repo(

@@ -354,7 +354,7 @@ async fn the_github_app_and_git_credentials(pool: PgPool) {
         hosted["callback_urls"],
         json!([
             "http://127.0.0.1/callback",
-            "https://ui.example.com/settings/github"
+            "https://ui.example.com/settings"
         ])
     );
     let local = ui("http://localhost:7480").await;
@@ -362,10 +362,7 @@ async fn the_github_app_and_git_credentials(pool: PgPool) {
         local["setup_url"],
         "https://anastro.example.com/v1/integrations/github/setup"
     );
-    assert_eq!(
-        local["callback_urls"][1],
-        "http://localhost:7480/settings/github"
-    );
+    assert_eq!(local["callback_urls"][1], "http://localhost:7480/settings");
     let (status, _) = c
         .call(
             Method::POST,
@@ -699,6 +696,183 @@ async fn require_user_access_checks_github(pool: PgPool) {
         "read",
         "never more than the user has on GitHub"
     );
+}
+
+impl Cluster {
+    /// Link bob's GitHub account (whichever the fake's `/user` answers).
+    async fn link_github(&self) -> Value {
+        let a = self
+            .ok(
+                Method::POST,
+                "/v1/integrations/github/user/authorize",
+                self.bob.1,
+                Some(json!({})),
+            )
+            .await;
+        self.ok(
+            Method::POST,
+            "/v1/integrations/github/user",
+            self.bob.1,
+            Some(json!({ "code": "user-code", "state": a["state"] })),
+        )
+        .await
+    }
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn commit_emails(pool: PgPool) {
+    const NOREPLY: &str = "583231+alice-gh@users.noreply.github.com";
+    let c = Cluster::new(pool).await;
+    c.app_installed().await;
+    let emails = "/v1/integrations/github/user/emails";
+    let me = "/v1/integrations/github/user";
+    assert_eq!(
+        c.call(Method::GET, emails, c.bob.1, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        c.call(
+            Method::PATCH,
+            me,
+            c.bob.1,
+            Some(json!({ "commit_email": null }))
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+
+    let link = c.link_github().await;
+    assert_eq!(link["email"], NOREPLY);
+    assert_eq!(link["noreply_email"], NOREPLY);
+    let list = c.ok(Method::GET, emails, c.bob.1, None).await;
+    assert_eq!(
+        list,
+        json!([
+            { "email": NOREPLY, "noreply": true, "primary": false },
+            { "email": "alice@example.com", "noreply": false, "primary": true },
+            { "email": "alice@work.example", "noreply": false, "primary": false },
+        ]),
+        "the no-reply address once, then verified emails, primary first"
+    );
+
+    for bad in ["alice@old.example", "mallory@example.com"] {
+        let (status, e) = c
+            .call(
+                Method::PATCH,
+                me,
+                c.bob.1,
+                Some(json!({ "commit_email": bad })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {e}");
+    }
+    let u = c
+        .ok(
+            Method::PATCH,
+            me,
+            c.bob.1,
+            Some(json!({ "commit_email": "Alice@Work.example" })),
+        )
+        .await;
+    assert_eq!(u["email"], "alice@work.example", "GitHub's spelling");
+    assert_eq!(u["noreply_email"], NOREPLY);
+    assert_eq!(
+        c.ok(Method::GET, me, c.bob.1, None).await["email"],
+        "alice@work.example"
+    );
+    assert_eq!(c.events("user.github_commit_email_set").await, 1);
+
+    // Commits use it, and so does {user.github_email}.
+    c.ok(
+        Method::PUT,
+        &format!("/v1/orgs/{}/git", c.org),
+        c.alice,
+        Some(
+            json!({ "author": "user", "committer": "bot", "branch_prefix": "anastro/",
+                     "trailers": ["Co-authored-by: {user.name} <{user.github_email}>"],
+                     "signing": "verified" }),
+        ),
+    )
+    .await;
+    let boot = Uuid::now_v7();
+    let s = c.secrets(boot, json!([]), None).await;
+    assert_eq!(s["env"]["GIT_AUTHOR_EMAIL"], "alice@work.example");
+    assert_eq!(
+        s["env"]["ANASTRO_GIT_TRAILERS"],
+        "Co-authored-by: Alice Liddell <alice@work.example>"
+    );
+
+    // Relinking the same account keeps it.
+    assert_eq!(c.link_github().await["email"], "alice@work.example");
+
+    // The no-reply address, or null, goes back to it.
+    let u = c
+        .ok(
+            Method::PATCH,
+            me,
+            c.bob.1,
+            Some(json!({ "commit_email": NOREPLY })),
+        )
+        .await;
+    assert_eq!(u["email"], NOREPLY);
+    let s = c.secrets(boot, json!([]), None).await;
+    assert_eq!(s["env"]["GIT_AUTHOR_EMAIL"], NOREPLY);
+    c.ok(
+        Method::PATCH,
+        me,
+        c.bob.1,
+        Some(json!({ "commit_email": "alice@example.com" })),
+    )
+    .await;
+    let u = c
+        .ok(
+            Method::PATCH,
+            me,
+            c.bob.1,
+            Some(json!({ "commit_email": null })),
+        )
+        .await;
+    assert_eq!(u["email"], NOREPLY);
+
+    // Linking another account clears it.
+    c.ok(
+        Method::PATCH,
+        me,
+        c.bob.1,
+        Some(json!({ "commit_email": "alice@example.com" })),
+    )
+    .await;
+    c.github.state.lock().unwrap().user =
+        Some(json!({ "login": "bob-gh", "id": 777, "name": "Bob", "type": "User" }));
+    let link = c.link_github().await;
+    assert_eq!(link["login"], "bob-gh");
+    assert_eq!(link["email"], "777+bob-gh@users.noreply.github.com");
+
+    // An app without "Email addresses: read".
+    c.github.state.lock().unwrap().emails_refused = true;
+    let (status, e) = c.call(Method::GET, emails, c.bob.1, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{e}");
+    assert!(
+        e["detail"].as_str().unwrap().contains("Email addresses"),
+        "{e}"
+    );
+    let (status, _) = c
+        .call(
+            Method::PATCH,
+            me,
+            c.bob.1,
+            Some(json!({ "commit_email": "alice@example.com" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    c.ok(
+        Method::PATCH,
+        me,
+        c.bob.1,
+        Some(json!({ "commit_email": null })),
+    )
+    .await;
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]

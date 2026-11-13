@@ -91,16 +91,20 @@ The `gh` CLI in machines.
 
 ## Link your GitHub account
 
-Linking is optional but recommended. **Link GitHub account** in **Settings → GitHub**, or:
+Linking is optional but recommended. **Link GitHub account** in **Settings → Account**, or:
 
 ```sh
 anastroctl github user link      # opens GitHub in a browser on this computer
 anastroctl github user status    # the linked account and the email commits use
+anastroctl github user email     # the emails commits can use, the current one marked
+anastroctl github user email you@example.com   # use one of your verified GitHub emails
+anastroctl github user email --noreply         # back to the no-reply address
 anastroctl github user unlink
 ```
 
-With your account linked, commits from your threads' machines carry your GitHub name and no-reply
-email, and pull request actions from the UI are done as you, with your own GitHub permissions. If
+With your account linked, commits from your threads' machines carry your GitHub name and its
+no-reply email, or one of your verified GitHub emails if you pick one (in **Settings → Account**
+or with `github user email`), and pull request actions from the UI are done as you, with your own GitHub permissions. If
 your operator turned on checking each person's own access, machines acting for you get only what
 your GitHub account can reach.
 

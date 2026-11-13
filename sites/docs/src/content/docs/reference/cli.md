@@ -587,6 +587,7 @@ anastroctl devices [OPTIONS] <COMMAND>
 | [`list`](#anastroctl-devices-list) | List your devices. |
 | [`approve`](#anastroctl-devices-approve) | Approve a device waiting in `anastroctl login`, as one of yours. |
 | [`revoke`](#anastroctl-devices-revoke) | Revoke one of your devices, by name or endpoint ID prefix. |
+| [`connect-phone`](#anastroctl-devices-connect-phone) | Show a QR code that signs a phone's Anastro app in as you: once, within ten minutes. Waits for the phone to connect. |
 
 ## anastroctl devices list
 
@@ -623,6 +624,19 @@ anastroctl devices revoke [OPTIONS] <DEVICE>
 | Argument | Description |
 | --- | --- |
 | `<DEVICE>` |  |
+
+## anastroctl devices connect-phone
+
+Show a QR code that signs a phone's Anastro app in as you: once, within ten minutes. Waits for the phone to connect.
+
+```sh
+anastroctl devices connect-phone [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--name <NAME>` | What to call it among your devices. Default: `"Anastro app"`. |
+| `--link` | Print the code's anastro://enroll link instead, and don't wait. |
 
 ## anastroctl sessions
 
@@ -682,7 +696,7 @@ anastroctl ui [OPTIONS]
 
 | Option | Description |
 | --- | --- |
-| `--listen <LISTEN>` | Default: `127.0.0.1:7480`. |
+| `--listen <LISTEN>` | Where to serve it (loopback). Default: 127.0.0.1:7480, or the next port up that's free. |
 | `--no-open` | Print the link instead of opening a browser. |
 
 ## anastroctl passkeys
@@ -1233,6 +1247,7 @@ anastroctl github user [OPTIONS] <COMMAND>
 | --- | --- |
 | [`link`](#anastroctl-github-user-link) | Link your GitHub account through the app, in a browser on this machine. |
 | [`status`](#anastroctl-github-user-status) | The linked account, and the email commits use. |
+| [`email`](#anastroctl-github-user-email) | The emails commits can use, the current one marked; with an address, use it (one of your verified GitHub emails). |
 | [`unlink`](#anastroctl-github-user-unlink) |  |
 
 ## anastroctl github user link
@@ -1250,6 +1265,22 @@ The linked account, and the email commits use.
 ```sh
 anastroctl github user status [OPTIONS]
 ```
+
+## anastroctl github user email
+
+The emails commits can use, the current one marked; with an address, use it (one of your verified GitHub emails).
+
+```sh
+anastroctl github user email [OPTIONS] [ADDRESS]
+```
+
+| Argument | Description |
+| --- | --- |
+| `[ADDRESS]` |  |
+
+| Option | Description |
+| --- | --- |
+| `--noreply` | Go back to the account's no-reply address. |
 
 ## anastroctl github user unlink
 
@@ -2535,7 +2566,7 @@ anastroctl machine create [OPTIONS] --project <PROJECT>
 
 | Option | Description |
 | --- | --- |
-| `--project <PROJECT>` | The project's ID. |
+| `--project <PROJECT>` | The project, by name (in the current org) or ID. |
 | `--nix <NIX>` | Boot this Nix flake output (default: the base image). |
 | `--name <NAME>` |  |
 | `--cpus <CPUS>` |  |
@@ -2556,7 +2587,7 @@ anastroctl machine list [OPTIONS]
 
 | Option | Description |
 | --- | --- |
-| `--project <PROJECT>` |  |
+| `--project <PROJECT>` | The project, by name (in the current org) or ID. |
 | `--state <STATE>` | pending, running, stopped, failed, …. |
 | `--attached` |  |
 | `--unattached` |  |
@@ -2875,7 +2906,7 @@ anastroctl thread create [OPTIONS] --project <PROJECT> [MESSAGE]
 
 | Option | Description |
 | --- | --- |
-| `--project <PROJECT>` | The project's ID. |
+| `--project <PROJECT>` | The project, by name (in the current org) or ID. |
 | `--title <TITLE>` | Default: `""`. |
 | `--model <MODEL>` | The model to ask the inference gateway for. |
 | `--access <ACCESS>` | Default: `[threads] default_access`. One of `supervised`, `full`. |
@@ -2890,7 +2921,7 @@ anastroctl thread list [OPTIONS] --project <PROJECT>
 
 | Option | Description |
 | --- | --- |
-| `--project <PROJECT>` |  |
+| `--project <PROJECT>` | The project, by name (in the current org) or ID. |
 | `--archived` |  |
 
 ## anastroctl thread show

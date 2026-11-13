@@ -135,10 +135,32 @@ pub struct AddRepo {
 pub struct GithubUserLink {
     pub login: String,
     pub github_id: i64,
-    /// The account's no-reply address, used as the commit email.
+    /// The address commits use (§19.2): the one chosen, else the no-reply
+    /// address.
     pub email: String,
+    /// The account's no-reply address.
+    pub noreply_email: String,
     #[serde(with = "time::serde::rfc3339")]
     pub linked_at: OffsetDateTime,
+}
+
+/// An address a linked account's commits can use.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct GithubCommitEmail {
+    pub email: String,
+    /// The account's no-reply address.
+    pub noreply: bool,
+    /// The account's primary email on GitHub.
+    pub primary: bool,
+}
+
+/// Change a linked account.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct UpdateGithubUser {
+    /// The address commits use: one of the account's verified GitHub emails.
+    /// Null, or the no-reply address, means the no-reply address.
+    #[serde(default)]
+    pub commit_email: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]

@@ -1438,7 +1438,11 @@ export interface paths {
         delete: operations["unlink_github_user"];
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * Choose the address your commits use: one of your verified GitHub emails,
+         *     checked with GitHub now, or null for the no-reply address.
+         */
+        patch: operations["update_github_user"];
         trace?: never;
     };
     "/v1/integrations/github/user/authorize": {
@@ -1452,6 +1456,26 @@ export interface paths {
         put?: never;
         /** Start linking your GitHub account through the app's user authorization. */
         post: operations["start_github_user_link"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/integrations/github/user/emails": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The addresses your commits can use: the no-reply address first, then your
+         *     verified GitHub emails, primary first.
+         */
+        get: operations["list_github_user_emails"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -4390,6 +4414,14 @@ export interface components {
             /** @description GitHub sends webhooks (the app has a webhook secret). */
             webhooks: boolean;
         };
+        /** @description An address a linked account's commits can use. */
+        GithubCommitEmail: {
+            email: string;
+            /** @description The account's no-reply address. */
+            noreply: boolean;
+            /** @description The account's primary email on GitHub. */
+            primary: boolean;
+        };
         GithubInstallation: {
             account: string;
             /** @description `Organization` or `User`. */
@@ -4408,13 +4440,18 @@ export interface components {
         };
         /** @description A user's linked GitHub account. */
         GithubUserLink: {
-            /** @description The account's no-reply address, used as the commit email. */
+            /**
+             * @description The address commits use (§19.2): the one chosen, else the no-reply
+             *     address.
+             */
             email: string;
             /** Format: int64 */
             github_id: number;
             /** Format: date-time */
             linked_at: string;
             login: string;
+            /** @description The account's no-reply address. */
+            noreply_email: string;
         };
         /** @description One stop in a review guide: a place in the change, and what to see there. */
         GuideStop: {
@@ -6107,6 +6144,14 @@ export interface components {
             vaults?: string[] | null;
             /** @description Name or ID; empty to have none. */
             write_vault?: string | null;
+        };
+        /** @description Change a linked account. */
+        UpdateGithubUser: {
+            /**
+             * @description The address commits use: one of the account's verified GitHub emails.
+             *     Null, or the no-reply address, means the no-reply address.
+             */
+            commit_email?: string | null;
         };
         /** @description What `PATCH /v1/threads/{id}` changes; what's left out stays as it is. */
         UpdateThread: {
@@ -9215,6 +9260,54 @@ export interface operations {
             };
         };
     };
+    update_github_user: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateGithubUser"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubUserLink"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The app can't read emails */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     start_github_user_link: {
         parameters: {
             query?: never;
@@ -9236,6 +9329,42 @@ export interface operations {
                     "application/json": components["schemas"]["AuthorizeUrl"];
                 };
             };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_github_user_emails: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubCommitEmail"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The app can't read emails */
             409: {
                 headers: {
                     [name: string]: unknown;

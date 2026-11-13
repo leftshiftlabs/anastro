@@ -199,6 +199,16 @@ impl GithubUser {
     }
 }
 
+/// One of a user's email addresses on GitHub (`GET /user/emails`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct GithubEmail {
+    pub email: String,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub primary: bool,
+}
+
 /// A user's permissions on a repository, as GitHub reports them to them.
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 pub struct RepoPermissions {
@@ -224,6 +234,7 @@ pub fn manifest(
         "metadata": "read",
         "checks": "read",
         "statuses": "read",
+        "emails": "read",
     });
     if administration {
         permissions["administration"] = json!("write");
@@ -250,14 +261,15 @@ pub fn manifest(
     // any port for a loopback callback.
     let mut callbacks = vec![json!("http://127.0.0.1/callback")];
     if let Some(ui) = ui_url {
-        // The UI's GitHub settings finish installs and account links: at the
-        // UI's own hostname, ahead of `apid`'s setup page; on localhost only
-        // without a public hostname, as other admins' UIs are elsewhere.
-        let page = format!("{}/settings/github", ui.trim_end_matches('/'));
+        // The UI's GitHub settings finish installs: at the UI's own
+        // hostname, ahead of `apid`'s setup page; on localhost only without
+        // a public hostname, as other admins' UIs are elsewhere. Its account
+        // settings finish account links.
+        let ui = ui.trim_end_matches('/');
         if ui.starts_with("https://") || public_url.is_none() {
-            m["setup_url"] = json!(page);
+            m["setup_url"] = json!(format!("{ui}/settings/github"));
         }
-        callbacks.push(json!(page));
+        callbacks.push(json!(format!("{ui}/settings")));
     }
     m["callback_urls"] = json!(callbacks);
     m
@@ -583,6 +595,13 @@ impl Github {
         self.get("/user", Auth::Token(token)).await
     }
 
+    /// The user's email addresses; needs the app's "Email addresses: read"
+    /// account permission, which GitHub otherwise answers with 403 or 404.
+    pub async fn user_emails(&self, token: &str) -> Result<Vec<GithubEmail>> {
+        self.get("/user/emails?per_page=100", Auth::Token(token))
+            .await
+    }
+
     /// The user's own permissions on `owner/repo`; None when they can't see it.
     pub async fn repo_permissions(
         &self,
@@ -702,10 +721,7 @@ mod tests {
             false,
         );
         assert_eq!(ui["setup_url"], "http://localhost:7480/settings/github");
-        assert_eq!(
-            ui["callback_urls"][1],
-            "http://localhost:7480/settings/github"
-        );
+        assert_eq!(ui["callback_urls"][1], "http://localhost:7480/settings");
         assert_eq!(ui["hook_attributes"]["active"], false);
     }
 

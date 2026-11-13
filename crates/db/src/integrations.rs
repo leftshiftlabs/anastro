@@ -423,17 +423,28 @@ pub struct GithubUser {
     pub github_id: i64,
     pub login: String,
     pub name: Option<String>,
+    /// The account's no-reply address.
     pub email: String,
+    /// The address commits use instead, one of the account's verified
+    /// emails; None for the no-reply address.
+    pub commit_email: Option<String>,
     pub wrapped_dek: Vec<u8>,
     pub ciphertext: Vec<u8>,
     pub linked_at: OffsetDateTime,
 }
 
+impl GithubUser {
+    /// The address commits use: the chosen one, else the no-reply address.
+    pub fn commit_email(&self) -> &str {
+        self.commit_email.as_deref().unwrap_or(&self.email)
+    }
+}
+
 pub async fn github_user(db: &Db, user: Uuid) -> Result<Option<GithubUser>, sqlx::Error> {
     let mut conn = db.read().await?;
     sqlx::query_as(
-        "select user_id, github_id, login, name, email, wrapped_dek, ciphertext, linked_at \
-         from integrations.github_users where user_id = $1",
+        "select user_id, github_id, login, name, email, commit_email, wrapped_dek, ciphertext, \
+         linked_at from integrations.github_users where user_id = $1",
     )
     .bind(user)
     .fetch_optional(&mut *conn)
@@ -441,8 +452,10 @@ pub async fn github_user(db: &Db, user: Uuid) -> Result<Option<GithubUser>, sqlx
 }
 
 /// Link (or relink) a user's GitHub account. Another user holding the same
-/// account loses it.
-pub async fn save_github_user(db: &Db, u: &GithubUser) -> Result<(), sqlx::Error> {
+/// account loses it. Relinking the same account keeps its commit email;
+/// linking another clears it. Returns the commit email kept (`u.commit_email`
+/// is ignored).
+pub async fn save_github_user(db: &Db, u: &GithubUser) -> Result<Option<String>, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
     sqlx::query("delete from integrations.github_users where github_id = $1 and user_id <> $2")
@@ -450,11 +463,13 @@ pub async fn save_github_user(db: &Db, u: &GithubUser) -> Result<(), sqlx::Error
         .bind(u.user_id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query(
-        "insert into integrations.github_users (user_id, github_id, login, name, email, \
+    let commit_email: Option<String> = sqlx::query_scalar(
+        "insert into integrations.github_users as g (user_id, github_id, login, name, email, \
          wrapped_dek, ciphertext) values ($1, $2, $3, $4, $5, $6, $7) on conflict (user_id) do \
          update set github_id = $2, login = $3, name = $4, email = $5, wrapped_dek = $6, \
-         ciphertext = $7, linked_at = now()",
+         ciphertext = $7, linked_at = now(), \
+         commit_email = case when g.github_id = $2 then g.commit_email end \
+         returning commit_email",
     )
     .bind(u.user_id)
     .bind(u.github_id)
@@ -463,7 +478,7 @@ pub async fn save_github_user(db: &Db, u: &GithubUser) -> Result<(), sqlx::Error
     .bind(&u.email)
     .bind(&u.wrapped_dek)
     .bind(&u.ciphertext)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
     emit_event(
         &mut *tx,
@@ -472,7 +487,38 @@ pub async fn save_github_user(db: &Db, u: &GithubUser) -> Result<(), sqlx::Error
         json!({ "user": u.user_id, "login": u.login }),
     )
     .await?;
-    tx.commit().await
+    tx.commit().await?;
+    Ok(commit_email)
+}
+
+/// Set the address a linked account's commits use; None for the no-reply
+/// address. False when the user has no linked account.
+pub async fn set_github_commit_email(
+    db: &Db,
+    user: Uuid,
+    email: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let done =
+        sqlx::query("update integrations.github_users set commit_email = $2 where user_id = $1")
+            .bind(user)
+            .bind(email)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            == 1;
+    if done {
+        emit_event(
+            &mut *tx,
+            "user.github_commit_email_set",
+            &format!("user:{user}"),
+            json!({ "user": user, "email": email }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(done)
 }
 
 /// Replace a linked account's sealed token after a refresh.

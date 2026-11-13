@@ -6,9 +6,9 @@
 use std::time::Duration;
 
 use anastro_api_types::integrations::{
-    AppManifest, AuthorizeUrl, GitSettings, GithubApp, GithubInstallation, GithubUserLink,
-    InstallUrl, OpConnection, OpItem, OpItemFields, ProjectRepo, ProjectSecrets, SecretApproval,
-    SecretBinding, SecretSave, SecretSettings,
+    AppManifest, AuthorizeUrl, GitSettings, GithubApp, GithubCommitEmail, GithubInstallation,
+    GithubUserLink, InstallUrl, OpConnection, OpItem, OpItemFields, ProjectRepo, ProjectSecrets,
+    SecretApproval, SecretBinding, SecretSave, SecretSettings,
 };
 use anastro_iroh_transport::Method;
 use anyhow::{Context as _, bail};
@@ -86,6 +86,14 @@ pub enum UserCmd {
     Link,
     /// The linked account, and the email commits use.
     Status,
+    /// The emails commits can use, the current one marked; with an address,
+    /// use it (one of your verified GitHub emails).
+    Email {
+        address: Option<String>,
+        /// Go back to the account's no-reply address.
+        #[arg(long, conflicts_with = "address")]
+        noreply: bool,
+    },
     Unlink,
 }
 
@@ -542,6 +550,48 @@ pub async fn github(session: &Session, flag: Option<&str>, cmd: GithubCmd) -> an
                 .call(None, Method::GET, "/v1/integrations/github/user", None)
                 .await?;
             println!("{} ({}), commits as {}", u.login, u.github_id, u.email);
+        }
+        GithubCmd::User {
+            cmd: UserCmd::Email { address, noreply },
+        } => {
+            if address.is_none() && !noreply {
+                let u: GithubUserLink = session
+                    .call(None, Method::GET, "/v1/integrations/github/user", None)
+                    .await?;
+                let list: Vec<GithubCommitEmail> = session
+                    .call(
+                        None,
+                        Method::GET,
+                        "/v1/integrations/github/user/emails",
+                        None,
+                    )
+                    .await?;
+                for e in list {
+                    let mark = if e.email.eq_ignore_ascii_case(&u.email) {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    let note = if e.noreply {
+                        " (no-reply)"
+                    } else if e.primary {
+                        " (primary)"
+                    } else {
+                        ""
+                    };
+                    println!("{mark} {}{note}", e.email);
+                }
+            } else {
+                let u: GithubUserLink = session
+                    .call(
+                        None,
+                        Method::PATCH,
+                        "/v1/integrations/github/user",
+                        Some(&json!({ "commit_email": address })),
+                    )
+                    .await?;
+                println!("commits as {}", u.email);
+            }
         }
         GithubCmd::User {
             cmd: UserCmd::Unlink,

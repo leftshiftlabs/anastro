@@ -8,13 +8,14 @@ use std::sync::Arc;
 use anastro_api_types::Problem;
 use anastro_api_types::integrations::{
     AddRepo, AppConversion, AppManifest, AppManifestRequest, AuthorizeRequest, AuthorizeUrl,
-    CommitSigning, GitAuthor, GitCommitter, GitSettings, GithubApp, GithubInstallation,
-    GithubUserLink, ImportApp, InstallUrl, LinkInstallation, LinkUser, ProjectRepo,
+    CommitSigning, GitAuthor, GitCommitter, GitSettings, GithubApp, GithubCommitEmail,
+    GithubInstallation, GithubUserLink, ImportApp, InstallUrl, LinkInstallation, LinkUser,
+    ProjectRepo, UpdateGithubUser,
 };
 use anastro_db::Db;
 use anastro_db::integrations::{self as store, MachineContext, Purpose};
 use anastro_integrations::github::{
-    self as gh, Access, AppKey, GithubUser, Installation, UserToken,
+    self as gh, Access, AppKey, GithubError, GithubUser, Installation, UserToken,
 };
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -52,8 +53,10 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(
             get_github_user,
             link_github_user,
+            update_github_user,
             unlink_github_user
         ))
+        .routes(routes!(list_github_user_emails))
         .routes(routes!(get_git_settings, put_git_settings))
 }
 
@@ -741,9 +744,10 @@ async fn remove_project_repo(
 
 fn link_body(u: store::GithubUser) -> GithubUserLink {
     GithubUserLink {
+        email: u.commit_email().to_owned(),
         login: u.login,
         github_id: u.github_id,
-        email: u.email,
+        noreply_email: u.email,
         linked_at: u.linked_at,
     }
 }
@@ -862,12 +866,138 @@ async fn link_github_user(
         email: gh_user.noreply_email(),
         login: gh_user.login,
         name: gh_user.name,
+        commit_email: None,
         wrapped_dek: sealed.wrapped_dek,
         ciphertext: sealed.ciphertext,
         linked_at: now(),
     };
-    store::save_github_user(db, &row).await?;
-    Ok(Json(link_body(row)))
+    let commit_email = store::save_github_user(db, &row).await?;
+    Ok(Json(link_body(store::GithubUser {
+        commit_email,
+        ..row
+    })))
+}
+
+fn not_linked() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "no GitHub account linked")
+}
+
+/// The linked account's verified GitHub emails, primary first, from a fresh
+/// user token.
+async fn verified_emails(
+    i: &Integrations,
+    db: &Db,
+    user: Uuid,
+) -> Result<Vec<gh::GithubEmail>, ApiError> {
+    let app = i.app(db).await?;
+    let token = fresh_user_token(i, db, &app, user)
+        .await?
+        .ok_or_else(not_linked)?;
+    let mut emails = match i.github()?.api.user_emails(&token).await {
+        Ok(e) => e,
+        Err(GithubError::Status {
+            status: 403 | 404, ..
+        }) => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "GitHub won't list your emails: the app needs the \"Email addresses: read\" \
+                 account permission, and you may have to link your GitHub account again to \
+                 accept it",
+            ));
+        }
+        Err(e) => return Err(github_error(e)),
+    };
+    emails.retain(|e| e.verified);
+    emails.sort_by_key(|e| !e.primary);
+    Ok(emails)
+}
+
+/// The addresses your commits can use: the no-reply address first, then your
+/// verified GitHub emails, primary first.
+#[utoipa::path(
+    get,
+    path = "/v1/integrations/github/user/emails",
+    tag = "integrations",
+    operation_id = "list_github_user_emails",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    responses(
+        (status = 200, body = Vec<GithubCommitEmail>),
+        (status = 404, body = Problem),
+        (status = 409, description = "The app can't read emails", body = Problem)
+    )
+)]
+async fn list_github_user_emails(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Vec<GithubCommitEmail>>, ApiError> {
+    let (i, db) = integrations(&state)?;
+    let me = user(&principal)?;
+    let row = store::github_user(db, me).await?.ok_or_else(not_linked)?;
+    let mut out = vec![GithubCommitEmail {
+        email: row.email.clone(),
+        noreply: true,
+        primary: false,
+    }];
+    for e in verified_emails(i, db, me).await? {
+        if !e.email.eq_ignore_ascii_case(&row.email) {
+            out.push(GithubCommitEmail {
+                email: e.email,
+                noreply: false,
+                primary: e.primary,
+            });
+        }
+    }
+    Ok(Json(out))
+}
+
+/// Choose the address your commits use: one of your verified GitHub emails,
+/// checked with GitHub now, or null for the no-reply address.
+#[utoipa::path(
+    patch,
+    path = "/v1/integrations/github/user",
+    tag = "integrations",
+    operation_id = "update_github_user",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    request_body = UpdateGithubUser,
+    responses(
+        (status = 200, body = GithubUserLink),
+        (status = 400, body = Problem),
+        (status = 404, body = Problem),
+        (status = 409, description = "The app can't read emails", body = Problem)
+    )
+)]
+async fn update_github_user(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Json(req): Json<UpdateGithubUser>,
+) -> Result<Json<GithubUserLink>, ApiError> {
+    let (i, db) = integrations(&state)?;
+    let me = user(&principal)?;
+    let row = store::github_user(db, me).await?.ok_or_else(not_linked)?;
+    let chosen = match req.commit_email.as_deref().map(str::trim) {
+        None => None,
+        Some(e) if e.eq_ignore_ascii_case(&row.email) => None,
+        Some(e) => Some(
+            verified_emails(i, db, me)
+                .await?
+                .into_iter()
+                .find(|v| v.email.eq_ignore_ascii_case(e))
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        format!("{e} isn't one of your verified GitHub emails"),
+                    )
+                })?
+                .email,
+        ),
+    };
+    if !store::set_github_commit_email(db, me, chosen.as_deref()).await? {
+        return Err(not_linked());
+    }
+    Ok(Json(link_body(store::GithubUser {
+        commit_email: chosen,
+        ..row
+    })))
 }
 
 #[utoipa::path(
@@ -1044,7 +1174,7 @@ pub(super) async fn git_env(
         "user" => match &linked {
             Some(u) => (
                 u.name.clone().unwrap_or_else(|| u.login.clone()),
-                u.email.clone(),
+                u.commit_email().to_owned(),
             ),
             None => bot.clone(),
         },
@@ -1062,7 +1192,7 @@ pub(super) async fn git_env(
             t.replace("{user.name}", &author.0)
                 .replace(
                     "{user.github_email}",
-                    linked.as_ref().map_or(&author.1, |u| &u.email),
+                    linked.as_ref().map_or(&author.1[..], |u| u.commit_email()),
                 )
                 .replace("{machine.name}", &m.name)
                 .replace(
