@@ -104,7 +104,15 @@ writeShellApplication {
     entries = policies["sha256"]
     expected = {f"anastro-epoch-{value}" for value in range(1, epoch + 1)}
     found = {entry.get("ref") for entry in entries}
-    if found != expected or len(entries) != len(expected):
+    # systemd emits a policy for each boot phase, all sharing the epoch ref.
+    # Every epoch must authorize the same unique set of phase policies.
+    phases = {
+        reference: [entry.get("pol") for entry in entries if entry.get("ref") == reference]
+        for reference in expected
+    }
+    if (found != expected
+        or any(not values or len(values) != len(set(values)) for values in phases.values())
+        or len({frozenset(values) for values in phases.values()}) != 1):
         raise SystemExit(
             f"PCR policy references are missing or malformed: expected {sorted(expected)}, got {sorted(str(v) for v in found)}"
         )

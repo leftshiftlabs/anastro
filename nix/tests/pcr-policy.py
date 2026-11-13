@@ -58,6 +58,7 @@ with tempfile.TemporaryDirectory() as temporary:
 
     assert {entry["ref"] for entry in actual} == set(references)
     assert signatures(actual) == signatures(expected), "offline signatures differ from native signing"
+    assert len(actual) > len(references), "fixture must include multiple boot phases per epoch"
 
     malformed = json.loads(policies)
     malformed["sha256"].pop()
