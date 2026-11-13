@@ -23,12 +23,15 @@ pub enum MachineCmd {
     Create {
         #[command(flatten)]
         project: crate::orgs::ProjectScope,
-        /// Boot this Nix flake output (default: the base image).
+        /// Boot this Nix flake output instead of the project's default environment.
         #[arg(long)]
         nix: Option<String>,
         /// Use the macOS image on a dedicated Tart worker.
         #[arg(long, conflicts_with = "nix")]
         macos: bool,
+        /// Use the base Linux image instead of the project's default environment.
+        #[arg(long, conflicts_with_all = ["nix", "macos"])]
+        base: bool,
         /// Require a worker capability, e.g. xcode, gpu:cuda or usb:lab.
         #[arg(long = "capability", conflicts_with = "no_capabilities")]
         capabilities: Vec<String>,
@@ -374,6 +377,7 @@ pub async fn machine(session: &Session, org: Option<&str>, cmd: MachineCmd) -> a
             project,
             nix,
             macos,
+            base,
             capabilities,
             no_capabilities,
             name,
@@ -395,6 +399,8 @@ pub async fn machine(session: &Session, org: Option<&str>, cmd: MachineCmd) -> a
                 name,
                 environment: if macos {
                     Some(Environment::Macos)
+                } else if base {
+                    Some(Environment::Base)
                 } else {
                     nix.map(|flake| Environment::Nix { flake })
                 },
@@ -910,6 +916,20 @@ pub async fn hosts(session: &Session, cmd: HostsCmd) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_override_conflicts_with_other_environments() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: MachineCmd,
+        }
+        let create = Cli::try_parse_from(["machine", "create", "--base"]).unwrap();
+        assert!(matches!(create.cmd, MachineCmd::Create { base: true, .. }));
+        assert!(Cli::try_parse_from(["machine", "create", "--base", "--macos"]).is_err());
+        assert!(Cli::try_parse_from(["machine", "create", "--base", "--nix", "image"]).is_err());
+    }
 
     #[test]
     fn sizes() {
