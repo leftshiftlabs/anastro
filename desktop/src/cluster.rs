@@ -18,6 +18,9 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager as _};
 use tokio::net::TcpListener;
 
+#[cfg(target_os = "ios")]
+include!(concat!(env!("OUT_DIR"), "/phone_ui.rs"));
+
 /// Ask the OS for a fresh origin on every launch. A fixed port would let a
 /// service worker left by an older version control a newly authenticated UI.
 const PORT: u16 = 0;
@@ -36,6 +39,8 @@ pub struct Cluster {
     local_ui: Option<PathBuf>,
     dev_url: Option<String>,
     servers: tokio::sync::Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
+    #[cfg(mobile)]
+    recovering: std::sync::atomic::AtomicBool,
     inner: Mutex<Inner>,
 }
 
@@ -57,19 +62,14 @@ impl Cluster {
         let mut listeners = ui::bind_from(SocketAddr::from((Ipv4Addr::LOCALHOST, PORT))).await?;
         let addr = listeners[0].local_addr()?;
         let local_ui = std::env::var_os("ANASTRO_DESKTOP_UI").map(PathBuf::from);
-        // An explicitly installed development UI must survive reopening the
-        // phone app from its icon, without a debugger's launch environment.
-        #[cfg(target_os = "ios")]
-        let local_ui = local_ui.or_else(|| {
-            let directory = client_file.parent()?.join("ui-override");
-            directory.is_dir().then_some(directory)
-        });
         let cluster = Arc::new(Self {
             client_file,
             addr,
             local_ui,
             dev_url: std::env::var("ANASTRO_DESKTOP_DEV_URL").ok(),
             servers: tokio::sync::Mutex::new(Vec::new()),
+            #[cfg(mobile)]
+            recovering: std::sync::atomic::AtomicBool::new(false),
             inner: Mutex::new(Inner {
                 context,
                 status: Status::Connecting,
@@ -107,6 +107,19 @@ impl Cluster {
     /// connection and the browser's session with the local proxy.
     #[cfg(mobile)]
     pub async fn resume(self: Arc<Self>, app: AppHandle) {
+        use std::sync::atomic::Ordering;
+        if self.recovering.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // WebKit termination and foreground activation can arrive together.
+        // Only one recovery may replace the loopback listeners and session.
+        struct Recovery<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Recovery<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _recovery = Recovery(&self.recovering);
         if let Some(window) = app.get_webview_window("main")
             && let Ok(url) = window.url()
             && url.origin().ascii_serialization() == self.origin()
@@ -132,7 +145,7 @@ impl Cluster {
             });
             return;
         }
-        self.connect(app).await;
+        self.clone().connect(app).await;
     }
 
     /// The web UI's origin.
@@ -270,11 +283,22 @@ async fn serve(cluster: Arc<Cluster>, listener: TcpListener) {
         tauri::async_runtime::spawn(async move {
             let service = hyper::service::service_fn(move |req: Request<Incoming>| {
                 let proxy = cluster.proxy();
-                let local = cluster
-                    .local_ui
-                    .as_deref()
-                    .filter(|_| cluster.dev_url.is_none())
-                    .and_then(|dir| local_ui(dir, req.uri().path()));
+                let local = if cluster.dev_url.is_none() {
+                    cluster
+                        .local_ui
+                        .as_deref()
+                        .and_then(|dir| local_ui(dir, req.uri().path()))
+                } else {
+                    None
+                };
+                #[cfg(target_os = "ios")]
+                let local = local.or_else(|| {
+                    cluster
+                        .dev_url
+                        .is_none()
+                        .then(|| phone_ui(req.uri().path()))
+                        .flatten()
+                });
                 async move {
                     Ok::<_, Infallible>(match (local, proxy) {
                         (Some(page), Some(_)) => page,
@@ -297,6 +321,25 @@ async fn serve(cluster: Arc<Cluster>, listener: TcpListener) {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn bundled_ui_leaves_api_and_authentication_to_the_proxy() {
+        for path in [
+            "/v1/auth/whoami",
+            "/api/socket",
+            "/healthz",
+            "/.anastroctl/sign-in",
+            "/assets/../config.toml",
+            "/.hidden",
+        ] {
+            assert_eq!(ui_path(path), None, "{path}");
+        }
+        assert_eq!(
+            ui_path("/projects/p1/threads/t1"),
+            Some("projects/p1/threads/t1")
+        );
+        assert_eq!(ui_path("/assets/app.js"), Some("assets/app.js"));
+    }
 
     async fn serves_startup_response(addr: SocketAddr) {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -348,6 +391,16 @@ mod tests {
 /// from there and only the API from the cluster: for working on the UI
 /// against a cluster that serves another build.
 fn local_ui(dir: &Path, path: &str) -> Option<Response<ui::Body>> {
+    let rel = ui_path(path)?;
+    // A route of the app, not a file: its index, as apid serves it.
+    let file = Some(dir.join(rel))
+        .filter(|f| !rel.is_empty() && f.is_file())
+        .unwrap_or_else(|| dir.join("index.html"));
+    let bytes = std::fs::read(&file).ok()?;
+    Some(ui_response(&file, Bytes::from(bytes)))
+}
+
+fn ui_path(path: &str) -> Option<&str> {
     let api = ["/v1/", "/api/", "/healthz", "/.anastroctl/"];
     if api.iter().any(|p| path.starts_with(p)) {
         return None;
@@ -359,11 +412,23 @@ fn local_ui(dir: &Path, path: &str) -> Option<Response<ui::Body>> {
     {
         return None;
     }
-    // A route of the app, not a file: its index, as apid serves it.
-    let file = Some(dir.join(rel))
-        .filter(|f| !rel.is_empty() && f.is_file())
-        .unwrap_or_else(|| dir.join("index.html"));
-    let bytes = std::fs::read(&file).ok()?;
+    Some(rel)
+}
+
+#[cfg(target_os = "ios")]
+fn phone_ui(path: &str) -> Option<Response<ui::Body>> {
+    let rel = ui_path(path)?;
+    let (name, bytes) = if let Some(bytes) = bundled_ui(rel) {
+        (rel, bytes)
+    } else if rel.starts_with("assets/") || Path::new(rel).extension().is_some() {
+        return Some(ui::page(StatusCode::NOT_FOUND, "UI asset not found."));
+    } else {
+        ("index.html", bundled_ui("index.html")?)
+    };
+    Some(ui_response(Path::new(name), Bytes::from_static(bytes)))
+}
+
+fn ui_response(file: &Path, bytes: Bytes) -> Response<ui::Body> {
     let kind = match file.extension().and_then(|e| e.to_str()) {
         Some("html") => "text/html; charset=utf-8",
         Some("js" | "mjs") => "text/javascript; charset=utf-8",
@@ -378,6 +443,6 @@ fn local_ui(dir: &Path, path: &str) -> Option<Response<ui::Body>> {
     Response::builder()
         .header(header::CONTENT_TYPE, kind)
         .header(header::CACHE_CONTROL, "no-store")
-        .body(Either::Right(Either::Left(Full::new(Bytes::from(bytes)))))
-        .ok()
+        .body(Either::Right(Either::Left(Full::new(bytes))))
+        .expect("static UI response headers")
 }

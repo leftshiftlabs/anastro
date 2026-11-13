@@ -133,6 +133,7 @@ local: cli app
 # The iOS app (desktop/gen/apple): `just ios` in a simulator, `just ios build` for one. Needs Xcode
 # and a simulator runtime matching its SDK (`cargo install tauri-cli`).
 ios *args="dev":
+    pnpm --filter @anastro/web build
     cd desktop && cargo tauri ios {{args}}
 
 # The docs site (sites/docs) on :4321.

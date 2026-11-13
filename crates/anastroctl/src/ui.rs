@@ -423,7 +423,15 @@ impl Proxy {
             .map(str::to_owned)
         else {
             return self.challenge(
-                StatusCode::FORBIDDEN,
+                // A WebView can preemptively send the previous session's
+                // Basic credential after native foreground recovery. While
+                // a fresh link is pending, challenge for its new realm so
+                // the native delegate can supply the replacement credential.
+                if code.is_some() {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    StatusCode::FORBIDDEN
+                },
                 "This sign-in link is wrong or was used already. Run anastroctl ui again for a new one.",
             );
         };
@@ -985,6 +993,27 @@ mod tests {
         assert!(!response.headers().contains_key(header::SET_COOKIE));
         let req = desktop.raw_request("/v1/auth/whoami", &[("authorization", &authorization)]);
         assert_eq!(desktop.send(req).await.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn native_reconnect_challenges_stale_credentials_without_consuming_the_new_link() {
+        let s = stack().await;
+        let old = s.sign_in().await;
+        s.proxy.relink().unwrap();
+        let (path, fresh) = s.login();
+        let response = s
+            .send(s.raw_request(&path, &[("authorization", &old)]))
+            .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(response.headers().contains_key(header::WWW_AUTHENTICATE));
+        let response = s
+            .send(s.raw_request(&path, &[("authorization", &fresh)]))
+            .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let response = s
+            .send(s.raw_request(&path, &[("authorization", &fresh)]))
+            .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

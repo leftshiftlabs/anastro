@@ -12,6 +12,8 @@ mod http_auth;
 mod keychain;
 #[cfg(target_os = "ios")]
 mod launch_url;
+#[cfg(any(mobile, test))]
+mod lifecycle;
 #[cfg(desktop)]
 mod notify;
 #[cfg(target_os = "ios")]
@@ -55,6 +57,11 @@ pub fn run() {
     // Scan code, on the start page (§15.7).
     #[cfg(target_os = "ios")]
     let builder = builder.plugin(tauri_plugin_barcode_scanner::init());
+    #[cfg(target_os = "ios")]
+    let builder = builder.on_web_content_process_terminate(|webview| {
+        let app = webview.app_handle();
+        tauri::async_runtime::spawn(cluster(app).resume(app.clone()));
+    });
     let app = builder
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
@@ -77,17 +84,29 @@ pub fn run() {
     // Once built, since tao registers its scene delegate with the event loop.
     #[cfg(target_os = "ios")]
     launch_url::install();
-    app.run(|app, event| match event {
+    #[cfg(mobile)]
+    let mut lifecycle = lifecycle::Lifecycle::default();
+    app.run(move |app, event| match event {
         // Clicking the Dock icon with the window closed.
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => show_window(app),
         #[cfg(mobile)]
         RunEvent::WindowEvent {
             label,
-            event: WindowEvent::Resumed,
+            event: WindowEvent::Suspended,
             ..
         } if label == "main" => {
-            tauri::async_runtime::spawn(cluster(app).resume(app.clone()));
+            lifecycle.suspend();
+        }
+        #[cfg(mobile)]
+        RunEvent::WindowEvent {
+            label,
+            event: WindowEvent::Resumed | WindowEvent::Focused(true),
+            ..
+        } if label == "main" => {
+            if lifecycle.activate() {
+                tauri::async_runtime::spawn(cluster(app).resume(app.clone()));
+            }
         }
         RunEvent::WindowEvent {
             label,
