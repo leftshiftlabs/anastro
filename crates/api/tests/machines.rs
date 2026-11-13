@@ -2530,6 +2530,33 @@ async fn rollback_and_fork_bring_back_the_threads_machines(pool: PgPool) {
     let os = fs_after(as_thread(Method::POST, &bash(&o), json!({ "cmd": "echo o" }), "1/15").await);
     let b = fs_after(as_thread(Method::POST, &bash(&m), json!({ "cmd": "echo b" }), "1/25").await);
     let n = new_machine("n").await;
+    // A stopped machine deleted before the rollback point must stay gone.
+    // A machine deleted after it must still be recreated from its checkpoint.
+    let deleted = new_machine("deleted-before").await;
+    let later = new_machine("deleted-after").await;
+    as_thread(
+        Method::POST,
+        &bash(&deleted),
+        json!({ "cmd": "echo deleted" }),
+        "1/12",
+    )
+    .await;
+    as_thread(
+        Method::POST,
+        &bash(&later),
+        json!({ "cmd": "echo later" }),
+        "1/12",
+    )
+    .await;
+    as_thread(
+        Method::POST,
+        &format!("{}/spin-down", path(&deleted)),
+        json!({}),
+        "1/17",
+    )
+    .await;
+    as_thread(Method::DELETE, &path(&deleted), json!({}), "1/18").await;
+    as_thread(Method::DELETE, &path(&later), json!({}), "1/25").await;
     assert_eq!(
         c.post(&format!("{}/detach", path(&o)), json!({})).await.0,
         StatusCode::OK
@@ -2547,6 +2574,18 @@ async fn rollback_and_fork_bring_back_the_threads_machines(pool: PgPool) {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{rolled}");
+    assert!(
+        rolled["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["machine"] != deleted["id"]),
+        "{rolled}"
+    );
+    assert_eq!(
+        c.machine(&deleted["id"]).await["desired_state"],
+        "destroyed"
+    );
     let outcome = |list: &Value, machine: &Value| {
         list.as_array()
             .unwrap()
@@ -2556,6 +2595,8 @@ async fn rollback_and_fork_bring_back_the_threads_machines(pool: PgPool) {
             .clone()
     };
     let rm = outcome(&rolled["machines"], &m["id"]);
+    let restored_later = outcome(&rolled["machines"], &later["id"]);
+    assert_eq!(restored_later["action"], "recreated", "{rolled}");
     assert_eq!(
         (&rm["action"], &rm["snapshot"], &rm["current"]),
         (&json!("restored"), &json!(a), &m["id"]),
@@ -2587,6 +2628,14 @@ async fn rollback_and_fork_bring_back_the_threads_machines(pool: PgPool) {
         .post(&format!("/v1/threads/{t}/fork"), json!({ "at_entry": 30 }))
         .await;
     assert_eq!(status, StatusCode::CREATED, "{forked}");
+    assert!(
+        forked["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["machine"] != deleted["id"] && m["machine"] != later["id"]),
+        "{forked}"
+    );
     let f: Uuid = forked["thread"]["thread"]["id"]
         .as_str()
         .unwrap()
@@ -2942,6 +2991,42 @@ async fn attached_machine(pool: &PgPool) -> Attached {
         calls,
         failing,
     }
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_persons_deletion_stays_out_of_rollbacks_after_outbox_delivery(pool: PgPool) {
+    use anastro_api::cluster::activity::deliver_due;
+    use std::sync::atomic::Ordering;
+
+    let a = attached_machine(&pool).await;
+    let mid = id_of(&a.machine["id"]);
+    a.c.bash_with(&a.machine["id"], json!({ "cmd": "echo saved" }), &[])
+        .await;
+    // The sidecar is unavailable when the person destroys the machine.
+    a.failing.store(true, Ordering::SeqCst);
+    let (status, _) =
+        a.c.call(
+            Method::DELETE,
+            &format!("/v1/machines/{mid}"),
+            Some(a.c.alice),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    a.failing.store(false, Ordering::SeqCst);
+    sqlx::query("update threads.activity_outbox set next_at = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(deliver_due(&a.c.state).await.unwrap(), 1);
+    let at = async |entry| {
+        anastro_db::threads::machines_at(&a.c.db, a.thread, Uuid::nil(), 1, entry)
+            .await
+            .unwrap()
+    };
+    assert_eq!(at(101).await.len(), 1);
+    assert!(at(102).await.is_empty());
+    assert!(at(200).await.is_empty());
 }
 
 async fn links_of(pool: &PgPool, thread: Uuid, machine: Uuid) -> Vec<(i64, String)> {

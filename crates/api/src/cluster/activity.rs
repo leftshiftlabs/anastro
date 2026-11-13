@@ -291,6 +291,26 @@ pub async fn deliver(app: &AppState, p: &anastro_db::threads::PendingActivity) -
             };
         }
     };
+    if p.body["data"]["action"] == "destroyed" {
+        let linked = async {
+            let mut conn = db.write().await?;
+            anastro_db::threads::link_machine_deletion(
+                &mut conn,
+                thread,
+                recorded.conversation_id,
+                recorded.at,
+                machine,
+            )
+            .await
+        }
+        .await;
+        if let Err(e) = linked {
+            // Keep the outbox entry until its deletion is linked. Redelivery
+            // uses the same request ID and returns the same log position.
+            tracing::warn!(%thread, %machine, error = %e, "linking a person's deletion");
+            return Delivered::Retry;
+        }
+    }
     if let Some(snapshot) = &p.snapshot_id {
         let linked = anastro_db::threads::link_activity(
             db,

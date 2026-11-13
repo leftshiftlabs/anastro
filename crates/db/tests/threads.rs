@@ -310,4 +310,103 @@ async fn machines_at_an_entry_follow_the_fork_chain(pool: PgPool) {
             entry_id: 10
         }]
     );
+
+    // Deletions are inclusive at their entry and scoped to the fork chain.
+    // A late checkpoint cannot bring a deleted machine back.
+    for _ in 0..2 {
+        threads::link_machine_deletion(&mut conn, parent.id, 1, 19, b)
+            .await
+            .unwrap();
+        threads::link_machine_deletion(&mut conn, parent.id, 1, 22, a)
+            .await
+            .unwrap();
+    }
+    assert_eq!(at(parent.id, 1, 18).await, [(a, "a@10"), (b, "b@18")]);
+    assert_eq!(at(parent.id, 1, 19).await, [(a, "a@10")]);
+    assert_eq!(at(parent.id, 1, 22).await, []);
+    assert_eq!(at(parent.id, 1, 40).await, []);
+    assert_eq!(at(parent.id, 30, 40).await, [(a, "a@10")]);
+    // The fork's copies have their own lifecycle, even in the same session.
+    assert_eq!(at(child.id, 30, 40).await, [(a2, "a@10"), (b2, "b@35")]);
+    threads::link_machine_deletion(&mut conn, parent.id, 30, 36, a)
+        .await
+        .unwrap();
+    assert_eq!(at(parent.id, 30, 35).await, [(a, "a@10")]);
+    assert_eq!(at(parent.id, 30, 36).await, []);
+    assert_eq!(at(parent.id, 1, 18).await, [(a, "a@10"), (b, "b@18")]);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn existing_deletions_are_recovered_from_the_log(pool: PgPool) {
+    use serde_json::json;
+    let db = Db::from(pool.clone());
+    let alice = user(&pool, "alice").await;
+    let project = project(&pool, alice).await;
+    let thread = threads::create(&db, new(project, alice)).await.unwrap();
+    let session = Uuid::now_v7();
+    sqlx::query("insert into pi.sessions (id) values ($1)")
+        .bind(session)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("insert into pi.threads (thread_id, session_id, conversation_id, project_id, access) values ($1, $2, 1, $3, 'full')")
+        .bind(thread.id).bind(session).bind(project).execute(&pool).await.unwrap();
+    let snapshot = snapshot(&pool, "files").await;
+    let mut conn = pool.acquire().await.unwrap();
+    let machines = [
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    ];
+    for (i, machine) in machines.iter().enumerate() {
+        threads::link_checkpoint(&mut conn, thread.id, 1, 10 + i as i64, *machine, &snapshot)
+            .await
+            .unwrap();
+    }
+    for (id, record) in [
+        (
+            20i64,
+            json!({"kind": "pi.tool-result", "byTaskId": 10, "model": [{"role": "toolResult", "toolName": "machine_destroy", "isError": false, "content": [{"type": "text", "text": "destroyed box"}]}]}),
+        ),
+        (
+            21,
+            json!({"kind": "pi.tool-result", "byTaskId": 11, "model": [{"role": "toolResult", "toolName": "machine_destroy", "isError": true, "content": [{"type": "text", "text": "failed"}]}]}),
+        ),
+        (
+            22,
+            json!({"kind": "pi.tool-result", "byTaskId": 12, "model": [{"role": "toolResult", "toolName": "machine_destroy", "isError": false, "content": [{"type": "text", "text": "denied"}]}]}),
+        ),
+        (
+            23,
+            json!({"kind": "anastro.activity", "data": {"action": "destroyed", "machine": {"id": machines[3]}}}),
+        ),
+    ] {
+        sqlx::query("insert into pi.entries (session_id, id, conversation_id, commit_seq, record) values ($1, $2, 1, $2, $3)")
+            .bind(session).bind(id).bind(record.to_string()).execute(&pool).await.unwrap();
+    }
+    // Reapply the new migration over the old checkpoint and log rows.
+    sqlx::query("drop table threads.machine_deletions")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../migrations/0041_machine_deletions.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let at = threads::machines_at(&db, thread.id, session, 1, 30)
+        .await
+        .unwrap();
+    let mut ids: Vec<_> = at.iter().map(|m| m.machine_id).collect();
+    ids.sort();
+    let mut want = vec![machines[1], machines[2]];
+    want.sort();
+    assert_eq!(ids, want, "only successful deletions remove a machine");
+    assert_eq!(
+        threads::machines_at(&db, thread.id, session, 1, 13)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
 }

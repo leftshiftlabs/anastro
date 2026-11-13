@@ -1852,9 +1852,12 @@ What's built so far: `POST /v1/threads/{id}/steer` (`next_round` by default) and
 | Attached, had changes linked | Still attached | Remounted on a new branch from its linked snapshot (DWFS time travel, new epoch); services restart, `[[rebuild]]` hooks run if lockfiles changed |
 | Attached | Detached, unattached elsewhere | Re-attached and restored as above |
 | Attached | Attached to another thread, or destroyed | A new machine is created from the linked snapshot and attached; the other thread's machine is untouched |
+| Already destroyed | Destroyed | Stays destroyed; its final checkpoint does not make it eligible for restoration |
 | Not yet created | Exists, created after `to_entry` | Detached and stopped (not destroyed), so rolling forward can bring it back |
 
 5. Resume the thread from `to_entry`.
+
+`machines_at` excludes deletions at or before the selected entry on its conversation's fork chain. Agent deletions are recorded with the lifecycle change, even when the final checkpoint fails or the machine is stopped. People's deletions are linked through the activity outbox. Migration 0041 recovers earlier deletions from successful destroy results with checkpoint links and from people's activity entries.
 
 - **Fork** (`POST /v1/threads/{id}/fork` with `{at_entry}`) creates a new thread from the log up to `at_entry`. The machines that were attached at that point are recreated as new, **stopped** machines from their linked snapshots and attached to the new thread; they start only when the new thread uses them. The original thread and its machines are untouched.
 - **Undo a rollback:** the abandoned entries and the checkpoints from step 2 form a side branch; rolling forward to one of them is just another rollback.

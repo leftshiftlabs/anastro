@@ -817,6 +817,28 @@ pub const LINK_ROOTS: &str = "select l.snapshot_id from threads.checkpoint_links
                          on u.session_id = p.session_id and u.id = l.entry_id \
                         where p.thread_id = l.thread_id))";
 
+/// Record a successful deletion at its tool call or activity entry. Keep the
+/// checkpoint links: rolling back to before this entry can still restore them.
+pub async fn link_machine_deletion(
+    conn: &mut PgConnection,
+    thread: Uuid,
+    conversation: i64,
+    entry: i64,
+    machine: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "insert into threads.machine_deletions (thread_id, conversation_id, entry_id, machine_id) \
+         values ($1, $2, $3, $4) on conflict do nothing",
+    )
+    .bind(thread)
+    .bind(conversation)
+    .bind(entry)
+    .bind(machine)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// A machine's files as of an entry: its latest checkpoint link at or before it.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct MachineAt {
@@ -827,7 +849,8 @@ pub struct MachineAt {
 
 /// What each of `thread`'s machines looked like at `entry` of
 /// `conversation` (§14.7): the latest of the thread's links at or before it
-/// along the conversation's fork chain in `session`. A thread forked from
+/// along the conversation's fork chain in `session`, excluding machines
+/// already deleted on that chain at the entry. A thread forked from
 /// another has links of its own for the machines it was given
 /// ([`copy_links`]).
 pub async fn machines_at(
@@ -845,6 +868,10 @@ pub async fn machines_at(
          join unnest($2::bigint[], $3::bigint[]) as s (conversation_id, upper) \
            on l.conversation_id = s.conversation_id and l.entry_id <= s.upper \
          where l.thread_id = $1 \
+           and not exists (select from threads.machine_deletions d \
+                           join unnest($2::bigint[], $3::bigint[]) as s (conversation_id, upper) \
+                             on d.conversation_id = s.conversation_id and d.entry_id <= s.upper \
+                           where d.thread_id = l.thread_id and d.machine_id = l.machine_id) \
          order by l.machine_id, l.entry_id desc",
     )
     .bind(thread)

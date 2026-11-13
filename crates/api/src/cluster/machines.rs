@@ -573,7 +573,31 @@ async fn lifecycle(
     if matches!(req, Request::SpinDown | Request::Destroy) && m.desired_state == "running" {
         final_checkpoint(state, &m, link(principal, headers, id)).await;
     }
-    let t = db::request(db, id, req, &principal.subject()).await?;
+    let t = if req == Request::Destroy {
+        // Commit the deletion and its place in the thread together, even when
+        // the machine was stopped or its final checkpoint couldn't be made.
+        let mut conn = db.write().await?;
+        let mut tx = conn.begin().await?;
+        let t = db::request_in(&mut tx, id, req, &principal.subject()).await?;
+        if matches!(t, Transition::Changed(_) | Transition::Unchanged(_)) {
+            if let Some(l) = link(principal, headers, id)
+                && let Some((conversation, entry)) = anastro_db::threads::parse_entry(&l.entry)
+            {
+                anastro_db::threads::link_machine_deletion(
+                    &mut tx,
+                    l.thread,
+                    conversation,
+                    entry,
+                    id,
+                )
+                .await?;
+            }
+            tx.commit().await?;
+        }
+        t
+    } else {
+        db::request(db, id, req, &principal.subject()).await?
+    };
     if let (Transition::Changed(after), Some(thread)) = (&t, m.thread_id) {
         let action = match req {
             Request::SpinDown => Action::SpunDown,

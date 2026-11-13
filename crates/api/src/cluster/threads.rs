@@ -614,7 +614,7 @@ async fn restore_machines(
     let mut stopped = Vec::new();
     for m in attached
         .iter()
-        .filter(|m| !at.iter().any(|a| a.machine_id == m.id))
+        .filter(|m| m.desired_state != "destroyed" && !at.iter().any(|a| a.machine_id == m.id))
     {
         if m.desired_state == "running" {
             machines::final_checkpoint(state, m, None).await;
