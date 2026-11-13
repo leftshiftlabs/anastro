@@ -330,6 +330,18 @@ async fn the_github_app_and_git_credentials(pool: PgPool) {
         "https://anastro.example.com/v1/integrations/github/webhook"
     );
     assert_eq!(m["manifest"]["default_permissions"]["contents"], "write");
+    for event in [
+        "pull_request_review",
+        "pull_request_review_comment",
+        "issue_comment",
+    ] {
+        assert!(
+            m["manifest"]["default_events"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(event))
+        );
+    }
     // From the UI: at its own hostname, GitHub sends installs and account
     // links back to it; on localhost, installs still go to apid's page.
     let ui = |url: &'static str| {
@@ -1900,6 +1912,50 @@ async fn inline_comments_stacks_and_webhook_invalidations(pool: PgPool) {
             .await
             .unwrap();
         assert_eq!(before == after, secret == "wrong");
+    }
+    for (event, extra, changes) in [
+        (
+            "pull_request_review",
+            json!({"pull_request":{"number":12}}),
+            true,
+        ),
+        (
+            "pull_request_review_comment",
+            json!({"pull_request":{"number":12}}),
+            true,
+        ),
+        (
+            "issue_comment",
+            json!({"issue":{"number":12,"pull_request":{"url":"https://api.github.com/repos/acme/api/pulls/12"}}}),
+            true,
+        ),
+        ("issue_comment", json!({"issue":{"number":12}}), false),
+    ] {
+        let before = anastro_db::pull_requests::revision(c.state.db.as_ref().unwrap(), thread)
+            .await
+            .unwrap();
+        let mut webhook = json!({"installation":{"id":77},"repository":{"full_name":"acme/api"},"action":"created"});
+        webhook
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let webhook = webhook.to_string();
+        let request = Request::post("/v1/integrations/github/webhook")
+            .header("x-github-event", event)
+            .header(
+                "x-hub-signature-256",
+                sign_webhook(WEBHOOK_SECRET, webhook.as_bytes()),
+            )
+            .body(Body::from(webhook))
+            .unwrap();
+        assert_eq!(
+            c.api.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        let after = anastro_db::pull_requests::revision(c.state.db.as_ref().unwrap(), thread)
+            .await
+            .unwrap();
+        assert_eq!(before != after, changes, "{event}");
     }
     // A signed event for a different installation does not invalidate this org.
     let before = anastro_db::pull_requests::revision(c.state.db.as_ref().unwrap(), thread)

@@ -252,7 +252,15 @@ pub fn manifest(
         let base = base.trim_end_matches('/');
         m["hook_attributes"] =
             json!({ "url": format!("{base}/v1/integrations/github/webhook"), "active": true });
-        m["default_events"] = json!(["pull_request", "check_suite", "check_run", "status"]);
+        m["default_events"] = json!([
+            "pull_request",
+            "pull_request_review",
+            "pull_request_review_comment",
+            "issue_comment",
+            "check_suite",
+            "check_run",
+            "status"
+        ]);
         m["setup_url"] = json!(format!("{base}/v1/integrations/github/setup"));
     } else {
         m["hook_attributes"] = json!({ "url": "https://example.invalid/", "active": false });

@@ -182,6 +182,8 @@ GitHub account is linked, otherwise the app's bot, where the project has the rep
 Editors can act; viewers can read.
 
 Signed GitHub webhooks refresh open PR panels. Without webhooks, panels refresh once per minute.
+Existing GitHub Apps must also subscribe to pull request reviews, pull request review comments,
+and issue comments in their webhook settings to refresh conversations as those events arrive.
 In **Code**, select a line in the gutter and choose **Post on GitHub**. Replies are available in
 **Timeline**. Each action shows the GitHub identity it uses.
 

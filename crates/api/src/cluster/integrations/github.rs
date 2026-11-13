@@ -622,21 +622,22 @@ async fn github_webhook(
         "pull_request"
         | "pull_request_review"
         | "pull_request_review_comment"
+        | "issue_comment"
         | "check_suite"
         | "check_run"
         | "status" => {
+            if event == "issue_comment" && !v["issue"]["pull_request"].is_object() {
+                return Ok(StatusCode::NO_CONTENT);
+            }
+            let number = v["pull_request"]["number"]
+                .as_i64()
+                .or_else(|| v["issue"]["number"].as_i64());
             let repo = v["repository"]["full_name"]
                 .as_str()
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if let Some(installation) = v["installation"]["id"].as_i64() {
-                anastro_db::pull_requests::webhook_update(
-                    db,
-                    installation,
-                    &repo,
-                    v["pull_request"]["number"].as_i64(),
-                )
-                .await?;
+                anastro_db::pull_requests::webhook_update(db, installation, &repo, number).await?;
             }
             let mut conn = db.write().await?;
             anastro_db::emit_event(
@@ -645,7 +646,7 @@ async fn github_webhook(
                 &format!("github_repo:{repo}"),
                 serde_json::json!({
                     "repo": repo, "action": action,
-                    "number": v["pull_request"]["number"],
+                    "number": number,
                     "state": v["pull_request"]["state"].as_str().or(v["state"].as_str()),
                     "conclusion": v["check_suite"]["conclusion"].as_str()
                         .or(v["check_run"]["conclusion"].as_str()),
