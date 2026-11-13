@@ -1688,7 +1688,7 @@ What's built so far: a restore (`POST /v1/backups/restore`) calls `dwfs.begin_re
 - Starting options (validated by benchmarks, §16.4): `vers=3,tcp,port=<p>,mountport=<p>,locallocks,rdirplus,nobrowse,actimeo=…`. `locallocks` keeps locks in the client kernel; `rdirplus` cuts `stat` round trips; `nobrowse` hides the mount from Finder. Attribute caches can be long because the engine is the only writer behind one client; any engine-side change (rollback, remount) remounts the volume.
 - **File handles** encode `{lineage_hash, ino, generation}`, stable across daemon restarts; stale handles return `NFS3ERR_STALE`.
 - `.nfsXXXX` silly-rename files go to the local layer and are deleted with their last reference.
-- **Hygiene at mount:** `mdutil -i off`, and `DSDontWriteNetworkStores`, with the local layer as a backstop.
+- **Hygiene at mount:** `mdutil -i off`, with platform junk kept in the local layer. Operators may set `DSDontWriteNetworkStores` themselves; mounting does not change global Finder settings.
 - **FSEvents** must work for changes made through the mount; this is a release gate because Xcode and file watchers depend on it.
 - Mount points: per machine inside a Tart VM (`/Users/<sandbox>/workspace`), or user-chosen on an operator's Mac (`~/Workspaces/<name>`), never under `/Volumes`.
 

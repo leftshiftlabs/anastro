@@ -86,6 +86,11 @@ they do not verify kernel NFS or a real Tart boot.
 
 The matching machine invocation was inspected read only at `59473dd5`,
 `nix/macos/guest.nix` and `crates/hostagent/src/vm.rs::start_tart`.
+After integration on main `7b56dfc8`, 196 combined Rust tests passed, including
+45 machine API and 69 host-agent tests. A native `anastrod dwfsd` smoke test
+served its API and peer sockets and exited cleanly on SIGTERM without kernel
+mounts. See [storage verification](storage-secrets-validation.md) for the
+target list, review findings, source references and remaining gates.
 
 Physical Tart boot and Softnet enforcement, kernel NFS/FSEvents behavior,
 and physical GPU/USB devices were not available for verification. Contract,
