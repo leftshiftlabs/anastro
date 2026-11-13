@@ -99,7 +99,7 @@ export function ModelPicker({
                 <button
                   type="button"
                   aria-label="Model"
-                  className="flex h-7 max-w-56 items-center gap-1.5 rounded-(--control-radius) px-2 text-sm text-muted-foreground hover:bg-accent hover:text-foreground data-popup-open:bg-accent data-popup-open:text-foreground"
+                  className="flex h-11 min-w-0 max-w-56 flex-1 items-center md:h-7 md:flex-initial gap-1.5 rounded-(--control-radius) px-2 text-sm text-muted-foreground hover:bg-accent hover:text-foreground data-popup-open:bg-accent data-popup-open:text-foreground"
                 />
               }
             />

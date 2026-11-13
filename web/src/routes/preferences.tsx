@@ -171,7 +171,7 @@ export function AppearanceSettings() {
                 max={MAX_CONTRAST}
                 step={5}
                 value={s.contrast}
-                className="min-w-0 flex-1 accent-primary"
+                className="min-w-0 max-md:min-h-11 flex-1 accent-primary"
                 style={{ "--settings-slider-progress": `${ratio * 100}%` } as React.CSSProperties}
                 onChange={(e) => {
                   const contrast = Number(e.currentTarget.value);

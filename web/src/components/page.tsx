@@ -78,11 +78,13 @@ export function Choice<T extends string>({
 /** A page's top bar, as tall as the sidebar's (T3 Code's workspace topbar). */
 export function PageHeader({
   title,
+  titleLabel,
   context,
   children,
   className,
 }: {
   title: ReactNode;
+  titleLabel?: string;
   context?: ReactNode;
   children?: ReactNode;
   className?: string;
@@ -92,7 +94,7 @@ export function PageHeader({
       className={cn("flex h-(--workspace-topbar-height) shrink-0 items-center gap-3 border-b ps-5 pe-3", className)}
     >
       <NavToggle />
-      <h1 className="truncate text-sm font-semibold">{title}</h1>
+      <h1 aria-label={titleLabel} className="truncate text-sm font-semibold">{title}</h1>
       {context && <span className="truncate text-sm text-muted-foreground">{context}</span>}
       <div className="ms-auto flex shrink-0 items-center gap-2">
         {children}

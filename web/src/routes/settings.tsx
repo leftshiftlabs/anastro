@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, Outlet } from "@tanstack/react-router";
+import { Link, Outlet, useLocation, useNavigate } from "@tanstack/react-router";
 import {
   Archive,
   ArchiveX,
@@ -52,10 +52,12 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogFooter, DialogHeader, DialogPanel, DialogPopup, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { ConnectPhone } from "@/components/connect-phone";
 import { providerLabel, registerPasskey, startOidc } from "@/lib/auth";
 import { browserName } from "@/lib/browser";
+import { useCompact } from "@/lib/compact";
 import type { SendKey } from "@/lib/composer";
 import { DICTATION_LANGUAGES, speechRecognition, useVoice } from "@/lib/dictation";
 import type { TimestampFormat } from "@/lib/format";
@@ -109,7 +111,7 @@ export function SettingsLayout() {
   const { org } = useCurrent();
   return (
     <div className="flex min-h-0 flex-1">
-      <nav aria-label="Settings sections" className="flex w-56 shrink-0 flex-col border-e max-md:w-14">
+      <nav aria-label="Settings sections" className="hidden w-56 shrink-0 flex-col border-e md:flex">
         <div className="flex h-(--workspace-topbar-height) shrink-0 items-center border-b px-4 max-md:hidden">
           <h1 className="text-sm font-semibold">Settings</h1>
         </div>
@@ -151,11 +153,33 @@ function NavGroup({ heading, pages }: { heading: string; pages: Page[] }) {
 
 /** A settings page: its title in the top bar, its sections below. */
 export function SettingsPage({ title, children }: { title: string; children: React.ReactNode }) {
+  const compact = useCompact();
   return (
     <>
-      <PageHeader title={title} />
+      <PageHeader title={compact ? <MobileSettingsSection /> : title} titleLabel={title} />
       <PageBody>{children}</PageBody>
     </>
+  );
+}
+
+/** All settings remain named and reachable without a narrow icon rail. */
+function MobileSettingsSection() {
+  const path = useLocation({ select: (location) => location.pathname.replace(/\/$/, "") });
+  const navigate = useNavigate();
+  const pages = [...personal, ...organization];
+  return (
+    <Select
+      value={path}
+      items={pages.map((page) => ({ value: page.to, label: page.title }))}
+      onValueChange={(to) => to && void navigate({ to })}
+    >
+      <SelectTrigger aria-label="Settings section" variant="ghost" className="max-w-full min-w-0 px-2 font-semibold text-foreground">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectPopup alignItemWithTrigger={false}>
+        {pages.map((page) => <SelectItem key={page.to} value={page.to}>{page.title}</SelectItem>)}
+      </SelectPopup>
+    </Select>
   );
 }
 

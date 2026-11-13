@@ -14,6 +14,20 @@ const account = {
   "GET /v1/auth/tokens": [],
 };
 
+test("a phone can navigate settings by section name", async () => {
+  vi.stubGlobal("matchMedia", vi.fn((query: string) => ({
+    matches: query === "(max-width: 767px)" || query === "(max-width: 980px)",
+    media: query,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  })));
+  fakeApi({ ...signedIn, ...account });
+  const { router } = renderApp("/settings");
+  await choose("Settings section", "Devices & sessions");
+  await waitFor(() => expect(router.state.location.pathname).toBe("/settings/devices"));
+  expect(await screen.findByRole("heading", { name: "Approve a device or browser" })).toBeInTheDocument();
+});
+
 function stepUp() {
   return new Response(
     JSON.stringify({

@@ -57,7 +57,7 @@ function Row({ className, render, layout = "inline", ...props }: useRender.Compo
     props: mergeProps<"div">(
       {
         className: cn(
-          "group/banner-row grid min-h-(--composer-banner-icon-column) w-full min-w-0 grid-cols-[var(--composer-banner-icon-column)_minmax(0,1fr)_auto] items-center gap-x-1 text-start",
+          "group/banner-row grid min-h-(--composer-banner-icon-column) max-md:min-h-11 w-full min-w-0 grid-cols-[var(--composer-banner-icon-column)_minmax(0,1fr)_auto] items-center gap-x-1 text-start",
           "[&:is(button)]:cursor-pointer [&:is(button)]:rounded-md [&:is(button)]:focus-visible:outline-2 [&:is(button)]:focus-visible:-outline-offset-2 [&:is(button)]:focus-visible:outline-ring",
           layout === "approval" && "items-start gap-x-2 gap-y-3",
           className,

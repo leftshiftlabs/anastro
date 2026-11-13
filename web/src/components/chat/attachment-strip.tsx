@@ -27,7 +27,7 @@ function Remove({ name, onClick }: { name: string; onClick(): void }) {
       type="button"
       aria-label={`Remove ${name}`}
       onClick={onClick}
-      className="absolute -top-1.5 -right-1.5 flex size-5 items-center justify-center rounded-full border bg-popover text-muted-foreground opacity-0 shadow-sm transition-opacity group-hover/file:opacity-100 hover:text-foreground focus-visible:opacity-100"
+      className="absolute -top-1.5 -right-1.5 max-md:static max-md:size-11 max-md:shrink-0 max-md:opacity-100 flex size-5 items-center justify-center rounded-full border bg-popover text-muted-foreground opacity-0 shadow-sm transition-opacity group-hover/file:opacity-100 hover:text-foreground focus-visible:opacity-100"
     >
       <XIcon className="size-3" />
     </button>
@@ -62,7 +62,7 @@ export function AttachmentStrip({
     <div className="flex flex-wrap gap-1.5 px-3 pt-3">
       {shown.map((item) =>
         item.kept ? (
-          <span key={`kept-${item.k.name}-${item.i}`} className="group/file relative">
+          <span key={`kept-${item.k.name}-${item.i}`} className="group/file relative max-md:inline-flex max-md:items-center max-md:gap-1">
             <span className={TILE}>
               <FileIcon className="size-4 shrink-0 text-muted-foreground" />
               <span className="truncate">{item.k.name || item.k.media_type}</span>
@@ -70,7 +70,7 @@ export function AttachmentStrip({
             {onRemoveKept && <Remove name={item.k.name || item.k.media_type} onClick={() => onRemoveKept(item.i)} />}
           </span>
         ) : (
-          <span key={`${item.f.name}-${item.i}`} className="group/file relative">
+          <span key={`${item.f.name}-${item.i}`} className="group/file relative max-md:inline-flex max-md:items-center max-md:gap-1">
             {isImage(item.f) ? (
               <button
                 type="button"

@@ -41,7 +41,7 @@ function BlockChip({ block, after }: { block: Block; after?: ReactNode }) {
     <span className={chip({ kind: blockKind(block) })}>
       <Popover>
         <PopoverTrigger
-          render={<button type="button" className="inline-flex min-w-0 cursor-pointer items-center gap-[0.33em]" aria-label={`${what}, ${label}. Show details`} />}
+          render={<button type="button" className="inline-flex min-w-0 max-md:min-h-11 cursor-pointer items-center gap-[0.33em]" aria-label={`${what}, ${label}. Show details`} />}
         >
           <BlockIcon block={block} />
           <span className="block min-w-0 truncate leading-tight">{label}</span>
@@ -111,7 +111,7 @@ function RemoveButton({ label, onClick }: { label: string; onClick(): void }) {
       type="button"
       aria-label={`Remove ${label}`}
       onClick={onClick}
-      className="ml-[0.17em] inline-flex size-[1.17em] shrink-0 cursor-pointer items-center justify-center rounded-sm hover:bg-(--context-chip-accent)/17"
+      className="ml-[0.17em] inline-flex size-[1.17em] max-md:min-h-11 max-md:min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-sm hover:bg-(--context-chip-accent)/17"
     >
       <XIcon className="size-[0.85em]!" />
     </button>

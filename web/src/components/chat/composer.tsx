@@ -856,7 +856,7 @@ export function Composer({
                 {lengthError}
               </p>
             )}
-            <div className="flex items-center gap-1 px-2 pb-2">
+            <div className="grid grid-cols-[2.75rem_minmax(0,1fr)_auto] items-center gap-1 px-2 pb-2 md:flex">
               <input
                 ref={picker}
                 type="file"
@@ -867,7 +867,7 @@ export function Composer({
                   e.target.value = "";
                 }}
               />
-              <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none]">
+              <div className="contents md:flex md:min-w-0 md:flex-1 md:items-center md:gap-1 md:overflow-x-auto md:[scrollbar-width:none]">
                 <Tooltip>
                   <TooltipTrigger
                     render={
@@ -875,25 +875,25 @@ export function Composer({
                         type="button"
                         aria-label="Attach files"
                         onClick={() => picker.current?.click()}
-                        className="flex size-7 items-center justify-center rounded-(--control-radius) text-muted-foreground hover:bg-accent hover:text-foreground"
+                        className="col-start-1 row-start-2 flex size-11 shrink-0 items-center justify-center rounded-(--control-radius) text-muted-foreground hover:bg-accent hover:text-foreground md:size-7"
                       />
                     }
                   >
-                    <PaperclipIcon className="size-4" />
+                    <PaperclipIcon className="size-5 md:size-4" />
                   </TooltipTrigger>
                   <TooltipPopup>Attach files or images</TooltipPopup>
                 </Tooltip>
-                {onModel && <ModelPicker model={model ?? null} onModel={onModel} open={modelOpen} onOpenChange={setModelOpen} />}
-                {traits && onTraits && (
-                  <TraitsPicker model={model ?? null} traits={traits} onTraits={onTraits} open={traitsOpen} onOpenChange={setTraitsOpen} />
-                )}
-                {footer}
+                <div className="col-span-3 row-start-1 flex min-w-0 items-center gap-1 empty:hidden md:contents">
+                  {onModel && <ModelPicker model={model ?? null} onModel={onModel} open={modelOpen} onOpenChange={setModelOpen} />}
+                  {traits && onTraits && (
+                    <TraitsPicker model={model ?? null} traits={traits} onTraits={onTraits} open={traitsOpen} onOpenChange={setTraitsOpen} />
+                  )}
+                  {context && <ContextMeter usage={context.usage} onCompact={context.onCompact} compactDisabledReason={context.compactDisabledReason} />}
+                </div>
+                {footer && <div className="col-start-2 row-start-2 min-w-0 [&>button]:max-w-full [&>button]:min-w-0 md:contents">{footer}</div>}
               </div>
-              <div className="ml-auto flex shrink-0 items-center gap-2">
+              <div className="col-start-3 row-start-2 ml-auto flex shrink-0 items-center gap-1 md:gap-2">
                 <DictationButton dictation={{ ...dictation, start: startDictation }} shortcut={`${MOD}${SHIFT}D`} />
-                {context && (
-                  <ContextMeter usage={context.usage} onCompact={context.onCompact} compactDisabledReason={context.compactDisabledReason} />
-                )}
                 {compactTokens != null && !resume && (
                   <Tooltip>
                     <TooltipTrigger
@@ -904,15 +904,15 @@ export function Composer({
                           aria-label={`Compact ${fmt(compactTokens)} tokens of history before sending`}
                           onClick={() => setKeepFull(compactsBeforeSend ? draftKey : null)}
                           className={cn(
-                            "flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-xs tabular-nums outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset [&_svg]:pointer-events-none [&_svg]:size-3.5",
+                            "flex h-8 max-md:min-h-11 max-md:min-w-11 max-md:justify-center max-md:px-0 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-xs tabular-nums outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset [&_svg]:pointer-events-none [&_svg]:size-3.5",
                             compactsBeforeSend ? "border-warning/40 text-warning-foreground hover:bg-warning/8" : "border-border text-muted-foreground hover:text-foreground",
                           )}
                         />
                       }
                     >
                       <Minimize2Icon aria-hidden="true" />
-                      {compactsBeforeSend ? "Compact" : "Full"}
-                      <span>{fmt(compactTokens)}</span>
+                      <span className="max-md:hidden">{compactsBeforeSend ? "Compact" : "Full"}</span>
+                      <span className="max-md:hidden">{fmt(compactTokens)}</span>
                     </TooltipTrigger>
                     <TooltipPopup>
                       {compactsBeforeSend
@@ -929,11 +929,11 @@ export function Composer({
                           type="button"
                           aria-label="Stop"
                           onClick={onStop}
-                          className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-destructive/90 text-white shadow-xs shadow-destructive/24 transition-colors hover:bg-destructive"
+                          className="flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-full bg-destructive/90 text-white shadow-xs shadow-destructive/24 transition-colors hover:bg-destructive md:size-8"
                         />
                       }
                     >
-                      <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+                      <svg className="size-4 md:size-3" width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
                         <rect x="2" y="2" width="8" height="8" rx="1.5" />
                       </svg>
                     </TooltipTrigger>
@@ -947,7 +947,7 @@ export function Composer({
                         aria-label={disabledReason ?? label}
                         disabled={(!sendable && !resume) || sending}
                         onClick={(e) => void (resume ? resumeThread() : submit(running && !editing ? (e.metaKey || e.ctrlKey ? otherFollowUp : followUp) : primary))}
-                        className="relative flex size-8 items-center justify-center overflow-hidden rounded-full bg-message-action text-message-action-foreground shadow-xs shadow-message-action/24 transition-all duration-150 enabled:cursor-pointer hover:scale-105 hover:bg-message-action-hover disabled:pointer-events-none disabled:bg-foreground/12 disabled:text-muted-foreground disabled:shadow-none disabled:hover:scale-100"
+                        className="relative flex size-11 items-center justify-center overflow-hidden rounded-full bg-message-action text-message-action-foreground shadow-xs shadow-message-action/24 transition-all duration-150 enabled:cursor-pointer hover:scale-105 hover:bg-message-action-hover disabled:pointer-events-none disabled:bg-foreground/12 disabled:text-muted-foreground disabled:shadow-none disabled:hover:scale-100 md:size-8"
                       >
                         {sending ? (
                           <Spinner className="size-4" />
@@ -962,7 +962,7 @@ export function Composer({
                             <CornerUpRightIcon className="size-4" />
                           )
                         ) : (
-                          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                          <svg className="size-5 md:size-3.5" width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
                             <path d="M7 11.5V2.5M7 2.5L3 6.5M7 2.5L11 6.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
                           </svg>
                         )}

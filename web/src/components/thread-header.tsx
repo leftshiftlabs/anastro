@@ -55,7 +55,7 @@ const Separator = ({ className }: { className?: string }) => (
 );
 
 const crumbButton =
-  "inline-flex min-w-0 max-w-full cursor-pointer items-center rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
+  "inline-flex min-w-0 max-w-full max-md:min-h-11 cursor-pointer items-center rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
 
 /** Whether the crumbs at their natural widths overflow the list (T3 Code's parent title collapse). */
 function overflows(list: HTMLElement): boolean {
@@ -298,7 +298,7 @@ export function ThreadHeader({
                         if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
                         startRename();
                       }}
-                      className="group/thread-title inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1 rounded-sm text-left focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      className="group/thread-title inline-flex min-w-0 max-w-full max-md:min-h-11 cursor-pointer items-center gap-1 rounded-sm text-left focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                     />
                   }
                 >

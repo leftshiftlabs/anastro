@@ -194,7 +194,7 @@ function NavDrawer() {
   const setOpen = useNavDrawer((s) => s.setOpen);
   return (
     <Sheet open={open} onOpenChange={setOpen}>
-      <SheetPopup side="left" aria-label="Navigation" className="w-[min(85vw,20rem)] bg-sidebar pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
+      <SheetPopup side="left" aria-label="Navigation" className="w-[min(92vw,22rem)] bg-sidebar pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
         <Sidebar drawer />
       </SheetPopup>
     </Sheet>

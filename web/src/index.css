@@ -35,6 +35,20 @@
   }
 }
 
+/* Phone text remains readable without changing the desktop's density. */
+@media (max-width: 767px) {
+  :root {
+    --text-2xs: 0.75rem;
+    --text-xs: 0.875rem;
+    --text-xs--line-height: 1.25rem;
+    --text-sm: 1rem;
+    --text-sm--line-height: 1.5rem;
+    --font-size-prompt: 1rem;
+    --font-size-code: 0.875rem;
+    --workspace-topbar-height: 56px;
+  }
+}
+
 @theme {
   --font-sans: "Hanken Grotesk Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   /* The brand's display face, for the wordmark and a few page titles, not for UI text. */

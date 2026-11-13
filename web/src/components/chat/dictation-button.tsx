@@ -15,14 +15,14 @@ function Elapsed() {
     return () => window.clearInterval(timer);
   }, []);
   return (
-    <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+    <span className="max-md:sr-only shrink-0 text-xs text-muted-foreground tabular-nums">
       {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, "0")}
     </span>
   );
 }
 
 const round =
-  "flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none [&_svg]:size-4";
+  "flex size-11 shrink-0 md:size-7 cursor-pointer items-center justify-center rounded-full text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none [&_svg]:size-4";
 
 /** Nothing where the browser can't recognize speech. */
 export function DictationButton({ dictation, shortcut }: { dictation: ReturnType<typeof useDictation>; shortcut: string }) {
@@ -42,13 +42,13 @@ export function DictationButton({ dictation, shortcut }: { dictation: ReturnType
     );
   const finishing = dictation.phase === "finishing";
   return (
-    <div className="flex h-8 min-w-0 items-center gap-1.5 rounded-full border border-border bg-background/60 px-0.5">
+    <div className="flex h-11 min-w-0 md:h-8 items-center gap-1.5 rounded-full border border-border bg-background/60 px-0.5">
       <button type="button" aria-label="Cancel voice input" onPointerDown={keepFocus} onMouseDown={keepFocus} onClick={dictation.cancel} className={round}>
         <XIcon />
       </button>
       <span aria-hidden className="size-1.5 shrink-0 animate-pulse rounded-full bg-primary motion-reduce:animate-none" />
       <Elapsed />
-      <span role="status" aria-live="off" className="max-w-48 min-w-0 truncate text-xs text-muted-foreground">
+      <span role="status" aria-live="off" className="max-md:sr-only max-w-48 min-w-0 truncate text-xs text-muted-foreground">
         {finishing ? "Transcribing" : dictation.heard || "Listening"}
       </span>
       <Tooltip>

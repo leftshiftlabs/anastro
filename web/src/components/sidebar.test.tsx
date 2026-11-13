@@ -3,6 +3,14 @@ import { expect, test, vi } from "vitest";
 import { useUi } from "@/lib/store";
 import { type Call, FakeEventSource, fakeApi, renderApp, signedIn, thread } from "@/test/fake-api";
 
+test("the mobile thread actions button opens its menu without opening the thread", async () => {
+  fakeApi({ ...signedIn, "GET /v1/threads": [thread({ title: "Review mobile layout" }).thread] });
+  const { router } = renderApp("/");
+  fireEvent.click(await screen.findByRole("button", { name: "Actions for Review mobile layout" }));
+  expect(await screen.findByRole("menuitem", { name: /Rename/ })).toBeInTheDocument();
+  expect(router.state.location.pathname).toBe("/");
+});
+
 test("switches orgs, and shows the current org's projects", async () => {
   fakeApi(signedIn);
   const { router } = renderApp("/");

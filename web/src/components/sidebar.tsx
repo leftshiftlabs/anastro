@@ -178,7 +178,7 @@ export function Sidebar({ drawer = false }: { drawer?: boolean }) {
       </div>
       {project && (
         <div className="px-2 pb-1">
-          <div className="flex h-8 items-center gap-2 rounded-md px-2 text-sm text-sidebar-muted-foreground focus-within:bg-sidebar-row-hover focus-within:text-sidebar-foreground focus-within:ring-1 focus-within:ring-inset focus-within:ring-ring/70 hover:bg-sidebar-row-hover">
+          <div className="flex h-8 max-md:h-11 items-center gap-2 rounded-md px-2 text-sm text-sidebar-muted-foreground focus-within:bg-sidebar-row-hover focus-within:text-sidebar-foreground focus-within:ring-1 focus-within:ring-inset focus-within:ring-ring/70 hover:bg-sidebar-row-hover">
             <SearchIcon className="size-4 shrink-0" />
             <input
               ref={search}
@@ -188,7 +188,7 @@ export function Sidebar({ drawer = false }: { drawer?: boolean }) {
               onKeyDown={(e) => e.key === "Escape" && setQuery("")}
               placeholder="Search"
               aria-label="Search threads"
-              className="min-w-0 flex-1 bg-transparent text-foreground outline-none placeholder:text-sidebar-muted-foreground [&::-webkit-search-cancel-button]:hidden"
+              className="min-w-0 max-md:h-11 flex-1 bg-transparent text-foreground outline-none placeholder:text-sidebar-muted-foreground [&::-webkit-search-cancel-button]:hidden"
             />
             {query && (
               <Button
@@ -211,7 +211,7 @@ export function Sidebar({ drawer = false }: { drawer?: boolean }) {
           <SearchResults project={project} query={query.trim()} onClose={() => setQuery("")} />
         ) : (
           <>
-            <div className="relative flex h-7 items-center justify-between px-2.5 text-xs font-medium text-sidebar-muted-foreground">
+            <div className="relative flex h-7 max-md:h-11 items-center justify-between px-2.5 text-xs font-medium text-sidebar-muted-foreground">
               <span>Projects</span>
               {org && <NewProject />}
             </div>
@@ -229,13 +229,13 @@ export function Sidebar({ drawer = false }: { drawer?: boolean }) {
       </nav>
       <div className="space-y-0.5 border-t px-2 py-2">
         <UndoNotice />
-        <Link to="/machines" className={cn(row, "h-8 text-sidebar-muted-foreground hover:text-foreground")} activeProps={{ className: "bg-sidebar-row-active text-foreground" }}>
+        <Link to="/machines" className={cn(row, "h-8 max-md:h-11 text-sidebar-muted-foreground hover:text-foreground")} activeProps={{ className: "bg-sidebar-row-active text-foreground" }}>
           <HexagonIcon className="size-4 text-machine" /> Machines
         </Link>
-        <Link to="/fleet" className={cn(row, "h-8 text-sidebar-muted-foreground hover:text-foreground")} activeProps={{ className: "bg-sidebar-row-active text-foreground" }}>
+        <Link to="/fleet" className={cn(row, "h-8 max-md:h-11 text-sidebar-muted-foreground hover:text-foreground")} activeProps={{ className: "bg-sidebar-row-active text-foreground" }}>
           <ServerIcon className="size-4" /> Fleet
         </Link>
-        <Link to="/settings" className={cn(row, "h-8 text-sidebar-muted-foreground hover:text-foreground")} activeProps={{ className: "bg-sidebar-row-active text-foreground" }}>
+        <Link to="/settings" className={cn(row, "h-8 max-md:h-11 text-sidebar-muted-foreground hover:text-foreground")} activeProps={{ className: "bg-sidebar-row-active text-foreground" }}>
           <SettingsIcon className="size-4" /> Settings
         </Link>
         <div className="px-2.5 pt-2">
@@ -324,7 +324,7 @@ function ProjectFolder({ project, open }: { project: Project; open: boolean }) {
     <li className="list-none">
       <div className="group/project-folder relative">
         {renaming !== null ? (
-          <div className={cn(row, "h-8")}>
+          <div className={cn(row, "h-8 max-md:h-11")}>
             <FolderIcon className="ms-6 size-4 shrink-0 text-sidebar-muted-foreground" />
             <input
               autoFocus
@@ -343,7 +343,7 @@ function ProjectFolder({ project, open }: { project: Project; open: boolean }) {
           <Link
             to="/projects/$projectId"
             params={{ projectId: project.id }}
-            className={cn(row, "group h-8 pe-14")}
+            className={cn(row, "group h-8 pe-14 max-md:h-11 max-md:pe-24")}
             onDoubleClick={() => setRenaming(project.name)}
           >
             <ChevronRightIcon
@@ -354,7 +354,7 @@ function ProjectFolder({ project, open }: { project: Project; open: boolean }) {
           </Link>
         )}
         {renaming === null && (
-          <span className="absolute inset-y-0 right-1 flex items-center gap-0.5 opacity-0 focus-within:opacity-100 group-hover/project-folder:opacity-100 pointer-coarse:opacity-100">
+          <span className="absolute inset-y-0 right-1 flex items-center gap-0.5 opacity-0 max-md:opacity-100 focus-within:opacity-100 group-hover/project-folder:opacity-100 pointer-coarse:opacity-100">
             <Tooltip>
               <TooltipTrigger
                 render={
@@ -844,7 +844,7 @@ function ThreadRow(p: RowProps) {
                 // Room for the actions on hover, so the title truncates before them.
                 style={{ "--row-actions": `${(p.draft ? 4 : 3) * 1.5 + 0.75}rem` } as CSSProperties}
                 className={cn(
-                  "flex h-9 w-full items-center gap-2 rounded-md ps-9 pe-2.5 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring group-hover/sidebar-row:pe-(--row-actions) group-has-[:focus-visible]/sidebar-row:pe-(--row-actions)",
+                  "flex h-9 max-md:min-h-11 max-md:pe-12 w-full items-center gap-2 rounded-md ps-9 pe-2.5 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:group-hover/sidebar-row:pe-(--row-actions) md:group-has-[:focus-visible]/sidebar-row:pe-(--row-actions)",
                   snoozing && "pe-(--row-actions)",
                   p.active && "bg-sidebar-row-active",
                   p.selected && "bg-sidebar-row-selected ring-1 ring-inset ring-primary/40",
@@ -895,7 +895,7 @@ function ThreadRow(p: RowProps) {
       {p.renaming === null && (
         <span
           className={cn(
-            "pointer-events-none absolute inset-y-0 right-1.5 flex items-center opacity-0 has-[:focus-visible]:pointer-events-auto has-[:focus-visible]:opacity-100 group-hover/sidebar-row:pointer-events-auto group-hover/sidebar-row:opacity-100",
+            "pointer-events-none absolute inset-y-0 right-1.5 hidden items-center opacity-0 has-[:focus-visible]:pointer-events-auto has-[:focus-visible]:opacity-100 group-hover/sidebar-row:pointer-events-auto group-hover/sidebar-row:opacity-100 md:flex",
             snoozing && "pointer-events-auto opacity-100",
           )}
         >
@@ -931,6 +931,16 @@ function ThreadRow(p: RowProps) {
           )}
         </span>
       )}
+      {p.renaming === null && <Button
+        variant="ghost-muted"
+        size="icon-sm"
+        className="absolute top-0 right-0 md:hidden"
+        aria-label={`Actions for ${title}`}
+        onClick={(event) => {
+          const rect = event.currentTarget.getBoundingClientRect();
+          p.onContextMenu(rect.right, rect.bottom);
+        }}
+      ><EllipsisIcon /></Button>}
     </li>
   );
 }
@@ -1073,7 +1083,7 @@ function OrgMenu() {
           <button
             type="button"
             aria-label={`Org: ${org?.name ?? "none"}`}
-            className="flex h-7 min-w-0 flex-1 items-center gap-1 rounded-(--control-radius) px-1.5 text-start text-sm font-semibold outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex h-7 max-md:h-11 min-w-0 flex-1 items-center gap-1 rounded-(--control-radius) px-1.5 text-start text-sm font-semibold outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-ring"
           />
         }
       >

@@ -69,7 +69,7 @@ export function TraitsPicker({
                 <button
                   type="button"
                   aria-label={label}
-                  className="flex h-7 max-w-48 min-w-0 shrink items-center gap-1.5 rounded-(--control-radius) px-2 text-sm whitespace-nowrap text-muted-foreground hover:bg-accent hover:text-foreground data-popup-open:bg-accent data-popup-open:text-foreground"
+                  className="flex h-11 max-w-48 min-w-11 shrink-0 items-center md:h-7 md:min-w-0 md:shrink gap-1.5 rounded-(--control-radius) px-2 text-sm whitespace-nowrap text-muted-foreground hover:bg-accent hover:text-foreground data-popup-open:bg-accent data-popup-open:text-foreground"
                 />
               }
             />

@@ -727,7 +727,7 @@ function TurnFoldRow({ fold, expanded, onToggle }: { fold: TurnFold; expanded: b
         type="button"
         aria-expanded={expanded}
         onClick={onToggle}
-        className="flex cursor-pointer items-center gap-1 rounded-md px-1 text-sm leading-relaxed text-muted-foreground tabular-nums transition-colors select-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:outline-none focus-visible:ring-inset"
+        className="flex max-md:min-h-11 cursor-pointer items-center gap-1 rounded-md px-1 text-sm leading-relaxed text-muted-foreground tabular-nums transition-colors select-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:outline-none focus-visible:ring-inset"
       >
         <span>{fold.label}</span>
         <Chevron className="size-3.5" />
@@ -914,7 +914,7 @@ function LiveWorkRow({ entries, expanded, onToggle }: { entries: WorkEntry[]; ex
       aria-label={bad ? `${line ? `${line} ` : ""}${label}, tool call failed` : undefined}
       onClick={onToggle}
       className={cn(
-        "group/live-work flex w-full max-w-full cursor-pointer rounded-md text-left focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:outline-none focus-visible:ring-inset",
+        "group/live-work flex max-md:min-h-11 w-full max-w-full cursor-pointer rounded-md text-left focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:outline-none focus-visible:ring-inset",
         line ? "flex-col items-start" : "min-h-6 items-center",
       )}
     >
