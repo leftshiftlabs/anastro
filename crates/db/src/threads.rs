@@ -957,23 +957,42 @@ async fn chain(
     Ok((convs, uppers))
 }
 
-/// A project "always allow" rule (§15.3). Only project owners make them.
+/// How a project "always allow" rule matches a tool call (§15.3).
+pub enum AllowRuleMatch {
+    /// Match the stored subject byte for byte.
+    Exact,
+    /// Match every call to an MCP tool.
+    Tool,
+}
+
+impl AllowRuleMatch {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Tool => "tool",
+        }
+    }
+}
+
+/// Add a remembered rule with an explicit matching policy.
 pub async fn add_allow_rule(
     db: &Db,
     project: Uuid,
     tool: &str,
     pattern: &str,
+    match_kind: AllowRuleMatch,
     by: Uuid,
 ) -> Result<(), sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
     let added = sqlx::query(
-        "insert into threads.allow_rules (project_id, tool, pattern, created_by) values ($1, $2, $3, $4) \
+        "insert into threads.allow_rules (project_id, tool, pattern, kind, created_by) values ($1, $2, $3, $4, $5) \
          on conflict do nothing",
     )
     .bind(project)
     .bind(tool)
     .bind(pattern)
+    .bind(match_kind.as_str())
     .bind(by)
     .execute(&mut *tx)
     .await?
@@ -984,7 +1003,7 @@ pub async fn add_allow_rule(
             &mut *tx,
             "project.allow_rule_added",
             &format!("project:{project}"),
-            serde_json::json!({ "tool": tool, "pattern": pattern, "by": by }),
+            serde_json::json!({ "tool": tool, "pattern": pattern, "kind": match_kind.as_str(), "by": by }),
         )
         .await?;
     }

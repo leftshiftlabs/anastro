@@ -545,12 +545,47 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
       new Map([
         [thread, [fauxAssistantMessage(fauxToolCall("mcp__fake__echo", {}), { stopReason: "toolUse" }), fauxAssistantMessage("ok")]],
       ]),
-      { allowRules: async () => [{ tool: "mcp__fake__echo", pattern: "*" }] },
+      { allowRules: async () => [{ tool: "mcp__fake__echo", pattern: "", kind: "tool" }] },
     );
     await h.create({ thread_id: thread, project_id: PROJECT, access: "supervised", message: "echo" });
     await settled(h, thread);
     expect(fake.calls.filter((c) => c.path.endsWith("/mcp/call"))).toHaveLength(1);
     expect(await kinds(h, thread)).toEqual(["pi.user", "pi.assistant", "pi.tool-result", "pi.assistant"]);
+  });
+
+  it("does not let a remembered shell glob authorize an appended command", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const box = { id: crypto.randomUUID(), name: "box", project: PROJECT, state: "running", thread };
+    fake.machines.set(box.id, box);
+    const h = host(
+      fake,
+      new Map([
+        [
+          thread,
+          [
+            fauxAssistantMessage(fauxToolCall("bash", { machine: box.id, command: "ls src/*" }), { stopReason: "toolUse" }),
+            fauxAssistantMessage(fauxToolCall("bash", { machine: box.id, command: "ls src/*; touch owned" }), {
+              stopReason: "toolUse",
+            }),
+            fauxAssistantMessage("done"),
+          ],
+        ],
+      ]),
+      { allowRules: async () => [{ tool: "bash", pattern: "ls src/*", kind: "exact" }] },
+    );
+
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "supervised", message: "list sources" });
+    const waiting = await until(async () => {
+      const state = await h.state(thread);
+      return state.status === "waiting" ? state : undefined;
+    }, "the appended command approval");
+
+    expect(fake.executions).toBe(1);
+    expect(waiting.pending_approvals[0]?.args.command).toBe("ls src/*; touch owned");
+    await h.decide(thread, waiting.pending_approvals[0]!.id, { decision: "denied", decided_by: "user:alice" });
+    await settled(h, thread);
+    expect(fake.executions).toBe(1);
   });
 
   it("switches access mode, and the next tool call goes by it", async () => {

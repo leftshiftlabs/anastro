@@ -40,13 +40,23 @@ export const ApprovalsDoc = defineDoc<ApprovalsState>({
   checkpointWhen: () => true,
 });
 
-export type AllowRule = { tool: string; pattern: string };
+/** Remembered rules are data, never shell-pattern syntax. */
+export type AllowRule = { tool: string; pattern: string; kind: "exact" | "tool" };
+type LegacyAllowRule = Omit<AllowRule, "kind"> & { kind?: AllowRule["kind"] };
 
-/** An exact command, or a prefix ending in `*` (§15.3: "always allow `pnpm test`"). */
-export function allowed(rules: readonly AllowRule[], tool: string, subject: string): boolean {
-  return rules.some(
-    (r) => r.tool === tool && (r.pattern.endsWith("*") ? subject.startsWith(r.pattern.slice(0, -1)) : subject === r.pattern),
-  );
+/** Old MCP rules used a bare `*` sentinel. Only MCP tools may safely retain that legacy meaning. */
+export function normalizeAllowRule(rule: LegacyAllowRule): AllowRule {
+  if (rule.kind !== undefined) return { ...rule, kind: rule.kind };
+  if (rule.tool.startsWith("mcp__") && rule.pattern === "*") return { ...rule, pattern: "", kind: "tool" };
+  return { ...rule, kind: "exact" };
+}
+
+/** Match the exact remembered command, or a typed rule for every call to one tool. */
+export function allowed(rules: readonly LegacyAllowRule[], tool: string, subject: string): boolean {
+  return rules.some((raw) => {
+    const r = normalizeAllowRule(raw);
+    return r.tool === tool && (r.kind === "tool" ? r.tool.startsWith("mcp__") : subject === r.pattern);
+  });
 }
 
 /**

@@ -1501,6 +1501,6 @@ async function readDoc<T>(storage: PostgresStorage, kind: string, conversationId
 }
 
 async function allowRules(sql: Sql, project: string): Promise<AllowRule[]> {
-  return [...(await sql<AllowRule[]>`select tool, pattern from threads.allow_rules where project_id = ${project}`)];
+  return [...(await sql<AllowRule[]>`select tool, pattern, kind from threads.allow_rules where project_id = ${project}`)];
 }
 

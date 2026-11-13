@@ -1766,9 +1766,14 @@ async fn decide_approval(
             .iter()
             .find(|a| a.id == approval_id)
             .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "that approval isn't pending"))?;
-        let (tool, pattern) = match (pending.tool.as_str(), pending.args.get("command")) {
-            ("bash", Some(serde_json::Value::String(c))) => ("bash", c.clone()),
-            (tool, _) if tool.starts_with("mcp__") => (tool, "*".to_owned()),
+        let (tool, pattern, match_kind) = match (pending.tool.as_str(), pending.args.get("command"))
+        {
+            ("bash", Some(serde_json::Value::String(c))) => {
+                ("bash", c.clone(), db_threads::AllowRuleMatch::Exact)
+            }
+            (tool, _) if tool.starts_with("mcp__") => {
+                (tool, String::new(), db_threads::AllowRuleMatch::Tool)
+            }
             _ => {
                 return Err(ApiError::new(
                     StatusCode::BAD_REQUEST,
@@ -1776,7 +1781,8 @@ async fn decide_approval(
                 ));
             }
         };
-        db_threads::add_allow_rule(db(&state)?, t.project_id, tool, &pattern, user).await?;
+        db_threads::add_allow_rule(db(&state)?, t.project_id, tool, &pattern, match_kind, user)
+            .await?;
     }
     let a = sidecar
         .client

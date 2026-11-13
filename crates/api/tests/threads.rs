@@ -664,8 +664,8 @@ async fn a_thread_token_acts_for_the_thread_and_no_further(pool: PgPool) {
     );
     // A thread can't do what only people do: approve its own actions, list devices, steer.
     api.fake.lock().unwrap().pending.push(json!({
-        "id": "a1", "call_id": "c1", "tool": "bash", "summary": "box$ pnpm test",
-        "args": { "machine": "box", "command": "pnpm test" }, "status": "pending", "requested_at": 1,
+        "id": "a1", "call_id": "c1", "tool": "bash", "summary": "box$ ls src/*",
+        "args": { "machine": "box", "command": "ls src/*" }, "status": "pending", "requested_at": 1,
     }));
     let decide = format!("/v1/threads/{id}/approvals/a1");
     let approve = json!({ "decision": "approve" });
@@ -720,7 +720,8 @@ async fn a_thread_token_acts_for_the_thread_and_no_further(pool: PgPool) {
     assert_eq!(decided["status"], "approved");
     assert_eq!(decided["decided_by"], format!("user:{bob_id}"));
     let (rules,): (i64,) = sqlx::query_as(
-        "select count(*) from threads.allow_rules where project_id = $1 and tool = 'bash' and pattern = 'pnpm test'",
+        "select count(*) from threads.allow_rules \
+         where project_id = $1 and tool = 'bash' and pattern = 'ls src/*' and kind = 'exact'",
     )
     .bind(p)
     .fetch_one(&pool)
@@ -742,7 +743,7 @@ async fn a_thread_token_acts_for_the_thread_and_no_further(pool: PgPool) {
         .await;
     assert_eq!(status, StatusCode::OK, "{decided}");
     let (rules,): (i64,) = sqlx::query_as(
-        "select count(*) from threads.allow_rules where project_id = $1 and tool = 'mcp__linear__create_issue' and pattern = '*'",
+        "select count(*) from threads.allow_rules where project_id = $1 and tool = 'mcp__linear__create_issue' and pattern = '' and kind = 'tool'",
     )
     .bind(p)
     .fetch_one(&pool)
