@@ -20,13 +20,16 @@
 //! asks for on resume, move and rollback.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use anastro_agent_proto::ExecRequest;
 use anastro_agent_proto::guest::{GuestEvent, GuestRequest};
 use anyhow::Context;
 use futures::future::BoxFuture;
+use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -108,41 +111,118 @@ pub fn duration(s: &str) -> Option<Duration> {
 /// missing.
 pub fn fingerprint(workspace: &Path, when: &[String]) -> String {
     let mut h = Sha256::new();
+    let workspace = open_workspace_dir(workspace).ok();
     for w in when {
         h.update((w.len() as u64).to_be_bytes());
         h.update(w.as_bytes());
-        match std::fs::read(workspace.join(w.trim_start_matches('/'))) {
-            Ok(b) => {
+        let contents = workspace
+            .as_ref()
+            .and_then(|workspace| open_workspace_file(workspace, w).and_then(read_fd).ok());
+        match contents {
+            Some(b) => {
                 h.update([1]);
                 h.update((b.len() as u64).to_be_bytes());
                 h.update(&b);
             }
-            Err(_) => h.update([0]),
+            None => h.update([0]),
         }
     }
     data_encoding::HEXLOWER.encode(&h.finalize())
 }
 
+fn open_workspace_dir(workspace: &Path) -> anyhow::Result<OwnedFd> {
+    let root = openat(
+        rustix::fs::CWD,
+        workspace,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )?;
+    Ok(root)
+}
+
+fn path_components(path: &str) -> anyhow::Result<Vec<std::ffi::OsString>> {
+    let mut out = Vec::new();
+    for component in Path::new(path).components() {
+        match component {
+            Component::Normal(c) => out.push(c.to_os_string()),
+            // Absolute paths are interpreted relative to the workspace as before.
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir | Component::Prefix(_) => {
+                anyhow::bail!("path escapes workspace")
+            }
+        }
+    }
+    anyhow::ensure!(!out.is_empty(), "empty workspace path");
+    Ok(out)
+}
+
+fn open_workspace_file(workspace: &OwnedFd, path: &str) -> anyhow::Result<OwnedFd> {
+    let components = path_components(path)?;
+    let mut dir = workspace.try_clone()?;
+    for component in &components[..components.len() - 1] {
+        dir = openat(
+            &dir,
+            component,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?;
+    }
+    Ok(openat(
+        &dir,
+        &components[components.len() - 1],
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )?)
+}
+
+fn read_fd(fd: OwnedFd) -> anyhow::Result<Vec<u8>> {
+    let mut file = std::fs::File::from(fd);
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 fn notes(workspace: &Path) -> BTreeMap<String, String> {
-    std::fs::read(workspace.join(NOTES))
+    open_workspace_dir(workspace)
+        .and_then(|workspace| open_workspace_file(&workspace, NOTES))
+        .and_then(read_fd)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
 
 fn save_notes(workspace: &Path, notes: &BTreeMap<String, String>) -> anyhow::Result<()> {
-    let path = workspace.join(NOTES);
-    let dir = path.parent().expect("a directory");
-    std::fs::create_dir_all(dir)?;
-    anyhow::ensure!(
-        dir.canonicalize()?.starts_with(workspace.canonicalize()?),
-        "{} leads outside the workspace",
-        dir.display()
-    );
-    let tmp = dir.join(".rebuilt.json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(notes)?)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    let root = open_workspace_dir(workspace)?;
+    match rustix::fs::mkdirat(&root, ".dwfs", Mode::RWXU) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let dwfs = openat(
+        &root,
+        ".dwfs",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )?;
+    let contents = serde_json::to_vec_pretty(notes)?;
+    let tmp_name = format!(".rebuilt.json.{}.tmp", uuid::Uuid::new_v4().simple());
+    let tmp = openat(
+        &dwfs,
+        tmp_name.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    let mut file = std::fs::File::from(tmp);
+    let result = file
+        .write_all(&contents)
+        .and_then(|()| file.sync_all())
+        .map_err(anyhow::Error::from)
+        .and_then(|()| {
+            renameat(&dwfs, tmp_name.as_str(), &dwfs, "rebuilt.json").map_err(anyhow::Error::from)
+        });
+    if result.is_err() {
+        let _ = rustix::fs::unlinkat(&dwfs, tmp_name.as_str(), AtFlags::empty());
+    }
+    result
 }
 
 /// What a command in the machine did.
@@ -373,6 +453,83 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn save_notes_rejects_a_symlinked_parent() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        symlink(&outside, ws.join(".dwfs")).unwrap();
+        let map = BTreeMap::from([("hook".to_owned(), "fingerprint".to_owned())]);
+        assert!(save_notes(&ws, &map).is_err());
+        assert!(!outside.join("rebuilt.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_notes_replaces_files_without_following_final_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::create_dir(ws.join(".dwfs")).unwrap();
+        let secret = outside.join("secret");
+        std::fs::write(&secret, "host secret").unwrap();
+
+        symlink(&secret, ws.join(".dwfs/.rebuilt.json.tmp")).unwrap();
+        symlink(&secret, ws.join(".dwfs/rebuilt.json")).unwrap();
+        let map = BTreeMap::from([("hook".to_owned(), "fingerprint".to_owned())]);
+        save_notes(&ws, &map).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "host secret");
+        assert!(ws.join(".dwfs/.rebuilt.json.tmp").is_symlink());
+        assert!(!ws.join(".dwfs/rebuilt.json").is_symlink());
+        assert_eq!(notes(&ws), map);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_treats_parent_and_final_symlinks_as_missing() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "host secret").unwrap();
+
+        let parent_path = "linked/secret".to_owned();
+        symlink(&outside, ws.join("linked")).unwrap();
+        let symlinked_parent = fingerprint(&ws, std::slice::from_ref(&parent_path));
+        std::fs::remove_file(ws.join("linked")).unwrap();
+        assert_eq!(
+            symlinked_parent,
+            fingerprint(&ws, std::slice::from_ref(&parent_path))
+        );
+
+        let final_path = "secret".to_owned();
+        symlink(outside.join("secret"), ws.join(&final_path)).unwrap();
+        let symlinked_file = fingerprint(&ws, std::slice::from_ref(&final_path));
+        std::fs::remove_file(ws.join(&final_path)).unwrap();
+        assert_eq!(
+            symlinked_file,
+            fingerprint(&ws, std::slice::from_ref(&final_path))
+        );
+
+        let traversal = "../outside/secret".to_owned();
+        let before = fingerprint(&ws, std::slice::from_ref(&traversal));
+        std::fs::write(outside.join("secret"), "changed host secret").unwrap();
+        assert_eq!(before, fingerprint(&ws, std::slice::from_ref(&traversal)));
+    }
 
     /// Records what it's asked to run; `fail` fails.
     #[derive(Default)]
