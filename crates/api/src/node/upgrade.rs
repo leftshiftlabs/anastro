@@ -104,7 +104,7 @@ async fn upgrade(
     tracing::info!(from = ?from, to = req.version, url = req.url, "upgrading");
     let written = async {
         fetch(&req.url, &version, &release, &trusted, &limits).await?;
-        write(layout, &release.path(), &disk, version.as_str()).await
+        write(layout, &release, &disk, version.as_str()).await
     }
     .await;
     let cleaned = release.cleanup();
@@ -212,12 +212,14 @@ fn parse_persisted_release_version(raw: &str) -> anyhow::Result<ReleaseVersion> 
 
 const PARTIAL_PREFIX: &str = ".anastro-download-";
 const PARTIAL_SUFFIX: &str = ".partial";
+const SYSUPDATE_RELEASE_SOURCE: &str = "/proc/self/fd/0";
 
 /// An opened release directory and its opened downloads parent. All mutation
 /// stays relative to these descriptors, even if their pathnames are replaced.
 struct ReleaseDirectory {
     downloads: OwnedFd,
     directory: OwnedFd,
+    #[cfg(test)]
     downloads_path: PathBuf,
     version: ReleaseVersion,
 }
@@ -247,11 +249,13 @@ impl ReleaseDirectory {
         Ok(Self {
             downloads,
             directory,
+            #[cfg(test)]
             downloads_path: downloads_path.to_owned(),
             version: version.clone(),
         })
     }
 
+    #[cfg(test)]
     fn path(&self) -> PathBuf {
         self.downloads_path.join(self.version.as_str())
     }
@@ -287,7 +291,7 @@ impl ReleaseDirectory {
             ) {
                 Ok(file) => {
                     let partial = PartialFile {
-                        directory: rustix::io::dup(&self.directory)?,
+                        directory: rustix::io::fcntl_dupfd_cloexec(&self.directory, 0)?,
                         name,
                         live: true,
                     };
@@ -508,7 +512,7 @@ fn remove_stale_partials(directory: &OwnedFd) -> anyhow::Result<()> {
 }
 
 fn sync_directory(directory: &OwnedFd) -> io::Result<()> {
-    std::fs::File::from(rustix::io::dup(directory)?).sync_all()
+    std::fs::File::from(rustix::io::fcntl_dupfd_cloexec(directory, 0)?).sync_all()
 }
 
 fn same_directory(left: &OwnedFd, right: &OwnedFd) -> anyhow::Result<()> {
@@ -1150,15 +1154,30 @@ mod release_security_tests {
 /// Write the checked release with systemd-sysupdate.
 async fn write(
     layout: &Layout,
-    release: &Path,
+    release: &ReleaseDirectory,
     disk: &Path,
     version: &str,
 ) -> Result<(), ApiError> {
     let dir = layout.run_dir.join("sysupdate.d");
-    write_transfers(&dir, release, disk).map_err(internal)?;
-    let out = Command::new(&layout.sysupdate)
-        .arg(format!("--definitions={}", dir.display()))
+    run_sysupdate(&layout.sysupdate, &dir, release, disk, version).await
+}
+
+async fn run_sysupdate(
+    sysupdate: &Path,
+    definitions: &Path,
+    release: &ReleaseDirectory,
+    disk: &Path,
+    version: &str,
+) -> Result<(), ApiError> {
+    // Keep the checked directory behind fd 0 in sysupdate. `Stdio` performs
+    // the child-only remapping across exec, while both the original and this
+    // duplicate remain close-on-exec in this multithreaded parent.
+    let inherited = rustix::io::fcntl_dupfd_cloexec(&release.directory, 0).map_err(internal)?;
+    write_transfers(definitions, Path::new(SYSUPDATE_RELEASE_SOURCE), disk).map_err(internal)?;
+    let out = Command::new(sysupdate)
+        .arg(format!("--definitions={}", definitions.display()))
         .args(["update", version])
+        .stdin(std::process::Stdio::from(inherited))
         .output()
         .await
         .map_err(|e| {
@@ -1229,8 +1248,9 @@ fn write_transfers(dir: &Path, release: &Path, disk: &Path) -> anyhow::Result<()
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
-    use std::os::unix::fs::symlink;
+    use std::io::{Read as _, Write as _};
+    use std::os::fd::AsFd as _;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use super::*;
 
@@ -1463,6 +1483,105 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(quarantined.join("nested/sentinel")).unwrap(),
             "keep"
+        );
+    }
+
+    #[test]
+    fn fake_sysupdate_child() {
+        let Some(definitions) = std::env::var_os("ANASTRO_FAKE_SYSUPDATE_DEFINITIONS") else {
+            return;
+        };
+        let definitions = PathBuf::from(definitions);
+        for transfer in ["10-uki.transfer", "15-verity.transfer", "20-store.transfer"] {
+            let text = std::fs::read_to_string(definitions.join(transfer)).unwrap();
+            assert!(text.contains(&format!(
+                "[Source]\nType=regular-file\nPath={SYSUPDATE_RELEASE_SOURCE}\n"
+            )));
+        }
+
+        let stdin = std::io::stdin();
+        let flags = rustix::io::fcntl_getfd(&stdin).unwrap();
+        assert!(!flags.contains(rustix::io::FdFlags::CLOEXEC));
+        for name in [
+            format!("anastro_{}.efi", version().as_str()),
+            artifact(&version(), "store"),
+            artifact(&version(), "verity"),
+        ] {
+            let fd = rustix::fs::openat(
+                stdin.as_fd(),
+                name,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap();
+            let mut bytes = Vec::new();
+            std::fs::File::from(fd).read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"release");
+        }
+        std::fs::write(definitions.join("observed"), b"verified release").unwrap();
+    }
+
+    #[tokio::test]
+    async fn sysupdate_reads_the_pinned_directory_after_a_path_swap() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp_root(&temp);
+        let downloads = root.join("downloads");
+        let moved = root.join("moved-downloads");
+        let release = ReleaseDirectory::create(&downloads, &version()).unwrap();
+        write_artifacts(&release);
+        assert!(
+            rustix::io::fcntl_getfd(&release.directory)
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
+
+        std::fs::rename(&downloads, &moved).unwrap();
+        let replacement = downloads.join(version().as_str());
+        std::fs::create_dir_all(&replacement).unwrap();
+        for name in [
+            format!("anastro_{}.efi", version().as_str()),
+            artifact(&version(), "store"),
+            artifact(&version(), "verity"),
+        ] {
+            std::fs::write(replacement.join(name), b"unverified replacement").unwrap();
+        }
+
+        let helper = root.join("test-helper");
+        symlink(std::env::current_exe().unwrap(), &helper).unwrap();
+        let sysupdate = root.join("fake-sysupdate");
+        std::fs::write(
+            &sysupdate,
+            "#!/bin/sh\n\
+             set -eu\n\
+             test \"$2\" = update\n\
+             export ANASTRO_FAKE_SYSUPDATE_DEFINITIONS=\"${1#--definitions=}\"\n\
+             exec \"$(dirname \"$0\")/test-helper\" --exact \
+             node::upgrade::tests::fake_sysupdate_child --nocapture\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&sysupdate, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let definitions = root.join("run/sysupdate.d");
+
+        run_sysupdate(
+            &sysupdate,
+            &definitions,
+            &release,
+            Path::new("/dev/fake-disk"),
+            version().as_str(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(definitions.join("observed")).unwrap(),
+            "verified release"
+        );
+        assert!(
+            rustix::io::fcntl_getfd(&release.directory)
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC)
         );
     }
 }
