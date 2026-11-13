@@ -10,7 +10,7 @@ import { Or, StandaloneHeader, StandalonePage } from "@/components/standalone";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
-import { sensitiveStateLease } from "@/lib/account-generation";
+import { sensitiveStateLease, sensitiveStateLeaseIsCurrent } from "@/lib/account-generation";
 import { clearSensitiveAccountState } from "@/lib/account-storage";
 import { providerLabel, signInWithPasskey, startOidc } from "@/lib/auth";
 import { browserName } from "@/lib/browser";
@@ -152,15 +152,41 @@ export function SignInFinish() {
 
 /** A code this page shows, for a signed-in device to approve. */
 function DeviceCode({ onSignedIn }: { onSignedIn(): void }) {
+  const live = useRef(false);
+  const createRequest = useRef<AbortController | undefined>(undefined);
+  useEffect(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+      // StrictMode immediately remounts this effect. Let that replay keep the
+      // one creation request, but abort it after a real unmount.
+      queueMicrotask(() => {
+        if (!live.current) createRequest.current?.abort();
+      });
+    };
+  }, []);
+
   const [pending, setPending] = useState<{ login: WebLogin; lease: number }>();
   const [expired, setExpired] = useState(false);
   const start = useMutation({
     mutationFn: async () => {
       const lease = sensitiveStateLease();
-      const login = await callWithSensitiveStateLease(lease, () => api.POST("/v1/auth/web-logins", { body: { name: browserName() } }));
+      if (!live.current || !sensitiveStateLeaseIsCurrent(lease)) throw new AccountChangedError();
+      const controller = new AbortController();
+      createRequest.current = controller;
+      let login: WebLogin;
+      try {
+        login = await callWithSensitiveStateLease(lease, () =>
+          api.POST("/v1/auth/web-logins", { body: { name: browserName() }, signal: controller.signal }),
+        );
+      } finally {
+        if (createRequest.current === controller) createRequest.current = undefined;
+      }
+      if (!live.current || !sensitiveStateLeaseIsCurrent(lease)) throw new AccountChangedError();
       return { login, lease };
     },
     onSuccess: (value) => {
+      if (!live.current || !sensitiveStateLeaseIsCurrent(value.lease)) return;
       setExpired(false);
       setPending(value);
     },
@@ -180,26 +206,51 @@ function DeviceCode({ onSignedIn }: { onSignedIn(): void }) {
     if (!pending) return;
     const { login, lease } = pending;
     let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let resolveSleep: (() => void) | undefined;
+    let request: AbortController | undefined;
+    const current = () => live.current && !stopped && sensitiveStateLeaseIsCurrent(lease);
+    const wake = () => {
+      if (timer !== undefined) clearTimeout(timer);
+      timer = undefined;
+      const resolve = resolveSleep;
+      resolveSleep = undefined;
+      resolve?.();
+    };
+    const sleep = () =>
+      new Promise<void>((resolve) => {
+        resolveSleep = resolve;
+        timer = setTimeout(wake, POLL_MS);
+      });
     const poll = async () => {
-      while (!stopped) {
+      while (current()) {
         try {
-          await waitWithSensitiveStateLease(
-            lease,
-            new Promise((resolve) => setTimeout(resolve, POLL_MS)),
-          );
-          if (stopped) return;
-          const { status } = await callWithSensitiveStateLease(lease, () =>
-            api.POST("/v1/auth/web-logins/complete", { body: { secret: login.secret } }),
-          );
+          if (!current()) return;
+          await waitWithSensitiveStateLease(lease, sleep());
+          if (!current()) return;
+          const controller = new AbortController();
+          request = controller;
+          let status: "pending" | "signed_in" | "expired";
+          try {
+            ({ status } = await callWithSensitiveStateLease(lease, () =>
+              api.POST("/v1/auth/web-logins/complete", { body: { secret: login.secret }, signal: controller.signal }),
+            ));
+          } finally {
+            if (request === controller) request = undefined;
+          }
+          if (!current()) return;
           if (status === "signed_in") {
+            if (!current()) return;
             done.current();
             return;
           }
           if (status === "expired") {
+            if (!current()) return;
             setExpired(true);
             return;
           }
         } catch (error) {
+          if (!current()) return;
           if (error instanceof AccountChangedError) return;
           // apid restarting: keep polling until the code expires.
         }
@@ -208,6 +259,8 @@ function DeviceCode({ onSignedIn }: { onSignedIn(): void }) {
     void poll();
     return () => {
       stopped = true;
+      request?.abort();
+      wake();
     };
   }, [pending]);
 

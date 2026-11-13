@@ -1,13 +1,66 @@
+import type { QueryClient } from "@tanstack/react-query";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import { invalidateSensitiveStateLeases } from "@/lib/account-generation";
 import { ACCOUNT_CHANGE_SIGNAL_KEY, accountStorageKey, activateAccountStorage } from "@/lib/account-storage";
 import { useDrafts } from "@/lib/drafts";
 import { useUi } from "@/lib/store";
-import { fakeApi, me, problem, renderApp, signedIn } from "@/test/fake-api";
+import { type Call, fakeApi, me, problem, renderApp, signedIn } from "@/test/fake-api";
 import { browserName } from "./sign-in";
 
 afterEach(() => vi.useRealTimers());
+
+const preservedQuery = ["preserved-after-web-login-unmount"] as const;
+
+function expectSignedInEffectsBlocked(queryClient: QueryClient) {
+  useUi.getState().setDraft("new-account-thread", "keep this draft");
+  queryClient.setQueryData(preservedQuery, "keep this query");
+  const accountSignal = localStorage.getItem(ACCOUNT_CHANGE_SIGNAL_KEY);
+  return () => {
+    expect(useUi.getState().drafts).toEqual({ "new-account-thread": "keep this draft" });
+    expect(queryClient.getQueryData(preservedQuery)).toBe("keep this query");
+    expect(localStorage.getItem(ACCOUNT_CHANGE_SIGNAL_KEY)).toBe(accountSignal);
+  };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+function delayedJsonResponse(body: unknown) {
+  const gate = deferred<void>();
+  const response = new Response(null, { headers: { "content-type": "application/json" } });
+  const text = vi.fn(async () => {
+    await gate.promise;
+    return JSON.stringify(body);
+  });
+  Object.defineProperty(response, "text", { value: text });
+  return { response, text, release: () => gate.resolve(undefined) };
+}
+
+function delayNextWebLoginCompletion() {
+  const gate = deferred<void>();
+  const fetch = vi.mocked(globalThis.fetch);
+  const original = fetch.getMockImplementation()!;
+  let request: Request | undefined;
+  fetch.mockImplementation((input, init) => {
+    const response = original(input, init);
+    const candidate = input as Request;
+    if (!request && new URL(candidate.url).pathname === "/v1/auth/web-logins/complete") {
+      request = candidate;
+      return gate.promise.then(() => response);
+    }
+    return response;
+  });
+  return {
+    request: () => request,
+    release: () => gate.resolve(undefined),
+  };
+}
 
 test("signs in with a code a device approves", async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
@@ -18,7 +71,7 @@ test("signs in with a code a device approves", async () => {
     "POST /v1/auth/web-logins": { secret: "anastro_wl_s", code: "KQ7-4MZ", expires_at: "2030-01-01T00:00:00Z" },
     "POST /v1/auth/web-logins/complete": () => ({ status: approved ? "signed_in" : "pending" }),
   });
-  const { router } = renderApp("/");
+  const { router, unmount } = renderApp("/");
   expect(await screen.findByTestId("login-code")).toHaveTextContent("KQ7-4MZ");
   expect(screen.getByText("anastroctl account session approve KQ7-4MZ")).toBeInTheDocument();
   expect(router.state.location.pathname).toBe("/sign-in");
@@ -34,6 +87,9 @@ test("signs in with a code a device approves", async () => {
   expect(localStorage.getItem(ACCOUNT_CHANGE_SIGNAL_KEY)).not.toBe(before);
   expect(await screen.findByRole("button", { name: /Sign out/ })).toBeInTheDocument();
   expect(api.find("POST", "/v1/auth/web-logins")).toHaveLength(1);
+  unmount();
+  await act(() => vi.advanceTimersByTimeAsync(10_000));
+  expect(api.find("POST", "/v1/auth/web-logins/complete")).toHaveLength(2);
 });
 
 test("offers a new code when one expires", async () => {
@@ -66,6 +122,140 @@ test("stops polling a web login after sensitive state changes", async () => {
   await act(() => vi.advanceTimersByTimeAsync(2_100));
 
   expect(api.find("POST", "/v1/auth/web-logins/complete")).toHaveLength(0);
+});
+
+test("unmount before a web-login request cancels its timer and preserves state", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/auth/whoami": { kind: "anonymous" },
+    "POST /v1/auth/web-logins": { secret: "unmounted-secret", code: "KQ7-4MZ", expires_at: "2030-01-01T00:00:00Z" },
+    "POST /v1/auth/web-logins/complete": { status: "signed_in" },
+  });
+  const view = renderApp("/sign-in");
+  await screen.findByTestId("login-code");
+  const expectPreserved = expectSignedInEffectsBlocked(view.queryClient);
+
+  view.unmount();
+  await act(() => vi.advanceTimersByTimeAsync(10_000));
+
+  expect(api.find("POST", "/v1/auth/web-logins/complete")).toHaveLength(0);
+  expect(view.router.state.location.pathname).toBe("/sign-in");
+  expectPreserved();
+});
+
+test("unmount during an abort-ignored web-login request blocks its late response", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/auth/whoami": { kind: "anonymous" },
+    "POST /v1/auth/web-logins": { secret: "in-flight-secret", code: "KQ7-4MZ", expires_at: "2030-01-01T00:00:00Z" },
+    "POST /v1/auth/web-logins/complete": { status: "signed_in" },
+  });
+  const delayed = delayNextWebLoginCompletion();
+  const view = renderApp("/sign-in");
+  await screen.findByTestId("login-code");
+  await act(() => vi.advanceTimersByTimeAsync(2_100));
+  await waitFor(() => expect(api.find("POST", "/v1/auth/web-logins/complete")).toHaveLength(1));
+  const expectPreserved = expectSignedInEffectsBlocked(view.queryClient);
+
+  view.unmount();
+  expect(delayed.request()?.signal.aborted).toBe(true);
+  delayed.release();
+  await act(() => vi.advanceTimersByTimeAsync(0));
+
+  expect(view.router.state.location.pathname).toBe("/sign-in");
+  expectPreserved();
+});
+
+test("unmount between a web-login response and commit blocks signed-in effects", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const delayed = delayedJsonResponse({ status: "signed_in" });
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/auth/whoami": { kind: "anonymous" },
+    "POST /v1/auth/web-logins": { secret: "parsing-secret", code: "KQ7-4MZ", expires_at: "2030-01-01T00:00:00Z" },
+    "POST /v1/auth/web-logins/complete": delayed.response,
+  });
+  const view = renderApp("/sign-in");
+  await screen.findByTestId("login-code");
+  await act(() => vi.advanceTimersByTimeAsync(2_100));
+  await waitFor(() => expect(delayed.text).toHaveBeenCalledTimes(1));
+  const request = vi.mocked(globalThis.fetch).mock.calls
+    .map(([input]) => input as Request)
+    .find((candidate) => new URL(candidate.url).pathname === "/v1/auth/web-logins/complete");
+  const expectPreserved = expectSignedInEffectsBlocked(view.queryClient);
+
+  view.unmount();
+  expect(request?.signal.aborted).toBe(true);
+  delayed.release();
+  await act(() => vi.advanceTimersByTimeAsync(0));
+
+  expect(api.find("POST", "/v1/auth/web-logins/complete")).toHaveLength(1);
+  expect(view.router.state.location.pathname).toBe("/sign-in");
+  expectPreserved();
+});
+
+test("unmount during retry sleep prevents another web-login request", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/auth/whoami": { kind: "anonymous" },
+    "POST /v1/auth/web-logins": { secret: "retry-secret", code: "KQ7-4MZ", expires_at: "2030-01-01T00:00:00Z" },
+    "POST /v1/auth/web-logins/complete": () => problem(503, "restarting"),
+  });
+  const view = renderApp("/sign-in");
+  await screen.findByTestId("login-code");
+  await act(() => vi.advanceTimersByTimeAsync(2_100));
+  await waitFor(() => expect(api.find("POST", "/v1/auth/web-logins/complete")).toHaveLength(1));
+  const expectPreserved = expectSignedInEffectsBlocked(view.queryClient);
+
+  view.unmount();
+  await act(() => vi.advanceTimersByTimeAsync(10_000));
+
+  expect(api.find("POST", "/v1/auth/web-logins/complete")).toHaveLength(1);
+  expect(view.router.state.location.pathname).toBe("/sign-in");
+  expectPreserved();
+});
+
+test("StrictMode polls once per mount and a stale mount cannot commit", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const stale = delayedJsonResponse({ status: "signed_in" });
+  let starts = 0;
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/auth/whoami": { kind: "anonymous" },
+    "POST /v1/auth/web-logins": () => {
+      starts++;
+      return { secret: `secret-${starts}`, code: `CODE-${starts}`, expires_at: "2030-01-01T00:00:00Z" };
+    },
+    "POST /v1/auth/web-logins/complete": (call: Call) =>
+      (call.body as { secret: string }).secret === "secret-1" ? stale.response : { status: "pending" },
+  });
+  const first = renderApp("/sign-in", true);
+  expect(await screen.findByTestId("login-code")).toHaveTextContent("CODE-1");
+  expect(api.find("POST", "/v1/auth/web-logins")).toHaveLength(1);
+  await act(() => vi.advanceTimersByTimeAsync(2_100));
+  await waitFor(() => expect(stale.text).toHaveBeenCalledTimes(1));
+
+  first.unmount();
+  const second = renderApp("/sign-in", true);
+  expect(await screen.findByTestId("login-code")).toHaveTextContent("CODE-2");
+  expect(api.find("POST", "/v1/auth/web-logins")).toHaveLength(2);
+  const expectPreserved = expectSignedInEffectsBlocked(second.queryClient);
+
+  stale.release();
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  expect(first.router.state.location.pathname).toBe("/sign-in");
+  expect(second.router.state.location.pathname).toBe("/sign-in");
+  expectPreserved();
+
+  await act(() => vi.advanceTimersByTimeAsync(2_100));
+  expect(api.find("POST", "/v1/auth/web-logins/complete").map((call) => call.body)).toEqual([
+    { secret: "secret-1" },
+    { secret: "secret-2" },
+  ]);
+  second.unmount();
 });
 
 test("a session that ends sends you back to sign in", async () => {

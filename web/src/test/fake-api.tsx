@@ -2,6 +2,7 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider, createMemoryHistory } from "@tanstack/react-router";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { StrictMode } from "react";
 import { vi } from "vitest";
 import type { Machine, Org, Project, ThreadDetail } from "@/api/types";
 import { createApp } from "@/router";
@@ -82,14 +83,15 @@ export class FakeEventSource {
   }
 }
 
-export function renderApp(path: string) {
+export function renderApp(path: string, strict = false) {
   const history = createMemoryHistory({ initialEntries: [path] });
   const { queryClient, router } = createApp(history);
-  const view = render(
+  const app = (
     <QueryClientProvider client={queryClient}>
       <RouterProvider router={router} />
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
+  const view = render(strict ? <StrictMode>{app}</StrictMode> : app);
   return { ...view, router, queryClient };
 }
 
