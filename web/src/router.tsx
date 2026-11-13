@@ -7,10 +7,12 @@ import {
   Outlet,
   redirect,
   useNavigate,
+  useRouter,
 } from "@tanstack/react-router";
 import { ApiError, isStepUp } from "./api/client";
 import { projectsQuery, whoamiQuery } from "./api/queries";
 import { Shell } from "./components/shell";
+import { StandaloneHeader, StandalonePage } from "./components/standalone";
 import { useStepUp } from "./components/step-up";
 import { Rows } from "./components/ui/skeleton";
 import { Home, NewThread, NewThreadLink } from "./routes/home";
@@ -188,15 +190,18 @@ function Loading() {
   );
 }
 
-function Failed({ error, reset }: { error: unknown; reset(): void }) {
+function Failed({ error }: { error: unknown }) {
+  const router = useRouter();
   return (
-    <div className="space-y-2 p-6" role="alert">
-      <p className="font-medium">Something went wrong</p>
-      <pre className="text-xs whitespace-pre-wrap text-muted-foreground">{error instanceof Error ? error.message : String(error)}</pre>
-      <button type="button" className="text-primary" onClick={reset}>
-        Try again
-      </button>
-    </div>
+    <StandalonePage>
+      <div className="space-y-4" role="alert">
+        <StandaloneHeader title="Couldn't load Anastro" />
+        <pre className="text-xs whitespace-pre-wrap break-words text-muted-foreground">{error instanceof Error ? error.message : String(error)}</pre>
+        <button type="button" className="min-h-11 text-primary" onClick={() => void router.invalidate()}>
+          Try again
+        </button>
+      </div>
+    </StandalonePage>
   );
 }
 

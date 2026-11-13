@@ -223,6 +223,7 @@
       const signedOut = (message) =>
         /no such file|reading .*config\.toml|isn't signed in|doesn't know this device|not enrolled|no `current` context|no context/i.test(message);
 
+      let openingSince;
       async function poll() {
         let s;
         try {
@@ -231,6 +232,7 @@
           return setTimeout(poll, 500);
         }
         const at = s.context ?? "the cluster";
+        openingSince = s.state === "ready" ? (openingSince ?? Date.now()) : undefined;
         // A phone with no key of its own yet: what the app is, and how to sign in.
         const welcome = s.mobile && !s.signed_in && !s.sign_in && s.state === "failed";
         document.body.classList.toggle("welcome", welcome);
@@ -265,7 +267,8 @@
         } else {
           $("title").textContent = s.state === "ready" ? "Opening…" : "Connecting…";
           $("detail").textContent = s.state === "ready" ? `as ${s.user}` : `to ${at}, over iroh`;
-          $("error").hidden = $("hint").hidden = $("retry").hidden = $("signin").hidden = $("rescan").hidden = true;
+          $("error").hidden = $("hint").hidden = $("signin").hidden = $("rescan").hidden = true;
+          $("retry").hidden = openingSince === undefined || Date.now() - openingSince < 5000;
         }
         setTimeout(poll, s.state === "failed" ? 2000 : 400);
       }
@@ -326,6 +329,7 @@
       $("scan-settings").addEventListener("click", () => scanner("open_app_settings"));
 
       $("retry").addEventListener("click", () => {
+        openingSince = undefined;
         $("retry").hidden = true;
         invoke("retry");
       });

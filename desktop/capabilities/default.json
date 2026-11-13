@@ -10,6 +10,7 @@
     "allow-status",
     "allow-retry",
     "allow-sign-in",
-    "allow-cancel-sign-in"
+    "allow-cancel-sign-in",
+    "allow-set-background"
   ]
 }

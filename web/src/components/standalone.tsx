@@ -5,7 +5,7 @@ import { Mark } from "@/components/mark";
 
 export function StandalonePage({ children }: { children: ReactNode }) {
   return (
-    <div className="flex h-dvh items-center-safe justify-center overflow-y-auto bg-background px-4 pt-[max(2.5rem,env(safe-area-inset-top))] pb-[max(2.5rem,env(safe-area-inset-bottom))] text-foreground sm:px-6">
+    <div className="flex h-dvh items-center-safe justify-center overflow-y-auto bg-background pr-[max(1rem,env(safe-area-inset-right))] pl-[max(1rem,env(safe-area-inset-left))] pt-[max(2.5rem,env(safe-area-inset-top))] pb-[max(2.5rem,env(safe-area-inset-bottom))] text-foreground sm:pr-[max(1.5rem,env(safe-area-inset-right))] sm:pl-[max(1.5rem,env(safe-area-inset-left))]">
       <section className="dialog-glass w-full max-w-md rounded-2xl border p-6 text-sm">{children}</section>
     </div>
   );

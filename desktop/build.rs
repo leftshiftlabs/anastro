@@ -7,6 +7,7 @@ fn main() {
         "take_link",
         "notify",
         "set_waiting",
+        "set_background",
         "sign_in",
         "cancel_sign_in",
     ];

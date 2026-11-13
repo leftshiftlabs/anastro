@@ -12,6 +12,8 @@ mod keychain;
 mod launch_url;
 #[cfg(desktop)]
 mod notify;
+#[cfg(target_os = "ios")]
+mod safe_area;
 #[cfg(desktop)]
 mod tray;
 
@@ -60,6 +62,7 @@ pub fn run() {
             take_link,
             notify,
             set_waiting,
+            set_background,
             sign_in,
             cancel_sign_in
         ])
@@ -76,6 +79,14 @@ pub fn run() {
         // Clicking the Dock icon with the window closed.
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => show_window(app),
+        #[cfg(mobile)]
+        RunEvent::WindowEvent {
+            label,
+            event: WindowEvent::Resumed,
+            ..
+        } if label == "main" => {
+            tauri::async_runtime::spawn(cluster(app).resume(app.clone()));
+        }
         RunEvent::WindowEvent {
             label,
             event: WindowEvent::CloseRequested { api, .. },
@@ -108,14 +119,16 @@ fn setup(app: &AppHandle) -> anyhow::Result<()> {
             .filter(|s| !s.is_empty())
     });
     let cluster = tauri::async_runtime::block_on(Cluster::bind(client_file, context))?;
-    // The cluster's UI, from its origin: notifications, the count, links. Nothing else.
+    // The cluster's UI, from its origin: notifications, the count, links,
+    // and the background behind the phone's safe area.
     app.add_capability(
         CapabilityBuilder::new("cluster-ui")
             .remote(format!("{}/*", cluster.origin()))
             .window("main")
             .permission("allow-take-link")
             .permission("allow-notify")
-            .permission("allow-set-waiting"),
+            .permission("allow-set-waiting")
+            .permission("allow-set-background"),
     )?;
     // The start page's camera, to scan a sign-in code.
     #[cfg(target_os = "ios")]
@@ -188,7 +201,9 @@ fn window(app: &AppHandle, cluster: &Arc<Cluster>) -> tauri::Result<()> {
         .title(app.config().product_name.as_deref().unwrap_or("Anastro"))
         .inner_size(1440.0, 900.0)
         .min_inner_size(800.0, 560.0);
-    builder
+    #[cfg(target_os = "ios")]
+    let builder = builder.initialization_script(include_str!("safe_area.js"));
+    let window = builder
         // Hidden or in the background, the UI still watches threads to notify.
         .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
         // The app's pages and the cluster's; any other link opens in the browser.
@@ -209,6 +224,10 @@ fn window(app: &AppHandle, cluster: &Arc<Cluster>) -> tauri::Result<()> {
             }
         })
         .build()?;
+    #[cfg(target_os = "ios")]
+    safe_area::install(&window)?;
+    #[cfg(not(target_os = "ios"))]
+    let _ = window;
     Ok(())
 }
 
@@ -389,6 +408,9 @@ fn cancel_sign_in(app: AppHandle) {
 
 #[tauri::command]
 fn retry(app: AppHandle) {
+    #[cfg(mobile)]
+    tauri::async_runtime::spawn(cluster(&app).resume(app));
+    #[cfg(desktop)]
     reload(&app);
 }
 
@@ -406,6 +428,17 @@ fn notify(app: AppHandle, title: String, body: String, path: Option<String>) {
 fn set_waiting(app: AppHandle, count: u32) {
     if cluster(&app).set_waiting(count) {
         tray::update(&app);
+    }
+}
+
+#[tauri::command]
+fn set_background(window: tauri::WebviewWindow, color: [u8; 4]) -> Result<(), String> {
+    #[cfg(target_os = "ios")]
+    return safe_area::set_background(&window, color).map_err(|error| error.to_string());
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (window, color);
+        Ok(())
     }
 }
 

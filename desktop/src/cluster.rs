@@ -34,6 +34,7 @@ pub struct Cluster {
     pub addr: SocketAddr,
     local_ui: Option<PathBuf>,
     dev_url: Option<String>,
+    servers: tokio::sync::Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
     inner: Mutex<Inner>,
 }
 
@@ -59,6 +60,7 @@ impl Cluster {
             addr,
             local_ui: std::env::var_os("ANASTRO_DESKTOP_UI").map(PathBuf::from),
             dev_url: std::env::var("ANASTRO_DESKTOP_DEV_URL").ok(),
+            servers: tokio::sync::Mutex::new(Vec::new()),
             inner: Mutex::new(Inner {
                 context,
                 status: Status::Connecting,
@@ -68,10 +70,60 @@ impl Cluster {
                 waiting: 0,
             }),
         });
-        for listener in listeners.drain(..) {
-            tauri::async_runtime::spawn(serve(cluster.clone(), listener));
-        }
+        *cluster.servers.lock().await = listeners
+            .drain(..)
+            .map(|listener| tauri::async_runtime::spawn(serve(cluster.clone(), listener)))
+            .collect();
         Ok(cluster)
+    }
+
+    /// iOS can invalidate listening sockets while the app is suspended.
+    /// Release both loopback listeners before reclaiming the same origin.
+    #[cfg(any(mobile, test))]
+    async fn rebind(self: &Arc<Self>) -> anyhow::Result<()> {
+        let mut servers = self.servers.lock().await;
+        for task in servers.drain(..) {
+            task.abort();
+            let _ = task.await;
+        }
+        *servers = ui::bind(self.addr)
+            .await?
+            .into_iter()
+            .map(|listener| tauri::async_runtime::spawn(serve(self.clone(), listener)))
+            .collect();
+        Ok(())
+    }
+
+    /// Start fresh after returning to the foreground, including the iroh
+    /// connection and the browser's session with the local proxy.
+    #[cfg(mobile)]
+    pub async fn resume(self: Arc<Self>, app: AppHandle) {
+        if let Some(window) = app.get_webview_window("main")
+            && let Ok(url) = window.url()
+            && url.origin().ascii_serialization() == self.origin()
+            && !url.path().starts_with("/.anastroctl/")
+        {
+            // An explicit deep link already waiting takes priority.
+            let mut path = url.path().to_owned();
+            if let Some(query) = url.query() {
+                path.push('?');
+                path.push_str(query);
+            }
+            if let Some(fragment) = url.fragment() {
+                path.push('#');
+                path.push_str(fragment);
+            }
+            self.inner.lock().unwrap().link.get_or_insert(path);
+        }
+        self.show(Status::Connecting);
+        crate::show_start_page(&app);
+        if let Err(e) = self.rebind().await {
+            self.show(Status::Failed {
+                message: format!("restarting the app's local proxy: {e:#}"),
+            });
+            return;
+        }
+        self.connect(app).await;
     }
 
     /// The web UI's origin.
@@ -195,8 +247,15 @@ impl Cluster {
 
 async fn serve(cluster: Arc<Cluster>, listener: TcpListener) {
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            continue;
+        let (stream, _) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                eprintln!("accepting a connection to the app's local proxy: {e}");
+                // A defunct mobile socket must not spin until foreground
+                // recovery replaces it.
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                continue;
+            }
         };
         let cluster = cluster.clone();
         tauri::async_runtime::spawn(async move {
@@ -222,6 +281,49 @@ async fn serve(cluster: Arc<Cluster>, listener: TcpListener) {
                 .with_upgrades()
                 .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn serves_startup_response(addr: SocketAddr) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            stream.read_to_string(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        assert!(response.contains("Not connected yet."));
+    }
+
+    #[tokio::test]
+    async fn restores_the_same_loopback_origin() {
+        let cluster = Cluster::bind(PathBuf::from("unused.toml"), None)
+            .await
+            .unwrap();
+        let origin = cluster.origin();
+        let addr = cluster.addr;
+        serves_startup_response(addr).await;
+        cluster.rebind().await.unwrap();
+        assert_eq!(cluster.origin(), origin);
+        serves_startup_response(addr).await;
+        let ipv6 = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), addr.port());
+        serves_startup_response(ipv6).await;
+        for task in cluster.servers.lock().await.drain(..) {
+            task.abort();
+            let _ = task.await;
+        }
     }
 }
 
