@@ -115,10 +115,7 @@ fn setup(app: &AppHandle) -> anyhow::Result<()> {
         if std::env::var_os("ANASTRO_DESKTOP_DEV_URL").is_some() {
             return None;
         }
-        std::fs::read_to_string(saved_context)
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
+        load_saved_context(&client_file, &saved_context)
     });
     let cluster = tauri::async_runtime::block_on(Cluster::bind(client_file, context))?;
     // The cluster's UI, from its origin: notifications, the count, links,
@@ -262,6 +259,13 @@ fn open_outside(app: &AppHandle, url: &Url) {
 
 fn context_file(app: &AppHandle) -> anyhow::Result<PathBuf> {
     Ok(app.path().app_config_dir()?.join("context"))
+}
+
+/// A removed context must not hide the shared client file's current cluster.
+fn load_saved_context(client_file: &std::path::Path, saved: &std::path::Path) -> Option<String> {
+    let name = std::fs::read_to_string(saved).ok()?.trim().to_owned();
+    let (contexts, _) = remote::contexts(client_file).ok()?;
+    contexts.contains(&name).then_some(name)
 }
 
 pub fn cluster(app: &AppHandle) -> Arc<Cluster> {
@@ -471,6 +475,30 @@ fn set_background(window: tauri::WebviewWindow, color: [u8; 4]) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removed_saved_context_falls_back_to_the_shared_current_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = dir.path().join("config.toml");
+        let saved = dir.path().join("context");
+        std::fs::write(
+            &client,
+            "current = 'personal'\n[contexts.personal]\nnodes = []\n[contexts.work]\nnodes = []\n",
+        )
+        .unwrap();
+        std::fs::write(&saved, "kvm").unwrap();
+        let selected = load_saved_context(&client, &saved);
+        assert_eq!(selected, None);
+        assert!(remote::load_context(&client, selected.as_deref()).is_ok());
+        assert_eq!(
+            remote::contexts(&client).unwrap().1.as_deref(),
+            Some("personal")
+        );
+
+        // A saved selection that still exists remains selected.
+        std::fs::write(&saved, "work\n").unwrap();
+        assert_eq!(load_saved_context(&client, &saved).as_deref(), Some("work"));
+    }
 
     #[test]
     fn proxy_sign_in_and_pages_stay_in_the_app() {

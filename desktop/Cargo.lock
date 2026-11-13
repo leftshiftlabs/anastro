@@ -146,9 +146,11 @@ dependencies = [
 name = "anastro-desktop"
 version = "0.1.0"
 dependencies = [
+ "anastro-api-types",
  "anastro-iroh-transport",
  "anastroctl",
  "anyhow",
+ "axum",
  "block2",
  "data-encoding",
  "http-body-util",
@@ -168,6 +170,7 @@ dependencies = [
  "tauri-plugin-deep-link",
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
+ "tempfile",
  "tokio",
  "toml 1.2.1+spec-1.1.0",
  "windows",

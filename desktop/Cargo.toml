@@ -15,6 +15,7 @@ name = "anastro_app"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
+anastro-api-types = { path = "../crates/api-types" }
 anastro-iroh-transport = { path = "../crates/iroh-transport" }
 anastroctl = { path = "../crates/anastroctl" }
 anyhow = "1"
@@ -54,6 +55,10 @@ tauri-plugin-barcode-scanner = "2"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+
+[dev-dependencies]
+axum = "0.8"
+tempfile = "3"
 
 [patch.crates-io]
 # As the main workspace patches it (../Cargo.toml).

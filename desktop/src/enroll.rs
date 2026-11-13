@@ -129,8 +129,7 @@ async fn pair(app: &tauri::AppHandle, url: &tauri::Url) -> anyhow::Result<String
 
 #[cfg(desktop)]
 async fn pair(app: &tauri::AppHandle, url: &tauri::Url) -> anyhow::Result<String> {
-    use anastro_iroh_transport::Method;
-    use anastroctl_lib::remote::{self, As, Session};
+    use anastroctl_lib::remote;
     use tauri::Manager as _;
 
     let payload = payload(url)?;
@@ -152,45 +151,85 @@ async fn pair(app: &tauri::AppHandle, url: &tauri::Url) -> anyhow::Result<String
 
     let file = crate::client_file(app)?;
     let own = remote::device_key(&file)?;
-    let result = async {
-        let session = Session::open(&reach, Some(&context), As::Key(Box::new(pairing))).await?;
-        let swapped: anyhow::Result<serde_json::Value> = session
-            .call(
-                None,
-                Method::POST,
-                "/v1/auth/devices/replace",
-                Some(&serde_json::json!({ "endpoint_id": own.public().to_string() })),
-            )
-            .await;
-        session.close().await;
-        swapped.context(
-            "swapping in this computer's device key (is the link more than ten minutes old, or used?)",
-        )?;
-        let session = Session::open(&reach, Some(&context), As::Key(Box::new(own.clone()))).await?;
-        let admitted = admitted(&session).await;
-        session.close().await;
-        admitted.context("connecting with this computer's device key")
-    }
-    .await;
+    let result = pair_device(&reach, &context, pairing, own).await;
     let _ = std::fs::remove_file(&reach);
     result?;
     add_context(&file, &context, &payload.nodes)
 }
 
+#[cfg(desktop)]
+async fn pair_device(
+    reach: &Path,
+    context: &str,
+    pairing: anastro_iroh_transport::SecretKey,
+    own: anastro_iroh_transport::SecretKey,
+) -> anyhow::Result<()> {
+    use anastro_iroh_transport::Method;
+    use anastroctl_lib::remote::{As, Session};
+
+    let pairing = Session::open(reach, Some(context), As::Key(Box::new(pairing))).await?;
+    let result = async {
+        let expected = user_id(&pairing)
+            .await
+            .context("checking the sign-in link (is it more than ten minutes old, or used?)")?;
+        let session = Session::open(reach, Some(context), As::Key(Box::new(own.clone()))).await?;
+        let result = async {
+            // Desktop and CLI share this key. It may already be enrolled, even
+            // when the desktop has lost its selected context. Never rotate it
+            // or silently open a different account from the link's.
+            if let Ok(user) = user_id(&session).await {
+                anyhow::ensure!(
+                    user == expected,
+                    "this computer is already signed in to a different account; \
+                     use a sign-in link for that account"
+                );
+                return Ok(());
+            }
+            let swapped: anyhow::Result<serde_json::Value> = pairing
+                .call(
+                    None,
+                    Method::POST,
+                    "/v1/auth/devices/replace",
+                    Some(&serde_json::json!({ "endpoint_id": own.public().to_string() })),
+                )
+                .await;
+            swapped.context("swapping in this computer's device key")?;
+            admitted(&session, &expected)
+                .await
+                .context("connecting with this computer's device key")
+        }
+        .await;
+        session.close().await;
+        result
+    }
+    .await;
+    pairing.close().await;
+    result
+}
+
+#[cfg(desktop)]
+async fn user_id(session: &anastroctl_lib::remote::Session) -> anyhow::Result<String> {
+    use anastro_api_types::WhoAmI;
+    use anastro_iroh_transport::Method;
+    match session
+        .call(None, Method::GET, "/v1/auth/whoami", None)
+        .await?
+    {
+        WhoAmI::User { id, .. } => Ok(id.to_string()),
+        _ => bail!("the cluster doesn't know this key as a user"),
+    }
+}
+
 /// Whether the nodes take the key the session holds, within seconds of the swap.
 #[cfg(desktop)]
-async fn admitted(session: &anastroctl_lib::remote::Session) -> anyhow::Result<()> {
-    use anastro_iroh_transport::Method;
+async fn admitted(session: &anastroctl_lib::remote::Session, expected: &str) -> anyhow::Result<()> {
     let mut tries = 0;
     loop {
         tries += 1;
-        let who: anyhow::Result<serde_json::Value> = session
-            .call(None, Method::GET, "/v1/auth/whoami", None)
-            .await;
-        match who {
-            Ok(v) if v["kind"] == "user" => return Ok(()),
+        match user_id(session).await {
+            Ok(user) if user == expected => return Ok(()),
             _ if tries < 20 => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
-            Ok(v) => bail!("the cluster doesn't know this key: {v}"),
+            Ok(_) => bail!("this computer is signed in to a different account"),
             Err(e) => return Err(e),
         }
     }
@@ -283,6 +322,129 @@ fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn desktop_pairing_reuses_only_the_links_existing_account() {
+        use std::sync::{Arc, Mutex};
+
+        use anastro_iroh_transport::{API_ALPN, Handler, Options, Peer, SecretKey, bind, serve};
+        use axum::{
+            Extension, Json, Router,
+            http::StatusCode,
+            routing::{get, post},
+        };
+        use serde_json::json;
+
+        const USER: &str = "00000000-0000-0000-0000-000000000001";
+        const OTHER: &str = "00000000-0000-0000-0000-000000000002";
+        // Existing CLI login, first login, another user's key, expired link,
+        // and a key the server refuses to enroll, such as a revoked key.
+        for (existing, valid_link, conflict, error, swaps) in [
+            (Some(USER), true, false, None, 0),
+            (None, true, false, None, 1),
+            (Some(OTHER), true, false, Some("different account"), 0),
+            (
+                Some(USER),
+                false,
+                false,
+                Some("checking the sign-in link"),
+                0,
+            ),
+            (
+                None,
+                true,
+                true,
+                Some("409: that key is already enrolled"),
+                1,
+            ),
+        ] {
+            let pairing = SecretKey::generate();
+            let own = SecretKey::generate();
+            let pairing_id = pairing.public();
+            let own_id = own.public();
+            let state = Arc::new(Mutex::new((existing.map(str::to_owned), 0)));
+            let who_state = state.clone();
+            let swap_state = state.clone();
+            let routes = Router::new()
+                .route(
+                    "/v1/auth/whoami",
+                    get(move |Extension(Peer(peer)): Extension<Peer>| {
+                        let state = who_state.clone();
+                        async move {
+                            let user = if peer == pairing_id && valid_link {
+                                Some(USER.to_owned())
+                            } else if peer == own_id {
+                                state.lock().unwrap().0.clone()
+                            } else {
+                                None
+                            };
+                            Json(match user {
+                                Some(id) => json!({
+                                    "kind": "user", "id": id, "name": "admin",
+                                    "cluster_role": null, "device": peer.to_string()
+                                }),
+                                None => json!({ "kind": "anonymous" }),
+                            })
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/auth/devices/replace",
+                    post(
+                        move |Extension(Peer(peer)): Extension<Peer>,
+                              Json(body): Json<serde_json::Value>| {
+                            let state = swap_state.clone();
+                            async move {
+                                assert_eq!(peer, pairing_id);
+                                assert!(valid_link);
+                                assert_eq!(body["endpoint_id"], own_id.to_string());
+                                let mut state = state.lock().unwrap();
+                                state.1 += 1;
+                                if state.0.is_some() || conflict {
+                                    (
+                                        StatusCode::CONFLICT,
+                                        Json(json!({ "detail": "that key is already enrolled" })),
+                                    )
+                                } else {
+                                    state.0 = Some(USER.to_owned());
+                                    (StatusCode::OK, Json(json!({})))
+                                }
+                            }
+                        },
+                    ),
+                );
+            let endpoint = bind(
+                SecretKey::generate(),
+                &Options {
+                    listen: Some("127.0.0.1:0".parse().unwrap()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let node = Node {
+                name: "cp1".into(),
+                node_id: endpoint.id().to_string(),
+                relay: None,
+                addrs: vec![endpoint.bound_sockets()[0].to_string()],
+            };
+            let router = serve(endpoint, vec![(API_ALPN, Handler::Router(routes))], None);
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("config.toml");
+            add_context(&file, "personal", &[node]).unwrap();
+            let key_file = file.with_file_name("device.key");
+            write_private(&key_file, &own.to_bytes()).unwrap();
+            let result = pair_device(&file, "personal", pairing, own.clone()).await;
+            router.shutdown().await.unwrap();
+            match error {
+                Some(message) => assert!(format!("{:#}", result.unwrap_err()).contains(message)),
+                None => result.unwrap(),
+            }
+            assert_eq!(state.lock().unwrap().1, swaps);
+            assert_eq!(std::fs::read(&key_file).unwrap(), own.to_bytes());
+        }
+    }
 
     fn node(id: &str) -> Node {
         Node {
