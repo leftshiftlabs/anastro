@@ -21,7 +21,7 @@ export const BROWSER_PROMPT =
 const IDLE_MS = 10 * 60_000;
 
 /** Open an authenticated WebSocket (Bun's and Node's both take headers). */
-export function openSocket(url: string, headers: Record<string, string>, timeoutMs = 60_000): Promise<Socket> {
+export function openSocket(url: string, headers: Record<string, string>, timeoutMs = 240_000): Promise<Socket> {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(url, { headers } as never);
     const timer = setTimeout(() => (ws.close(), reject(new Error("the browser didn't answer"))), timeoutMs);

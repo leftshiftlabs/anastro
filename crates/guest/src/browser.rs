@@ -21,8 +21,9 @@ const NAMES: &[&str] = &[
     "google-chrome-stable",
 ];
 
-/// How long Chromium has to open its DevTools port.
-const START: Duration = Duration::from_secs(30);
+/// How long Chromium has to open its DevTools port: seconds as a rule, but
+/// a busy machine with two CPUs can take a minute.
+const START: Duration = Duration::from_secs(90);
 
 pub struct Browser {
     /// Its profile: cookies and storage stay across restarts of the browser.

@@ -641,8 +641,9 @@ async fn terminal(
     Ok(resp.body(Body::empty()).expect("response"))
 }
 
-/// How long the guest has to start its browser.
-const BROWSER_WAIT: std::time::Duration = std::time::Duration::from_secs(40);
+/// How long the guest has to start its browser: longer than it gives
+/// Chromium, and than one start waiting on another.
+const BROWSER_WAIT: std::time::Duration = std::time::Duration::from_secs(200);
 
 async fn browser(
     State(manager): State<Arc<Manager>>,

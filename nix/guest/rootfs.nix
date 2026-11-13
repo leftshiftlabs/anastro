@@ -14,6 +14,7 @@
   cacert,
   dejavu_fonts,
   liberation_ttf,
+  makeFontsCache,
   makeFontsConf,
   noto-fonts-color-emoji,
   playwright-driver,
@@ -40,14 +41,22 @@
 }:
 
 let
-  # What the browser renders text with: fontconfig reads /etc/fonts.
-  fontsConf = makeFontsConf {
-    fontDirectories = [
-      dejavu_fonts
-      liberation_ttf
-      noto-fonts-color-emoji
-    ];
-  };
+  # What the browser renders text with: fontconfig reads /etc/fonts, and
+  # finds the fonts' cache built (a cold start of the browser builds it
+  # otherwise, which takes seconds).
+  fontDirectories = [
+    dejavu_fonts
+    liberation_ttf
+    noto-fonts-color-emoji
+  ];
+  fontsConf = writeText "fonts.conf" ''
+    <?xml version="1.0"?>
+    <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+    <fontconfig>
+      <include>${makeFontsConf { inherit fontDirectories; }}</include>
+      <cachedir>${makeFontsCache { fontDirectories = fontDirectories ++ [ dejavu_fonts.minimal ]; }}</cachedir>
+    </fontconfig>
+  '';
   # The machine's browser (§15.3), which the guest agent runs: Chromium's
   # headless shell, a third of the full browser's size.
   browser =
