@@ -10,6 +10,10 @@ require "psych"
 
 class WorkflowSecurityChecker
   YAML_EXTENSIONS = %w[.yaml .yml].freeze
+  MAX_SOURCE_BYTES = 1024 * 1024
+  MAX_AST_NODES = 10_000
+  MAX_SCALAR_BYTES = 128 * 1024
+  MAX_NESTING = 100
   SHA_40 = /\A[0-9a-fA-F]{40}\z/
   SHA_256_IMAGE = /@sha256:[0-9a-fA-F]{64}\z/
   EXACT_VERSION = /\A[0-9]+\.[0-9]+\.[0-9]+\z/
@@ -78,10 +82,104 @@ class WorkflowSecurityChecker
     end
   end
 
+  class YamlResourceLimitError < StandardError
+    attr_reader :line
+
+    def initialize(message, line)
+      super(message)
+      @line = line
+    end
+  end
+
+  class ResourceLimitedTreeBuilder < Psych::TreeBuilder
+    # libyaml creates each scalar string before calling this handler. The source
+    # limit bounds that parser-level work; the event limits stop AST growth.
+    def initialize
+      super
+      @node_count = 0
+      @nesting = 0
+      @event_line = 0
+    end
+
+    def event_location(start_line, start_column, end_line, end_column)
+      @event_line = start_line
+      super
+    end
+
+    def start_stream(encoding)
+      count_node
+      super
+    end
+
+    def start_document(version, tag_directives, implicit)
+      count_node
+      super
+    end
+
+    def scalar(value, anchor, tag, plain, quoted, style)
+      if value.bytesize > MAX_SCALAR_BYTES
+        limit!("scalar exceeds #{MAX_SCALAR_BYTES} bytes")
+      end
+      count_node
+      super
+    end
+
+    def alias(anchor)
+      count_node
+      super
+    end
+
+    def start_sequence(anchor, tag, implicit, style)
+      start_collection
+      super
+    end
+
+    def end_sequence
+      node = super
+      @nesting -= 1
+      node
+    end
+
+    def start_mapping(anchor, tag, implicit, style)
+      start_collection
+      super
+    end
+
+    def end_mapping
+      node = super
+      @nesting -= 1
+      node
+    end
+
+    private
+
+    def count_node
+      @node_count += 1
+      limit!("AST exceeds #{MAX_AST_NODES} nodes") if @node_count > MAX_AST_NODES
+    end
+
+    def start_collection
+      @nesting += 1
+      limit!("nesting exceeds #{MAX_NESTING} collections") if @nesting > MAX_NESTING
+      count_node
+    end
+
+    def limit!(message)
+      raise YamlResourceLimitError.new(message, @event_line + 1)
+    end
+  end
+
   def parse(path)
     label = path.relative_path_from(@root).to_s
-    source = path.read
-    stream = Psych.parse_stream(source, filename: label)
+    source = path.open("rb") { |file| file.read(MAX_SOURCE_BYTES + 1) }
+    if source.bytesize > MAX_SOURCE_BYTES
+      add_error("#{label} exceeds YAML source limit of #{MAX_SOURCE_BYTES} bytes")
+      return
+    end
+
+    builder = ResourceLimitedTreeBuilder.new
+    Psych::Parser.new(builder).parse(source, label)
+    stream = builder.root
 
     unless stream.children.length == 1
       add_error("#{label} must contain exactly one YAML document")
@@ -97,44 +195,51 @@ class WorkflowSecurityChecker
     parsed = ParsedYaml.new(path: path, label: label, source: source, lines: source.lines, root: root)
     validate_yaml_tree(parsed, root)
     parsed
+  rescue YamlResourceLimitError => error
+    add_error("#{label}:#{error.line} #{error.message}")
+    nil
   rescue Psych::SyntaxError => error
     add_error("#{label}:#{error.line}:#{error.column} is not valid YAML: #{error.problem}")
     nil
   rescue EncodingError, ArgumentError => error
     add_error("#{label} could not be parsed unambiguously: #{error.message}")
     nil
+  rescue SystemStackError
+    add_error("#{label} could not be parsed safely: YAML exhausted the parser stack")
+    nil
   end
 
-  def validate_yaml_tree(parsed, node)
-    if node.is_a?(Psych::Nodes::Alias)
-      add_node_error(parsed, node, "YAML aliases are not supported")
-      return
-    end
-
-    add_node_error(parsed, node, "YAML anchors are not supported") if node.respond_to?(:anchor) && node.anchor
-    add_node_error(parsed, node, "explicit YAML tags are not supported") if node.respond_to?(:tag) && node.tag
-
-    if node.is_a?(Psych::Nodes::Mapping)
-      seen = {}
-      node.children.each_slice(2) do |key, value|
-        unless key.is_a?(Psych::Nodes::Scalar)
-          add_node_error(parsed, key, "mapping keys must be scalars")
-          validate_yaml_tree(parsed, value)
-          next
-        end
-
-        if seen.key?(key.value)
-          add_node_error(parsed, key, "duplicate mapping key #{key.value.inspect}")
-        else
-          seen[key.value] = true
-        end
-        add_node_error(parsed, key, "YAML merge keys are not supported") if key.value == "<<"
-
-        validate_yaml_tree(parsed, key)
-        validate_yaml_tree(parsed, value)
+  def validate_yaml_tree(parsed, root)
+    stack = [root]
+    until stack.empty?
+      node = stack.pop
+      if node.is_a?(Psych::Nodes::Alias)
+        add_node_error(parsed, node, "YAML aliases are not supported")
+        next
       end
-    elsif node.respond_to?(:children)
-      (node.children || []).each { |child| validate_yaml_tree(parsed, child) }
+
+      add_node_error(parsed, node, "YAML anchors are not supported") if node.respond_to?(:anchor) && node.anchor
+      add_node_error(parsed, node, "explicit YAML tags are not supported") if node.respond_to?(:tag) && node.tag
+
+      if node.is_a?(Psych::Nodes::Mapping)
+        seen = {}
+        node.children.each_slice(2) do |key, _value|
+          unless key.is_a?(Psych::Nodes::Scalar)
+            add_node_error(parsed, key, "mapping keys must be scalars")
+            next
+          end
+
+          if seen.key?(key.value)
+            add_node_error(parsed, key, "duplicate mapping key #{key.value.inspect}")
+          else
+            seen[key.value] = true
+          end
+          add_node_error(parsed, key, "YAML merge keys are not supported") if key.value == "<<"
+        end
+      end
+
+      children = node.respond_to?(:children) ? node.children : nil
+      children.reverse_each { |child| stack << child } if children
     end
   end
 
@@ -386,11 +491,15 @@ class WorkflowSecurityChecker
     end
   end
 
-  def each_mapping(node, &block)
-    yield node if node.is_a?(Psych::Nodes::Mapping)
-    return unless node.respond_to?(:children)
+  def each_mapping(root)
+    stack = [root]
+    until stack.empty?
+      node = stack.pop
+      yield node if node.is_a?(Psych::Nodes::Mapping)
 
-    (node.children || []).each { |child| each_mapping(child, &block) }
+      children = node.respond_to?(:children) ? node.children : nil
+      children.reverse_each { |child| stack << child } if children
+    end
   end
 
   def mapping_pairs(mapping)

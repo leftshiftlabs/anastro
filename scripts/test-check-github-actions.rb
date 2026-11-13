@@ -353,6 +353,53 @@ class WorkflowSecurityCheckerTest < Minitest::Test
 
     assert_equal [".github/workflows contains no workflow files"], errors
   end
+  def test_accepts_an_ordinary_workflow_within_resource_limits
+    assert_empty check(base_workflow)
+  end
+
+  def test_enforces_source_size_just_below_and_above_the_limit
+    below = pad_source(base_workflow, WorkflowSecurityChecker::MAX_SOURCE_BYTES - 1)
+    above = pad_source(base_workflow, WorkflowSecurityChecker::MAX_SOURCE_BYTES + 1)
+
+    assert_empty check(below)
+    assert_error check(above), "exceeds YAML source limit"
+  end
+
+  def test_enforces_scalar_size_just_below_and_above_the_limit
+    below = workflow_with_scalar(WorkflowSecurityChecker::MAX_SCALAR_BYTES - 1)
+    above = workflow_with_scalar(WorkflowSecurityChecker::MAX_SCALAR_BYTES + 1)
+
+    assert_empty check(below)
+    assert_error check(above), "scalar exceeds"
+  end
+
+  def test_enforces_node_count_just_below_and_above_the_limit
+    below = workflow_with_node_count(WorkflowSecurityChecker::MAX_AST_NODES - 1)
+    above = workflow_with_node_count(WorkflowSecurityChecker::MAX_AST_NODES + 1)
+
+    assert_empty check(below)
+    assert_error check(above), "AST exceeds"
+  end
+
+  def test_enforces_nesting_just_below_and_above_the_limit
+    below = workflow_with_nesting(WorkflowSecurityChecker::MAX_NESTING - 1)
+    above = workflow_with_nesting(WorkflowSecurityChecker::MAX_NESTING + 1)
+
+    assert_empty check(below)
+    assert_error check(above), "nesting exceeds"
+  end
+
+  def test_rejects_5000_nested_flow_mappings_without_exhausting_the_ruby_stack
+    nested = "{ next: " * 4_999 + "{}" + " }" * 4_999
+
+    assert_error check("#{base_workflow}nested: #{nested}\n"), "nesting exceeds"
+  end
+
+  def test_rejects_an_eight_mib_scalar_before_parsing
+    scalar = "x" * (8 * 1024 * 1024)
+
+    assert_error check("#{base_workflow}large: #{scalar}\n"), "exceeds YAML source limit"
+  end
 
   private
 
@@ -380,6 +427,43 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     path = File.join(root, relative_path)
     FileUtils.mkdir_p(File.dirname(path))
     File.write(path, contents)
+  end
+  def pad_source(workflow, bytes)
+    padding = bytes - workflow.bytesize
+    raise "fixture is too large" if padding < 2
+
+    workflow + "#" + ("x" * (padding - 2)) + "\n"
+  end
+
+  def workflow_with_scalar(bytes)
+    "#{base_workflow}metadata: #{"x" * bytes}\n"
+  end
+
+  def workflow_with_node_count(target)
+    prefix = "#{base_workflow}many: ["
+    baseline = ast_node_count("#{prefix}]\n")
+    source = "#{prefix}#{(["null"] * (target - baseline)).join(",")}]\n"
+    raise "node fixture has #{ast_node_count(source)} nodes, expected #{target}" unless ast_node_count(source) == target
+
+    source
+  end
+
+  def workflow_with_nesting(target)
+    # The workflow root is the first collection; the nested sequence supplies the rest.
+    sequence_depth = target - 1
+    "#{base_workflow}nested: #{"[" * sequence_depth}null#{"]" * sequence_depth}\n"
+  end
+
+  def ast_node_count(source)
+    count = 0
+    stack = [Psych.parse_stream(source)]
+    until stack.empty?
+      node = stack.pop
+      count += 1
+      children = node.respond_to?(:children) ? node.children : nil
+      children.each { |child| stack << child } if children
+    end
+    count
   end
 
   def assert_error(errors, message)
