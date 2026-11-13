@@ -786,6 +786,13 @@ function ThreadRow(p: RowProps) {
   const t = p.thread;
   const [snoozing, setSnoozing] = useState(false);
   const [over, setOver] = useState(false);
+  const press = useRef<{ x: number; y: number; timer: ReturnType<typeof setTimeout> } | null>(null);
+  const held = useRef(false);
+  const cancelPress = () => {
+    if (press.current) clearTimeout(press.current.timer);
+    press.current = null;
+  };
+  useEffect(() => cancelPress, []);
   // The thread on screen is seen as it goes, so it's never "Done".
   const shownStatus = rowStatus(t, p.now);
   const status = p.active && shownStatus?.label === "Done" ? null : shownStatus;
@@ -838,12 +845,46 @@ function ThreadRow(p: RowProps) {
                 draggable
                 // Dragged into a chat, a mention of it (T3 Code's thread drop); among the pins, a new place.
                 onDragStart={(e) => {
+                  // Touch holds open actions; native link dragging would interrupt them.
+                  if (press.current || held.current) {
+                    e.preventDefault();
+                    return;
+                  }
                   e.dataTransfer.setData(MENTION_TYPE, threadMention(title, threadUrl(window.location.origin, t.project, t.id)));
                   e.dataTransfer.setData(THREAD_TYPE, t.id);
                   e.dataTransfer.effectAllowed = "all";
                   p.onDragging(t.id);
                 }}
                 onDragEnd={() => p.onDragging(null)}
+                onTouchStart={(e) => {
+                  cancelPress();
+                  held.current = false;
+                  if (e.touches.length !== 1) return;
+                  const { clientX: x, clientY: y } = e.touches[0];
+                  press.current = {
+                    x, y,
+                    timer: setTimeout(() => {
+                      held.current = true;
+                      p.onContextMenu(x, y);
+                    }, 500),
+                  };
+                }}
+                onTouchMove={(e) => {
+                  const touch = e.touches[0];
+                  if (press.current && (!touch || Math.hypot(touch.clientX - press.current.x, touch.clientY - press.current.y) > 10)) cancelPress();
+                }}
+                onTouchEnd={cancelPress}
+                onTouchCancel={() => {
+                  cancelPress();
+                  held.current = false;
+                }}
+                onClickCapture={(e) => {
+                  // Releasing a long press must not follow the thread link.
+                  if (!held.current) return;
+                  held.current = false;
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
                 onClick={(e) => {
                   if (mod(e) || e.shiftKey) {
                     e.preventDefault();
@@ -859,7 +900,7 @@ function ThreadRow(p: RowProps) {
                 // Room for the actions on hover, so the title truncates before them.
                 style={{ "--row-actions": `${(p.draft ? 4 : 3) * 1.5 + 0.75}rem` } as CSSProperties}
                 className={cn(
-                  "flex h-9 max-md:min-h-11 max-md:pe-12 w-full items-center gap-2 rounded-md ps-9 pe-2.5 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:group-hover/sidebar-row:pe-(--row-actions) md:group-has-[:focus-visible]/sidebar-row:pe-(--row-actions)",
+                  "flex h-9 max-md:min-h-11 max-md:pe-12 w-full select-none [-webkit-touch-callout:none] items-center gap-2 rounded-md ps-9 pe-2.5 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:group-hover/sidebar-row:pe-(--row-actions) md:group-has-[:focus-visible]/sidebar-row:pe-(--row-actions)",
                   snoozing && "pe-(--row-actions)",
                   p.active && "bg-sidebar-row-active",
                   p.selected && "bg-sidebar-row-selected ring-1 ring-inset ring-primary/40",

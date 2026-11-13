@@ -9,6 +9,10 @@ pub fn install(window: &tauri::WebviewWindow) -> tauri::Result<()> {
     // Tauri runs this callback on the main thread, where UIKit is safe to use.
     window.with_webview(|platform| unsafe {
         let webview = platform.inner().cast::<AnyObject>();
+        // WKWebView's native long-press preview can open internal thread links
+        // in Safari. The UI supplies its own thread actions menu. Tauri's
+        // allow_link_preview builder method is currently macOS-only.
+        let _: () = msg_send![webview, setAllowsLinkPreview: false];
         let parent: *mut AnyObject = msg_send![webview, superview];
         if parent.is_null() {
             return;

@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { expect, test, vi } from "vitest";
 import { useUi } from "@/lib/store";
 import { type Call, FakeEventSource, fakeApi, renderApp, signedIn, thread } from "@/test/fake-api";
@@ -8,6 +8,53 @@ test("the mobile thread actions button opens its menu without opening the thread
   const { router } = renderApp("/");
   fireEvent.click(await screen.findByRole("button", { name: "Actions for Review mobile layout" }));
   expect(await screen.findByRole("menuitem", { name: /Rename/ })).toBeInTheDocument();
+  expect(router.state.location.pathname).toBe("/");
+});
+
+test("holding a thread opens its actions and releasing does not navigate", async () => {
+  const api = threadsApi([thread({ title: "Review mobile layout" }).thread]);
+  const { router } = renderApp("/");
+  const link = await screen.findByRole("link", { name: /Review mobile layout/ });
+  vi.useFakeTimers();
+  try {
+    fireEvent.touchStart(link, { touches: [{ clientX: 80, clientY: 120 }] });
+    // Small finger movements should still count as a hold.
+    fireEvent.touchMove(link, { touches: [{ clientX: 83, clientY: 122 }] });
+    act(() => vi.advanceTimersByTime(500));
+    fireEvent.touchEnd(link);
+    expect(fireEvent.click(link)).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+  expect(await screen.findByRole("menuitem", { name: /Rename/ })).toBeInTheDocument();
+  expect(router.state.location.pathname).toBe("/");
+  fireEvent.click(screen.getByRole("menuitem", { name: /^Pin/ }));
+  await waitFor(() => expect(api.find("PATCH", "/v1/threads/t1/state")[0]?.body).toEqual({ pinned: true }));
+
+  // The next ordinary tap still opens the thread.
+  fireEvent.touchStart(link, { touches: [{ clientX: 80, clientY: 120 }] });
+  fireEvent.touchEnd(link);
+  fireEvent.click(link);
+  await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1/threads/t1"));
+});
+
+test.each(["tap", "scroll", "cancel", "multitouch"])("a %s cancels the thread long press", async (gesture) => {
+  threadsApi([thread({ title: "Review mobile layout" }).thread]);
+  const { router } = renderApp("/");
+  const link = await screen.findByRole("link", { name: /Review mobile layout/ });
+  vi.useFakeTimers();
+  try {
+    fireEvent.touchStart(link, { touches: [{ clientX: 80, clientY: 120 }] });
+    act(() => vi.advanceTimersByTime(200));
+    if (gesture === "tap") fireEvent.touchEnd(link);
+    if (gesture === "scroll") fireEvent.touchMove(link, { touches: [{ clientX: 80, clientY: 150 }] });
+    if (gesture === "cancel") fireEvent.touchCancel(link);
+    if (gesture === "multitouch") fireEvent.touchStart(link, { touches: [{ clientX: 80, clientY: 120 }, { clientX: 100, clientY: 120 }] });
+    act(() => vi.advanceTimersByTime(600));
+  } finally {
+    vi.useRealTimers();
+  }
+  expect(screen.queryByRole("menuitem", { name: /Rename/ })).not.toBeInTheDocument();
   expect(router.state.location.pathname).toBe("/");
 });
 
