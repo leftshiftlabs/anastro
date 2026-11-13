@@ -67,6 +67,15 @@ async fn sync_from(
     let root = run_dir.join("store-credentials");
     std::fs::create_dir_all(&root)?;
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+    let completed = root.join("rollout-completed");
+    match std::fs::read_to_string(&completed) {
+        Ok(owner) => {
+            client.release_consumer_rollout(&owner).await?;
+            std::fs::remove_file(&completed)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
     // Include units that lost their last secret so their old credentials are removed too.
     for (_, unit) in services {
         if unit_dir
@@ -136,6 +145,9 @@ async fn sync_from(
             );
             systemctl(command, &["daemon-reload"]).await?;
             systemctl(command, &["try-restart", &unit]).await?;
+            // Record completion before the version marker, so a lost release
+            // response cannot strand a pinned claim behind an unchanged marker.
+            anastro_iroh_transport::write_atomic(&completed, node.as_bytes(), 0o600)?;
             anastro_iroh_transport::write_atomic(&marker, manifest.as_bytes(), 0o600)?;
             Ok::<_, anyhow::Error>(())
         }
@@ -145,6 +157,7 @@ async fn sync_from(
         // owning node's successful retry or explicit recovery releases it.
         result?;
         client.release_consumer_rollout(node).await?;
+        std::fs::remove_file(&completed)?;
     }
     Ok(())
 }
@@ -289,6 +302,19 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2);
+        assert!(client.claim_consumer_rollout("node").await.unwrap());
+        assert!(client.pin_consumer_rollout("node").await.unwrap());
+        let completed = run.join("store-credentials/rollout-completed");
+        std::fs::write(&completed, "node").unwrap();
+        super::sync_from(
+            &client, "node", &services, &run, &units, &bootstrap, &command,
+        )
+        .await
+        .unwrap();
+        assert!(!completed.exists());
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2);
+        assert!(client.claim_consumer_rollout("other-node").await.unwrap());
+        client.release_consumer_rollout("other-node").await.unwrap();
         client
             .rotate(
                 "test",
@@ -315,8 +341,12 @@ mod tests {
         );
         assert_eq!(std::fs::read(&marker).unwrap(), previous_marker);
         assert!(
+            !completed.exists(),
+            "a failed restart has no completion receipt"
+        );
+        assert!(
             !client.claim_consumer_rollout("other-node").await.unwrap(),
-            "failed reload keeps other nodes out until retry or claim expiry"
+            "failed reload keeps other nodes out until successful retry or operator recovery"
         );
         std::fs::write(
             &command,

@@ -5,7 +5,7 @@ cancelled review's complete pending binary diff from
 `/Users/fcjr/.t3/worktrees/anastro/t3-28005c5d`. That checkout remained read only.
 The saved patch and the reference's final diff both hash to
 `a524a2f6c651fd9726a7fb4e36954ea846f795b3bad26bc9bfe7de0830c8e1b0`.
-Work is isolated in `t3-b5f5fcba`, based on main `7b56dfc8`. Migrations 0046,
+Work is isolated in `t3-b5f5fcba`, rebased through main `f6201f42`. Migrations 0046,
 0047 and 0065 through 0069 are preserved; storage uses 0055 through 0057.
 
 ## Findings and fixes
@@ -32,6 +32,8 @@ Work is isolated in `t3-b5f5fcba`, based on main `7b56dfc8`. Migrations 0046,
   restart keeps its rollout claim while retrying. Parent review pins that
   claim without expiry before invoking systemd, so a long restart cannot
   overlap another node's reload. The same node can retry and release it.
+  A completion receipt also recovers a failed release after the restart
+  succeeded, even when the version marker already matches.
 - The macOS daemon entrypoint now selects the NFS frontend. Its private API
   and authenticated peer listeners use the same runner as Linux. A process
   lock and durable mount intents fence crash recovery. Per-VM proxies scope
@@ -100,6 +102,16 @@ its tests, database, machine API and daemon binary. Clippy also exposed two
 small warnings in the merged host-agent test fixtures; those were corrected.
 The source-root xtask codegen check, both regenerated TypeScript clients and
 `scripts/bazel-sync.sh --check` pass with default Bazel isolation.
+
+Parent review reran 292 Rust tests across the machine and thread APIs,
+API library, runner, NFS frontend, host agent, GC, keyd and secretd. An
+archive/pin test initially exceeded its two-second bound during a combined
+database run; the focused retry and complete 45-test machine suite passed
+with that bound unchanged. The added daemon shutdown and reload ownership
+regressions, formatting and Clippy checks passed. Final generated-file
+checks also passed after rebasing through the workspace-read security fix.
+The rebuilt native daemon passed another private-socket startup and SIGTERM
+smoke test after the parent shutdown and reload fixes.
 
 The parent PostgreSQL socket became unavailable during verification, so the
 final database suites used this checkout's private PostgreSQL 17 instance.
