@@ -16,7 +16,7 @@ import {
   type ToolExecutionApi,
   type ToolExecutionResult,
 } from "@earendil-works/pi-durable";
-import { bool, int, obj, opt, str } from "@earendil-works/pi-schema";
+import { arr, bool, int, obj, opt, str } from "@earendil-works/pi-schema";
 import type { Cluster } from "./anastrod/client";
 import type { BashResult, Machine } from "./anastrod/machines";
 import { allowed, requestApproval, type AllowRule } from "./approvals";
@@ -209,22 +209,24 @@ export function machineTools(deps: ToolDeps): Extension {
           str({
             description:
               "Only a prebuilt guest image (a flake output made with anastro.lib.guestEnvironment, e.g. github:acme/envs#node), " +
-              "never a package such as nixpkgs#bash. Leave it unset for the base image, which has Nix: install packages inside it.",
+              "never a package such as nixpkgs#bash. Use macos for a Tart VM or base for Linux. Omit to inherit project defaults. Install packages inside Linux machines with Nix.",
           }),
         ),
-        cpus: opt(int({ description: "default 2" })),
+        capabilities: opt(arr(str({ description: "Required worker capability; [] overrides project defaults" }))),
+        cpus: opt(int({ description: "default 2 on Linux, 4 on macOS" })),
         memory_mib: opt(int({ description: "default 4096; at least 1024 for a machine that installs packages with Nix" })),
         disk_gib: opt(int({ description: "default 20" })),
       }),
       execute: run(async (a, info, cluster, api, context) => {
-        const environment = a.environment ? { kind: "nix" as const, flake: a.environment } : { kind: "base" as const };
+        const environment = a.environment === "macos" ? { kind: "macos" as const } : a.environment === "base" ? { kind: "base" as const } : a.environment ? { kind: "nix" as const, flake: a.environment } : undefined;
         const m = await unwrap(
           await cluster.POST("/v1/machines", {
             body: {
               project: info.project,
               thread: info.thread,
               name: a.name,
-              environment,
+              ...(environment ? { environment } : {}),
+              ...(a.capabilities !== undefined ? { capabilities: a.capabilities } : {}),
               ...(a.cpus !== undefined ? { cpus: a.cpus } : {}),
               ...(a.memory_mib !== undefined ? { memory_bytes: a.memory_mib * 2 ** 20 } : {}),
               ...(a.disk_gib !== undefined ? { disk_bytes: a.disk_gib * 2 ** 30 } : {}),

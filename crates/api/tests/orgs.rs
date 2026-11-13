@@ -895,6 +895,7 @@ async fn machines_resolve_to_their_project(pool: PgPool) {
     let anastro_db::machines::Created::Created(machine) = anastro_db::machines::create(
         &db,
         anastro_db::machines::NewMachine {
+            capabilities: Vec::new(),
             id: uuid::Uuid::now_v7(),
             project_id: project.id,
             name: "m".into(),

@@ -28,6 +28,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(get_project, rename_project, delete_project))
         .routes(routes!(get_project_notes, update_project_notes))
         .routes(routes!(get_project_inference, update_project_inference))
+        .routes(routes!(get_machine_defaults, set_machine_defaults))
         .routes(routes!(list_project_members))
         .routes(routes!(set_project_member, remove_project_member))
         .routes(routes!(
@@ -538,4 +539,53 @@ async fn create_project_service_account(
         Created::Created(sa) => Ok((StatusCode::CREATED, Json(service_account_body(sa)))),
         Created::NameTaken => Err(name_taken("service account")),
     }
+}
+
+#[utoipa::path(
+    get, path = "/v1/projects/{project}/machine-defaults", tag = "projects",
+    operation_id = "get_machine_defaults",
+    extensions(("x-roles" = json!(["project:viewer"])), ("x-resource" = json!({"kind": "project", "path": "project"}))),
+    params(("project" = uuid::Uuid, Path)),
+    responses((status = 200, body = anastro_api_types::machines::MachineDefaults))
+)]
+async fn get_machine_defaults(
+    State(state): State<AppState>,
+    Extension(project): Extension<Resource>,
+) -> Result<Json<anastro_api_types::machines::MachineDefaults>, ApiError> {
+    let value = orgs::machine_defaults(db(&state)?, project.id).await?;
+    Ok(Json(serde_json::from_value(value).map_err(|e| {
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    })?))
+}
+
+#[utoipa::path(
+    put, path = "/v1/projects/{project}/machine-defaults", tag = "projects",
+    operation_id = "set_machine_defaults",
+    extensions(("x-roles" = json!(["project:owner"])), ("x-resource" = json!({"kind": "project", "path": "project"}))),
+    params(("project" = uuid::Uuid, Path)), request_body = anastro_api_types::machines::MachineDefaults,
+    responses((status = 200, body = anastro_api_types::machines::MachineDefaults), (status = 400, body = Problem))
+)]
+async fn set_machine_defaults(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(project): Extension<Resource>,
+    Json(req): Json<anastro_api_types::machines::MachineDefaults>,
+) -> Result<Json<anastro_api_types::machines::MachineDefaults>, ApiError> {
+    super::super::machines::validate_capabilities(req.capabilities.as_deref().unwrap_or_default())?;
+    if let Some(anastro_api_types::machines::Environment::Nix { flake }) = &req.environment
+        && (flake.trim().is_empty() || super::super::machines::nixpkgs(flake))
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "a Nix environment must name a guest image flake, not a nixpkgs package",
+        ));
+    }
+    orgs::set_machine_defaults(
+        db(&state)?,
+        project.id,
+        &serde_json::to_value(&req).expect("defaults serialize"),
+        &principal.subject(),
+    )
+    .await?;
+    Ok(Json(req))
 }

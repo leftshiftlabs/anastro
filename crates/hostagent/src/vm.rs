@@ -104,6 +104,8 @@ impl GuestImage {
 
 #[derive(Debug, Clone)]
 pub struct Settings {
+    pub tart: Option<crate::tart::Tart>,
+    pub devices: crate::devices::Devices,
     /// On `node.worker.vm_disk`: `machines/<id>/` per machine.
     pub vm_dir: PathBuf,
     /// Each machine's workspace is `<workspaces>/<id>`, shared into it with
@@ -237,8 +239,16 @@ pub struct Machine {
 static EXEC_IDS: AtomicU64 = AtomicU64::new(0);
 
 impl Machine {
+    pub fn macos(&self) -> bool {
+        self.record.lock().expect("record").spec.environment == Environment::Macos
+    }
+
     pub fn vsock(&self) -> PathBuf {
-        self.dir.join("vsock.sock")
+        self.dir.join(if self.macos() {
+            "guest.sock"
+        } else {
+            "vsock.sock"
+        })
     }
 
     pub fn dir(&self) -> &Path {
@@ -263,6 +273,11 @@ impl Machine {
 
     pub fn state(&self) -> ObservedState {
         self.status.lock().expect("status").state
+    }
+
+    pub fn boot_workspace(&self) -> Option<WorkspaceSpec> {
+        let r = self.record.lock().expect("record");
+        r.booted.as_ref().unwrap_or(&r.spec).workspace.clone()
     }
 
     pub fn workspace(&self) -> Option<WorkspaceSpec> {
@@ -395,6 +410,7 @@ pub struct Manager {
     machines: Mutex<BTreeMap<Uuid, Arc<Machine>>>,
     /// Firewall updates, one at a time.
     net_lock: tokio::sync::Mutex<()>,
+    device_lock: tokio::sync::Mutex<()>,
     /// The host's routed networks the firewall was last loaded with.
     #[cfg(target_os = "linux")]
     routed: Mutex<Vec<String>>,
@@ -418,6 +434,7 @@ impl Manager {
             supervisor,
             machines: Mutex::default(),
             net_lock: tokio::sync::Mutex::new(()),
+            device_lock: tokio::sync::Mutex::new(()),
             #[cfg(target_os = "linux")]
             routed: Mutex::new(Vec::new()),
             secrets: std::sync::OnceLock::new(),
@@ -466,6 +483,15 @@ impl Manager {
         }
         manager.firewall().await?;
         Ok(manager)
+    }
+
+    pub fn machine_dwfsd(&self, id: Uuid) -> Option<Dwfsd> {
+        if let Some(m) = self.get(id)
+            && m.macos()
+        {
+            return Some(Dwfsd::new(m.dir.join("dwfsd.sock")));
+        }
+        self.settings.dwfsd.clone()
     }
 
     pub fn dwfsd(&self) -> Option<&Dwfsd> {
@@ -939,7 +965,7 @@ impl Manager {
     /// Whether the workspace its VM shares is still `dwfsd`'s live mount. An
     /// unreachable `dwfsd` isn't a reason to restart anything.
     async fn share(&self, m: &Machine, record: &Record) -> Share {
-        let (Some(d), Some(_)) = (&self.settings.dwfsd, &record.spec.workspace) else {
+        let (Some(d), Some(_)) = (self.machine_dwfsd(m.id), &record.spec.workspace) else {
             return Share::Unknown;
         };
         match d.get(m.id).await {
@@ -961,6 +987,12 @@ impl Manager {
     /// §13.7: while its workspace's lease can't be renewed, the machine is
     /// paused along with its mount, and resumed once the lease renews.
     async fn hold(&self, m: &Machine, hold: bool) {
+        if let Some(tart) = &self.settings.tart {
+            if let Err(e) = tart.hold(m.id, hold).await {
+                tracing::warn!(machine = %m.id, error = %e, "pausing/resuming the Mac sandbox");
+            }
+            return;
+        }
         let api = m.api();
         let Ok(info) = api.info().await else {
             return;
@@ -993,9 +1025,7 @@ impl Manager {
             return Ok(None);
         };
         let dwfsd = self
-            .settings
-            .dwfsd
-            .as_ref()
+            .machine_dwfsd(m.id)
             .context("the machine has a workspace, and this host runs no dwfsd")?;
         let req = MountRequest {
             workspace: ws.clone(),
@@ -1016,7 +1046,7 @@ impl Manager {
             let r = m.record.lock().expect("record");
             r.spec.workspace.is_some() || r.session.is_some()
         };
-        let Some(d) = self.settings.dwfsd.as_ref().filter(|_| had) else {
+        let Some(d) = self.machine_dwfsd(m.id).filter(|_| had) else {
             return true;
         };
         match d.unmount(m.id, true).await {
@@ -1040,6 +1070,10 @@ impl Manager {
     /// Its VM runs.
     /// Booted, and not shut down: running, or paused with its workspace.
     pub(crate) async fn alive(&self, m: &Machine) -> bool {
+        if self.settings.tart.is_some() {
+            return self.supervisor.running(&m.vm_unit()).await
+                && self.supervisor.running(&m.fs_unit()).await;
+        }
         self.supervisor.running(&m.vm_unit()).await
             && m.api()
                 .info()
@@ -1050,6 +1084,7 @@ impl Manager {
     /// The guest image a machine boots (§14.2).
     pub(crate) async fn guest_image(&self, spec: &MachineSpec) -> anyhow::Result<GuestImage> {
         match &spec.environment {
+            Environment::Macos => bail!("macOS machines require a Tart worker"),
             Environment::Base => self
                 .settings
                 .guest
@@ -1178,6 +1213,35 @@ impl Manager {
 
     async fn start(&self, m: &Arc<Machine>, record: &Record) -> anyhow::Result<()> {
         m.set(|s| s.state = ObservedState::Starting);
+        if self.settings.tart.is_some() {
+            return self.start_tart(m, record).await;
+        }
+        let _device_lock = if record
+            .spec
+            .capabilities
+            .iter()
+            .any(|c| crate::devices::exclusive(c))
+        {
+            Some(self.device_lock.lock().await)
+        } else {
+            None
+        };
+        let devices = self.settings.devices.paths(&record.spec.capabilities)?;
+        for other in self.machines() {
+            if other.id != m.id && self.supervisor.running(&other.vm_unit()).await {
+                let other = other.record();
+                anyhow::ensure!(
+                    !other
+                        .spec
+                        .capabilities
+                        .iter()
+                        .any(|c| crate::devices::exclusive(c)
+                            && record.spec.capabilities.contains(c)),
+                    "a passthrough device is already assigned to another machine"
+                );
+            }
+        }
+        self.settings.devices.validate_paths(&devices)?;
         let guest = self.guest_image(&record.spec).await?;
         // Its own address and a tap named after it, which live moves keep
         // (§9.6), unless another machine here has that address.
@@ -1257,6 +1321,53 @@ impl Manager {
         Ok(())
     }
 
+    async fn start_tart(&self, m: &Arc<Machine>, record: &Record) -> anyhow::Result<()> {
+        let tart = self.settings.tart.as_ref().context("no Tart runtime")?;
+        anyhow::ensure!(
+            record.spec.environment == Environment::Macos,
+            "a Tart worker only runs macOS environments"
+        );
+        let _capacity = self.device_lock.lock().await;
+        let running = self
+            .machines()
+            .iter()
+            .filter(|other| other.id != m.id && other.state() == ObservedState::Running)
+            .count();
+        anyhow::ensure!(
+            running < tart.max_vms,
+            "this Mac already runs its configured maximum of {} VMs",
+            tart.max_vms
+        );
+        std::fs::create_dir_all(&m.dir)?;
+        tart.prepare(m.id, &m.dir, &record.spec).await?;
+        self.supervisor
+            .start(&Unit {
+                name: m.vm_unit(),
+                argv: tart.run_argv(m.id),
+                user: None,
+                sandboxed: false,
+                writable: vec![m.dir.clone()],
+            })
+            .await?;
+        // The base image boots its guest agent and root-owned DWFS runner.
+        // Its runner holds leases under this host's identity via SSH upstream.
+        tart.connect(m.id, &m.dir, &self.supervisor).await?;
+        self.guest_answers(m, GUEST_READY).await?;
+        let session = self
+            .mount(m, record, Path::new(crate::tart::WORKSPACE))
+            .await?;
+        m.update(|r| {
+            r.session = session;
+            r.booted = Some(record.spec.clone());
+        })?;
+        m.boots.fetch_add(1, Ordering::Relaxed);
+        let hooks = m.hooks.clone().write_owned().await;
+        m.set(|s| s.state = ObservedState::Running);
+        m.touch();
+        self.hooks(m, self.workspace_path(m), hooks);
+        Ok(())
+    }
+
     /// The VM saved here, into `api`'s fresh process, running again: only
     /// as it was booted, from the guest image and Cloud Hypervisor that
     /// saved it.
@@ -1297,6 +1408,10 @@ impl Manager {
             if m.state() != ObservedState::Running || !self.alive(&m).await {
                 continue;
             }
+            if self.settings.tart.is_some() {
+                self.stop(&m).await;
+                continue;
+            }
             match self.save(&m).await {
                 Ok(()) => tracing::info!(machine = %m.id, "machine saved across the reboot"),
                 Err(e) => {
@@ -1311,6 +1426,13 @@ impl Manager {
     async fn save(&self, m: &Machine) -> anyhow::Result<()> {
         let record = m.record();
         let spec = record.booted.clone().unwrap_or(record.spec.clone());
+        anyhow::ensure!(
+            !spec
+                .capabilities
+                .iter()
+                .any(|c| crate::devices::exclusive(c)),
+            "VFIO machines cannot save VM state; checkpoint and stop them instead"
+        );
         let guest = self.guest_image(&spec).await?;
         let api = m.api();
         let hypervisor = api.ping().await?.version;
@@ -1399,7 +1521,11 @@ impl Manager {
                 vsock: m.vsock(),
                 env,
             };
-            let report = crate::hooks::run(&workspace, &shell, move || drop(hooks)).await;
+            let report = if m.macos() {
+                crate::hooks::run_remote(&m.vsock(), &shell, move || drop(hooks)).await
+            } else {
+                crate::hooks::run(&workspace, &shell, move || drop(hooks)).await
+            };
             if report != crate::hooks::Report::default() {
                 tracing::info!(machine = %m.id, rebuilt = ?report.rebuilt, unchanged = ?report.unchanged, failed = ?report.failed, services = ?report.started, ready = ?report.ready, "workspace hooks");
             }
@@ -1435,6 +1561,14 @@ impl Manager {
             file: None,
         };
         ch::VmConfig {
+            devices: self
+                .settings
+                .devices
+                .paths(&record.spec.capabilities)
+                .expect("validated before VM creation")
+                .into_iter()
+                .map(|path| ch::Device { path })
+                .collect(),
             cpus: ch::Cpus {
                 boot_vcpus: record.spec.cpus,
                 max_vcpus: record.spec.cpus,
@@ -1508,6 +1642,26 @@ impl Manager {
         // Restored after this, it would run on what it saw before.
         self.forget_saved(m);
         m.set(|s| s.state = ObservedState::Stopping);
+        if let Some(tart) = &self.settings.tart {
+            let _ = tart.hold(m.id, false).await;
+            if let Some(delivery) = self.secrets() {
+                delivery.clear_machine_files(m).await;
+            }
+            let _ = guest::sync(&m.vsock(), Duration::from_secs(30)).await;
+            if let Err(e) = tart.quiesce(m.id).await {
+                tracing::warn!(machine = %m.id, error = %e, "quiescing Tart before checkpoint");
+                return;
+            }
+            if !self.unmount(m).await {
+                return;
+            }
+            if let Err(e) = tart.stop(m.id).await {
+                tracing::warn!(machine = %m.id, error = %e, "stopping Tart");
+            }
+            self.release(m).await;
+            m.set(|s| s.state = ObservedState::Stopped);
+            return;
+        }
         if self.supervisor.running(&m.vm_unit()).await {
             let api = m.api();
             // A paused guest can't power itself off.
@@ -1569,6 +1723,12 @@ impl Manager {
     /// Stop it and delete everything it had here.
     async fn destroy(&self, m: &Arc<Machine>) {
         self.stop(m).await;
+        if let Some(tart) = &self.settings.tart
+            && let Err(e) = tart.delete(m.id, &m.dir).await
+        {
+            tracing::error!(machine = %m.id, error = %e, "deleting the machine's Tart VM; retrying later");
+            return;
+        }
         let workspace = self.settings.workspaces.join(m.id.to_string());
         if is_mount_point(&workspace) {
             // Deleting through the mount would delete the branch's files.
@@ -1646,7 +1806,8 @@ impl Machine {
 /// A change only a reboot applies. Its env reaches each new process without
 /// one, and its name is only a label.
 fn needs_restart(booted: &MachineSpec, spec: &MachineSpec) -> bool {
-    booted.cpus != spec.cpus
+    booted.capabilities != spec.capabilities
+        || booted.cpus != spec.cpus
         || booted.memory_bytes != spec.memory_bytes
         || booted.disk_bytes != spec.disk_bytes
         || booted.environment != spec.environment
@@ -1759,10 +1920,15 @@ pub mod fake {
     pub struct Vmm {
         units: Arc<Mutex<HashMap<String, Vec<JoinHandle<()>>>>>,
         pub vms: Mutex<HashMap<String, mock::Shared>>,
+        pub argvs: Mutex<HashMap<String, Vec<String>>>,
     }
 
     impl Vmm {
         pub fn start(&self, unit: &Unit) -> anyhow::Result<()> {
+            self.argvs
+                .lock()
+                .unwrap()
+                .insert(unit.name.clone(), unit.argv.clone());
             let arg = |prefix: &str| {
                 unit.argv
                     .iter()
@@ -1770,7 +1936,15 @@ pub mod fake {
                     .map(std::path::PathBuf::from)
             };
             let mut tasks = Vec::new();
-            if unit.name.starts_with("anastro-vfs-") {
+            if unit.argv.iter().any(|a| a == "--net-softnet") {
+                let dir = unit.writable.first().expect("Tart machine directory");
+                tasks.push(crate::guest::fake::serve_direct(
+                    &dir.join("guest.sock"),
+                    || {},
+                ));
+            } else if unit.argv.iter().any(|a| a == "-T") {
+                // A Tart SSH tunnel. Its sockets are the test's stand-ins.
+            } else if unit.name.starts_with("anastro-vfs-") {
                 let socket = arg("--socket-path=").expect("socket path");
                 let listener = tokio::net::UnixListener::bind(&socket)?;
                 tasks.push(tokio::spawn(async move {
@@ -1841,6 +2015,7 @@ pub mod tests {
 
     pub fn spec(name: &str) -> MachineSpec {
         MachineSpec {
+            capabilities: Vec::new(),
             name: name.into(),
             cpus: 2,
             memory_bytes: 1 << 30,
@@ -1912,6 +2087,8 @@ pub mod tests {
         std::fs::write(image.join("rootfs"), "").unwrap();
         Manager::open(
             Settings {
+                tart: None,
+                devices: Default::default(),
                 vm_dir: dir.join("vms"),
                 workspaces: dir.join("ws"),
                 dwfsd,

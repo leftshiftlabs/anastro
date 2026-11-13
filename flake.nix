@@ -17,6 +17,7 @@
     }:
     {
       nixosModules.default = ./nix/modules/anastro.nix;
+      darwinModules.worker = ./nix/macos/worker.nix;
 
       # A guest environment for machines (§14.2), for a flake of your own:
       #   packages.aarch64-linux.python = anastro.lib.guestEnvironment {
@@ -27,14 +28,20 @@
           system,
           name ? "anastro-guest-env",
           packages ? (_: [ ]),
+          guestKernel ? null,
+          firmware ? (_: [ ]),
         }:
         let
           pkgs = nixpkgs.legacyPackages.${system};
         in
-        (import ./nix/guest { inherit pkgs; }).environment {
-          inherit name;
-          packages = packages pkgs;
-        };
+        (import ./nix/guest { inherit pkgs; }).environment (
+          {
+            inherit name;
+            packages = packages pkgs;
+            firmware = firmware pkgs;
+          }
+          // nixpkgs.lib.optionalAttrs (guestKernel != null) { inherit guestKernel; }
+        );
 
       # The node image as it ships (§3.1), per architecture:
       # .#nixosConfigurations.node-<arch>.config.system.build.{image,installer,iso,release}.

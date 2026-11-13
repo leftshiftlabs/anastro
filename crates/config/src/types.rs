@@ -1151,6 +1151,13 @@ mod node_boot_tests {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NodeWorker {
+    /// Worker capabilities, e.g. xcode or ios-simulator.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Exclusive VFIO devices: gpu:<name> or usb:<name> to a PCI sysfs path.
+    /// USB assigns an entire controller, never a host USB device node.
+    #[serde(default)]
+    pub devices: std::collections::BTreeMap<String, String>,
     pub max_cpu: Option<String>,
     pub max_memory: Option<String>,
     pub vm_disk: Option<String>,

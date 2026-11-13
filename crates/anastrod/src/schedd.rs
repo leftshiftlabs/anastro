@@ -21,6 +21,10 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_IDLE_SPIN_DOWN", value_parser = humantime::parse_duration, default_value = "15m")]
     idle_spin_down: Duration,
 
+    /// Destroy unretained machines after their creating thread is archived.
+    #[arg(long, env = "ANASTRO_DESTROY_AFTER_ARCHIVE", value_parser = humantime::parse_duration, default_value = "7d")]
+    destroy_after_archive: Duration,
+
     /// A host that misses heartbeats this long is unreachable.
     #[arg(long, env = "ANASTRO_HOST_UNREACHABLE_AFTER", value_parser = humantime::parse_duration, default_value = "15s")]
     unreachable_after: Duration,
@@ -90,6 +94,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     };
     let opts = anastro_scheduler::Options {
         idle_spin_down: args.idle_spin_down,
+        destroy_after_archive: args.destroy_after_archive,
         unreachable_after: args.unreachable_after,
         lost_after: args.lost_after,
         gc,

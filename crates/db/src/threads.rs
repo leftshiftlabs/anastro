@@ -251,6 +251,7 @@ pub async fn archive(db: &Db, id: Uuid, by: Uuid) -> Result<bool, sqlx::Error> {
         > 0;
     if done {
         revoke(&mut tx, id).await?;
+        crate::machines::archive_thread_machines(&mut tx, id, &format!("user:{by}")).await?;
         emit_event(
             &mut *tx,
             "thread.archived",

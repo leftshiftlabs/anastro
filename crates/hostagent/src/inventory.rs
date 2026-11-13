@@ -24,6 +24,19 @@ pub fn cpus() -> u32 {
     std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
 }
 
+#[cfg(target_os = "macos")]
+pub fn memory_bytes() -> anyhow::Result<u64> {
+    let out = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()?;
+    anyhow::ensure!(out.status.success(), "sysctl hw.memsize failed");
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .context("hw.memsize")
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn memory_bytes() -> anyhow::Result<u64> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").context("reading /proc/meminfo")?;
     meminfo

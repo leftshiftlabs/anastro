@@ -36,6 +36,8 @@ pub enum DesiredMachineState {
 pub enum Environment {
     /// The guest image shipped with Anastro.
     Base,
+    /// A macOS VM cloned from the worker's configured Tart image.
+    Macos,
     /// A Nix flake output that builds a guest environment, e.g.
     /// `github:acme/envs#node`.
     Nix { flake: String },
@@ -64,6 +66,11 @@ pub struct Creator {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Machine {
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Keep this machine after its creating thread is archived.
+    #[serde(default)]
+    pub retained: bool,
     pub id: Uuid,
     pub project: Uuid,
     pub name: String,
@@ -187,6 +194,8 @@ pub struct DrainHost {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct CreateMachine {
+    /// Overrides the project's required worker capabilities, including with [].
+    pub capabilities: Option<Vec<String>>,
     pub project: Uuid,
     /// Unique in the project among machines that exist. Default: generated.
     pub name: Option<String>,
@@ -521,6 +530,8 @@ pub enum HostState {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct HostInventory {
+    #[serde(default)]
+    pub capabilities: Vec<String>,
     pub arch: String,
     pub cpus: u32,
     pub memory_bytes: u64,
@@ -657,4 +668,16 @@ pub struct SavedFile {
 pub struct RemoveHost {
     #[serde(default)]
     pub detach_stopped: bool,
+}
+
+/// Project defaults applied when a create omits its environment or capabilities.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct MachineDefaults {
+    pub environment: Option<Environment>,
+    pub capabilities: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct MachineRetention {
+    pub retained: bool,
 }

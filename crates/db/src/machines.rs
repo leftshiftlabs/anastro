@@ -25,6 +25,8 @@ pub const TRUSTED_ONLY: &str = "controlplane:trusted-only";
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Machine {
+    pub capabilities: Vec<String>,
+    pub retained: bool,
     pub id: Uuid,
     pub project_id: Uuid,
     pub name: String,
@@ -101,6 +103,7 @@ impl Machine {
 
     fn spec(&self) -> proto::MachineSpec {
         proto::MachineSpec {
+            capabilities: self.capabilities.clone(),
             name: self.name.clone(),
             cpus: self.cpus as u32,
             memory_bytes: self.memory_bytes as u64,
@@ -118,7 +121,7 @@ macro_rules! machine {
     () => {
         "select m.id, m.project_id, m.name, m.owner_id, m.creator_kind, m.creator_id, \
     m.thread_id, m.state, m.desired_state, m.generation, m.host_id, h.node as host_node, \
-    m.environment, m.cpus, m.memory_bytes, m.disk_bytes, m.env, m.tolerations, m.ip, m.error, \
+    m.capabilities, m.retained, m.environment, m.cpus, m.memory_bytes, m.disk_bytes, m.env, m.tolerations, m.ip, m.error, \
     m.last_activity, m.running_since, m.created_at, m.updated_at, m.destroyed_at, \
     m.workspace_id, m.branch_id, w.org_id as workspace_org, b.head, \
     m.move_from, m.move_to, hf.node as move_from_node, ht.node as move_to_node, m.move_waiting, \
@@ -141,6 +144,7 @@ macro_rules! clear_move {
 
 #[derive(Debug, Clone)]
 pub struct NewMachine {
+    pub capabilities: Vec<String>,
     /// Made by the caller ([`Uuid::now_v7`]), which names the workspace
     /// after it.
     pub id: Uuid,
@@ -193,7 +197,7 @@ pub async fn create_in(
     let inserted = sqlx::query(
         "insert into machines.machines (id, project_id, name, owner_id, creator_kind, creator_id, \
          thread_id, environment, cpus, memory_bytes, disk_bytes, env, tolerations, workspace_id, \
-         branch_id) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+         branch_id, capabilities) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) \
          on conflict do nothing",
     )
     .bind(id)
@@ -211,6 +215,7 @@ pub async fn create_in(
     .bind(&new.tolerations)
     .bind(new.workspace.map(|w| w.0))
     .bind(new.workspace.map(|w| w.1))
+    .bind(&new.capabilities)
     .execute(&mut **tx)
     .await?
     .rows_affected();
@@ -510,6 +515,20 @@ async fn start_move(
     if let Err(why) = movable(&m) {
         return Ok(Transition::Conflict(why));
     }
+    let unsupported_live = m.environment.get("kind").and_then(|v| v.as_str()) == Some("macos")
+        || m.capabilities
+            .iter()
+            .any(|c| c.starts_with("gpu:") || c.starts_with("usb:"));
+    if unsupported_live && !opts.graceful && !opts.allow_stop {
+        return Ok(Transition::Conflict(
+            "macOS and passthrough machines require a graceful move; use graceful or allow_stop"
+                .into(),
+        ));
+    }
+    let opts = MoveOptions {
+        graceful: opts.graceful || unsupported_live,
+        ..opts
+    };
     let to = opts.to;
     // Already on its way: the handover has begun.
     if m.state == "pending" {
@@ -770,6 +789,8 @@ pub struct Host {
     /// What the machines placed on it take: CPUs and memory of those that
     /// run or are about to, disk of all of them; and what machines moving
     /// to it take (§13.7).
+    pub used_capabilities: Vec<String>,
+    pub used_slots: i64,
     pub used_cpus: i64,
     pub used_memory_bytes: i64,
     pub used_disk_bytes: i64,
@@ -804,10 +825,11 @@ macro_rules! host {
         "select h.id, h.node, h.endpoint_id, h.inventory, h.taints, h.cordoned, h.free, \
     h.state, h.last_heartbeat, h.registered_at, \
     exists (select from auth.nodes n where n.name = h.node) as controlplane, \
-    coalesce(u.cpus, 0)::bigint as used_cpus, coalesce(u.memory, 0)::bigint as used_memory_bytes, \
+    array(select distinct cap from machines.machines d cross join lateral unnest(d.capabilities) cap where (d.host_id = h.id and d.state in ('starting', 'running', 'stopping', 'destroying')) or (d.move_to = h.id and (d.state = 'pending' or d.move_attempt is not null))) as used_capabilities, \
+    coalesce(u.slots, 0)::bigint as used_slots, coalesce(u.cpus, 0)::bigint as used_cpus, coalesce(u.memory, 0)::bigint as used_memory_bytes, \
     coalesce(u.disk, 0)::bigint as used_disk_bytes, coalesce(u.machines, 0)::bigint as machines \
     from machines.hosts h left join lateral ( \
-      select sum(m.cpus) filter (where m.state in ('starting', 'running', 'stopping') or (m.desired_state = 'running' and m.state <> 'pending') or m.host_id <> h.id) as cpus, \
+      select count(*) filter (where m.state in ('starting', 'running', 'stopping') or (m.desired_state = 'running' and m.state <> 'pending') or m.host_id <> h.id) as slots, sum(m.cpus) filter (where m.state in ('starting', 'running', 'stopping') or (m.desired_state = 'running' and m.state <> 'pending') or m.host_id <> h.id) as cpus, \
              sum(m.memory_bytes) filter (where m.state in ('starting', 'running', 'stopping') or (m.desired_state = 'running' and m.state <> 'pending') or m.host_id <> h.id) as memory, \
              sum(m.disk_bytes) as disk, count(*) filter (where m.host_id = h.id) as machines \
       from machines.machines m where m.state <> 'destroyed' and (m.host_id = h.id \
@@ -2629,4 +2651,97 @@ pub async fn admit_host(db: &Db, node: &str, actor: &str) -> Result<bool, sqlx::
     }
     tx.commit().await?;
     Ok(removed)
+}
+
+/// Keep a thread-created machine beyond archive expiry. Serialized with expiry.
+pub async fn retain(db: &Db, id: Uuid, retained: bool, actor: &str) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let Some(m) = lock(&mut tx, id).await? else {
+        return Ok(false);
+    };
+    if m.desired_state == "destroyed" {
+        return Ok(false);
+    }
+    sqlx::query("update machines.machines set retained = $2, updated_at = now() where id = $1")
+        .bind(id)
+        .bind(retained)
+        .execute(&mut *tx)
+        .await?;
+    event(
+        &mut tx,
+        "machine.retention",
+        &m,
+        json!({"actor": actor, "retained": retained}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Thread-created machines only. A new attachment, retention, a snapshot pin,
+/// or unarchiving the creator protects them. The normal destroy transition
+/// leaves the host responsible for its final checkpoint and unmount.
+pub async fn destroy_archived(
+    db: &Db,
+    after: std::time::Duration,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    // Reconcile archives made by older nodes too. Those archives did not
+    // detach/stop machines, so expiry cannot rely on the API event alone.
+    let archived: Vec<Uuid> = sqlx::query_scalar(
+        "select t.id from threads.threads t where t.archived_at is not null \
+         and exists (select from machines.machines m where m.thread_id = t.id) \
+         order by t.id for update of t skip locked",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for thread in archived {
+        archive_thread_machines(&mut tx, thread, "schedd:archived").await?;
+    }
+
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "select m.id from machines.machines m join threads.threads t on t.id = m.creator_id \
+         where m.creator_kind = 'thread' and t.archived_at < now() - make_interval(secs => $1) \
+         and not m.retained and m.thread_id is null and m.desired_state <> 'destroyed' \
+         and not exists (select from dwfs.pins p join dwfs.snapshots s on s.id = p.snapshot_id \
+           join dwfs.workspaces w on w.id = s.workspace_id where w.id = m.workspace_id) \
+         order by m.id for update of m, t skip locked",
+    )
+    .bind(after.as_secs_f64())
+    .fetch_all(&mut *tx)
+    .await?;
+    for id in &ids {
+        request_in(&mut tx, *id, Request::Destroy, "schedd:archive_expired").await?;
+    }
+    tx.commit().await?;
+    Ok(ids)
+}
+
+pub(crate) async fn archive_thread_machines(
+    tx: &mut Transaction<'_, Postgres>,
+    thread: Uuid,
+    actor: &str,
+) -> Result<(), sqlx::Error> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "select id from machines.machines where thread_id = $1 order by id for update",
+    )
+    .bind(thread)
+    .fetch_all(&mut **tx)
+    .await?;
+    for id in ids {
+        if let Some(m) = fetch(tx, id).await? {
+            set_thread(tx, id, None).await?;
+            event(
+                tx,
+                "machine.detached",
+                &m,
+                json!({"actor": actor, "thread": thread, "reason": "archived"}),
+            )
+            .await?;
+            request_in(tx, id, Request::SpinDown, actor).await?;
+        }
+    }
+    Ok(())
 }

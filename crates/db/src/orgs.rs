@@ -1107,3 +1107,34 @@ mod tests {
         assert!(project_rank("editor") > project_rank("viewer"));
     }
 }
+
+pub async fn machine_defaults(db: &Db, project: Uuid) -> Result<serde_json::Value, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_scalar("select machine_defaults from auth.projects where id = $1")
+        .bind(project)
+        .fetch_one(&mut *conn)
+        .await
+}
+
+pub async fn set_machine_defaults(
+    db: &Db,
+    project: Uuid,
+    defaults: &serde_json::Value,
+    actor: &str,
+) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    sqlx::query("update auth.projects set machine_defaults = $2 where id = $1")
+        .bind(project)
+        .bind(defaults)
+        .execute(&mut *tx)
+        .await?;
+    crate::emit_event(
+        &mut *tx,
+        "project.machine_defaults",
+        &format!("project:{project}"),
+        serde_json::json!({"actor": actor, "defaults": defaults}),
+    )
+    .await?;
+    tx.commit().await
+}

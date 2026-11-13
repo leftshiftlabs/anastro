@@ -289,6 +289,7 @@ impl Delivery {
             .clone();
         let mut d = entry.lock_owned().await;
         if d.boot_count != m.boots() {
+            self.clear_remote(m, &d).await;
             self.clear(m.id, &mut d);
             d.boot_count = m.boots();
             d.boot = Uuid::now_v7();
@@ -306,7 +307,7 @@ impl Delivery {
     pub async fn session(&self, m: &Machine) -> Session {
         let mut d = self.entry(m).await;
         if d.checked.is_none_or(|t| t.elapsed() >= d.recheck) {
-            self.refresh(m.id, &mut d).await;
+            self.refresh(m, &mut d).await;
         }
         if d.token_due() {
             self.refresh_token(m.id, &mut d).await;
@@ -360,10 +361,27 @@ impl Delivery {
         }
     }
 
-    async fn refresh(&self, id: Uuid, d: &mut Delivered) {
+    async fn refresh(&self, m: &Machine, d: &mut Delivered) {
+        let id = m.id;
+        let declared = if m.macos() {
+            #[derive(serde::Deserialize)]
+            struct File {
+                #[serde(default)]
+                secret: Vec<DeclaredSecret>,
+            }
+            crate::guest::workspace_read(&m.vsock(), ".dwfs.toml")
+                .await
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|s| toml::from_str::<File>(&s).ok())
+                .map(|f| f.secret)
+                .unwrap_or_default()
+        } else {
+            declared(&self.workspace(id))
+        };
         let req = SecretsRequest {
             boot: d.boot,
-            declared: declared(&self.workspace(id)),
+            declared,
             have: d.version.clone(),
         };
         let got = match self.source.secrets(id, &req).await {
@@ -383,6 +401,7 @@ impl Delivery {
         if got.unchanged {
             return;
         }
+        self.clear_remote(m, d).await;
         self.clear(id, d);
         d.version = Some(got.version);
         let mut patterns = scrub::Patterns::default();
@@ -394,7 +413,12 @@ impl Delivery {
                     d.env.insert(var, s.value);
                 }
                 SecretTarget::File { path, mode } => {
-                    match write_file(&self.workspace(id), &path, mode, &s.value) {
+                    let written = if m.macos() {
+                        crate::guest::workspace_write(&m.vsock(), &path, mode, &s.value).await
+                    } else {
+                        write_file(&self.workspace(id), &path, mode, &s.value)
+                    };
+                    match written {
                         Ok(()) => d.files.push(path),
                         Err(e) => {
                             tracing::warn!(machine = %id, path, error = format!("{e:#}"), "writing a file secret")
@@ -406,6 +430,22 @@ impl Delivery {
         *d.scrub.write().expect("patterns") = patterns;
         d.scrub_tokens();
         tracing::info!(machine = %id, env = d.env.len(), files = d.files.len(), "delivered the machine's secrets");
+    }
+
+    async fn clear_remote(&self, m: &Machine, d: &Delivered) {
+        if m.macos() {
+            for path in &d.files {
+                let _ = crate::guest::workspace_remove(&m.vsock(), path).await;
+            }
+        }
+    }
+
+    pub async fn clear_machine_files(&self, m: &Machine) {
+        let entry = self.machines.lock().expect("machines").get(&m.id).cloned();
+        if let Some(entry) = entry {
+            let d = entry.lock().await;
+            self.clear_remote(m, &d).await;
+        }
     }
 
     /// Drop the values and remove the file secrets.
@@ -662,12 +702,25 @@ pub async fn serve_host_ports(
             match bound {
                 Ok((host, gateway)) => {
                     let delivery = delivery.clone();
+                    let upstream = if m.macos() {
+                        bind(&m.dir().join("upstream.sock"), owner).ok()
+                    } else {
+                        None
+                    };
+                    let manager = manager.clone();
                     listening.insert(
                         m.id,
                         tokio::spawn(async move {
                             tokio::join!(
+                                async {
+                                    if let Some(listener) = upstream {
+                                        crate::mac_upstream::serve(listener, manager, m.id).await;
+                                    } else {
+                                        std::future::pending::<()>().await;
+                                    }
+                                },
                                 host_port(host, m.clone(), delivery.clone()),
-                                crate::gateway::serve(gateway, m, delivery),
+                                crate::gateway::serve(gateway, m.clone(), delivery),
                             );
                         }),
                     );

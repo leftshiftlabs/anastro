@@ -543,6 +543,44 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
                 ),
             );
         }
+        if let Some(worker) = &node.worker {
+            if is_cp && !worker.devices.is_empty() {
+                err(
+                    "node.worker.devices",
+                    "GPU/USB passthrough requires a dedicated worker".into(),
+                );
+            }
+            let mut paths = std::collections::HashSet::new();
+            for (name, path) in &worker.devices {
+                if !(name.starts_with("gpu:") || name.starts_with("usb:"))
+                    || name.len() <= 4
+                    || !valid_pci_path(path)
+                {
+                    err(
+                        "node.worker.devices",
+                        format!(
+                            "{name:?}: use gpu:<name> or usb:<name> with /sys/bus/pci/devices/0000:00:00.0"
+                        ),
+                    );
+                }
+                if !paths.insert(path) {
+                    err(
+                        "node.worker.devices",
+                        format!("{path} is assigned more than once"),
+                    );
+                }
+            }
+            if worker
+                .capabilities
+                .iter()
+                .any(|c| c.starts_with("gpu:") || c.starts_with("usb:"))
+            {
+                err(
+                    "node.worker.capabilities",
+                    "GPU/USB capabilities must be declared in node.worker.devices".into(),
+                );
+            }
+        }
         if is_worker
             && is_cp
             && cp.len() > 1
@@ -837,4 +875,16 @@ fn duration(path: &str, value: &str, err: &mut impl FnMut(&str, String)) -> Opti
             None
         }
     }
+}
+
+fn valid_pci_path(path: &str) -> bool {
+    let Some(id) = path.strip_prefix("/sys/bus/pci/devices/") else {
+        return false;
+    };
+    id.len() == 12
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b':',
+            10 => b == b'.',
+            _ => b.is_ascii_hexdigit(),
+        })
 }

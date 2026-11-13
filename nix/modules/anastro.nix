@@ -411,9 +411,12 @@ in
     boot.kernelModules = [
       "softdog"
       "fuse"
+      "vfio-pci"
+      "vfio_iommu_type1"
     ];
     services.udev.extraRules = ''
       KERNEL=="watchdog", OWNER="patroni", GROUP="patroni", MODE="0600"
+      SUBSYSTEM=="vfio", GROUP="kvm", MODE="0660"
     '';
 
     # §2.1: the node API, and the node's iroh endpoint. Root: it renders the

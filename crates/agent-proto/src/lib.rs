@@ -91,6 +91,12 @@ pub struct RegisterResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Inventory {
+    /// Maximum running machines, e.g. the macOS license limit.
+    #[serde(default)]
+    pub max_machines: Option<u32>,
+    /// Capabilities explicitly configured on this worker.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
     /// `aarch64` or `x86_64`.
     pub arch: String,
     pub cpus: u32,
@@ -182,6 +188,9 @@ pub enum DesiredState {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MachineSpec {
+    /// Required worker capabilities; an empty list allows any compatible worker.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
     pub name: String,
     pub cpus: u32,
     pub memory_bytes: u64,
@@ -212,6 +221,8 @@ pub struct WorkspaceSpec {
 pub enum Environment {
     /// The guest image shipped with Anastro.
     Base,
+    /// A macOS VM cloned from the worker's configured Tart image.
+    Macos,
     /// A Nix flake output that builds a guest environment.
     Nix { flake: String },
 }

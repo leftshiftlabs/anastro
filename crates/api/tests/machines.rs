@@ -3889,3 +3889,264 @@ async fn operational_bridge_enforces_roles_and_preserves_node_errors(pool: PgPoo
     );
     task.abort();
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn project_machine_defaults_inherit_override_and_require_owner(pool: PgPool) {
+    let c = Cluster::new(pool, None).await;
+    let path = format!("/v1/projects/{}/machine-defaults", c.project);
+    let defaults = json!({"environment": {"kind": "macos"}, "capabilities": ["xcode"]});
+    let (status, _) = c
+        .call(Method::PUT, &path, Some(c.alice), Some(defaults.clone()))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    sqlx::query(
+        "update auth.project_members set role = 'owner' where project_id = $1 and user_id = $2",
+    )
+    .bind(c.project)
+    .bind(c.alice_id)
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    let (status, got) = c
+        .call(Method::PUT, &path, Some(c.alice), Some(defaults.clone()))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(c.get(&path).await, defaults);
+    let mac = c.create(json!({"name":"mac"})).await;
+    assert_eq!(mac["environment"], json!({"kind":"macos"}));
+    assert_eq!(mac["capabilities"], json!(["xcode"]));
+    assert_eq!(mac["resources"]["cpus"], 4);
+    assert_eq!(mac["resources"]["disk_bytes"], 64_u64 << 30);
+    let linux = c
+        .create(json!({"environment":{"kind":"base"}, "capabilities":[]}))
+        .await;
+    assert_eq!(linux["environment"], json!({"kind":"base"}));
+    assert_eq!(linux["capabilities"], json!([]));
+    let (status, _) = c
+        .post(
+            "/v1/machines",
+            json!({"project":c.project,"environment":{"kind":"macos"},"capabilities":["usb:lab"]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = c
+        .call(
+            Method::PUT,
+            &path,
+            Some(c.alice),
+            Some(json!({"capabilities":["invalid capability"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let other = project(&c.pool, "alice", "viewer").await;
+    assert_eq!(
+        c.get(&format!("/v1/projects/{other}/machine-defaults"))
+            .await,
+        json!({"environment":null,"capabilities":null})
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn archived_machine_expiry_preserves_kept_reattached_direct_and_unarchived(pool: PgPool) {
+    let c = Cluster::new(pool, None).await;
+    let t = c.thread().await;
+    let direct = c.create(json!({"thread":t})).await;
+    let mut made = Vec::new();
+    for name in ["expire", "kept", "reattached"] {
+        let m = c.create(json!({"name":name, "thread":t})).await;
+        let id = Uuid::parse_str(m["id"].as_str().unwrap()).unwrap();
+        sqlx::query(
+            "update machines.machines set creator_kind = 'thread', creator_id = $2 where id = $1",
+        )
+        .bind(id)
+        .bind(t)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+        made.push(id);
+    }
+    assert!(
+        anastro_db::threads::archive(&c.db, t, c.alice_id)
+            .await
+            .unwrap()
+    );
+    for id in &made {
+        let m = c.machine(&json!(id)).await;
+        assert_eq!(m["thread"], Value::Null);
+        assert_eq!(m["desired_state"], "stopped");
+    }
+    let keep_path = format!("/v1/machines/{}/retention", made[1]);
+    let (status, kept) = c
+        .call(
+            Method::PUT,
+            &keep_path,
+            Some(c.alice),
+            Some(json!({"retained":true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{kept}");
+    let next = c.thread().await;
+    let (status, _) = c
+        .post(
+            &format!("/v1/machines/{}/attach", made[2]),
+            json!({"thread":next}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    sqlx::query("update threads.threads set archived_at = now() - interval '8 days' where id = $1")
+        .bind(t)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    assert!(
+        anastro_db::machines::destroy_archived(&c.db, Duration::from_secs(9 * 86400))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        anastro_db::threads::unarchive(&c.db, t, c.alice_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        anastro_db::machines::destroy_archived(&c.db, Duration::ZERO)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    anastro_db::threads::archive(&c.db, t, c.alice_id)
+        .await
+        .unwrap();
+    sqlx::query("update threads.threads set archived_at = now() - interval '8 days' where id = $1")
+        .bind(t)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let pass = c.pass().await;
+    assert_eq!(pass.archive_destroyed, vec![made[0]]);
+    assert!(c.pass().await.archive_destroyed.is_empty());
+    assert_eq!(c.machine(&direct["id"]).await["desired_state"], "stopped");
+    assert_eq!(c.machine(&json!(made[1])).await["desired_state"], "stopped");
+    assert_eq!(c.machine(&json!(made[2])).await["thread"], json!(next));
+    let (status, _) = c
+        .call(
+            Method::PUT,
+            &format!("/v1/machines/{}/retention", made[0]),
+            Some(c.alice),
+            Some(json!({"retained":true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_snapshot_pin_protects_a_thread_created_machine_from_archive_expiry(pool: PgPool) {
+    let c = Cluster::with_workspaces(pool).await;
+    let t = c.thread().await;
+    let m = c.create(json!({"thread":t})).await;
+    let id = Uuid::parse_str(m["id"].as_str().unwrap()).unwrap();
+    sqlx::query(
+        "update machines.machines set creator_kind = 'thread', creator_id = $2 where id = $1",
+    )
+    .bind(id)
+    .bind(t)
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    let snapshot = "ab".repeat(32);
+    sqlx::query("insert into dwfs.snapshots (id, org_id, lineage_id, workspace_id, branch_id, epoch, state, format_version, manifest_key) select $1, w.org_id, w.lineage_id, w.id, m.branch_id, 1, 'portable', '1', 'test' from machines.machines m join dwfs.workspaces w on w.id = m.workspace_id where m.id = $2")
+        .bind(&snapshot).bind(id).execute(&c.pool).await.unwrap();
+    sqlx::query("insert into dwfs.pins (snapshot_id, owner) values ($1, 'user')")
+        .bind(&snapshot)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    anastro_db::threads::archive(&c.db, t, c.alice_id)
+        .await
+        .unwrap();
+    assert!(
+        anastro_db::machines::destroy_archived(&c.db, Duration::ZERO)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    sqlx::query("delete from dwfs.pins where snapshot_id = $1")
+        .bind(snapshot)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        anastro_db::machines::destroy_archived(&c.db, Duration::ZERO)
+            .await
+            .unwrap(),
+        vec![id]
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn passthrough_capabilities_are_exclusive_across_passes_and_resumes(pool: PgPool) {
+    let config = tempfile::tempdir().unwrap();
+    let key = SecretKey::generate();
+    let path = config.path().join("config.json");
+    std::fs::write(&path, json!({"config":"", "issued_at":0, "signer":"", "signature":"", "endpoints":{"w1":key.public().to_string()}}).to_string()).unwrap();
+    let c = Cluster::new(pool, Some(path)).await;
+    let mut fake = FakeHost::new("w1", key, c.agent.clone());
+    fake.inventory.capabilities = vec!["gpu:cuda".into()];
+    let host = c.host_with(fake).await;
+    let a = c.create(json!({"name":"first", "capabilities":["gpu:cuda"], "environment":{"kind":"nix","flake":"github:acme/images#cuda"}})).await;
+    let b = c.create(json!({"name":"second", "capabilities":["gpu:cuda"], "environment":{"kind":"nix","flake":"github:acme/images#cuda"}})).await;
+    assert_eq!(c.pass().await.placed.len(), 1);
+    host.heartbeat().await.unwrap();
+    host.heartbeat().await.unwrap();
+    assert_eq!(c.machine(&b["id"]).await["state"], "pending");
+    c.post(
+        &format!("/v1/machines/{}/spin-down", a["id"].as_str().unwrap()),
+        json!({}),
+    )
+    .await;
+    host.heartbeat().await.unwrap();
+    host.heartbeat().await.unwrap();
+    assert_eq!(c.pass().await.placed.len(), 1);
+    host.heartbeat().await.unwrap();
+    host.heartbeat().await.unwrap();
+    c.post(
+        &format!("/v1/machines/{}/resume", a["id"].as_str().unwrap()),
+        json!({}),
+    )
+    .await;
+    assert!(
+        c.pass().await.placed.is_empty(),
+        "a previous host does not let it take a device another machine uses"
+    );
+    assert_eq!(c.machine(&a["id"]).await["state"], "pending");
+    assert_eq!(c.machine(&b["id"]).await["state"], "running");
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn archive_cleanup_catches_up_with_archives_from_older_nodes(pool: PgPool) {
+    let c = Cluster::new(pool, None).await;
+    let thread = c.thread().await;
+    let made = c.create(json!({"thread": thread})).await;
+    let direct = c.create(json!({"thread": thread})).await;
+    let id = Uuid::parse_str(made["id"].as_str().unwrap()).unwrap();
+    sqlx::query(
+        "update machines.machines set creator_kind = 'thread', creator_id = $2 where id = $1",
+    )
+    .bind(id)
+    .bind(thread)
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    // The old archive operation only changed archived_at and token validity.
+    sqlx::query("update threads.threads set archived_at = now() - interval '8 days' where id = $1")
+        .bind(thread)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let pass = c.pass().await;
+    assert_eq!(pass.archive_destroyed, vec![id]);
+    let direct = c.machine(&direct["id"]).await;
+    assert!(direct["thread"].is_null());
+    assert_eq!(direct["desired_state"], "stopped");
+}

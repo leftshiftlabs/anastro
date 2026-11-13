@@ -533,3 +533,44 @@ fn auth_rules() {
         ]
     );
 }
+
+#[test]
+fn passthrough_configuration_rejects_converged_and_raw_usb_assignments() {
+    let repo = Repo::load(examples().join("single-node")).unwrap();
+    let mut cfg = repo.node_config("node1").unwrap();
+    cfg.cluster.operator_keys = vec![SecretKey::generate().public().to_string()];
+    let worker = cfg
+        .node
+        .as_mut()
+        .unwrap()
+        .worker
+        .get_or_insert_with(Default::default);
+    worker
+        .devices
+        .insert("usb:lab".into(), "/dev/bus/usb/001/002".into());
+    let issues = validate(&cfg);
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.message.contains("dedicated worker"))
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.message.contains("PCI") || i.message.contains("/sys/bus/pci"))
+    );
+    cfg.node.as_mut().unwrap().roles = vec![anastro_config::Role::Worker];
+    cfg.node
+        .as_mut()
+        .unwrap()
+        .worker
+        .as_mut()
+        .unwrap()
+        .devices
+        .insert("usb:lab".into(), "/sys/bus/pci/devices/0000:01:00.0".into());
+    let issues = validate(&cfg);
+    assert!(
+        !issues.iter().any(|i| i.path == "node.worker.devices"),
+        "{issues:?}"
+    );
+}

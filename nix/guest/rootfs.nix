@@ -40,6 +40,7 @@
   xz,
   # What a Nix environment adds (§14.2): each package's `bin` joins `/usr/bin`.
   extraPackages ? [ ],
+  firmware ? [ ],
 }:
 
 let
@@ -139,10 +140,9 @@ let
     ignoreCollisions = true;
   };
   gitHook = writeShellScript "anastro-git-hook" (
-    builtins.replaceStrings
-      [ "@helper@" ]
-      [ "${agent}/bin/git-credential-anastro" ]
-      (builtins.readFile ../../crates/guest/src/git-hook.sh)
+    builtins.replaceStrings [ "@helper@" ] [ "${agent}/bin/git-credential-anastro" ] (
+      builtins.readFile ../../crates/guest/src/git-hook.sh
+    )
   );
   gitHooks = runCommand "anastro-git-hooks" { } ''
     mkdir -p $out
@@ -160,7 +160,8 @@ let
       cacert
       fontsConf
       gitHooks
-    ];
+    ]
+    ++ firmware;
   };
   # Git asks the host agent for credentials, per repository (§19.3).
   gitconfig = writeText "gitconfig" ''
@@ -234,6 +235,8 @@ runCommand "anastro-guest-rootfs.img"
     ln -s usr/bin $root/bin
     ln -s usr/bin $root/sbin
     ln -s ${cacert}/etc/ssl/certs/ca-bundle.crt $root/etc/ssl/certs/ca-certificates.crt
+    mkdir -p $root/lib/firmware
+    ${lib.concatMapStringsSep "\n" (fw: "cp -a ${fw}/lib/firmware/. $root/lib/firmware/") firmware}
     cp ${profile} $root/etc/profile
     cp ${gitconfig} $root/etc/gitconfig
     mkdir -p $root/etc/anastro

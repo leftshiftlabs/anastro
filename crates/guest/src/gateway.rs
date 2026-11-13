@@ -156,3 +156,20 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 }
+
+/// SSH reverse forwarding supplies this socket inside a dedicated Tart VM.
+#[cfg(target_os = "macos")]
+pub async fn run() {
+    loop {
+        match TcpListener::bind(anastro_agent_proto::secrets::GATEWAY_LISTEN).await {
+            Ok(listener) => {
+                relay(listener, || {
+                    tokio::net::UnixStream::connect("/Users/anastro/.anastro/gateway.sock")
+                })
+                .await;
+                return;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_secs(5)).await,
+        }
+    }
+}

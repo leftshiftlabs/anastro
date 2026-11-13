@@ -16,6 +16,18 @@ pub const VSOCK_PORT: u32 = 1024;
 pub enum GuestRequest {
     /// Answered by one [`GuestEvent::Ready`].
     Ping,
+    /// Host-only workspace metadata and file-secret delivery, bounded by MAX_FRAME.
+    WorkspaceRead {
+        path: String,
+    },
+    WorkspaceWrite {
+        path: String,
+        mode: u32,
+        content: String,
+    },
+    WorkspaceRemove {
+        path: String,
+    },
     /// Answered by [`GuestEvent::Exec`] frames until its exit, the last one
     /// [`crate::ExecEvent::Exit`] (or `Error`, if it couldn't start). The
     /// host agent may send [`GuestRequest::Signal`] frames on the same
@@ -41,7 +53,9 @@ pub enum GuestRequest {
     },
     /// On an exec's connection, to its process group. As a request of its
     /// own, to every running exec's, answered by [`GuestEvent::Done`].
-    Signal { signal: i32 },
+    Signal {
+        signal: i32,
+    },
     /// A login shell on a PTY: then raw bytes both ways. The host agent sends
     /// window sizes as `\x1b[8;<rows>;<cols>t` in its byte stream. `env` is
     /// added to the shell's environment, as an exec's is (`MachineSpec.env`).
@@ -66,7 +80,9 @@ pub enum GuestRequest {
     },
     /// End a session: an exec's process group is killed, a terminal hung up.
     /// Answered by [`GuestEvent::Done`].
-    Close { session: String },
+    Close {
+        session: String,
+    },
     /// Flush every filesystem (`syncfs`), for checkpoints (§13.7). Answered by
     /// [`GuestEvent::Done`] once they're flushed.
     Sync,
@@ -108,6 +124,9 @@ pub enum GuestEvent {
     },
     Exec(crate::ExecEvent),
     Done,
+    WorkspaceData {
+        data: Vec<u8>,
+    },
     Written(crate::FileWritten),
     /// The file changed since the writer read it: the SHA-256 of what it
     /// holds now, null if it's gone.

@@ -13,6 +13,7 @@
 
 pub mod agent;
 pub mod ch;
+pub mod devices;
 pub mod dwfsd;
 pub mod envs;
 pub mod gateway;
@@ -20,6 +21,7 @@ pub mod guest;
 pub mod hooks;
 pub mod host_api;
 pub mod inventory;
+pub mod mac_upstream;
 pub mod migrate;
 pub mod net;
 pub mod proof;
@@ -28,6 +30,7 @@ pub mod secrets;
 #[cfg(target_os = "linux")]
 pub mod storage;
 pub mod supervise;
+pub mod tart;
 pub mod upstream;
 pub mod vm;
 
@@ -47,6 +50,38 @@ pub const IROH_PORT: u16 = 7445;
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct Args {
+    /// Enable Tart on a dedicated Apple Silicon Mac, cloning this image.
+    #[arg(long, env = "ANASTRO_TART_IMAGE", requires_all = ["tart_identity", "tart_known_hosts"])]
+    pub tart_image: Option<String>,
+    #[arg(long, env = "ANASTRO_TART", default_value = "tart")]
+    pub tart: String,
+    #[arg(long, env = "ANASTRO_TART_IDENTITY")]
+    pub tart_identity: Option<PathBuf>,
+    #[arg(long, env = "ANASTRO_TART_KNOWN_HOSTS")]
+    pub tart_known_hosts: Option<PathBuf>,
+    /// Apple's macOS virtualization limit, further bounded by CPU/memory.
+    #[arg(long, env = "ANASTRO_TART_MAX_VMS", default_value_t = 2)]
+    pub tart_max_vms: usize,
+    /// On a Mac without machined: its pinned node key and registration data.
+    #[arg(long, requires_all = ["node_name", "control_plane_file"])]
+    pub node_key: Option<PathBuf>,
+    #[arg(long)]
+    pub node_name: Option<String>,
+    /// JSON array of ControlPlaneNode with endpoint IDs and address hints.
+    #[arg(long)]
+    pub control_plane_file: Option<PathBuf>,
+    /// Custom capabilities offered by this worker.
+    #[arg(
+        long = "capability",
+        env = "ANASTRO_HOST_CAPABILITIES",
+        value_delimiter = ','
+    )]
+    pub capabilities: Vec<String>,
+    /// Exclusive gpu:<name>=<PCI sysfs path> or usb:<name>=<PCI sysfs path>.
+    #[arg(long = "device", env = "ANASTRO_HOST_DEVICES", value_delimiter = ',')]
+    pub devices: Vec<String>,
+    #[arg(long, env = "ANASTRO_DEDICATED_WORKER", default_value_t = false, action = clap::ArgAction::Set)]
+    pub dedicated_worker: bool,
     /// The host agent's own iroh key (`iroh.key`) and endpoint ID (`iroh.id`,
     /// which `machined` signs).
     #[arg(long, env = "ANASTRO_HOSTAGENT_STATE", default_value = STATE_DIR)]
@@ -188,17 +223,17 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = args;
-        bail!("the host agent runs on Linux only: machines are KVM microVMs");
+        bail!("the host agent supports Linux/KVM and macOS/Tart");
     }
-    #[cfg(target_os = "linux")]
-    linux::run(args).await
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    runtime::run(args).await
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod runtime {
     use std::collections::HashSet;
     use std::net::IpAddr;
     use std::path::Path;
@@ -214,7 +249,34 @@ mod linux {
     use crate::vm::{GuestImage, Manager, Settings};
 
     pub async fn run(args: Args) -> anyhow::Result<()> {
-        inventory::check_kvm()?;
+        #[cfg(target_os = "linux")]
+        {
+            anyhow::ensure!(
+                args.tart_image.is_none(),
+                "Tart requires an Apple Silicon Mac"
+            );
+            inventory::check_kvm()?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            anyhow::ensure!(
+                std::env::consts::ARCH == "aarch64",
+                "Tart requires Apple Silicon"
+            );
+            anyhow::ensure!(
+                args.tart_image.is_some() && args.dedicated_worker,
+                "macOS needs --tart-image and --dedicated-worker true"
+            );
+            anyhow::ensure!(
+                args.vm_disk.is_none()
+                    && args.vm_dir_cap.is_none()
+                    && args.vm_user.is_none()
+                    && !args.no_network,
+                "Tart does not support Linux VM disks/caps, vm-user or --no-network; SSH requires its isolated network"
+            );
+            std::fs::create_dir_all(&args.vm_dir)?;
+        }
+        let devices = crate::devices::Devices::load(&args.devices, args.dedicated_worker)?;
         let key = iroh::load_or_create_key(&args.state_dir.join("iroh.key"))?;
         iroh::write_atomic(
             &args.state_dir.join("iroh.id"),
@@ -224,6 +286,7 @@ mod linux {
         .context("writing the endpoint ID")?;
         tracing::info!(endpoint_id = %key.public(), "host agent identity");
 
+        #[cfg(target_os = "linux")]
         storage::prepare(
             &args.vm_dir,
             args.vm_disk.as_deref(),
@@ -249,7 +312,7 @@ mod linux {
         };
         let mut deny: Vec<String> = net::DEFAULT_DENY.iter().map(|s| (*s).to_owned()).collect();
         deny.extend(args.deny_egress.iter().filter(|d| !d.is_empty()).cloned());
-        let network = (!args.no_network).then(|| net::Network {
+        let network = (!args.no_network && args.tart_image.is_none()).then(|| net::Network {
             bridge: args.bridge.clone(),
             cidr: args.machine_network,
             dns: args.dns.clone(),
@@ -262,7 +325,11 @@ mod linux {
             args.max_memory.as_deref(),
         )
         .await?;
-        let supervisor = match args.supervisor.as_str() {
+        let supervisor = match if args.tart_image.is_some() {
+            "detached"
+        } else {
+            args.supervisor.as_str()
+        } {
             "systemd" => Supervisor::Systemd {
                 slice: args.slice.clone(),
             },
@@ -279,13 +346,35 @@ mod linux {
                 args.nix_trusted_public_keys.clone(),
             ))
         });
-        let environments: Vec<String> = guest
+        let mut environments: Vec<String> = guest
             .iter()
             .map(|_| "base".to_owned())
             .chain(nix.iter().flat_map(|n| n.cached()))
             .collect();
+        if args.tart_image.is_some() {
+            environments = vec!["macos".into()];
+        }
+        let tart = args.tart_image.as_ref().map(|image| crate::tart::Tart {
+            binary: args.tart.clone(),
+            home: args.vm_dir.join("tart"),
+            image: image.clone(),
+            ssh: "/usr/bin/ssh".into(),
+            identity: args
+                .tart_identity
+                .clone()
+                .expect("required with tart-image"),
+            known_hosts: args
+                .tart_known_hosts
+                .clone()
+                .expect("required with tart-image"),
+            upstream: args.upstream_socket.clone(),
+            deny: args.deny_egress.clone(),
+            max_vms: args.tart_max_vms.min(2),
+        });
         let manager = Manager::open(
             Settings {
+                tart,
+                devices: devices.clone(),
                 workspaces: args
                     .workspaces
                     .clone()
@@ -294,8 +383,16 @@ mod linux {
                 vm_dir: args.vm_dir.clone(),
                 guest: guest.clone(),
                 nix,
-                cloud_hypervisor: executable(&args.cloud_hypervisor)?,
-                virtiofsd: executable(&args.virtiofsd)?,
+                cloud_hypervisor: if args.tart_image.is_some() {
+                    String::new()
+                } else {
+                    executable(&args.cloud_hypervisor)?
+                },
+                virtiofsd: if args.tart_image.is_some() {
+                    String::new()
+                } else {
+                    executable(&args.virtiofsd)?
+                },
                 virtiofsd_sandbox: args.virtiofsd_sandbox.clone(),
                 vm_user: args.vm_user.clone(),
                 net: network,
@@ -315,6 +412,24 @@ mod linux {
             }
         });
 
+        if let Some(path) = &args.node_key {
+            let node_key = iroh::load_or_create_key(path)?;
+            let nodes: Vec<ControlPlaneNode> = serde_json::from_slice(&std::fs::read(
+                args.control_plane_file.as_ref().expect("required"),
+            )?)?;
+            anyhow::ensure!(
+                !nodes.is_empty(),
+                "control-plane-file must name at least one control-plane node"
+            );
+            let proof = NodeProof::sign(
+                &node_key,
+                args.node_name.as_deref().expect("required"),
+                key.public(),
+                nodes,
+                None,
+            );
+            iroh::write_atomic(&args.proof, &serde_json::to_vec_pretty(&proof)?, 0o600)?;
+        }
         // The proof names the relay and the control plane to let in.
         let proof = loop {
             match NodeProof::read(&args.proof) {
@@ -383,12 +498,33 @@ mod linux {
         let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
         let arch = std::env::consts::ARCH;
         let inventory = Inventory {
+            max_machines: args
+                .tart_image
+                .as_ref()
+                .map(|_| args.tart_max_vms.min(2) as u32),
+            capabilities: [
+                vec![
+                    if args.tart_image.is_some() {
+                        "macos".into()
+                    } else {
+                        "linux".into()
+                    },
+                    format!("arch:{arch}"),
+                ],
+                args.capabilities.clone(),
+                devices.capabilities(),
+            ]
+            .concat(),
             arch: arch.into(),
             cpus: capacity.cpus,
             memory_bytes: capacity.memory_bytes,
             disk_bytes: capacity.disk_bytes,
             migration_group: inventory::migration_group(arch, &cpuinfo),
-            hypervisor: inventory::hypervisor(&args.cloud_hypervisor).await?,
+            hypervisor: if args.tart_image.is_some() {
+                format!("tart {}", inventory::hypervisor(&args.tart).await?)
+            } else {
+                inventory::hypervisor(&args.cloud_hypervisor).await?
+            },
             // The relay too: a host behind NAT is dialed through it.
             addrs: addrs(&endpoint, args.iroh_listen.port(), args.machine_network)
                 .await
@@ -432,7 +568,15 @@ mod linux {
         Ok(())
     }
 
+    /// launchd uses the same termination signal for unloads and shutdowns.
+    /// Checkpoint Mac VMs on either; a crashed agent still adopts live VMs.
+    #[cfg(target_os = "macos")]
+    async fn system_stopping() -> bool {
+        true
+    }
+
     /// The system is rebooting or powering off, not just this service.
+    #[cfg(target_os = "linux")]
     async fn system_stopping() -> bool {
         tokio::process::Command::new("systemctl")
             .arg("is-system-running")

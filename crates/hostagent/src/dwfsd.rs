@@ -304,7 +304,9 @@ pub mod fake {
                 req.path.clone(),
             )
         });
-        std::fs::create_dir_all(&req.path).unwrap();
+        if req.path != crate::tart::WORKSPACE {
+            std::fs::create_dir_all(&req.path).unwrap();
+        }
         Json(entry.0.clone())
     }
 

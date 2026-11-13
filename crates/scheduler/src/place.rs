@@ -26,6 +26,9 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
+    pub capabilities: Vec<String>,
+    pub used_capabilities: Vec<String>,
+    pub free_slots: i64,
     pub id: Uuid,
     pub node: String,
     pub ready: bool,
@@ -52,6 +55,15 @@ impl Candidate {
             .map(|i| (i.migration_group.clone(), i.hypervisor.clone()))
             .unwrap_or_default();
         Self {
+            capabilities: inv
+                .as_ref()
+                .map(|i| i.capabilities.clone())
+                .unwrap_or_default(),
+            used_capabilities: h.used_capabilities.clone(),
+            free_slots: inv
+                .as_ref()
+                .and_then(|i| i.max_machines)
+                .map_or(i64::MAX, |max| i64::from(max) - h.used_slots),
             id: h.id,
             node: h.node.clone(),
             ready: h.state == "ready",
@@ -70,7 +82,11 @@ impl Candidate {
     /// Cloud Hypervisor: the same group, and a version Cloud Hypervisor
     /// accepts migrations from (its own or one of its two previous).
     pub fn takes_live(&self, group: &str, hypervisor: &str) -> bool {
-        if self.migration_group != group || group.is_empty() {
+        if self.hypervisor.starts_with("tart ")
+            || hypervisor.starts_with("tart ")
+            || self.migration_group != group
+            || group.is_empty()
+        {
             return false;
         }
         match (version(hypervisor), version(&self.hypervisor)) {
@@ -100,6 +116,8 @@ pub struct Live {
 /// What a machine needs of a host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Need {
+    pub capabilities: Vec<String>,
+    pub macos: bool,
     pub cpus: i64,
     pub memory: i64,
     pub disk: i64,
@@ -120,9 +138,12 @@ impl Need {
     pub fn of(m: &Machine) -> Self {
         let environment = match serde_json::from_value::<Environment>(m.environment.clone()) {
             Ok(Environment::Nix { flake }) => flake,
+            Ok(Environment::Macos) => "macos".into(),
             _ => "base".into(),
         };
         Self {
+            capabilities: m.capabilities.clone(),
+            macos: m.environment.get("kind").and_then(|k| k.as_str()) == Some("macos"),
             cpus: m.cpus.into(),
             memory: m.memory_bytes,
             disk: m.disk_bytes,
@@ -216,6 +237,23 @@ pub fn place(need: &Need, hosts: &[Candidate]) -> Result<Uuid, String> {
             taints.join(", ")
         ));
     }
+    let tolerated: Vec<_> = tolerated
+        .into_iter()
+        .filter(|h| {
+            let macos = h.hypervisor.starts_with("tart ");
+            macos == need.macos
+                && need.capabilities.iter().all(|c| {
+                    h.capabilities.contains(c)
+                        && (!(c.starts_with("gpu:") || c.starts_with("usb:"))
+                            || (!h.controlplane
+                                && !h.used_capabilities.contains(c)
+                                && need.live.is_none()))
+                })
+        })
+        .collect();
+    if tolerated.is_empty() {
+        return Err("no ready host offers the required environment and capabilities, or a passthrough device is in use".into());
+    }
     let tolerated: Vec<_> = match &need.live {
         None => tolerated,
         Some(live) => {
@@ -247,7 +285,8 @@ pub fn place(need: &Need, hosts: &[Candidate]) -> Result<Uuid, String> {
     tolerated
         .iter()
         .filter(|h| {
-            h.free_cpus >= need.cpus
+            h.free_slots > 0
+                && h.free_cpus >= need.cpus
                 && h.free_memory >= need.memory
                 && h.free_disk >= need.disk_on(h.id)
         })
@@ -278,6 +317,13 @@ pub fn place(need: &Need, hosts: &[Candidate]) -> Result<Uuid, String> {
 /// Take what a placed machine uses off its host, for the rest of the pass.
 pub fn reserve(hosts: &mut [Candidate], host: Uuid, need: &Need) {
     if let Some(h) = hosts.iter_mut().find(|h| h.id == host) {
+        h.used_capabilities.extend(
+            need.capabilities
+                .iter()
+                .filter(|c| c.starts_with("gpu:") || c.starts_with("usb:"))
+                .cloned(),
+        );
+        h.free_slots -= 1;
         h.free_cpus -= need.cpus;
         h.free_memory -= need.memory;
         h.free_disk -= need.disk_on(host);
@@ -288,6 +334,9 @@ pub fn reserve(hosts: &mut [Candidate], host: Uuid, need: &Need) {
 /// already (§13.7), until it's placed there.
 pub fn unreserve(hosts: &mut [Candidate], host: Uuid, need: &Need) {
     if let Some(h) = hosts.iter_mut().find(|h| h.id == host) {
+        h.used_capabilities
+            .retain(|c| !need.capabilities.contains(c));
+        h.free_slots = h.free_slots.saturating_add(1);
         h.free_cpus += need.cpus;
         h.free_memory += need.memory;
         h.free_disk += need.disk_on(host);
@@ -302,6 +351,9 @@ mod tests {
 
     fn host(node: &str) -> Candidate {
         Candidate {
+            free_slots: i64::MAX,
+            capabilities: Vec::new(),
+            used_capabilities: Vec::new(),
             id: Uuid::new_v4(),
             node: node.into(),
             ready: true,
@@ -318,6 +370,8 @@ mod tests {
 
     fn need() -> Need {
         Need {
+            capabilities: Vec::new(),
+            macos: false,
             cpus: 2,
             memory: 4 * GIB,
             disk: 20 * GIB,
@@ -328,6 +382,30 @@ mod tests {
             avoid: None,
             live: None,
         }
+    }
+
+    #[test]
+    fn places_macos_by_capability_and_reserves_passthrough_exclusively() {
+        let mut linux = host("linux");
+        linux.capabilities = vec!["gpu:cuda".into(), "usb:lab".into()];
+        let mut mac = host("mac");
+        mac.hypervisor = "tart 2.30".into();
+        mac.capabilities = vec!["macos".into(), "xcode".into()];
+        let mut need = need();
+        need.macos = true;
+        need.capabilities = vec!["xcode".into()];
+        assert_eq!(place(&need, &[linux.clone(), mac.clone()]).unwrap(), mac.id);
+        assert!(!mac.takes_live(&mac.migration_group, &mac.hypervisor));
+        need.macos = false;
+        need.capabilities = vec!["gpu:cuda".into()];
+        let mut hosts = vec![linux.clone(), mac];
+        assert_eq!(place(&need, &hosts).unwrap(), linux.id);
+        reserve(&mut hosts, linux.id, &need);
+        assert!(place(&need, &hosts).unwrap_err().contains("capabilities"));
+        unreserve(&mut hosts, linux.id, &need);
+        assert_eq!(place(&need, &hosts).unwrap(), linux.id);
+        hosts[0].controlplane = true;
+        assert!(place(&need, &hosts).is_err());
     }
 
     #[test]

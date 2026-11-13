@@ -27,6 +27,7 @@ function setup(extra: Record<string, unknown> = {}) {
   return fakeApi({
     ...signedIn,
     "GET /v1/machines": [attached, scratch, other],
+    "GET /v1/projects/:project/machine-defaults": { environment: null, capabilities: null },
     "GET /v1/threads": [thread().thread],
     "POST /v1/machines/:id/spin-down": { ...attached, desired_state: "stopped" },
     "POST /v1/machines/:id/resume": { ...scratch, desired_state: "running", state: "pending" },
@@ -219,4 +220,36 @@ test("a failed action says why", async () => {
   renderApp("/machines");
   fireEvent.click(await screen.findByRole("button", { name: /Spin down/ }));
   expect(await screen.findByRole("alert")).toHaveTextContent("spin-down auth-repro: a bash call is running");
+});
+
+test("macOS creates inherit project capabilities unless explicitly cleared", async () => {
+  const api = setup();
+  renderApp("/machines?project=p1");
+  await openNew();
+  const dialog = await screen.findByRole("dialog");
+  fireEvent.click(within(dialog).getByRole("button", { name: "macOS" }));
+  fireEvent.click(within(dialog).getByRole("switch", { name: "Use project capabilities" }));
+  fireEvent.click(within(dialog).getByRole("button", { name: /Create machine/ }));
+  await waitFor(() => expect(api.find("POST", "/v1/machines")).toHaveLength(1));
+  expect(api.find("POST", "/v1/machines")[0].body).toMatchObject({ environment: { kind: "macos" }, capabilities: [] });
+});
+
+test("project defaults are saved separately and thread machines can be kept", async () => {
+  const api = setup({
+    "GET /v1/projects/:project/machine-defaults": { environment: { kind: "macos" }, capabilities: ["xcode"] },
+    "PUT /v1/projects/:project/machine-defaults": { environment: { kind: "macos" }, capabilities: ["xcode", "ios-simulator"] },
+    "PUT /v1/machines/:id/retention": { ...attached, retained: true },
+  });
+  renderApp("/machines?project=p1");
+  fireEvent.click(await screen.findByRole("button", { name: "Machine defaults" }));
+  const dialog = await screen.findByRole("dialog");
+  const caps = await within(dialog).findByRole("textbox", { name: "Default capabilities" });
+  fireEvent.change(caps, { target: { value: "xcode, ios-simulator" } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save defaults" }));
+  await waitFor(() => expect(api.find("PUT", "/v1/projects/p1/machine-defaults")).toHaveLength(1));
+  expect(api.find("PUT", "/v1/projects/p1/machine-defaults")[0].body).toEqual({ environment: { kind: "macos" }, capabilities: ["xcode", "ios-simulator"] });
+  const row = await screen.findByTestId("machine-auth-repro");
+  fireEvent.click(within(row).getByRole("button", { name: "Keep after archive" }));
+  await waitFor(() => expect(api.find("PUT", "/v1/machines/m1/retention")).toHaveLength(1));
+  expect(api.find("PUT", "/v1/machines/m1/retention")[0].body).toEqual({ retained: true });
 });

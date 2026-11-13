@@ -43,6 +43,9 @@ export function MachineActions({ machine: m, size = "xs" }: { machine: Machine; 
           <Unlink className="size-3" /> Detach
         </Button>
       )}
+      {m.created_by.kind === "thread" && <Button variant="outline" size={size} onClick={() => act.mutate({ kind: "retention", machine: m, retained: !m.retained })}>
+        {m.retained ? "Allow archive expiry" : "Keep after archive"}
+      </Button>}
       <Button
         size={size}
         variant="destructive-outline"
@@ -238,7 +241,8 @@ export function MachineDetails({ machine: m, names }: { machine: Machine; names?
       </div>
       <Group title="Details">
         <Row label="Host">{m.node ?? "—"}</Row>
-        <Row label="Environment">{m.environment.kind === "nix" ? m.environment.flake : "base"}</Row>
+        <Row label="Environment">{m.environment.kind === "nix" ? m.environment.flake : m.environment.kind}</Row>
+        {!!m.capabilities?.length && <Row label="Capabilities">{m.capabilities.join(", ")}</Row>}
         <Row label="Resources">
           {m.resources.cpus} CPU · {bytes(m.resources.memory_bytes)} · {bytes(m.resources.disk_bytes)}
         </Row>

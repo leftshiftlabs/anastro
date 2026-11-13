@@ -116,6 +116,21 @@ impl ProjectScope {
 
 #[derive(Subcommand)]
 pub enum ProjectCmd {
+    /// Read or set machine environment/capability defaults. Owners may set them.
+    MachineDefaults {
+        #[command(flatten)]
+        project: ProjectScope,
+        #[arg(long, conflicts_with_all = ["macos", "base"])]
+        nix: Option<String>,
+        #[arg(long, conflicts_with = "base")]
+        macos: bool,
+        #[arg(long)]
+        base: bool,
+        #[arg(long = "capability", conflicts_with = "no_capabilities")]
+        capabilities: Vec<String>,
+        #[arg(long)]
+        no_capabilities: bool,
+    },
     /// Projects you can see in the org.
     #[command(alias = "ls")]
     List,
@@ -577,6 +592,45 @@ pub async fn project_cmd(
     match cmd {
         ProjectCmd::Repo { .. } | ProjectCmd::Notes { .. } | ProjectCmd::Secret { .. } => {
             unreachable!()
+        }
+        ProjectCmd::MachineDefaults {
+            project: p,
+            nix,
+            macos,
+            base,
+            capabilities,
+            no_capabilities,
+        } => {
+            let p = project(session, &org, p.name(session)?).await?;
+            let path = format!("/v1/projects/{}/machine-defaults", p.id);
+            let mut defaults: anastro_api_types::machines::MachineDefaults =
+                session.call(None, Method::GET, &path, None).await?;
+            let changed =
+                nix.is_some() || macos || base || !capabilities.is_empty() || no_capabilities;
+            if let Some(flake) = nix {
+                defaults.environment =
+                    Some(anastro_api_types::machines::Environment::Nix { flake });
+            }
+            if macos {
+                defaults.environment = Some(anastro_api_types::machines::Environment::Macos);
+            }
+            if base {
+                defaults.environment = Some(anastro_api_types::machines::Environment::Base);
+            }
+            if no_capabilities || !capabilities.is_empty() {
+                defaults.capabilities = Some(capabilities);
+            }
+            if changed {
+                defaults = session
+                    .call(
+                        None,
+                        Method::PUT,
+                        &path,
+                        Some(&serde_json::to_value(&defaults)?),
+                    )
+                    .await?;
+            }
+            println!("{}", serde_json::to_string_pretty(&defaults)?);
         }
         ProjectCmd::List => {
             let projects: Vec<Project> = session

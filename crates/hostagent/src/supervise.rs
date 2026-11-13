@@ -58,6 +58,7 @@ impl Supervisor {
                     cmd.arg(format!("--property=Before={me}"));
                 }
                 if unit.sandboxed {
+                    cmd.arg("--property=LimitMEMLOCK=infinity");
                     for p in [
                         "NoNewPrivileges=yes",
                         "PrivateTmp=yes",

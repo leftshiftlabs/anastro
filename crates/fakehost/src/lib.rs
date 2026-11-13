@@ -232,6 +232,8 @@ impl FakeHost {
             key: SecretKey::generate(),
             node_key,
             inventory: Inventory {
+                max_machines: None,
+                capabilities: Vec::new(),
                 arch: "x86_64".into(),
                 cpus: 8,
                 memory_bytes: 32 << 30,
@@ -1258,6 +1260,7 @@ impl HostLink for FakeLink {
 /// A spec for tests that build desired machines by hand.
 pub fn spec(name: &str) -> MachineSpec {
     MachineSpec {
+        capabilities: Vec::new(),
         name: name.into(),
         cpus: 1,
         memory_bytes: 1 << 30,

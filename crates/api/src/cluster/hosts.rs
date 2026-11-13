@@ -32,6 +32,7 @@ pub fn router() -> OpenApiRouter<AppState> {
 
 pub(super) fn host(h: db::Host, converged_only: bool) -> Host {
     let inventory = h.inventory().map(|i| HostInventory {
+        capabilities: i.capabilities,
         arch: i.arch,
         cpus: i.cpus,
         memory_bytes: i.memory_bytes,

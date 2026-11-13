@@ -421,7 +421,7 @@ async fn checkpoint(
         ));
     }
     let dwfsd = manager
-        .dwfsd()
+        .machine_dwfsd(id)
         .ok_or_else(|| Problem(StatusCode::CONFLICT, "this host runs no dwfsd".into()))?;
     if m.state() == ObservedState::Running {
         guest::sync(&m.vsock(), GUEST_SYNC)
@@ -473,9 +473,10 @@ async fn write_file(
     }
 }
 
-fn dwfsd(manager: &Manager) -> Result<&crate::dwfsd::Dwfsd, Problem> {
-    manager
-        .dwfsd()
+fn dwfsd(manager: &Manager, machine: Option<Uuid>) -> Result<crate::dwfsd::Dwfsd, Problem> {
+    machine
+        .and_then(|id| manager.machine_dwfsd(id))
+        .or_else(|| manager.dwfsd().cloned())
         .ok_or_else(|| Problem(StatusCode::CONFLICT, "this host runs no dwfsd".into()))
 }
 
@@ -496,7 +497,10 @@ async fn fs_diff(
     State(manager): State<Arc<Manager>>,
     Json(req): Json<DiffRequest>,
 ) -> Result<Response, Problem> {
-    let body = dwfsd(&manager)?.diff(&req).await.map_err(refused)?;
+    let body = dwfsd(&manager, req.machine)?
+        .diff(&req)
+        .await
+        .map_err(refused)?;
     tracing::info!(from = req.from, to = req.to, machine = ?req.machine, "diff");
     Ok(json(body))
 }
@@ -505,7 +509,12 @@ async fn fs_read(
     State(manager): State<Arc<Manager>>,
     Json(req): Json<ReadRequest>,
 ) -> Result<Response, Problem> {
-    Ok(json(dwfsd(&manager)?.read(&req).await.map_err(refused)?))
+    Ok(json(
+        dwfsd(&manager, req.machine)?
+            .read(&req)
+            .await
+            .map_err(refused)?,
+    ))
 }
 
 #[derive(Debug, Deserialize)]

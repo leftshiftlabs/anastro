@@ -5750,6 +5750,62 @@
         ]
       }
     },
+    "/v1/machines/{id}/retention": {
+      "put": {
+        "tags": [
+          "machines"
+        ],
+        "operationId": "set_machine_retention",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MachineRetention"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Machine"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
     "/v1/machines/{id}/signal": {
       "post": {
         "tags": [
@@ -8795,6 +8851,97 @@
             }
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:owner"
+        ]
+      }
+    },
+    "/v1/projects/{project}/machine-defaults": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "operationId": "get_machine_defaults",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MachineDefaults"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      },
+      "put": {
+        "tags": [
+          "projects"
+        ],
+        "operationId": "set_machine_defaults",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MachineDefaults"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MachineDefaults"
+                }
+              }
+            }
+          },
+          "400": {
             "content": {
               "application/json": {
                 "schema": {
@@ -15172,6 +15319,16 @@
           "project"
         ],
         "properties": {
+          "capabilities": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Overrides the project's required worker capabilities, including with []."
+          },
           "cpus": {
             "type": [
               "integer",
@@ -15934,6 +16091,21 @@
                 "type": "string",
                 "enum": [
                   "base"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A macOS VM cloned from the worker's configured Tart image.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "macos"
                 ]
               }
             }
@@ -16820,6 +16992,12 @@
           "arch": {
             "type": "string"
           },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "cpus": {
             "type": "integer",
             "format": "int32",
@@ -17463,6 +17641,12 @@
             "format": "uuid",
             "description": "The branch of the workspace it mounts: a restore makes a new one."
           },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "created_at": {
             "type": "string",
             "format": "date-time"
@@ -17566,6 +17750,10 @@
           "resources": {
             "$ref": "#/components/schemas/MachineResources"
           },
+          "retained": {
+            "type": "boolean",
+            "description": "Keep this machine after its creating thread is archived."
+          },
           "running_since": {
             "type": [
               "string",
@@ -17650,6 +17838,31 @@
           }
         }
       },
+      "MachineDefaults": {
+        "type": "object",
+        "description": "Project defaults applied when a create omits its environment or capabilities.",
+        "properties": {
+          "capabilities": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "environment": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Environment"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "MachineMove": {
         "type": "object",
         "description": "A move (§9.6, §13.7). A live one: the machine runs on `from` until a\nhost in its migration group has room for it, then keeps running while\nits memory, disk and workspace move, paused only for the last of it. A\ngraceful one: it runs on `from` until a host has room for it, then\ncheckpoints there, hands its workspace over and boots on `to`.",
@@ -17717,6 +17930,17 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "MachineRetention": {
+        "type": "object",
+        "required": [
+          "retained"
+        ],
+        "properties": {
+          "retained": {
+            "type": "boolean"
           }
         }
       },

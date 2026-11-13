@@ -1895,6 +1895,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/machines/{id}/retention": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["set_machine_retention"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/machines/{id}/signal": {
         parameters: {
             query?: never;
@@ -2658,6 +2674,22 @@ export interface paths {
         /** List machines in one project, for clients with project-limited credentials. */
         get: operations["list_project_machines"];
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/machine-defaults": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_machine_defaults"];
+        put: operations["set_machine_defaults"];
         post?: never;
         delete?: never;
         options?: never;
@@ -4394,6 +4426,8 @@ export interface components {
             role?: string | null;
         };
         CreateMachine: {
+            /** @description Overrides the project's required worker capabilities, including with []. */
+            capabilities?: string[] | null;
             /**
              * Format: int32
              * @description Default: 2.
@@ -4656,6 +4690,9 @@ export interface components {
         Environment: {
             /** @enum {string} */
             kind: "base";
+        } | {
+            /** @enum {string} */
+            kind: "macos";
         } | {
             flake: string;
             /** @enum {string} */
@@ -4969,6 +5006,7 @@ export interface components {
         };
         HostInventory: {
             arch: string;
+            capabilities?: string[];
             /** Format: int32 */
             cpus: number;
             /** Format: int64 */
@@ -5196,6 +5234,7 @@ export interface components {
              * @description The branch of the workspace it mounts: a restore makes a new one.
              */
             branch?: string | null;
+            capabilities?: string[];
             /** Format: date-time */
             created_at: string;
             created_by: components["schemas"]["Creator"];
@@ -5237,6 +5276,8 @@ export interface components {
             /** Format: uuid */
             project: string;
             resources: components["schemas"]["MachineResources"];
+            /** @description Keep this machine after its creating thread is archived. */
+            retained?: boolean;
             /** Format: date-time */
             running_since?: string | null;
             state: components["schemas"]["MachineState"];
@@ -5275,6 +5316,11 @@ export interface components {
             /** Format: uuid */
             machine: string;
             snapshot: string;
+        };
+        /** @description Project defaults applied when a create omits its environment or capabilities. */
+        MachineDefaults: {
+            capabilities?: string[] | null;
+            environment?: components["schemas"]["Environment"] | null;
         };
         /**
          * @description A move (§9.6, §13.7). A live one: the machine runs on `from` until a
@@ -5315,6 +5361,9 @@ export interface components {
             disk_bytes: number;
             /** Format: int64 */
             memory_bytes: number;
+        };
+        MachineRetention: {
+            retained: boolean;
         };
         /** @description A snapshot in a machine's history (§14.8), newest first. */
         MachineSnapshot: {
@@ -11097,6 +11146,39 @@ export interface operations {
             };
         };
     };
+    set_machine_retention: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MachineRetention"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Machine"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     signal_machine: {
         parameters: {
             query?: never;
@@ -13019,6 +13101,60 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_machine_defaults: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MachineDefaults"];
+                };
+            };
+        };
+    };
+    set_machine_defaults: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MachineDefaults"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MachineDefaults"];
+                };
+            };
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };

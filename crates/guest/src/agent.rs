@@ -31,7 +31,10 @@ use crate::session::{self, BoxFuture, Control, End, Kind, STDERR, STDOUT, Sessio
 use crate::text::Utf8Stream;
 
 /// Where the host's `virtiofsd` share with the tag `workspace` is mounted.
+#[cfg(target_os = "linux")]
 pub const WORKSPACE: &str = "/workspace";
+#[cfg(target_os = "macos")]
+pub const WORKSPACE: &str = "/Users/anastro/workspace";
 
 /// How long output is still read after a command exits, for what it wrote
 /// last. A background job holding the pipes open past it loses the rest.
@@ -44,17 +47,23 @@ const SWEEP: Duration = Duration::from_secs(5);
 const FOREGROUND_POLL: Duration = Duration::from_millis(500);
 
 pub enum Listen {
+    #[cfg(target_os = "linux")]
     Vsock(u32),
     /// For tests outside a VM.
     Unix(PathBuf),
 }
 
 /// The browser's profile, on the machine's disk.
+#[cfg(target_os = "linux")]
 const BROWSER_PROFILE: &str = "/root/.cache/anastro/browser";
+#[cfg(target_os = "macos")]
+const BROWSER_PROFILE: &str = "/Users/anastro/Library/Caches/anastro/browser";
 
 pub async fn serve(listen: Listen) -> anyhow::Result<()> {
     let sessions = Sessions::default();
     let browser = Arc::new(Browser::new(BROWSER_PROFILE, browser_env()));
+    #[cfg(target_os = "macos")]
+    tokio::spawn(crate::gateway::run());
     tokio::spawn({
         let sessions = sessions.clone();
         async move {
@@ -64,8 +73,12 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
             }
         }
     });
+    #[cfg(target_os = "linux")]
     let in_vm = matches!(listen, Listen::Vsock(_));
+    #[cfg(not(target_os = "linux"))]
+    let in_vm = false;
     match listen {
+        #[cfg(target_os = "linux")]
         Listen::Vsock(port) => {
             use tokio_vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VsockAddr, VsockListener};
             tokio::spawn(crate::gateway::run());
@@ -187,6 +200,28 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                 }
                 Err(e) => reply_error(&mut w, e).await,
             },
+            GuestRequest::WorkspaceRead { path } => {
+                match crate::workspace_io::read_file(Path::new(WORKSPACE), &path) {
+                    Ok(data) => write_frame(&mut w, &GuestEvent::WorkspaceData { data }).await,
+                    Err(e) => reply_error(&mut w, e).await,
+                }
+            }
+            GuestRequest::WorkspaceWrite {
+                path,
+                mode,
+                content,
+            } => {
+                match crate::workspace_io::write_file(Path::new(WORKSPACE), &path, mode, &content) {
+                    Ok(()) => write_frame(&mut w, &GuestEvent::Done).await,
+                    Err(e) => reply_error(&mut w, e).await,
+                }
+            }
+            GuestRequest::WorkspaceRemove { path } => {
+                match crate::workspace_io::remove_file(Path::new(WORKSPACE), &path) {
+                    Ok(()) => write_frame(&mut w, &GuestEvent::Done).await,
+                    Err(e) => reply_error(&mut w, e).await,
+                }
+            }
             GuestRequest::Shutdown => {
                 let _ = write_frame(&mut w, &GuestEvent::Done).await;
                 let _ = w.shutdown().await;
@@ -235,6 +270,7 @@ impl Control for Group {
 }
 
 /// What every process the agent starts gets, under the request's own.
+#[cfg(target_os = "linux")]
 fn base_env() -> BTreeMap<&'static str, &'static str> {
     BTreeMap::from([
         (
@@ -248,6 +284,23 @@ fn base_env() -> BTreeMap<&'static str, &'static str> {
         ("LANG", "C.UTF-8"),
         ("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt"),
         ("NIX_SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt"),
+    ])
+}
+
+#[cfg(target_os = "macos")]
+fn base_env() -> BTreeMap<&'static str, &'static str> {
+    BTreeMap::from([
+        (
+            "PATH",
+            "/Users/anastro/.anastro/bin:/Users/anastro/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        ),
+        ("HOME", "/Users/anastro"),
+        ("USER", "anastro"),
+        ("LOGNAME", "anastro"),
+        ("SHELL", "/bin/bash"),
+        ("LANG", "en_US.UTF-8"),
+        ("ANASTRO_HOST_SOCKET", "/Users/anastro/.anastro/host.sock"),
+        ("GIT_CONFIG_SYSTEM", "/Users/anastro/.anastro/gitconfig"),
     ])
 }
 
@@ -558,6 +611,7 @@ fn foreground(leader: Pid) -> Option<String> {
 
 /// The checkpoint barrier's guest half (§13.7, §13.15): dirty pages in the
 /// guest reach the host's FUSE mount only through `syncfs()` on virtiofs.
+#[cfg(target_os = "linux")]
 fn sync_all() -> io::Result<()> {
     for dir in [WORKSPACE, "/"] {
         match std::fs::File::open(dir) {
@@ -569,6 +623,7 @@ fn sync_all() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn power_off() {
     log("powering off");
     // kill(-1): every process but init and this one.
@@ -580,4 +635,19 @@ fn power_off() {
     if let Err(e) = rustix::system::reboot(rustix::system::RebootCommand::PowerOff) {
         log(format!("power off: {e}"));
     }
+}
+
+/// The Mac checkpoint barrier flushes the whole dedicated Tart VM (§13.15).
+#[cfg(target_os = "macos")]
+fn sync_all() -> io::Result<()> {
+    let status = std::process::Command::new("/bin/sync").status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other("sync failed"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn power_off() { /* Tart owns the VM's power state. */
 }

@@ -333,6 +333,10 @@ when { resource has project_viewer && principal in resource.project_viewer };
 permit (principal, action == Action::"get_mcp_consent", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("get_machine_defaults:project:viewer")
+permit (principal, action == Action::"get_machine_defaults", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
 @id("get_mcp_server:authenticated")
 permit (principal, action == Action::"get_mcp_server", resource)
 when { principal is User || principal is ServiceAccount };
@@ -932,6 +936,14 @@ when { principal is User || principal is ServiceAccount };
 @id("set_mcp_header:authenticated")
 permit (principal, action == Action::"set_mcp_header", resource)
 when { principal is User || principal is ServiceAccount };
+
+@id("set_machine_defaults:project:owner")
+permit (principal, action == Action::"set_machine_defaults", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
+
+@id("set_machine_retention:project:editor")
+permit (principal, action == Action::"set_machine_retention", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 @id("set_org_member:org:admin")
 permit (principal, action == Action::"set_org_member", resource)

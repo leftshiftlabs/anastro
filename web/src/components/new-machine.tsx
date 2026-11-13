@@ -51,10 +51,12 @@ function Form({ projects, initial, onClose }: { projects: Project[]; initial?: P
   const qc = useQueryClient();
   const [project, setProject] = useState(initial?.id ?? "");
   const [name, setName] = useState("");
-  const [cpus, setCpus] = useState(String(defaults.cpus));
-  const [memory, setMemory] = useState(String(defaults.memoryGib));
-  const [disk, setDisk] = useState(String(defaults.diskGib));
-  const [env, setEnv] = useState<"base" | "nix">("base");
+  const [customCpus, setCpus] = useState<string>();
+  const [customMemory, setMemory] = useState<string>();
+  const [customDisk, setDisk] = useState<string>();
+  const [env, setEnv] = useState<"project" | "base" | "nix" | "macos">("project");
+  const [capabilities, setCapabilities] = useState("");
+  const [inheritCapabilities, setInheritCapabilities] = useState(true);
   const [flake, setFlake] = useState("");
   const [vars, setVars] = useState<Var[]>([]);
   const [from, setFrom] = useState("");
@@ -63,12 +65,23 @@ function Form({ projects, initial, onClose }: { projects: Project[]; initial?: P
   const [made, setMade] = useState<Machine>();
   const threads = useQuery({ ...threadsQuery(project), enabled: !!project });
 
+  const projectDefaults = useQuery({
+    queryKey: ["machine-defaults", project],
+    enabled: !!project,
+    queryFn: () => call(api.GET("/v1/projects/{project}/machine-defaults", { params: { path: { project } } })),
+  });
+  const macos = env === "macos" || (env === "project" && projectDefaults.data?.environment?.kind === "macos");
+  const preset = macos ? { cpus: 4, memoryGib: 8, diskGib: 64 } : defaults;
+  const cpus = customCpus ?? String(preset.cpus);
+  const memory = customMemory ?? String(preset.memoryGib);
+  const disk = customDisk ?? String(preset.diskGib);
   const problems: string[] = [];
   if (name && !validName(name)) problems.push("The name takes 1-63 lowercase letters, digits and dashes, not starting or ending with a dash.");
   const n = (s: string) => Number(s);
   if (!Number.isInteger(n(cpus)) || n(cpus) < 1 || n(cpus) > 256) problems.push("CPUs: a whole number from 1 to 256.");
   if (!(n(memory) >= 0.25)) problems.push("Memory: at least 0.25 GiB.");
   if (!(n(disk) >= 1)) problems.push("Disk: at least 1 GiB.");
+  if (macos && (n(cpus) < 4 || n(memory) < 4 || n(disk) < 64)) problems.push("macOS needs at least 4 CPUs, 4 GiB memory and a 64 GiB disk.");
   if (env === "nix" && !flake.trim()) problems.push("A Nix environment needs a flake reference.");
   const keys = vars.map((v) => v.key.trim()).filter(Boolean);
   if (keys.some((k) => !validVar(k))) problems.push("Variable names take letters, digits and underscores, not starting with a digit.");
@@ -77,10 +90,11 @@ function Form({ projects, initial, onClose }: { projects: Project[]; initial?: P
   const body = (): CreateMachine => ({
     project,
     ...(name.trim() ? { name: name.trim() } : {}),
-    ...(n(cpus) !== defaults.cpus ? { cpus: n(cpus) } : {}),
-    ...(n(memory) !== defaults.memoryGib ? { memory_bytes: Math.round(n(memory) * GIB) } : {}),
-    ...(n(disk) !== defaults.diskGib ? { disk_bytes: Math.round(n(disk) * GIB) } : {}),
-    ...(env === "nix" ? { environment: { kind: "nix", flake: flake.trim() } } : {}),
+    ...(customCpus !== undefined ? { cpus: n(cpus) } : {}),
+    ...(customMemory !== undefined ? { memory_bytes: Math.round(n(memory) * GIB) } : {}),
+    ...(customDisk !== undefined ? { disk_bytes: Math.round(n(disk) * GIB) } : {}),
+    ...(env === "nix" ? { environment: { kind: "nix", flake: flake.trim() } } : env === "macos" ? { environment: { kind: "macos" } } : env === "base" ? { environment: { kind: "base" } } : {}),
+    ...(!inheritCapabilities ? { capabilities: capabilities.split(",").map(c => c.trim()).filter(Boolean) } : {}),
     ...(keys.length ? { env: Object.fromEntries(vars.filter((v) => v.key.trim()).map((v) => [v.key.trim(), v.value])) } : {}),
     ...(from.trim() ? { from: from.trim() } : {}),
     ...(trusted ? { tolerations: [TRUSTED] } : {}),
@@ -130,13 +144,13 @@ function Form({ projects, initial, onClose }: { projects: Project[]; initial?: P
         <fieldset className="space-y-2">
           <legend className="text-xs font-medium">Resources</legend>
           <div className="grid grid-cols-3 gap-3">
-            <Field label="CPUs" hint={`Default ${defaults.cpus}`}>
+            <Field label="CPUs" hint={`Default ${preset.cpus}`}>
               <Input aria-label="CPUs" type="number" min={1} max={256} value={cpus} onChange={(e) => setCpus(e.target.value)} />
             </Field>
-            <Field label="Memory (GiB)" hint={`Default ${defaults.memoryGib}`}>
+            <Field label="Memory (GiB)" hint={`Default ${preset.memoryGib}`}>
               <Input aria-label="Memory (GiB)" type="number" min={0.25} step={0.25} value={memory} onChange={(e) => setMemory(e.target.value)} />
             </Field>
-            <Field label="Disk (GiB)" hint={`Default ${defaults.diskGib}`}>
+            <Field label="Disk (GiB)" hint={`Default ${preset.diskGib}`}>
               <Input aria-label="Disk (GiB)" type="number" min={1} value={disk} onChange={(e) => setDisk(e.target.value)} />
             </Field>
           </div>
@@ -147,14 +161,16 @@ function Form({ projects, initial, onClose }: { projects: Project[]; initial?: P
           <ToggleGroup
             aria-label="Environment"
             value={[env]}
-            onValueChange={(v) => v[0] && setEnv(v[0] as "base" | "nix")}
+            onValueChange={(v) => v[0] && setEnv(v[0] as typeof env)}
             className="w-fit"
           >
+            <ToggleGroupItem value="project">Project default</ToggleGroupItem>
+            <ToggleGroupItem value="macos">macOS</ToggleGroupItem>
             <ToggleGroupItem value="base">Base image</ToggleGroupItem>
             <ToggleGroupItem value="nix">Nix flake</ToggleGroupItem>
           </ToggleGroup>
-          {env === "base" ? (
-            <p className="text-xs text-muted-foreground">The guest image shipped with Anastro. The default.</p>
+          {env !== "nix" ? (
+            <p className="text-xs text-muted-foreground">{env === "macos" ? "A dedicated Tart VM on an Apple Silicon worker." : env === "project" ? "Use this project's machine environment default." : "The Linux guest image shipped with Anastro."}</p>
           ) : (
             <Field label="Flake" hint="A flake output that builds a guest environment, fetched from the cluster's binary caches.">
               <Input
@@ -167,6 +183,11 @@ function Form({ projects, initial, onClose }: { projects: Project[]; initial?: P
             </Field>
           )}
         </fieldset>
+
+        <Field label="Worker capabilities" hint="Inherit project defaults, or specify comma-separated capabilities.">
+          <label className="flex items-center gap-2 text-xs"><Switch checked={inheritCapabilities} onCheckedChange={setInheritCapabilities} />Use project capabilities</label>
+          {!inheritCapabilities && <Input aria-label="Capabilities" value={capabilities} onChange={e => setCapabilities(e.target.value)} placeholder="xcode, gpu:cuda, usb:lab" />}
+        </Field>
 
         <fieldset className="space-y-2">
           <div className="flex items-center justify-between">

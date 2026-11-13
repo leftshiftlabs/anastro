@@ -19,8 +19,10 @@ pub mod session;
 pub mod term;
 pub mod testvm;
 pub mod text;
+#[cfg(unix)]
+pub mod workspace_io;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod agent;
 #[cfg(target_os = "linux")]
 pub mod init;

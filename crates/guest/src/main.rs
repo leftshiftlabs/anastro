@@ -4,9 +4,10 @@
 //! `anastro-guest --listen <path>` serves on a Unix socket instead, for tests
 //! outside a VM.
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn main() -> anyhow::Result<()> {
     use anastro_guest::agent::{Listen, serve};
+    #[cfg(target_os = "linux")]
     use anastro_guest::agent_proto::guest::VSOCK_PORT;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -16,7 +17,9 @@ fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         ["--listen", path] => Listen::Unix(path.into()),
+        #[cfg(target_os = "linux")]
         [] if std::process::id() == 1 => anastro_guest::init::run(),
+        #[cfg(target_os = "linux")]
         [] => Listen::Vsock(VSOCK_PORT),
         _ => anyhow::bail!("usage: anastro-guest [--listen <unix socket>]"),
     };
@@ -27,7 +30,7 @@ fn main() -> anyhow::Result<()> {
         .block_on(serve(listen))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 fn main() -> anyhow::Result<()> {
     anyhow::bail!("anastro-guest runs inside a Linux microVM")
 }

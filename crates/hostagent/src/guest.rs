@@ -23,6 +23,9 @@ pub async fn connect(socket: &Path) -> anyhow::Result<UnixStream> {
     let mut stream = UnixStream::connect(socket)
         .await
         .with_context(|| format!("connecting to {}", socket.display()))?;
+    if socket.file_name().is_some_and(|n| n == "guest.sock") {
+        return Ok(stream);
+    }
     stream
         .write_all(format!("CONNECT {VSOCK_PORT}\n").as_bytes())
         .await?;
@@ -259,6 +262,7 @@ pub mod fake {
         let on_shutdown: Arc<dyn Fn() + Send + Sync> = Arc::new(on_shutdown);
         let sessions = sessions(socket);
         let workspace = workspace(socket);
+        let direct = socket.file_name().is_some_and(|n| n == "guest.sock");
         tokio::spawn(async move {
             let mut conns = tokio::task::JoinSet::new();
             loop {
@@ -271,9 +275,17 @@ pub mod fake {
                     sessions.clone(),
                     workspace.clone(),
                     on_shutdown.clone(),
+                    direct,
                 ));
             }
         })
+    }
+
+    pub fn serve_direct(
+        socket: &Path,
+        on_shutdown: impl Fn() + Send + Sync + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        serve(socket, on_shutdown)
     }
 
     /// Where the stand-in keeps its `/workspace`: beside its socket.
@@ -286,17 +298,20 @@ pub mod fake {
         sessions: Sessions,
         workspace: std::path::PathBuf,
         on_shutdown: Arc<dyn Fn() + Send + Sync>,
+        direct: bool,
     ) {
         let mut line = Vec::new();
-        loop {
+        while !direct {
             let Ok(b) = s.read_u8().await else { return };
             if b == b'\n' {
                 break;
             }
             line.push(b);
         }
-        assert_eq!(line, b"CONNECT 1024");
-        if s.write_all(b"OK 1073741824\n").await.is_err() {
+        if !direct {
+            assert_eq!(line, b"CONNECT 1024");
+        }
+        if !direct && s.write_all(b"OK 1073741824\n").await.is_err() {
             return;
         }
         let req = recv(&mut s)
@@ -428,6 +443,33 @@ pub mod fake {
                     }
                 }
             }
+            GuestRequest::WorkspaceRead { path } => {
+                let answer = match anastro_guest::workspace_io::read_file(&workspace, &path) {
+                    Ok(data) => GuestEvent::WorkspaceData { data },
+                    Err(e) => error(e.to_string()),
+                };
+                send(&mut w, &answer).await.ok();
+            }
+            GuestRequest::WorkspaceWrite {
+                path,
+                mode,
+                content,
+            } => {
+                let answer = match anastro_guest::workspace_io::write_file(
+                    &workspace, &path, mode, &content,
+                ) {
+                    Ok(()) => GuestEvent::Done,
+                    Err(e) => error(e.to_string()),
+                };
+                send(&mut w, &answer).await.ok();
+            }
+            GuestRequest::WorkspaceRemove { path } => {
+                let answer = match anastro_guest::workspace_io::remove_file(&workspace, &path) {
+                    Ok(()) => GuestEvent::Done,
+                    Err(e) => error(e.to_string()),
+                };
+                send(&mut w, &answer).await.ok();
+            }
             GuestRequest::WriteFile(req) => {
                 let _ = std::fs::create_dir_all(&workspace);
                 let answer = match anastro_guest::files::write(&workspace, &req) {
@@ -512,4 +554,36 @@ mod tests {
         });
         assert!(connect(&socket).await.is_err());
     }
+}
+
+pub async fn workspace_read(socket: &Path, path: &str) -> anyhow::Result<Vec<u8>> {
+    let mut stream = connect(socket).await?;
+    send(
+        &mut stream,
+        &GuestRequest::WorkspaceRead { path: path.into() },
+    )
+    .await?;
+    match tokio::time::timeout(Duration::from_secs(10), recv(&mut stream)).await?? {
+        Some(GuestEvent::WorkspaceData { data }) => Ok(data),
+        other => bail!("workspace read: {other:?}"),
+    }
+}
+pub async fn workspace_write(
+    socket: &Path,
+    path: &str,
+    mode: u32,
+    content: &str,
+) -> anyhow::Result<()> {
+    done(
+        socket,
+        &GuestRequest::WorkspaceWrite {
+            path: path.into(),
+            mode,
+            content: content.into(),
+        },
+    )
+    .await
+}
+pub async fn workspace_remove(socket: &Path, path: &str) -> anyhow::Result<()> {
+    done(socket, &GuestRequest::WorkspaceRemove { path: path.into() }).await
 }

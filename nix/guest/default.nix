@@ -21,14 +21,21 @@ let
     "panic=-1"
   ];
   image =
-    name: rootfs:
-    pkgs.runCommand name { passthru = { inherit kernel agent rootfs; }; } ''
-      mkdir $out
-      ln -s ${kernel}/${kernel.file} $out/kernel
-      ln -s ${rootfs} $out/rootfs.img
-      printf '%s' ${lib.escapeShellArg cmdline} > $out/cmdline
-    '';
-  base = image "anastro-guest-base" rootfs;
+    name: rootfs: guestKernel:
+    pkgs.runCommand name
+      {
+        passthru = {
+          kernel = guestKernel;
+          inherit agent rootfs;
+        };
+      }
+      ''
+        mkdir $out
+        ln -s ${guestKernel}/${guestKernel.file} $out/kernel
+        ln -s ${rootfs} $out/rootfs.img
+        printf '%s' ${lib.escapeShellArg cmdline} > $out/cmdline
+      '';
+  base = image "anastro-guest-base" rootfs kernel;
 in
 {
   inherit
@@ -46,13 +53,14 @@ in
     {
       name ? "anastro-guest-env",
       packages ? [ ],
+      guestKernel ? kernel,
+      firmware ? [ ],
     }:
-    image name (
-      pkgs.callPackage ./rootfs.nix {
-        inherit agent;
-        extraPackages = packages;
-      }
-    );
+    image name (pkgs.callPackage ./rootfs.nix {
+      inherit agent;
+      extraPackages = packages;
+      inherit firmware;
+    }) guestKernel;
 
   # The KVM test lane's container (nix/guest/kvm.sh): Cloud Hypervisor,
   # virtiofsd and the guest image, named by the environment testvm.rs reads.

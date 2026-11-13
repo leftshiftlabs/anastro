@@ -42,6 +42,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(create_machine, list_machines))
         .routes(routes!(list_project_machines))
         .routes(routes!(get_machine, destroy_machine))
+        .routes(routes!(set_machine_retention))
         .routes(routes!(spin_down_machine))
         .routes(routes!(resume_machine))
         .routes(routes!(attach_machine))
@@ -62,9 +63,12 @@ pub(super) fn machine(m: db::Machine) -> Machine {
     let live = m.live_move();
     let environment = match serde_json::from_value(m.environment) {
         Ok(proto::Environment::Nix { flake }) => Environment::Nix { flake },
+        Ok(proto::Environment::Macos) => Environment::Macos,
         _ => Environment::Base,
     };
     Machine {
+        capabilities: m.capabilities,
+        retained: m.retained,
         id: m.id,
         project: m.project_id,
         name: m.name,
@@ -188,7 +192,7 @@ fn valid_name(name: &str) -> bool {
 }
 
 /// A flake reference into nixpkgs, which has no guest images (§14.2).
-fn nixpkgs(flake: &str) -> bool {
+pub(super) fn nixpkgs(flake: &str) -> bool {
     let source = flake
         .trim()
         .split('#')
@@ -321,9 +325,47 @@ async fn create_machine(
             return Err(bad("the thread is in another project"));
         }
     }
-    let cpus = req.cpus.unwrap_or(DEFAULT_CPUS);
-    let memory_bytes = req.memory_bytes.unwrap_or(DEFAULT_MEMORY);
-    let disk_bytes = req.disk_bytes.unwrap_or(DEFAULT_DISK);
+    let defaults = anastro_db::orgs::machine_defaults(db, project.id).await?;
+    let defaults: anastro_api_types::machines::MachineDefaults =
+        serde_json::from_value(defaults).map_err(|e| bad(e.to_string()))?;
+    let capabilities = req
+        .capabilities
+        .or(defaults.capabilities)
+        .unwrap_or_default();
+    validate_capabilities(&capabilities)?;
+    let requested_environment = req
+        .environment
+        .or(defaults.environment)
+        .unwrap_or(Environment::Base);
+    let macos = requested_environment == Environment::Macos;
+    if capabilities.iter().any(|c| c.starts_with("gpu:"))
+        && !matches!(requested_environment, Environment::Nix { .. })
+    {
+        return Err(bad(
+            "GPU passthrough requires a Nix guest image with its GPU driver and firmware; the base image has no GPU drivers",
+        ));
+    }
+    if macos
+        && capabilities
+            .iter()
+            .any(|c| c.starts_with("gpu:") || c.starts_with("usb:"))
+    {
+        return Err(bad(
+            "VFIO GPU/USB passthrough is supported on dedicated Linux workers only",
+        ));
+    }
+    let cpus = req.cpus.unwrap_or(if macos { 4 } else { DEFAULT_CPUS });
+    let memory_bytes = req
+        .memory_bytes
+        .unwrap_or(if macos { 8 * GIB } else { DEFAULT_MEMORY });
+    let disk_bytes = req
+        .disk_bytes
+        .unwrap_or(if macos { 64 * GIB } else { DEFAULT_DISK });
+    if macos && (cpus < 4 || memory_bytes < 4 * GIB || disk_bytes < 64 * GIB) {
+        return Err(bad(
+            "macOS needs at least 4 CPUs, 4 GiB memory and a 64 GiB disk",
+        ));
+    }
     if !(1..=256).contains(&cpus) {
         return Err(bad("cpus must be 1-256"));
     }
@@ -333,8 +375,9 @@ async fn create_machine(
     if disk_bytes < GIB || disk_bytes > (i64::MAX as u64) {
         return Err(bad("disk_bytes must be at least 1 GiB"));
     }
-    let environment = match req.environment.unwrap_or(Environment::Base) {
+    let environment = match requested_environment {
         Environment::Base => proto::Environment::Base,
+        Environment::Macos => proto::Environment::Macos,
         Environment::Nix { flake } if nixpkgs(&flake) => {
             return Err(bad(format!(
                 "{flake} is a package, not a guest image. Leave the environment unset (every machine has Nix) \
@@ -370,6 +413,7 @@ async fn create_machine(
         None
     };
     let new = NewMachine {
+        capabilities,
         id,
         project_id: project.id,
         name,
@@ -1010,6 +1054,7 @@ pub(super) async fn copy_machine(
     let mut tx = conn.begin().await?;
     let ws = catalog::fork_workspace(&mut tx, snapshot, &format!("machine:{id}")).await?;
     let new = NewMachine {
+        capabilities: from.capabilities.clone(),
         id,
         project_id: from.project_id,
         name,
@@ -1082,4 +1127,46 @@ async fn list_project_machines(
 ) -> Result<Json<Vec<Machine>>, ApiError> {
     q.project = Some(project);
     list_machines(state, principal, Query(q)).await
+}
+
+pub(super) fn validate_capabilities(caps: &[String]) -> Result<(), ApiError> {
+    if caps.len() > 64
+        || caps.iter().any(|c| {
+            c.is_empty()
+                || c.len() > 128
+                || !c
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_:./".contains(&b))
+        })
+    {
+        return Err(bad(
+            "capabilities must be at most 64 names of 1-128 letters, digits, -, _, :, . or /",
+        ));
+    }
+    Ok(())
+}
+
+#[utoipa::path(
+    put, path = "/v1/machines/{id}/retention", tag = "machines", operation_id = "set_machine_retention",
+    extensions(("x-roles" = json!(["project:editor"])), ("x-resource" = json!({"kind": "machine", "path": "id"}))),
+    params(("id" = Uuid, Path)), request_body = anastro_api_types::machines::MachineRetention,
+    responses((status = 200, body = Machine), (status = 409, body = Problem))
+)]
+async fn set_machine_retention(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<anastro_api_types::machines::MachineRetention>,
+) -> Result<Json<Machine>, ApiError> {
+    if !db::retain(super::db(&state)?, id, req.retained, &principal.subject()).await? {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "the machine is destroyed",
+        ));
+    }
+    Ok(Json(machine(
+        db::get(super::db(&state)?, id)
+            .await?
+            .expect("retained machine"),
+    )))
 }

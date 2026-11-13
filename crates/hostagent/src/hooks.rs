@@ -315,6 +315,19 @@ fn file_name(s: &str) -> String {
         .collect()
 }
 
+/// The supervisor lives in the VM and survives a host-agent restart. Every
+/// exit, including success, restarts the service. Backoff bounds crash loops;
+/// a run lasting a minute resets it. TERM/INT stop its child before exiting.
+fn service_supervisor(run: &str) -> String {
+    format!(
+        "delay=1; child=; trap 'trap - TERM INT; [ -z \"$child\" ] || kill -TERM \"$child\" 2>/dev/null; wait; exit 0' TERM INT; \
+         while :; do started=$SECONDS; bash -lc {} & child=$!; wait \"$child\"; child=; \
+         [ $((SECONDS-started)) -lt 60 ] || delay=1; sleep \"$delay\" & child=$!; wait \"$child\"; child=; \
+         [ \"$delay\" -ge 30 ] || delay=$((delay*2)); [ \"$delay\" -le 30 ] || delay=30; done",
+        quote(run)
+    )
+}
+
 /// What a boot's hooks did, for the log and tests.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
@@ -337,11 +350,63 @@ fn tail(s: &str) -> &str {
 /// Run the workspace's hooks, then start its services. `rebuilt` is called
 /// once the hooks are done, before the services start.
 pub async fn run(workspace: &Path, shell: &dyn Shell, rebuilt: impl FnOnce()) -> Report {
-    let cfg = config(workspace);
+    run_inner(workspace, None, shell, rebuilt).await
+}
+
+pub async fn run_remote(socket: &Path, shell: &dyn Shell, rebuilt: impl FnOnce()) -> Report {
+    run_inner(
+        Path::new("/Users/anastro/workspace"),
+        Some(socket),
+        shell,
+        rebuilt,
+    )
+    .await
+}
+
+async fn run_inner(
+    workspace: &Path,
+    remote: Option<&Path>,
+    shell: &dyn Shell,
+    rebuilt: impl FnOnce(),
+) -> Report {
+    let cfg = match remote {
+        Some(socket) => guest::workspace_read(socket, ".dwfs.toml")
+            .await
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|s| toml::from_str(&s).ok())
+            .unwrap_or_default(),
+        None => config(workspace),
+    };
     let mut report = Report::default();
-    let mut done = notes(workspace);
+    let mut done = match remote {
+        Some(socket) => guest::workspace_read(socket, NOTES)
+            .await
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default(),
+        None => notes(workspace),
+    };
     for r in &cfg.rebuild {
-        let fp = fingerprint(workspace, &r.when);
+        let fp = match remote {
+            Some(socket) => {
+                let mut h = Sha256::new();
+                for w in &r.when {
+                    h.update((w.len() as u64).to_be_bytes());
+                    h.update(w.as_bytes());
+                    match guest::workspace_read(socket, w).await {
+                        Ok(b) => {
+                            h.update([1]);
+                            h.update((b.len() as u64).to_be_bytes());
+                            h.update(&b);
+                        }
+                        Err(_) => h.update([0]),
+                    }
+                }
+                data_encoding::HEXLOWER.encode(&h.finalize())
+            }
+            None => fingerprint(workspace, &r.when),
+        };
         if done.get(&r.name) == Some(&fp) {
             report.unchanged.push(r.name.clone());
             continue;
@@ -362,7 +427,19 @@ pub async fn run(workspace: &Path, shell: &dyn Shell, rebuilt: impl FnOnce()) ->
         match shell.run(&r.run, timeout).await {
             Ok(Ran { code: Some(0), .. }) => {
                 done.insert(r.name.clone(), fp);
-                if let Err(e) = save_notes(workspace, &done) {
+                let saved = match remote {
+                    Some(socket) => {
+                        guest::workspace_write(
+                            socket,
+                            NOTES,
+                            0o600,
+                            &serde_json::to_string(&done).expect("notes serialize"),
+                        )
+                        .await
+                    }
+                    None => save_notes(workspace, &done),
+                };
+                if let Err(e) = saved {
                     tracing::warn!(error = format!("{e:#}"), "noting a [[rebuild]] hook ran");
                 }
                 report.rebuilt.push(r.name.clone());
@@ -389,10 +466,15 @@ pub async fn run(workspace: &Path, shell: &dyn Shell, rebuilt: impl FnOnce()) ->
     rebuilt();
 
     for s in &cfg.service {
-        let log = format!("/var/log/anastro/{}.log", file_name(&s.name));
+        let log_dir = if remote.is_some() {
+            "/Users/anastro/Library/Logs/anastro"
+        } else {
+            "/var/log/anastro"
+        };
+        let log = format!("{log_dir}/{}.log", file_name(&s.name));
         let start = format!(
-            "mkdir -p /var/log/anastro && nohup bash -lc {} >>{log} 2>&1 </dev/null &",
-            quote(&s.run)
+            "mkdir -p {log_dir} && nohup bash -c {} >>{log} 2>&1 </dev/null &",
+            quote(&service_supervisor(&s.run))
         );
         match shell.run(&start, Duration::from_secs(30)).await {
             Ok(Ran { code: Some(0), .. }) => {
@@ -593,12 +675,11 @@ env  = "X"
         assert_eq!(r.ready, ["web"]);
         let ran = shell.0.lock().unwrap().clone();
         assert_eq!(ran[0], "npm ci");
-        assert_eq!(
-            ran[2],
-            "mkdir -p /var/log/anastro && nohup bash -lc 'npm run dev -- --port 3000' >>/var/log/anastro/web.log 2>&1 </dev/null &"
-        );
+        assert!(ran[2].contains("nohup bash -c"));
+        assert!(ran[2].contains("npm run dev -- --port 3000"));
+        assert!(ran[2].contains("/var/log/anastro/web.log"));
         assert!(ran[3].contains("/dev/tcp/127.0.0.1/3000"), "{}", ran[3]);
-        assert!(ran[4].contains(r"'node worker.js'"));
+        assert!(ran[4].contains("node worker.js"));
         assert!(ran[4].contains("/var/log/anastro/worker_s.log"));
 
         // The next boot on the same local layer: only what changed, and what
@@ -628,6 +709,43 @@ env  = "X"
         assert_eq!(
             run(empty.path(), &Fake::default(), || {}).await,
             Report::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn supervisor_restarts_successful_and_failed_services_and_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("runs");
+        let run = format!("echo run >> {}; exit 1", quote(file.to_str().unwrap()));
+        let mut child = tokio::process::Command::new("bash")
+            .args(["-c", &service_supervisor(&run)])
+            .spawn()
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let runs = std::fs::read_to_string(&file).unwrap_or_default();
+            if runs.lines().count() >= 3 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "service did not restart"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let status = tokio::process::Command::new("kill")
+            .arg("-TERM")
+            .arg(child.id().unwrap().to_string())
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
         );
     }
 

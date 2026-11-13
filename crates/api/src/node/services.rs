@@ -801,6 +801,10 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         "ANASTRO_IDLE_SPIN_DOWN",
         cfg.machines.idle_spin_down.clone(),
     ));
+    schedd_env.push((
+        "ANASTRO_DESTROY_AFTER_ARCHIVE",
+        cfg.machines.destroy_after_archive.clone(),
+    ));
     let drain = &cfg.machines.drain;
     schedd_env.push(("ANASTRO_DRAIN_PARALLEL", drain.parallel.to_string()));
     schedd_env.push(("ANASTRO_DRAIN_MAX_PAUSE", drain.max_pause.clone()));
@@ -1120,6 +1124,21 @@ fn worker(
     let total = memory_total(&layout.meminfo)?;
     let memory = workload_memory(cfg, converged, total)?;
     let mut env = Vec::new();
+    env.push(("ANASTRO_DEDICATED_WORKER", (!converged).to_string()));
+    if !worker.capabilities.is_empty() {
+        env.push(("ANASTRO_HOST_CAPABILITIES", worker.capabilities.join(",")));
+    }
+    if !worker.devices.is_empty() {
+        env.push((
+            "ANASTRO_HOST_DEVICES",
+            worker
+                .devices
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(","),
+        ));
+    }
     match &worker.vm_disk {
         Some(disk) => env.push(("ANASTRO_VM_DISK", disk.clone())),
         None => env.push(("ANASTRO_VM_DIR_CAP", VM_DIR_CAP.into())),
@@ -2474,7 +2493,7 @@ mod tests {
         assert_eq!(
             file(&plan, "hostagent.env").content,
             format!(
-                "ANASTRO_VM_DIR_CAP=\"50%\"\nANASTRO_MAX_CPU=\"50%\"\nANASTRO_MAX_MEMORY=\"{max}\"\nANASTRO_DENY_EGRESS=\"10.0.0.0/24\"\n\
+                "ANASTRO_DEDICATED_WORKER=\"false\"\nANASTRO_VM_DIR_CAP=\"50%\"\nANASTRO_MAX_CPU=\"50%\"\nANASTRO_MAX_MEMORY=\"{max}\"\nANASTRO_DENY_EGRESS=\"10.0.0.0/24\"\n\
                  ANASTRO_NIX_SUBSTITUTERS=\"https://cache.nixos.org\"\n\
                  ANASTRO_NIX_TRUSTED_PUBLIC_KEYS=\"cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=\"\n"
             )
@@ -2564,7 +2583,7 @@ mod tests {
             .clone();
         assert!(
             env.starts_with(&format!(
-                "ANASTRO_VM_DISK=\"/dev/vdb\"\nANASTRO_MAX_MEMORY=\"{}\"\nANASTRO_DENY_EGRESS=\"10.0.0.0/24\"\n",
+                "ANASTRO_DEDICATED_WORKER=\"true\"\nANASTRO_VM_DISK=\"/dev/vdb\"\nANASTRO_MAX_MEMORY=\"{}\"\nANASTRO_DENY_EGRESS=\"10.0.0.0/24\"\n",
                 14u64 << 30
             )),
             "{env}"

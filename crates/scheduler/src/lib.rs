@@ -116,6 +116,7 @@ impl Gc {
 pub struct Options {
     /// `[machines] idle_spin_down`.
     pub idle_spin_down: Duration,
+    pub destroy_after_archive: Duration,
     /// Silence after which a host is unreachable: three heartbeats.
     pub unreachable_after: Duration,
     /// After which it is lost, and its machines are placed elsewhere.
@@ -145,6 +146,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             idle_spin_down: Duration::from_secs(15 * 60),
+            destroy_after_archive: Duration::from_secs(7 * 86400),
             unreachable_after: Duration::from_secs(15),
             lost_after: Duration::from_secs(60),
             start_timeout: Duration::from_secs(600),
@@ -178,6 +180,7 @@ pub struct Pass {
     pub fenced: Vec<Uuid>,
     pub retired: Vec<Uuid>,
     pub spun_down: Vec<Uuid>,
+    pub archive_destroyed: Vec<Uuid>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -234,6 +237,7 @@ pub async fn pass_watching(db: &Db, opts: &Options, watched: Duration) -> Result
         place_all(db, opts, (live, under_way), moves, pending, &mut out).await?;
     }
 
+    out.archive_destroyed = db::destroy_archived(db, opts.destroy_after_archive).await?;
     workspaces(db, &mut out).await?;
 
     for id in db::spin_down_idle(db, opts.idle_spin_down).await? {

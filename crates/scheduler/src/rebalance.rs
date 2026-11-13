@@ -379,6 +379,9 @@ mod tests {
     fn host(node: &str, group: &str, hypervisor: &str) -> Host {
         Host {
             room: Candidate {
+                free_slots: i64::MAX,
+                capabilities: Vec::new(),
+                used_capabilities: Vec::new(),
                 id: Uuid::new_v4(),
                 node: node.into(),
                 ready: true,
@@ -402,6 +405,8 @@ mod tests {
         on.room.free_cpus -= 2;
         let now = OffsetDateTime::now_utc();
         Machine {
+            capabilities: Vec::new(),
+            retained: false,
             id: Uuid::new_v4(),
             project_id: Uuid::nil(),
             name: name.into(),

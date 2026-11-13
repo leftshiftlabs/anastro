@@ -26,6 +26,15 @@ pub enum MachineCmd {
         /// Boot this Nix flake output (default: the base image).
         #[arg(long)]
         nix: Option<String>,
+        /// Use the macOS image on a dedicated Tart worker.
+        #[arg(long, conflicts_with = "nix")]
+        macos: bool,
+        /// Require a worker capability, e.g. xcode, gpu:cuda or usb:lab.
+        #[arg(long = "capability", conflicts_with = "no_capabilities")]
+        capabilities: Vec<String>,
+        /// Override project capabilities with an empty list.
+        #[arg(long)]
+        no_capabilities: bool,
         #[arg(long)]
         name: Option<String>,
         #[arg(long)]
@@ -64,6 +73,12 @@ pub enum MachineCmd {
     },
     /// One machine, by ID or name.
     Get { machine: String },
+    /// Keep a machine after its creating thread is archived, or allow expiry.
+    Keep {
+        machine: String,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        retained: bool,
+    },
     /// Stop it and release its compute; it resumes on next use.
     SpinDown { machine: String },
     /// Start a stopped or failed machine again.
@@ -297,6 +312,7 @@ fn print_machine(m: &Machine) -> anyhow::Result<()> {
         "environment  {}",
         match &m.environment {
             Environment::Base => "base".to_owned(),
+            Environment::Macos => "macos".to_owned(),
             Environment::Nix { flake } => flake.clone(),
         }
     );
@@ -318,6 +334,8 @@ fn print_machine(m: &Machine) -> anyhow::Result<()> {
             .unwrap_or(""),
         m.created_by.id
     );
+    println!("capabilities {}", m.capabilities.join(", "));
+    println!("kept         {}", m.retained);
     println!("ip           {}", m.ip.as_deref().unwrap_or("-"));
     if let Some(w) = m.workspace {
         println!("workspace    {w}");
@@ -355,6 +373,9 @@ pub async fn machine(session: &Session, org: Option<&str>, cmd: MachineCmd) -> a
         MachineCmd::Create {
             project,
             nix,
+            macos,
+            capabilities,
+            no_capabilities,
             name,
             cpus,
             memory,
@@ -365,9 +386,18 @@ pub async fn machine(session: &Session, org: Option<&str>, cmd: MachineCmd) -> a
             from,
         } => {
             let req = CreateMachine {
+                capabilities: if no_capabilities || !capabilities.is_empty() {
+                    Some(capabilities)
+                } else {
+                    None
+                },
                 project: crate::orgs::project_id(session, org, project.name(session)?).await?,
                 name,
-                environment: nix.map(|flake| Environment::Nix { flake }),
+                environment: if macos {
+                    Some(Environment::Macos)
+                } else {
+                    nix.map(|flake| Environment::Nix { flake })
+                },
                 cpus,
                 memory_bytes: memory,
                 disk_bytes: disk,
@@ -385,6 +415,21 @@ pub async fn machine(session: &Session, org: Option<&str>, cmd: MachineCmd) -> a
                 )
                 .await?;
             println!("{} {} ({})", m.id, m.name, state(m.state));
+        }
+        MachineCmd::Keep {
+            machine: which,
+            retained,
+        } => {
+            let id = resolve(session, &which).await?;
+            let got: Machine = session
+                .call(
+                    None,
+                    Method::PUT,
+                    &format!("/v1/machines/{id}/retention"),
+                    Some(&json!({"retained": retained})),
+                )
+                .await?;
+            print_machine(&got)?;
         }
         MachineCmd::List {
             project,

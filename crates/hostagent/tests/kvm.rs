@@ -121,6 +121,7 @@ fn spawn_agent(dir: &Path, image: &Path) -> tokio::process::Child {
 
 fn spec(name: &str) -> MachineSpec {
     MachineSpec {
+        capabilities: Vec::new(),
         name: name.into(),
         cpus: 1,
         memory_bytes: 512 << 20,

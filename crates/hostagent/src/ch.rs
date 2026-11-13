@@ -223,6 +223,8 @@ impl Ch {
 /// The parts of Cloud Hypervisor's `VmConfig` a machine uses.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VmConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<Device>,
     pub cpus: Cpus,
     pub memory: Memory,
     pub payload: Payload,
@@ -591,6 +593,7 @@ mod tests {
 
     fn config(dir: &Path) -> VmConfig {
         VmConfig {
+            devices: Vec::new(),
             cpus: Cpus {
                 boot_vcpus: 2,
                 max_vcpus: 2,
@@ -653,4 +656,9 @@ mod tests {
         assert!(format!("{err:#}").contains("404"), "{err:#}");
         task.abort();
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Device {
+    pub path: PathBuf,
 }

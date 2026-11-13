@@ -1829,6 +1829,22 @@
     "NodeWorker": {
       "type": "object",
       "properties": {
+        "capabilities": {
+          "description": "Worker capabilities, e.g. xcode or ios-simulator.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "devices": {
+          "description": "Exclusive VFIO devices: gpu:<name> or usb:<name> to a PCI sysfs path.\nUSB assigns an entire controller, never a host USB device node.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
         "max_cpu": {
           "type": [
             "string",
