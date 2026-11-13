@@ -643,6 +643,138 @@ async fn the_github_app_and_git_credentials(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn remove_github_app_and_register_another(pool: PgPool) {
+    let c = Cluster::new(pool).await;
+    c.app_installed().await;
+    let repos = format!("/v1/projects/{}/repos", c.project);
+    c.ok(
+        Method::POST,
+        &repos,
+        c.alice,
+        Some(json!({ "repo": "acme/api", "write": true })),
+    )
+    .await;
+    let authorize = c
+        .ok(
+            Method::POST,
+            "/v1/integrations/github/user/authorize",
+            c.bob.1,
+            Some(json!({})),
+        )
+        .await;
+    c.ok(
+        Method::POST,
+        "/v1/integrations/github/user",
+        c.bob.1,
+        Some(json!({ "code": "user-code", "state": authorize["state"] })),
+    )
+    .await;
+    assert_eq!(c.credential("acme/api").await.0, StatusCode::OK);
+    // Leave an unfinished authorization that must not survive removal.
+    c.ok(
+        Method::POST,
+        "/v1/integrations/github/user/authorize",
+        c.bob.1,
+        Some(json!({})),
+    )
+    .await;
+    c.ok(
+        Method::PUT,
+        &format!("/v1/orgs/{}/git", c.org),
+        c.alice,
+        Some(json!({ "author": "bot", "committer": "bot", "trailers": [],
+            "branch_prefix": "agents/", "signing": "verified" })),
+    )
+    .await;
+
+    let path = "/v1/integrations/github/app";
+    assert_eq!(
+        c.call(Method::DELETE, path, c.bob.1, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        c.call(Method::GET, path, c.alice, None).await.0,
+        StatusCode::OK
+    );
+    let (status, body) = c.call(Method::DELETE, path, c.alice, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    for query in [
+        "select count(*) from integrations.github_app",
+        "select count(*) from integrations.github_installations",
+        "select count(*) from integrations.project_repos",
+        "select count(*) from integrations.github_users",
+        "select count(*) from integrations.git_tokens",
+        "select count(*) from integrations.github_states",
+    ] {
+        let count: i64 = sqlx::query_scalar(query).fetch_one(&c.pool).await.unwrap();
+        assert_eq!(count, 0, "{query}");
+    }
+    assert_eq!(c.events("github.app_removed").await, 1);
+    assert_eq!(
+        c.call(Method::GET, path, c.alice, None).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        c.call(Method::GET, "/v1/integrations/github/user", c.bob.1, None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert!(!c.credential("acme/api").await.0.is_success());
+    assert_eq!(c.ok(Method::GET, &repos, c.alice, None).await, json!([]));
+    assert_eq!(
+        c.ok(
+            Method::GET,
+            &format!("/v1/orgs/{}/git", c.org),
+            c.alice,
+            None
+        )
+        .await["branch_prefix"],
+        "agents/"
+    );
+    assert_eq!(
+        c.call(Method::DELETE, path, c.alice, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(c.events("github.app_removed").await, 1);
+
+    c.app_installed().await;
+    assert_eq!(
+        c.call(Method::GET, path, c.alice, None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(c.ok(Method::GET, &repos, c.alice, None).await, json!([]));
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn replacing_the_github_app_clears_old_installations(pool: PgPool) {
+    let c = Cluster::new(pool).await;
+    c.app_installed().await;
+    let db = c.state.db.as_ref().unwrap();
+    let mut app = anastro_db::integrations::app(db).await.unwrap().unwrap();
+    anastro_db::integrations::save_app(db, &app, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        anastro_db::integrations::installations(db, Some(c.org))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    app.app_id += 1;
+    anastro_db::integrations::save_app(db, &app, None)
+        .await
+        .unwrap();
+    assert!(
+        anastro_db::integrations::installations(db, Some(c.org))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn require_user_access_checks_github(pool: PgPool) {
     let mut c = Cluster::new(pool).await;
     let state = AppState {

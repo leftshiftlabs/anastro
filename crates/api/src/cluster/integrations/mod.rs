@@ -186,6 +186,13 @@ impl Integrations {
         })
     }
 
+    /// Drop what this process holds of a removed app: its key and the
+    /// installation tokens it minted.
+    fn forget_app(&self) {
+        *self.app.lock().expect("app cache") = None;
+        self.pr_tokens.lock().expect("token cache").clear();
+    }
+
     /// The cluster's app, if one is registered.
     async fn try_app(&self, db: &Db) -> Result<Option<Arc<LoadedApp>>, ApiError> {
         let Some(row) = store::app(db).await? else {

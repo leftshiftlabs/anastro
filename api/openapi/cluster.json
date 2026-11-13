@@ -3658,6 +3658,28 @@
         "x-roles": [
           "cluster:admin"
         ]
+      },
+      "delete": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Forget the cluster's app, after it's deleted on GitHub or to make another:\nits installations, the repositories projects have through them, linked\naccounts and minted tokens go with it. The app itself stays on GitHub\nuntil someone deletes it there.",
+        "operationId": "remove_github_app",
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
       }
     },
     "/v1/integrations/github/app/conversions": {

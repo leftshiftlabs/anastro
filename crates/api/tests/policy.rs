@@ -314,6 +314,19 @@ fn sensitive_actions_need_fresh_auth() {
         assert_eq!(decide(op, auth("passkey", 300)), Verdict::StepUp, "{op}");
         assert_eq!(decide(op, auth("device_code", 0)), Verdict::StepUp, "{op}");
     }
+    let admin = user(Some("cluster:admin"));
+    for (method, age, expected) in [
+        ("device_key", 0, Verdict::Allow),
+        ("passkey", 299, Verdict::Allow),
+        ("oidc", 10, Verdict::Allow),
+        ("passkey", 300, Verdict::StepUp),
+        ("device_code", 0, Verdict::StepUp),
+    ] {
+        assert_eq!(
+            policies.verdict(&admin, "remove_github_app", None, &auth(method, age)),
+            expected
+        );
+    }
     assert_eq!(
         decide("start_passkey_registration", auth("device_code", 10)),
         Verdict::Allow

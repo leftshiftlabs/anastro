@@ -42,10 +42,33 @@ pub async fn app(db: &Db) -> Result<Option<App>, sqlx::Error> {
     .await
 }
 
-/// Register (or replace) the cluster's app.
+/// What only the cluster's app can use: its installations (and so the
+/// repositories projects have through them), linked accounts, the tokens it
+/// minted and the flows it started.
+async fn forget_app_data(tx: &mut PgConnection) -> Result<(), sqlx::Error> {
+    for delete in [
+        "delete from integrations.git_tokens",
+        "delete from integrations.github_installations",
+        "delete from integrations.github_users",
+        "delete from integrations.github_states",
+    ] {
+        sqlx::query(delete).execute(&mut *tx).await?;
+    }
+    Ok(())
+}
+
+/// Register (or replace) the cluster's app. Another app replacing it takes
+/// none of the old one's installations, accounts or tokens.
 pub async fn save_app(db: &Db, app: &App, by: Option<Uuid>) -> Result<(), sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
+    let old: Option<i64> =
+        sqlx::query_scalar("select app_id from integrations.github_app for update")
+            .fetch_optional(&mut *tx)
+            .await?;
+    if old.is_some_and(|id| id != app.app_id) {
+        forget_app_data(&mut tx).await?;
+    }
     sqlx::query(
         "insert into integrations.github_app (singleton, app_id, slug, name, owner, client_id, \
          html_url, bot_user_id, wrapped_dek, ciphertext, created_by) \
@@ -74,6 +97,30 @@ pub async fn save_app(db: &Db, app: &App, by: Option<Uuid>) -> Result<(), sqlx::
     )
     .await?;
     tx.commit().await
+}
+
+/// Forget the cluster's app and everything that came from it; false when
+/// there's none.
+pub async fn remove_app(db: &Db, by: Option<Uuid>) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let Some((app_id, slug)): Option<(i64, String)> =
+        sqlx::query_as("delete from integrations.github_app returning app_id, slug")
+            .fetch_optional(&mut *tx)
+            .await?
+    else {
+        return Ok(false);
+    };
+    forget_app_data(&mut tx).await?;
+    emit_event(
+        &mut *tx,
+        "github.app_removed",
+        "github:app",
+        json!({ "app_id": app_id, "slug": slug, "by": by }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// What a one-time state was issued for.

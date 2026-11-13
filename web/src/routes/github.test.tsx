@@ -80,6 +80,56 @@ test("a cluster admin creates the app through GitHub's manifest flow", async () 
   submit.mockRestore();
 });
 
+test("removing the app requires confirmation and allows creating a replacement", async () => {
+  let removed = false;
+  const fake = fakeApi({
+    ...configured,
+    "GET /v1/integrations/github/app": () => (removed ? problem(409, "no app") : app),
+    "DELETE /v1/integrations/github/app": () => {
+      removed = true;
+    },
+  });
+  const { queryClient } = renderApp("/settings/github");
+  queryClient.setQueryData(["project", "other", "repos"], [{ repo: "acme/old" }]);
+  const row = await screen.findByTestId("github-app");
+  await screen.findByRole("list", { name: `${ios.name} repositories` });
+  fireEvent.click(within(row).getByRole("button", { name: "Remove" }));
+  let dialog = await screen.findByRole("dialog", { name: "Remove Anastro acme?" });
+  expect(dialog).toHaveTextContent("everyone's linked GitHub accounts");
+  expect(fake.find("DELETE", "/v1/integrations/github/app")).toHaveLength(0);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(fake.find("DELETE", "/v1/integrations/github/app")).toHaveLength(0);
+
+  fireEvent.click(within(row).getByRole("button", { name: "Remove" }));
+  dialog = await screen.findByRole("dialog", { name: "Remove Anastro acme?" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+  expect(await screen.findByRole("button", { name: "Create GitHub App" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Use an existing app" })).toBeInTheDocument();
+  expect(screen.queryByTestId("github-app")).toBeNull();
+  expect(fake.find("DELETE", "/v1/integrations/github/app")).toHaveLength(1);
+  expect(queryClient.getQueryData(["project", "other", "repos"])).toBeUndefined();
+});
+
+test("a failed app removal keeps the app and displays the error", async () => {
+  fakeApi({ ...configured, "DELETE /v1/integrations/github/app": () => problem(500, "could not remove app") });
+  renderApp("/settings/github");
+  fireEvent.click(within(await screen.findByTestId("github-app")).getByRole("button", { name: "Remove" }));
+  const dialog = await screen.findByRole("dialog", { name: "Remove Anastro acme?" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+  expect(await screen.findByText("could not remove app")).toBeInTheDocument();
+  expect(screen.getByTestId("github-app")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Create GitHub App" })).toBeNull();
+});
+
+test("an org admin cannot remove the cluster's app", async () => {
+  fakeApi({ ...configured, "GET /v1/auth/whoami": { ...me, cluster_role: null } });
+  renderApp("/settings/github");
+  const row = await screen.findByTestId("github-app");
+  expect(within(row).getByRole("link", { name: "On GitHub" })).toBeInTheDocument();
+  expect(within(row).queryByRole("button", { name: "Remove" })).toBeNull();
+});
+
 test("someone who isn't a cluster admin is told who registers the app", async () => {
   fakeApi({
     ...signedIn,

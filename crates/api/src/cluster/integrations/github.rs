@@ -35,7 +35,11 @@ use crate::{ApiError, AppState};
 
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
-        .routes(routes!(get_github_app, import_github_app))
+        .routes(routes!(
+            get_github_app,
+            import_github_app,
+            remove_github_app
+        ))
         .routes(routes!(start_github_app_manifest))
         .routes(routes!(convert_github_app_manifest))
         .routes(routes!(list_github_installations))
@@ -136,6 +140,34 @@ async fn store_app(
     );
     let app = i.app(db).await?;
     Ok(app_body(&app))
+}
+
+/// Forget the cluster's app, after it's deleted on GitHub or to make another:
+/// its installations, the repositories projects have through them, linked
+/// accounts and minted tokens go with it. The app itself stays on GitHub
+/// until someone deletes it there.
+#[utoipa::path(
+    delete,
+    path = "/v1/integrations/github/app",
+    tag = "integrations",
+    operation_id = "remove_github_app",
+    extensions(("x-roles" = json!(["cluster:admin"]))),
+    responses((status = 204), (status = 404, body = Problem))
+)]
+async fn remove_github_app(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<StatusCode, ApiError> {
+    let (i, db) = integrations(&state)?;
+    if !store::remove_app(db, principal.user()).await? {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "this cluster has no GitHub App",
+        ));
+    }
+    i.forget_app();
+    tracing::info!("removed the GitHub App");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Register an app made by hand: its ID and private key, and for user links

@@ -2116,6 +2116,7 @@ anastroctl github app [OPTIONS] <COMMAND>
 | [`create`](#anastroctl-github-app-create) | Register the app with GitHub's manifest flow. |
 | [`import`](#anastroctl-github-app-import) | Register an app made by hand. |
 | [`status`](#anastroctl-github-app-status) | The app, its bot, and whether webhooks are on. |
+| [`remove`](#anastroctl-github-app-remove) | Forget the app, after deleting it on GitHub or to make another. |
 
 ## anastroctl github app create
 
@@ -2156,6 +2157,20 @@ The app, its bot, and whether webhooks are on.
 ```sh
 anastroctl github app status [OPTIONS]
 ```
+
+## anastroctl github app remove
+
+Forget the app, after deleting it on GitHub or to make another.
+
+Its installations, the repositories projects have through them, linked accounts and minted tokens go with it.
+
+```sh
+anastroctl github app remove [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--yes` |  |
 
 ## anastroctl github installation
 

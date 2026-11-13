@@ -28,6 +28,18 @@ An app you made by hand on GitHub works too: **Use an existing app** (or
 `anastroctl github app import`) takes its ID and private key, and for account links and webhooks
 its client ID, client secret and webhook secret. Give it the callback URL the dialog shows.
 
+To replace an app, including one you already deleted on GitHub, a cluster admin clicks **Remove**
+beside the app in **Settings → GitHub**, or runs:
+
+```sh
+anastroctl github app remove --yes
+```
+
+This clears the app from Anastro, including its installations, project repository connections,
+linked GitHub accounts and saved tokens. You can then create or import another app. Removing it
+from Anastro does not delete the app or repositories on GitHub. After replacing it, install the
+new app for each org, add its repositories to projects, and link your account again.
+
 ## Install the app for your org
 
 In **Settings → GitHub**, an org owner or admin clicks **Install on GitHub**, picks the organization

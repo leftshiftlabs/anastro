@@ -1337,7 +1337,13 @@ export interface paths {
          */
         put: operations["import_github_app"];
         post?: never;
-        delete?: never;
+        /**
+         * Forget the cluster's app, after it's deleted on GitHub or to make another:
+         *     its installations, the repositories projects have through them, linked
+         *     accounts and minted tokens go with it. The app itself stays on GitHub
+         *     until someone deletes it there.
+         */
+        delete: operations["remove_github_app"];
         options?: never;
         head?: never;
         patch?: never;
@@ -9068,6 +9074,31 @@ export interface operations {
                 };
             };
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    remove_github_app: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

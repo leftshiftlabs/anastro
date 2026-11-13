@@ -160,7 +160,7 @@ function AppSection({ clusterAdmin }: { clusterAdmin: boolean }) {
         {app.isPending ? (
           <SettingsLoading rows={1} />
         ) : app.data ? (
-          <AppRow app={app.data} />
+          <AppRow app={app.data} clusterAdmin={clusterAdmin} />
         ) : none ? (
           <SettingsEmpty>
             {clusterAdmin
@@ -177,7 +177,15 @@ function AppSection({ clusterAdmin }: { clusterAdmin: boolean }) {
   );
 }
 
-function AppRow({ app }: { app: GithubApp }) {
+function AppRow({ app, clusterAdmin }: { app: GithubApp; clusterAdmin: boolean }) {
+  const qc = useQueryClient();
+  const remove = useMutation({
+    mutationFn: () => call(api.DELETE("/v1/integrations/github/app")),
+    onSuccess: () =>
+      void qc.resetQueries({
+        predicate: ({ queryKey }) => queryKey[0] === "github" || (queryKey[0] === "project" && queryKey[2] === "repos"),
+      }),
+  });
   return (
     <SettingsRow
       data-testid="github-app"
@@ -205,11 +213,28 @@ function AppRow({ app }: { app: GithubApp }) {
         .filter(Boolean)
         .join(" · ")}
       control={
-        <Button size="xs" variant="outline" render={<a href={app.html_url} target="_blank" rel="noreferrer" />}>
-          <ExternalLink /> On GitHub
-        </Button>
+        <>
+          <Button size="xs" variant="outline" render={<a href={app.html_url} target="_blank" rel="noreferrer" />}>
+            <ExternalLink /> On GitHub
+          </Button>
+          {clusterAdmin && (
+            <Confirm
+              title={`Remove ${app.name}?`}
+              description="Remove this app from Anastro, including its installations, project repository connections, and everyone's linked GitHub accounts. You can then create or import another app. This does not delete the app or repositories on GitHub."
+              action="Remove"
+              onConfirm={() => remove.mutate()}
+              trigger={
+                <Button size="xs" variant="destructive-outline" disabled={remove.isPending}>
+                  <Trash2 /> Remove
+                </Button>
+              }
+            />
+          )}
+        </>
       }
-    />
+    >
+      {remove.isError && <ErrorOrStepUp error={remove.error} retry={() => remove.mutate()} />}
+    </SettingsRow>
   );
 }
 

@@ -711,6 +711,9 @@ permit (principal in Role::"cluster:admin", action == Action::"rekey_cluster_sec
 @id("remove_cluster_secret:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"remove_cluster_secret", resource);
 
+@id("remove_github_app:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"remove_github_app", resource);
+
 @id("remove_inference_account:authenticated")
 permit (principal, action == Action::"remove_inference_account", resource)
 when { principal is User || principal is ServiceAccount };
@@ -1046,6 +1049,7 @@ forbid (
     Action::"link_inference_account",
     Action::"reauth_inference_account",
     Action::"connect_onepassword",
+    Action::"remove_github_app",
     Action::"delete_project",
     Action::"remove_passkey",
     Action::"unlink_oidc_identity",

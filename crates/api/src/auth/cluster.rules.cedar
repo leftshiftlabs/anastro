@@ -21,6 +21,7 @@ forbid (
     Action::"link_inference_account",
     Action::"reauth_inference_account",
     Action::"connect_onepassword",
+    Action::"remove_github_app",
     Action::"delete_project",
     Action::"remove_passkey",
     Action::"unlink_oidc_identity",

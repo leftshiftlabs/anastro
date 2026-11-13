@@ -92,6 +92,15 @@ pub enum AppCmd {
     },
     /// The app, its bot, and whether webhooks are on.
     Status,
+    /// Forget the app, after deleting it on GitHub or to make another.
+    ///
+    /// Its installations, the repositories projects have through them,
+    /// linked accounts and minted tokens go with it.
+    #[command(alias = "rm")]
+    Remove {
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -402,6 +411,27 @@ fn print_installations(list: &[GithubInstallation]) {
 
 pub async fn github(session: &Session, flag: Option<&str>, cmd: GithubCmd) -> anyhow::Result<()> {
     match cmd {
+        GithubCmd::App {
+            cmd: AppCmd::Remove { yes },
+        } => {
+            let a: GithubApp = session
+                .call(None, Method::GET, "/v1/integrations/github/app", None)
+                .await?;
+            if !yes {
+                bail!(
+                    "this forgets {} with its installations, the repositories projects have \
+                     through them and linked accounts; pass --yes to remove it",
+                    a.name
+                );
+            }
+            session
+                .call::<Value>(None, Method::DELETE, "/v1/integrations/github/app", None)
+                .await?;
+            println!(
+                "removed {} from Anastro; you can now create or import another GitHub App",
+                a.name
+            );
+        }
         GithubCmd::App {
             cmd: AppCmd::Status,
         } => {
