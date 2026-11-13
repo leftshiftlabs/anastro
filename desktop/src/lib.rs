@@ -208,7 +208,7 @@ fn window(app: &AppHandle, cluster: &Arc<Cluster>) -> tauri::Result<()> {
         .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
         // The app's pages and the cluster's; any other link opens in the browser.
         .on_navigation(move |url| {
-            if is_app(url) || url.as_str().starts_with(&format!("{origin}/")) {
+            if is_internal_navigation(url, &origin) {
                 return true;
             }
             open_outside(&nav, url);
@@ -233,6 +233,12 @@ fn window(app: &AppHandle, cluster: &Arc<Cluster>) -> tauri::Result<()> {
 
 fn is_app(url: &Url) -> bool {
     url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost") || url.scheme() == "about"
+}
+
+fn is_internal_navigation(url: &Url, origin: &str) -> bool {
+    // The proxy's sign-in URL includes HTTP credentials. Compare parsed
+    // origins so those URLs stay in the app too.
+    is_app(url) || url.origin().ascii_serialization() == origin
 }
 
 fn open_outside(app: &AppHandle, url: &Url) {
@@ -452,6 +458,35 @@ fn set_background(window: tauri::WebviewWindow, color: [u8; 4]) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_sign_in_and_pages_stay_in_the_app() {
+        let origin = "http://localhost:12345";
+        for url in [
+            "http://anastro:credential@localhost:12345/.anastroctl/sign-in",
+            "http://localhost:12345/",
+            "http://localhost:12345/projects/p1/threads/t1",
+            "tauri://localhost/index.html",
+            "about:blank",
+        ] {
+            assert!(
+                is_internal_navigation(&Url::parse(url).unwrap(), origin),
+                "{url}"
+            );
+        }
+        for url in [
+            "http://localhost:12346/",
+            "https://localhost:12345/",
+            "http://localhost:12345@example.com/",
+            "http://localhost.example.com:12345/",
+            "https://example.com/",
+        ] {
+            assert!(
+                !is_internal_navigation(&Url::parse(url).unwrap(), origin),
+                "{url}"
+            );
+        }
+    }
 
     fn path(s: &str) -> Option<String> {
         link_path(&Url::parse(s).unwrap())
