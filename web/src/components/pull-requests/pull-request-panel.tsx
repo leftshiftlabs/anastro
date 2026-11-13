@@ -368,7 +368,7 @@ function TimelineRow({ thread, d, item }: { thread: string; d: PullRequestDetail
                     size="icon-xs"
                     variant="ghost"
                     aria-label="Add to chat"
-                    className="ml-auto opacity-0 group-hover/event:opacity-100 focus-visible:opacity-100"
+                    className="ml-auto opacity-0 group-hover/event:opacity-100 focus-visible:opacity-100 max-md:opacity-100 pointer-coarse:opacity-100"
                     onClick={() => addToChat(thread, commentContext(d, item))}
                   />
                 }

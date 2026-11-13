@@ -32,6 +32,7 @@ import { filePreviewDelimiter, parseDelimitedPreview } from "@/lib/delimited";
 import { base64Blob, MEDIA_LIMIT, type Media, mediaOf } from "@/lib/media";
 import { areAllDirectoriesExpanded, buildFileTreePathUpdates, loadedTreePaths, setAllDirectoriesExpanded, withMatches } from "@/lib/file-tree";
 import { useUi } from "@/lib/store";
+import { useCompact } from "@/lib/compact";
 import { cn } from "@/lib/utils";
 import { Markdown } from "./chat/markdown";
 import { notify } from "./notices";
@@ -523,6 +524,7 @@ function FileBrowser({
   selectedPath?: string;
   onOpenFile: (path: string) => void;
 }) {
+  const compact = useCompact();
   const theme = useUi((s) => s.theme);
   const { listings, loading, error, load, retry } = useDirectoryListings(machine.id, fsId);
   const kindsRef = useRef(new Map<string, string>());
@@ -551,9 +553,10 @@ function FileBrowser({
   const dragged = useRef<readonly string[]>([]);
 
   const { model } = useFileTree({
-    composition: { contextMenu: { triggerMode: "right-click", onOpen: (item, context) => openMenu.current(item, context) } },
+    composition: { contextMenu: { triggerMode: "both", buttonVisibility: compact ? "always" : "when-needed", onOpen: (item, context) => openMenu.current(item, context) } },
     dragAndDrop: { canDrop: () => false },
-    density: "compact",
+    density: compact ? "relaxed" : "compact",
+    itemHeight: compact ? 44 : undefined,
     fileTreeSearchMode: "hide-non-matches",
     flattenEmptyDirectories: true,
     initialExpansion: "closed",
@@ -711,7 +714,7 @@ function FileBrowser({
   };
 
   return (
-    <div ref={panel} className="flex min-h-0 flex-1 flex-col bg-background">
+    <div ref={panel} className="flex min-h-0 min-w-0 flex-1 flex-col bg-background">
       <Menu open={menuOpen && !!menu} onOpenChange={(open) => (open ? setMenuOpen(true) : closeMenu())}>
         <MenuPopup anchor={menu ? pointAnchor(menu) : undefined} align="start" side="bottom" sideOffset={2}>
           {menu && (
@@ -731,7 +734,7 @@ function FileBrowser({
         </MenuPopup>
       </Menu>
       <div
-        className="flex h-10 min-h-10 shrink-0 items-center gap-1 border-b border-border/60 bg-background px-2 in-data-[preview-panel-mode=inline]:mb-1 in-data-[preview-panel-mode=inline]:h-9 in-data-[preview-panel-mode=inline]:min-h-9 in-data-[preview-panel-mode=inline]:border-b-transparent"
+        className="flex h-10 min-h-10 max-md:h-11 max-md:min-h-11 shrink-0 items-center gap-1 border-b border-border/60 bg-background px-2 in-data-[preview-panel-mode=inline]:mb-1 in-data-[preview-panel-mode=inline]:h-9 in-data-[preview-panel-mode=inline]:min-h-9 in-data-[preview-panel-mode=inline]:border-b-transparent"
         data-surface-subheader
       >
         <Tooltip>
@@ -805,7 +808,7 @@ function FileBrowser({
           No matching files.
         </div>
       ) : (
-        <FileTree model={model} aria-label={`${machine.name} files`} className="min-h-0 flex-1 overflow-hidden" style={pierreTreeStyle(theme)} />
+        <FileTree model={model} aria-label={`${machine.name} files`} className="min-h-0 min-w-0 flex-1 overflow-hidden" style={pierreTreeStyle(theme)} />
       )}
     </div>
   );

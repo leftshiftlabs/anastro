@@ -56,10 +56,18 @@ impl Cluster {
     pub async fn bind(client_file: PathBuf, context: Option<String>) -> anyhow::Result<Arc<Self>> {
         let mut listeners = ui::bind_from(SocketAddr::from((Ipv4Addr::LOCALHOST, PORT))).await?;
         let addr = listeners[0].local_addr()?;
+        let local_ui = std::env::var_os("ANASTRO_DESKTOP_UI").map(PathBuf::from);
+        // An explicitly installed development UI must survive reopening the
+        // phone app from its icon, without a debugger's launch environment.
+        #[cfg(target_os = "ios")]
+        let local_ui = local_ui.or_else(|| {
+            let directory = client_file.parent()?.join("ui-override");
+            directory.is_dir().then_some(directory)
+        });
         let cluster = Arc::new(Self {
             client_file,
             addr,
-            local_ui: std::env::var_os("ANASTRO_DESKTOP_UI").map(PathBuf::from),
+            local_ui,
             dev_url: std::env::var("ANASTRO_DESKTOP_DEV_URL").ok(),
             servers: tokio::sync::Mutex::new(Vec::new()),
             inner: Mutex::new(Inner {

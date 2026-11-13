@@ -97,7 +97,7 @@ export function SettingsSearch({ children }: { children: ReactNode }) {
           aria-expanded={searching && results.length > 0}
           aria-controls={searching && results.length > 0 ? "settings-search-results" : undefined}
           aria-activedescendant={searching && results[at] ? `settings-search-result-${results[at].id}` : undefined}
-          className="min-w-0 flex-1 bg-transparent text-foreground outline-none placeholder:text-muted-foreground"
+          className="min-w-0 max-md:text-base flex-1 bg-transparent text-foreground outline-none placeholder:text-muted-foreground"
         />
         {searching ? (
           <Button

@@ -5,6 +5,7 @@ import { type Ref, useId, useImperativeHandle, useRef, useState } from "react";
 import type { QueuedMessage } from "@/api/types";
 import { cn } from "@/lib/utils";
 import { Button } from "../ui/button";
+import { Menu, MenuItem, MenuPopup } from "../ui/menu";
 import { ScrollArea } from "../ui/scroll-area";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { ComposerBanner } from "./composer-banner";
@@ -50,6 +51,7 @@ export function QueuedMessages({ ref, queued, editing, canSteer, steerShortcut, 
   const listId = useId();
   const [busy, setBusy] = useState<number | null>(null);
   const [drag, setDrag] = useState<{ id: number; insert: number | null } | null>(null);
+  const [reorder, setReorder] = useState<{ id: number; anchor: HTMLButtonElement } | null>(null);
   // A drag starts from the grip, not from text selected in the row.
   const armed = useRef<number | null>(null);
 
@@ -159,12 +161,16 @@ export function QueuedMessages({ ref, queued, editing, canSteer, steerShortcut, 
                   )}
                   <ComposerBanner.Icon aria-hidden={false}>
                     {queued.length > 1 && (
-                      <Button
+                      <Menu open={reorder?.id === q.id} onOpenChange={(open) => !open && setReorder(null)}>
+                        <Button
                         size="icon-xs"
                         variant="ghost-muted"
                         aria-label="Reorder queued message (drag, or press the arrow keys)"
                         className="cursor-grab active:cursor-grabbing disabled:cursor-default"
                         disabled={busy !== null}
+                        aria-haspopup="menu"
+                        aria-expanded={reorder?.id === q.id}
+                        onClick={(e) => setReorder({ id: q.id, anchor: e.currentTarget })}
                         onPointerDown={() => (armed.current = q.id)}
                         onKeyDown={(e) => {
                           if (busy !== null) return;
@@ -177,9 +183,14 @@ export function QueuedMessages({ ref, queued, editing, canSteer, steerShortcut, 
                             move(q, index + 1);
                           }
                         }}
-                      >
-                        <GripVerticalIcon />
-                      </Button>
+                        >
+                          <GripVerticalIcon />
+                        </Button>
+                        <MenuPopup anchor={reorder ? { current: reorder.anchor } : undefined} align="start">
+                          <MenuItem disabled={busy !== null || index === 0} onClick={() => move(q, index - 1)}>Move up</MenuItem>
+                          <MenuItem disabled={busy !== null || index === queued.length - 1} onClick={() => move(q, index + 1)}>Move down</MenuItem>
+                        </MenuPopup>
+                      </Menu>
                     )}
                   </ComposerBanner.Icon>
                   <ComposerBanner.Content className="text-foreground/80">

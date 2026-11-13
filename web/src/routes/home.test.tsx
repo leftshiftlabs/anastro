@@ -1,6 +1,7 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { expect, test } from "vitest";
 import { useDrafts } from "@/lib/drafts";
+import { activateAccountStorage } from "@/lib/account-storage";
 import { useUi } from "@/lib/store";
 import { choose, fakeApi, problem, renderApp, signedIn, thread } from "@/test/fake-api";
 
@@ -170,6 +171,7 @@ test("⌘Enter on a new thread's draft starts it in the background, the draft re
 
 test("a prompt link opens a new thread in its project with the prompt in the composer", async () => {
   fakeApi({ ...signedIn, "GET /v1/projects": [...signedIn["GET /v1/projects"], docs] });
+  activateAccountStorage(window.location.origin, "u1");
   useUi.getState().setDraft("new:p3", "my notes");
   const { router } = renderApp("/new?prompt=Fix%20the%20docs%0A-%20all%20of%20them&project=p3");
   await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p3"));

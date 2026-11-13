@@ -273,7 +273,7 @@ function ContentSearch({ close }: { close(): void }) {
           aria-label={m ? `Search file contents on ${m.name}` : "Search file contents"}
           disabled={!!why}
           placeholder={m ? `Search in ${m.name}` : "Search project contents…"}
-          className="h-12 w-full bg-transparent ps-4 pe-30 text-sm outline-none placeholder:text-muted-foreground/72"
+          className="h-12 w-full bg-transparent ps-4 pe-30 text-sm max-md:text-base outline-none placeholder:text-muted-foreground/72"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => {

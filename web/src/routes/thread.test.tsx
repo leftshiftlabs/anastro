@@ -515,11 +515,16 @@ describe("queued messages", () => {
     expect(screen.getByRole("listitem", { name: "Queued message 1 of 1" })).toBeVisible();
   });
 
-  test("move with the grip's arrow keys", async () => {
+  test.each(["arrow keys", "touch menu"])("move queued messages with the grip's %s", async (input) => {
     const api = queueApi();
     renderApp("/projects/p1/threads/t1");
     const first = await screen.findByRole("listitem", { name: "Queued message 1 of 2" });
-    fireEvent.keyDown(within(first).getByRole("button", { name: /Reorder queued message/ }), { key: "ArrowDown" });
+    const grip = within(first).getByRole("button", { name: /Reorder queued message/ });
+    if (input === "arrow keys") fireEvent.keyDown(grip, { key: "ArrowDown" });
+    else {
+      fireEvent.click(grip);
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Move down" }));
+    }
     await waitFor(() => expect(api.find("PATCH", "/v1/threads/t1/queue/7")).toHaveLength(1));
     expect(api.find("PATCH", "/v1/threads/t1/queue/7")[0].body).toEqual({ position: 1 });
     expect(await within(screen.getByRole("listitem", { name: "Queued message 1 of 2" })).findByText("and tell me")).toBeInTheDocument();
@@ -527,9 +532,9 @@ describe("queued messages", () => {
 
   test("edit in the composer, which updates the message and leaves your draft alone", async () => {
     const api = queueApi();
-    useUi.getState().setDraft("t1", "my own draft");
     renderApp("/projects/p1/threads/t1");
     const first = await screen.findByRole("listitem", { name: "Queued message 1 of 2" });
+    act(() => useUi.getState().setDraft("t1", "my own draft"));
     fireEvent.click(within(first).getByRole("button", { name: "Edit queued message" }));
     const box = screen.getByRole("textbox", { name: "Message" });
     expect(box).toHaveValue("then deploy");

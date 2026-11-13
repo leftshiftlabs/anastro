@@ -115,7 +115,7 @@ function Notes({ project, name }: { project: string; name: string }) {
   if (notes.isError) return <p className="p-4 text-sm text-destructive-foreground">{errorMessage(notes.error)}</p>;
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-9 shrink-0 items-center gap-2 border-b px-3">
+      <div className="flex min-h-9 shrink-0 items-center gap-2 overflow-x-auto overscroll-x-contain border-b px-3">
         {editor && canEdit && <Toolbar editor={editor} />}
         <span className="ml-auto truncate text-xs text-muted-foreground" aria-live="polite" data-testid="notes-connection">
           {connection === "connected"
@@ -169,7 +169,7 @@ function Toolbar({ editor }: { editor: Editor }) {
   const active = useEditorState({ editor, selector: ({ editor: e }) => TOOLS.flat().map((t) => t.active(e)) });
   let i = 0;
   return (
-    <div role="toolbar" aria-label="Formatting" className="flex items-center gap-2">
+    <div role="toolbar" aria-label="Formatting" className="flex shrink-0 items-center gap-2">
       {TOOLS.map((group, g) => (
         <div key={g} className="flex items-center gap-0.5">
           {group.map((t) => {

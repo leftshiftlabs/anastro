@@ -153,7 +153,7 @@ export function AssistantSelectionToolbar({ viewport }: { viewport: RefObject<HT
             aria-invalid={commentTooLong || undefined}
             placeholder="Add a comment..."
             rows={2}
-            className="block max-h-40 min-h-16 w-full resize-none bg-transparent px-1 py-1.5 text-sm outline-none placeholder:text-muted-foreground"
+            className="block max-h-40 min-h-16 w-full resize-none bg-transparent px-1 py-1.5 text-sm max-md:text-base outline-none placeholder:text-muted-foreground"
             value={comment}
             onChange={(e) => setComment(e.currentTarget.value)}
             onKeyDown={(e) => {

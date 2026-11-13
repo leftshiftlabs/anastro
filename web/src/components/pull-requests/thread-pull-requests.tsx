@@ -138,7 +138,7 @@ function Row({ thread, pr, speed }: { thread: string; pr: ThreadPullRequest; spe
               variant="ghost"
               size="icon-xs"
               aria-label={`Actions for #${pr.number}`}
-              className={cn("shrink-0 opacity-0 group-hover/pr-row:opacity-100 focus-visible:opacity-100 data-popup-open:opacity-100", speed && "hidden")}
+              className={cn("shrink-0 opacity-0 group-hover/pr-row:opacity-100 focus-visible:opacity-100 data-popup-open:opacity-100 max-md:opacity-100 pointer-coarse:opacity-100", speed && "hidden")}
             />
           }
         >

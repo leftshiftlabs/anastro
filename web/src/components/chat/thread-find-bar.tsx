@@ -57,7 +57,7 @@ export function ThreadFindBar({ query, count, index, focus, onQuery, onNext, onP
           autoComplete="off"
           onChange={(e) => onQuery(e.target.value)}
           onKeyDown={onKeyDown}
-          className="h-full min-w-0 flex-1 bg-transparent ps-3 outline-none placeholder:text-placeholder [&::-webkit-search-cancel-button]:appearance-none"
+          className="h-full min-w-0 max-md:text-base flex-1 bg-transparent ps-3 outline-none placeholder:text-placeholder [&::-webkit-search-cancel-button]:appearance-none"
         />
         <span aria-live="polite" className={cn("min-w-10 text-center text-xs tabular-nums", none ? "text-destructive-foreground" : "text-muted-foreground")}>
           {searching ? formatFindCount(index, count) : ""}

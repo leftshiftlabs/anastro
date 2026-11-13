@@ -1,11 +1,12 @@
 // The Browser tab (§15.3): the machine's headless Chromium, shown as its screencast and used with your mouse and
 // keyboard, the page the agent's browser tools drive. Laid out as T3 Code's preview panel (PreviewChromeRow,
 // ServerBrowserSurface, AgentBrowserCursor; MIT, see THIRD_PARTY_NOTICES.md).
-import { ArrowLeft, ArrowRight, Globe, MousePointer2, MoreVertical, XIcon } from "lucide-react";
+import { ArrowLeft, ArrowRight, Globe, KeyboardIcon, MousePointer2, MoreVertical, XIcon } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { Machine } from "@/api/types";
 import { type AgentCursor, addressUrl, BrowserView, type BrowserState, browserUrl, toPage, toSurface } from "@/lib/browser-view";
 import { cn } from "@/lib/utils";
+import { useCompact } from "@/lib/compact";
 import { Button } from "./ui/button";
 import { Menu, MenuGroup, MenuGroupLabel, MenuItem, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "./ui/menu";
 import { RefreshIcon } from "./ui/refresh-icon";
@@ -20,6 +21,9 @@ export function BrowserPanel({ machine }: { machine: Machine }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const keys = useRef<HTMLTextAreaElement>(null);
   const view = useRef<BrowserView | null>(null);
+  const touches = useRef(new Map<number, { id: number; x: number; y: number }>());
+  const compact = useCompact();
+  const [typing, setTyping] = useState(false);
   const [state, setState] = useState<BrowserState>();
   const [address, setAddress] = useState("");
   const [editing, setEditing] = useState(false);
@@ -28,6 +32,7 @@ export function BrowserPanel({ machine }: { machine: Machine }) {
   const [painted, setPainted] = useState(false);
 
   useEffect(() => {
+    touches.current.clear();
     const v = new BrowserView(browserUrl(machine.id), {
       state: setState,
       frame: (f) => {
@@ -49,6 +54,24 @@ export function BrowserPanel({ machine }: { machine: Machine }) {
       view.current = null;
     };
   }, [machine.id]);
+
+  // Software keyboards can edit without usable keydown events, especially
+  // for deletion and Return in an otherwise empty forwarding textarea.
+  useEffect(() => {
+    const el = keys.current;
+    if (!el) return;
+    const beforeInput = (event: InputEvent) => {
+      if (event.isComposing) return;
+      const key = event.inputType === "deleteContentBackward" ? "Backspace" : event.inputType === "insertLineBreak" ? "Enter" : null;
+      if (!key) return;
+      event.preventDefault();
+      const e = new KeyboardEvent("keydown", { key, code: key, keyCode: key === "Enter" ? 13 : 8 });
+      view.current?.key("keyDown", e);
+      view.current?.key("keyUp", e);
+    };
+    el.addEventListener("beforeinput", beforeInput);
+    return () => el.removeEventListener("beforeinput", beforeInput);
+  }, []);
 
   // The page is as big as the panel's surface.
   useEffect(() => {
@@ -75,7 +98,8 @@ export function BrowserPanel({ machine }: { machine: Machine }) {
     const url = addressUrl(address);
     setEditing(false);
     if (url) void v?.navigate(url);
-    keys.current?.focus();
+    if (compact) (document.activeElement as HTMLElement | null)?.blur();
+    else keys.current?.focus();
   };
   const onAddressKey = (e: ReactKeyboardEvent<HTMLInputElement>) => {
     if (e.key === "Enter") go();
@@ -88,7 +112,7 @@ export function BrowserPanel({ machine }: { machine: Machine }) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="relative flex h-10 min-h-10 shrink-0 items-center gap-1 border-b border-border/60 bg-background px-2">
+      <div className="relative flex h-10 min-h-10 max-md:min-h-11 shrink-0 items-center gap-1 border-b border-border/60 bg-background px-2">
         <ToolbarButton label="Back" disabled={!state?.canGoBack} onClick={() => void v?.go(-1)}>
           <ArrowLeft />
         </ToolbarButton>
@@ -104,7 +128,7 @@ export function BrowserPanel({ machine }: { machine: Machine }) {
         </ToolbarButton>
         <input
           aria-label="Address"
-          className="h-7 min-w-0 flex-1 rounded-md bg-transparent px-2 text-xs outline-none placeholder:text-placeholder hover:bg-accent/50 focus:bg-accent/60"
+          className="h-7 max-md:h-11 min-w-0 flex-1 rounded-md bg-transparent px-2 text-xs max-md:text-base outline-none placeholder:text-placeholder hover:bg-accent/50 focus:bg-accent/60"
           placeholder="Search or enter URL"
           spellCheck={false}
           value={address}
@@ -113,6 +137,12 @@ export function BrowserPanel({ machine }: { machine: Machine }) {
           onBlur={() => setEditing(false)}
           onKeyDown={onAddressKey}
         />
+        {compact && (
+          <Button variant="ghost" size="icon-xs" aria-label="Toggle page keyboard" aria-pressed={typing} disabled={state?.status !== "open"}
+            onPointerDown={(e) => e.preventDefault()} onClick={() => typing ? keys.current?.blur() : keys.current?.focus()}>
+            <KeyboardIcon />
+          </Button>
+        )}
         <Menu>
           <MenuTrigger render={<Button variant="ghost" size="icon-xs" aria-label="More" />}>
             <MoreVertical />
@@ -152,6 +182,35 @@ export function BrowserPanel({ machine }: { machine: Machine }) {
         <canvas
           ref={canvas}
           className={cn("block size-full touch-none object-contain", !painted && "invisible")}
+          onPointerDown={(e) => {
+            if (e.pointerType !== "touch") return;
+            // Prevent compatibility mouse events from clicking a second time
+            // or opening the software keyboard during a swipe.
+            e.preventDefault();
+            e.currentTarget.setPointerCapture(e.pointerId);
+            touches.current.set(e.pointerId, { id: e.pointerId, ...point(e) });
+            v?.touch("touchStart", [...touches.current.values()]);
+          }}
+          onPointerMove={(e) => {
+            if (!touches.current.has(e.pointerId)) return;
+            touches.current.set(e.pointerId, { id: e.pointerId, ...point(e) });
+            v?.touch("touchMove", [...touches.current.values()]);
+          }}
+          onPointerUp={(e) => {
+            if (!touches.current.delete(e.pointerId)) return;
+            v?.touch("touchEnd", []);
+            if (touches.current.size) v?.touch("touchStart", [...touches.current.values()]);
+          }}
+          onPointerCancel={() => {
+            if (!touches.current.size) return;
+            touches.current.clear();
+            v?.touch("touchCancel", []);
+          }}
+          onLostPointerCapture={(e) => {
+            if (!touches.current.has(e.pointerId)) return;
+            touches.current.clear();
+            v?.touch("touchCancel", []);
+          }}
           onMouseDown={(e) => {
             e.preventDefault();
             keys.current?.focus();
@@ -176,13 +235,26 @@ export function BrowserPanel({ machine }: { machine: Machine }) {
         <textarea
           ref={keys}
           aria-label="Type into the page"
-          className="sr-only"
+          className="sr-only text-base"
+          autoCapitalize="off"
+          autoCorrect="off"
+          spellCheck={false}
+          onFocus={() => setTyping(true)}
+          onBlur={() => setTyping(false)}
+          onInput={(e) => {
+            if ((e.nativeEvent as InputEvent).isComposing) return;
+            const text = e.currentTarget.value;
+            e.currentTarget.value = "";
+            if (text) v?.insertText(text);
+          }}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === "Unidentified") return;
             if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "v") return;
             e.preventDefault();
             v?.key("keyDown", e.nativeEvent);
           }}
           onKeyUp={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === "Unidentified") return;
             e.preventDefault();
             v?.key("keyUp", e.nativeEvent);
           }}
@@ -284,7 +356,7 @@ function DialogCard({ dialog, onAnswer }: { dialog: NonNullable<BrowserState["di
       <p className="whitespace-pre-wrap">{dialog.message || `The page opened a ${dialog.type}.`}</p>
       {dialog.type === "prompt" && (
         <input
-          className="h-7 w-full rounded-md border border-input bg-background px-2 outline-none"
+          className="h-7 max-md:h-11 max-md:text-base w-full rounded-md border border-input bg-background px-2 outline-none"
           value={text}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && onAnswer(true, text)}

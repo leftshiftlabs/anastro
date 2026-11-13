@@ -280,6 +280,10 @@ export class BrowserView {
     }).catch(() => undefined);
   }
 
+  touch(type: "touchStart" | "touchMove" | "touchEnd" | "touchCancel", touchPoints: { id: number; x: number; y: number }[]) {
+    void this.send("Input.dispatchTouchEvent", { type, touchPoints }).catch(() => undefined);
+  }
+
   key(type: "keyDown" | "keyUp", e: KeyboardEvent) {
     const command = type === "keyDown" ? macCommand(e) : undefined;
     // A key that types sends its text, unless a modifier other than Shift makes it a shortcut.

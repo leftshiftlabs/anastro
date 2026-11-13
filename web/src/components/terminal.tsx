@@ -585,7 +585,7 @@ function TerminalRow({
   return (
     <div
       className={cn(
-        "group/tab flex h-6 w-full items-center gap-0.5 rounded-md pr-2 pl-1.5 text-xs",
+        "group/tab flex h-6 max-md:h-11 w-full items-center gap-0.5 rounded-md pr-2 max-md:pr-0 pl-1.5 text-xs",
         active ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
       )}
     >
@@ -595,7 +595,7 @@ function TerminalRow({
       <button
         type="button"
         aria-current={active}
-        className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 text-left"
+        className="flex min-w-0 max-md:min-h-11 flex-1 cursor-pointer items-center gap-1 text-left"
         onClick={() => onActivate(id)}
       >
         <span className="truncate">{name}</span>

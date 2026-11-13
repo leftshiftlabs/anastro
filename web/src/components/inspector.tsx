@@ -330,7 +330,7 @@ function PanelTabView(props: {
       }}
       onContextMenu={props.onContextMenu}
       className={cn(
-        "group/tab flex h-6 max-w-36 shrink-0 cursor-pointer items-center gap-0.5 rounded-md pr-2 pl-1.5 text-xs",
+        "group/tab flex h-6 max-md:h-11 max-w-36 max-md:max-w-52 shrink-0 cursor-pointer items-center gap-0.5 rounded-md pr-2 max-md:pr-0 pl-1.5 text-xs",
         props.active ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
       )}
     >
@@ -347,10 +347,11 @@ function PanelTabView(props: {
               aria-label={props.tab.kind === "side" && side.state ? `${title}, ${side.state}` : undefined}
               aria-selected={props.active}
               onClick={props.onActivate}
-              className="flex min-w-0 cursor-pointer items-center rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="flex min-w-0 max-md:min-h-11 cursor-pointer items-center gap-1.5 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
             />
           }
         >
+          <span className="hidden max-md:flex" aria-hidden>{icon}</span>
           <span className="truncate">{title}</span>
           {unsaved && <span className="sr-only">, unsaved</span>}
         </TooltipTrigger>
@@ -678,7 +679,7 @@ function RightPanelEmptyState() {
                   onClick={a.open}
                   aria-pressed={tab === a.id}
                   className={cn(
-                    "flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-2.5 text-left text-sm transition-colors group-hover:bg-accent/60",
+                    "flex h-8 max-md:h-11 w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-2.5 text-left text-sm transition-colors group-hover:bg-accent/60",
                     highlighted === i && "bg-accent/60",
                   )}
                 >
@@ -694,7 +695,7 @@ function RightPanelEmptyState() {
                     <div
                       tabIndex={0}
                       aria-disabled="true"
-                      className="flex h-8 w-full cursor-default items-center gap-2.5 rounded-(--control-radius) px-2.5 text-left text-sm opacity-50"
+                      className="flex h-8 max-md:h-11 w-full cursor-default items-center gap-2.5 rounded-(--control-radius) px-2.5 text-left text-sm opacity-50"
                     />
                   }
                 >

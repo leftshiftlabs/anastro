@@ -35,7 +35,7 @@ function HeaderButton({ label, onClick, pressed, children }: { label: string; on
       aria-pressed={pressed}
       title={label}
       className={cn(
-        "inline-flex items-center gap-1 rounded-sm px-1 opacity-0 transition-opacity group-hover/code:opacity-100 hover:text-foreground focus-visible:opacity-100",
+        "inline-flex max-md:min-h-11 max-md:min-w-11 items-center justify-center gap-1 rounded-sm px-1 opacity-0 transition-opacity group-hover/code:opacity-100 hover:text-foreground focus-visible:opacity-100 max-md:opacity-100 pointer-coarse:opacity-100",
         pressed && "text-foreground",
       )}
       onClick={onClick}
@@ -63,7 +63,7 @@ function CodeBlock({ language, code, raw }: { language?: string; code: string; r
   const showDiagram = diagram && view === "diagram";
   return (
     <div className="group/code relative my-3 overflow-hidden rounded-lg border border-border/70 bg-secondary dark:bg-input/32">
-      <div data-find-ignore className="flex h-8 items-center justify-between border-b border-border/60 px-3 text-2xs text-muted-foreground select-none">
+      <div data-find-ignore className="flex h-8 max-md:h-11 items-center justify-between border-b border-border/60 px-3 text-2xs text-muted-foreground select-none">
         <span className="font-mono">{language ?? "text"}</span>
         <span className="flex items-center gap-1" role="toolbar" aria-label="Code block actions">
           {diagram && (

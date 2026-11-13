@@ -6,14 +6,14 @@ export function PanelTabCloseButton({ label, onClick, children }: { label: strin
   return (
     <button
       type="button"
-      className="group/close relative flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-sm hover:bg-muted"
+      className="group/close relative flex size-4 max-md:order-last max-md:size-11 shrink-0 cursor-pointer items-center justify-center rounded-sm hover:bg-muted"
       aria-label={label}
       onClick={onClick}
     >
-      <span className="relative flex size-3 items-center justify-center group-hover/tab:hidden group-focus-visible/close:hidden">
+      <span className="relative flex size-3 items-center justify-center group-hover/tab:hidden group-focus-visible/close:hidden max-md:hidden pointer-coarse:hidden">
         {children}
       </span>
-      <X className="hidden size-3 group-hover/tab:block group-focus-visible/close:block" />
+      <X className="hidden size-3 group-hover/tab:block group-focus-visible/close:block max-md:block pointer-coarse:block" />
     </button>
   );
 }

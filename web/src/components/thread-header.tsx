@@ -257,7 +257,7 @@ export function ThreadHeader({
                 autoFocus
                 dir="auto"
                 aria-label="Thread title"
-                className="min-w-0 flex-1 rounded-sm bg-transparent text-sm font-medium text-foreground outline-none ring-1 ring-inset ring-ring/50 focus:ring-ring"
+                className="min-w-0 flex-1 rounded-sm bg-transparent text-sm max-md:text-base font-medium text-foreground outline-none ring-1 ring-inset ring-ring/50 focus:ring-ring"
                 defaultValue={editing}
                 maxLength={200}
                 onFocus={(e) => e.currentTarget.select()}
@@ -307,7 +307,7 @@ export function ThreadHeader({
                   </h1>
                   <ChevronDownIcon
                     aria-hidden
-                    className="size-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/thread-title:opacity-100 group-focus-visible/thread-title:opacity-100"
+                    className="size-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/thread-title:opacity-100 group-focus-visible/thread-title:opacity-100 max-md:opacity-100 pointer-coarse:opacity-100"
                   />
                 </TooltipTrigger>
                 <TooltipPopup side="top">{title}</TooltipPopup>

@@ -195,7 +195,7 @@ export function Sidebar({ drawer = false }: { drawer?: boolean }) {
               onKeyDown={(e) => e.key === "Escape" && setQuery("")}
               placeholder="Search"
               aria-label="Search threads"
-              className="min-w-0 max-md:h-11 flex-1 bg-transparent text-foreground outline-none placeholder:text-sidebar-muted-foreground [&::-webkit-search-cancel-button]:hidden"
+              className="min-w-0 max-md:h-11 max-md:text-base flex-1 bg-transparent text-foreground outline-none placeholder:text-sidebar-muted-foreground [&::-webkit-search-cancel-button]:hidden"
             />
             {query && (
               <Button
@@ -352,7 +352,7 @@ function ProjectFolder({ project, open }: { project: Project; open: boolean }) {
                 if (e.key === "Escape") setRenaming(null);
               }}
               onBlur={commit}
-              className="min-w-0 flex-1 rounded-sm bg-background px-1 text-sm outline-none ring-1 ring-ring"
+              className="min-w-0 flex-1 rounded-sm bg-background px-1 text-sm max-md:text-base outline-none ring-1 ring-ring"
             />
           </div>
         ) : (
@@ -832,7 +832,7 @@ function ThreadRow(p: RowProps) {
               if (e.key === "Escape") p.onCancelRename();
             }}
             onBlur={p.onCommitRename}
-            className="min-w-0 flex-1 rounded-sm bg-background px-1 text-sm outline-none ring-1 ring-ring"
+            className="min-w-0 flex-1 rounded-sm bg-background px-1 text-sm max-md:text-base outline-none ring-1 ring-ring"
           />
         </div>
       ) : (

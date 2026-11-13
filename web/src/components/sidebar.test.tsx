@@ -316,10 +316,10 @@ test("pinned rows reorder by dragging one onto another", async () => {
 
 test("double-click renames a row in place; an unsent draft shows and can be discarded", async () => {
   const api = threadsApi([thread({ id: "t1", title: "Fix flaky auth test" }).thread]);
-  useUi.getState().setDraft("t1", "half a thought");
   renderApp("/projects/p1");
   const nav = await screen.findByRole("complementary", { name: "Navigation" });
   const link = await within(nav).findByRole("link", { name: /Fix flaky auth test/ });
+  act(() => useUi.getState().setDraft("t1", "half a thought"));
   const li = link.closest("li")!;
   expect(within(li).getByRole("img", { name: "Unsent draft" })).toBeInTheDocument();
   fireEvent.click(within(li).getByRole("button", { name: "Discard draft" }));
